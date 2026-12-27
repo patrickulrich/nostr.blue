@@ -93,6 +93,7 @@ jobs:
           npm run scruple-prover:build
           npm run spark-wasm:build
           npm run qr-wasm:build
+          npm run marmot-wasm:build
 
       - name: Install Dioxus CLI
         run: cargo install dioxus-cli --version "$DX_VERSION" --locked --force

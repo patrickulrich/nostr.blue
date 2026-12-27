@@ -2483,7 +2483,7 @@ mod tests {
             .resolve()
             .insert_entry(
                 "seed-mls-group".to_string(),
-                vec![nostrblue_marmot::marmot::DecryptedMarmotMessage {
+                vec![nostrblue_protocol::marmot_types::DecryptedMarmotMessage {
                     event_id: "seed-event".to_string(),
                     outer_event_id: "seed-outer".to_string(),
                     mls_group_id_hex: "seed-mls-group".to_string(),

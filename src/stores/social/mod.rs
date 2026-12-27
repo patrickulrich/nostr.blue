@@ -7,6 +7,7 @@ pub mod dms;
 pub use nostrblue_social_spaces::stores::group_store;
 pub use nostrblue_core::stores::social::lists_store;
 pub use nostrblue_video_live::stores::live_store;
+pub mod marmot_engine_client;
 pub mod marmot_store;
 #[cfg(feature = "nests")]
 pub mod nest_room_store;

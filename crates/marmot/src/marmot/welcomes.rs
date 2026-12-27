@@ -89,6 +89,66 @@ impl MarmotEngine {
         self.create_key_package_event(&slot, now_secs)
     }
 
+    /// Serializable variant of [`Self::stage_key_package_event`] for Worker RPC transport.
+    pub fn stage_key_package_data(&self, now_secs: u64) -> Result<StagedKeyPackageData, String> {
+        let leaf_exts = self.leaf_node_extensions()?;
+        let kp_bundle = KeyPackage::builder()
+            .leaf_node_capabilities(Self::marmot_capabilities())
+            .leaf_node_extensions(leaf_exts)
+            .key_package_lifetime(Lifetime::new(KEY_PACKAGE_LIFETIME_SECS))
+            .mark_as_last_resort()
+            .build(
+                DEFAULT_CIPHERSUITE,
+                &self.provider,
+                &self.signer,
+                self.credential_with_key.clone(),
+            )
+            .map_err(|e| format!("build MLS KeyPackage: {e:?}"))?;
+
+        let kp = kp_bundle.key_package();
+        let kp_ref = kp
+            .hash_ref(self.provider.crypto())
+            .map_err(|e| format!("hash KeyPackageRef: {e:?}"))?;
+        let kp_ref_hex = hex::encode(kp_ref.as_slice());
+
+        let mls_msg = MlsMessageOut::from(kp.clone());
+        let bytes = mls_msg
+            .tls_serialize_detached()
+            .map_err(|e| format!("serialize KeyPackage: {e}"))?;
+        let content = BASE64_STANDARD.encode(&bytes);
+
+        let mut app_component_tag = vec!["app_components".to_string()];
+        for id in SUPPORTED_PRIVATE_APP_COMPONENTS {
+            app_component_tag.push(format!("0x{id:04x}"));
+        }
+
+        let tags = vec![
+            vec!["d".to_string(), self.kp_slot_id.clone()],
+            vec!["mls_protocol_version".to_string(), "1.0".to_string()],
+            vec!["i".to_string(), kp_ref_hex.clone()],
+            vec![
+                "mls_ciphersuite".to_string(),
+                format!("0x{:04x}", u16::from(DEFAULT_CIPHERSUITE)),
+            ],
+            vec!["mls_extensions".to_string(), "0x0006".to_string()],
+            vec![
+                "mls_proposals".to_string(),
+                "0x0008".to_string(),
+                "0x000a".to_string(),
+            ],
+            app_component_tag,
+        ];
+
+        Ok(StagedKeyPackageData {
+            kind: KIND_KEY_PACKAGE,
+            content,
+            tags,
+            created_at: now_secs,
+            kp_ref_hex,
+            identity_pubkey_hex: self.identity_pubkey_hex.clone(),
+        })
+    }
+
     /// Finalize a staged KeyPackage rotation AFTER signing + relay enqueue
     /// succeed, scheduling the prior active KeyPackage for 24-hour grace-window GC.
     pub fn commit_key_package_rotation(&mut self, new_kp_ref_hex: String, now_secs: u64) -> usize {

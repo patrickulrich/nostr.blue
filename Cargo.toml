@@ -34,6 +34,7 @@ exclude = [
     "crates/scruple-prover-wasm",
     "crates/spark-wasm",
     "crates/qr-wasm",
+    "crates/marmot-wasm",
 ]
 
 [workspace.dependencies]
@@ -268,7 +269,6 @@ wasm-bindgen-test = "0.3"
 
 [dependencies]
 nostrblue-protocol = { path = "crates/protocol", default-features = false }
-nostrblue-marmot = { path = "crates/marmot" }
 nostrblue-chess = { path = "crates/chess", optional = true }
 nostrblue-mostro = { path = "crates/mostro", optional = true }
 nostrblue-platform = { path = "crates/platform", default-features = false }
@@ -517,6 +517,9 @@ ammonia = { workspace = true }
 geohash = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# Native in-process Marmot OpenMLS engine (Web WASM offloads OpenMLS/HPKE/k256
+# to the lazy `/marmot-worker.js` + `crates/marmot-wasm` sidecar).
+nostrblue-marmot = { path = "crates/marmot" }
 # Native image decode/re-encode (Blossom uploads, PhotoCropModal) and pure-Rust
 # QR decoding (Desktop / Android WebView). Web WASM uses browser `createImageBitmap`
 # + Canvas and native `BarcodeDetector` + lazy `crates/qr-wasm` fallback.

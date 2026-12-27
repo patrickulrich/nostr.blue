@@ -5,7 +5,6 @@ use nostr::types::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use tls_codec::{DeserializeBytes, Serialize as TlsSerializeTrait, VLBytes};
-use url::Url;
 
 // ---------------------------------------------------------------------------
 // RFC 9000 QUIC varint & AppDataDictionary component codecs
@@ -193,26 +192,6 @@ pub fn decode_admin_policy_v1(bytes: &[u8]) -> Result<Vec<[u8; 32]>, String> {
     Ok(out)
 }
 
-/// Validate a Nostr relay URL for `marmot.transport.nostr.routing.v1` (`0x8004`).
-pub fn validate_nostr_relay_url(raw: &str) -> Result<(), String> {
-    if raw.is_empty() || raw.len() > NOSTR_RELAY_URL_MAX_LEN {
-        return Err(format!("invalid relay URL length: {raw}"));
-    }
-    let parsed = Url::parse(raw).map_err(|e| format!("invalid relay URL `{raw}`: {e}"))?;
-    match parsed.scheme() {
-        "wss" => Ok(()),
-        "ws" => {
-            let host = parsed.host_str().unwrap_or_default();
-            if host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]" {
-                Ok(())
-            } else {
-                Err(format!("plaintext ws:// relay URL must be loopback: {raw}"))
-            }
-        }
-        other => Err(format!("unsupported relay scheme `{other}` in `{raw}`")),
-    }
-}
-
 /// Canonicalize, validate, sort, and deduplicate relay URLs for routing (`0x8004`).
 pub fn canonicalize_routing_relays(relays: &[String]) -> Result<Vec<String>, String> {
     let mut out: Vec<String> = relays
@@ -282,15 +261,6 @@ pub fn decode_nostr_routing_v1(bytes: &[u8]) -> Result<([u8; 32], Vec<String>), 
         return Err("Nostr relay URLs must be sorted and unique".into());
     }
     Ok((nostr_group_id, relays))
-}
-
-/// Authenticated group lifecycle state (`0x800c` `marmot.group.lifecycle.v1`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum GroupLifecycle {
-    #[default]
-    Active,
-    Disbanded,
 }
 
 pub fn encode_group_lifecycle_v1(state: GroupLifecycle) -> Vec<u8> {
@@ -729,218 +699,5 @@ impl MarmotAppEvent {
         }
         Ok(())
     }
-}
-
-/// Public summary of a joined or created Marmot MLS group.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MarmotGroupSummary {
-    pub mls_group_id_hex: String,
-    pub nostr_group_id_hex: String,
-    pub name: String,
-    pub description: String,
-    pub admin_pubkeys: Vec<String>,
-    pub relays: Vec<String>,
-    pub epoch: u64,
-    pub members: Vec<String>,
-    #[serde(default)]
-    pub lifecycle: GroupLifecycle,
-    #[serde(default)]
-    pub encrypted_media_v2: bool,
-}
-
-/// Output of staging a peer addition to an MLS group: publish `commit_event_445`
-/// to group relays first, confirm relay `OK`, call [`MarmotEngine::commit_pending`],
-/// and NIP-59 gift-wrap `welcome_rumor_444` to the peer's kind-10050 inbox relays.
-#[derive(Clone, Debug)]
-pub struct AddMemberBundle {
-    pub commit_event_445: Event,
-    pub welcome_rumor_444: UnsignedEvent,
-    pub invited_pubkey_hex: String,
-    pub new_epoch: u64,
-}
-
-/// Decrypted application event inside a Marmot MLS group (`kind 9`, `7`, `5`, `1009`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DecryptedMarmotMessage {
-    /// Canonical inner rumor ID (falls back to outer event ID for legacy records).
-    pub event_id: String,
-    /// Outer kind-445 event ID (for dedup / relay correlation).
-    #[serde(default)]
-    pub outer_event_id: String,
-    pub mls_group_id_hex: String,
-    pub nostr_group_id_hex: String,
-    pub sender_pubkey_hex: String,
-    #[serde(default = "default_inner_kind")]
-    pub kind: u16,
-    #[serde(default)]
-    pub tags: Vec<Vec<String>>,
-    pub content: String,
-    pub created_at: u64,
-    pub epoch: u64,
-}
-
-fn default_inner_kind() -> u16 {
-    KIND_INNER_CHAT_RUMOR
-}
-
-/// Outcome of processing an incoming kind-445 Marmot group event.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum MarmotProcessedEvent {
-    ApplicationMessage(DecryptedMarmotMessage),
-    EpochAdvanced {
-        mls_group_id_hex: String,
-        new_epoch: u64,
-        members: Vec<String>,
-    },
-    ProposalQueued {
-        mls_group_id_hex: String,
-    },
-    /// Outer ChaCha20-Poly1305 peel failed for a joined group (likely future epoch
-    /// awaiting an intervening Commit). Callers should buffer ONLY this variant.
-    PeelDeferred {
-        mls_group_id_hex: String,
-        nostr_group_id_hex: String,
-    },
-    Ignored,
-}
-
-
-/// Validate the exact kind-445 tag shape and return the 64-char lowercase hex
-/// Nostr routing group ID (`h` tag).
-///
-/// Per the Marmot Nostr transport spec, kind-445 events may contain ONLY:
-/// - exactly one `["h", <64 lowercase hex chars>]` tag
-/// - at most one `["expiration", <u64>]` tag
-///
-/// Any extra tag or malformed value is rejected before decryption.
-pub fn validate_kind_445_tags(event: &Event) -> Result<String, String> {
-    if event.kind.as_u16() != KIND_GROUP_MESSAGE {
-        return Err(format!(
-            "expected kind {KIND_GROUP_MESSAGE}, got {}",
-            event.kind.as_u16()
-        ));
-    }
-
-    let mut group_id_hex: Option<String> = None;
-    let mut saw_expiration = false;
-
-    for tag in event.tags.iter() {
-        let slice = tag.as_slice();
-        let Some(name) = slice.first().map(String::as_str) else {
-            return Err("kind-445 tag must not be empty".to_string());
-        };
-        match name {
-            "h" => {
-                if group_id_hex.is_some() {
-                    return Err("kind-445 event must contain exactly one h tag".to_string());
-                }
-                if slice.len() != 2 {
-                    return Err("kind-445 h tag must have exactly 2 elements".to_string());
-                }
-                let val = &slice[1];
-                if val.len() != 64
-                    || !val
-                        .bytes()
-                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-                {
-                    return Err("kind-445 h tag must be 32 bytes of lowercase hex".to_string());
-                }
-                group_id_hex = Some(val.clone());
-            }
-            "expiration" => {
-                if saw_expiration {
-                    return Err(
-                        "kind-445 event must contain at most one expiration tag".to_string()
-                    );
-                }
-                if slice.len() != 2 || slice[1].parse::<u64>().is_err() {
-                    return Err(
-                        "kind-445 expiration tag must be an unsigned Unix timestamp".to_string()
-                    );
-                }
-                saw_expiration = true;
-            }
-            other => {
-                return Err(format!(
-                    "kind-445 event contains disallowed tag `{other}`"
-                ));
-            }
-        }
-    }
-
-    group_id_hex.ok_or_else(|| "kind-445 event is missing required h tag".to_string())
-}
-
-/// Validate a kind-`444` Welcome rumor's tags per the Marmot inbox spec:
-/// - Must have kind `444`.
-/// - Strict `e` XOR `i` (exactly one `e` or one `i` tag, never both, never neither,
-///   no duplicates, and value must be 64-char hex).
-/// - Must carry a valid `relays` tag with `1..=16` `ws://`/`wss://` URLs each ≤512 bytes.
-pub fn validate_kind_444_welcome_tags(rumor: &UnsignedEvent) -> Result<(), String> {
-    if rumor.kind.as_u16() != KIND_WELCOME_RUMOR {
-        return Err(format!(
-            "expected Welcome rumor kind {KIND_WELCOME_RUMOR}, got {}",
-            rumor.kind.as_u16()
-        ));
-    }
-    let mut e_count = 0usize;
-    let mut i_count = 0usize;
-    let mut valid_relays_tag = false;
-
-    for tag in rumor.tags.iter() {
-        let slice = tag.as_slice();
-        let Some(name) = slice.first().map(String::as_str) else {
-            continue;
-        };
-        match name {
-            "e" => {
-                e_count += 1;
-                if slice.len() < 2
-                    || slice[1].len() != 64
-                    || !slice[1].bytes().all(|b| b.is_ascii_hexdigit())
-                {
-                    return Err("Welcome rumor `e` tag must be 64-char hex event ID".to_string());
-                }
-            }
-            "i" => {
-                i_count += 1;
-                if slice.len() < 2
-                    || slice[1].len() != 64
-                    || !slice[1].bytes().all(|b| b.is_ascii_hexdigit())
-                {
-                    return Err(
-                        "Welcome rumor `i` tag must be 64-char hex KeyPackageRef".to_string(),
-                    );
-                }
-            }
-            "relays" => {
-                let raw_relays: Vec<String> = slice.iter().skip(1).cloned().collect();
-                if raw_relays.is_empty() || raw_relays.len() > NOSTR_ROUTING_MAX_RELAYS {
-                    return Err(format!(
-                        "Welcome rumor `relays` tag must contain 1..={NOSTR_ROUTING_MAX_RELAYS} URLs"
-                    ));
-                }
-                for r in &raw_relays {
-                    let trimmed = r.trim();
-                    validate_nostr_relay_url(trimmed).map_err(|e| {
-                        format!("Welcome rumor `relays` tag contains invalid relay URL: {e}")
-                    })?;
-                }
-                valid_relays_tag = true;
-            }
-            _ => {}
-        }
-    }
-
-    if e_count > 1 || i_count > 1 {
-        return Err("Welcome rumor must not contain duplicate `e` or `i` tags".to_string());
-    }
-    if (e_count == 1 && i_count == 1) || (e_count == 0 && i_count == 0) {
-        return Err("Welcome rumor must contain exactly one of `e` or `i` tags (XOR)".to_string());
-    }
-    if !valid_relays_tag {
-        return Err("Welcome rumor is missing required `relays` tag".to_string());
-    }
-    Ok(())
 }
 

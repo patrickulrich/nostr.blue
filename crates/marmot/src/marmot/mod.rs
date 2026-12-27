@@ -46,29 +46,15 @@ mod types;
 mod welcomes;
 
 pub use nostrblue_protocol::local_blob::{open_local_blob, seal_local_blob, LOCAL_BLOB_PREFIX};
+pub use nostrblue_protocol::marmot_types::{
+    validate_kind_444_welcome_tags, validate_kind_445_tags, validate_nostr_relay_url,
+    AddMemberBundle, DecryptedMarmotMessage, GroupLifecycle, MarmotGroupSummary,
+    MarmotProcessedEvent, StagedKeyPackageData, KIND_ACCOUNT_IDENTITY_PROOF, KIND_GROUP_MESSAGE,
+    KIND_INNER_CHAT_RUMOR, KIND_INNER_DELETE, KIND_INNER_EDIT, KIND_INNER_REACTION,
+    KIND_INNER_SYSTEM, KIND_KEY_PACKAGE, KIND_LEGACY_KEY_PACKAGE, KIND_WELCOME_RUMOR,
+    NOSTR_RELAY_URL_MAX_LEN, NOSTR_ROUTING_MAX_RELAYS,
+};
 pub use types::*;
-
-/// Addressable Marmot KeyPackage kind (MIP-00).
-pub const KIND_KEY_PACKAGE: u16 = 30443;
-
-/// Legacy regular Marmot KeyPackage kind accepted read-only when reading older peers.
-pub const KIND_LEGACY_KEY_PACKAGE: u16 = 443;
-
-/// Marmot Welcome rumor kind delivered inside a NIP-59 kind-1059 gift wrap (MIP-02).
-pub const KIND_WELCOME_RUMOR: u16 = 444;
-
-/// Marmot encrypted group event kind (MIP-03).
-pub const KIND_GROUP_MESSAGE: u16 = 445;
-
-/// Unpublished canonical event kind signed to produce `0x8009` AccountIdentityProofV2.
-pub const KIND_ACCOUNT_IDENTITY_PROOF: u16 = 450;
-
-/// Inner application event kinds encrypted inside MLS ApplicationMessages.
-pub const KIND_INNER_CHAT_RUMOR: u16 = 9;
-pub const KIND_INNER_REACTION: u16 = 7;
-pub const KIND_INNER_DELETE: u16 = 5;
-pub const KIND_INNER_EDIT: u16 = 1009;
-pub const KIND_INNER_SYSTEM: u16 = 1210;
 
 /// Legacy custom MLS GroupContext extension ID (read-only backwards compatibility).
 pub const MARMOT_GROUP_DATA_EXT_TYPE: u16 = 0xF2EE;
@@ -125,8 +111,6 @@ const MAX_NIP01_TIMESTAMP: u64 = (1_u64 << 53) - 1;
 
 const GROUP_PROFILE_NAME_MAX_LEN: usize = 256;
 const GROUP_PROFILE_DESCRIPTION_MAX_LEN: usize = 4096;
-const NOSTR_ROUTING_MAX_RELAYS: usize = 16;
-const NOSTR_RELAY_URL_MAX_LEN: usize = 512;
 const NOSTR_RELAY_VECTOR_MAX_LEN: usize = NOSTR_ROUTING_MAX_RELAYS * (NOSTR_RELAY_URL_MAX_LEN + 2);
 
 const NONCE_LEN: usize = 12;

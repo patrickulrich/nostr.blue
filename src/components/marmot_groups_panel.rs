@@ -24,17 +24,17 @@ use crate::utils::media::mime_type_from_filename;
 use crate::utils::{calendar_time, time, truncate_pubkey};
 use dioxus::html::HasFileData;
 use dioxus::prelude::*;
-use nostrblue_marmot::marmot::{
+use nostrblue_protocol::marmot_media::{parse_imeta_tags, MarmotMediaAttachment};
+use nostrblue_protocol::marmot_types::{
     DecryptedMarmotMessage, GroupLifecycle, MarmotGroupSummary, KIND_INNER_CHAT_RUMOR,
     KIND_INNER_DELETE, KIND_INNER_EDIT, KIND_INNER_REACTION,
 };
-use nostrblue_marmot::marmot_media::{parse_imeta_tags, MarmotMediaAttachment};
 use nostrblue_protocol::nip52::{fold_mls_calendar_events, MlsRawAppEvent};
 use std::collections::{HashMap, HashSet};
 
 const MARMOT_ATTACHMENT_SPEC: FileSpec = FileSpec {
     accept: "image/*,video/*,audio/*,.pdf,.doc,.docx,.txt,.zip",
-    max_bytes: nostrblue_marmot::marmot_media::MAX_ENCRYPTED_MEDIA_BYTES,
+    max_bytes: nostrblue_protocol::marmot_media::MAX_ENCRYPTED_MEDIA_BYTES,
 };
 
 #[derive(Clone, Debug, PartialEq)]

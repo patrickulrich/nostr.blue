@@ -37,7 +37,7 @@ use sidebar::ConversationListItem;
 
 pub(super) const DM_ATTACHMENT_SPEC: FileSpec = FileSpec {
     accept: "image/*,video/*,audio/*,.pdf,.doc,.docx,.txt,.zip",
-    max_bytes: nostrblue_marmot::marmot_media::MAX_ENCRYPTED_MEDIA_BYTES,
+    max_bytes: nostrblue_protocol::marmot_media::MAX_ENCRYPTED_MEDIA_BYTES,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -111,6 +111,11 @@ impl MarmotEngine {
         &self.kp_slot_id
     }
 
+    /// All handled (accepted or dismissed) NIP-59 Welcome `wrap_event_id`s.
+    pub fn handled_welcome_ids(&self) -> &[String] {
+        &self.handled_welcome_ids
+    }
+
     /// Whether a NIP-59 Welcome `wrap_event_id` has already been accepted or dismissed.
     pub fn is_welcome_handled(&self, wrap_event_id: &str) -> bool {
         self.handled_welcome_ids

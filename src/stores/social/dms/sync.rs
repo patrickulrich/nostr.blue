@@ -37,7 +37,7 @@ fn classify_unwrapped_gift_wrap(
 ) -> ClassifiedGiftWrap {
     // Route Marmot MLS kind-444 Welcomes directly to marmot_store so both
     // DMs and MLS invites share one live kind-1059 stream & unwrap cache.
-    if unwrapped.rumor.kind.as_u16() == nostrblue_marmot::marmot::KIND_WELCOME_RUMOR {
+    if unwrapped.rumor.kind.as_u16() == nostrblue_protocol::marmot_types::KIND_WELCOME_RUMOR {
         crate::stores::social::marmot_store::ingest_unwrapped_welcome(
             event.id.to_hex(),
             &unwrapped,

@@ -15,10 +15,13 @@ use crate::stores::publish_queue::types::QueueEventType;
 use crate::stores::{auth_store, dms, nostr_client, publish_queue, relay, signer};
 use dioxus::prelude::*;
 use nostr::prelude::{Event, Filter, Kind, PublicKey, SingleLetterTag, UnsignedEvent};
-use nostrblue_marmot::marmot::{
-    validate_kind_445_tags, DecryptedMarmotMessage, MarmotEngine, MarmotGroupSummary,
-    MarmotProcessedEvent, KIND_GROUP_MESSAGE, KIND_INNER_CHAT_RUMOR, KIND_KEY_PACKAGE,
-    KIND_LEGACY_KEY_PACKAGE, KIND_WELCOME_RUMOR,
+use super::marmot_engine_client::{
+    abort_pending_commit_sync, call_marmot_engine, is_engine_loaded_for, reset_engine_sync,
+};
+use nostrblue_protocol::marmot_types::{
+    validate_kind_445_tags, DecryptedMarmotMessage, GroupLifecycle, MarmotGroupSummary,
+    MarmotProcessedEvent, MarmotWorkerRequest, MarmotWorkerResponse, KIND_GROUP_MESSAGE,
+    KIND_INNER_CHAT_RUMOR, KIND_KEY_PACKAGE, KIND_LEGACY_KEY_PACKAGE, KIND_WELCOME_RUMOR,
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -131,8 +134,8 @@ impl<T: std::hash::Hash + Eq> BoundedSeenSet<T> {
     }
 }
 
-static ENGINE: OnceLock<Mutex<Option<MarmotEngine>>> = OnceLock::new();
 static LOADED_PUBKEY: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+static HANDLED_WELCOMES: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 static SEEN_EVENTS: OnceLock<Mutex<BoundedSeenSet<String>>> = OnceLock::new();
 /// Future-epoch / out-of-order kind-445 events buffered per `nostr_group_id_hex`
 /// strictly on outer ChaCha20-Poly1305 peel failure until an intervening Commit
@@ -185,12 +188,12 @@ fn group_commit_lock(mls_group_id_hex: &str) -> Arc<tokio::sync::Mutex<()>> {
         .clone()
 }
 
-fn engine_lock() -> &'static Mutex<Option<MarmotEngine>> {
-    ENGINE.get_or_init(|| Mutex::new(None))
-}
-
 fn loaded_pubkey_lock() -> &'static Mutex<Option<String>> {
     LOADED_PUBKEY.get_or_init(|| Mutex::new(None))
+}
+
+fn handled_welcomes_lock() -> &'static Mutex<HashSet<String>> {
+    HANDLED_WELCOMES.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
 fn seen_events_lock() -> &'static Mutex<BoundedSeenSet<String>> {
@@ -346,29 +349,23 @@ impl Drop for PendingCommitCleanupGuard {
         if !self.active {
             return;
         }
-        if let Ok(mut guard) = engine_lock().lock()
-            && let Some(engine) = guard.as_mut()
-        {
-            if let Err(e) = engine.abort_pending_commit(&self.mls_group_id_hex) {
-                log::warn!(
-                    "PendingCommitCleanupGuard failed aborting commit for {}: {e}",
-                    self.mls_group_id_hex
-                );
-            } else {
-                SNAPSHOT_DIRTY.store(true, Ordering::SeqCst);
-            }
+        if let Err(e) = abort_pending_commit_sync(&self.mls_group_id_hex) {
+            log::warn!(
+                "PendingCommitCleanupGuard failed aborting commit for {}: {e}",
+                self.mls_group_id_hex
+            );
+        } else {
+            SNAPSHOT_DIRTY.store(true, Ordering::SeqCst);
         }
     }
 }
 
-/// Export an engine snapshot AND mint its monotonic `generation` strictly
-/// while the caller holds `engine_lock()` so out-of-order tasks can never
-/// persist an older sender ratchet state over a newer one.
-fn export_engine_snapshot_locked(engine: &MarmotEngine) -> Result<(u64, String, String), String> {
-    let snapshot = engine.export_snapshot()?;
-    let key = state_storage_key(engine.identity_pubkey_hex());
+/// Mint a monotonic snapshot persistence tuple `(generation, key, snapshot)` so
+/// out-of-order tasks can never persist an older sender ratchet state over a newer one.
+fn mint_snapshot_save(identity_pubkey_hex: &str, snapshot: String) -> (u64, String, String) {
+    let key = state_storage_key(identity_pubkey_hex);
     let generation = STATE_SAVE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
-    Ok((generation, key, snapshot))
+    (generation, key, snapshot)
 }
 
 async fn persist_engine_snapshot_now(
@@ -458,8 +455,8 @@ fn spawn_persist_messages() {
     });
 }
 
-fn refresh_group_signal_locked(engine: &MarmotEngine) {
-    *MARMOT_GROUPS.write() = engine.list_groups();
+fn refresh_group_signal(groups: Vec<MarmotGroupSummary>) {
+    *MARMOT_GROUPS.write() = groups;
 }
 
 fn fallback_group_relays() -> Vec<String> {
@@ -529,11 +526,12 @@ pub fn reset() {
     STATE_SAVE_GEN.fetch_add(1, Ordering::SeqCst);
     MESSAGES_SAVE_GEN.fetch_add(1, Ordering::SeqCst);
     SNAPSHOT_DIRTY.store(false, Ordering::SeqCst);
-    if let Ok(mut guard) = engine_lock().lock() {
-        *guard = None;
-    }
+    reset_engine_sync();
     if let Ok(mut loaded) = loaded_pubkey_lock().lock() {
         *loaded = None;
+    }
+    if let Ok(mut handled) = handled_welcomes_lock().lock() {
+        handled.clear();
     }
     if let Ok(mut seen) = seen_events_lock().lock() {
         seen.clear();
@@ -557,11 +555,7 @@ pub fn reset() {
 pub async fn ensure_initialized_async() -> Result<(), String> {
     let pubkey_hex = active_pubkey_hex()?;
     let already_loaded = {
-        let engine_matches = engine_lock()
-            .lock()
-            .ok()
-            .and_then(|g| g.as_ref().map(|e| e.identity_pubkey_hex().eq_ignore_ascii_case(&pubkey_hex)))
-            .unwrap_or(false);
+        let engine_matches = is_engine_loaded_for(&pubkey_hex);
         let pubkey_matches = loaded_pubkey_lock()
             .lock()
             .ok()
@@ -613,52 +607,37 @@ pub async fn ensure_initialized_async() -> Result<(), String> {
         _ => HashMap::new(),
     };
 
-    let fresh_snapshot_to_persist: Option<(u64, String, String)> = {
-        let mut guard = engine_lock()
-            .lock()
-            .map_err(|_| "MLS engine lock poisoned".to_string())?;
-        let mut loaded = loaded_pubkey_lock()
-            .lock()
-            .map_err(|_| "MLS loaded-pubkey lock poisoned".to_string())?;
-
-        // Re-check after awaiting in case a concurrent caller already completed init.
-        let concurrent_done = guard
-            .as_ref()
-            .is_some_and(|e| e.identity_pubkey_hex().eq_ignore_ascii_case(&pubkey_hex))
-            && loaded
-                .as_deref()
-                .is_some_and(|p| p.eq_ignore_ascii_case(&pubkey_hex));
-        if concurrent_done {
-            return Ok(());
-        }
-
-        let (mut engine, mut should_persist) = match saved_state.as_deref() {
-            Some(saved) if !saved.is_empty() => {
-                let restored = MarmotEngine::import_snapshot(saved).map_err(|e| {
-                    format!(
-                        "Failed to restore persisted MLS keystore (refusing to wipe groups): {e}"
-                    )
-                })?;
-                (restored, false)
-            }
-            _ => (MarmotEngine::new(&pubkey_hex)?, true),
-        };
-        if engine.prune_retired_key_packages(timestamp::now_secs()) > 0 {
-            should_persist = true;
-        }
-
-        let to_persist = if should_persist {
-            export_engine_snapshot_locked(&engine).ok()
-        } else {
-            None
-        };
-        refresh_group_signal_locked(&engine);
-        *MARMOT_KEY_PACKAGE_REF.write() =
-            secure_storage::get_secret(&kp_ref_storage_key(&pubkey_hex));
-        *guard = Some(engine);
-        *loaded = Some(pubkey_hex.clone());
-        to_persist
+    let init_res = match call_marmot_engine(MarmotWorkerRequest::Init {
+        pubkey_hex: pubkey_hex.clone(),
+        saved_snapshot: saved_state,
+        now_secs: timestamp::now_secs(),
+    })
+    .await?
+    {
+        MarmotWorkerResponse::Init(res) => res,
+        _ => return Err("Unexpected response from Marmot MLS Init".to_string()),
     };
+
+    // Abort if the signed-in account changed while awaiting worker initialization.
+    if active_pubkey_hex().ok().as_deref() != Some(pubkey_hex.as_str()) {
+        return Ok(());
+    }
+
+    let fresh_snapshot_to_persist = init_res
+        .snapshot
+        .map(|snap| mint_snapshot_save(&init_res.identity_pubkey_hex, snap));
+    refresh_group_signal(init_res.groups);
+    if let Ok(mut handled) = handled_welcomes_lock().lock() {
+        handled.clear();
+        for id in init_res.handled_welcome_ids {
+            handled.insert(id);
+        }
+    }
+    *MARMOT_KEY_PACKAGE_REF.write() =
+        secure_storage::get_secret(&kp_ref_storage_key(&pubkey_hex));
+    if let Ok(mut loaded) = loaded_pubkey_lock().lock() {
+        *loaded = Some(pubkey_hex.clone());
+    }
 
     if !restored_messages.is_empty() {
         let store = MARMOT_MESSAGES.resolve();
@@ -697,17 +676,18 @@ pub async fn ensure_initialized_async() -> Result<(), String> {
 async fn ensure_account_identity_proof_signed() -> Result<(), String> {
     ensure_initialized_async().await?;
     let now = timestamp::now_secs();
-    let unsigned_req = {
-        let guard = engine_lock()
-            .lock()
-            .map_err(|_| "MLS engine lock poisoned".to_string())?;
-        let engine = guard
-            .as_ref()
-            .ok_or_else(|| "MLS engine not initialized".to_string())?;
-        if engine.has_account_identity_proof() {
-            return Ok(());
-        }
-        engine.account_identity_proof_request(now)?
+    let unsigned_req = match call_marmot_engine(MarmotWorkerRequest::EnsureIdentityProofRequest {
+        now_secs: now,
+    })
+    .await?
+    {
+        MarmotWorkerResponse::IdentityProofRequest {
+            unsigned_event: Some(ev),
+        } => ev,
+        MarmotWorkerResponse::IdentityProofRequest {
+            unsigned_event: None,
+        } => return Ok(()),
+        _ => return Err("Unexpected response from Marmot EnsureIdentityProofRequest".to_string()),
     };
 
     let active_signer = signer::get_signer()
@@ -719,23 +699,20 @@ async fn ensure_account_identity_proof_signed() -> Result<(), String> {
         .map_err(|e| format!("Failed to sign kind-450 MLS identity proof: {e}"))?;
 
     let _snap_read = engine_snapshot_lock().read().await;
-    let state_snap = {
-        let mut guard = engine_lock()
-            .lock()
-            .map_err(|_| "MLS engine lock poisoned".to_string())?;
-        let engine = guard
-            .as_mut()
-            .ok_or_else(|| "MLS engine not initialized".to_string())?;
-        engine.set_signed_account_identity_proof(&signed)?;
-        if engine.has_any_pending_commit() {
-            SNAPSHOT_DIRTY.store(true, Ordering::SeqCst);
-            None
-        } else {
-            Some(export_engine_snapshot_locked(engine)?)
-        }
+    let mutation = match call_marmot_engine(MarmotWorkerRequest::SetSignedAccountIdentityProof {
+        signed_event: signed,
+    })
+    .await?
+    {
+        MarmotWorkerResponse::Mutation(m) => m,
+        _ => return Err("Unexpected response from Marmot SetSignedAccountIdentityProof".to_string()),
     };
-    if let Some((save_gen, key, snapshot)) = state_snap {
-        persist_engine_snapshot_now(save_gen, key, snapshot).await?;
+    if mutation.snapshot_deferred_pending_commit {
+        SNAPSHOT_DIRTY.store(true, Ordering::SeqCst);
+    }
+    if let Some(snapshot) = mutation.snapshot {
+        let (save_gen, key, snap) = mint_snapshot_save(&mutation.identity_pubkey_hex, snapshot);
+        persist_engine_snapshot_now(save_gen, key, snap).await?;
     }
     drop(_snap_read);
     Ok(())
@@ -760,35 +737,34 @@ pub async fn publish_key_package() -> Result<String, String> {
     // Stage the new KeyPackage WITHOUT retiring the previously active KP yet.
     // If signing or enqueue fails, we discard the orphaned KeyPackageBundle so
     // the previously active KP stays intact and no unreferenced private keys leak.
-    let (builder, kp_ref_hex, pubkey_hex) = {
-        let guard = engine_lock()
-            .lock()
-            .map_err(|_| "MLS engine lock poisoned".to_string())?;
-        let engine = guard
-            .as_ref()
-            .ok_or_else(|| "MLS engine not initialized".to_string())?;
-        let (builder, kp_ref_hex) = engine.stage_key_package_event(now)?;
-        (builder, kp_ref_hex, engine.identity_pubkey_hex().to_string())
+    let staged = match call_marmot_engine(MarmotWorkerRequest::StageKeyPackageEvent {
+        now_secs: now,
+    })
+    .await?
+    {
+        MarmotWorkerResponse::StagedKeyPackage(s) => s,
+        _ => return Err("Unexpected response from Marmot StageKeyPackageEvent".to_string()),
     };
+    let kp_ref_hex = staged.kp_ref_hex.clone();
+    let pubkey_hex = staged.identity_pubkey_hex.clone();
+    let builder = staged.into_event_builder()?;
     drop(_snap_read);
 
     let signed_event = match publish_queue::signing::sign_event_builder(builder).await {
         Ok(ev) => ev,
         Err(e) => {
-            if let Ok(mut guard) = engine_lock().lock()
-                && let Some(engine) = guard.as_mut()
-            {
-                engine.discard_staged_key_package(&kp_ref_hex);
-            }
+            let _ = call_marmot_engine(MarmotWorkerRequest::DiscardStagedKeyPackage {
+                kp_ref_hex,
+            })
+            .await;
             return Err(e);
         }
     };
     if !auth_store::session_current(session_gen) {
-        if let Ok(mut guard) = engine_lock().lock()
-            && let Some(engine) = guard.as_mut()
-        {
-            engine.discard_staged_key_package(&kp_ref_hex);
-        }
+        let _ = call_marmot_engine(MarmotWorkerRequest::DiscardStagedKeyPackage {
+            kp_ref_hex,
+        })
+        .await;
         return Err("Account session changed".to_string());
     }
     if let Err(e) = publish_queue::enqueue_targeted(
@@ -799,11 +775,10 @@ pub async fn publish_key_package() -> Result<String, String> {
     )
     .await
     {
-        if let Ok(mut guard) = engine_lock().lock()
-            && let Some(engine) = guard.as_mut()
-        {
-            engine.discard_staged_key_package(&kp_ref_hex);
-        }
+        let _ = call_marmot_engine(MarmotWorkerRequest::DiscardStagedKeyPackage {
+            kp_ref_hex,
+        })
+        .await;
         return Err(e);
     }
 
@@ -812,23 +787,21 @@ pub async fn publish_key_package() -> Result<String, String> {
     if !auth_store::session_current(session_gen) {
         return Err("Account session changed".to_string());
     }
-    let state_pair = {
-        let mut guard = engine_lock()
-            .lock()
-            .map_err(|_| "MLS engine lock poisoned".to_string())?;
-        let engine = guard
-            .as_mut()
-            .ok_or_else(|| "MLS engine not initialized".to_string())?;
-        engine.commit_key_package_rotation(kp_ref_hex.clone(), now);
-        if engine.has_any_pending_commit() {
-            SNAPSHOT_DIRTY.store(true, Ordering::SeqCst);
-            None
-        } else {
-            Some(export_engine_snapshot_locked(engine)?)
-        }
+    let mutation = match call_marmot_engine(MarmotWorkerRequest::CommitKeyPackageRotation {
+        kp_ref_hex: kp_ref_hex.clone(),
+        now_secs: now,
+    })
+    .await?
+    {
+        MarmotWorkerResponse::Mutation(m) => m,
+        _ => return Err("Unexpected response from Marmot CommitKeyPackageRotation".to_string()),
     };
-    if let Some((save_gen, key, snapshot)) = state_pair {
-        persist_engine_snapshot_now(save_gen, key, snapshot).await?;
+    if mutation.snapshot_deferred_pending_commit {
+        SNAPSHOT_DIRTY.store(true, Ordering::SeqCst);
+    }
+    if let Some(snapshot) = mutation.snapshot {
+        let (save_gen, key, snap) = mint_snapshot_save(&mutation.identity_pubkey_hex, snapshot);
+        persist_engine_snapshot_now(save_gen, key, snap).await?;
     }
     drop(_snap_read);
 
@@ -848,28 +821,27 @@ pub async fn create_group(name: String, description: String) -> Result<MarmotGro
     let relays = fallback_group_relays();
 
     let _snap_read = engine_snapshot_lock().read().await;
-    let (summary, state_snap) = {
-        let mut guard = engine_lock()
-            .lock()
-            .map_err(|_| "MLS engine lock poisoned".to_string())?;
-        let engine = guard
-            .as_mut()
-            .ok_or_else(|| "MLS engine not initialized".to_string())?;
-        let summary = engine.create_group(trimmed, description.trim().to_string(), relays, Vec::new())?;
-        let state_snap = if engine.has_any_pending_commit() {
-            SNAPSHOT_DIRTY.store(true, Ordering::SeqCst);
-            None
-        } else {
-            Some(export_engine_snapshot_locked(engine)?)
-        };
-        refresh_group_signal_locked(engine);
-        (summary, state_snap)
+    let res = match call_marmot_engine(MarmotWorkerRequest::CreateGroup {
+        name: trimmed,
+        description: description.trim().to_string(),
+        relays,
+        extra_admins: Vec::new(),
+    })
+    .await?
+    {
+        MarmotWorkerResponse::GroupMutation(r) => r,
+        _ => return Err("Unexpected response from Marmot CreateGroup".to_string()),
     };
-    if let Some((save_gen, key, snapshot)) = state_snap {
-        persist_engine_snapshot_now(save_gen, key, snapshot).await?;
+    if res.snapshot_deferred_pending_commit {
+        SNAPSHOT_DIRTY.store(true, Ordering::SeqCst);
+    }
+    refresh_group_signal(res.groups);
+    if let Some(snapshot) = res.snapshot {
+        let (save_gen, key, snap) = mint_snapshot_save(&res.identity_pubkey_hex, snapshot);
+        persist_engine_snapshot_now(save_gen, key, snap).await?;
     }
     drop(_snap_read);
-    Ok(summary)
+    Ok(res.summary)
 }
 
 /// Resolve candidate relays where `peer_pk` publishes kind-`30443` KeyPackages:
@@ -1034,37 +1006,22 @@ pub async fn invite_member(mls_group_id_hex: &str, peer_input: &str) -> Result<S
     if !auth_store::session_current(session_gen) {
         return Err("Account session changed during MLS invite".to_string());
     }
-    let (bundle, commit_relays) = {
-        let mut guard = engine_lock()
-            .lock()
-            .map_err(|_| "MLS engine lock poisoned".to_string())?;
-        let engine = guard
-            .as_mut()
-            .ok_or_else(|| "MLS engine not initialized".to_string())?;
-        let mut group_relays = engine
-            .group_summary(mls_group_id_hex)
-            .map(|g| g.relays)
-            .unwrap_or_default();
-        if group_relays.is_empty() {
-            group_relays = fallback_group_relays();
-        }
-        let mut last_err = String::from("No compatible peer KeyPackage found");
-        let mut staged = None;
-        for candidate in &kp_events {
-            match engine.stage_add_member(mls_group_id_hex, candidate, now) {
-                Ok(b) => {
-                    staged = Some(b);
-                    break;
-                }
-                Err(e) => {
-                    log::debug!("Skipping peer KeyPackage {}: {e}", candidate.id);
-                    last_err = e;
-                }
-            }
-        }
-        let bundle = staged.ok_or(last_err)?;
-        (bundle, group_relays)
+    let (bundle, mut commit_relays) = match call_marmot_engine(MarmotWorkerRequest::StageAddMember {
+        mls_group_id_hex: mls_group_id_hex.to_string(),
+        candidates: kp_events,
+        now_secs: now,
+    })
+    .await?
+    {
+        MarmotWorkerResponse::StagedAddMember {
+            bundle,
+            group_relays,
+        } => (bundle, group_relays),
+        _ => return Err("Unexpected response from Marmot StageAddMember".to_string()),
     };
+    if commit_relays.is_empty() {
+        commit_relays = fallback_group_relays();
+    }
     let mut pending_guard = PendingCommitCleanupGuard::arm(mls_group_id_hex);
 
     // 4. Publish kind-445 Commit to group relays and confirm >=1 relay OK BEFORE merging.
@@ -1077,21 +1034,16 @@ pub async fn invite_member(mls_group_id_hex: &str, peer_input: &str) -> Result<S
     let commit_accepted = publish_res.as_ref().is_ok_and(|r| r.is_success());
     if !commit_accepted {
         pending_guard.disarm();
-        let dirty_snapshot = {
-            if let Ok(mut guard) = engine_lock().lock()
-                && let Some(engine) = guard.as_mut()
-            {
-                let _ = engine.abort_pending_commit(mls_group_id_hex);
-                if SNAPSHOT_DIRTY.swap(false, Ordering::SeqCst) && !engine.has_any_pending_commit() {
-                    export_engine_snapshot_locked(engine).ok()
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        };
-        if let Some((save_gen, k, s)) = dirty_snapshot {
+        let export_if_clean = SNAPSHOT_DIRTY.swap(false, Ordering::SeqCst);
+        if let Ok(MarmotWorkerResponse::Mutation(m)) =
+            call_marmot_engine(MarmotWorkerRequest::AbortPendingCommit {
+                mls_group_id_hex: mls_group_id_hex.to_string(),
+                export_if_clean,
+            })
+            .await
+            && let Some(snap) = m.snapshot
+        {
+            let (save_gen, k, s) = mint_snapshot_save(&m.identity_pubkey_hex, snap);
             let _ = persist_engine_snapshot_now(save_gen, k, s).await;
         }
         let detail = match publish_res {
@@ -1108,21 +1060,21 @@ pub async fn invite_member(mls_group_id_hex: &str, peer_input: &str) -> Result<S
     if let Ok(mut seen) = seen_events_lock().lock() {
         seen.insert(commit_id_hex);
     }
-    let state_pair = {
-        let mut guard = engine_lock()
-            .lock()
-            .map_err(|_| "MLS engine lock poisoned".to_string())?;
-        let engine = guard
-            .as_mut()
-            .ok_or_else(|| "MLS engine not initialized".to_string())?;
-        engine.commit_pending(mls_group_id_hex)?;
-        pending_guard.disarm();
-        SNAPSHOT_DIRTY.store(false, Ordering::SeqCst);
-        let pair = export_engine_snapshot_locked(engine)?;
-        refresh_group_signal_locked(engine);
-        pair
+    let commit_res = match call_marmot_engine(MarmotWorkerRequest::CommitPending {
+        mls_group_id_hex: mls_group_id_hex.to_string(),
+    })
+    .await?
+    {
+        MarmotWorkerResponse::GroupMutation(r) => r,
+        _ => return Err("Unexpected response from Marmot CommitPending".to_string()),
     };
-    persist_engine_snapshot_now(state_pair.0, state_pair.1, state_pair.2).await?;
+    pending_guard.disarm();
+    SNAPSHOT_DIRTY.store(false, Ordering::SeqCst);
+    refresh_group_signal(commit_res.groups);
+    if let Some(snapshot) = commit_res.snapshot {
+        let (save_gen, key, snap) = mint_snapshot_save(&commit_res.identity_pubkey_hex, snapshot);
+        persist_engine_snapshot_now(save_gen, key, snap).await?;
+    }
     // Release commit & snapshot locks BEFORE awaiting external signer `gift_wrap`.
     drop(_snap_write);
     drop(_commit_guard);
@@ -1221,11 +1173,13 @@ async fn send_app_event_at_epoch(
     // Enforce MDK post-reorg mandatory SelfUpdate (`require_replay_rotation`)
     // before encrypting further application messages so sender ratchets can
     // never be reused after restoring or crossing an OwnCommit checkpoint.
-    let needs_rotation = engine_lock()
-        .lock()
-        .ok()
-        .and_then(|g| g.as_ref().map(|e| e.needs_replay_rotation(mls_group_id_hex)))
-        .unwrap_or(false);
+    let needs_rotation = matches!(
+        call_marmot_engine(MarmotWorkerRequest::NeedsReplayRotation {
+            mls_group_id_hex: mls_group_id_hex.to_string(),
+        })
+        .await,
+        Ok(MarmotWorkerResponse::Bool { value: true })
+    );
     if needs_rotation {
         if expected_epoch.is_some() {
             return Err(
@@ -1247,36 +1201,31 @@ async fn send_app_event_at_epoch(
     }
     let now = timestamp::now_secs();
 
-    let (outer_event, local_msg, group_relays, state_pair) = {
-        let mut guard = engine_lock()
-            .lock()
-            .map_err(|_| "MLS engine lock poisoned".to_string())?;
-        let engine = guard
-            .as_mut()
-            .ok_or_else(|| "MLS engine not initialized".to_string())?;
-        let mut group_relays = engine
-            .group_summary(mls_group_id_hex)
-            .map(|g| g.relays)
-            .unwrap_or_default();
-        if group_relays.is_empty() {
-            group_relays = fallback_group_relays();
-        }
-        let (outer_event, local_msg) = engine.encrypt_group_app_event_at_epoch(
-            mls_group_id_hex,
-            inner_kind,
-            content,
-            tags,
-            now,
-            expected_epoch,
-        )?;
-        let state_pair = if engine.has_any_pending_commit() {
-            SNAPSHOT_DIRTY.store(true, Ordering::SeqCst);
-            None
-        } else {
-            Some(export_engine_snapshot_locked(engine)?)
-        };
-        (outer_event, local_msg, group_relays, state_pair)
+    let enc = match call_marmot_engine(MarmotWorkerRequest::EncryptGroupAppEventAtEpoch {
+        mls_group_id_hex: mls_group_id_hex.to_string(),
+        inner_kind,
+        content: content.to_string(),
+        tags,
+        now_secs: now,
+        expected_epoch,
+    })
+    .await?
+    {
+        MarmotWorkerResponse::EncryptedApp(e) => e,
+        _ => return Err("Unexpected response from Marmot EncryptGroupAppEventAtEpoch".to_string()),
     };
+    let mut group_relays = enc.group_relays;
+    if group_relays.is_empty() {
+        group_relays = fallback_group_relays();
+    }
+    if enc.snapshot_deferred_pending_commit {
+        SNAPSHOT_DIRTY.store(true, Ordering::SeqCst);
+    }
+    let state_pair = enc
+        .snapshot
+        .map(|snap| mint_snapshot_save(&enc.identity_pubkey_hex, snap));
+    let outer_event = enc.outer_event;
+    let local_msg = enc.local_msg;
 
     if let Ok(mut seen) = seen_events_lock().lock() {
         seen.insert(outer_event.id.to_hex());
@@ -1312,7 +1261,7 @@ pub async fn send_message(
     }
     send_app_event(
         mls_group_id_hex,
-        nostrblue_marmot::marmot::KIND_INNER_CHAT_RUMOR,
+        KIND_INNER_CHAT_RUMOR,
         trimmed,
         Vec::new(),
     )
@@ -1331,8 +1280,7 @@ pub async fn send_group_media(
     mime_type: String,
     caption: String,
 ) -> Result<DecryptedMarmotMessage, String> {
-    use nostrblue_marmot::marmot::GroupLifecycle;
-    use nostrblue_marmot::marmot_media::{
+    use nostrblue_protocol::marmot_media::{
         encrypt_marmot_media_v2, MarmotMediaAttachment, BLOSSOM_LOCATOR_KIND_V1,
     };
 
@@ -1354,18 +1302,24 @@ pub async fn send_group_media(
     let (dim, _blurhash_omitted, thumbhash) =
         crate::stores::blossom_store::extract_image_placeholder_meta(&cleaned, &clean_mime).await;
 
-    let (upload_epoch, media_secret) = {
-        let guard = engine_lock()
-            .lock()
-            .map_err(|_| "MLS engine lock poisoned".to_string())?;
-        let engine = guard
-            .as_ref()
-            .ok_or_else(|| "MLS engine not initialized".to_string())?;
-        let summary = engine.group_summary(mls_group_id_hex)?;
-        if summary.lifecycle == GroupLifecycle::Disbanded {
-            return Err("Cannot send attachments to a disbanded MLS group".to_string());
+    let (upload_epoch, media_secret) = match call_marmot_engine(
+        MarmotWorkerRequest::ExportMediaSecret {
+            mls_group_id_hex: mls_group_id_hex.to_string(),
+        },
+    )
+    .await?
+    {
+        MarmotWorkerResponse::MediaSecret { epoch, secret_hex } => {
+            let mut key = zeroize::Zeroizing::new([0u8; 32]);
+            let decoded = hex::decode(&secret_hex)
+                .map_err(|e| format!("Invalid MLS media secret hex: {e}"))?;
+            if decoded.len() != 32 {
+                return Err("Invalid MLS media secret length".to_string());
+            }
+            key.copy_from_slice(&decoded);
+            (epoch, key)
         }
-        engine.export_media_secret(mls_group_id_hex)?
+        _ => return Err("Unexpected response from Marmot ExportMediaSecret".to_string()),
     };
 
     let encrypted = encrypt_marmot_media_v2(&media_secret, &cleaned, &clean_mime, &clean_name)?;
@@ -1404,20 +1358,33 @@ pub async fn send_group_media(
 /// safe `data:<mime>;base64,...` URI.
 pub async fn fetch_and_decrypt_group_media(
     mls_group_id_hex: &str,
-    attachment: &nostrblue_marmot::marmot_media::MarmotMediaAttachment,
+    attachment: &nostrblue_protocol::marmot_media::MarmotMediaAttachment,
 ) -> Result<String, String> {
     use base64::engine::general_purpose::STANDARD as BASE64_STD;
     use base64::Engine;
 
     ensure_initialized_async().await?;
-    let candidates = {
-        let guard = engine_lock()
-            .lock()
-            .map_err(|_| "MLS engine lock poisoned".to_string())?;
-        let engine = guard
-            .as_ref()
-            .ok_or_else(|| "MLS engine not initialized".to_string())?;
-        engine.candidate_media_secrets(mls_group_id_hex)?
+    let candidates: Vec<(u64, zeroize::Zeroizing<[u8; 32]>)> = match call_marmot_engine(
+        MarmotWorkerRequest::CandidateMediaSecrets {
+            mls_group_id_hex: mls_group_id_hex.to_string(),
+        },
+    )
+    .await?
+    {
+        MarmotWorkerResponse::CandidateMediaSecrets { secrets } => {
+            let mut out = Vec::with_capacity(secrets.len());
+            for (ep, secret_hex) in secrets {
+                let decoded = hex::decode(&secret_hex)
+                    .map_err(|e| format!("Invalid MLS media secret hex: {e}"))?;
+                if decoded.len() == 32 {
+                    let mut key = zeroize::Zeroizing::new([0u8; 32]);
+                    key.copy_from_slice(&decoded);
+                    out.push((ep, key));
+                }
+            }
+            out
+        }
+        _ => return Err("Unexpected response from Marmot CandidateMediaSecrets".to_string()),
     };
 
     let urls = attachment.blossom_urls();
@@ -1444,7 +1411,7 @@ pub async fn fetch_and_decrypt_group_media(
         }
     }
     let ciphertext = ciphertext.ok_or(last_err)?;
-    let plaintext = nostrblue_marmot::marmot_media::decrypt_marmot_media(
+    let plaintext = nostrblue_protocol::marmot_media::decrypt_marmot_media(
         &candidates,
         &ciphertext,
         attachment,
@@ -1507,21 +1474,16 @@ async fn publish_and_commit_staged(
     let accepted = res.as_ref().is_ok_and(|r| r.is_success());
     if !accepted {
         pending_guard.disarm();
-        let dirty_snapshot = {
-            if let Ok(mut guard) = engine_lock().lock()
-                && let Some(engine) = guard.as_mut()
-            {
-                let _ = engine.abort_pending_commit(mls_group_id_hex);
-                if SNAPSHOT_DIRTY.swap(false, Ordering::SeqCst) && !engine.has_any_pending_commit() {
-                    export_engine_snapshot_locked(engine).ok()
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        };
-        if let Some((save_gen, k, s)) = dirty_snapshot {
+        let export_if_clean = SNAPSHOT_DIRTY.swap(false, Ordering::SeqCst);
+        if let Ok(MarmotWorkerResponse::Mutation(m)) =
+            call_marmot_engine(MarmotWorkerRequest::AbortPendingCommit {
+                mls_group_id_hex: mls_group_id_hex.to_string(),
+                export_if_clean,
+            })
+            .await
+            && let Some(snap) = m.snapshot
+        {
+            let (save_gen, k, s) = mint_snapshot_save(&m.identity_pubkey_hex, snap);
             let _ = persist_engine_snapshot_now(save_gen, k, s).await;
         }
         let detail = match res {
@@ -1537,22 +1499,22 @@ async fn publish_and_commit_staged(
     if let Ok(mut seen) = seen_events_lock().lock() {
         seen.insert(commit_id);
     }
-    let (summary, state_pair) = {
-        let mut guard = engine_lock()
-            .lock()
-            .map_err(|_| "MLS engine lock poisoned".to_string())?;
-        let engine = guard
-            .as_mut()
-            .ok_or_else(|| "MLS engine not initialized".to_string())?;
-        let summary = engine.commit_pending(mls_group_id_hex)?;
-        pending_guard.disarm();
-        SNAPSHOT_DIRTY.store(false, Ordering::SeqCst);
-        let state_pair = export_engine_snapshot_locked(engine)?;
-        refresh_group_signal_locked(engine);
-        (summary, state_pair)
+    let commit_res = match call_marmot_engine(MarmotWorkerRequest::CommitPending {
+        mls_group_id_hex: mls_group_id_hex.to_string(),
+    })
+    .await?
+    {
+        MarmotWorkerResponse::GroupMutation(r) => r,
+        _ => return Err("Unexpected response from Marmot CommitPending".to_string()),
     };
-    persist_engine_snapshot_now(state_pair.0, state_pair.1, state_pair.2).await?;
-    Ok(summary)
+    pending_guard.disarm();
+    SNAPSHOT_DIRTY.store(false, Ordering::SeqCst);
+    refresh_group_signal(commit_res.groups);
+    if let Some(snapshot) = commit_res.snapshot {
+        let (save_gen, key, snap) = mint_snapshot_save(&commit_res.identity_pubkey_hex, snapshot);
+        persist_engine_snapshot_now(save_gen, key, snap).await?;
+    }
+    Ok(commit_res.summary)
 }
 
 /// Auto-commit any authorized queued pending proposals (non-self non-admin
@@ -1567,14 +1529,13 @@ async fn flush_committable_proposals_for_group_locked(
     if !auth_store::session_current(session_gen) {
         return Ok(false);
     }
-    let has_committable = engine_lock()
-        .lock()
-        .ok()
-        .and_then(|g| {
-            g.as_ref()
-                .map(|e| e.has_committable_pending_proposals(mls_group_id_hex))
+    let has_committable = matches!(
+        call_marmot_engine(MarmotWorkerRequest::HasCommittablePendingProposals {
+            mls_group_id_hex: mls_group_id_hex.to_string(),
         })
-        .unwrap_or(false);
+        .await,
+        Ok(MarmotWorkerResponse::Bool { value: true })
+    );
     if !has_committable {
         return Ok(false);
     }
@@ -1584,28 +1545,29 @@ async fn flush_committable_proposals_for_group_locked(
         return Ok(false);
     }
     let now = timestamp::now_secs();
-    let staged = {
-        let mut guard = engine_lock()
-            .lock()
-            .map_err(|_| "MLS engine lock poisoned".to_string())?;
-        let Some(engine) = guard.as_mut() else {
-            return Ok(false);
-        };
-        let mut group_relays = engine
-            .group_summary(mls_group_id_hex)
-            .map(|g| g.relays)
-            .unwrap_or_default();
-        if group_relays.is_empty() {
-            group_relays = fallback_group_relays();
-        }
-        engine
-            .stage_commit_pending_proposals(mls_group_id_hex, now)?
-            .map(|(commit_event, _)| (commit_event, group_relays))
+    let staged = match call_marmot_engine(MarmotWorkerRequest::StageCommitPendingProposals {
+        mls_group_id_hex: mls_group_id_hex.to_string(),
+        now_secs: now,
+    })
+    .await?
+    {
+        MarmotWorkerResponse::StagedCommitOpt { staged } => staged,
+        _ => return Err("Unexpected response from Marmot StageCommitPendingProposals".to_string()),
     };
-    let Some((commit_event, group_relays)) = staged else {
+    let Some(staged) = staged else {
         return Ok(false);
     };
-    publish_and_commit_staged(mls_group_id_hex, commit_event, group_relays, session_gen).await?;
+    let mut group_relays = staged.group_relays;
+    if group_relays.is_empty() {
+        group_relays = fallback_group_relays();
+    }
+    publish_and_commit_staged(
+        mls_group_id_hex,
+        staged.commit_event,
+        group_relays,
+        session_gen,
+    )
+    .await?;
     Ok(true)
 }
 
@@ -1619,26 +1581,22 @@ async fn rotate_group_keys_with_lock(
         return Err("Account session changed".to_string());
     }
     let now = timestamp::now_secs();
-    let (commit_event, group_relays) = {
-        let mut guard = engine_lock()
-            .lock()
-            .map_err(|_| "MLS engine lock poisoned".to_string())?;
-        let engine = guard
-            .as_mut()
-            .ok_or_else(|| "MLS engine not initialized".to_string())?;
-        let mut group_relays = engine
-            .group_summary(mls_group_id_hex)
-            .map(|g| g.relays)
-            .unwrap_or_default();
-        if group_relays.is_empty() {
-            group_relays = fallback_group_relays();
-        }
-        let (commit_event, _target_epoch) = engine.stage_self_update(mls_group_id_hex, now)?;
-        (commit_event, group_relays)
+    let staged = match call_marmot_engine(MarmotWorkerRequest::StageSelfUpdate {
+        mls_group_id_hex: mls_group_id_hex.to_string(),
+        now_secs: now,
+    })
+    .await?
+    {
+        MarmotWorkerResponse::StagedCommit(s) => s,
+        _ => return Err("Unexpected response from Marmot StageSelfUpdate".to_string()),
     };
+    let mut group_relays = staged.group_relays;
+    if group_relays.is_empty() {
+        group_relays = fallback_group_relays();
+    }
 
     let summary =
-        publish_and_commit_staged(mls_group_id_hex, commit_event, group_relays, session_gen)
+        publish_and_commit_staged(mls_group_id_hex, staged.commit_event, group_relays, session_gen)
             .await?;
     Ok(summary.epoch)
 }
@@ -1666,25 +1624,27 @@ pub async fn remove_member(
         return Err("Account session changed".to_string());
     }
     let now = timestamp::now_secs();
-    let (commit_event, group_relays) = {
-        let mut guard = engine_lock()
-            .lock()
-            .map_err(|_| "MLS engine lock poisoned".to_string())?;
-        let engine = guard
-            .as_mut()
-            .ok_or_else(|| "MLS engine not initialized".to_string())?;
-        let mut group_relays = engine
-            .group_summary(mls_group_id_hex)
-            .map(|g| g.relays)
-            .unwrap_or_default();
-        if group_relays.is_empty() {
-            group_relays = fallback_group_relays();
-        }
-        let (commit_event, _) =
-            engine.stage_remove_member(mls_group_id_hex, target_pubkey_hex, now)?;
-        (commit_event, group_relays)
+    let staged = match call_marmot_engine(MarmotWorkerRequest::StageRemoveMember {
+        mls_group_id_hex: mls_group_id_hex.to_string(),
+        target_pubkey_hex: target_pubkey_hex.to_string(),
+        now_secs: now,
+    })
+    .await?
+    {
+        MarmotWorkerResponse::StagedCommit(s) => s,
+        _ => return Err("Unexpected response from Marmot StageRemoveMember".to_string()),
     };
-    publish_and_commit_staged(mls_group_id_hex, commit_event, group_relays, session_gen).await
+    let mut group_relays = staged.group_relays;
+    if group_relays.is_empty() {
+        group_relays = fallback_group_relays();
+    }
+    publish_and_commit_staged(
+        mls_group_id_hex,
+        staged.commit_event,
+        group_relays,
+        session_gen,
+    )
+    .await
 }
 
 /// Update group metadata (name, description, relays, admins, or irreversible
@@ -1706,32 +1666,31 @@ pub async fn update_group_metadata(
         return Err("Account session changed".to_string());
     }
     let now = timestamp::now_secs();
-    let (commit_event, group_relays) = {
-        let mut guard = engine_lock()
-            .lock()
-            .map_err(|_| "MLS engine lock poisoned".to_string())?;
-        let engine = guard
-            .as_mut()
-            .ok_or_else(|| "MLS engine not initialized".to_string())?;
-        let mut group_relays = engine
-            .group_summary(mls_group_id_hex)
-            .map(|g| g.relays)
-            .unwrap_or_default();
-        if group_relays.is_empty() {
-            group_relays = fallback_group_relays();
-        }
-        let (commit_event, _) = engine.stage_update_group_metadata(
-            mls_group_id_hex,
-            name,
-            description,
-            relays,
-            admin_pubkeys,
-            disband,
-            now,
-        )?;
-        (commit_event, group_relays)
+    let staged = match call_marmot_engine(MarmotWorkerRequest::StageUpdateGroupMetadata {
+        mls_group_id_hex: mls_group_id_hex.to_string(),
+        name,
+        description,
+        relays,
+        admin_pubkeys,
+        disband,
+        now_secs: now,
+    })
+    .await?
+    {
+        MarmotWorkerResponse::StagedCommit(s) => s,
+        _ => return Err("Unexpected response from Marmot StageUpdateGroupMetadata".to_string()),
     };
-    publish_and_commit_staged(mls_group_id_hex, commit_event, group_relays, session_gen).await
+    let mut group_relays = staged.group_relays;
+    if group_relays.is_empty() {
+        group_relays = fallback_group_relays();
+    }
+    publish_and_commit_staged(
+        mls_group_id_hex,
+        staged.commit_event,
+        group_relays,
+        session_gen,
+    )
+    .await
 }
 
 /// Leave a Marmot MLS group via `SelfRemove` proposal (`kind 445`) and wipe
@@ -1745,24 +1704,24 @@ pub async fn leave_group(mls_group_id_hex: &str) -> Result<(), String> {
         return Err("Account session changed".to_string());
     }
     let now = timestamp::now_secs();
-    let (self_remove_event, group_relays) = {
+    let (self_remove_event, mut group_relays) = {
         let _snap_read = engine_snapshot_lock().read().await;
-        let mut guard = engine_lock()
-            .lock()
-            .map_err(|_| "MLS engine lock poisoned".to_string())?;
-        let engine = guard
-            .as_mut()
-            .ok_or_else(|| "MLS engine not initialized".to_string())?;
-        let mut group_relays = engine
-            .group_summary(mls_group_id_hex)
-            .map(|g| g.relays)
-            .unwrap_or_default();
-        if group_relays.is_empty() {
-            group_relays = fallback_group_relays();
+        match call_marmot_engine(MarmotWorkerRequest::CreateSelfRemove {
+            mls_group_id_hex: mls_group_id_hex.to_string(),
+            now_secs: now,
+        })
+        .await?
+        {
+            MarmotWorkerResponse::SelfRemove {
+                event,
+                group_relays,
+            } => (event, group_relays),
+            _ => return Err("Unexpected response from Marmot CreateSelfRemove".to_string()),
         }
-        let ev = engine.create_self_remove(mls_group_id_hex, now)?;
-        (ev, group_relays)
     };
+    if group_relays.is_empty() {
+        group_relays = fallback_group_relays();
+    }
 
     let _ = publish_queue::enqueue_targeted(
         self_remove_event,
@@ -1799,23 +1758,25 @@ async fn reset_group_local_state_locked(
     if !auth_store::session_current(session_gen) {
         return Ok(());
     }
-    let state_pair = {
-        let mut guard = engine_lock()
-            .lock()
-            .map_err(|_| "MLS engine lock poisoned".to_string())?;
-        let engine = guard
-            .as_mut()
-            .ok_or_else(|| "MLS engine not initialized".to_string())?;
-        engine.forget_local_group(mls_group_id_hex);
-        let pair = export_engine_snapshot_locked(engine)?;
-        refresh_group_signal_locked(engine);
-        pair
+    let mutation = match call_marmot_engine(MarmotWorkerRequest::ForgetLocalGroup {
+        mls_group_id_hex: mls_group_id_hex.to_string(),
+    })
+    .await?
+    {
+        MarmotWorkerResponse::Mutation(m) => m,
+        _ => return Err("Unexpected response from Marmot ForgetLocalGroup".to_string()),
     };
+    if let Some(groups) = mutation.groups {
+        refresh_group_signal(groups);
+    }
     MARMOT_MESSAGES.resolve().remove_entry(mls_group_id_hex);
     if ACTIVE_MLS_GROUP.peek().as_deref() == Some(mls_group_id_hex) {
         *ACTIVE_MLS_GROUP.write() = None;
     }
-    persist_engine_snapshot_now(state_pair.0, state_pair.1, state_pair.2).await?;
+    if let Some(snapshot) = mutation.snapshot {
+        let (save_gen, key, snap) = mint_snapshot_save(&mutation.identity_pubkey_hex, snapshot);
+        persist_engine_snapshot_now(save_gen, key, snap).await?;
+    }
     persist_messages_now().await;
     Ok(())
 }
@@ -1829,19 +1790,26 @@ pub fn dismiss_welcome(wrap_event_id: &str) {
     if let Ok(mut seen) = seen_events_lock().lock() {
         seen.insert(wrap_event_id.to_string());
     }
-    let to_persist = engine_lock().lock().ok().and_then(|mut guard| {
-        let engine = guard.as_mut()?;
-        engine.mark_welcome_handled(wrap_event_id.to_string());
-        if !engine.has_any_pending_commit() {
-            export_engine_snapshot_locked(engine).ok()
-        } else {
-            SNAPSHOT_DIRTY.store(true, Ordering::SeqCst);
-            None
+    if let Ok(mut handled) = handled_welcomes_lock().lock() {
+        handled.insert(wrap_event_id.to_string());
+    }
+    let wrap_id = wrap_event_id.to_string();
+    crate::platform::spawn::spawn_forever_catch_unwind("marmot_dismiss_welcome", async move {
+        if let Ok(MarmotWorkerResponse::Mutation(m)) =
+            call_marmot_engine(MarmotWorkerRequest::MarkWelcomeHandled {
+                wrap_event_id: wrap_id,
+            })
+            .await
+        {
+            if m.snapshot_deferred_pending_commit {
+                SNAPSHOT_DIRTY.store(true, Ordering::SeqCst);
+            }
+            if let Some(snap) = m.snapshot {
+                let (save_gen, key, s) = mint_snapshot_save(&m.identity_pubkey_hex, snap);
+                spawn_persist_engine_snapshot(save_gen, key, s);
+            }
         }
     });
-    if let Some((save_gen, key, snapshot)) = to_persist {
-        spawn_persist_engine_snapshot(save_gen, key, snapshot);
-    }
 }
 
 /// Accept a pending kind-`444` Welcome invite, join the MLS group, and sync its
@@ -1863,20 +1831,24 @@ pub async fn accept_welcome(wrap_event_id: &str) -> Result<MarmotGroupSummary, S
     if !auth_store::session_current(session_gen) {
         return Err("Account session changed".to_string());
     }
-    let (summary, state_pair) = {
-        let mut guard = engine_lock()
-            .lock()
-            .map_err(|_| "MLS engine lock poisoned".to_string())?;
-        let engine = guard
-            .as_mut()
-            .ok_or_else(|| "MLS engine not initialized".to_string())?;
-        let summary = engine.join_from_welcome(&pending.rumor)?;
-        engine.mark_welcome_handled(wrap_event_id.to_string());
-        let pair = export_engine_snapshot_locked(engine)?;
-        refresh_group_signal_locked(engine);
-        (summary, pair)
+    let join_res = match call_marmot_engine(MarmotWorkerRequest::JoinFromWelcome {
+        rumor: pending.rumor,
+        wrap_event_id: wrap_event_id.to_string(),
+    })
+    .await?
+    {
+        MarmotWorkerResponse::GroupMutation(r) => r,
+        _ => return Err("Unexpected response from Marmot JoinFromWelcome".to_string()),
     };
-    persist_engine_snapshot_now(state_pair.0, state_pair.1, state_pair.2).await?;
+    if let Ok(mut handled) = handled_welcomes_lock().lock() {
+        handled.insert(wrap_event_id.to_string());
+    }
+    refresh_group_signal(join_res.groups);
+    if let Some(snapshot) = join_res.snapshot {
+        let (save_gen, key, snap) = mint_snapshot_save(&join_res.identity_pubkey_hex, snapshot);
+        persist_engine_snapshot_now(save_gen, key, snap).await?;
+    }
+    let summary = join_res.summary;
     drop(_snap_write);
     if !auth_store::session_current(session_gen) {
         return Err("Account session changed".to_string());
@@ -1916,7 +1888,7 @@ pub async fn accept_welcome(wrap_event_id: &str) -> Result<MarmotGroupSummary, S
         }
         let still_active = MARMOT_GROUPS.peek().iter().any(|g| {
             g.mls_group_id_hex == joined_gid
-                && g.lifecycle == nostrblue_marmot::marmot::GroupLifecycle::Active
+                && g.lifecycle == GroupLifecycle::Active
         });
         if !still_active {
             return;
@@ -1947,10 +1919,9 @@ pub fn ingest_unwrapped_welcome(
     wrap_event_id: String,
     unwrapped: &nostr::nips::nip59::UnwrappedGift,
 ) -> bool {
-    let already_handled = engine_lock()
+    let already_handled = handled_welcomes_lock()
         .lock()
-        .ok()
-        .and_then(|g| g.as_ref().map(|e| e.is_welcome_handled(&wrap_event_id)))
+        .map(|h| h.contains(&wrap_event_id))
         .unwrap_or(false);
     if already_handled {
         return false;
@@ -2106,7 +2077,7 @@ async fn process_incoming_group_events_locked(
             if !auth_store::session_current(session_gen) {
                 return total;
             }
-            process_incoming_group_events_inner(events, notify_live)
+            process_incoming_group_events_inner(events, notify_live).await
         };
         total += count;
         // Auto-commit authorized queued proposals (e.g. non-admin `SelfRemove`)
@@ -2123,7 +2094,7 @@ async fn process_incoming_group_events_locked(
     total
 }
 
-fn process_incoming_group_events_inner(
+async fn process_incoming_group_events_inner(
     mut ordered: Vec<Event>,
     notify_live: bool,
 ) -> (usize, Vec<String>) {
@@ -2139,13 +2110,6 @@ fn process_incoming_group_events_inner(
     let mut proposal_queued_groups: HashSet<String> = HashSet::new();
 
     {
-        let Ok(mut guard) = engine_lock().lock() else {
-            return (0, Vec::new());
-        };
-        let Some(engine) = guard.as_mut() else {
-            return (0, Vec::new());
-        };
-
         let mut advanced_groups: HashSet<String> = HashSet::new();
 
         for event in ordered {
@@ -2157,7 +2121,15 @@ fn process_incoming_group_events_inner(
             if already_seen {
                 continue;
             }
-            match engine.process_group_event(&event) {
+            let proc = match call_marmot_engine(MarmotWorkerRequest::ProcessGroupEvent {
+                event: event.clone(),
+            })
+            .await
+            {
+                Ok(MarmotWorkerResponse::ProcessedEvent(p)) => p,
+                _ => continue,
+            };
+            match proc.outcome {
                 Ok(MarmotProcessedEvent::ApplicationMessage(msg)) => {
                     if let Ok(mut seen) = seen_events_lock().lock() {
                         seen.insert(eid);
@@ -2189,12 +2161,9 @@ fn process_incoming_group_events_inner(
                     nostr_group_id_hex: h_tag,
                     ..
                 }) => {
-                    // Buffer ONLY outer ChaCha20-Poly1305 peel failures for joined groups
-                    // under strict per-group/global row + byte caps + TTL, dropping new
-                    // arrivals at cap rather than evicting earlier legitimate commits.
                     let now_ts = timestamp::now_secs();
                     let approx_bytes = event.content.len().saturating_add(256);
-                    if engine.has_nostr_group_id(&h_tag)
+                    if proc.is_joined_nostr_group
                         && approx_bytes <= MAX_PENDING_BYTES_PER_GROUP
                         && let Ok(mut pending_map) = pending_future_lock().lock()
                     {
@@ -2261,7 +2230,15 @@ fn process_incoming_group_events_inner(
                     }
                     let ev = entry.event;
                     let eid = ev.id.to_hex();
-                    match engine.process_group_event(&ev) {
+                    let proc = match call_marmot_engine(MarmotWorkerRequest::ProcessGroupEvent {
+                        event: ev.clone(),
+                    })
+                    .await
+                    {
+                        Ok(MarmotWorkerResponse::ProcessedEvent(p)) => p,
+                        _ => continue,
+                    };
+                    match proc.outcome {
                         Ok(MarmotProcessedEvent::ApplicationMessage(msg)) => {
                             if let Ok(mut seen) = seen_events_lock().lock() {
                                 seen.insert(eid);
@@ -2299,9 +2276,7 @@ fn process_incoming_group_events_inner(
                                 seen.insert(eid);
                             }
                         }
-                        Err(_) => {
-                            // Structural/cryptographic failure after peel: drop permanently.
-                        }
+                        Err(_) => {}
                     }
                 }
                 if !still_pending.is_empty()
@@ -2319,15 +2294,22 @@ fn process_incoming_group_events_inner(
             }
         }
 
-        if state_changed {
-            // Never persist an engine snapshot while an outbound commit is
-            // staged and waiting on relay OK; mark dirty so abort flushes.
-            if !engine.has_any_pending_commit() {
-                state_to_persist = export_engine_snapshot_locked(engine).ok();
-            } else {
+        if state_changed
+            && let Ok(MarmotWorkerResponse::Mutation(m)) =
+                call_marmot_engine(MarmotWorkerRequest::FinishIncomingBatch {
+                    state_changed: true,
+                })
+                .await
+        {
+            if m.snapshot_deferred_pending_commit {
                 SNAPSHOT_DIRTY.store(true, Ordering::SeqCst);
             }
-            refresh_group_signal_locked(engine);
+            if let Some(snap) = m.snapshot {
+                state_to_persist = Some(mint_snapshot_save(&m.identity_pubkey_hex, snap));
+            }
+            if let Some(groups) = m.groups {
+                refresh_group_signal(groups);
+            }
         }
     }
 

@@ -555,7 +555,7 @@ pub async fn send_dm_media(
     if bytes.is_empty() {
         return Err("Cannot send an empty attachment".to_string());
     }
-    if bytes.len() > nostrblue_marmot::marmot_media::MAX_ENCRYPTED_MEDIA_BYTES {
+    if bytes.len() > nostrblue_protocol::marmot_media::MAX_ENCRYPTED_MEDIA_BYTES {
         return Err("Attachment exceeds the 25 MiB limit".to_string());
     }
     let clean_mime = if mime_type.trim().is_empty() {
@@ -739,7 +739,7 @@ pub async fn fetch_and_decrypt_nip17_media(
 ) -> Result<String, String> {
     fetch_and_decrypt_nip17_media_bounded(
         attachment,
-        nostrblue_marmot::marmot_media::MAX_ENCRYPTED_MEDIA_CIPHERTEXT_BYTES,
+        nostrblue_protocol::marmot_media::MAX_ENCRYPTED_MEDIA_CIPHERTEXT_BYTES,
     )
     .await
 }

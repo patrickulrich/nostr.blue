@@ -496,7 +496,7 @@ pub(super) fn LayoutBackgroundWatchers() -> Element {
                     .map(|chunk| {
                         nostr::filter::Filter::new()
                             .kind(nostr::event::Kind::Custom(
-                                nostrblue_marmot::marmot::KIND_GROUP_MESSAGE,
+                                nostrblue_protocol::marmot_types::KIND_GROUP_MESSAGE,
                             ))
                             .custom_tags(
                                 nostr::filter::SingleLetterTag::from_char('h').expect("h is ASCII"),

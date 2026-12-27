@@ -23,6 +23,8 @@ pub mod ics_rrule;
 pub mod identicon;
 pub mod list_kinds;
 pub mod local_blob;
+pub mod marmot_media;
+pub mod marmot_types;
 pub mod private_lists;
 pub mod media;
 pub mod media_placeholder;

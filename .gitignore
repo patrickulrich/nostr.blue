@@ -78,6 +78,9 @@ crates/scruple-prover-wasm/target/
 /public/qr-worker.js
 /public/qr-sdk/
 crates/qr-wasm/target/
+/public/marmot-worker.js
+/public/marmot-sdk/
+crates/marmot-wasm/target/
 crates/spark-wasm/target/
 vendor/ndk-context/target/
 scripts/cldr-cache/
