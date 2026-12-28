@@ -7,8 +7,6 @@ use dioxus::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::stores::social::reactions_store::PreferredReaction;
-#[cfg(feature = "ai_chat")]
-use crate::stores::ui::ai_provider_store::AiProviderState;
 use crate::stores::ui::create_menu_store::CreateMenuPreferencesData;
 use crate::stores::ui::settings_store::AppSettings;
 use crate::stores::ui::sidebar_store::{
@@ -20,12 +18,11 @@ use crate::stores::user_prefs::save::{Queue, SaveQueue};
 use crate::stores::user_prefs::{BlobSlot, BoxFuture, PrefsBlob, MAIN_SLOT, SIDEBAR_SCHEMA_VERSION};
 use crate::utils::zeroize_string::ZeroizeString;
 
-/// Wire-compatible AI credentials payload. Full builds deserialize directly into
-/// `AiProviderState`; lean builds without `feature = "ai_chat"` retain the raw
-/// JSON value so cross-device preference saves never clobber AI credentials.
-#[cfg(feature = "ai_chat")]
-pub type AiCredentialsField = AiProviderState;
-#[cfg(not(feature = "ai_chat"))]
+/// Wire-compatible AI credentials payload. Stored as raw JSON in
+/// `UserPrefsBlob` and bridged to `nostrblue_ai_chat` via
+/// `nostrblue_core::lifecycle` JSON preferences adapters so `main.wasm` never
+/// statically links `nostrblue-ai-chat` while cross-device saves preserve
+/// credentials seamlessly.
 pub type AiCredentialsField = serde_json::Value;
 
 /// Wire-compatible weather preferences payload (non-GPS saved cities + unit
@@ -36,12 +33,11 @@ pub type AiCredentialsField = serde_json::Value;
 pub type WeatherPrefsField = serde_json::Value;
 
 /// Wire-compatible `/code` vertical preferences (git display name, default branch,
-/// tab size, line wrap, notification toggles). Lean builds retain raw JSON so
-/// saving `UserPrefsBlob` never clobbers preferences authored on a full build.
-#[cfg(feature = "code_hosting")]
-pub type CodePrefsField = crate::stores::content::code_store::CodePrefsData;
-#[cfg(not(feature = "code_hosting"))]
+/// tab size, line wrap, notification toggles), bridged via `lifecycle` JSON adapter.
 pub type CodePrefsField = serde_json::Value;
+
+/// Wire-compatible NIP-29 Groups preferences payload, bridged via `lifecycle` JSON adapter.
+pub type GroupsPrefsField = serde_json::Value;
 
 /// Wire-compatible Scruple wallet preferences payload. Full builds deserialize
 /// directly into `ScruplePrefsData`; builds without `feature = "scruple"` (such as
@@ -64,21 +60,14 @@ pub type SparkPrefsField = crate::stores::spark::SparkPrefsData;
 #[cfg(not(feature = "spark"))]
 pub type SparkPrefsField = serde_json::Value;
 
-/// Wire-compatible encrypted shopper checkout presets payload (preserved across builds without `marketplace`).
-#[cfg(feature = "marketplace")]
-pub type ShopperPresetsField = crate::stores::shop_store::ShopperPresetsData;
-#[cfg(not(feature = "marketplace"))]
+/// Wire-compatible encrypted shopper checkout presets payload, bridged via `lifecycle` JSON adapter.
 pub type ShopperPresetsField = serde_json::Value;
 
 /// Carries forward preference fields belonging to verticals disabled at compile
-/// time (`ai_chat` / `mostro` / `weather`) so saving `UserPrefsBlob` from a lean
-/// build never erases data authored on a full build. Cleared on logout.
+/// time (`mostro` / wallets) so saving `UserPrefsBlob` from a lean build never
+/// erases data authored on a full build. Cleared on logout.
 #[derive(Default)]
 struct PreservedDisabledFields {
-    #[cfg(not(feature = "ai_chat"))]
-    ai_credentials: Option<serde_json::Value>,
-    #[cfg(not(feature = "code_hosting"))]
-    code_prefs: Option<serde_json::Value>,
     #[cfg(not(feature = "mostro"))]
     p2p_terms_accepted: Option<u32>,
     #[cfg(not(feature = "mostro"))]
@@ -98,9 +87,6 @@ struct PreservedDisabledFields {
     spark_prefs: Option<serde_json::Value>,
     #[cfg(not(feature = "spark"))]
     spark_terms_accepted: Option<u32>,
-    /// Shopper checkout presets preserved when `feature = "marketplace"` is disabled.
-    #[cfg(not(feature = "marketplace"))]
-    shopper_presets: Option<serde_json::Value>,
     /// Sidebar items compiled out in lean / Play Store builds (e.g. `Wallet`
     /// without `cashu`, `Mostro` without `mostro`) retained so saving from a
     /// lean build never erases slots authored on a full build.
@@ -255,7 +241,7 @@ pub struct UserPrefsBlob {
 
     /// NIP-29 Groups preferences (muted groups + By-Relay vs Flat view mode).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub groups_prefs: Option<crate::stores::social::group_store::GroupsPrefsData>,
+    pub groups_prefs: Option<GroupsPrefsField>,
 
     /// Personal weekly fitness goals (encrypted via NIP-44 to self).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -487,7 +473,7 @@ impl UserPrefsBlob {
             mostro_mnemonic,
             weather: snapshot_weather_prefs(),
             code_prefs: snapshot_code_prefs(),
-            groups_prefs: crate::stores::social::group_store::snapshot_groups_prefs(),
+            groups_prefs: snapshot_groups_prefs(),
             fitness_goals: crate::stores::fitness_store::snapshot_fitness_goals(),
             blossom_prefs: crate::stores::media::blossom_store::snapshot_blossom_prefs(),
             nsite_prefs: crate::stores::nsite::snapshot_nsite_prefs(),
@@ -780,24 +766,13 @@ impl PrefsBlob for UserPrefsBlob {
         }
 
         // AI credentials — from an authoritative source only (the relay
-        // blob, a live update), and only when the blob carries some: blobs
-        // written before the snapshot read the real state hold the defaults,
-        // and applying those would log a device with working keys out of
-        // its AI providers. Not from the cached blob either: the local cache
-        // is already the instant-UI source for this field, and a cached blob
-        // older than a key the user has since changed would take it back.
-        #[cfg(feature = "ai_chat")]
-        if !matches!(source, BlobSource::Cache)
-            && crate::stores::ui::ai_provider_store::has_credentials(&self.ai_credentials)
-        {
-            crate::stores::ui::ai_provider_store::apply_credentials(self.ai_credentials.clone());
-        }
-        #[cfg(not(feature = "ai_chat"))]
+        // blob, a live update), and only when the blob carries some.
         if !matches!(source, BlobSource::Cache) && !self.ai_credentials.is_null() {
-            PRESERVED_DISABLED_FIELDS
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .ai_credentials = Some(self.ai_credentials.clone());
+            nostrblue_core::lifecycle::apply_vertical_prefs_json(
+                "ai_credentials",
+                self.ai_credentials.clone(),
+                true,
+            );
         }
 
         // Weather saved cities & unit preferences (device GPS stays local).
@@ -811,22 +786,20 @@ impl PrefsBlob for UserPrefsBlob {
 
         // Code vertical preferences.
         if let Some(ref remote_code_prefs) = self.code_prefs {
-            #[cfg(feature = "code_hosting")]
-            {
-                crate::stores::content::code_store::apply_code_prefs(remote_code_prefs.clone());
-            }
-            #[cfg(not(feature = "code_hosting"))]
-            if !matches!(source, BlobSource::Cache) {
-                PRESERVED_DISABLED_FIELDS
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .code_prefs = Some(remote_code_prefs.clone());
-            }
+            nostrblue_core::lifecycle::apply_vertical_prefs_json(
+                "code_prefs",
+                remote_code_prefs.clone(),
+                !matches!(source, BlobSource::Cache),
+            );
         }
 
         // NIP-29 Groups preferences (muted groups + By-Relay/Flat mode).
         if let Some(ref remote_groups_prefs) = self.groups_prefs {
-            crate::stores::social::group_store::apply_groups_prefs(remote_groups_prefs);
+            nostrblue_core::lifecycle::apply_vertical_prefs_json(
+                "groups_prefs",
+                remote_groups_prefs.clone(),
+                !matches!(source, BlobSource::Cache),
+            );
         }
 
         // Personal weekly fitness goals.
@@ -899,17 +872,11 @@ impl PrefsBlob for UserPrefsBlob {
         if !matches!(source, BlobSource::Cache)
             && let Some(ref remote_presets) = self.shopper_presets
         {
-            #[cfg(feature = "marketplace")]
-            {
-                crate::stores::shop_store::apply_synced_shopper_presets(remote_presets.clone());
-            }
-            #[cfg(not(feature = "marketplace"))]
-            {
-                PRESERVED_DISABLED_FIELDS
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .shopper_presets = Some(remote_presets.clone());
-            }
+            nostrblue_core::lifecycle::apply_vertical_prefs_json(
+                "shopper_presets",
+                remote_presets.clone(),
+                true,
+            );
         }
 
         log::debug!(
@@ -1011,51 +978,42 @@ pub fn init_main_prefs_from_cache() -> bool {
     false
 }
 
-/// The actual AI provider state / credentials, from the local cache.
-///
-/// The snapshot used to write `AiProviderState::default()` here, so every
-/// unified-blob save recorded "no custom providers, no keys" — a device
-/// restoring from that blob would come up with the AI chat logged out.
-/// Every write path keeps the cache current: the settings panels call
-/// `cache_provider_state` before queuing a save.
-#[cfg(feature = "ai_chat")]
+/// The actual AI provider state / credentials, from the live adapter or
+/// encrypted local cache (so saving prefs before opening `/ai-chat` never
+/// wipes existing credentials).
 fn snapshot_ai_state() -> AiCredentialsField {
-    ai_state_from_cache(crate::stores::ui::ai_provider_store::load_cached_provider_state())
-}
-
-#[cfg(not(feature = "ai_chat"))]
-fn snapshot_ai_state() -> AiCredentialsField {
-    PRESERVED_DISABLED_FIELDS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .ai_credentials
-        .clone()
-        .unwrap_or_default()
+    if let Some(val) = nostrblue_core::lifecycle::snapshot_vertical_prefs_json("ai_credentials") {
+        return val;
+    }
+    const AI_STATE_KEY: &str = "nostr_blue_ai_provider_state";
+    if let Some(raw) = crate::platform::secure_storage::get_secret(AI_STATE_KEY)
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+    {
+        return val;
+    }
+    if let Ok(val) = crate::platform::storage::get::<serde_json::Value>(AI_STATE_KEY) {
+        return val;
+    }
+    serde_json::Value::Null
 }
 
 fn snapshot_weather_prefs() -> Option<WeatherPrefsField> {
     nostrblue_core::lifecycle::snapshot_vertical_prefs_json("weather")
 }
 
-#[cfg(feature = "code_hosting")]
 fn snapshot_code_prefs() -> Option<CodePrefsField> {
-    Some(crate::stores::content::code_store::CODE_PREFS.read().clone())
+    nostrblue_core::lifecycle::snapshot_vertical_prefs_json("code_prefs")
 }
 
-#[cfg(not(feature = "code_hosting"))]
-fn snapshot_code_prefs() -> Option<CodePrefsField> {
-    PRESERVED_DISABLED_FIELDS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .code_prefs
-        .clone()
+fn snapshot_groups_prefs() -> Option<GroupsPrefsField> {
+    nostrblue_core::lifecycle::snapshot_vertical_prefs_json("groups_prefs")
 }
 
-/// Pure: the cached AI state, or defaults when nothing is cached yet
-/// (fresh install, storage unavailable, or post-logout — `logout` deletes
-/// the key, so a logged-out snapshot can never carry stale credentials).
-#[cfg(feature = "ai_chat")]
-pub(crate) fn ai_state_from_cache(cached: Option<AiProviderState>) -> AiProviderState {
+/// Pure helper preserved for unit tests.
+#[cfg(all(test, feature = "ai_chat"))]
+pub(crate) fn ai_state_from_cache(
+    cached: Option<crate::stores::ui::ai_provider_store::AiProviderState>,
+) -> crate::stores::ui::ai_provider_store::AiProviderState {
     cached.unwrap_or_default()
 }
 
@@ -1205,18 +1163,7 @@ fn snapshot_spark_prefs() -> Option<SparkPrefsField> {
 }
 
 fn snapshot_shopper_presets() -> Option<ShopperPresetsField> {
-    #[cfg(feature = "marketplace")]
-    {
-        crate::stores::shop_store::snapshot_shopper_presets_for_sync()
-    }
-    #[cfg(not(feature = "marketplace"))]
-    {
-        PRESERVED_DISABLED_FIELDS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .shopper_presets
-            .clone()
-    }
+    nostrblue_core::lifecycle::snapshot_vertical_prefs_json("shopper_presets")
 }
 
 #[cfg(test)]
@@ -1226,7 +1173,7 @@ mod tests {
     #[cfg(feature = "ai_chat")]
     #[test]
     fn ai_state_comes_from_the_cache_not_defaults() {
-        use crate::stores::ui::ai_provider_store::{AiProviderKind, CustomAiProvider};
+        use crate::stores::ui::ai_provider_store::{AiProviderKind, AiProviderState, CustomAiProvider};
         let cached = AiProviderState {
             selected_provider_id: "custom-a".to_string(),
             custom_providers: vec![CustomAiProvider {
@@ -1254,11 +1201,9 @@ mod tests {
             legacy_bch_mnemonics: vec![ZeroizeString::from("secret legacy bch phrase")],
             standalone_spark_mnemonic: Some(ZeroizeString::from("secret standalone spark words")),
             legacy_spark_mnemonics: vec![ZeroizeString::from("secret legacy spark phrase")],
-            #[cfg(feature = "marketplace")]
-            shopper_presets: Some(crate::stores::shop_store::ShopperPresetsData {
-                default_email: Some("secret-shopper@example.com".to_string()),
-                ..Default::default()
-            }),
+            shopper_presets: Some(serde_json::json!({
+                "default_email": "secret-shopper@example.com"
+            })),
             app_terms_accepted: Some(1),
             funds_schema_version: 2,
             ..Default::default()

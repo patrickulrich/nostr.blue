@@ -4,6 +4,7 @@ pub use nostrblue_social_spaces::stores::channel_store;
 pub use nostrblue_social_spaces::stores::community_store;
 pub use nostrblue_core::stores::social::content_policy;
 pub mod dms;
+#[cfg(test)]
 pub use nostrblue_social_spaces::stores::group_store;
 pub use nostrblue_core::stores::social::lists_store;
 pub use nostrblue_video_live::stores::live_store;
@@ -16,6 +17,7 @@ pub mod ots_store;
 pub use nostrblue_mostro_ui::stores::p2p_store;
 pub mod packs_store;
 pub mod pin_boards_store;
+#[cfg(test)]
 pub use nostrblue_social_spaces::stores::pinned_communities;
 pub use nostrblue_core::stores::social::pinned_notes;
 pub mod ratings_store;

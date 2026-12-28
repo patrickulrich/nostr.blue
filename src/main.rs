@@ -4,8 +4,6 @@ use stores::{
     auth_store, music_player, nostr_client, nwc_store, reactions_store, relay,
     settings_store, sidebar_store, theme_store,
 };
-#[cfg(feature = "marketplace")]
-use stores::shop_store;
 #[cfg(feature = "mostro")]
 use stores::mostro;
 
@@ -395,10 +393,6 @@ fn App() -> Element {
             settings_store::init_settings_from_cache();
         }
         relay::init_local_relays_from_cache();
-        #[cfg(feature = "code_hosting")]
-        {
-            stores::code_store::load_watched_repos();
-        }
         #[cfg(feature = "mostro")]
         {
             mostro::init_node_config_from_cache();
@@ -448,22 +442,12 @@ fn App() -> Element {
                     // the user's NIP-65 outbox relays. Running them here raced the
                     // relay-pool population in `set_signer` and could return false
                     // negatives on NIP-46/55 logins, forcing a re-prompt.
-                    futures::join!(
-                        async {
-                            if !vault_locked
-                                && auth_store::is_authenticated()
-                                && *nostr_client::HAS_SIGNER.peek()
-                            {
-                                nwc_store::restore_connection().await;
-                            }
-                        },
-                        async {
-                            #[cfg(feature = "marketplace")]
-                            if let Err(e) = shop_store::init_shop_store().await {
-                                log::warn!("Failed to initialize shop store: {}", e);
-                            }
-                        },
-                    );
+                    if !vault_locked
+                        && auth_store::is_authenticated()
+                        && *nostr_client::HAS_SIGNER.peek()
+                    {
+                        nwc_store::restore_connection().await;
+                    }
                 }
                 Err(e) => {
                     log::error!("Failed to initialize client: {}", e);

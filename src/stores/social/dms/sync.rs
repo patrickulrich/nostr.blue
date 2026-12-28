@@ -63,10 +63,11 @@ fn classify_unwrapped_gift_wrap(
     }
 
     // Route NIP-99 / Open Markets encrypted orders (kind 16) and payment
-    // receipts (kind 17) out of plain DM conversations into shop_store.
+    // receipts (kind 17) out of plain DM conversations into shop_store
+    // (buffered in `nostrblue_core::lifecycle` if the shop chunk hasn't mounted).
     #[cfg(feature = "marketplace")]
     if nostrblue_protocol::nip99_commerce::is_commerce_rumor(&unwrapped.rumor) {
-        crate::stores::shop_store::ingest_unwrapped_commerce_rumor(event.id.to_hex(), &unwrapped);
+        nostrblue_core::lifecycle::ingest_commerce_rumor(event.id.to_hex(), &unwrapped);
         return ClassifiedGiftWrap::RoutedElsewhere;
     }
 

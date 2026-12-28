@@ -3,7 +3,7 @@ pub mod content;
 #[allow(unused_imports)]
 pub use content::article_progress;
 pub use content::citation_store;
-#[cfg(feature = "code_hosting")]
+#[cfg(all(test, feature = "code_hosting"))]
 pub use content::code_store;
 pub use content::draft_store;
 pub use content::note_draft_store;
@@ -39,6 +39,7 @@ pub use social::nest_room_store;
 pub use social::p2p_store;
 pub use social::packs_store;
 pub use social::pin_boards_store;
+#[cfg(test)]
 pub use social::pinned_communities;
 pub use social::pinned_notes;
 pub use social::reactions_store;
@@ -55,7 +56,8 @@ pub use ui::ai_chat_seed_store;
 #[cfg(feature = "ai_chat")]
 #[allow(unused_imports)]
 pub use ui::ai_chat_store;
-#[cfg(feature = "ai_chat")]
+#[cfg(all(test, feature = "ai_chat"))]
+#[allow(unused_imports)]
 pub use ui::ai_provider_store;
 pub use ui::back_navigation;
 pub use ui::create_menu_store;
@@ -102,7 +104,8 @@ pub use nostrblue_core::stores::event_cache;
 pub mod fitness_store;
 pub use nostrblue_core::stores::eose_tracker;
 pub use nostrblue_knowledge_base::stores::embedding_store;
-#[cfg(feature = "code_hosting")]
+#[cfg(all(test, feature = "code_hosting"))]
+#[allow(unused_imports)]
 pub use nostrblue_code::stores::grasp_servers;
 pub use nostrblue_core::stores::nostr_client;
 #[cfg(feature = "native")]
@@ -115,7 +118,7 @@ pub use nostrblue_core::stores::relay;
 #[cfg(feature = "marketplace")]
 #[allow(unused_imports)]
 pub use nostrblue_shop::stores::shop_database;
-#[cfg(feature = "marketplace")]
+#[cfg(all(test, feature = "marketplace"))]
 pub use nostrblue_shop::stores::shop_store;
 pub mod stories_store;
 pub use nostrblue_core::stores::signer;

@@ -336,7 +336,8 @@ pub static MY_PRODUCTS: GlobalSignal<Vec<Product>> = GlobalSignal::new(Vec::new)
 pub static MY_COLLECTIONS: GlobalSignal<Vec<ProductCollection>> = GlobalSignal::new(Vec::new);
 
 /// Slide-over CartSheet open state (accessible across `/marketplace/*`).
-pub static CART_DRAWER_OPEN: GlobalSignal<bool> = GlobalSignal::new(|| false);
+/// Re-exported from `nostrblue-core` so `Layout` never statically links `shop`.
+pub use nostrblue_core::lifecycle::CART_DRAWER_OPEN;
 
 /// Current user's shipping options (Kind 30406).
 pub static MY_SHIPPING_OPTIONS: GlobalSignal<Vec<ShippingOption>> = GlobalSignal::new(Vec::new);

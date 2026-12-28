@@ -308,10 +308,10 @@ pub fn AddressViewer(address: String) -> Element {
             rsx! { PhotoViewer { key: "{address}", photo_id } }
         }
         AddressState::Video { video_id } => {
-            rsx! { VideoViewer { key: "{address}", video_id } }
+            rsx! { crate::routes::video_live_split::VideoViewerLazy { key: "{address}", video_id } }
         }
         AddressState::VideoList { naddr } => {
-            rsx! { VideoListViewer { key: "{address}", naddr } }
+            rsx! { crate::routes::video_live_split::VideoListViewerLazy { key: "{address}", naddr } }
         }
         AddressState::VoiceMessage { voice_id } => {
             rsx! { VoiceViewer { key: "{address}", voice_id } }
@@ -332,27 +332,27 @@ pub fn AddressViewer(address: String) -> Element {
             rsx! { ExerciseTemplateViewer { key: "{address}", naddr } }
         }
         AddressState::LiveStream { note_id } => {
-            rsx! { LiveStreamViewer { key: "{address}", note_id } }
+            rsx! { crate::routes::video_live_split::LiveStreamViewerLazy { key: "{address}", note_id } }
         }
         #[cfg(feature = "code_hosting")]
         AddressState::CodeIssue { note_id } => {
-            rsx! { CodeIssueViewer { key: "{address}", note_id } }
+            rsx! { crate::routes::code_split::CodeIssueViewerLazy { key: "{address}", note_id } }
         }
         #[cfg(feature = "code_hosting")]
         AddressState::CodePull { note_id } => {
-            rsx! { CodePullViewer { key: "{address}", note_id } }
+            rsx! { crate::routes::code_split::CodePullViewerLazy { key: "{address}", note_id } }
         }
         #[cfg(feature = "chess")]
         AddressState::ChessPgn { note_id } => {
             rsx! { ChessPgnViewer { key: "{address}", note_id } }
         }
         #[cfg(feature = "code_hosting")]
-        AddressState::CodeDiscussion { note_id } => {
-            rsx! { CodeDiscussionViewer { key: "{address}", note_id } }
+        AddressState::CodeDiscussion { note_id, event } => {
+            rsx! { crate::routes::code_split::CodeDiscussionViewerLazy { key: "{address}", note_id, prefetched_event: event } }
         }
         #[cfg(feature = "code_hosting")]
         AddressState::CodeSnippet { note_id } => {
-            rsx! { CodeSnippetViewer { key: "{address}", note_id } }
+            rsx! { crate::routes::code_split::CodeSnippetViewerLazy { key: "{address}", note_id } }
         }
         AddressState::Article { naddr } => {
             rsx! { ArticleViewer { key: "{address}", naddr } }
@@ -362,7 +362,7 @@ pub fn AddressViewer(address: String) -> Element {
         }
         #[cfg(feature = "code_hosting")]
         AddressState::CodeRepo { naddr } => {
-            rsx! { CodeRepoViewer { key: "{address}", naddr } }
+            rsx! { crate::routes::code_split::CodeRepoViewerLazy { key: "{address}", naddr } }
         }
         AddressState::Badge { naddr } => {
             rsx! { BadgeViewer { key: "{address}", naddr } }
@@ -399,22 +399,22 @@ pub fn AddressViewer(address: String) -> Element {
         }
         #[cfg(feature = "marketplace")]
         AddressState::ShopProduct { naddr } => {
-            rsx! { ShopProductViewer { key: "{address}", naddr } }
+            rsx! { crate::routes::shop_split::ShopProductViewerLazy { key: "{address}", naddr } }
         }
         #[cfg(feature = "marketplace")]
         AddressState::ShopCollection { naddr } => {
-            rsx! { ShopCollectionViewer { key: "{address}", naddr } }
+            rsx! { crate::routes::shop_split::ShopCollectionViewerLazy { key: "{address}", naddr } }
         }
         #[cfg(feature = "marketplace")]
         AddressState::ShopEventMarket { naddr } => {
-            rsx! { crate::routes::shop::ShopEventDetail { key: "{address}", naddr } }
+            rsx! { crate::routes::shop_split::ShopEventDetail { key: "{address}", naddr } }
         }
         #[cfg(feature = "marketplace")]
         AddressState::Nip15Legacy { naddr, kind } => {
             if kind == nostrblue_protocol::nip15::KIND_STALL {
-                rsx! { crate::routes::shop::ShopLegacyStall { key: "{address}", naddr } }
+                rsx! { crate::routes::shop_split::ShopLegacyStall { key: "{address}", naddr } }
             } else {
-                rsx! { crate::components::shop::Nip15AddressViewer { key: "{address}", naddr, kind } }
+                rsx! { crate::routes::shop_split::Nip15AddressViewerLazy { key: "{address}", naddr, kind } }
             }
         }
         #[cfg(feature = "nests")]
@@ -422,7 +422,7 @@ pub fn AddressViewer(address: String) -> Element {
             rsx! { NestViewer { key: "{address}", naddr } }
         }
         AddressState::Community { naddr } => {
-            rsx! { CommunityViewer { key: "{address}", naddr } }
+            rsx! { crate::routes::social_spaces_split::CommunityViewerLazy { key: "{address}", naddr } }
         }
         #[cfg(feature = "podcasts")]
         AddressState::PodcastNostr { naddr } => {
@@ -526,13 +526,9 @@ fn LongFormResolver(naddr: String) -> Element {
                             } else {
                                 #[cfg(feature = "code_hosting")]
                                 if is_code_discussion_long_form(&event) {
-                                    if let Some(disc) =
-                                        crate::utils::nip34::Discussion::from_event(&event)
-                                    {
-                                        crate::stores::code_store::cache_discussion(disc);
-                                    }
                                     AddressState::CodeDiscussion {
                                         note_id: event.id.to_hex(),
+                                        event: Some(Box::new(event)),
                                     }
                                 } else {
                                     AddressState::Article { naddr: naddr_str.clone() }
@@ -557,8 +553,8 @@ fn LongFormResolver(naddr: String) -> Element {
     match resolved.cloned() {
         Some(AddressState::Recipe { naddr }) => rsx! { RecipeViewer { naddr } },
         #[cfg(feature = "code_hosting")]
-        Some(AddressState::CodeDiscussion { note_id }) => {
-            rsx! { CodeDiscussionViewer { note_id } }
+        Some(AddressState::CodeDiscussion { note_id, event }) => {
+            rsx! { crate::routes::code_split::CodeDiscussionViewerLazy { note_id, prefetched_event: event } }
         }
         Some(_) => rsx! { ArticleViewer { naddr } },
         None => rsx! {
@@ -602,7 +598,7 @@ enum AddressState {
     #[cfg(feature = "code_hosting")]
     CodePull { note_id: String },
     #[cfg(feature = "code_hosting")]
-    CodeDiscussion { note_id: String },
+    CodeDiscussion { note_id: String, event: Option<Box<nostr::event::Event>> },
     #[cfg(feature = "code_hosting")]
     CodeSnippet { note_id: String },
     Article { naddr: String },
@@ -927,13 +923,14 @@ async fn dispatch_naddr(
                 .relays
                 .first()
                 .map(|r| r.to_string())
-                .unwrap_or_else(|| {
-                    crate::stores::social::group_store::RECOMMENDED_GROUP_RELAYS[0].to_string()
-                });
+                .unwrap_or_else(|| "wss://groups.0xchat.com".to_string());
             if group_id.is_empty() {
                 return Err("Group link is missing a group ID".to_string());
             }
-            let encoded_relay = crate::stores::social::group_store::encode_relay_url(&relay_url);
+            let encoded_relay = {
+                use base64::Engine as _;
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(relay_url.as_bytes())
+            };
             Ok(AddressState::Redirect(Box::new(Route::GroupDetail {
                 encoded_relay,
                 group_id,
@@ -1004,11 +1001,9 @@ fn long_form_state_for_event(event: &nostr::event::Event, naddr: String) -> Addr
     }
     #[cfg(feature = "code_hosting")]
     if is_code_discussion_long_form(event) {
-        if let Some(disc) = crate::utils::nip34::Discussion::from_event(event) {
-            crate::stores::code_store::cache_discussion(disc);
-        }
         return AddressState::CodeDiscussion {
             note_id: event.id.to_hex(),
+            event: Some(Box::new(event.clone())),
         };
     }
     AddressState::Article { naddr }
@@ -1116,16 +1111,9 @@ fn dispatch_by_event_kind(
         21 | 22 | 34235 | 34236 => Ok(AddressState::Video {
             video_id: id_str.to_string(),
         }),
-        40 => {
-            if let Some(ref ev) = event
-                && let Some(ch) = crate::stores::social::channel_store::parse_channel_creation(ev)
-            {
-                crate::stores::social::channel_store::cache_channel(ch);
-            }
-            Ok(AddressState::Redirect(Box::new(Route::ChatDetail {
-                channel_id: id_str.to_string(),
-            })))
-        }
+        40 => Ok(AddressState::Redirect(Box::new(Route::ChatDetail {
+            channel_id: id_str.to_string(),
+        }))),
         30005 => match event {
             Some(ev) => {
                 let identifier = ev.tags.identifier().unwrap_or_default().to_string();
@@ -1177,6 +1165,7 @@ fn dispatch_by_event_kind(
         #[cfg(feature = "code_hosting")]
         9805 => Ok(AddressState::CodeDiscussion {
             note_id: id_str.to_string(),
+            event: event.map(Box::new),
         }),
         #[cfg(feature = "code_hosting")]
         30617 | 30618 => match event {

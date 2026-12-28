@@ -1,0 +1,401 @@
+//! Marketplace vertical route wrappers and coarse `wasm-split` boundary.
+//!
+//! All `/marketplace/*` routes, the slide-over `ShopCartSheet`, and NIP-99 /
+//! NIP-15 address viewers dispatch through a single `SHOP_LOADER` split module
+//! (`module = "shop"`) so `nostrblue-shop` stays out of first-visit `main.wasm`.
+
+use std::sync::Once;
+
+use dioxus::prelude::*;
+use nostrblue_core::lifecycle;
+
+use crate::components::lazy_vertical::LazyVerticalBoundary;
+
+pub use nostrblue_shop::routes::ShopBrowseQuery;
+
+static SHOP_CHUNK_INIT: Once = Once::new();
+
+fn ensure_shop_chunk_initialized() {
+    SHOP_CHUNK_INIT.call_once(|| {
+        nostrblue_shop::init();
+        lifecycle::register_vertical_prefs_adapter(
+            "shopper_presets",
+            lifecycle::VerticalPrefsAdapter {
+                apply_json: |val| {
+                    if let Ok(presets) = serde_json::from_value::<
+                        nostrblue_shop::stores::shop_store::ShopperPresetsData,
+                    >(val)
+                    {
+                        nostrblue_shop::stores::shop_store::apply_synced_shopper_presets(presets);
+                    }
+                },
+                snapshot_json: || {
+                    nostrblue_shop::stores::shop_store::snapshot_shopper_presets_for_sync()
+                        .and_then(|p| serde_json::to_value(p).ok())
+                },
+            },
+        );
+        lifecycle::register_commerce_rumor_ingestor(
+            nostrblue_shop::stores::shop_store::ingest_unwrapped_commerce_rumor,
+        );
+        lifecycle::register_vertical_signal_reset_hook(|| {
+            nostrblue_shop::stores::shop_store::clear_caches();
+            nostrblue_shop::stores::shop_store::reset_orders_loaded_flag();
+        });
+        if dioxus_core::Runtime::try_current().is_some() {
+            spawn(async {
+                if let Err(e) = nostrblue_shop::stores::shop_store::init_shop_store().await {
+                    log::warn!("Failed to initialize shop store: {e}");
+                }
+            });
+        }
+    });
+}
+
+#[cfg(test)]
+pub fn ensure_shop_chunk_initialized_for_test() {
+    ensure_shop_chunk_initialized();
+}
+
+#[derive(Clone, PartialEq)]
+pub enum ShopChunkArgs {
+    Home { query: ShopBrowseQuery },
+    ProductNew,
+    ProductEdit { naddr: String },
+    Cart,
+    Checkout,
+    Orders,
+    Merchant,
+    MerchantOrders,
+    CollectionNew,
+    ShippingNew,
+    ShippingPolicy,
+    Search { q: String },
+    Merchants,
+    Storefront { npub: String },
+    Collections,
+    Events,
+    EventNew,
+    EventDetail { naddr: String },
+    Legacy,
+    LegacyStall { naddr: String },
+    CartSheet,
+    ProductViewer { naddr: String },
+    CollectionViewer { naddr: String },
+    Nip15AddressViewer { naddr: String, kind: u16 },
+}
+
+fn render_shop_chunk(args: ShopChunkArgs) -> Element {
+    ensure_shop_chunk_initialized();
+    match args {
+        ShopChunkArgs::Home { query } => rsx! { nostrblue_shop::routes::ShopHome { query } },
+        ShopChunkArgs::ProductNew => rsx! { nostrblue_shop::routes::ShopProductNew {} },
+        ShopChunkArgs::ProductEdit { naddr } => {
+            rsx! { nostrblue_shop::routes::ShopProductEdit { naddr } }
+        }
+        ShopChunkArgs::Cart => rsx! { nostrblue_shop::routes::ShopCart {} },
+        ShopChunkArgs::Checkout => rsx! { nostrblue_shop::routes::ShopCheckout {} },
+        ShopChunkArgs::Orders => rsx! { nostrblue_shop::routes::ShopOrders {} },
+        ShopChunkArgs::Merchant => rsx! { nostrblue_shop::routes::ShopMerchant {} },
+        ShopChunkArgs::MerchantOrders => rsx! { nostrblue_shop::routes::ShopMerchantOrders {} },
+        ShopChunkArgs::CollectionNew => rsx! { nostrblue_shop::routes::ShopCollectionNew {} },
+        ShopChunkArgs::ShippingNew => rsx! { nostrblue_shop::routes::ShopShippingNew {} },
+        ShopChunkArgs::ShippingPolicy => rsx! { nostrblue_shop::routes::ShopShippingPolicy {} },
+        ShopChunkArgs::Search { q } => rsx! { nostrblue_shop::routes::ShopSearch { q } },
+        ShopChunkArgs::Merchants => rsx! { nostrblue_shop::routes::ShopMerchants {} },
+        ShopChunkArgs::Storefront { npub } => {
+            rsx! { nostrblue_shop::routes::ShopStorefront { npub } }
+        }
+        ShopChunkArgs::Collections => rsx! { nostrblue_shop::routes::ShopCollections {} },
+        ShopChunkArgs::Events => rsx! { nostrblue_shop::routes::ShopEvents {} },
+        ShopChunkArgs::EventNew => rsx! { nostrblue_shop::routes::ShopEventNew {} },
+        ShopChunkArgs::EventDetail { naddr } => {
+            rsx! { nostrblue_shop::routes::ShopEventDetail { naddr } }
+        }
+        ShopChunkArgs::Legacy => rsx! { nostrblue_shop::routes::ShopLegacy {} },
+        ShopChunkArgs::LegacyStall { naddr } => {
+            rsx! { nostrblue_shop::routes::ShopLegacyStall { naddr } }
+        }
+        ShopChunkArgs::CartSheet => rsx! { nostrblue_shop::routes::ShopCartSheet {} },
+        ShopChunkArgs::ProductViewer { naddr } => {
+            rsx! { nostrblue_shop::components::viewers::shop_product_viewer::ShopProductViewer { naddr } }
+        }
+        ShopChunkArgs::CollectionViewer { naddr } => {
+            rsx! { nostrblue_shop::components::viewers::shop_collection_viewer::ShopCollectionViewer { naddr } }
+        }
+        ShopChunkArgs::Nip15AddressViewer { naddr, kind } => {
+            rsx! { nostrblue_shop::components::shop::Nip15AddressViewer { naddr, kind } }
+        }
+    }
+}
+
+crate::define_vertical_loader!(
+    pub static SHOP_LOADER: ShopChunkArgs,
+    module = "shop",
+    entry = render_shop_chunk
+);
+
+#[component]
+pub fn ShopHome(query: ShopBrowseQuery) -> Element {
+    rsx! {
+        LazyVerticalBoundary {
+            loader: SHOP_LOADER,
+            args: ShopChunkArgs::Home { query },
+            label: "Marketplace".to_string(),
+        }
+    }
+}
+
+#[component]
+pub fn ShopProductNew() -> Element {
+    rsx! {
+        LazyVerticalBoundary {
+            loader: SHOP_LOADER,
+            args: ShopChunkArgs::ProductNew,
+            label: "New Listing".to_string(),
+        }
+    }
+}
+
+#[component]
+pub fn ShopProductEdit(naddr: String) -> Element {
+    rsx! {
+        LazyVerticalBoundary {
+            loader: SHOP_LOADER,
+            args: ShopChunkArgs::ProductEdit { naddr },
+            label: "Edit Listing".to_string(),
+        }
+    }
+}
+
+#[component]
+pub fn ShopCart() -> Element {
+    rsx! {
+        LazyVerticalBoundary {
+            loader: SHOP_LOADER,
+            args: ShopChunkArgs::Cart,
+            label: "Shopping Cart".to_string(),
+        }
+    }
+}
+
+#[component]
+pub fn ShopCheckout() -> Element {
+    rsx! {
+        LazyVerticalBoundary {
+            loader: SHOP_LOADER,
+            args: ShopChunkArgs::Checkout,
+            label: "Checkout".to_string(),
+        }
+    }
+}
+
+#[component]
+pub fn ShopOrders() -> Element {
+    rsx! {
+        LazyVerticalBoundary {
+            loader: SHOP_LOADER,
+            args: ShopChunkArgs::Orders,
+            label: "Orders".to_string(),
+        }
+    }
+}
+
+#[component]
+pub fn ShopMerchant() -> Element {
+    rsx! {
+        LazyVerticalBoundary {
+            loader: SHOP_LOADER,
+            args: ShopChunkArgs::Merchant,
+            label: "Seller Studio".to_string(),
+        }
+    }
+}
+
+#[component]
+pub fn ShopMerchantOrders() -> Element {
+    rsx! {
+        LazyVerticalBoundary {
+            loader: SHOP_LOADER,
+            args: ShopChunkArgs::MerchantOrders,
+            label: "Merchant Orders".to_string(),
+        }
+    }
+}
+
+#[component]
+pub fn ShopCollectionNew() -> Element {
+    rsx! {
+        LazyVerticalBoundary {
+            loader: SHOP_LOADER,
+            args: ShopChunkArgs::CollectionNew,
+            label: "New Collection".to_string(),
+        }
+    }
+}
+
+#[component]
+pub fn ShopShippingNew() -> Element {
+    rsx! {
+        LazyVerticalBoundary {
+            loader: SHOP_LOADER,
+            args: ShopChunkArgs::ShippingNew,
+            label: "New Shipping Option".to_string(),
+        }
+    }
+}
+
+#[component]
+pub fn ShopShippingPolicy() -> Element {
+    rsx! {
+        LazyVerticalBoundary {
+            loader: SHOP_LOADER,
+            args: ShopChunkArgs::ShippingPolicy,
+            label: "Shipping Policy".to_string(),
+        }
+    }
+}
+
+#[component]
+pub fn ShopSearch(q: String) -> Element {
+    rsx! {
+        LazyVerticalBoundary {
+            loader: SHOP_LOADER,
+            args: ShopChunkArgs::Search { q },
+            label: "Marketplace Search".to_string(),
+        }
+    }
+}
+
+#[component]
+pub fn ShopMerchants() -> Element {
+    rsx! {
+        LazyVerticalBoundary {
+            loader: SHOP_LOADER,
+            args: ShopChunkArgs::Merchants,
+            label: "Merchants".to_string(),
+        }
+    }
+}
+
+#[component]
+pub fn ShopStorefront(npub: String) -> Element {
+    rsx! {
+        LazyVerticalBoundary {
+            loader: SHOP_LOADER,
+            args: ShopChunkArgs::Storefront { npub },
+            label: "Storefront".to_string(),
+        }
+    }
+}
+
+#[component]
+pub fn ShopCollections() -> Element {
+    rsx! {
+        LazyVerticalBoundary {
+            loader: SHOP_LOADER,
+            args: ShopChunkArgs::Collections,
+            label: "Collections".to_string(),
+        }
+    }
+}
+
+#[component]
+pub fn ShopEvents() -> Element {
+    rsx! {
+        LazyVerticalBoundary {
+            loader: SHOP_LOADER,
+            args: ShopChunkArgs::Events,
+            label: "Event Markets".to_string(),
+        }
+    }
+}
+
+#[component]
+pub fn ShopEventNew() -> Element {
+    rsx! {
+        LazyVerticalBoundary {
+            loader: SHOP_LOADER,
+            args: ShopChunkArgs::EventNew,
+            label: "New Event Market".to_string(),
+        }
+    }
+}
+
+#[component]
+pub fn ShopEventDetail(naddr: String) -> Element {
+    rsx! {
+        LazyVerticalBoundary {
+            loader: SHOP_LOADER,
+            args: ShopChunkArgs::EventDetail { naddr },
+            label: "Event Market".to_string(),
+        }
+    }
+}
+
+#[component]
+pub fn ShopLegacy() -> Element {
+    rsx! {
+        LazyVerticalBoundary {
+            loader: SHOP_LOADER,
+            args: ShopChunkArgs::Legacy,
+            label: "Legacy Stalls".to_string(),
+        }
+    }
+}
+
+#[component]
+pub fn ShopLegacyStall(naddr: String) -> Element {
+    rsx! {
+        LazyVerticalBoundary {
+            loader: SHOP_LOADER,
+            args: ShopChunkArgs::LegacyStall { naddr },
+            label: "Legacy Stall".to_string(),
+        }
+    }
+}
+
+#[component]
+pub fn ShopCartSheetLazy() -> Element {
+    rsx! {
+        LazyVerticalBoundary {
+            loader: SHOP_LOADER,
+            args: ShopChunkArgs::CartSheet,
+            label: "Shopping Cart".to_string(),
+            compact: true,
+        }
+    }
+}
+
+#[component]
+pub fn ShopProductViewerLazy(naddr: String) -> Element {
+    rsx! {
+        LazyVerticalBoundary {
+            loader: SHOP_LOADER,
+            args: ShopChunkArgs::ProductViewer { naddr },
+            label: "Product".to_string(),
+        }
+    }
+}
+
+#[component]
+pub fn ShopCollectionViewerLazy(naddr: String) -> Element {
+    rsx! {
+        LazyVerticalBoundary {
+            loader: SHOP_LOADER,
+            args: ShopChunkArgs::CollectionViewer { naddr },
+            label: "Collection".to_string(),
+        }
+    }
+}
+
+#[component]
+pub fn Nip15AddressViewerLazy(naddr: String, kind: u16) -> Element {
+    rsx! {
+        LazyVerticalBoundary {
+            loader: SHOP_LOADER,
+            args: ShopChunkArgs::Nip15AddressViewer { naddr, kind },
+            label: "Marketplace Listing".to_string(),
+        }
+    }
+}

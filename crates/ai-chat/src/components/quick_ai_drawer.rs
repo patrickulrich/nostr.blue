@@ -176,7 +176,7 @@ fn QuickAiDrawerInner(payload: AiContextPayload) -> Element {
             .unwrap_or_else(|| ppq_provider(st.ppq_account.as_ref()))
     };
     let needs_setup = *provider_ready.read() && active_provider.requires_setup();
-    let persisted_ctx = payload.to_persisted();
+    let persisted_ctx = crate::stores::ai_chat_seed_store::payload_to_persisted(&payload);
 
     let run_prompt = {
         let persisted_ctx = persisted_ctx.clone();

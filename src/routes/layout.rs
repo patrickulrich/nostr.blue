@@ -519,8 +519,10 @@ pub fn Layout() -> Element {
             crate::components::PanelErrorBoundary { label: "music player",
                 crate::components::PersistentMusicPlayer {}
             }
-            crate::components::PanelErrorBoundary { label: "live mini player",
-                crate::components::LiveMiniPlayer {}
+            if *nostrblue_core::lifecycle::LIVE_MINI_PLAYER_ACTIVE.read() {
+                crate::components::PanelErrorBoundary { label: "live mini player",
+                    crate::routes::video_live_split::LiveMiniPlayerLazy {}
+                }
             }
             {
                 #[cfg(feature = "nests")]
@@ -573,10 +575,10 @@ pub fn Layout() -> Element {
             {
                 #[cfg(feature = "marketplace")]
                 {
-                    if *crate::stores::shop_store::CART_DRAWER_OPEN.read() {
+                    if *nostrblue_core::lifecycle::CART_DRAWER_OPEN.read() {
                         rsx! {
                             crate::components::PanelErrorBoundary { label: "shopping cart",
-                                crate::routes::shop::ShopCartSheet {}
+                                crate::routes::shop_split::ShopCartSheetLazy {}
                             }
                         }
                     } else {
@@ -591,13 +593,13 @@ pub fn Layout() -> Element {
             {
                 #[cfg(feature = "ai_chat")]
                 {
-                    if crate::stores::ui::ai_chat_seed_store::ACTIVE_QUICK_AI_CONTEXT
+                    if nostrblue_core::lifecycle::ACTIVE_QUICK_AI_CONTEXT
                         .read()
                         .is_some()
                     {
                         rsx! {
                             crate::components::PanelErrorBoundary { label: "quick ai",
-                                crate::components::QuickAiDrawer {}
+                                crate::routes::ai_chat_split::QuickAiDrawerLazy {}
                             }
                         }
                     } else {

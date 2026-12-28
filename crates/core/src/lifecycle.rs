@@ -665,11 +665,26 @@ pub fn register_quick_ai_opener(opener: QuickAiOpener) {
     *QUICK_AI_OPENER.lock().unwrap_or_else(|e| e.into_inner()) = Some(opener);
 }
 
+/// Active context displayed in the global lazy `QuickAiDrawer`.
+/// Lives in `nostrblue-core` so core UI surfaces (`NoteCard`, `PollCard`,
+/// `Layout`, back navigation) can open/observe Quick AI without statically
+/// linking `nostrblue-ai-chat` into `main.wasm`.
+pub static ACTIVE_QUICK_AI_CONTEXT: GlobalSignal<Option<QuickAiPayload>> =
+    Signal::global(|| None);
+
 pub fn open_quick_ai_payload(payload: QuickAiPayload) {
+    *ACTIVE_QUICK_AI_CONTEXT.write() = Some(payload);
     let opener = *QUICK_AI_OPENER.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(f) = opener {
-        f(payload);
+        // Legacy callback hook (if registered); primary path writes
+        // `ACTIVE_QUICK_AI_CONTEXT` directly so `Layout` can lazy-load
+        // `QuickAiDrawer` even before `nostrblue-ai-chat` mounts.
+        let _ = f;
     }
+}
+
+pub fn close_quick_ai_payload() {
+    *ACTIVE_QUICK_AI_CONTEXT.write() = None;
 }
 
 /// Lightweight AI prompt port allowing non-AI verticals (e.g. Recipe Kitchen,
@@ -1731,4 +1746,98 @@ pub fn clear_pending_vertical_prefs() {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clear();
+}
+
+/// Slide-over marketplace CartSheet open state. Lives in `nostrblue-core` so
+/// `Layout` and `back_navigation` can observe/dismiss it without statically
+/// linking `nostrblue-shop` into `main.wasm`.
+pub static CART_DRAWER_OPEN: GlobalSignal<bool> = GlobalSignal::new(|| false);
+
+/// Floating live-stream mini-player active flag. Lives in `nostrblue-core` so
+/// `Layout` only lazy-loads `chunk:video_live` when a mini-player is active.
+pub static LIVE_MINI_PLAYER_ACTIVE: GlobalSignal<bool> = Signal::global(|| false);
+
+/// Hook invoked when NIP-17 DM sync unwraps a NIP-99 commerce rumor (kind 16/17).
+pub type CommerceRumorIngestor = fn(String, &nostr::nips::nip59::UnwrappedGift);
+
+const PENDING_COMMERCE_RUMORS_CAP: usize = 256;
+
+static COMMERCE_RUMOR_INGESTOR: LazyLock<Mutex<Option<CommerceRumorIngestor>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+static PENDING_COMMERCE_RUMORS: LazyLock<Mutex<Vec<(String, nostr::nips::nip59::UnwrappedGift)>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+
+/// Register `nostrblue-shop`'s commerce rumor ingestor and drain any rumors
+/// unwrapped before the shop split chunk mounted.
+pub fn register_commerce_rumor_ingestor(hook: CommerceRumorIngestor) {
+    *COMMERCE_RUMOR_INGESTOR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(hook);
+    let pending = std::mem::take(
+        &mut *PENDING_COMMERCE_RUMORS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()),
+    );
+    for (gift_wrap_id, unwrapped) in pending {
+        hook(gift_wrap_id, &unwrapped);
+    }
+}
+
+/// Route an unwrapped NIP-99 commerce rumor to `nostrblue-shop` if loaded, or
+/// buffer it (bounded) until the shop chunk initializes.
+pub fn ingest_commerce_rumor(gift_wrap_id: String, unwrapped: &nostr::nips::nip59::UnwrappedGift) {
+    let hook = *COMMERCE_RUMOR_INGESTOR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(f) = hook {
+        f(gift_wrap_id, unwrapped);
+        return;
+    }
+    let mut pending = PENDING_COMMERCE_RUMORS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if pending.len() >= PENDING_COMMERCE_RUMORS_CAP {
+        pending.remove(0);
+    }
+    pending.push((gift_wrap_id, unwrapped.clone()));
+}
+
+/// Drop buffered commerce rumors on logout / account switch.
+pub fn clear_pending_commerce_rumors() {
+    PENDING_COMMERCE_RUMORS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
+
+/// Whether the main NIP-78 preference slot has finished its initial load/fallback
+/// pass in this session (used by lazy chunks such as `ai_chat` to decide whether
+/// to run one-shot legacy d-tag migration on mount).
+static MAIN_PREFS_SETTLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_main_prefs_settled(settled: bool) {
+    MAIN_PREFS_SETTLED.store(settled, std::sync::atomic::Ordering::Release);
+}
+
+pub fn is_main_prefs_settled() -> bool {
+    MAIN_PREFS_SETTLED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Async legacy-sync hooks registered by split vertical chunks (e.g. `ai_chat`
+/// standalone credential migration) invoked when main prefs settle or retry.
+pub type VerticalLegacySyncHook = fn() -> LocalBoxFuture<'static, ()>;
+
+static VERTICAL_LEGACY_SYNC_HOOKS: LazyLock<Mutex<Vec<VerticalLegacySyncHook>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+
+pub fn register_vertical_legacy_sync_hook(hook: VerticalLegacySyncHook) {
+    push_unique(&VERTICAL_LEGACY_SYNC_HOOKS, hook);
+}
+
+pub async fn run_vertical_legacy_sync_hooks() {
+    for hook in snapshot(&VERTICAL_LEGACY_SYNC_HOOKS) {
+        hook().await;
+    }
 }

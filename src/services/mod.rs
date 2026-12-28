@@ -48,6 +48,7 @@ pub mod aggregation;
 #[allow(unused_imports)]
 pub use nostrblue_ai_chat::services::ai_chat;
 #[cfg(feature = "ai_chat")]
+#[allow(unused_imports)]
 pub use nostrblue_ai_chat::services::ai_tools;
 #[cfg(feature = "code_hosting")]
 #[allow(unused_imports)]

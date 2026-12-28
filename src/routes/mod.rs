@@ -13,7 +13,7 @@ pub mod about;
 pub mod about_donate;
 pub mod address_viewer;
 #[cfg(feature = "ai_chat")]
-pub use nostrblue_ai_chat::routes as ai_chat;
+pub mod ai_chat_split;
 pub use nostrblue_knowledge_base::routes::articles;
 pub mod attestations;
 pub mod badges;
@@ -29,18 +29,16 @@ pub use nostrblue_wallets_ui::routes::scruple_wallet;
 pub use nostrblue_wallets_ui::routes::bch_wallet;
 #[cfg(feature = "spark")]
 pub use nostrblue_wallets_ui::routes::spark_wallet;
-pub use nostrblue_social_spaces::routes::chats;
+pub mod social_spaces_split;
 pub use nostrblue_knowledge_base::routes::citations;
 #[cfg(feature = "code_hosting")]
-pub use nostrblue_code::routes::code;
-pub use nostrblue_social_spaces::routes::community;
+pub mod code_split;
 pub mod cookies;
 pub mod csae;
 pub mod dms;
 pub mod dvm;
 pub use nostrblue_events_places::routes::events;
 pub mod explore;
-pub use nostrblue_social_spaces::routes::groups;
 pub mod hashtag;
 pub mod highlight_new;
 pub mod highlights;
@@ -74,14 +72,11 @@ pub mod relay_explorer;
 pub mod search;
 pub mod settings;
 #[cfg(feature = "marketplace")]
-pub use nostrblue_shop::routes as shop;
+pub mod shop_split;
 pub mod sites;
 pub mod terms;
-pub use nostrblue_social_spaces::routes::topics;
 pub mod trending;
-pub use nostrblue_video_live::routes::video;
-pub use nostrblue_video_live::routes::video_new_landscape;
-pub use nostrblue_video_live::routes::video_new_portrait;
+pub mod video_live_split;
 pub mod voice;
 #[cfg(feature = "weather")]
 pub mod weather;
@@ -97,7 +92,7 @@ use about::About;
 use about_donate::AboutDonate;
 use address_viewer::AddressViewer;
 #[cfg(feature = "ai_chat")]
-use ai_chat::AIChat;
+use ai_chat_split::AIChat;
 use articles::{ArticleNew, Articles, PublicationNew, PublicationSearch, PublicationsHome};
 use attestations::Attestations;
 use badges::{BadgeNew, BadgesHome};
@@ -113,19 +108,25 @@ use scruple_wallet::ScrupleWallet;
 use bch_wallet::BchWallet;
 #[cfg(feature = "spark")]
 use spark_wallet::SparkWallet;
-use chats::{ChatDetail, ChatNew, Chats};
+use social_spaces_split::{
+    ChatDetail, ChatNew, Chats, Communities, CommunityNew, CommunityPostDetail, GroupDetail,
+    GroupNew, Groups, TopicCreate, TopicDiscover, TopicFeed, TopicNewPost, TopicPostDetail,
+    TopicSearch, TopicsBrowse, TopicsHome, TopicsPopular,
+};
 use citations::{CitationsHome};
 #[cfg(feature = "code_hosting")]
-use code::{
-    CodeBounties, CodeDiscussionNew, CodeExplore, CodeGlobalIssues, CodeGlobalPulls, CodeHome, CodeImport, CodeIssueNew, CodeNew, CodeNotifications, CodePages, CodePullNew, CodeRepoArchitecture, CodeRepoBlame, CodeRepoBlob, CodeRepoCommit, CodeRepoCommits, CodeRepoCompare, CodeRepoDiscussions, CodeRepoEditFile, CodeRepoInsights, CodeRepoIssues, CodeRepoNewFile, CodeRepoPages, CodeRepoProjects, CodeRepoPulls, CodeRepoReleases, CodeRepoSettings, CodeRepoTree, CodeRepoUpload, CodeRepositories, CodeSearch, CodeSettings, CodeSnippetNew, CodeSnippets, CodeStars,
+use code_split::{
+    CodeBounties, CodeDiscussionNew, CodeExplore, CodeGlobalIssues, CodeGlobalPulls, CodeHome,
+    CodeImport, CodeIssueNew, CodeNew, CodeNotifications, CodePages, CodePullNew,
+    CodeRepoArchitecture, CodeRepoBlame, CodeRepoBlob, CodeRepoCommit, CodeRepoCommits,
+    CodeRepoCompare, CodeRepoDiscussions, CodeRepoEditFile, CodeRepoInsights, CodeRepoIssues,
+    CodeRepoNewFile, CodeRepoPages, CodeRepoProjects, CodeRepoPulls, CodeRepoReleases,
+    CodeRepoSettings, CodeRepoTree, CodeRepoUpload, CodeRepositories, CodeSearch, CodeSettings,
+    CodeSnippetNew, CodeSnippets, CodeStars, CodeUserProfile,
 };
-#[cfg(feature = "code_hosting")]
-use crate::components::viewers::CodeProfileViewer as CodeUserProfile;
-use community::{Communities, CommunityNew, CommunityPostDetail};
 use games::{GameDetail, GameSubmit, GamesHub};
 #[cfg(feature = "chess")]
 use games::{ChessGameDetail, ChessGameNew, ChessHome};
-use groups::{GroupDetail, GroupNew, Groups};
 use cookies::Cookies;
 use csae::Csae;
 use dms::DMs;
@@ -183,9 +184,9 @@ use settings::SettingsAi;
 #[cfg(feature = "mostro")]
 use settings::SettingsMostro;
 #[cfg(feature = "marketplace")]
-pub use shop::ShopBrowseQuery;
+pub use shop_split::ShopBrowseQuery;
 #[cfg(feature = "marketplace")]
-use shop::{
+use shop_split::{
     ShopCart, ShopCheckout, ShopCollectionNew, ShopCollections, ShopEventDetail, ShopEventNew,
     ShopEvents, ShopHome, ShopLegacy, ShopLegacyStall, ShopMerchant, ShopMerchantOrders,
     ShopMerchants, ShopOrders, ShopProductEdit, ShopProductNew, ShopSearch, ShopShippingNew,
@@ -193,11 +194,11 @@ use shop::{
 };
 use sites::{SiteBrowser, SiteNew, SitesHome};
 use terms::Terms;
-use topics::{TopicCreate, TopicDiscover, TopicFeed, TopicNewPost, TopicPostDetail, TopicSearch, TopicsBrowse, TopicsHome, TopicsPopular};
 use trending::Trending;
-use video::{LiveStreamNew, Videos, VideosLive, VideosLiveTag, VideosVerts};
-use video_new_landscape::VideoNewLandscape;
-use video_new_portrait::VideoNewPortrait;
+use video_live_split::{
+    LiveStreamNew, VideoNewLandscape, VideoNewPortrait, Videos, VideosLive, VideosLiveTag,
+    VideosVerts,
+};
 use voice::{VoiceMessageNew, VoiceMessages};
 #[cfg(feature = "weather")]
 use weather::{WeatherDetail, WeatherHome, WeatherSearch};

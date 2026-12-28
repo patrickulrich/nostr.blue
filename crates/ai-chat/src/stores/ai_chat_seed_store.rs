@@ -6,46 +6,27 @@
 //! [`AiContextPayload`]. When the user taps **"Continue in Full AI Chat"**,
 //! the drawer hands its live conversation + pinned context to `/ai-chat` via
 //! [`promote_quick_ai_session`].
-use crate::route_paths::RoutePath;
 use crate::stores::ai_chat_store::{PersistedAiContext, PersistedChatMessage};
 use dioxus::prelude::*;
-pub use nostrblue_core::lifecycle::{AiContextKind, AiQuickPrompt};
+pub use nostrblue_core::lifecycle::{
+    close_quick_ai_payload as close_quick_ai, open_quick_ai_payload as open_quick_ai,
+    AiContextKind, AiQuickPrompt, QuickAiPayload as AiContextPayload, ACTIVE_QUICK_AI_CONTEXT,
+};
 
-/// Structured cross-app AI handoff payload.
-///
-/// Separates **user-facing Context Card fields** (`title`, `subtitle`, clean
-/// `excerpt`, `source_path`) from **hidden LLM grounding** (`system_context`)
-/// so the chat transcript stays clean and never injects consecutive `User`
-/// boilerplate turns.
-#[derive(Clone, Debug, PartialEq)]
-pub struct AiContextPayload {
-    pub kind: AiContextKind,
-    pub title: String,
-    pub subtitle: Option<String>,
-    pub excerpt: String,
-    pub system_context: String,
-    pub source_path: Option<RoutePath>,
-    pub suggested_prompts: Vec<AiQuickPrompt>,
-    /// Optional prompt to auto-run immediately when the drawer opens.
-    pub auto_prompt: Option<String>,
-}
-
-impl AiContextPayload {
-    /// Convert into the serializable pinned-context snapshot stored on a
-    /// `PersistedConversation`.
-    pub fn to_persisted(&self) -> PersistedAiContext {
-        PersistedAiContext {
-            kind: self.kind.label().to_string(),
-            title: self.title.clone(),
-            subtitle: self.subtitle.clone(),
-            excerpt: self.excerpt.clone(),
-            system_context: self.system_context.clone(),
-            suggested_prompts: self
-                .suggested_prompts
-                .iter()
-                .map(|p| (p.label.clone(), p.prompt.clone()))
-                .collect(),
-        }
+/// Convert an [`AiContextPayload`] into the serializable pinned-context snapshot
+/// stored on a `PersistedConversation`.
+pub fn payload_to_persisted(payload: &AiContextPayload) -> PersistedAiContext {
+    PersistedAiContext {
+        kind: payload.kind.label().to_string(),
+        title: payload.title.clone(),
+        subtitle: payload.subtitle.clone(),
+        excerpt: payload.excerpt.clone(),
+        system_context: payload.system_context.clone(),
+        suggested_prompts: payload
+            .suggested_prompts
+            .iter()
+            .map(|p| (p.label.clone(), p.prompt.clone()))
+            .collect(),
     }
 }
 
@@ -57,23 +38,9 @@ pub struct PromotedAiSession {
     pub draft_input: String,
 }
 
-/// Active context displayed in the global lazy `QuickAiDrawer`.
-pub static ACTIVE_QUICK_AI_CONTEXT: GlobalSignal<Option<AiContextPayload>> =
-    Signal::global(|| None);
-
 /// One-shot session handed from `QuickAiDrawer` to `/ai-chat` on promotion.
 pub static PENDING_AI_CHAT_PROMOTION: GlobalSignal<Option<PromotedAiSession>> =
     Signal::global(|| None);
-
-/// Open the local `QuickAiDrawer` with structured context (does not navigate).
-pub fn open_quick_ai(payload: AiContextPayload) {
-    *ACTIVE_QUICK_AI_CONTEXT.write() = Some(payload);
-}
-
-/// Close the local `QuickAiDrawer`.
-pub fn close_quick_ai() {
-    *ACTIVE_QUICK_AI_CONTEXT.write() = None;
-}
 
 /// Queue a live `QuickAiDrawer` thread to be opened inside `/ai-chat`.
 pub fn promote_quick_ai_session(session: PromotedAiSession) {
@@ -102,7 +69,7 @@ mod tests {
             suggested_prompts: vec![AiQuickPrompt::new("Explain", "Explain this note.")],
             auto_prompt: None,
         };
-        let persisted = payload.to_persisted();
+        let persisted = payload_to_persisted(&payload);
         assert_eq!(persisted.kind, "Nostr Note");
         assert_eq!(persisted.title, "Note by Alice");
         assert_eq!(persisted.subtitle.as_deref(), Some("alice@nostr.blue"));

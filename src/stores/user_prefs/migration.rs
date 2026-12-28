@@ -85,10 +85,11 @@ pub async fn load_preferences() {
             },
         );
     }
-    // Skips itself when the blob already supplied the credentials.
-    #[cfg(feature = "ai_chat")]
+    // Notify lazy split vertical chunks (such as `ai_chat` legacy credential
+    // migration) that main prefs have settled, and run any already-registered hooks.
     if matches!(main, SlotLoad::Applied(_)) || main_confirmed_absent {
-        crate::stores::ai_provider_store::sync_provider_state_from_relays().await;
+        nostrblue_core::lifecycle::set_main_prefs_settled(true);
+        nostrblue_core::lifecycle::run_vertical_legacy_sync_hooks().await;
     }
     #[cfg(feature = "mostro")]
     {
@@ -117,10 +118,6 @@ pub async fn load_preferences() {
 /// alone — as a trigger it would otherwise fire on every relay flap.
 pub fn legacy_load_failed() -> bool {
     let failed = |state: &Nip78LoadState| matches!(state, Nip78LoadState::Failed(_));
-    #[cfg(feature = "ai_chat")]
-    let ai_failed = failed(&crate::stores::ai_provider_store::AI_PROVIDER_STATE.peek());
-    #[cfg(not(feature = "ai_chat"))]
-    let ai_failed = false;
     #[cfg(feature = "mostro")]
     let mostro_failed = !slot_applied(MOSTRO_SLOT)
         && failed(&crate::stores::ui::p2p_settings::MOSTRO_SETTINGS_STATE.peek());
@@ -129,8 +126,7 @@ pub fn legacy_load_failed() -> bool {
     (!slot_applied(MAIN_SLOT)
         && (failed(&crate::stores::sidebar_store::SIDEBAR_STATE.peek())
             || failed(&crate::stores::reactions_store::REACTIONS_STATE.peek())
-            || failed(&crate::stores::settings_store::SETTINGS_STATE.peek())
-            || ai_failed))
+            || failed(&crate::stores::settings_store::SETTINGS_STATE.peek())))
         || mostro_failed
 }
 
@@ -148,10 +144,7 @@ pub async fn retry_failed_legacy_loads() {
         if failed(&crate::stores::settings_store::SETTINGS_STATE.peek()) {
             let _ = crate::stores::settings_store::load_settings().await;
         }
-        #[cfg(feature = "ai_chat")]
-        if failed(&crate::stores::ai_provider_store::AI_PROVIDER_STATE.peek()) {
-            crate::stores::ai_provider_store::sync_provider_state_from_relays().await;
-        }
+        nostrblue_core::lifecycle::run_vertical_legacy_sync_hooks().await;
     }
     #[cfg(feature = "mostro")]
     if !slot_applied(MOSTRO_SLOT)

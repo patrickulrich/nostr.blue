@@ -46,8 +46,6 @@
 
 use crate::stores::ui::sidebar_store::Nip78LoadState;
 use crate::stores::user_prefs::{MOSTRO_PREFS_CACHE_PREFIX, PREFS_CACHE_PREFIX};
-#[cfg(feature = "ai_chat")]
-use crate::stores::ai_provider_store;
 #[cfg(feature = "mostro")]
 use crate::stores::mostro;
 use crate::stores::{nostr_client, relay};
@@ -143,7 +141,33 @@ pub async fn reset_all_account_state_async() {
         log::warn!("Could not clear the local BTCMap session");
     }
     #[cfg(feature = "ai_chat")]
-    ai_provider_store::clear_local_credentials().await;
+    {
+        // Clear AI provider credentials directly without statically linking
+        // `nostrblue-ai-chat` into `main.wasm` (handles logout even when the
+        // `ai_chat` split chunk was never mounted in this session).
+        const AI_STORAGE_KEY: &str = "nostr_blue_ai_provider_state";
+        if let Err(e) = crate::platform::secure_storage::delete_secret_async(AI_STORAGE_KEY).await
+        {
+            log::warn!("clear_local_credentials: failed to delete secure cache: {e}");
+        }
+        if let Err(e) = crate::platform::storage::delete(AI_STORAGE_KEY) {
+            log::warn!("clear_local_credentials: failed to delete local cache: {e}");
+        }
+        #[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
+        {
+            if let Ok(db) = crate::platform::indexeddb::IdbKvDb::open(
+                "nostr_blue_ai_providers",
+                2,
+                &["settings", "chat_history"],
+                &[],
+            )
+            .await
+                && let Err(e) = db.delete("settings", "state").await
+            {
+                log::warn!("clear_local_credentials: failed to clear IndexedDB record: {e}");
+            }
+        }
+    }
     crate::services::search::search_relays::invalidate_search_relay_cache().await;
 }
 
@@ -184,14 +208,10 @@ fn reset_account_signals() {
     crate::stores::trip_companion_store::clear_trip_companion_state();
     crate::services::brainstorm::clear_caches();
     crate::services::search::brainstorm_observer::clear_observer_cache();
-    #[cfg(feature = "ai_chat")]
-    crate::services::ai_tools::clear_mcp_cache();
-    // NIP-51 lists: bookmarks (10003), pinned notes (10001), pinned
-    // communities (10004) — the optimistic signal, the sync status and the
-    // failed deltas.
+    // NIP-51 lists: bookmarks (10003), pinned notes (10001) — pinned
+    // communities (10004) reset via `social_spaces` vertical hook.
     crate::stores::bookmarks::reset_bookmarks();
     crate::stores::pinned_notes::reset_pinned_notes();
-    crate::stores::pinned_communities::reset_pinned_communities();
     // Following list (kind 3) cache; the generation bump also retires any
     // in-flight refresh for the previous account.
     nostr_client::invalidate_contacts_cache();
@@ -319,13 +339,7 @@ fn reset_per_account_content() {
     crate::stores::audio::radio_favorites::reset();
     crate::stores::audio::v4v_stream::reset();
     crate::stores::fitness_store::reset_account_state();
-    crate::stores::social::channel_store::reset_account_state();
-    crate::stores::social::group_store::reset_account_state();
-    crate::stores::social::community_store::reset_account_state();
-    crate::stores::social::topic_store::reset_account_state();
     crate::stores::social::marmot_store::reset();
-    crate::stores::social::live_store::reset_account_state();
-    crate::stores::video_store::reset_account_state();
     crate::stores::onboarding::reset();
     crate::routes::home::types::reset_home_feed_session();
     crate::routes::photos::loader::reset_photos_feed_session();
@@ -339,11 +353,6 @@ fn reset_per_account_content() {
 /// tasks under the signed-out state; its own unmount reset is idempotent).
 fn reset_caches() {
     crate::stores::map_store::clear();
-    #[cfg(feature = "marketplace")]
-    {
-        crate::stores::shop_store::clear_caches();
-        crate::stores::shop_store::reset_orders_loaded_flag();
-    }
     crate::stores::dms::clear_caches();
     crate::stores::ui::search_results_cache::invalidate_all();
     crate::stores::calendar_store::clear_caches();
@@ -351,11 +360,6 @@ fn reset_caches() {
     crate::services::payments::lnurl::clear_lnurl_pubkey_cache();
     crate::feeds::repost_hydration::clear_hydration_exhaustion_all();
     crate::components::viewers::profile_viewer::clear_repost_originals();
-    #[cfg(feature = "code_hosting")]
-    {
-        crate::stores::code_store::clear_caches();
-        crate::stores::grasp_servers::reset_grasp_servers();
-    }
     crate::stores::recipe_store::clear_cache();
     crate::stores::kitchen_store::clear_kitchen_state();
     crate::stores::citation_store::clear_cache();
@@ -375,11 +379,11 @@ fn reset_platform_and_prompt_state() {
     *crate::stores::auth_store::PASSWORD_PROMPT.write() =
         crate::stores::auth_store::PasswordPromptState::default();
     *crate::stores::ui::back_navigation::PENDING_CREATE_MODAL.write() = None;
-    #[cfg(feature = "ai_chat")]
-    {
-        *crate::stores::ui::ai_chat_seed_store::ACTIVE_QUICK_AI_CONTEXT.write() = None;
-        *crate::stores::ui::ai_chat_seed_store::PENDING_AI_CHAT_PROMOTION.write() = None;
-    }
+    *nostrblue_core::lifecycle::CART_DRAWER_OPEN.write() = false;
+    *nostrblue_core::lifecycle::LIVE_MINI_PLAYER_ACTIVE.write() = false;
+    *nostrblue_core::lifecycle::ACTIVE_QUICK_AI_CONTEXT.write() = None;
+    nostrblue_core::lifecycle::clear_pending_commerce_rumors();
+    nostrblue_core::lifecycle::set_main_prefs_settled(false);
     #[cfg(any(target_family = "wasm", feature = "mobile_platform"))]
     {
         *crate::stores::auth_store::GOOGLE_BACKUP_STATE.write() =
@@ -430,7 +434,14 @@ fn delete_per_pubkey_cache_keys(pubkey: &str) {
     crate::stores::stories_store::receipts::clear(pubkey);
     crate::stores::stories_store::seen::clear_storage(pubkey);
     crate::stores::close_friends_store::clear_storage(pubkey);
-    crate::stores::video_store::delete_per_pubkey_storage(pubkey);
+    if !pk_lower.is_empty() {
+        let _ = crate::platform::storage::delete(&format!(
+            "nostr_blue_broken_videos_v1/{pk_lower}"
+        ));
+        let _ = crate::platform::storage::delete(&format!(
+            "nostr_blue_video_watch_pos_v1/{pk_lower}"
+        ));
+    }
     crate::stores::notifications::clear_checked_at_storage(pubkey);
     #[cfg(feature = "scripture")]
     {
@@ -747,7 +758,8 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("crates/shop/src/stores/shop_store/feeds.rs", "SHOP_RELAY_FRESHNESS", "crates/shop/src/stores/shop_store/mod.rs"),
     ("crates/shop/src/stores/shop_store/mod.rs", "ALL_COLLECTIONS", "crates/shop/src/stores/shop_store/mod.rs"),
     ("crates/shop/src/stores/shop_store/mod.rs", "BUYER_ORDERS", "crates/shop/src/stores/shop_store/mod.rs"),
-    ("crates/shop/src/stores/shop_store/mod.rs", "CART_DRAWER_OPEN", "crates/shop/src/stores/shop_store/mod.rs"),
+    ("crates/core/src/lifecycle.rs", "CART_DRAWER_OPEN", "stores/account_reset.rs"),
+    ("crates/core/src/lifecycle.rs", "LIVE_MINI_PLAYER_ACTIVE", "stores/account_reset.rs"),
     ("crates/shop/src/stores/shop_store/mod.rs", "CART_ITEMS", "crates/shop/src/stores/shop_store/mod.rs"),
     ("crates/shop/src/stores/shop_store/mod.rs", "CART_TOTAL_BCH_SATS", "crates/shop/src/stores/shop_store/mod.rs"),
     ("crates/shop/src/stores/shop_store/mod.rs", "CART_TOTAL_GRAINS", "crates/shop/src/stores/shop_store/mod.rs"),
@@ -842,8 +854,8 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("stores/stories_store/receipts.rs", "STORY_VIEWS", "stores/stories_store/receipts.rs"),
     ("stores/stories_store/receipts.rs", "STORY_VIEWS_REVISION", "stores/stories_store/receipts.rs"),
     ("stores/stories_store/seen.rs", "SEEN_STORIES", "stores/stories_store/seen.rs"),
-    ("crates/ai-chat/src/stores/ai_chat_seed_store.rs", "ACTIVE_QUICK_AI_CONTEXT", "stores/account_reset.rs"),
-    ("crates/ai-chat/src/stores/ai_chat_seed_store.rs", "PENDING_AI_CHAT_PROMOTION", "stores/account_reset.rs"),
+    ("crates/core/src/lifecycle.rs", "ACTIVE_QUICK_AI_CONTEXT", "stores/account_reset.rs"),
+    ("crates/ai-chat/src/stores/ai_chat_seed_store.rs", "PENDING_AI_CHAT_PROMOTION", "routes/ai_chat_split.rs"),
     ("crates/core/src/stores/ui/mod.rs", "PENDING_CREATE_MODAL", "stores/account_reset.rs"),
     ("crates/ai-chat/src/stores/ai_provider_store.rs", "AI_PROVIDER_STATE", "crates/ai-chat/src/stores/ai_provider_store.rs"),
     ("crates/ai-chat/src/stores/ai_provider_store.rs", "PROVIDER_STATE_SAVE_EVENT", "crates/ai-chat/src/stores/ai_provider_store.rs"),
@@ -2902,6 +2914,14 @@ mod tests {
         let runtime = vdom.runtime();
         let _rt_guard = dioxus_core::RuntimeGuard::new(runtime.clone());
         runtime.in_scope(dioxus_core::ScopeId::ROOT, || {
+            #[cfg(feature = "marketplace")]
+            crate::routes::shop_split::ensure_shop_chunk_initialized_for_test();
+            #[cfg(feature = "code_hosting")]
+            crate::routes::code_split::ensure_code_chunk_initialized_for_test();
+            #[cfg(feature = "ai_chat")]
+            crate::routes::ai_chat_split::ensure_ai_chat_chunk_initialized_for_test();
+            crate::routes::video_live_split::ensure_video_live_chunk_initialized_for_test();
+            crate::routes::social_spaces_split::ensure_social_spaces_chunk_initialized_for_test();
             for (name, seed, cleared) in listed() {
                 seed();
                 assert!(

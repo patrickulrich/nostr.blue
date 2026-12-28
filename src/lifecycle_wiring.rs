@@ -523,6 +523,11 @@ pub fn register_all() {
         #[cfg(feature = "mostro")]
         lifecycle::register_mostro_host_port(Arc::new(RootMostroHostPort));
 
+        #[cfg(feature = "ai_chat")]
+        lifecycle::register_ai_client_port(Arc::new(LazyAiClientPort));
+
+        lifecycle::register_group_query_port(Arc::new(LazyGroupQueryPort));
+
         #[cfg(any(
             feature = "cashu",
             feature = "scruple",
@@ -531,23 +536,12 @@ pub fn register_all() {
         ))]
         nostrblue_wallets_ui::init();
 
-        #[cfg(feature = "ai_chat")]
-        nostrblue_ai_chat::init();
-
-        #[cfg(feature = "marketplace")]
-        nostrblue_shop::init();
-
         nostrblue_knowledge_base::init();
         nostrblue_audio::init();
-
-        #[cfg(feature = "code_hosting")]
-        nostrblue_code::init();
 
         #[cfg(feature = "mostro")]
         nostrblue_mostro_ui::init();
 
-        nostrblue_video_live::init();
-        nostrblue_social_spaces::init();
         nostrblue_events_places::init();
 
         #[cfg(feature = "chess")]
@@ -1365,6 +1359,103 @@ impl lifecycle::ScripturePlacesPort for LazyScripturePlacesPort {
                 return Err("Scripture places port unavailable".to_string());
             };
             port.load_chapter_places(book, chapter).await
+        })
+    }
+}
+
+#[cfg(feature = "ai_chat")]
+struct LazyAiClientPort;
+
+#[cfg(feature = "ai_chat")]
+impl lifecycle::AiClientPort for LazyAiClientPort {
+    fn is_configured(&self) -> bool {
+        // Lightweight presence check against local/secure cache without
+        // statically linking `nostrblue-ai-chat` into `main.wasm`.
+        const KEY: &str = "nostr_blue_ai_provider_state";
+        let raw = crate::platform::secure_storage::get_secret(KEY)
+            .or_else(|| {
+                crate::platform::storage::get::<serde_json::Value>(KEY)
+                    .ok()
+                    .and_then(|v| serde_json::to_string(&v).ok())
+            });
+        let Some(json) = raw else {
+            return false;
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&json) else {
+            return false;
+        };
+        let has_ppq = val
+            .get("ppq_api_key")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty());
+        let has_routstr = val
+            .get("routstr_api_key")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty());
+        let has_custom = val
+            .get("custom_providers")
+            .and_then(|v| v.as_array())
+            .is_some_and(|arr| !arr.is_empty());
+        has_ppq || has_routstr || has_custom
+    }
+
+    fn complete(
+        &self,
+        req: lifecycle::AiPromptRequest,
+    ) -> lifecycle::LocalBoxFuture<'static, Result<String, String>> {
+        Box::pin(async move {
+            static LOADING_GUARD: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if LOADING_GUARD.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                return Err("AI module is still initializing".to_string());
+            }
+            let loaded = crate::routes::ai_chat_split::ensure_ai_chat_loaded().await;
+            LOADING_GUARD.store(false, std::sync::atomic::Ordering::SeqCst);
+            if !loaded {
+                return Err("Failed to load AI Chat module".to_string());
+            }
+            let Some(port) = lifecycle::ai_client_port() else {
+                return Err("AI Chat port unavailable".to_string());
+            };
+            port.complete(req).await
+        })
+    }
+
+    fn open_quick_drawer(&self, context_title: String, initial_prompt: String) {
+        lifecycle::open_quick_ai_payload(lifecycle::QuickAiPayload {
+            kind: lifecycle::AiContextKind::Custom,
+            title: context_title,
+            subtitle: None,
+            excerpt: String::new(),
+            system_context: String::new(),
+            source_path: None,
+            suggested_prompts: Vec::new(),
+            auto_prompt: Some(initial_prompt),
+        });
+    }
+}
+
+struct LazyGroupQueryPort;
+
+impl lifecycle::GroupQueryPort for LazyGroupQueryPort {
+    fn fetch_user_groups(
+        &self,
+    ) -> lifecycle::LocalBoxFuture<'static, Result<Vec<lifecycle::GroupSummary>, String>> {
+        Box::pin(async move {
+            static LOADING_GUARD: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if LOADING_GUARD.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                return Err("Groups module is still initializing".to_string());
+            }
+            let loaded = crate::routes::social_spaces_split::ensure_social_spaces_loaded().await;
+            LOADING_GUARD.store(false, std::sync::atomic::Ordering::SeqCst);
+            if !loaded {
+                return Err("Failed to load Social Spaces module".to_string());
+            }
+            let Some(port) = lifecycle::group_query_port() else {
+                return Err("Group query port unavailable".to_string());
+            };
+            port.fetch_user_groups().await
         })
     }
 }

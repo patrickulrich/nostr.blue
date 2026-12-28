@@ -3,7 +3,7 @@ pub mod ai_chat_seed_store;
 #[cfg(feature = "ai_chat")]
 #[allow(unused_imports)]
 pub use nostrblue_ai_chat::stores::ai_chat_store;
-#[cfg(feature = "ai_chat")]
+#[cfg(all(test, feature = "ai_chat"))]
 pub use nostrblue_ai_chat::stores::ai_provider_store;
 pub mod back_navigation;
 pub mod create_menu_store;

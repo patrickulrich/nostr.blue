@@ -105,6 +105,7 @@ pub fn reset_account_state() {
     *FOLLOWING_LIVE_LOADED.write() = false;
     *FOLLOWING_LIVE_NESTS.write() = Vec::new();
     *FOLLOWING_LIVE_NESTS_LOADED.write() = false;
+    *nostrblue_core::lifecycle::LIVE_MINI_PLAYER_ACTIVE.write() = false;
 }
 
 /// Open (or update) the floating mini-player for a live stream or replay.
@@ -132,6 +133,7 @@ pub fn open_mini_player(
     store.poster().set(poster);
     store.is_replay().set(is_replay);
     store.muted().set(false);
+    *nostrblue_core::lifecycle::LIVE_MINI_PLAYER_ACTIVE.write() = true;
 }
 
 /// Close and tear down the floating mini-player.
@@ -141,6 +143,7 @@ pub fn close_mini_player() {
     store.stream_url().set(String::new());
     store.coordinate().set(String::new());
     store.naddr().set(String::new());
+    *nostrblue_core::lifecycle::LIVE_MINI_PLAYER_ACTIVE.write() = false;
 }
 
 /// O(1) reactive lookup for whether a pubkey currently has an active live stream.

@@ -22,8 +22,6 @@ pub use nostrblue_ui::action_menu;
 pub use action_menu::{ActionMenuPanel, ActionMenuTrigger};
 #[allow(unused_imports)]
 pub use nostrblue_ui::popover::{FullScreenLoading, PopoverBackdrop};
-#[cfg(feature = "ai_chat")]
-pub use nostrblue_ai_chat::components::ai_settings_panel;
 #[cfg(feature = "cashu")]
 #[allow(unused_imports)]
 pub use nostrblue_wallets_ui::components::animated_qr;
@@ -198,8 +196,6 @@ pub use nostrblue_ai_chat::components::ppq_import_form;
 #[cfg(feature = "ai_chat")]
 #[allow(unused_imports)]
 pub use nostrblue_ai_chat::components::ppq_settings_panel;
-#[cfg(feature = "ai_chat")]
-pub use nostrblue_ai_chat::components::quick_ai_drawer;
 pub mod profile_badges;
 pub mod profile_editor_modal;
 pub mod create_launcher;
@@ -267,8 +263,6 @@ pub use relay_url_input::RelayUrlInput;
 pub use rtt_badge::RttBadge;
 #[allow(unused_imports)]
 pub use stale_relay_hint::StaleRelayHint;
-#[cfg(feature = "ai_chat")]
-pub use ai_settings_panel::AiSettingsPanel;
 #[allow(unused_imports)]
 pub use article_card::{
     ArticleCard, ArticleCardSkeleton, ArticleCardVariant, ArticleFrontPageSkeleton,
@@ -328,8 +322,6 @@ pub use ppq_import_form::PpqImportForm;
 #[cfg(feature = "ai_chat")]
 #[allow(unused_imports)]
 pub use ppq_settings_panel::PpqSettingsPanel;
-#[cfg(feature = "ai_chat")]
-pub use quick_ai_drawer::QuickAiDrawer;
 pub use reply_composer::ReplyComposer;
 pub use rich_content::RichContent;
 #[allow(unused_imports)]

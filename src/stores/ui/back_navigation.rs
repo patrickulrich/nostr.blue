@@ -137,8 +137,8 @@ pub fn close_topmost_mobile_overlay() -> bool {
     }
 
     #[cfg(feature = "marketplace")]
-    if *crate::stores::shop_store::CART_DRAWER_OPEN.peek() {
-        crate::stores::shop_store::close_cart_drawer();
+    if *nostrblue_core::lifecycle::CART_DRAWER_OPEN.peek() {
+        *nostrblue_core::lifecycle::CART_DRAWER_OPEN.write() = false;
         return true;
     }
 
