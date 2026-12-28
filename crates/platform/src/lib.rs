@@ -35,11 +35,15 @@ pub mod tts;
 pub mod wake_lock;
 #[cfg(all(feature = "web", target_arch = "wasm32"))]
 pub mod web_image;
+pub mod web_share_target;
 
 pub use lightning::{open_lightning_invoice, pay_webln, webln_available};
 
 #[cfg(feature = "mobile_platform")]
 pub mod android_connectivity;
+
+#[cfg(feature = "mobile_platform")]
+pub mod android_intents;
 
 #[cfg(feature = "mobile_platform")]
 pub mod android_jni;

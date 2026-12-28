@@ -84,6 +84,8 @@ pub fn WebBookmarks() -> Element {
 
     // Add / Edit modal
     let mut show_add_modal = use_signal(|| false);
+    let mut prefilled_add_modal =
+        use_signal(|| None::<(String, Option<String>, Option<String>)>);
     let mut editing_event = use_signal(|| None::<Event>);
     let mut show_login_modal = use_signal(|| false);
 
@@ -94,8 +96,23 @@ pub fn WebBookmarks() -> Element {
             let _ = PENDING_CREATE_MODAL.write().take();
             if *nostr_client::HAS_SIGNER.peek() {
                 editing_event.set(None);
+                prefilled_add_modal.set(None);
                 show_add_modal.set(true);
             }
+        }
+    });
+
+    // Consume one-shot incoming OS share seed into the prefilled Add modal.
+    use_effect(move || {
+        let signer_ready = *nostr_client::HAS_SIGNER.read();
+        if !signer_ready {
+            return;
+        }
+        if let Some((u, t, d)) = crate::stores::ui::incoming_share::take_web_bookmark_seed() {
+            scope.set(WebBookmarksScope::MyLinks);
+            editing_event.set(None);
+            show_add_modal.set(false);
+            prefilled_add_modal.set(Some((u, t, d)));
         }
     });
 
@@ -848,6 +865,20 @@ pub fn WebBookmarks() -> Element {
                     on_close: move |_| show_add_modal.set(false),
                     on_success: move |_| {
                         show_add_modal.set(false);
+                        trigger_refresh();
+                    },
+                }
+            }
+            if let Some((u, t, d)) = prefilled_add_modal.read().clone() {
+                WebBookmarkModal {
+                    mode: BookmarkModalMode::AddPrefilled {
+                        url: u,
+                        title: t,
+                        description: d,
+                    },
+                    on_close: move |_| prefilled_add_modal.set(None),
+                    on_success: move |_| {
+                        prefilled_add_modal.set(None);
                         trigger_refresh();
                     },
                 }

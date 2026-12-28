@@ -18,7 +18,7 @@ use crate::components::{
     ComposerCard, ComposerField, ComposerShell, ComposerTagChips, ComposerWidth, MediaUploader,
     MentionAutocomplete, NostrOptionsCaps, NostrOptionsState, NostrPublishOptionsBar,
 };
-use crate::hooks::{calculate_multi_hash, use_stale_guard, use_unsaved_changes};
+use crate::hooks::{calculate_multi_hash, use_stale_guard, use_unsaved_changes, PickedFile};
 use crate::platform::dom::extract_video_upload_metadata_script;
 use crate::stores::media::{blossom_store, imeta};
 use crate::stores::nostr_client::{self, HAS_SIGNER};
@@ -158,13 +158,24 @@ pub fn VideoComposerForm(portrait: bool) -> Element {
     let navigator = navigator();
     let toast = consume_toast();
 
-    let mut active_kind = use_signal(move || VideoKind::from_portrait(portrait));
+    let shared_seed = use_hook(nostrblue_core::stores::ui::incoming_share::take_video_seed);
+    let (seed_title, seed_desc, seed_file, seed_portrait) = match shared_seed {
+        Some((t, d, f, p)) => (t, d, Some(f), Some(p)),
+        None => (None, None, None, None),
+    };
+
+    let mut active_kind = use_signal(move || {
+        VideoKind::from_portrait(seed_portrait.unwrap_or(portrait))
+    });
     use_effect(use_reactive(&portrait, move |p| {
-        active_kind.set(VideoKind::from_portrait(p));
+        if seed_portrait.is_none() {
+            active_kind.set(VideoKind::from_portrait(p));
+        }
     }));
 
-    let mut title = use_signal(String::new);
-    let mut description = use_signal(String::new);
+    let mut title = use_signal(move || seed_title.unwrap_or_default());
+    let mut description = use_signal(move || seed_desc.unwrap_or_default());
+    let mut staged_video_file: Signal<Option<PickedFile>> = use_signal(move || seed_file);
     let mut video_url = use_signal(|| None::<String>);
     let mut video_alt = use_signal(String::new);
     let mut thumbnail_url = use_signal(String::new);
@@ -341,6 +352,7 @@ pub fn VideoComposerForm(portrait: bool) -> Element {
         meta_extracted_for_url.set(None);
         auto_cover_generated.set(false);
         user_custom_thumbnail.set(false);
+        staged_video_file.set(None);
         video_url.set(Some(url));
         show_video_uploader.set(false);
     };
@@ -635,6 +647,7 @@ pub fn VideoComposerForm(portrait: bool) -> Element {
                         accept: "video/*",
                         max_bytes: 100 * 1024 * 1024,
                         button_label: "Upload Video".to_string(),
+                        initial_file: staged_video_file.read().clone(),
                         on_upload: handle_video_uploaded,
                     }
                 }

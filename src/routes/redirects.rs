@@ -146,6 +146,21 @@ redirect! {
     // `/id/<address>`: the address at the root, where everything is read.
     fn Nip19Handler(identifier: String) -> Route { Route::AddressViewer { address: identifier } }
 
+    // `/share-target`: fallback GET handler if the PWA share_target arrives
+    // without Service Worker POST interception.
+    fn ShareTargetFallback(
+        title: Option<String>,
+        text: Option<String>,
+        url: Option<String>,
+    ) -> Route {
+        Route::ShareIntake {
+            id: None,
+            title,
+            text,
+            url,
+        }
+    }
+
     // Profiles. (`/code/profile/:pubkey` mounts `CodeProfileViewer` directly;
     // `/wiki/author/:pubkey` redirects to `/wiki/:npub` -> `WikiAuthorViewer`.)
     fn Profile(pubkey: String) -> Route { Route::AddressViewer { address: profile_address(&pubkey) } }

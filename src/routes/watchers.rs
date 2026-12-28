@@ -98,7 +98,8 @@ pub(super) fn LayoutBackgroundWatchers() -> Element {
         }
     });
 
-    // Navigate when the user taps an Android local notification (cold start or onNewIntent).
+    // Navigate when the user taps an Android local notification, incoming deep link,
+    // or Android ACTION_SEND / ACTION_SEND_MULTIPLE share intent (cold start or onNewIntent).
     #[cfg(feature = "mobile_platform")]
     {
         let nav = use_navigator();
@@ -115,6 +116,55 @@ pub(super) fn LayoutBackgroundWatchers() -> Element {
                     if let Some(route) = rx.borrow().clone() {
                         nav.push(route);
                     }
+                }
+            }
+        });
+        let _android_deep_link_nav = use_future(move || {
+            let nav = nav;
+            async move {
+                if let Some(uri) = crate::platform::android_intents::take_pending_deep_link() {
+                    navigate_android_deep_link(&nav, &uri);
+                }
+                loop {
+                    let uri = crate::platform::android_intents::wait_for_deep_link().await;
+                    navigate_android_deep_link(&nav, &uri);
+                }
+            }
+        });
+        let _android_incoming_share_nav = use_future(move || {
+            let nav = nav;
+            async move {
+                let open_batch = |batch: crate::platform::android_intents::AndroidIncomingShareBatch| {
+                    let batch_id = batch.batch_id.clone();
+                    let payload =
+                        crate::stores::ui::incoming_share::IncomingSharePayload::from_android_batch(
+                            batch,
+                        );
+                    let prev = crate::stores::ui::incoming_share::PENDING_INCOMING_SHARE
+                        .write()
+                        .replace(payload);
+                    if let Some(prev_payload) = prev
+                        && let crate::stores::ui::incoming_share::IncomingShareOrigin::AndroidBatch(
+                            prev_id,
+                        ) = prev_payload.origin
+                        && prev_id != batch_id
+                    {
+                        crate::platform::android_intents::cleanup_staged_share_batch(&prev_id);
+                    }
+                    nav.push(Route::ShareIntake {
+                        id: Some(batch_id),
+                        title: None,
+                        text: None,
+                        url: None,
+                    });
+                };
+                if let Some(batch) = crate::platform::android_intents::take_pending_incoming_share()
+                {
+                    open_batch(batch);
+                }
+                loop {
+                    let batch = crate::platform::android_intents::wait_for_incoming_share().await;
+                    open_batch(batch);
                 }
             }
         });
@@ -515,6 +565,123 @@ pub(super) fn LayoutBackgroundWatchers() -> Element {
             #[cfg(not(feature = "nests"))]
             {
                 rsx! {}
+            }
+        }
+    }
+}
+
+#[cfg(feature = "mobile_platform")]
+#[allow(dead_code)]
+fn path_matches_prefix(path: &str, prefix: &str) -> bool {
+    path == prefix
+        || path
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('/') || rest.starts_with('?') || rest.starts_with('#'))
+}
+
+/// Returns `true` when an incoming `https://nostr.blue/...` App Link targets a
+/// route compiled out of the active build flavor (for example, wallet or Mostro
+/// routes on the `playstore` flavor), preventing single-segment paths from
+/// falling through into `Route::AddressViewer` with a confusing Not Found error.
+#[cfg(feature = "mobile_platform")]
+fn is_feature_disabled_app_link_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let base = lower.split(['?', '#']).next().unwrap_or(&lower);
+    #[cfg(not(feature = "cashu"))]
+    if path_matches_prefix(base, "/cashuwallet") {
+        return true;
+    }
+    #[cfg(not(feature = "scruple"))]
+    if path_matches_prefix(base, "/scruplewallet") {
+        return true;
+    }
+    #[cfg(not(feature = "bch"))]
+    if path_matches_prefix(base, "/bchwallet") {
+        return true;
+    }
+    #[cfg(not(feature = "spark"))]
+    if path_matches_prefix(base, "/sparkwallet") {
+        return true;
+    }
+    #[cfg(not(feature = "mostro"))]
+    if path_matches_prefix(base, "/mostro")
+        || path_matches_prefix(base, "/p2p")
+        || path_matches_prefix(base, "/settings/mostro")
+        || path_matches_prefix(base, "/settings/p2p")
+    {
+        return true;
+    }
+    #[cfg(not(feature = "ai_chat"))]
+    if path_matches_prefix(base, "/ai-chat") || path_matches_prefix(base, "/settings/ai") {
+        return true;
+    }
+    #[cfg(not(feature = "marketplace"))]
+    if path_matches_prefix(base, "/marketplace") {
+        return true;
+    }
+    #[cfg(not(feature = "code_hosting"))]
+    if path_matches_prefix(base, "/code") {
+        return true;
+    }
+    #[cfg(not(feature = "podcasts"))]
+    if path_matches_prefix(base, "/podcast") {
+        return true;
+    }
+    #[cfg(not(feature = "nests"))]
+    if path_matches_prefix(base, "/nests") {
+        return true;
+    }
+    #[cfg(not(feature = "scripture"))]
+    if path_matches_prefix(base, "/faith")
+        || path_matches_prefix(base, "/bible")
+        || path_matches_prefix(base, "/quran")
+    {
+        return true;
+    }
+    #[cfg(not(feature = "weather"))]
+    if path_matches_prefix(base, "/weather") {
+        return true;
+    }
+    #[cfg(not(feature = "places"))]
+    if path_matches_prefix(base, "/places") || path_matches_prefix(base, "/deflock") {
+        return true;
+    }
+    #[cfg(not(feature = "chess"))]
+    if path_matches_prefix(base, "/games/chess") {
+        return true;
+    }
+    let _ = base;
+    false
+}
+
+#[cfg(feature = "mobile_platform")]
+fn navigate_android_deep_link(nav: &dioxus::router::Navigator, raw_uri: &str) {
+    use nostrblue_protocol::deep_links::{
+        resolve_incoming_deep_link, strip_nostr_scheme, DeepLinkError,
+    };
+    match resolve_incoming_deep_link(raw_uri) {
+        Ok(path) => {
+            if is_feature_disabled_app_link_path(&path) {
+                log::info!("Incoming App Link targets disabled build feature; opening Home");
+                nav.push(Route::Home {
+                    list: String::new(),
+                });
+                return;
+            }
+            nav.push(NavigationTarget::<String>::Internal(path));
+        }
+        Err(DeepLinkError::PrivateKeyRejected) => {
+            // Never place a real private key into router URLs or navigation history.
+            nav.push(Route::ProtocolOpen {
+                uri: Some("nostr:nsec1blocked".to_string()),
+            });
+        }
+        Err(err) => {
+            log::warn!("Rejected incoming Android deep link: {err}");
+            if strip_nostr_scheme(raw_uri).is_some() {
+                nav.push(Route::ProtocolOpen {
+                    uri: Some(raw_uri.to_string()),
+                });
             }
         }
     }

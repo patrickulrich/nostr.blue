@@ -714,6 +714,21 @@ mod route_def {
     #[cfg(feature = "chess")]
     #[route("/games/chess/pgn/:note_id")]
     ChessPgnViewer { note_id: String },
+    #[route("/open?:uri")]
+    ProtocolOpen { uri: Option<String> },
+    #[route("/share?:id&:title&:text&:url")]
+    ShareIntake {
+        id: Option<String>,
+        title: Option<String>,
+        text: Option<String>,
+        url: Option<String>,
+    },
+    #[route("/share-target?:title&:text&:url")]
+    ShareTargetFallback {
+        title: Option<String>,
+        text: Option<String>,
+        url: Option<String>,
+    },
     #[route("/:address")]
     AddressViewer { address: String },
 }
@@ -778,7 +793,7 @@ fn is_nest_naddr(address: &str) -> bool {
 /// vertical context across knowledge-base and code entities.
 fn section_for_address(address: &str) -> Section {
     use nostr_sdk::prelude::{FromBech32, Nip19};
-    let clean = address.strip_prefix("nostr:").unwrap_or(address);
+    let clean = nostrblue_protocol::deep_links::without_any_nostr_scheme(address);
     let kind_opt = match Nip19::from_bech32(clean) {
         Ok(Nip19::Coordinate(coord)) => Some(coord.coordinate.kind.as_u16()),
         Ok(Nip19::Event(ev)) => ev.kind.map(|k| k.as_u16()),
@@ -961,6 +976,7 @@ impl Route {
         match self {
         Route::Home { .. } | Route::Search { .. } | Route::NoteNew { .. } | Route::Profile { .. }
             | Route::Note { .. } | Route::Hashtag { .. } | Route::Nip19Handler { .. }
+            | Route::ProtocolOpen { .. } | Route::ShareIntake { .. } | Route::ShareTargetFallback { .. }
             | Route::Terms { .. } | Route::Privacy { .. } | Route::Cookies { .. } | Route::Csae { .. }
             | Route::About { .. } | Route::Welcome { .. } => Section::Home,
         Route::AddressViewer { address } => section_for_address(address),
@@ -1343,7 +1359,8 @@ impl Route {
             return true;
         }
         if let Route::AddressViewer { address } = self {
-            let lower = address.to_ascii_lowercase();
+            let clean = nostrblue_protocol::deep_links::without_any_nostr_scheme(address);
+            let lower = clean.to_ascii_lowercase();
             if lower.starts_with("npub1") || lower.starts_with("nprofile1") {
                 return true;
             }
@@ -1580,6 +1597,9 @@ impl Route {
                 | Route::Privacy {}
                 | Route::Cookies {}
                 | Route::Csae {}
+                | Route::ProtocolOpen { .. }
+                | Route::ShareIntake { .. }
+                | Route::ShareTargetFallback { .. }
         )
     }
 }
@@ -1813,6 +1833,28 @@ mod tests {
         .has_custom_mobile_header());
         assert!(Route::NoteNew { quote: None }.has_custom_mobile_header());
         assert!(Route::SettingsRelays {}.has_custom_mobile_header());
+        assert!(Route::ProtocolOpen { uri: None }.has_custom_mobile_header());
+        assert!(Route::ShareIntake {
+            id: None,
+            title: None,
+            text: None,
+            url: None,
+        }
+        .has_custom_mobile_header());
+        assert_eq!(
+            Route::ShareIntake {
+                id: None,
+                title: None,
+                text: None,
+                url: None,
+            }
+            .fallback_route(),
+            Some(Route::Home { list: String::new() })
+        );
+        assert_eq!(
+            Route::ProtocolOpen { uri: None }.fallback_route(),
+            Some(Route::Home { list: String::new() })
+        );
     }
 
     #[test]
@@ -1835,6 +1877,14 @@ mod tests {
             rp::hashtag("rust"),
             rp::nip19("nevent1example"),
             rp::address("naddr1example"),
+            rp::protocol_open(Some("web+nostr:npub1example")),
+            rp::share_intake(
+                Some("batch1"),
+                Some("Title"),
+                Some("Body"),
+                Some("https://example.com"),
+            ),
+            rp::share_target(),
             rp::notifications(),
             rp::publish_queue(),
             rp::bookmarks(),

@@ -13,7 +13,7 @@ use crate::components::icons::{
 use crate::components::{
     EmojiPicker, Nip05Badge, PopoverBackdrop, UserAvatar, WotAuthorCue, ZapModal,
 };
-use crate::hooks::{use_file_picker, use_stale_guard::use_stale_guard, FilePicked};
+use crate::hooks::{use_file_picker, use_stale_guard::use_stale_guard, FilePicked, PickedFile};
 use crate::routes::Route;
 use crate::stores::entity_store::EntityStoreExt;
 use crate::stores::{auth_store, dms, profiles};
@@ -33,6 +33,7 @@ pub(super) fn ConversationView(
     pubkey: String,
     #[props(default = false)] is_request: bool,
     #[props(default = false)] loading_older: bool,
+    staged_files: Signal<Vec<PickedFile>>,
     on_load_older: EventHandler<()>,
     on_inspect_history: EventHandler<()>,
     #[props(default = None)] on_back: Option<EventHandler<()>>,
@@ -849,6 +850,7 @@ pub(super) fn ConversationView(
                 subject: subject_for_composer,
                 reply_to,
                 send_feedback,
+                staged_files,
                 on_preview_update,
             }
 
@@ -882,6 +884,7 @@ fn DmComposer(
     subject: Option<String>,
     mut reply_to: Signal<Option<(EventId, String)>>,
     mut send_feedback: Signal<Option<(bool, String)>>,
+    mut staged_files: Signal<Vec<PickedFile>>,
     #[props(default = None)] on_preview_update: Option<EventHandler<(String, String)>>,
 ) -> Element {
     let mut message_input = use_signal(|| dms::get_dm_draft_peek(&pubkey));
@@ -912,7 +915,11 @@ fn DmComposer(
 
     let mut do_send = move |recipient: String| {
         let content = message_input.peek().clone();
-        if content.trim().is_empty() || *sending.peek() || *uploading_media.peek() {
+        let files_to_send = staged_files.peek().clone();
+        if (content.trim().is_empty() && files_to_send.is_empty())
+            || *sending.peek()
+            || *uploading_media.peek()
+        {
             return;
         }
         sending.set(true);
@@ -920,11 +927,50 @@ fn DmComposer(
         let preview_cb = on_preview_update;
         let recipient_for_preview = recipient.clone();
         let content_for_preview = content.clone();
-        let active_reply = reply_to.peek().as_ref().map(|(id, _)| *id);
+        let mut active_reply = reply_to.peek().as_ref().map(|(id, _)| *id);
         let active_ttl = *expiration_secs.peek();
         let active_cw = (*cw_enabled.peek()).then(|| cw_reason.peek().clone());
         let current_subject = dms::get_conversation(&recipient).and_then(|c| c.subject);
         spawn(async move {
+            // Encrypt and send any staged OS-shared attachments first, popping
+            // each succeeded file so partial failure preserves remaining items.
+            for file in files_to_send {
+                let preview = format!("[Encrypted {}]", file.mime_type);
+                match dms::send_dm_media(
+                    recipient.clone(),
+                    file.bytes,
+                    file.name.clone(),
+                    file.mime_type,
+                    active_reply,
+                    current_subject.clone(),
+                )
+                .await
+                {
+                    Ok(_) => {
+                        active_reply = None;
+                        reply_to.set(None);
+                        let mut rem = staged_files.write();
+                        if !rem.is_empty() {
+                            rem.remove(0);
+                        }
+                        drop(rem);
+                        if let Some(cb) = preview_cb {
+                            cb.call((recipient.clone(), preview));
+                        }
+                    }
+                    Err(e) => {
+                        sending.set(false);
+                        send_feedback.set(Some((false, format!("Failed to send {}: {e}", file.name))));
+                        return;
+                    }
+                }
+            }
+
+            if content.trim().is_empty() {
+                sending.set(false);
+                return;
+            }
+
             match dms::send_dm_full_with_cw(
                 recipient.clone(),
                 content,
@@ -1039,8 +1085,10 @@ fn DmComposer(
         Some(604800) => Some("7d"),
         _ => None,
     };
-    let can_send =
-        !*sending.read() && !*uploading_media.read() && !message_input.read().trim().is_empty();
+    let has_staged_files = !staged_files.read().is_empty();
+    let can_send = !*sending.read()
+        && !*uploading_media.read()
+        && (!message_input.read().trim().is_empty() || has_staged_files);
 
     rsx! {
         div {
@@ -1131,6 +1179,53 @@ fn DmComposer(
                         aria_label: "Cancel reply",
                         onclick: move |_| reply_to.set(None),
                         XIcon { class: "w-3.5 h-3.5".to_string() }
+                    }
+                }
+            }
+
+            if has_staged_files {
+                div { class: "mx-3 sm:mx-4 mt-2 p-2.5 rounded-xl border border-primary/25 bg-primary/8 space-y-2",
+                    div { class: "flex items-center justify-between gap-2 text-[11px]",
+                        span { class: "font-semibold text-foreground inline-flex items-center gap-1.5",
+                            LockIcon { class: "w-3.5 h-3.5 text-primary".to_string() }
+                            "Staged encrypted attachments ({staged_files.read().len()}) — review and tap Send"
+                        }
+                        button {
+                            r#type: "button",
+                            disabled: *sending.read(),
+                            class: "text-muted-foreground hover:text-destructive font-medium cursor-pointer disabled:opacity-50",
+                            onclick: move |_| staged_files.write().clear(),
+                            "Clear"
+                        }
+                    }
+                    div { class: "flex flex-wrap gap-1.5",
+                        for (idx, f) in staged_files.read().iter().enumerate() {
+                            {
+                                let size_lbl = crate::utils::format::format_bytes(f.bytes.len());
+                                rsx! {
+                                    span {
+                                        key: "dm-st-{idx}-{f.name}",
+                                        class: "inline-flex items-center gap-1.5 pl-2.5 pr-1.5 py-1 rounded-full border border-border bg-card text-xs text-foreground",
+                                        FileIcon { class: "w-3.5 h-3.5 text-muted-foreground shrink-0".to_string() }
+                                        span { class: "max-w-[160px] truncate font-medium", "{f.name}" }
+                                        span { class: "text-[10px] text-muted-foreground", "{size_lbl}" }
+                                        button {
+                                            r#type: "button",
+                                            aria_label: "Remove staged attachment",
+                                            disabled: *sending.read(),
+                                            class: "p-0.5 rounded-full hover:bg-accent text-muted-foreground hover:text-foreground cursor-pointer disabled:opacity-50",
+                                            onclick: move |_| {
+                                                let mut list = staged_files.write();
+                                                if idx < list.len() {
+                                                    list.remove(idx);
+                                                }
+                                            },
+                                            XIcon { class: "w-3 h-3".to_string() }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }

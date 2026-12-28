@@ -140,6 +140,8 @@ web-sys = { workspace = true, optional = true, features = [
     "RequestMode",
     "RequestRedirect",
     "Response",
+    "Cache",
+    "CacheStorage",
 ] }
 
 # Native / desktop / mobile dependencies

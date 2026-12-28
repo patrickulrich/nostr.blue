@@ -1,11 +1,12 @@
 use crate::components::chat::format_chat_day_label;
 use crate::components::icons::{
-    AlertTriangleIcon, ArrowLeftIcon, CheckIcon, PenSquareIcon, RefreshIcon, SearchIcon, SendIcon,
-    SpinnerIcon, XIcon,
+    AlertTriangleIcon, ArrowLeftIcon, CheckIcon, FileIcon, LockIcon, PenSquareIcon, RefreshIcon,
+    SearchIcon, SendIcon, SpinnerIcon, XIcon,
 };
 use crate::components::modal::ModalSize;
 use crate::components::{Modal, UserAvatar, WotAuthorCue};
 use crate::hooks::use_profile_typeahead::{use_profile_typeahead, TypeaheadOptions};
+use crate::hooks::PickedFile;
 use crate::stores::{auth_store, dms, profiles};
 use crate::utils::format::format_npub_short;
 use dioxus::prelude::*;
@@ -150,6 +151,8 @@ pub(super) fn DmHistoryStatusModal(
 /// and optional NIP-14 Group Subject.
 #[component]
 pub(super) fn NewDMComposer(
+    #[props(default)] initial_text: Option<String>,
+    #[props(default)] initial_files: Vec<PickedFile>,
     on_cancel: EventHandler<()>,
     on_send: EventHandler<String>,
 ) -> Element {
@@ -157,7 +160,8 @@ pub(super) fn NewDMComposer(
     let mut selected_peers = use_signal(Vec::<String>::new);
     let mut inbox_status = use_signal(HashMap::<String, Option<bool>>::new);
     let mut subject_input = use_signal(String::new);
-    let mut message_input = use_signal(String::new);
+    let mut message_input = use_signal(move || initial_text.unwrap_or_default());
+    let mut staged_files = use_signal(move || initial_files);
     let mut sending = use_signal(|| false);
     let mut error = use_signal(|| None::<String>);
 
@@ -220,11 +224,12 @@ pub(super) fn NewDMComposer(
             }
         }
         let content = message_input.peek().clone();
+        let files_to_send = staged_files.peek().clone();
         let subject = subject_input.peek().trim().to_string();
         let subject_opt = (!subject.is_empty()).then_some(subject);
-        if peers.is_empty() || content.trim().is_empty() {
+        if peers.is_empty() || (content.trim().is_empty() && files_to_send.is_empty()) {
             error.set(Some(
-                "Choose at least one recipient and enter a message.".to_string(),
+                "Choose at least one recipient and enter a message or attachment.".to_string(),
             ));
             return;
         }
@@ -240,20 +245,50 @@ pub(super) fn NewDMComposer(
         sending.set(true);
         error.set(None);
         spawn(async move {
-            match dms::send_dm_with_options(canonical_key.clone(), content, None, subject_opt).await
-            {
-                Ok(_) => on_send.call(canonical_key),
-                Err(e) => {
-                    error.set(Some(e));
-                    sending.set(false);
+            for file in files_to_send {
+                match dms::send_dm_media(
+                    canonical_key.clone(),
+                    file.bytes,
+                    file.name.clone(),
+                    file.mime_type,
+                    None,
+                    subject_opt.clone(),
+                )
+                .await
+                {
+                    Ok(_) => {
+                        let mut rem = staged_files.write();
+                        if !rem.is_empty() {
+                            rem.remove(0);
+                        }
+                    }
+                    Err(e) => {
+                        error.set(Some(format!("Failed to send {}: {e}", file.name)));
+                        sending.set(false);
+                        return;
+                    }
                 }
+            }
+            if !content.trim().is_empty() {
+                match dms::send_dm_with_options(canonical_key.clone(), content, None, subject_opt)
+                    .await
+                {
+                    Ok(_) => on_send.call(canonical_key),
+                    Err(e) => {
+                        error.set(Some(e));
+                        sending.set(false);
+                    }
+                }
+            } else {
+                on_send.call(canonical_key);
             }
         });
     };
 
+    let has_staged_files = !staged_files.read().is_empty();
     let can_send = !*sending.read()
         && (!peers_now.is_empty() || !query.read().trim().is_empty())
-        && !message_input.read().trim().is_empty();
+        && (!message_input.read().trim().is_empty() || has_staged_files);
 
     rsx! {
         div { class: "flex-1 flex flex-col overflow-y-auto scrollbar-styled p-4 sm:p-6 max-w-2xl w-full mx-auto space-y-5",
@@ -420,9 +455,56 @@ pub(super) fn NewDMComposer(
                 }
             }
 
+            if has_staged_files {
+                div { class: "p-3 rounded-2xl border border-primary/25 bg-primary/8 space-y-2",
+                    div { class: "flex items-center justify-between gap-2 text-xs",
+                        span { class: "font-semibold text-foreground inline-flex items-center gap-1.5",
+                            LockIcon { class: "w-3.5 h-3.5 text-primary".to_string() }
+                            "Encrypted Attachments ({staged_files.read().len()})"
+                        }
+                        button {
+                            r#type: "button",
+                            disabled: *sending.read(),
+                            class: "text-xs text-muted-foreground hover:text-destructive cursor-pointer disabled:opacity-50",
+                            onclick: move |_| staged_files.write().clear(),
+                            "Clear"
+                        }
+                    }
+                    div { class: "flex flex-wrap gap-1.5",
+                        for (idx, f) in staged_files.read().iter().enumerate() {
+                            {
+                                let size_lbl = crate::utils::format::format_bytes(f.bytes.len());
+                                rsx! {
+                                    span {
+                                        key: "newdm-st-{idx}-{f.name}",
+                                        class: "inline-flex items-center gap-1.5 pl-2.5 pr-1.5 py-1 rounded-full border border-border bg-card text-xs text-foreground",
+                                        FileIcon { class: "w-3.5 h-3.5 text-muted-foreground shrink-0".to_string() }
+                                        span { class: "max-w-[180px] truncate font-medium", "{f.name}" }
+                                        span { class: "text-[10px] text-muted-foreground", "{size_lbl}" }
+                                        button {
+                                            r#type: "button",
+                                            aria_label: "Remove staged attachment",
+                                            disabled: *sending.read(),
+                                            class: "p-0.5 rounded-full hover:bg-accent text-muted-foreground hover:text-foreground cursor-pointer disabled:opacity-50",
+                                            onclick: move |_| {
+                                                let mut list = staged_files.write();
+                                                if idx < list.len() {
+                                                    list.remove(idx);
+                                                }
+                                            },
+                                            XIcon { class: "w-3 h-3".to_string() }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             div { class: "space-y-1.5",
                 label { class: "block text-xs font-semibold uppercase tracking-wide text-muted-foreground",
-                    "Message"
+                    if has_staged_files { "Message (optional)" } else { "Message" }
                 }
                 textarea {
                     class: "w-full px-3.5 py-2.5 text-sm rounded-2xl border border-border bg-background focus:outline-hidden focus:ring-2 focus:ring-blue-500/40 resize-none scrollbar-minimal",

@@ -33,6 +33,10 @@ pub struct MediaUploaderProps {
     /// Offer an inline "From Blossom Library" tab alongside new uploads.
     #[props(default = true)]
     pub show_library_picker: bool,
+    /// Optional pre-staged local file (e.g. from an OS share intent). Shown in
+    /// the upload confirmation card without auto-uploading silently.
+    #[props(default)]
+    pub initial_file: Option<PickedFile>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -45,7 +49,8 @@ enum UploaderSource {
 pub fn MediaUploader(props: MediaUploaderProps) -> Element {
     let mut source_tab = use_signal(|| UploaderSource::Upload);
     let mut drag_over = use_signal(|| false);
-    let mut selected_file = use_signal(|| None::<PickedFile>);
+    let initial_file_seed = props.initial_file.clone();
+    let mut selected_file = use_signal(move || initial_file_seed);
     let mut quality = use_signal(|| 80u8);
     let mut uploading = use_signal(|| false);
     let mut error = use_signal(|| None::<String>);

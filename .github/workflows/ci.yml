@@ -90,7 +90,10 @@ jobs:
       - name: Verify Android variant source & Cargo feature boundaries
         run: ./scripts/verify-android-variants.sh --source-only
 
-      - name: Verify release changelog on release/* or main PRs
+      - name: Verify Digital Asset Links schema (public/.well-known/assetlinks.json)
+        run: ./scripts/verify-assetlinks.sh
+
+      - name: Verify release changelog & Digital Asset Links fingerprints on release/* or main PRs
         if: startsWith(github.base_ref, 'release/') || github.base_ref == 'main'
         run: |
           VERSION="$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml | head -n1)"
@@ -100,6 +103,7 @@ jobs:
             exit 1
           fi
           echo "Verified changelog present: $CHANGELOG"
+          ./scripts/verify-assetlinks.sh --strict
 
   wasm-conformance:
     name: Wasm IndexedDB Conformance

@@ -131,6 +131,8 @@ pub fn reset_in_memory_account_state() {
 pub async fn reset_all_account_state_async() {
     #[cfg(feature = "web")]
     crate::services::nsite::web_bridge::clear_web_nsite_cache().await;
+    #[cfg(feature = "web")]
+    crate::platform::web_share_target::clear_all_web_share_caches().await;
     #[cfg(feature = "places")]
     if crate::platform::secure_storage::delete_secret_async("btcmap_session_v4")
         .await
@@ -318,6 +320,17 @@ fn reset_platform_and_prompt_state() {
         crate::stores::auth_store::PasswordPromptState::default();
     *crate::stores::ui::back_navigation::PENDING_CREATE_MODAL.write() = None;
     *crate::stores::ui::back_navigation::ACCOUNT_SWITCHER_OPEN.write() = false;
+    use crate::stores::ui::incoming_share;
+    let dropped_share = incoming_share::PENDING_INCOMING_SHARE.write().take();
+    #[cfg(feature = "mobile_platform")]
+    if let Some(payload) = dropped_share
+        && let incoming_share::IncomingShareOrigin::AndroidBatch(batch_id) = payload.origin
+    {
+        crate::platform::android_intents::cleanup_staged_share_batch(&batch_id);
+    }
+    #[cfg(not(feature = "mobile_platform"))]
+    let _ = dropped_share;
+    *incoming_share::PENDING_SHARE_SEED.write() = None;
     *nostrblue_core::lifecycle::CART_DRAWER_OPEN.write() = false;
     *nostrblue_core::lifecycle::LIVE_MINI_PLAYER_ACTIVE.write() = false;
     *nostrblue_core::lifecycle::AUDIO_PLAYER_CHROME.write() =
@@ -819,6 +832,8 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("crates/core/src/lifecycle.rs", "ACTIVE_QUICK_AI_CONTEXT", "stores/account_reset.rs"),
     ("crates/ai-chat/src/stores/ai_chat_seed_store.rs", "PENDING_AI_CHAT_PROMOTION", "routes/ai_chat_split.rs"),
     ("crates/core/src/stores/ui/mod.rs", "PENDING_CREATE_MODAL", "stores/account_reset.rs"),
+    ("crates/core/src/stores/ui/incoming_share.rs", "PENDING_INCOMING_SHARE", "stores/account_reset.rs"),
+    ("crates/core/src/stores/ui/incoming_share.rs", "PENDING_SHARE_SEED", "stores/account_reset.rs"),
     ("stores/ui/back_navigation.rs", "ACCOUNT_SWITCHER_OPEN", "stores/account_reset.rs"),
     ("crates/ai-chat/src/stores/ai_provider_store.rs", "AI_PROVIDER_STATE", "crates/ai-chat/src/stores/ai_provider_store.rs"),
     ("crates/ai-chat/src/stores/ai_provider_store.rs", "PROVIDER_STATE_SAVE_EVENT", "crates/ai-chat/src/stores/ai_provider_store.rs"),
@@ -1551,6 +1566,11 @@ mod tests {
             "scheduled_posts::SCHEDULED_POSTS_VERSION; back_navigation::ACCOUNT_SWITCHER_OPEN",
             seed_scheduled_and_switcher_state,
             scheduled_and_switcher_state_cleared,
+        ),
+        (
+            "incoming_share::PENDING_INCOMING_SHARE, PENDING_SHARE_SEED",
+            seed_incoming_share_state,
+            incoming_share_state_cleared,
         ),
     ];
 
@@ -2860,6 +2880,29 @@ mod tests {
     fn scheduled_and_switcher_state_cleared() -> bool {
         *crate::stores::content::scheduled_posts::SCHEDULED_POSTS_VERSION.peek() == 0
             && !*crate::stores::ui::back_navigation::ACCOUNT_SWITCHER_OPEN.peek()
+    }
+
+    fn seed_incoming_share_state() {
+        *crate::stores::ui::incoming_share::PENDING_INCOMING_SHARE.write() = Some(
+            crate::stores::ui::incoming_share::IncomingSharePayload::from_query_params(
+                Some("Seed title".to_string()),
+                Some("Seed body".to_string()),
+                None,
+            ),
+        );
+        *crate::stores::ui::incoming_share::PENDING_SHARE_SEED.write() =
+            Some(crate::stores::ui::incoming_share::ShareComposerSeed::Note {
+                text: "seed".to_string(),
+                files: Vec::new(),
+            });
+    }
+    fn incoming_share_state_cleared() -> bool {
+        crate::stores::ui::incoming_share::PENDING_INCOMING_SHARE
+            .peek()
+            .is_none()
+            && crate::stores::ui::incoming_share::PENDING_SHARE_SEED
+                .peek()
+                .is_none()
     }
 
     #[cfg(any(target_family = "wasm", feature = "mobile_platform"))]

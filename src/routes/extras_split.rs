@@ -157,8 +157,14 @@ pub enum ExtrasChunkArgs {
     },
     WebBookmarks,
     WebBookmarkViewer { naddr: String },
-    // Blossom, DVM, Relays, Welcome, PublishQueue, Legal/About
+    // Blossom, ShareIntake, DVM, Relays, Welcome, PublishQueue, Legal/About
     BlossomPage,
+    ShareIntake {
+        id: Option<String>,
+        title: Option<String>,
+        text: Option<String>,
+        url: Option<String>,
+    },
     Dvm,
     RelayExplorer,
     RelayDetail { relay_id: String },
@@ -343,8 +349,23 @@ fn render_extras_chunk(args: ExtrasChunkArgs) -> Element {
         ExtrasChunkArgs::WebBookmarkViewer { naddr } => {
             rsx! { crate::components::viewers::WebBookmarkViewer { naddr: Some(naddr) } }
         }
-        // Blossom, DVM, Relays, Welcome, PublishQueue, Legal/About
+        // Blossom, ShareIntake, DVM, Relays, Welcome, PublishQueue, Legal/About
         ExtrasChunkArgs::BlossomPage => rsx! { crate::routes::blossom::BlossomPage {} },
+        ExtrasChunkArgs::ShareIntake {
+            id,
+            title,
+            text,
+            url,
+        } => {
+            rsx! {
+                crate::routes::share_intake::ShareIntake {
+                    id,
+                    title,
+                    text,
+                    url,
+                }
+            }
+        }
         ExtrasChunkArgs::Dvm => rsx! { crate::routes::dvm::DVM {} },
         ExtrasChunkArgs::RelayExplorer => rsx! { crate::routes::relay_explorer::RelayExplorer {} },
         ExtrasChunkArgs::RelayDetail { relay_id } => {
@@ -694,10 +715,25 @@ pub fn WebBookmarkViewerLazy(naddr: String) -> Element {
     rsx! { LazyVerticalBoundary { loader: EXTRAS_LOADER, args: ExtrasChunkArgs::WebBookmarkViewer { naddr }, label: "Web Bookmark".to_string() } }
 }
 
-// --- Blossom, DVM, Relays, Welcome, PublishQueue, Legal/About ---
+// --- Blossom, ShareIntake, DVM, Relays, Welcome, PublishQueue, Legal/About ---
 #[component]
 pub fn BlossomPage() -> Element {
     rsx! { LazyVerticalBoundary { loader: EXTRAS_LOADER, args: ExtrasChunkArgs::BlossomPage, label: "Blossom".to_string() } }
+}
+#[component]
+pub fn ShareIntake(
+    id: Option<String>,
+    title: Option<String>,
+    text: Option<String>,
+    url: Option<String>,
+) -> Element {
+    rsx! {
+        LazyVerticalBoundary {
+            loader: EXTRAS_LOADER,
+            args: ExtrasChunkArgs::ShareIntake { id, title, text, url },
+            label: "Share".to_string(),
+        }
+    }
 }
 #[component]
 pub fn DVM() -> Element {

@@ -21,6 +21,7 @@ if git grep -niE "amethyst|mia ?luna|gc-alexandria" -- src crates AGENTS.md READ
     exit 1
 fi
 ./scripts/verify-android-variants.sh --source-only
+./scripts/verify-assetlinks.sh
 
 if [ "$MODE" = "--fast" ]; then
     echo "=== [Fast] Running source_hygiene ==="

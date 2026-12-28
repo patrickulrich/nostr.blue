@@ -1,9 +1,16 @@
 // nostr.blue Service Worker
-const CACHE_NAME = 'nostr-blue-v5';
+const CACHE_NAME = 'nostr-blue-v6';
 const NSITE_CACHE_NAME = 'nostr-blue-nsite-v2';
+const SHARE_CACHE_NAME = 'nostr-blue-share-v1';
+const SHARE_TTL_MS = 15 * 60 * 1000;
+const MAX_SHARE_FILES = 20;
+const MAX_SHARE_FILE_BYTES = 100 * 1024 * 1024;
+const MAX_SHARE_BATCH_BYTES = 150 * 1024 * 1024;
+const MAX_SHARE_TEXT_CHARS = 32 * 1024;
 const DEFAULT_NOTIFICATION_PATH = '/notifications';
 const MAX_CACHED_NAV_ENTRIES = 20;
 const ROOT_NETWORK_FIRST = new Set([
+  '/manifest.json',
   '/disable-create-task.js',
   '/git-worker.js',
   '/scruple-worker.js',
@@ -154,19 +161,180 @@ async function discoverActiveAssets(cache) {
   return active;
 }
 
+function generateShareId() {
+  if (self.crypto && typeof self.crypto.randomUUID === 'function') {
+    return self.crypto.randomUUID().replace(/-/g, '');
+  }
+  const bytes = new Uint8Array(16);
+  if (self.crypto && typeof self.crypto.getRandomValues === 'function') {
+    self.crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+function clampShareString(val) {
+  if (typeof val !== 'string') return null;
+  const trimmed = val.trim();
+  if (!trimmed) return null;
+  return trimmed.length > MAX_SHARE_TEXT_CHARS ? trimmed.slice(0, MAX_SHARE_TEXT_CHARS) : trimmed;
+}
+
+async function pruneExpiredShareEntries() {
+  try {
+    const shareCache = await caches.open(SHARE_CACHE_NAME);
+    const keys = await shareCache.keys();
+    const cutoff = Date.now() - SHARE_TTL_MS;
+    const expiredPrefixes = [];
+    for (const req of keys) {
+      const p = new URL(req.url).pathname;
+      if (!p.startsWith('/__share__/') || !p.endsWith('/meta.json')) continue;
+      try {
+        const resp = await shareCache.match(req);
+        const meta = resp ? await resp.json() : null;
+        if (!meta || typeof meta.createdAt !== 'number' || meta.createdAt < cutoff) {
+          expiredPrefixes.push(p.slice(0, -'meta.json'.length));
+        }
+      } catch (_) {
+        expiredPrefixes.push(p.slice(0, -'meta.json'.length));
+      }
+    }
+    if (expiredPrefixes.length > 0) {
+      await Promise.all(
+        keys
+          .filter((req) => {
+            const p = new URL(req.url).pathname;
+            return expiredPrefixes.some((prefix) => p.startsWith(prefix));
+          })
+          .map((req) => shareCache.delete(req))
+      );
+    }
+  } catch (err) {
+    console.warn('[SW] Share cache prune skipped:', err);
+  }
+}
+
+async function handleShareTargetPost(request) {
+  try {
+    const formData = await request.formData();
+    const title = clampShareString(formData.get('title'));
+    const text = clampShareString(formData.get('text'));
+    const url = clampShareString(formData.get('url'));
+    const rawFiles = formData
+      .getAll('media')
+      .filter((entry) => entry && typeof entry === 'object' && typeof entry.arrayBuffer === 'function' && entry.size > 0);
+
+    const shareId = generateShareId();
+    const shareCache = await caches.open(SHARE_CACHE_NAME);
+    const filesMeta = [];
+    let totalBytes = 0;
+
+    const capped = rawFiles.slice(0, MAX_SHARE_FILES);
+    for (let i = 0; i < capped.length; i++) {
+      const file = capped[i];
+      const name = typeof file.name === 'string' && file.name.trim() ? file.name.trim().slice(0, 128) : `shared_${i + 1}`;
+      const mimeType = typeof file.type === 'string' && file.type.trim() ? file.type.trim() : 'application/octet-stream';
+      const size = typeof file.size === 'number' ? file.size : 0;
+      const fileId = `f_${i}`;
+      const cacheKey = `/__share__/${shareId}/file/${i}`;
+
+      if (size > MAX_SHARE_FILE_BYTES) {
+        filesMeta.push({
+          id: fileId,
+          cacheKey: '',
+          name,
+          mimeType,
+          sizeBytes: size,
+          error: 'File exceeds 100 MB limit',
+        });
+        continue;
+      }
+      if (totalBytes + size > MAX_SHARE_BATCH_BYTES) {
+        filesMeta.push({
+          id: fileId,
+          cacheKey: '',
+          name,
+          mimeType,
+          sizeBytes: size,
+          error: 'Shared batch exceeds 150 MB total limit',
+        });
+        continue;
+      }
+
+      const buf = await file.arrayBuffer();
+      totalBytes += buf.byteLength;
+      await shareCache.put(
+        cacheKey,
+        new Response(buf, {
+          status: 200,
+          headers: {
+            'Content-Type': mimeType,
+            'X-Content-Type-Options': 'nosniff',
+          },
+        })
+      );
+      filesMeta.push({
+        id: fileId,
+        cacheKey,
+        name,
+        mimeType,
+        sizeBytes: buf.byteLength,
+        error: null,
+      });
+    }
+
+    if (rawFiles.length > MAX_SHARE_FILES) {
+      filesMeta.push({
+        id: 'overflow',
+        cacheKey: '',
+        name: `${rawFiles.length - MAX_SHARE_FILES} additional file(s)`,
+        mimeType: 'application/octet-stream',
+        sizeBytes: 0,
+        error: `Only the first ${MAX_SHARE_FILES} shared files can be attached at once`,
+      });
+    }
+
+    const meta = {
+      id: shareId,
+      createdAt: Date.now(),
+      title,
+      text,
+      url,
+      files: filesMeta,
+    };
+    await shareCache.put(
+      `/__share__/${shareId}/meta.json`,
+      new Response(JSON.stringify(meta), {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/json; charset=utf-8',
+          'X-Content-Type-Options': 'nosniff',
+        },
+      })
+    );
+
+    return Response.redirect(`/share?id=${encodeURIComponent(shareId)}`, 303);
+  } catch (err) {
+    console.warn('[SW] Failed to process share_target POST:', err);
+    return Response.redirect('/share', 303);
+  }
+}
+
 // Activate - clean old caches and prune stale hashed assets
 self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys().then((keys) =>
       Promise.all(
         keys
-          .filter((k) => k !== CACHE_NAME && k !== NSITE_CACHE_NAME)
+          .filter((k) => k !== CACHE_NAME && k !== NSITE_CACHE_NAME && k !== SHARE_CACHE_NAME)
           .map((k) => {
             console.log('[SW] Removing old cache:', k);
             return caches.delete(k);
           })
       )
     ).then(async () => {
+      await pruneExpiredShareEntries();
       try {
         const cache = await caches.open(CACHE_NAME);
         const cachedKeys = await cache.keys();
@@ -205,7 +373,17 @@ self.addEventListener('activate', (event) => {
 
 // Fetch - network first for navigation, cache first for assets
 self.addEventListener('fetch', (event) => {
-  // Skip non-GET requests
+  // Intercept PWA Web Share Target POST before skipping non-GET requests.
+  if (event.request.method === 'POST' && isSameOriginUrl(event.request.url)) {
+    const postPath = new URL(event.request.url).pathname;
+    if (postPath === '/share-target') {
+      event.respondWith(handleShareTargetPost(event.request));
+      return;
+    }
+    return;
+  }
+
+  // Skip other non-GET requests
   if (event.request.method !== 'GET') return;
 
   // Skip cross-origin requests (relay connections, APIs, etc.)
@@ -213,6 +391,25 @@ self.addEventListener('fetch', (event) => {
 
   // Serve verified NIP-5A / NIP-5D nsite files from dedicated CacheStorage.
   const pathname = new URL(event.request.url).pathname;
+
+  // Never intercept or SPA-fallback /.well-known/* (e.g. Digital Asset Links).
+  if (pathname.startsWith('/.well-known/')) return;
+
+  // Block direct browser navigation/fetches to internal share cache keys
+  // so untrusted shared files can never execute in the main browsing context.
+  if (pathname.startsWith('/__share__/')) {
+    event.respondWith(
+      new Response('Direct access to staged share payloads is forbidden', {
+        status: 403,
+        headers: {
+          'Content-Type': 'text/plain; charset=utf-8',
+          'X-Content-Type-Options': 'nosniff',
+          'Content-Security-Policy': "default-src 'none'; sandbox;",
+        },
+      })
+    );
+    return;
+  }
   if (pathname.startsWith('/__nsite__/')) {
     // Reject top-level document navigations to `/__nsite__/` so untrusted
     // nsite HTML can never execute in the main nostr.blue browsing context.

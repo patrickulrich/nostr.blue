@@ -14,7 +14,7 @@ use crate::hooks::use_stale_guard::use_stale_guard;
 /// `(canonical_pubkey_hex, relay_hints)` on frame 0 so navigating to any user
 /// profile bypasses `AddressState::Loading` and `USER_RELAYS_APPLIED` delays.
 fn try_decode_profile_address(address: &str) -> Option<(String, Vec<String>)> {
-    let trimmed = address.trim();
+    let trimmed = nostrblue_protocol::deep_links::without_any_nostr_scheme(address);
     let lower = trimmed.to_ascii_lowercase();
     if !lower.starts_with("npub1") && !lower.starts_with("nprofile1") {
         return None;
@@ -35,7 +35,7 @@ fn try_decode_profile_address(address: &str) -> Option<(String, Vec<String>)> {
 /// `LiveStreamPlayer` when async signer / NIP-65 relays settle.
 fn try_decode_live_stream_address(address: &str) -> Option<(String, String, Vec<String>)> {
     let (clean, _) = extract_invite_code(address);
-    let trimmed = clean.trim();
+    let trimmed = nostrblue_protocol::deep_links::without_any_nostr_scheme(clean);
     if !trimmed.to_ascii_lowercase().starts_with("naddr1") {
         return None;
     }
@@ -686,14 +686,16 @@ fn extract_invite_code(address: &str) -> (&str, Option<String>) {
 }
 
 async fn resolve_address(address: &str) -> std::result::Result<AddressState, String> {
-    let (clean_address, invite_code) = extract_invite_code(address);
-    if clean_address.starts_with("nsec") || clean_address.starts_with("ncryptsec") {
+    let (raw_clean, invite_code) = extract_invite_code(address);
+    let clean_address = nostrblue_protocol::deep_links::without_any_nostr_scheme(raw_clean);
+    let lower_clean = clean_address.to_ascii_lowercase();
+    if lower_clean.starts_with("nsec") || lower_clean.starts_with("ncryptsec") {
         return Err(
             "🔒 This is a private key! Never share it or paste it into websites.".to_string(),
         );
     }
 
-    if clean_address.starts_with("nrelay") {
+    if lower_clean.starts_with("nrelay") {
         return Err("Relay URLs (nrelay) are not yet supported.".to_string());
     }
 

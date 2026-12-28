@@ -1,28 +1,38 @@
 use crate::components::icons::{
-    AlertTriangleIcon, CheckIcon, ClockIcon, CodeBracketIcon, GlobeIcon, XIcon,
+    AlertTriangleIcon, CheckIcon, ClockIcon, CodeBracketIcon, FileIcon, GlobeIcon, SpinnerIcon,
+    UploadIcon, XIcon,
 };
 use crate::components::toast::show_queued_toast;
 use crate::components::composer::{format_future_countdown, format_schedule_local_short};
 use crate::components::{
-    ComposerBody, ComposerCard, ComposerDraftBadge, ComposerSegmentedControl, ComposerShell,
-    ComposerWidth, DraftDiscardModal, ScheduleTarget, SegmentedOption,
+    BlossomServerSelect, ComposerBody, ComposerCard, ComposerDraftBadge, ComposerSegmentedControl,
+    ComposerShell, ComposerWidth, DraftDiscardModal, ScheduleTarget, SegmentedOption,
 };
 use crate::feeds::cache as feed_cache;
 use crate::hooks::use_composer_editor::{
     restore_draft_or_empty, use_composer_editor, ComposerConfig,
 };
 use crate::hooks::use_stale_guard::use_stale_guard;
-use crate::hooks::{calculate_multi_hash, use_unsaved_changes};
+use crate::hooks::{calculate_multi_hash, use_unsaved_changes, PickedFile};
 use crate::routes::Route;
 use crate::stores::create_menu_store::CreateAction;
+use crate::stores::media::{blossom_store, imeta};
 use crate::stores::{
     auth_store,
     nostr_client::{publish_note_tracked, PublishOptions, HAS_SIGNER},
     relay,
 };
+use crate::utils::format::format_bytes;
 use crate::utils::repost::FeedItem;
 use dioxus::prelude::*;
 use nostrblue_ui::toast::consume_toast;
+
+#[derive(Clone, Debug, PartialEq)]
+struct StagedSharedAttachment {
+    id: u64,
+    file: PickedFile,
+    preview_url: Option<String>,
+}
 
 #[derive(Clone, PartialEq)]
 pub enum NoteMode {
@@ -75,6 +85,50 @@ pub fn NoteComposer(mode: NoteMode) -> Element {
     let is_authenticated = use_memo(move || auth_store::AUTH_STATE.read().is_authenticated);
     let has_signer = *HAS_SIGNER.read();
 
+    let is_fullpage_unquoted = matches!(&mode, NoteMode::FullPage { quote: None });
+    let shared_seed = use_hook(|| {
+        if is_fullpage_unquoted {
+            crate::stores::ui::incoming_share::take_note_seed()
+        } else {
+            None
+        }
+    });
+    let is_shared_session = shared_seed.is_some();
+    let (shared_initial_text, shared_initial_files) = match shared_seed {
+        Some((t, f)) => (Some(t), f),
+        None => (None, Vec::new()),
+    };
+
+    let mut staged_shared_files: Signal<Vec<StagedSharedAttachment>> = use_signal(move || {
+        shared_initial_files
+            .into_iter()
+            .enumerate()
+            .map(|(idx, file)| {
+                let preview_url = if file.mime_type.to_ascii_lowercase().starts_with("image/") {
+                    crate::platform::download::create_object_url(&file.bytes, &file.mime_type)
+                } else {
+                    None
+                };
+                StagedSharedAttachment {
+                    id: (idx as u64) + 1,
+                    file,
+                    preview_url,
+                }
+            })
+            .collect()
+    });
+    let mut uploading_shared = use_signal(|| false);
+    let mut shared_upload_error = use_signal(|| Option::<String>::None);
+    let shared_blossom_server = use_signal(blossom_store::get_primary_server);
+
+    use_drop(move || {
+        for item in staged_shared_files.peek().iter() {
+            if let Some(ref u) = item.preview_url {
+                crate::platform::download::revoke_object_url(Some(u));
+            }
+        }
+    });
+
     let (draft_content, draft_mentions) = use_hook(|| restore_draft_or_empty("root"));
     let (initial_content, initial_mentions) = match &mode {
         NoteMode::FullPage { quote: Some(q) } => {
@@ -83,14 +137,19 @@ pub fn NoteComposer(mode: NoteMode) -> Element {
             let clean = q.strip_prefix("nostr:").unwrap_or(q);
             (format!("\nnostr:{}", clean), Vec::new())
         }
+        NoteMode::FullPage { quote: None } if is_shared_session => (
+            shared_initial_text.unwrap_or_default(),
+            Vec::new(),
+        ),
         _ => (draft_content, draft_mentions),
     };
 
-    // Quote sessions are ephemeral: persisting their content under the "root"
-    // draft context would clobber the user's regular home-composer draft.
+    // Quote and incoming-share sessions are ephemeral: persisting their content
+    // under the "root" draft context would clobber the user's regular draft.
     let quote_present = matches!(&mode, NoteMode::FullPage { quote: Some(_) });
+    let is_ephemeral_session = quote_present || is_shared_session;
     let editor = use_composer_editor(ComposerConfig {
-        draft_context: if quote_present {
+        draft_context: if is_ephemeral_session {
             None
         } else {
             Some("root".to_string())
@@ -459,7 +518,7 @@ pub fn NoteComposer(mode: NoteMode) -> Element {
         },
         NoteMode::FullPage { quote } => {
             let mut try_close = move || {
-                if !editor.content.read().is_empty() {
+                if !editor.content.read().is_empty() || !staged_shared_files.read().is_empty() {
                     show_discard.set(true);
                 } else if navigator.can_go_back() {
                     navigator.go_back();
@@ -471,12 +530,14 @@ pub fn NoteComposer(mode: NoteMode) -> Element {
             };
             let title = if quote.is_some() {
                 "Quote Note".to_string()
+            } else if is_shared_session {
+                "Share to Note".to_string()
             } else {
                 "New Note".to_string()
             };
             let draft_badge = if let Some(badge) = current_schedule.short_badge_label() {
                 Some(ComposerDraftBadge::Scheduled(badge))
-            } else if !quote_present && !editor.content.read().is_empty() {
+            } else if !is_ephemeral_session && !editor.content.read().is_empty() {
                 Some(ComposerDraftBadge::Saved("Draft saved".to_string()))
             } else {
                 None
@@ -518,7 +579,9 @@ pub fn NoteComposer(mode: NoteMode) -> Element {
                     } else {
                         "Posting…".to_string()
                     },
-                    can_submit: *editor.can_publish.read() && schedule_is_valid,
+                    can_submit: *editor.can_publish.read()
+                        && schedule_is_valid
+                        && !*uploading_shared.read(),
                     is_submitting: *editor.is_publishing.read(),
                     on_submit: handle_publish,
                     draft_badge,
@@ -563,6 +626,180 @@ pub fn NoteComposer(mode: NoteMode) -> Element {
                                     zap_splits: Some(zap_splits_state),
                                     preview_mode: Some(preview_mode),
                                     hide_submit_button: true,
+                                }
+                            }
+                        }
+
+                        // Staged shared media tray (explicit Blossom upload + NIP-92 imeta)
+                        if !staged_shared_files.read().is_empty() {
+                            div { class: "mt-4 pt-3.5 border-t border-border/70 space-y-3",
+                                div { class: "flex items-center justify-between gap-2",
+                                    div {
+                                        p { class: "text-xs font-semibold text-foreground",
+                                            "Shared Media ({staged_shared_files.read().len()})"
+                                        }
+                                        p { class: "text-[11px] text-muted-foreground",
+                                            "Files stay local until you upload to Blossom and insert their links."
+                                        }
+                                    }
+                                    button {
+                                        r#type: "button",
+                                        disabled: *uploading_shared.read(),
+                                        class: "text-xs font-medium text-muted-foreground hover:text-destructive transition cursor-pointer disabled:opacity-50",
+                                        onclick: move |_| {
+                                            let old = std::mem::take(&mut *staged_shared_files.write());
+                                            for item in old {
+                                                if let Some(ref u) = item.preview_url {
+                                                    crate::platform::download::revoke_object_url(Some(u));
+                                                }
+                                            }
+                                            shared_upload_error.set(None);
+                                        },
+                                        "Clear all"
+                                    }
+                                }
+
+                                div { class: "grid grid-cols-2 sm:grid-cols-3 gap-2",
+                                    for item in staged_shared_files.read().iter().cloned() {
+                                        {
+                                            let rm_id = item.id;
+                                            let size_lbl = format_bytes(item.file.bytes.len());
+                                            rsx! {
+                                                div {
+                                                    key: "sh-att-{item.id}",
+                                                    class: "relative rounded-xl border border-border bg-muted/30 overflow-hidden flex items-center gap-2 p-2",
+                                                    if let Some(ref prev) = item.preview_url {
+                                                        img {
+                                                            src: "{prev}",
+                                                            alt: "{item.file.name}",
+                                                            class: "w-10 h-10 rounded-lg object-cover shrink-0",
+                                                        }
+                                                    } else {
+                                                        div { class: "w-10 h-10 rounded-lg bg-muted flex items-center justify-center text-muted-foreground shrink-0",
+                                                            FileIcon { class: "w-4 h-4".to_string() }
+                                                        }
+                                                    }
+                                                    div { class: "min-w-0 flex-1",
+                                                        p { class: "text-xs font-medium text-foreground truncate", "{item.file.name}" }
+                                                        p { class: "text-[11px] text-muted-foreground", "{size_lbl}" }
+                                                    }
+                                                    button {
+                                                        r#type: "button",
+                                                        aria_label: "Remove shared attachment",
+                                                        disabled: *uploading_shared.read(),
+                                                        class: "p-1 rounded-full hover:bg-accent text-muted-foreground hover:text-foreground cursor-pointer shrink-0 disabled:opacity-50",
+                                                        onclick: move |_| {
+                                                            let mut list = staged_shared_files.write();
+                                                            if let Some(pos) = list.iter().position(|x| x.id == rm_id) {
+                                                                let removed = list.remove(pos);
+                                                                if let Some(ref u) = removed.preview_url {
+                                                                    crate::platform::download::revoke_object_url(Some(u));
+                                                                }
+                                                            }
+                                                        },
+                                                        XIcon { class: "w-3.5 h-3.5".to_string() }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if let Some(ref err) = *shared_upload_error.read() {
+                                    div { class: "p-2.5 rounded-xl bg-destructive/10 border border-destructive/25 text-destructive text-xs flex items-center gap-2",
+                                        AlertTriangleIcon { class: "w-4 h-4 shrink-0".to_string() }
+                                        span { "{err}" }
+                                    }
+                                }
+
+                                div { class: "flex flex-col sm:flex-row sm:items-end gap-2.5",
+                                    div { class: "flex-1",
+                                        BlossomServerSelect {
+                                            selected: shared_blossom_server,
+                                            label: Some("Blossom server".to_string()),
+                                            disabled: *uploading_shared.read(),
+                                        }
+                                    }
+                                    button {
+                                        r#type: "button",
+                                        disabled: *uploading_shared.read() || !has_signer,
+                                        class: "inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-full bg-primary text-primary-foreground hover:bg-primary/90 text-xs font-semibold transition cursor-pointer disabled:opacity-50 shrink-0",
+                                        onclick: move |_| {
+                                            if *uploading_shared.peek() {
+                                                return;
+                                            }
+                                            let items = staged_shared_files.peek().clone();
+                                            if items.is_empty() {
+                                                return;
+                                            }
+                                            let server_url = shared_blossom_server.peek().clone();
+                                            uploading_shared.set(true);
+                                            shared_upload_error.set(None);
+                                            let ed = editor;
+                                            spawn(async move {
+                                                let explicit_server =
+                                                    blossom_store::upload_target_for_selection(&server_url);
+                                                let mut failed_msgs: Vec<String> = Vec::new();
+                                                for item in items {
+                                                    let is_image = item
+                                                        .file
+                                                        .mime_type
+                                                        .to_ascii_lowercase()
+                                                        .starts_with("image/");
+                                                    let res = if is_image {
+                                                        blossom_store::upload_image_with_meta(
+                                                            item.file.bytes,
+                                                            item.file.mime_type,
+                                                            85,
+                                                            explicit_server.clone(),
+                                                        )
+                                                        .await
+                                                    } else {
+                                                        blossom_store::upload_file_with_meta(
+                                                            item.file.bytes,
+                                                            item.file.mime_type,
+                                                            explicit_server.clone(),
+                                                        )
+                                                        .await
+                                                    };
+                                                    match res {
+                                                        Ok(meta) => {
+                                                            let url = meta.url.clone();
+                                                            imeta::register_attachment(meta.into());
+                                                            ed.insert_with_spacing(url);
+                                                            let mut list = staged_shared_files.write();
+                                                            if let Some(pos) =
+                                                                list.iter().position(|x| x.id == item.id)
+                                                            {
+                                                                let removed = list.remove(pos);
+                                                                if let Some(ref u) = removed.preview_url {
+                                                                    crate::platform::download::revoke_object_url(Some(u));
+                                                                }
+                                                            }
+                                                        }
+                                                        Err(e) => {
+                                                            failed_msgs.push(format!(
+                                                                "{}: {e}",
+                                                                item.file.name
+                                                            ));
+                                                        }
+                                                    }
+                                                }
+                                                if !failed_msgs.is_empty() {
+                                                    shared_upload_error
+                                                        .set(Some(failed_msgs.join("; ")));
+                                                }
+                                                uploading_shared.set(false);
+                                            });
+                                        },
+                                        if *uploading_shared.read() {
+                                            SpinnerIcon { class: "w-3.5 h-3.5 animate-spin".to_string() }
+                                            span { "Uploading…" }
+                                        } else {
+                                            UploadIcon { class: "w-3.5 h-3.5".to_string() }
+                                            span { "Upload to Blossom & Insert" }
+                                        }
+                                    }
                                 }
                             }
                         }

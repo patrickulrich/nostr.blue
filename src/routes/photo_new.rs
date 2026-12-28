@@ -209,6 +209,30 @@ pub fn PhotoNew() -> Element {
         }
     });
 
+    // Consume one-shot incoming OS share seed into local staging (preserving
+    // EXIF GPS detection, crop/rotate/flip, and Public / Close Friends modes).
+    use_effect(move || {
+        if let Some((seed_title, seed_caption, seed_files)) =
+            crate::stores::ui::incoming_share::take_photo_seed()
+        {
+            if let Some(t) = seed_title
+                && title.peek().trim().is_empty()
+            {
+                title.set(t);
+            }
+            if let Some(c) = seed_caption
+                && caption.peek().trim().is_empty()
+            {
+                caption.set(c);
+            }
+            if !seed_files.is_empty() {
+                let results: Vec<Result<PickedFile, String>> =
+                    seed_files.into_iter().map(Ok).collect();
+                ingest_picked.call(results);
+            }
+        }
+    });
+
     let apply_coords_to_location = Callback::new(move |(lat, lon): (f64, f64)| {
         locating.set(true);
         spawn(async move {

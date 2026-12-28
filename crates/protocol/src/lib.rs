@@ -13,6 +13,7 @@ pub mod code_highlight;
 pub mod content_filter;
 pub mod data_state;
 pub mod date_math;
+pub mod deep_links;
 pub mod duration;
 pub mod error;
 pub mod event;

@@ -134,6 +134,26 @@ pub fn address(addr: &str) -> RoutePath {
     RoutePath(format!("/{}", enc(addr)))
 }
 
+pub fn protocol_open(uri: Option<&str>) -> RoutePath {
+    with_optional_query("/open", &[("uri", uri)])
+}
+
+pub fn share_intake(
+    id: Option<&str>,
+    title: Option<&str>,
+    text: Option<&str>,
+    url: Option<&str>,
+) -> RoutePath {
+    with_optional_query(
+        "/share",
+        &[("id", id), ("title", title), ("text", text), ("url", url)],
+    )
+}
+
+pub fn share_target() -> RoutePath {
+    RoutePath("/share-target".to_string())
+}
+
 pub fn notifications() -> RoutePath {
     RoutePath("/notifications".to_string())
 }

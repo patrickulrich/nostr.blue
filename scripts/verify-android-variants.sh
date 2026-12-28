@@ -93,6 +93,16 @@ for flavor in ("mobile", "playstore"):
         snippet = p.read_text(encoding="utf-8").rstrip("\n") if p.is_file() else ""
         text = text.replace(marker, snippet)
     ET.fromstring(text)
+    for required_attr in (
+        'android:launchMode="singleTask"',
+        'android:autoVerify="true"',
+        'android:host="nostr.blue"',
+        'android:scheme="nostr"',
+        'android:name="android.intent.action.SEND"',
+        'android:name="android.intent.action.SEND_MULTIPLE"',
+    ):
+        if required_attr not in text:
+            raise SystemExit(f"{flavor} merged manifest missing required deep-link/share declaration: {required_attr}")
     if flavor == "mobile":
         if "com.google.android.gms" in text:
             raise SystemExit("mobile merged manifest must not reference com.google.android.gms")

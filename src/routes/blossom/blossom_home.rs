@@ -101,6 +101,16 @@ pub fn BlossomPage() -> Element {
 
     let mut show_upload_sheet = use_signal(|| false);
     let mut dropped_files = use_signal(Vec::<PickedFile>::new);
+
+    // Consume one-shot incoming OS share seed into the Blossom UploadSheet.
+    use_effect(move || {
+        if let Some(files) = crate::stores::ui::incoming_share::take_blossom_seed()
+            && !files.is_empty()
+        {
+            dropped_files.set(files);
+            show_upload_sheet.set(true);
+        }
+    });
     let mut show_import_sheet = use_signal(|| false);
     let mut drag_over_page = use_signal(|| false);
     let mut bulk_deleting = use_signal(|| false);

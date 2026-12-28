@@ -58,12 +58,14 @@ pub mod pin;
 pub mod polls;
 pub mod publish_queue;
 pub mod privacy;
+pub mod protocol_open;
 pub mod workouts;
 pub mod recipes;
 pub mod relay_detail;
 pub mod relay_explorer;
 pub mod search;
 pub mod settings;
+pub mod share_intake;
 #[cfg(feature = "marketplace")]
 pub mod shop_split;
 pub mod sites;
@@ -122,10 +124,11 @@ use extras_split::{
     RecipeCookMode, RecipeFork, RecipeKitchen, RecipeNew, RecipesAll, RecipesByTag, RecipesHome,
     RelayDetail, RelayExplorer, Settings, SettingsAccount, SettingsAppearance, SettingsApps,
     SettingsBlocklist, SettingsMuted, SettingsNotifications, SettingsPrivacy, SettingsRelays,
-    SettingsSafety, SettingsSystem, SettingsTrust, SiteBrowser, SiteNew, SitesHome, Terms,
-    UserPins, VoiceMessageNew, VoiceMessages, WebBookmarks, WorkoutDetail, WorkoutNew,
+    SettingsSafety, SettingsSystem, SettingsTrust, ShareIntake, SiteBrowser, SiteNew, SitesHome,
+    Terms, UserPins, VoiceMessageNew, VoiceMessages, WebBookmarks, WorkoutDetail, WorkoutNew,
     Workouts, ZapGoalsHome, ZapGoalsNew,
 };
+use protocol_open::ProtocolOpen;
 use welcome_split::Welcome;
 #[cfg(feature = "chess")]
 use extras_split::{ChessGameDetail, ChessGameNew, ChessHome};

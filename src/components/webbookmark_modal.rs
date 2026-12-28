@@ -16,6 +16,11 @@ use nostr_sdk::prelude::Event as NostrEvent;
 #[derive(Clone, PartialEq)]
 pub enum BookmarkModalMode {
     Add,
+    AddPrefilled {
+        url: String,
+        title: Option<String>,
+        description: Option<String>,
+    },
     Edit(NostrEvent),
 }
 
@@ -33,6 +38,17 @@ pub fn WebBookmarkModal(
             String::new(),
             String::new(),
             String::new(),
+            String::new(),
+            Vec::new(),
+        ),
+        BookmarkModalMode::AddPrefilled {
+            url: u,
+            title: t,
+            description: d,
+        } => (
+            u.clone(),
+            t.clone().unwrap_or_default(),
+            d.clone().unwrap_or_default(),
             String::new(),
             Vec::new(),
         ),
@@ -122,9 +138,24 @@ pub fn WebBookmarkModal(
         });
     };
 
+    let prefilled_url_for_meta = match &mode {
+        BookmarkModalMode::AddPrefilled { url, .. } => Some(url.clone()),
+        BookmarkModalMode::Add | BookmarkModalMode::Edit(_) => None,
+    };
+    let mut prefill_meta_triggered = use_signal(|| false);
+    use_effect(move || {
+        if !*prefill_meta_triggered.peek()
+            && let Some(ref u) = prefilled_url_for_meta
+            && !u.trim().is_empty()
+        {
+            prefill_meta_triggered.set(true);
+            trigger_metadata_fetch(u.clone());
+        }
+    });
+
     let original_event_for_edit = match &mode {
         BookmarkModalMode::Edit(ev) => Some(ev.clone()),
-        BookmarkModalMode::Add => None,
+        BookmarkModalMode::Add | BookmarkModalMode::AddPrefilled { .. } => None,
     };
 
     let handle_submit = move |e: FormEvent| {

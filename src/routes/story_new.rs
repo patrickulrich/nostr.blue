@@ -190,13 +190,31 @@ pub fn StoryNew() -> Element {
                 crate::platform::download::revoke_object_url(Some(&media_url.peek()));
             }
             let (uri, is_obj) = local_preview_uri(&file.bytes, &file.mime_type);
-            is_video.set(video_mode || file.mime_type.starts_with("video/"));
+            let vid = file.mime_type.to_ascii_lowercase().starts_with("video/");
+            is_video.set(video_mode || vid);
             local_media.set(Some((file, is_obj)));
             media_url.set(uri);
             overlays.set(Vec::new());
             editing.set(None);
         }
         Err(e) => toast.error(e, ToastOptions::new()),
+    });
+
+    // Consume one-shot incoming OS share seed into local staging so the user
+    // gets an instant 9:16 canvas preview without uploading before confirmation.
+    use_effect(move || {
+        if let Some((seed_caption, seed_file)) =
+            crate::stores::ui::incoming_share::take_story_seed()
+        {
+            if let Some(c) = seed_caption
+                && caption.peek().trim().is_empty()
+            {
+                caption.set(c);
+            }
+            let vid = seed_file.mime_type.to_ascii_lowercase().starts_with("video/");
+            mode.set(if vid { PickMode::Video } else { PickMode::Photo });
+            on_local_picked.call(Ok(seed_file));
+        }
     });
 
     let do_publish = move |_| {
@@ -265,9 +283,45 @@ pub fn StoryNew() -> Element {
                     }
                 }
             } else {
+                // If the story came from local staged bytes (e.g. OS share intent),
+                // upload to Blossom on Share confirmation rather than silently on mount.
+                let final_url = if let Some((picked, _)) = local_snap {
+                    let is_img = picked.mime_type.to_ascii_lowercase().starts_with("image/");
+                    let upload_res = if is_img {
+                        crate::stores::media::blossom_store::upload_image_with_meta(
+                            picked.bytes,
+                            picked.mime_type,
+                            88,
+                            None,
+                        )
+                        .await
+                    } else {
+                        crate::stores::media::blossom_store::upload_file_with_meta(
+                            picked.bytes,
+                            picked.mime_type,
+                            None,
+                        )
+                        .await
+                    };
+                    match upload_res {
+                        Ok(meta) => {
+                            let uploaded_url = meta.url.clone();
+                            crate::stores::media::imeta::register_attachment(meta.into());
+                            uploaded_url
+                        }
+                        Err(e) => {
+                            error_message.set(Some(format!("Upload failed: {e}")));
+                            publishing.set(false);
+                            return;
+                        }
+                    }
+                } else {
+                    url
+                };
+
                 match nostr_client::publish_story_with_options(
                     caption_val,
-                    url,
+                    final_url,
                     vid,
                     dim,
                     overlays_val,
@@ -349,14 +403,6 @@ pub fn StoryNew() -> Element {
                             "inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs font-medium text-muted-foreground hover:text-foreground transition cursor-pointer"
                         },
                         onclick: move |_| {
-                            if is_cf {
-                                // Clear local-only Close Friends preview when switching to Public upload
-                                if let Some((_, true)) = local_media.write().take() {
-                                    crate::platform::download::revoke_object_url(Some(&media_url.peek()));
-                                }
-                                media_url.set(String::new());
-                                mode.set(PickMode::Choose);
-                            }
                             audience.set(StoryAudience::Public);
                         },
                         GlobeIcon { class: "w-3.5 h-3.5".to_string() }

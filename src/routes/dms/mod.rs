@@ -23,7 +23,7 @@ use crate::components::icons::{
     PenSquareIcon, RefreshIcon, SearchIcon, ShieldIcon, SpinnerIcon, XIcon,
 };
 use crate::components::{ClientInitializing, LoginModal, PublishQueueIndicator, ReportModal};
-use crate::hooks::FileSpec;
+use crate::hooks::{FileSpec, PickedFile};
 use crate::routes::sidebar::MobileMenuAvatarTrigger;
 use crate::stores::dms::LastDmSyncStoreStoreExt;
 use crate::stores::{auth_store, dms, nostr_client, profiles};
@@ -252,9 +252,20 @@ pub fn DMs() -> Element {
     let mut refreshing = use_signal(|| false);
     let mut loading_older = use_signal(|| false);
     let mut error = use_signal(|| None::<String>);
-    let mut selected_conversation = use_signal(|| dms::ACTIVE_DM_CONVERSATION.peek().clone());
+    let has_initial_dm_share =
+        crate::stores::ui::incoming_share::peek_dm_seed_tracked().is_some();
+    let mut selected_conversation = use_signal(move || {
+        if has_initial_dm_share {
+            None
+        } else {
+            dms::ACTIVE_DM_CONVERSATION.peek().clone()
+        }
+    });
     let mut selected_mls_group = use_signal(|| None::<String>);
     let mut new_dm_mode = use_signal(|| false);
+    let mut staged_convo_files = use_signal(Vec::<PickedFile>::new);
+    let mut new_dm_initial_text = use_signal(|| Option::<String>::None);
+    let mut new_dm_initial_files = use_signal(Vec::<PickedFile>::new);
     let mut active_tab = use_signal(|| DmTab::Known);
     let mut search_query = use_signal(String::new);
     let mut previews = use_signal(HashMap::<String, String>::new);
@@ -427,6 +438,7 @@ pub fn DMs() -> Element {
     } else {
         0
     };
+    let pending_dm_share = crate::stores::ui::incoming_share::peek_dm_seed_tracked();
 
     rsx! {
         div { class: "h-dynamic-screen flex flex-col overflow-hidden bg-background",
@@ -482,6 +494,15 @@ pub fn DMs() -> Element {
                                 class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-gradient-to-br from-blue-500 to-blue-600 hover:from-blue-600 hover:to-blue-700 text-white text-xs font-semibold shadow-sm shadow-blue-500/25 transition cursor-pointer",
                                 onclick: move |_| {
                                     active_tab.set(DmTab::Known);
+                                    if let Some((seed_text, seed_files)) =
+                                        crate::stores::ui::incoming_share::take_dm_seed()
+                                    {
+                                        new_dm_initial_text.set(seed_text);
+                                        new_dm_initial_files.set(seed_files);
+                                    } else {
+                                        new_dm_initial_text.set(None);
+                                        new_dm_initial_files.set(Vec::new());
+                                    }
                                     new_dm_mode.set(true);
                                     selected_conversation.set(None);
                                     selected_mls_group.set(None);
@@ -496,6 +517,61 @@ pub fn DMs() -> Element {
                     } else {
                         div { class: "lg:hidden shrink-0",
                             PublishQueueIndicator {}
+                        }
+                    }
+                }
+            }
+
+            if auth.is_authenticated
+                && let Some((ref share_text, ref share_files)) = pending_dm_share
+            {
+                div { class: "shrink-0 px-3 sm:px-4 py-2.5 bg-primary/10 border-b border-primary/25 flex flex-wrap items-center justify-between gap-2 text-xs",
+                    div { class: "flex items-center gap-2 min-w-0 flex-1",
+                        LockIcon { class: "w-4 h-4 text-primary shrink-0".to_string() }
+                        div { class: "min-w-0",
+                            p { class: "font-semibold text-foreground",
+                                "Sharing to Direct Message — choose a conversation or tap New Recipient"
+                            }
+                            p { class: "text-[11px] text-muted-foreground truncate",
+                                {
+                                    let mut bits: Vec<String> = Vec::new();
+                                    if !share_files.is_empty() {
+                                        bits.push(format!("{} file(s)", share_files.len()));
+                                    }
+                                    if let Some(t) = share_text {
+                                        let preview: String = t.chars().take(64).collect();
+                                        bits.push(preview);
+                                    }
+                                    bits.join(" · ")
+                                }
+                            }
+                        }
+                    }
+                    div { class: "flex items-center gap-1.5 shrink-0",
+                        button {
+                            r#type: "button",
+                            class: "px-3 py-1 rounded-full bg-primary text-primary-foreground font-semibold hover:bg-primary/90 transition cursor-pointer",
+                            onclick: move |_| {
+                                if let Some((seed_text, seed_files)) =
+                                    crate::stores::ui::incoming_share::take_dm_seed()
+                                {
+                                    new_dm_initial_text.set(seed_text);
+                                    new_dm_initial_files.set(seed_files);
+                                }
+                                active_tab.set(DmTab::Known);
+                                selected_conversation.set(None);
+                                selected_mls_group.set(None);
+                                new_dm_mode.set(true);
+                            },
+                            "New Recipient"
+                        }
+                        button {
+                            r#type: "button",
+                            class: "px-2.5 py-1 rounded-full border border-border bg-card hover:bg-accent text-muted-foreground hover:text-foreground font-medium transition cursor-pointer",
+                            onclick: move |_| {
+                                crate::stores::ui::incoming_share::clear_pending_share_seed();
+                            },
+                            "Discard"
                         }
                     }
                 }
@@ -800,6 +876,26 @@ pub fn DMs() -> Element {
                                                             preview,
                                                             on_select: move |pk: String| {
                                                                 dms::mark_conversation_read(&pk);
+                                                                if let Some((seed_text, seed_files)) =
+                                                                    crate::stores::ui::incoming_share::take_dm_seed()
+                                                                {
+                                                                    if let Some(t) = seed_text
+                                                                        && !t.trim().is_empty()
+                                                                    {
+                                                                        let existing = dms::get_dm_draft_peek(&pk);
+                                                                        let combined = if existing.trim().is_empty() {
+                                                                            t
+                                                                        } else {
+                                                                            format!("{existing}\n\n{t}")
+                                                                        };
+                                                                        dms::set_dm_draft(&pk, combined);
+                                                                    }
+                                                                    staged_convo_files.set(seed_files);
+                                                                } else if selected_conversation.peek().as_deref()
+                                                                    != Some(pk.as_str())
+                                                                {
+                                                                    staged_convo_files.write().clear();
+                                                                }
                                                                 selected_conversation.set(Some(pk));
                                                                 new_dm_mode.set(false);
                                                             },
@@ -882,11 +978,19 @@ pub fn DMs() -> Element {
                                     }
                                 } else if *new_dm_mode.read() {
                                     NewDMComposer {
-                                        on_cancel: move |_| new_dm_mode.set(false),
+                                        initial_text: new_dm_initial_text.read().clone(),
+                                        initial_files: new_dm_initial_files.read().clone(),
+                                        on_cancel: move |_| {
+                                            new_dm_mode.set(false);
+                                            new_dm_initial_text.set(None);
+                                            new_dm_initial_files.write().clear();
+                                        },
                                         on_send: move |canonical_key: String| {
                                             dms::mark_conversation_read(&canonical_key);
                                             selected_conversation.set(Some(canonical_key));
                                             new_dm_mode.set(false);
+                                            new_dm_initial_text.set(None);
+                                            new_dm_initial_files.write().clear();
                                             spawn(async move {
                                                 run_decrypt_if_idle(decrypting, previews).await;
                                             });
@@ -898,6 +1002,7 @@ pub fn DMs() -> Element {
                                         pubkey: pubkey.clone(),
                                         is_request: selected_is_request,
                                         loading_older: *loading_older.read(),
+                                        staged_files: staged_convo_files,
                                         on_load_older: move |_| trigger_load_older.call(()),
                                         on_inspect_history: move |_| show_history_modal.set(true),
                                         on_back: move |_| selected_conversation.set(None),

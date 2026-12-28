@@ -296,6 +296,7 @@ class MainActivity : WryActivity() {
         super.onCreate(savedInstanceState)
         if (savedInstanceState == null) {
             cleanupTempShareFiles(cacheDir, TEMP_FILE_PRESERVE_MILLIS)
+            IncomingIntentBridge.cleanupStaleBatches(cacheDir)
         }
         onBackPressedDispatcher.addCallback(this, backPressedCallback)
         val filter = IntentFilter().apply {
@@ -308,6 +309,12 @@ class MainActivity : WryActivity() {
         }
         handleNotificationIntent(intent)
         handleScrupleDeepLinkIntent(intent)
+        IncomingIntentBridge.handleIntent(
+            activity = this,
+            intent = intent,
+            isLaunchFromHistory = ((intent?.flags ?: 0) and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0,
+            hasSavedState = savedInstanceState != null,
+        )
         registerNetworkCallback()
         Log.d(TAG, "MainActivity created, instance stored")
     }
@@ -317,6 +324,12 @@ class MainActivity : WryActivity() {
         setIntent(intent)
         handleNotificationIntent(intent)
         handleScrupleDeepLinkIntent(intent)
+        IncomingIntentBridge.handleIntent(
+            activity = this,
+            intent = intent,
+            isLaunchFromHistory = false,
+            hasSavedState = false,
+        )
     }
 
     private fun handleScrupleDeepLinkIntent(intent: Intent?) {
@@ -584,6 +597,12 @@ class MainActivity : WryActivity() {
         @JvmStatic
         external fun notifyTrimMemory(level: Int)
 
+        @JvmStatic
+        external fun notifyIncomingDeepLink(seq: Long, uri: String)
+
+        @JvmStatic
+        external fun notifyIncomingShare(seq: Long, payloadJson: String)
+
         private var pendingNotificationRoute: String? = null
 
         @JvmStatic
@@ -594,6 +613,20 @@ class MainActivity : WryActivity() {
                 return r
             }
         }
+
+        @JvmStatic
+        fun takePendingDeepLink(): String? = IncomingIntentBridge.takePendingDeepLink()
+
+        @JvmStatic
+        fun takePendingIncomingShare(): String? = IncomingIntentBridge.takePendingIncomingShare()
+
+        @JvmStatic
+        fun cleanupIncomingShareBatch(context: Context, batchId: String) {
+            IncomingIntentBridge.cleanupBatch(context.cacheDir, batchId)
+        }
+
+        @JvmStatic
+        fun getCacheDirPath(context: Context): String = context.cacheDir.absolutePath
 
         private const val TAG = "NIP55"
         private val lock = Any()
