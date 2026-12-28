@@ -61,7 +61,7 @@ nostr.blue is a modern Nostr client built entirely in Rust. It runs as a WebAsse
 ### Platform Targets
 | Platform | Package / Target | Backend & Database | Feature Flag | Highlights |
 |----------|------------------|--------------------|--------------|------------|
-| **Web** (default) | Browser PWA (`wasm32`) | SQLite WASM (`nostr-sqlite`, OPFS SAHPool / IDB VFS) + lazy Web Worker sidecars (Cashu IDB, Scruple, Spark, BCH, Marmot OpenMLS, QR) | `web` (+ `full`) | Full feature set with lazy crypto/wallet workers |
+| **Web** (default) | Browser PWA (`wasm32`) | SQLite WASM (`nostr-sqlite`, OPFS SAHPool / IDB VFS) + 6 lazy Web Worker sidecars (Cashu IDB, Scruple, Spark, BCH, Marmot OpenMLS, QR) + 14 coarse `wasm-split` vertical chunks | `web` (+ `full`, `wasm_split` in release) | Full feature set with progressive on-demand vertical WASM loading (~7.7 MiB gzip first-visit payload) and lazy crypto/wallet workers |
 | **Android FOSS APK** (GitHub / Zapstore) | `com.nostr.blue.foss` | WebView + `nostrdb` (LMDB) + SQLite + `cdk-redb` | `mobile` | Full feature parity (Cashu + Mostro + direct AI top-ups + payment URIs), **zero Google Play Services**, Media3 & Health Connect (AOSP), browser PKCE Drive backup |
 | **Android Play Store AAB** | `com.nostr.blue` | WebView + `nostrdb` (LMDB) + SQLite | `playstore` | Google Play Services + Android Auto + CredentialManager Drive backup; NWC-only & BYOK AI Chat (no Cashu, no Mostro, no crypto URI intents) |
 | **Linux Desktop** | AppImage | WebView + `nostrdb` (LMDB) + SQLite + `cdk-redb` | `desktop` | Full feature set + native MoQ Nests audio & MPRIS |
@@ -123,7 +123,7 @@ nostr.blue is a modern Nostr client built entirely in Rust. It runs as a WebAsse
 - `docs/ui-design-system.md` & `docs/guide/` - Tracked UI design system, architecture, payments/wallets, Nostr SDK/relay patterns, Android variants, and testing/CI guides
 - `e2e/` & `examples/e2e_relay.rs` - Playwright browser E2E test suite backed by an ephemeral local `MockRelay`
 - `scripts/` - Developer, WASM size audit, and release tooling, including Android packaging
-- `src/` - Thin root binary crate (`main.rs`, `lifecycle_wiring.rs`, `routes/route_enum.rs`, core social feed/DMs/profile/settings/onboarding/recipes/pinboards/attestations) transparently re-exporting all extracted vertical crates
+- `src/` - Thin root binary crate (`main.rs`, `lifecycle_wiring.rs`, `components/lazy_vertical.rs`, `routes/{route_enum,*_split}.rs`, core social feed/DMs/profile/settings/onboarding/recipes/pinboards/attestations) transparently re-exporting all extracted vertical crates and progressively code-splitting 14 coarse feature verticals on production Web WASM builds (`--wasm-split --features wasm_split`)
 
 ## 🚦 Getting Started
 
@@ -182,8 +182,9 @@ npm run build
 ```
 
 Production builds are optimized with:
-- Link-time optimization (LTO)
-- Size optimization (`opt-level = "z"`)
+- Progressive coarse vertical WASM splitting (`--wasm-split --features wasm_split`, deferring 14 vertical chunks + 6 lazy Web Worker sidecars so first-visit Web WASM drops by 60%+ to ~7.7 MiB gzip)
+- Link-time optimization (LTO) with `-C link-arg=-O0` (preventing `wasm-ld` `SHF_MERGE` `.rodata` overlap across split module boundaries)
+- Size optimization (`opt-level = "z"`) + `wasm-opt -Oz`
 - Single codegen unit for minimal binary size
 - Panic abort for smaller WASM binaries
 

@@ -75,6 +75,7 @@ pub mod voice;
 pub mod weather;
 pub mod webbookmarks;
 pub mod welcome;
+pub mod welcome_split;
 pub mod zapgoals;
 use address_viewer::AddressViewer;
 #[cfg(feature = "ai_chat")]
@@ -122,9 +123,10 @@ use extras_split::{
     RelayDetail, RelayExplorer, Settings, SettingsAccount, SettingsAppearance, SettingsApps,
     SettingsBlocklist, SettingsMuted, SettingsNotifications, SettingsPrivacy, SettingsRelays,
     SettingsSafety, SettingsSystem, SettingsTrust, SiteBrowser, SiteNew, SitesHome, Terms,
-    UserPins, VoiceMessageNew, VoiceMessages, WebBookmarks, Welcome, WorkoutDetail, WorkoutNew,
+    UserPins, VoiceMessageNew, VoiceMessages, WebBookmarks, WorkoutDetail, WorkoutNew,
     Workouts, ZapGoalsHome, ZapGoalsNew,
 };
+use welcome_split::Welcome;
 #[cfg(feature = "chess")]
 use extras_split::{ChessGameDetail, ChessGameNew, ChessHome};
 #[cfg(feature = "nests")]

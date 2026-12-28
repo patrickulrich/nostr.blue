@@ -162,7 +162,6 @@ pub enum ExtrasChunkArgs {
     Dvm,
     RelayExplorer,
     RelayDetail { relay_id: String },
-    Welcome,
     PublishQueue,
     Terms,
     Privacy,
@@ -351,7 +350,6 @@ fn render_extras_chunk(args: ExtrasChunkArgs) -> Element {
         ExtrasChunkArgs::RelayDetail { relay_id } => {
             rsx! { crate::routes::relay_detail::RelayDetail { relay_id } }
         }
-        ExtrasChunkArgs::Welcome => rsx! { crate::routes::welcome::Welcome {} },
         ExtrasChunkArgs::PublishQueue => rsx! { crate::routes::publish_queue::PublishQueue {} },
         ExtrasChunkArgs::Terms => rsx! { crate::routes::terms::Terms {} },
         ExtrasChunkArgs::Privacy => rsx! { crate::routes::privacy::Privacy {} },
@@ -712,10 +710,6 @@ pub fn RelayExplorer() -> Element {
 #[component]
 pub fn RelayDetail(relay_id: String) -> Element {
     rsx! { LazyVerticalBoundary { loader: EXTRAS_LOADER, args: ExtrasChunkArgs::RelayDetail { relay_id }, label: "Relay".to_string() } }
-}
-#[component]
-pub fn Welcome() -> Element {
-    rsx! { LazyVerticalBoundary { loader: EXTRAS_LOADER, args: ExtrasChunkArgs::Welcome, label: "Welcome".to_string() } }
 }
 #[component]
 pub fn PublishQueue() -> Element {

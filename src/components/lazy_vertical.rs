@@ -136,6 +136,7 @@ pub fn LazyVerticalBoundary<Args: Clone + PartialEq + 'static>(
     {
         let mut load_state = use_signal(|| LoadState::Loading);
         let stale = use_stale_guard();
+        let nav = use_navigator();
 
         use_effect(move || {
             if matches!(*load_state.peek(), LoadState::Loaded) {
@@ -215,7 +216,6 @@ pub fn LazyVerticalBoundary<Args: Clone + PartialEq + 'static>(
                 }
             }
             LoadState::Failed(reason) => {
-                let nav = use_navigator();
                 let reason = reason.clone();
                 rsx! {
                     div { class: "w-full max-w-md mx-auto my-10 p-6 rounded-xl bg-card border border-border text-center space-y-4",

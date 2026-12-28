@@ -87,6 +87,105 @@ report_sidecar "Marmot OpenMLS" "*/marmot-sdk/*.wasm"
 report_sidecar "Bitcoin Cash (BCH)" "*/bch-sdk/*.wasm"
 report_sidecar "QR fallback decoder" "*/qr-sdk/*.wasm"
 
+# Report deferred coarse wasm-split vertical chunks and run the leakage gate
+# whenever split chunks exist or `WASM_REQUIRE_SPLIT=1` is set.
+SPLIT_ROWS=""
+SPLIT_COUNT=0
+SPLIT_TOTAL_RAW=0
+SPLIT_TOTAL_GZ=0
+if [ -n "$SEARCH_DIR" ]; then
+    while IFS= read -r f; do
+        [ -n "$f" ] && [ -f "$f" ] || continue
+        SPLIT_COUNT=$((SPLIT_COUNT + 1))
+        raw="$(wc -c < "$f")"
+        gz="$(gzip -9 -c "$f" | wc -c)"
+        SPLIT_TOTAL_RAW=$((SPLIT_TOTAL_RAW + raw))
+        SPLIT_TOTAL_GZ=$((SPLIT_TOTAL_GZ + gz))
+        base="$(basename "$f")"
+        echo "Deferred split chunk: $base  raw=$(fmt_mib "$raw")  gzip=$(fmt_mib "$gz")"
+        SPLIT_ROWS="${SPLIT_ROWS}| Split chunk: \`${base}\` | $(fmt_mib "$raw") | $(fmt_mib "$gz") |\n"
+    done < <(find "$SEARCH_DIR" -type f -name 'module_*.wasm' | sort)
+    if [ "$SPLIT_COUNT" -gt 0 ]; then
+        echo "Deferred split chunks total ($SPLIT_COUNT modules): raw=$(fmt_mib "$SPLIT_TOTAL_RAW")  gzip=$(fmt_mib "$SPLIT_TOTAL_GZ")"
+    fi
+fi
+
+if [ "${WASM_REQUIRE_SPLIT:-0}" = "1" ] && [ "$SPLIT_COUNT" -eq 0 ]; then
+    echo "ERROR: WASM_REQUIRE_SPLIT=1 set, but no module_*.wasm split chunks were found under '$ROOT_DIR'" >&2
+    exit 1
+fi
+
+if [ "$SPLIT_COUNT" -gt 0 ] && command -v python3 >/dev/null 2>&1; then
+    echo "Running wasm-split vertical isolation & leakage gate..."
+    python3 - "$WASM_FILE" "$SEARCH_DIR" << 'PY'
+import glob, os, sys
+
+main_wasm, search_dir = sys.argv[1], sys.argv[2]
+main_bytes = open(main_wasm, "rb").read()
+chunks = glob.glob(os.path.join(search_dir, "**", "module_*.wasm"), recursive=True)
+
+# 1. Verify every expected coarse vertical chunk exists above a minimum raw byte
+#    floor (any leaked static edge back into main.wasm collapses its chunk size).
+expected_floors = [
+    ("ai_chat",        400_000),
+    ("audio",        1_000_000),
+    ("code",         1_000_000),
+    ("events_places",1_000_000),
+    ("extras",       2_000_000),
+    ("faith",          500_000),
+    ("kb",           1_000_000),
+    ("mostro",       1_000_000),
+    ("shop",         1_000_000),
+    ("social_spaces",  800_000),
+    ("video_live",     500_000),
+    ("wallets",      1_000_000),
+    ("weather",        200_000),
+    ("welcome",         40_000),
+]
+
+errors = []
+for name, floor in expected_floors:
+    matches = [c for c in chunks if f"_render_{name}_chunk" in os.path.basename(c)]
+    if not matches:
+        errors.append(f"Missing expected split chunk for vertical '{name}'")
+        continue
+    sz = max(os.path.getsize(m) for m in matches)
+    if sz < floor:
+        errors.append(
+            f"Split chunk '{name}' is too small ({sz} B < floor {floor} B) — "
+            f"likely a static call-graph edge leaked '{name}' back into main.wasm"
+        )
+
+# 2. Verify zero forbidden vertical-owned unique literals/endpoints leaked into main.wasm.
+forbidden_in_main = [
+    ("weather",        b"open-meteo.com"),
+    ("weather",        b"forecast_days"),
+    ("faith",          b"bible.helloao.org"),
+    ("faith",          b"alquran.cloud"),
+    ("mostro",         b"mostro_node_info"),
+    ("code",           b"git-worker.js"),
+    ("ai_chat",        b"openrouter.ai/api/v1"),
+    ("events_places",  b"deflock.me"),
+    ("knowledge_base", b"NKBIP-01"),
+    ("extras/chess",   b"rnbqkbnr/pppppppp"),
+    ("wallets",        b"Mint Quote"),
+]
+for vert, needle in forbidden_in_main:
+    cnt = main_bytes.count(needle)
+    if cnt != 0:
+        errors.append(
+            f"Leakage detected: vertical '{vert}' literal {needle.decode()!r} "
+            f"appeared {cnt}x in main.wasm"
+        )
+
+if errors:
+    for e in errors:
+        print(f"ERROR: {e}", file=sys.stderr)
+    sys.exit(1)
+print(f"  Leakage gate PASSED ({len(expected_floors)} vertical chunks verified, 0 forbidden literals in main.wasm)")
+PY
+fi
+
 # Pick the best target for twiggy symbol inspection: prefer pre-strip WASM if
 # it retains function names, otherwise fall back to the optimized artifact.
 TWIGGY_TARGET="$WASM_FILE"
@@ -115,6 +214,15 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
         fi
         if [ -n "$SIDECAR_ROWS" ]; then
             printf '%b' "$SIDECAR_ROWS"
+        fi
+        if [ -n "$SPLIT_ROWS" ]; then
+            echo ""
+            echo "<details><summary>Deferred wasm-split vertical chunks ($SPLIT_COUNT modules, $(fmt_mib "$SPLIT_TOTAL_GZ") gzip total)</summary>"
+            echo ""
+            echo "| Chunk | Raw | Gzip (-9) |"
+            echo "|---|---|---|"
+            printf '%b' "$SPLIT_ROWS"
+            echo "</details>"
         fi
         if command -v twiggy >/dev/null 2>&1; then
             echo ""

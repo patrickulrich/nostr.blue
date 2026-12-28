@@ -10,12 +10,12 @@ Standard maintainer workflow:
 `feature / experiment branch` → PR into **`up/<version>`** → PR into **`release/<version>`** → PR into **`main`** (auto-deploys GitHub Pages, Linux AppImage, signed FOSS APK, signed Play Store AAB, GitHub Release, and optional Zapstore publish).
 
 - **`.github/workflows/ci.yml`** runs automatically on PRs targeting `main`, `up/*`, and `release/*`:
-  1. `check`: WASM workspace check + clippy (`-D warnings`), `cargo check` for all 6 lazy WASM sidecars (`crates/{scruple,spark,qr,marmot,bch,cashu}-wasm`), lean-core WASM check + clippy (`--no-default-features --features web --target wasm32-unknown-unknown`), `./scripts/verify-android-variants.sh --source-only`, and release changelog presence check (`public/docs/changelogs/{version}.md`) on `release/*` and `main` PRs.
+  1. `check`: WASM workspace check + clippy (`-D warnings`), `wasm_split` feature clippy (`cargo clippy --features wasm_split --target wasm32-unknown-unknown -- -D warnings`), `cargo check` for all 6 lazy WASM sidecars (`crates/{scruple,spark,qr,marmot,bch,cashu}-wasm`), lean-core WASM check + clippy (`--no-default-features --features web --target wasm32-unknown-unknown`), `./scripts/verify-android-variants.sh --source-only`, and release changelog presence check (`public/docs/changelogs/{version}.md`) on `release/*` and `main` PRs.
   2. `wasm-conformance`: Headless Chromium IndexedDB `WalletDatabase` conformance suite targeted directly at `crates/cashu-engine` (`cargo test -p nostrblue-cashu-engine --no-default-features --features web --target wasm32-unknown-unknown`).
   3. `native-checks`: `dx check --platform linux`, per-crate + root `desktop --all-targets` clippy (including `nostrblue-cashu-engine --no-default-features --features native`), `wasm32` clippy, `mobile` clippy, `playstore` clippy, workspace/desktop/host-web/`playstore` test suites (including `tests/sdk45_semantics.rs` and `tests/source_hygiene.rs`). Post-Phase-1B single-process `rustc --test` peak RSS dropped from **15.11 GiB → 7.35 GiB (-51.4%)**, enabling `CARGO_BUILD_JOBS=2` on test-binary compilation.
   4. `android-build`: Builds **both** the FOSS `mobile` debug APK (`com.nostr.blue.foss`) and Play Store dry-run debug AAB (`com.nostr.blue`), auditing both via `./scripts/verify-android-variants.sh`.
   5. `web-e2e`: Builds `examples/e2e_relay.rs` (`MockRelay`) + `web,e2e` bundle and runs the Playwright E2E suite (`e2e/`).
-  6. `wasm-size`: Builds all 6 lazy WASM worker sidecars + release WASM (`RUSTFLAGS="--remap-path-prefix=..." dx build --release --debug-symbols=false`) and enforces the shared gzip bundle size budget from `scripts/wasm-budget.env` (`18,700,000 B` after Phase 2 vs `18,154,724 B` / `17.31 MiB` measured, with `8.38 MiB` gzip offloaded across 6 lazy sidecars) via `./scripts/check-wasm-size.sh` (emitting `twiggy top`/`monos`/`dominators` summaries; **also enforced in `.github/workflows/deploy.yml`** so production deploys cannot drift above budget).
+  6. `wasm-size`: Builds all 6 lazy WASM worker sidecars + split release WASM (`RUSTFLAGS="-C link-arg=-O0 --remap-path-prefix=..." dx build --release --wasm-split --features wasm_split --debug-symbols=false`) and runs `WASM_REQUIRE_SPLIT=1 ./scripts/check-wasm-size.sh`, enforcing BOTH the shared first-visit gzip budget from `scripts/wasm-budget.env` (`8,600,000 B` / `8.20 MiB` after Phase 3 vs `7.72 MiB` measured = **-60.3%** vs the `19.45 MiB` baseline, with `11.35 MiB` gzip deferred across 14 coarse `wasm-split` chunks + `8.38 MiB` gzip across 6 lazy Web Worker sidecars) AND the 14-chunk vertical isolation & leakage gate (emitting `twiggy top`/`monos`/`dominators` summaries; **also enforced identically in `.github/workflows/deploy.yml`** so production deploys cannot drift above budget or leak verticals into `main.wasm`).
 
 ---
 
@@ -58,6 +58,7 @@ dx check --platform linux --no-default-features --features desktop
 ./scripts/verify-android-variants.sh --source-only
 
 cargo clippy --workspace --target wasm32-unknown-unknown -- -D warnings
+cargo clippy --features wasm_split --target wasm32-unknown-unknown -- -D warnings
 cargo clippy --no-default-features --features web --target wasm32-unknown-unknown -- -D warnings
 cargo clippy --no-default-features --features desktop --all-targets -- -D warnings
 cargo clippy --no-default-features --features mobile -- -D warnings
@@ -71,16 +72,18 @@ cargo test --no-default-features --features playstore
 ```
 
 ### Tier 2 — Conditional Domain Gates
-- **UI / routes / onboarding / navigation / maps**:
+- **UI / routes / onboarding / navigation / maps / split boundaries**:
   ```bash
   npm run e2e:relay && npm run e2e:build && npm run e2e
+  # Full Playwright suite against the release wasm-split bundle (with strict chunk assertions):
+  npm run e2e:build:split && E2E_WEB_ROOT=target/dx/nostrblue/release/web/public E2E_REQUIRE_SPLIT=1 npm run e2e
   # Or a single spec:
-  npx playwright test e2e/13-create-launcher-and-navigation.spec.ts
+  npx playwright test e2e/22-wasm-split.spec.ts
   ```
-- **Adding crates or large UI assets** (WASM bundle budget — shared ceiling in `scripts/wasm-budget.env`):
+- **Adding crates, large UI assets, or touching vertical split boundaries** (WASM bundle budget + 14-chunk leakage gate — shared ceiling in `scripts/wasm-budget.env`):
   ```bash
   npm run build
-  WASM_VERBOSE_AUDIT=1 ./scripts/check-wasm-size.sh ./target/dx/nostrblue/release/web/public
+  WASM_REQUIRE_SPLIT=1 WASM_VERBOSE_AUDIT=1 ./scripts/check-wasm-size.sh ./target/dx/nostrblue/release/web/public
   # Standalone WASM section/crate/vertical/monomorphization audit:
   python3 ./scripts/audit-wasm-symbols.py <optimized.wasm> --named target/wasm32-unknown-unknown/wasm-release/nostrblue.wasm
   ```
@@ -113,7 +116,7 @@ cargo test --no-default-features --features playstore
   10. `no_same_statement_signal_self_borrow`
   11. `no_direct_mobile_feature_cfg`
   12. `android_variant_feature_boundaries`
-- **Playwright E2E (`e2e/01`–`17` + `map-engine.spec.ts`)**: Local `MockRelay` browser tests with zero external network traffic, covering boot/home, `/nips` 8-family directory + lazy assets + NBIP/NKBIP/Legacy views (`02-nips-and-lazy-assets.spec.ts`), polls, viewers, feed windowing, relay controls, 3-tier responsive shell, DMs/Marmot, 6-step welcome onboarding, NIP-42 AUTH, maps/places, global `+` create launcher + `Fast Pass`, NIP-78 `UserPrefsBlob` sync, Code vertical (`16-code-vertical.spec.ts`), and Knowledge Base Wiki/Publications/Citations/single-header checks (`17-knowledge-base-wiki-publications.spec.ts`).
+- **Playwright E2E (`e2e/01`–`22` + `map-engine.spec.ts`)**: Local `MockRelay` browser tests with zero external network traffic, covering boot/home, `/nips` 8-family directory + lazy assets + NBIP/NKBIP/Legacy views (`02-nips-and-lazy-assets.spec.ts`), polls, viewers, feed windowing, relay controls, 3-tier responsive shell, DMs/Marmot, 6-step welcome onboarding, NIP-42 AUTH, maps/places, global `+` create launcher + `Fast Pass`, NIP-78 `UserPrefsBlob` sync, Code vertical (`16-code-vertical.spec.ts`), Knowledge Base Wiki/Publications/Citations/single-header checks (`17-knowledge-base-wiki-publications.spec.ts`), Mostro/Wallets/Settings/Notifications coverage, and progressive `wasm-split` vertical chunk loading + offline Retry recovery + SW retention (`22-wasm-split.spec.ts`).
 
 ---
 

@@ -108,7 +108,7 @@ fn base58_decode(input: &str) -> Result<Vec<u8>, String> {
     }
     digits.reverse();
     let mut out = Vec::with_capacity(zeros + digits.len());
-    out.resize(zeros, 0);
+    out.extend(std::iter::repeat_n(0u8, zeros));
     out.extend_from_slice(&digits);
     Ok(out)
 }

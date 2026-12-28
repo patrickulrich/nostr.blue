@@ -32,6 +32,7 @@ fi
 echo "=== [2/4] Cross-target clippy (-D warnings) ==="
 dx check --platform linux --no-default-features --features desktop
 cargo clippy --workspace --target wasm32-unknown-unknown -- -D warnings
+cargo clippy --features wasm_split --target wasm32-unknown-unknown -- -D warnings
 cargo clippy --no-default-features --features web --target wasm32-unknown-unknown -- -D warnings
 cargo clippy --no-default-features --features desktop --all-targets -- -D warnings
 cargo clippy --no-default-features --features mobile -- -D warnings

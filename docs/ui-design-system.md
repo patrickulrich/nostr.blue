@@ -460,6 +460,17 @@ Every vertical in `nostr.blue` implements exactly one of the three tiers below â
   7. **Media, Sites & Apps** (`/settings/apps`, `/settings/ai`): Blossom storage (`SettingsMediaSection`), Sites sandbox (`SettingsSitesSection`), Maps, AI providers, Nests servers, Code settings.
   8. **Storage, Sync & System** (`/settings/system`, `/settings/downloads`): Modernized `NegentropySyncSection` with manual `"Sync Now"` trigger (`services::sync::trigger_manual_sync()`), Offline Downloads, About & diagnostics, and semantic Danger Zone (`NIP-62` Vanish).
 
+---
+
+## 19. Lazy Vertical Loading Boundary (`LazyVerticalBoundary`)
+
+All 14 progressively split Web WASM vertical chunks (`src/routes/*_split.rs`) mount through the shared `LazyVerticalBoundary` component (`src/components/lazy_vertical.rs`), which compiles to a zero-overhead direct call on native targets and non-split dev builds and renders a unified semantic-token experience on split Web builds:
+
+- **Full-page mode (`compact: false`, default for routes)**: Displays a `max-w-3xl` `role="status"` / `aria-busy="true"` loading header (`"Loading {label}â€¦"` with primary spinner) above a calm `animate-pulse` semantic skeleton (`bg-muted/60 border border-border/50`) matching typical vertical card grids.
+- **Compact mode (`compact: true`, for lazy overlays, modals, and drawers)**: Renders an inline compact status pill (`flex items-center gap-2 px-3 py-2 text-xs text-muted-foreground`) without injecting full-page padding into sheets or modals.
+- **15-second timeout & offline recovery**: Races `loader.load()` against `platform::timer::sleep_ms(15_000)` using `use_stale_guard()` so aborted or offline chunk fetches transition cleanly into a `bg-card border border-border rounded-xl` error card (`"Couldn't load {label}"`) with a primary **`Retry`** button (triggering a clean page reload because `wasm-split` caches rejected chunk promises per page lifecycle) and a secondary **`Go Back`** button (in full-page mode).
+- **Zero flicker on cached chunks**: When `loader.try_call(args)` succeeds synchronously (already fetched in the current session, or non-split/native builds), `LazyVerticalBoundary` returns the vertical immediately without painting a loading frame.
+
 
 
 
