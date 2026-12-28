@@ -280,7 +280,7 @@ pub(crate) static USER_PINS_HYDRATING: std::sync::atomic::AtomicBool =
 
 /// Record or update a signed-in user's pin membership in the O(1) reactive store.
 pub fn record_user_pin(d_tag: String, board_addresses: Vec<String>) {
-    if !d_tag.is_empty() && dioxus_core::Runtime::try_current().is_some() {
+    if !d_tag.is_empty() && dioxus::core::Runtime::try_current().is_some() {
         USER_PINS_BY_TARGET
             .resolve()
             .insert_entry(d_tag, board_addresses);
@@ -289,7 +289,7 @@ pub fn record_user_pin(d_tag: String, board_addresses: Vec<String>) {
 
 /// Remove a pin target from the signed-in user's O(1) reactive store (global delete).
 pub fn remove_user_pin_from_registry(d_tag: &str) {
-    if !d_tag.is_empty() && dioxus_core::Runtime::try_current().is_some() {
+    if !d_tag.is_empty() && dioxus::core::Runtime::try_current().is_some() {
         USER_PINS_BY_TARGET.resolve().remove_entry(d_tag);
     }
 }
@@ -365,7 +365,7 @@ pub fn clear_cache() {
         .unwrap_or_else(|e| e.into_inner())
         .clear();
     USER_PINS_HYDRATING.store(false, std::sync::atomic::Ordering::Release);
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         *USER_PINS_HYDRATED.write() = false;
         USER_PINS_BY_TARGET.resolve().clear_entries();
     }

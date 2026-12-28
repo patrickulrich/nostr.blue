@@ -2,7 +2,7 @@
 name = "nostrblue-shop"
 version = "0.8.24"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.96.1"
 authors = ["Patrick Ulrich"]
 description = "Decentralized Marketplace vertical (NIP-99, Event Markets, read-only NIP-15, multi-asset checkout & seller studio) for nostr.blue"
 license = "MIT"

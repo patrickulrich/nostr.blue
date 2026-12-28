@@ -4,7 +4,7 @@
 name = "nostrblue-cashu-wasm"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.96.1"
 license = "MIT"
 description = "Lazy-loaded Web Worker WASM sidecar running the Cashu CDK 0.18 wallet engine and IndexedDB localstore for nostr.blue"
 

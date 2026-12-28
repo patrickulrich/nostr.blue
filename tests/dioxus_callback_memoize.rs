@@ -88,18 +88,18 @@ fn reproduces_dioxus_07_asymmetric_optional_callback_drop_panic() {
     // Render 2's VNode stays in `last_rendered_node` until Render 3 replaces it!)
     TEST_AUTH.with(|a| a.set(true));
     dom.mark_dirty(ScopeId::APP);
-    dom.render_immediate(&mut dioxus_core::NoOpMutations);
+    dom.render_immediate(&mut dioxus::core::NoOpMutations);
 
     // Render 3: Some -> Some (succeeds while Render 2's VNode is still alive, then drops
     // Render 2's VNode — which drops `owner_2` and invalidates `self.onclick`'s box!)
     TEST_TICK.with(|t| t.set(1));
     dom.mark_dirty(ScopeId::APP);
-    dom.render_immediate(&mut dioxus_core::NoOpMutations);
+    dom.render_immediate(&mut dioxus::core::NoOpMutations);
 
     // Render 4: Some -> Some (old_handler.__point_to panics on dropped owner_2!)
     TEST_TICK.with(|t| t.set(2));
     dom.mark_dirty(ScopeId::APP);
-    dom.render_immediate(&mut dioxus_core::NoOpMutations);
+    dom.render_immediate(&mut dioxus::core::NoOpMutations);
 }
 
 #[test]
@@ -111,24 +111,24 @@ fn symmetric_use_callback_survives_auth_flip_and_rerenders() {
 
     TEST_AUTH.with(|a| a.set(true));
     dom.mark_dirty(ScopeId::APP);
-    dom.render_immediate(&mut dioxus_core::NoOpMutations);
+    dom.render_immediate(&mut dioxus::core::NoOpMutations);
 
     for tick in 1..=5 {
         TEST_TICK.with(|t| t.set(tick));
         dom.mark_dirty(ScopeId::APP);
-        dom.render_immediate(&mut dioxus_core::NoOpMutations);
+        dom.render_immediate(&mut dioxus::core::NoOpMutations);
     }
 
     // Also survive flipping back to false and true again.
     TEST_AUTH.with(|a| a.set(false));
     dom.mark_dirty(ScopeId::APP);
-    dom.render_immediate(&mut dioxus_core::NoOpMutations);
+    dom.render_immediate(&mut dioxus::core::NoOpMutations);
 
     TEST_AUTH.with(|a| a.set(true));
     dom.mark_dirty(ScopeId::APP);
-    dom.render_immediate(&mut dioxus_core::NoOpMutations);
+    dom.render_immediate(&mut dioxus::core::NoOpMutations);
 
     TEST_TICK.with(|t| t.set(99));
     dom.mark_dirty(ScopeId::APP);
-    dom.render_immediate(&mut dioxus_core::NoOpMutations);
+    dom.render_immediate(&mut dioxus::core::NoOpMutations);
 }

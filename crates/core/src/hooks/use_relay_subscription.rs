@@ -200,7 +200,7 @@ fn use_relay_subscription_inner(
     // active subscriptions on the new pool.
     let client_ready = nostr_client::NOSTR_CLIENT.read().is_some();
     let client_gen = nostr_client::client_generation();
-    let mut active_task: CopyValue<Option<dioxus_core::Task>> = use_hook(|| CopyValue::new(None));
+    let mut active_task: CopyValue<Option<dioxus::core::Task>> = use_hook(|| CopyValue::new(None));
 
     use_effect(use_reactive(
         (&filter, &relay_urls, &per_relay_targets, &client_gen, &client_ready),

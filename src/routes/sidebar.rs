@@ -906,7 +906,7 @@ mod account_label_tests {
     #[test]
     fn current_account_labels_never_exposes_raw_hex_or_duplicates_fallback() {
         let vdom = VirtualDom::new(|| rsx! { div {} });
-        let _rt_guard = dioxus_core::RuntimeGuard::new(vdom.runtime());
+        let _rt_guard = dioxus::core::RuntimeGuard::new(vdom.runtime());
 
         let pk = nostr::key::Keys::generate().public_key().to_hex();
         let (primary, secondary) = current_account_labels(&pk);

@@ -42,7 +42,7 @@ fn ensure_shop_chunk_initialized() {
             nostrblue_shop::stores::shop_store::clear_caches();
             nostrblue_shop::stores::shop_store::reset_orders_loaded_flag();
         });
-        if dioxus_core::Runtime::try_current().is_some() {
+        if dioxus::core::Runtime::try_current().is_some() {
             spawn(async {
                 if let Err(e) = nostrblue_shop::stores::shop_store::init_shop_store().await {
                     log::warn!("Failed to initialize shop store: {e}");

@@ -173,7 +173,7 @@ pub static UPGRADE_BANNER_DISMISSED: GlobalSignal<bool> = Signal::global(|| fals
 // ── Account scoping helpers ────────────────────────────────────────────────
 
 fn active_pubkey_scope() -> Option<String> {
-    dioxus_core::Runtime::try_current()?;
+    dioxus::core::Runtime::try_current()?;
     auth_store::get_pubkey()
         .and_then(|pk| crate::utils::nips::nip19::normalize_pubkey(&pk).ok().or(Some(pk)))
         .map(|pk| pk.trim().to_ascii_lowercase())

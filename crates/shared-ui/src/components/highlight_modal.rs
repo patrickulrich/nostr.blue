@@ -2,7 +2,6 @@
 //!
 //! A modal that allows users to add an optional comment before publishing a highlight.
 use dioxus::events::MouseData;
-use dioxus::html::input_data::keyboard_types::Key;
 use dioxus::prelude::*;
 use crate::components::modal::DialogTitle;
 use crate::components::Modal;

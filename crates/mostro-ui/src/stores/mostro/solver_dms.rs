@@ -58,7 +58,7 @@ fn normalized_account_pk(account_pubkey: Option<&str>) -> Option<String> {
 }
 
 fn active_daemon_scope() -> String {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return "default".to_string();
     }
     super::node_config::try_get()
@@ -168,7 +168,7 @@ pub fn init_from_cache() {
 }
 
 pub fn clear_memory() {
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         SOLVER_DMS.write().clear();
         SOLVER_DISPUTE_INFO_MAP.resolve().clear_entries();
     }
@@ -280,7 +280,7 @@ pub fn dms_for_dispute(dispute_id: &str) -> Vec<SolverDm> {
 /// Persist a `SolverDisputeInfo` snapshot for `dispute_id` so page reloads retain it.
 /// Bounded to [`MAX_SOLVER_DISPUTE_INFOS`] entries (evicting oldest by `created_at`).
 pub fn save_solver_dispute_info(dispute_id: String, info: SolverDisputeInfo) {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return;
     }
     let store = SOLVER_DISPUTE_INFO_MAP.resolve();
@@ -305,7 +305,7 @@ pub fn save_solver_dispute_info(dispute_id: String, info: SolverDisputeInfo) {
 
 /// O(1) reactively read a persisted `SolverDisputeInfo` for `dispute_id`.
 pub fn get_solver_dispute_info(dispute_id: &str) -> Option<SolverDisputeInfo> {
-    dioxus_core::Runtime::try_current()?;
+    dioxus::core::Runtime::try_current()?;
     SOLVER_DISPUTE_INFO_MAP
         .resolve()
         .get_tracked(dispute_id)
@@ -434,7 +434,7 @@ fn resolve_dispute_id_from_dm(inner: &mostro_core::message::MessageKind) -> Opti
     if super::dispute_store::find_by_id(&id_str).is_some() {
         return Some(id_str);
     }
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         for (did, cached) in SOLVER_DISPUTE_INFO_MAP.resolve().snapshot_entries() {
             if cached.0.id == id {
                 return Some(did);

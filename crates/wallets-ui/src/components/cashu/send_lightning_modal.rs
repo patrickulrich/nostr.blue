@@ -9,7 +9,7 @@ use crate::stores::cashu_cdk_bridge::WALLET_BALANCES;
 use crate::utils::shorten_url;
 use crate::utils::validation::{classify_bolt12_amount, parse_payment_request, Bolt12Amount};
 use dioxus::prelude::*;
-use dioxus_core::use_drop;
+use dioxus::core::use_drop;
 use futures::future::join_all;
 use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use std::time::Duration;

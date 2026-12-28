@@ -159,7 +159,7 @@ mod tests {
 
         // Effects run on the pass after the one that queued them: render until
         // two passes in a row change nothing.
-        fn settle(vdom: &mut VirtualDom, sink: &mut dioxus::dioxus_core::NoOpMutations) {
+        fn settle(vdom: &mut VirtualDom, sink: &mut dioxus::core::NoOpMutations) {
             let mut previous: Option<(u32, u32)> = None;
             for _ in 0..8 {
                 vdom.render_immediate(sink);
@@ -175,7 +175,7 @@ mod tests {
         let mut vdom = VirtualDom::new(App);
         // A new VirtualDom has not run its root component yet.
         vdom.rebuild_in_place();
-        let mut sink = dioxus::dioxus_core::NoOpMutations;
+        let mut sink = dioxus::core::NoOpMutations;
         settle(&mut vdom, &mut sink);
         assert_eq!((TRACKED_RUNS.get(), PLAIN_RUNS.get()), (1, 1));
 

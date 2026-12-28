@@ -42,7 +42,7 @@ pub static SITE_ICON_CACHE: GlobalEntityStore<String, String> =
     Global::new(|| EntityMap::new(128));
 
 pub fn get_site_cache_status(site_key: &str) -> SiteCacheStatus {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return SiteCacheStatus::NotCached;
     }
     SITE_CACHE_STATUS
@@ -52,7 +52,7 @@ pub fn get_site_cache_status(site_key: &str) -> SiteCacheStatus {
 }
 
 pub fn get_site_icon_data_url(site_key: &str) -> Option<String> {
-    dioxus_core::Runtime::try_current()?;
+    dioxus::core::Runtime::try_current()?;
     SITE_ICON_CACHE.resolve().get_tracked(site_key)
 }
 

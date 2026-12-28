@@ -503,7 +503,7 @@ pub fn start_publish_queue_processor() {
     // Event-driven loop on every platform: runs a pass immediately, then sleeps
     // until either `notify_queue()` wakes it (on enqueue / connectivity change)
     // or the earliest retry backoff / idle watchdog expires.
-    dioxus_core::spawn_forever(async move {
+    dioxus::core::spawn_forever(async move {
         use futures::FutureExt;
         loop {
             if !PROCESSOR_RUNNING.load(Ordering::SeqCst)

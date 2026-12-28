@@ -624,7 +624,7 @@ pub async fn fetch_nip29_group_events() -> StdResult<Vec<UnifiedEvent>, String> 
 /// locally decrypted Marmot MLS groups (`MARMOT_MESSAGES`) — strictly local,
 /// zero network traffic, never published to public relays.
 pub fn collect_marmot_group_events() -> (Vec<UnifiedEvent>, HashMap<String, Vec<CalendarRsvp>>) {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return (Vec::new(), HashMap::new());
     }
     let Some(marmot_port) = crate::lifecycle::marmot_group_port() else {

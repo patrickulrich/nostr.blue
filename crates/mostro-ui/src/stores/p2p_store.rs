@@ -16,7 +16,7 @@ pub static P2P_ORDERS_CACHE: GlobalEntityStore<String, P2POrder> =
 pub static P2P_ORDERS_VERSION: GlobalSignal<u64> = GlobalSignal::new(|| 0);
 
 fn bump_orders_version() {
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         let mut v = P2P_ORDERS_VERSION.write();
         *v = v.wrapping_add(1);
     }
@@ -24,7 +24,7 @@ fn bump_orders_version() {
 
 /// Get an order from cache by naddr (O(1) per-order reactive)
 pub fn get_cached_order(naddr: &str) -> Option<P2POrder> {
-    dioxus_core::Runtime::try_current()?;
+    dioxus::core::Runtime::try_current()?;
     P2P_ORDERS_CACHE.resolve().get_tracked(naddr)
 }
 /// Monotonic cache insert: never let an older kind-38383 revision resurrect a
@@ -79,7 +79,7 @@ fn is_superseded_by_tombstone(naddr: &str, created_at: u64) -> bool {
 
 /// Cache an order (monotonic by `created_at`).
 pub fn cache_order(order: P2POrder) {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return;
     }
     if order.status.is_terminal() {
@@ -98,7 +98,7 @@ pub fn cache_order(order: P2POrder) {
 }
 /// Parse and cache orders from events (monotonic by `created_at`).
 pub fn cache_order_events(events: &[NostrEvent]) {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return;
     }
     let store = P2P_ORDERS_CACHE.resolve();
@@ -147,7 +147,7 @@ pub fn upsert_order_from_event(event: &NostrEvent) {
 }
 /// Get all cached orders (reactively tracks `P2P_ORDERS_VERSION`)
 pub fn get_all_cached_orders() -> Vec<P2POrder> {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return Vec::new();
     }
     let _ = *P2P_ORDERS_VERSION.read();
@@ -479,7 +479,7 @@ pub async fn fetch_order_by_naddr(naddr: &str) -> std::result::Result<Option<P2P
 /// Clear all caches (e.g., on logout)
 pub fn clear_caches() {
     tombstones().lock().unwrap_or_else(|e| e.into_inner()).clear();
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         P2P_ORDERS_CACHE.resolve().clear_entries();
         bump_orders_version();
     }

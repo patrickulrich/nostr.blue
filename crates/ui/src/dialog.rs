@@ -118,7 +118,7 @@ pub fn DialogContent(props: DialogContentProps) -> Element {
         .iter()
         .any(|a| {
             matches!(a.name, "aria-label" | "aria_label" | "aria-labelledby")
-                && !matches!(a.value, dioxus::dioxus_core::AttributeValue::None)
+                && !matches!(a.value, dioxus::core::AttributeValue::None)
         });
     let effective_labelled_by = if has_explicit_aria_label {
         None

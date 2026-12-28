@@ -17,7 +17,7 @@ use crate::stores::pin_boards_store::{
 use crate::utils::truncate_pubkey;
 use crate::utils::validation::is_valid_http_url;
 use dioxus::prelude::*;
-use dioxus_core::Task;
+use dioxus::core::Task;
 use crate::hooks::use_stale_guard::use_stale_guard;
 use crate::components::{ShareModal, ShareTarget};
 /// Right-side sliding panel for viewing board details

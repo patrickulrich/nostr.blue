@@ -351,7 +351,7 @@ fn ensure_mostro_chunk_initialized() {
         if crate::stores::auth_store::is_authenticated()
             && *crate::stores::nostr_client::HAS_SIGNER.peek()
             && *crate::stores::relay::USER_RELAYS_APPLIED.peek()
-            && dioxus_core::Runtime::try_current().is_some()
+            && dioxus::core::Runtime::try_current().is_some()
         {
             let session_gen = crate::stores::auth_store::session_generation();
             crate::platform::spawn::spawn_forever_catch_unwind(

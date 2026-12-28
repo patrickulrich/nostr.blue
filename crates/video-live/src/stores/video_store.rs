@@ -130,7 +130,7 @@ static BROKEN_HYDRATED_FOR: LazyLock<Mutex<Option<String>>> = LazyLock::new(|| M
 static WATCH_HYDRATED_FOR: LazyLock<Mutex<Option<String>>> = LazyLock::new(|| Mutex::new(None));
 
 fn active_storage_scope() -> String {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return "guest".to_string();
     }
     auth_store::get_pubkey()
@@ -602,7 +602,7 @@ pub async fn fetch_user_video_lists() -> Vec<VideoCurationSet> {
 /// Non-reactive O(1) check against `MUTE_LIST_CACHE` for whether a video event's
 /// author is blocked or the event itself is muted.
 pub fn is_event_muted_or_blocked_peek(event: &Event) -> bool {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return false;
     }
     let pk_hex = event.pubkey.to_hex();
@@ -618,7 +618,7 @@ pub fn is_event_muted_or_blocked_peek(event: &Event) -> bool {
 
 /// Reactive check against `MUTE_LIST_CACHE` for whether an author pubkey is blocked.
 pub fn is_author_blocked_tracked(pubkey_hex: &str) -> bool {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return false;
     }
     nostr_client::MUTE_LIST_CACHE

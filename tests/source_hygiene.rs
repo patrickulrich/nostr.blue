@@ -970,6 +970,35 @@ fn every_rule_fails_on_its_fixture() {
         "LiveWidget must not be flagged alongside DeadWidget: {dead_comps:?}"
     );
 
+    let dc_refs = shown(&direct_dioxus_core_references(&root));
+    flagged("dioxus_core import", &dc_refs, "other/dioxus_08_compat.rs:1");
+    flagged("dioxus::dioxus_core path", &dc_refs, "other/dioxus_08_compat.rs:2");
+    assert_eq!(
+        dc_refs.len(),
+        2,
+        "only the two dioxus_core usages in other/dioxus_08_compat.rs should be flagged: {dc_refs:?}"
+    );
+
+    let removed_08 = shown(&removed_dioxus_08_apis(&root));
+    flagged("ImageData / load_error", &removed_08, "other/dioxus_08_compat.rs:3");
+    flagged("onmount alias", &removed_08, "other/dioxus_08_compat.rs:4");
+    flagged("DIOXUS_* env var", &removed_08, "other/dioxus_08_compat.rs:5");
+    flagged("Portal type collision", &removed_08, "other/dioxus_08_compat.rs:6");
+    assert_eq!(
+        removed_08.len(),
+        4,
+        "only the four removed/colliding 0.8 API usages in other/dioxus_08_compat.rs should be flagged: {removed_08:?}"
+    );
+
+    let pub_stores = shown(&private_fields_in_pub_store_derives(&root));
+    flagged("private field in pub Store", &pub_stores, "other/dioxus_08_compat.rs:10");
+    flagged("pub(crate) field in pub Store", &pub_stores, "other/dioxus_08_compat.rs:11");
+    assert_eq!(
+        pub_stores.len(),
+        2,
+        "only non-pub fields in pub #[derive(Store)] structs should be flagged: {pub_stores:?}"
+    );
+
     // …and commented-out code is none of the rules' business.
     for set in [&drops, &html, &evals] {
         assert!(
@@ -2480,5 +2509,326 @@ fn no_map_in_global_signal() {
         shown(&maps_in_global_signals(&src_root())),
         BTreeSet::new(),
         "GlobalSignal must not wrap HashMap, BTreeMap, or LruCache directly"
+    );
+}
+
+// ─── rule 18: Dioxus 0.8-readiness guardrails ───────────────────────────
+//
+// Keep the codebase free of Dioxus 0.7-only paths and APIs that are removed
+// or tightened in Dioxus 0.8:
+// - `dioxus_core::` / `dioxus::dioxus_core::` / direct `dioxus-core` Cargo deps
+//   (`dioxus-core` becomes a facade over `dioxus-vdom` in 0.8; use `dioxus::core::*`).
+// - `ImageData` / `ImageEvent` / `HasImageData` / `SerializedImageData` /
+//   `.load_error()` (renamed to `LoadData` and `load_error` removed), `onmount:`
+//   alias (use `onmounted:`), `"DIOXUS_*"` env vars (renamed to `DX_*`), and
+//   top-level `Portal` Rust declarations (collides with `dioxus::prelude::Portal`).
+// - Non-`pub` fields inside `pub` `#[derive(Store)]` structs (0.8 seals field
+//   lenses via visibility witness types, breaking cross-crate access).
+
+/// Strip normal `"..."` and raw `r#"..."#` string literal contents from a
+/// single code line (already comment-stripped), replacing literal bodies with
+/// spaces so identifier scans ignore string text.
+fn strip_string_literals(code: &str) -> String {
+    let mut out = String::with_capacity(code.len());
+    let mut i = 0;
+    let bytes = code.as_bytes();
+    while i < bytes.len() {
+        let rest = &code[i..];
+        let starts_raw = bytes[i] == b'r'
+            && rest[1..].starts_with(['"', '#'])
+            && (i == 0 || !is_ident_char(bytes[i - 1]));
+        if starts_raw {
+            let mut hashes = 0usize;
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j] == b'#' {
+                hashes += 1;
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'"' {
+                let end_pat = format!("\"{}", "#".repeat(hashes));
+                if let Some(rel_end) = code[j + 1..].find(&end_pat) {
+                    let next = j + 1 + rel_end + end_pat.len();
+                    for _ in i..next {
+                        out.push(' ');
+                    }
+                    i = next;
+                    continue;
+                }
+                // Unclosed raw string on this line: mask the remainder.
+                for _ in i..bytes.len() {
+                    out.push(' ');
+                }
+                break;
+            }
+        }
+        if bytes[i] == b'"' {
+            out.push(' ');
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    out.push(' ');
+                    out.push(' ');
+                    i += 2;
+                    continue;
+                }
+                let ch = code[i..].chars().next().unwrap();
+                out.push(' ');
+                i += ch.len_utf8();
+                if ch == '"' {
+                    break;
+                }
+            }
+            continue;
+        }
+        let ch = code[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Whether `haystack` contains `ident` bounded on both sides by non-identifier bytes.
+fn contains_ident(haystack: &str, ident: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let mut start = 0;
+    while let Some(rel) = haystack[start..].find(ident) {
+        let at = start + rel;
+        let end = at + ident.len();
+        let left_ok = at == 0 || !is_ident_char(bytes[at - 1]);
+        let right_ok = end == bytes.len() || !is_ident_char(bytes[end]);
+        if left_ok && right_ok {
+            return true;
+        }
+        start = at + 1;
+    }
+    false
+}
+
+fn direct_dioxus_core_references(root: &Path) -> Vec<Violation> {
+    const REASON: &str = "use `dioxus::core::*` instead of `dioxus_core` (becomes a facade over `dioxus-vdom` in Dioxus 0.8)";
+    let mut found = Vec::new();
+    for (path, text) in source(root) {
+        for (idx, line) in text.lines().enumerate() {
+            let code = strip_string_literals(without_comment(line));
+            if contains_ident(&code, "dioxus_core") {
+                found.push(Violation::new(&path, idx + 1, REASON));
+            }
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
+}
+
+fn removed_dioxus_08_apis(root: &Path) -> Vec<Violation> {
+    const REASON_IMAGE: &str = "Dioxus 0.8 renames `ImageData` to `LoadData` and removes `load_error()`; omit explicit `Event<ImageData>` annotations";
+    const REASON_ONMOUNT: &str = "Dioxus 0.8 removes the `onmount` alias; use `onmounted:`";
+    const REASON_ENV: &str = "Dioxus 0.8 renames `DIOXUS_*` env vars to `DX_*`";
+    const REASON_PORTAL: &str = "Dioxus 0.8 exports `Portal` in `dioxus::prelude::*`; avoid declaring a colliding Rust item named `Portal`";
+
+    let mut found = Vec::new();
+    for (path, text) in source(root) {
+        for (idx, line) in text.lines().enumerate() {
+            let raw_code = without_comment(line);
+            let code = strip_string_literals(raw_code);
+            let line_no = idx + 1;
+
+            if contains_ident(&code, "ImageData")
+                || contains_ident(&code, "ImageEvent")
+                || contains_ident(&code, "HasImageData")
+                || contains_ident(&code, "SerializedImageData")
+                || code.contains(".load_error(")
+            {
+                found.push(Violation::new(&path, line_no, REASON_IMAGE));
+                continue;
+            }
+
+            if let Some(pos) = code.find("onmount:") {
+                let left_ok = pos == 0 || !is_ident_char(code.as_bytes()[pos - 1]);
+                if left_ok {
+                    found.push(Violation::new(&path, line_no, REASON_ONMOUNT));
+                    continue;
+                }
+            }
+
+            if raw_code.contains("\"DIOXUS_") {
+                found.push(Violation::new(&path, line_no, REASON_ENV));
+                continue;
+            }
+
+            for kw in ["struct Portal", "enum Portal", "fn Portal", "type Portal"] {
+                if let Some(pos) = code.find(kw) {
+                    let end = pos + kw.len();
+                    let left_ok = pos == 0 || !is_ident_char(code.as_bytes()[pos - 1]);
+                    let right_ok = end == code.len() || !is_ident_char(code.as_bytes()[end]);
+                    if left_ok && right_ok {
+                        found.push(Violation::new(&path, line_no, REASON_PORTAL));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
+}
+
+fn private_fields_in_pub_store_derives(root: &Path) -> Vec<Violation> {
+    const REASON: &str = "non-`pub` field in a `pub` `#[derive(Store)]` struct: Dioxus 0.8 enforces field visibility with witness types";
+    let mut found = Vec::new();
+    for (path, text) in source(root) {
+        let lines: Vec<&str> = text.lines().collect();
+        let mut i = 0;
+        while i < lines.len() {
+            let code = without_comment(lines[i]).trim();
+            let is_store_derive = code.starts_with("#[derive(") && contains_ident(code, "Store");
+            if !is_store_derive {
+                i += 1;
+                continue;
+            }
+            // Scan forward past attributes to the item header.
+            let mut j = i + 1;
+            while j < lines.len() {
+                let c = without_comment(lines[j]).trim();
+                if c.is_empty() || c.starts_with('#') {
+                    j += 1;
+                    continue;
+                }
+                break;
+            }
+            if j >= lines.len() {
+                break;
+            }
+            let header = without_comment(lines[j]).trim();
+            if !header.starts_with("pub struct ") {
+                i = j + 1;
+                continue;
+            }
+            // Locate the opening `{` of the struct body (skip tuple/unit structs).
+            let mut open_line = j;
+            while open_line < lines.len() {
+                let c = without_comment(lines[open_line]);
+                if c.contains('{') || c.contains(';') {
+                    break;
+                }
+                open_line += 1;
+            }
+            if open_line >= lines.len() || !without_comment(lines[open_line]).contains('{') {
+                i = open_line + 1;
+                continue;
+            }
+            let mut depth = 0i32;
+            let mut k = open_line;
+            while k < lines.len() {
+                let c = without_comment(lines[k]);
+                let open_cnt = c.bytes().filter(|&b| b == b'{').count() as i32;
+                let close_cnt = c.bytes().filter(|&b| b == b'}').count() as i32;
+                if k > open_line && depth == 1 {
+                    let trimmed = c.trim();
+                    if !trimmed.is_empty()
+                        && !trimmed.starts_with('#')
+                        && !trimmed.starts_with('}')
+                        && trimmed.contains(':')
+                        && !trimmed.starts_with("pub ")
+                    {
+                        found.push(Violation::new(&path, k + 1, REASON));
+                    }
+                }
+                depth += open_cnt - close_cnt;
+                if depth <= 0 {
+                    break;
+                }
+                k += 1;
+            }
+            i = k + 1;
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
+}
+
+#[test]
+fn no_direct_dioxus_core_references_or_deps() {
+    assert_eq!(
+        shown(&direct_dioxus_core_references(&src_root())),
+        BTreeSet::new(),
+        "source files must use `dioxus::core::*` rather than `dioxus_core` directly"
+    );
+
+    // Also guard integration tests (excluding source_hygiene.rs itself) and workspace Cargo.tomls.
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut violations = BTreeSet::new();
+    if let Ok(entries) = std::fs::read_dir(repo_root.join("tests")) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) != Some("rs")
+                || p.file_name().and_then(|n| n.to_str()) == Some("source_hygiene.rs")
+            {
+                continue;
+            }
+            let text = std::fs::read_to_string(&p).unwrap_or_default();
+            for (idx, line) in text.lines().enumerate() {
+                let code = strip_string_literals(without_comment(line));
+                if contains_ident(&code, "dioxus_core") {
+                    violations.insert(format!(
+                        "tests/{}:{}",
+                        p.file_name().unwrap().to_string_lossy(),
+                        idx + 1
+                    ));
+                }
+            }
+        }
+    }
+    let mut tomls = vec![repo_root.join("Cargo.toml")];
+    if let Ok(entries) = std::fs::read_dir(repo_root.join("crates")) {
+        for entry in entries.flatten() {
+            let manifest = entry.path().join("Cargo.toml");
+            if manifest.is_file() {
+                tomls.push(manifest);
+            }
+        }
+    }
+    for manifest in tomls {
+        let text = std::fs::read_to_string(&manifest).unwrap_or_default();
+        for (idx, line) in text.lines().enumerate() {
+            let trimmed = line.split('#').next().unwrap_or("").trim();
+            if trimmed.starts_with("dioxus-core")
+                && trimmed["dioxus-core".len()..]
+                    .trim_start()
+                    .starts_with(['=', '.'])
+            {
+                let rel = manifest
+                    .strip_prefix(repo_root)
+                    .unwrap_or(&manifest)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                violations.insert(format!("{rel}:{}", idx + 1));
+            }
+        }
+    }
+    assert_eq!(
+        violations,
+        BTreeSet::new(),
+        "no integration test or Cargo.toml should reference `dioxus_core` / `dioxus-core` directly"
+    );
+}
+
+#[test]
+fn no_removed_dioxus_08_apis() {
+    assert_eq!(
+        shown(&removed_dioxus_08_apis(&src_root())),
+        BTreeSet::new(),
+        "avoid Dioxus 0.8-removed/colliding APIs (`ImageData`, `load_error()`, `onmount:`, `DIOXUS_*`, `Portal` item)"
+    );
+}
+
+#[test]
+fn no_private_fields_in_pub_store_derives() {
+    assert_eq!(
+        shown(&private_fields_in_pub_store_derives(&src_root())),
+        BTreeSet::new(),
+        "all fields in `pub` `#[derive(Store)]` structs must be `pub` for Dioxus 0.8 witness-type compatibility"
     );
 }

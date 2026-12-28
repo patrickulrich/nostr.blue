@@ -220,7 +220,7 @@ pub fn RadarControls(
     });
 
     // A single cancellable playback task. Paused timelines never wake up.
-    let mut task = use_signal(|| None::<dioxus::dioxus_core::Task>);
+    let mut task = use_signal(|| None::<dioxus::core::Task>);
     use_effect(move || {
         if let Some(prev) = task.write().take() {
             prev.cancel()

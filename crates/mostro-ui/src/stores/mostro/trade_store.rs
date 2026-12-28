@@ -923,7 +923,7 @@ pub static TRADE_REGISTRY: GlobalEntityStore<String, Trade> =
 pub static TRADES_LIST_VERSION: GlobalSignal<u64> = Signal::global(|| 0);
 
 fn sync_trade_registry(list: &[Trade]) {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return;
     }
     let store = TRADE_REGISTRY.resolve();
@@ -951,7 +951,7 @@ fn sync_trade_registry(list: &[Trade]) {
 /// O(1) reactively read a single trade by `order_id` without subscribing to
 /// unrelated trade updates in [`TRADES`].
 pub fn get_trade_tracked(order_id: &str) -> Option<Trade> {
-    dioxus_core::Runtime::try_current()?;
+    dioxus::core::Runtime::try_current()?;
     TRADE_REGISTRY.resolve().get_tracked(order_id)
 }
 
@@ -1196,7 +1196,7 @@ pub fn remove(order_id: &str) {
 /// Always use this (never bare `*TRADES.write() = ...`) so O(1) per-order
 /// `TRADE_REGISTRY` readers and versioned memos stay strictly in sync.
 pub fn replace_all_trades(trades: Vec<Trade>) {
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         sync_trade_registry(&trades);
         *TRADES.write() = trades.clone();
     }
@@ -1206,7 +1206,7 @@ pub fn replace_all_trades(trades: Vec<Trade>) {
 /// Clear in-memory trade signals only (pure memory — safe on Web Vault lock
 /// and `account_reset::reset_account_signals`).
 pub fn clear_memory() {
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         *TRADES.write() = Vec::new();
         TRADE_REGISTRY.resolve().clear_entries();
         *TRADES_LIST_VERSION.write() = 0;

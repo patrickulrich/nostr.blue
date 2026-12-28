@@ -629,8 +629,8 @@ mod tests {
         use dioxus::prelude::*;
         let vdom = VirtualDom::new(|| rsx! { div {} });
         let runtime = vdom.runtime();
-        let _rt_guard = dioxus_core::RuntimeGuard::new(runtime.clone());
-        runtime.in_scope(dioxus_core::ScopeId::ROOT, || {
+        let _rt_guard = dioxus::core::RuntimeGuard::new(runtime.clone());
+        runtime.in_scope(dioxus::core::ScopeId::ROOT, || {
             // URLs no other test uses; released again at the end so the
             // shared registry is left as it was found.
             let urls = vec!["wss://view-exemption.example".to_string()];

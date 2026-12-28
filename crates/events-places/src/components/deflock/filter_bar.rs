@@ -15,7 +15,7 @@ pub fn DeflockFilterBar() -> Element {
     // signal keeps the input's displayed text in sync while the debounce is
     // pending (toggles still apply immediately).
     let mut search_input = use_signal(|| search);
-    let mut search_debounce: Signal<Option<dioxus_core::Task>> = use_signal(|| None);
+    let mut search_debounce: Signal<Option<dioxus::core::Task>> = use_signal(|| None);
 
     // Cancel a pending debounce when the bar unmounts — the late FILTERS
     // write is harmless (global signal) but tidy is tidy.

@@ -42,7 +42,7 @@ pub fn clear_optimistic_feed_items() {
 /// inserts (author-verified so forged deletions cannot hide another author's
 /// posts).
 pub fn purge_deleted_optimistic(event_ids: &[EventId], author_pubkey: &PublicKey) {
-    if event_ids.is_empty() || dioxus_core::Runtime::try_current().is_none() {
+    if event_ids.is_empty() || dioxus::core::Runtime::try_current().is_none() {
         return;
     }
     let id_set: HashSet<EventId> = event_ids.iter().copied().collect();
@@ -61,7 +61,7 @@ pub fn purge_deleted_optimistic(event_ids: &[EventId], author_pubkey: &PublicKey
 /// Synchronously remove a vanished author's events (`created_at <= vanished_at_secs`)
 /// from optimistic feed inserts (NIP-62).
 pub fn purge_author_optimistic(author_pubkey: &PublicKey, vanished_at_secs: u64) {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return;
     }
     let has_match = OPTIMISTIC_FEED_INSERTS.peek().iter().any(|item| {

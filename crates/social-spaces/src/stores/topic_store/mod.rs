@@ -268,14 +268,14 @@ pub fn reset_account_state() {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clear();
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         SUBSCRIBED_TOPICS.write().clear();
     }
 }
 
 /// Snapshot all discovered topics sorted by post count descending.
 pub fn snapshot_discovered_topics(limit: usize) -> Vec<TopicInfo> {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return Vec::new();
     }
     let mut list: Vec<TopicInfo> = DISCOVERED_TOPICS
@@ -295,7 +295,7 @@ pub fn snapshot_discovered_topics(limit: usize) -> Vec<TopicInfo> {
 // --- Cache Accessors ---
 
 pub fn get_cached_topic_metadata(topic: &str) -> Option<TopicMetadata> {
-    dioxus_core::Runtime::try_current()?;
+    dioxus::core::Runtime::try_current()?;
     TOPIC_METADATA_CACHE.resolve().get_tracked(topic)
 }
 
@@ -571,7 +571,7 @@ pub fn parse_topic_metadata(events: &[NostrEvent], topic: &str) -> Option<TopicM
             .or_insert((created_at, event.id, meta));
     }
 
-    let self_pk = if dioxus_core::Runtime::try_current().is_some() {
+    let self_pk = if dioxus::core::Runtime::try_current().is_some() {
         crate::stores::auth_store::get_pubkey().map(|s| s.to_ascii_lowercase())
     } else {
         None

@@ -137,7 +137,7 @@ pub fn clear_edit_cache() {
     cache.order.clear();
     drop(cache);
     EDIT_HISTORY.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         use crate::stores::entity_store::EntityStoreExt;
         EDIT_REGISTRY.resolve().clear_entries();
     }
@@ -257,7 +257,7 @@ pub fn process_edit_event(
         };
         insert_edit(&mut cache, key.clone(), info.clone());
         drop(cache);
-        if dioxus_core::Runtime::try_current().is_some() {
+        if dioxus::core::Runtime::try_current().is_some() {
             use crate::stores::entity_store::EntityStoreExt;
             EDIT_REGISTRY.resolve().insert_entry(key, info);
         }
@@ -349,7 +349,7 @@ pub fn apply_edits_to_event_map(
     }
     drop(cache);
     if !registry_updates.is_empty() {
-        if dioxus_core::Runtime::try_current().is_some() {
+        if dioxus::core::Runtime::try_current().is_some() {
             use crate::stores::entity_store::EntityStoreExt;
             let registry = EDIT_REGISTRY.resolve();
             for (key, info) in registry_updates {
@@ -372,9 +372,9 @@ mod tests {
 
     /// GlobalSignal access needs a Dioxus runtime on this thread. The dom
     /// must outlive the guard: it owns the runtime.
-    fn runtime() -> (VirtualDom, dioxus_core::RuntimeGuard) {
+    fn runtime() -> (VirtualDom, dioxus::core::RuntimeGuard) {
         let vdom = VirtualDom::new(|| rsx! { div {} });
-        let guard = dioxus_core::RuntimeGuard::new(vdom.runtime());
+        let guard = dioxus::core::RuntimeGuard::new(vdom.runtime());
         (vdom, guard)
     }
 

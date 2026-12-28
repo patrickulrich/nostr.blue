@@ -11,7 +11,7 @@
 use crate::components::modal::{DialogTitle, ModalSize};
 use crate::components::Modal;
 use dioxus::prelude::*;
-use dioxus_core::use_drop;
+use dioxus::core::use_drop;
 
 const CODE_SHORTCUTS_JS: &str = r#"
 window.__nbCodeKeysCleanup?.();

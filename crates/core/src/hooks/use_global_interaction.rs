@@ -30,7 +30,7 @@ pub fn get_global_interaction(event_id: &str) -> Option<InteractionCounts> {
 
 /// Untracked lookup for non-reactive async/store paths.
 pub fn peek_global_interaction(event_id: &str) -> Option<InteractionCounts> {
-    dioxus_core::Runtime::try_current()?;
+    dioxus::core::Runtime::try_current()?;
     INTERACTION_REGISTRY
         .resolve()
         .peek_entry(&event_id.to_string())
@@ -39,7 +39,7 @@ pub fn peek_global_interaction(event_id: &str) -> Option<InteractionCounts> {
 /// Monotonically merge a single event's counts into `INTERACTION_REGISTRY`,
 /// dirtying ONLY that event's O(1) hashed child selector.
 pub fn merge_global_interaction_max(event_id: &str, counts: &InteractionCounts) {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return;
     }
     let registry = INTERACTION_REGISTRY.resolve();
@@ -51,7 +51,7 @@ pub fn merge_global_interaction_max(event_id: &str, counts: &InteractionCounts) 
 
 /// Monotonically merge a whole batch of interaction counts into `INTERACTION_REGISTRY`.
 pub fn merge_global_interactions_batch(batch: &std::collections::HashMap<String, InteractionCounts>) {
-    if dioxus_core::Runtime::try_current().is_none() || batch.is_empty() {
+    if dioxus::core::Runtime::try_current().is_none() || batch.is_empty() {
         return;
     }
     let registry = INTERACTION_REGISTRY.resolve();
@@ -114,7 +114,7 @@ pub fn apply_global_interaction_delta(
             _ => {}
         }
     }
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         INTERACTION_REGISTRY
             .resolve()
             .insert_entry(key, current.clone());
@@ -131,7 +131,7 @@ pub fn update_global_user_reaction(
     reaction: Option<String>,
     reaction_url: Option<String>,
 ) {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return;
     }
     let registry = INTERACTION_REGISTRY.resolve();
@@ -153,7 +153,7 @@ pub fn update_global_user_repost(
     repost_count: usize,
     repost_id: Option<String>,
 ) {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return;
     }
     let registry = INTERACTION_REGISTRY.resolve();
@@ -190,7 +190,7 @@ pub fn remove_from_interaction_queue(event_id: &str) {
 /// Clear cached per-event interactions and queued IDs (e.g. on logout so
 /// `user_reposted` / `user_zapped` flags and stale queued IDs never leak across accounts).
 pub fn clear_global_interactions() {
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         INTERACTION_QUEUE.write().clear();
         INTERACTION_REGISTRY.resolve().clear_entries();
     }

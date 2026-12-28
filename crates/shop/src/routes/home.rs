@@ -109,7 +109,7 @@ pub fn ShopHome(query: ShopBrowseQuery) -> Element {
     let mut pending_profile_pks = use_signal(Vec::<String>::new);
     let mut hydrated_profile_pks = use_signal(HashSet::<String>::new);
 
-    let mut batch_debounce_task: CopyValue<Option<dioxus_core::Task>> =
+    let mut batch_debounce_task: CopyValue<Option<dioxus::core::Task>> =
         use_hook(|| CopyValue::new(None));
     use_effect(move || {
         let rev_count = pending_review_coords.read().len();

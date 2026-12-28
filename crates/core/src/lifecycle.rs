@@ -1090,7 +1090,7 @@ pub fn shop_wallet_settlement_port() -> Option<Arc<dyn ShopWalletSettlementPort>
 pub static OPTIMISTIC_FEED_REV: GlobalSignal<u64> = Signal::global(|| 0);
 
 pub fn bump_optimistic_feed_rev() {
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         let next = OPTIMISTIC_FEED_REV.peek().wrapping_add(1);
         *OPTIMISTIC_FEED_REV.write() = next;
     }
@@ -1983,7 +1983,7 @@ pub fn mostro_runtime_port() -> Option<Arc<dyn MostroRuntimePort>> {
 /// Activate the Mostro vertical for the current session (safe to call outside a
 /// Dioxus runtime in unit tests).
 pub fn activate_mostro() {
-    if dioxus_core::Runtime::try_current().is_some() && !*MOSTRO_ACTIVATED.peek() {
+    if dioxus::core::Runtime::try_current().is_some() && !*MOSTRO_ACTIVATED.peek() {
         *MOSTRO_ACTIVATED.write() = true;
     }
 }

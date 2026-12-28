@@ -321,7 +321,7 @@ pub fn reset_account_state() {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clear();
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         USER_PENDING_REQUESTS.resolve().clear_entries();
         APPROVED_MEMBERS_CACHE.resolve().clear_entries();
         DECLINED_MEMBERS_CACHE.resolve().clear_entries();
@@ -621,7 +621,7 @@ pub fn get_user_role(user_pubkey: &str, community: &Community) -> UserRole {
     {
         return UserRole::Moderator;
     }
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         if let Some(banned) = BANNED_MEMBERS_CACHE.resolve().get_tracked(&community.a_tag)
             && banned.contains(&pk_lower)
         {
@@ -688,7 +688,7 @@ pub fn compute_approval_status(post: &CommunityPost, community: &Community) -> A
 
     // Banned non-moderator authors are never auto-approved and are hidden from approved feeds.
     if !matches!(role, UserRole::Owner | UserRole::Moderator)
-        && dioxus_core::Runtime::try_current().is_some()
+        && dioxus::core::Runtime::try_current().is_some()
         && BANNED_MEMBERS_CACHE
             .resolve()
             .peek_entry(&community.a_tag)
@@ -781,7 +781,7 @@ pub fn get_membership_status(user_pubkey: &str, community: &Community) -> Member
     {
         return MembershipStatus::Moderator;
     }
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         if let Some(banned) = BANNED_MEMBERS_CACHE.resolve().get_tracked(&community.a_tag)
             && banned.contains(&pk_lower)
         {
@@ -829,7 +829,7 @@ pub fn sort_communities_by_membership(
     user_pubkey: Option<&str>,
     pinned_a_tags: &HashSet<String>,
 ) -> Vec<CommunityWithMembership> {
-    let has_rt = dioxus_core::Runtime::try_current().is_some();
+    let has_rt = dioxus::core::Runtime::try_current().is_some();
     let mut result: Vec<CommunityWithMembership> = communities
         .into_iter()
         .map(|community| {

@@ -567,7 +567,7 @@ pub async fn resolve_lnurl_pubkey(recipient: &PublicKey) -> LnurlPubkeyLookup {
 /// [`LNURL_PUBKEY_RETRY`]; bumps [`LNURL_PUBKEY_VERSION`] when a key
 /// becomes known so reactive display paths can re-evaluate their receipts.
 pub fn request_lnurl_pubkey_resolution(recipient: &PublicKey) {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return;
     }
     // Under full Tor/SOCKS5 privacy mode, avoid silent background HTTP probing

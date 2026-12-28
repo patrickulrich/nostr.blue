@@ -113,7 +113,7 @@ pub fn invalidate_recipient_bch_cache(pubkey_hex: &str) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&key);
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         super::signals::BCH_ADDRESS_CACHE.resolve().remove_entry(&key);
     }
 }
@@ -414,7 +414,7 @@ pub async fn publish_my_bch_address(
     let canonical = normalize_cashaddr(cashaddr).map_err(|e| e.to_string())?;
     let bare_payload = strip_cashaddr_prefix(&canonical).map_err(|e| e.to_string())?;
     let write_legacy = legacy_interop_override.unwrap_or_else(|| {
-        if dioxus_core::Runtime::try_current().is_some() {
+        if dioxus::core::Runtime::try_current().is_some() {
             BCH_WALLET.resolve().prefs().peek().legacy_interop_writes
         } else {
             true
@@ -629,7 +629,7 @@ pub async fn send_bch_tip(req: SendBchTipRequest) -> Result<SendBchTipOutcome, S
     );
     let _in_flight = InFlightTargetGuard::try_acquire(lock_key)?;
 
-    let (use_op_return, write_legacy) = if dioxus_core::Runtime::try_current().is_some() {
+    let (use_op_return, write_legacy) = if dioxus::core::Runtime::try_current().is_some() {
         let prefs = BCH_WALLET.resolve().prefs().peek().clone();
         (prefs.include_op_return_binding, prefs.legacy_interop_writes)
     } else {
@@ -768,7 +768,7 @@ pub async fn retry_stranded_tip_receipt(receipt: &StrandedTipReceipt) -> Result<
         &recipient_relays,
     )
     .await?;
-    let write_legacy = if dioxus_core::Runtime::try_current().is_some() {
+    let write_legacy = if dioxus::core::Runtime::try_current().is_some() {
         BCH_WALLET.resolve().prefs().peek().legacy_interop_writes
     } else {
         true

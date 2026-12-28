@@ -682,7 +682,7 @@ mod imp {
             ref mode,
             ref server_url,
         } = evt
-            && dioxus_core::Runtime::try_current().is_some()
+            && dioxus::core::Runtime::try_current().is_some()
         {
             let mapped = match mode.as_str() {
                 "live_web_socket" => BchTransportMode::LiveWebSocket,

@@ -292,7 +292,7 @@ pub async fn fetch_my_pins() -> std::result::Result<Vec<Pin>, String> {
     let events = nostr_client::fetch_events_db_merge(filter, Duration::from_secs(15)).await?;
     let pins = dedup_pins(events.iter().filter_map(parse_pin_event));
     cache_pins(&pins);
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         for pin in &pins {
             let key = if pin.d_tag.is_empty() {
                 pin.reference.d_tag_value()

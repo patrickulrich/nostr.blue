@@ -376,7 +376,7 @@ pub fn reset_account_state() {
         .unwrap_or_else(|e| e.into_inner())
         .clear();
     reset_admin_cache();
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         MUTED_GROUPS.write().clear();
         *GROUP_VIEW_MODE.write() = GroupViewMode::default();
         USER_GROUP_RELAYS.write().clear();
@@ -430,7 +430,7 @@ pub mod account_reset_test_hooks {
 // ─── UserPrefsBlob Sync Helpers ─────────────────────────────────────────────
 
 pub fn snapshot_groups_prefs() -> Option<GroupsPrefsData> {
-    dioxus_core::Runtime::try_current()?;
+    dioxus::core::Runtime::try_current()?;
     let mut muted: Vec<String> = MUTED_GROUPS.peek().iter().cloned().collect();
     muted.sort();
     let view_mode = *GROUP_VIEW_MODE.peek();
@@ -445,7 +445,7 @@ pub fn snapshot_groups_prefs() -> Option<GroupsPrefsData> {
 }
 
 pub fn apply_groups_prefs(prefs: &GroupsPrefsData) {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return;
     }
     let set: HashSet<String> = prefs.muted_groups.iter().cloned().collect();
@@ -548,14 +548,14 @@ pub fn followed_members_in_group(relay_url: &str, group_id: &str) -> Vec<String>
 }
 
 pub fn cache_admins(relay_url: &str, group_id: &str, admins: Vec<GroupAdmin>) {
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         let key = group_id_from_parts(relay_url, group_id);
         GROUP_ADMINS_CACHE.resolve().insert_entry(key, admins);
     }
 }
 
 pub fn get_cached_admins(relay_url: &str, group_id: &str) -> Vec<GroupAdmin> {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return Vec::new();
     }
     let key = group_id_from_parts(relay_url, group_id);
@@ -609,14 +609,14 @@ pub(crate) fn admin_entry_can(
 }
 
 pub fn cache_live_presence(relay_url: &str, group_id: &str, presence: GroupLivePresence) {
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         let key = group_id_from_parts(relay_url, group_id);
         GROUP_LIVE_PRESENCE.resolve().insert_entry(key, presence);
     }
 }
 
 pub fn get_live_presence_tracked(relay_url: &str, group_id: &str) -> Option<GroupLivePresence> {
-    dioxus_core::Runtime::try_current()?;
+    dioxus::core::Runtime::try_current()?;
     let key = group_id_from_parts(relay_url, group_id);
     GROUP_LIVE_PRESENCE.resolve().get_tracked(&key)
 }
@@ -666,14 +666,14 @@ pub fn get_previous_refs(relay_url: &str, group_id: &str, count: usize) -> Vec<S
 }
 
 pub fn cache_roles(relay_url: &str, group_id: &str, roles: Vec<GroupRole>) {
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         let key = group_id_from_parts(relay_url, group_id);
         GROUP_ROLES_CACHE.resolve().insert_entry(key, roles);
     }
 }
 
 pub fn get_cached_roles(relay_url: &str, group_id: &str) -> Vec<GroupRole> {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return Vec::new();
     }
     let key = group_id_from_parts(relay_url, group_id);
@@ -721,14 +721,14 @@ pub fn toggle_group_mute(relay_url: &str, group_id: &str) {
 }
 
 pub fn cache_pinned(relay_url: &str, group_id: &str, pinned: Vec<GroupPin>) {
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         let key = group_id_from_parts(relay_url, group_id);
         GROUP_PINNED_CACHE.resolve().insert_entry(key, pinned);
     }
 }
 
 pub fn get_cached_pinned(relay_url: &str, group_id: &str) -> Vec<GroupPin> {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return Vec::new();
     }
     let key = group_id_from_parts(relay_url, group_id);

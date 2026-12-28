@@ -34,7 +34,7 @@ pub static PINNED_REGISTRY: GlobalEntityStore<String, bool> =
     Global::new(|| EntityMap::new(1_024));
 
 fn sync_pinned_registry(pins: &[String]) {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return;
     }
     let reg = PINNED_REGISTRY.resolve();
@@ -233,7 +233,7 @@ pub async fn unpin_event(event_id: String) -> Result<(), String> {
 /// be retried, and so published, under the next account's key. The
 /// kind-10001 event on the relays is untouched; the next login reloads it.
 pub fn reset_pinned_notes() {
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         PINNED_REGISTRY.resolve().clear_entries();
     }
     *PINNED_EVENTS.resolve().data().write() = Vec::new();

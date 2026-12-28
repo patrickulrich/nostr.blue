@@ -2,7 +2,7 @@
 name = "nostrblue-video-live"
 version = "0.8.24"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.96.1"
 authors = ["Patrick Ulrich"]
 description = "Video, Verts, and NIP-53 Live Streaming vertical for nostr.blue"
 license = "MIT"
@@ -66,7 +66,6 @@ nostrblue-icons = { path = "../icons" }
 nostrblue-ui = { path = "../ui" }
 
 dioxus = { workspace = true, features = ["router", "lib"] }
-dioxus-core = { workspace = true }
 dioxus-stores = { workspace = true }
 nostr = { workspace = true, features = ["std", "nip04", "nip44", "nip59", "nip47", "nip49", "nip98", "os-rng"] }
 nostr-sdk = { workspace = true }

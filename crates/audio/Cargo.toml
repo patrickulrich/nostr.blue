@@ -2,7 +2,7 @@
 name = "nostrblue-audio"
 version = "0.8.24"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.96.1"
 authors = ["Patrick Ulrich"]
 description = "Audio vertical (Music, Podcasts 2.0, Radio, Persistent Player, V4V streaming, and Offline Media Downloads) for nostr.blue"
 license = "MIT"

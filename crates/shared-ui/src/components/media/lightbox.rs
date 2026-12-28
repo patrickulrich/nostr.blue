@@ -1,9 +1,8 @@
 use super::GalleryIndicator;
 use crate::stores::media;
-use dioxus::html::input_data::keyboard_types::Key;
 use dioxus::prelude::*;
 #[cfg(feature = "web")]
-use dioxus_core::use_drop;
+use dioxus::core::use_drop;
 #[cfg(feature = "web")]
 use crate::platform::dom::EventListener;
 

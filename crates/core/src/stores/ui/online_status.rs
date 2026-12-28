@@ -100,7 +100,7 @@ pub async fn setup_online_status() {
 
         // Foreground/background watcher: pause background feed work 30s after
         // `onStop` and revive relay sockets immediately on `onStart`.
-        dioxus_core::spawn_forever(async move {
+        dioxus::core::spawn_forever(async move {
             use futures::FutureExt;
             let mut fg_rx = crate::platform::android_connectivity::subscribe_foreground();
             while fg_rx.changed().await.is_ok() {

@@ -3182,7 +3182,7 @@ mod pr0c_tests {
                 dioxus::prelude::rsx! { div {} }
             });
             let _ = vdom.rebuild_to_vec();
-            let _rt_guard = dioxus_core::RuntimeGuard::new(vdom.runtime());
+            let _rt_guard = dioxus::core::RuntimeGuard::new(vdom.runtime());
 
             let (gate_tx, gate_rx) = tokio::sync::oneshot::channel::<()>();
             let outer = Box::pin(run_detached_wallet_op("test_detached_op", async move {
@@ -3200,7 +3200,7 @@ mod pr0c_tests {
             let _ = gate_tx.send(());
             for _ in 0..50 {
                 vdom.process_events();
-                vdom.render_immediate(&mut dioxus_core::NoOpMutations);
+                vdom.render_immediate(&mut dioxus::core::NoOpMutations);
                 if completed.load(Ordering::SeqCst) {
                     break;
                 }

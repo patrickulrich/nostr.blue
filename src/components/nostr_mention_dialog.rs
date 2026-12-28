@@ -11,7 +11,7 @@ use crate::services::content_search::{search_articles, search_text_notes, Conten
 use crate::services::profile_search::ProfileSearchResult;
 use crate::utils::format_time_ago;
 use dioxus::prelude::*;
-use dioxus_core::Task;
+use dioxus::core::Task;
 use nostr_sdk::prelude::*;
 /// Selection result from the mention dialog
 #[derive(Clone, Debug)]

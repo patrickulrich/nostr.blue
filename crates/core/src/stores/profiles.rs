@@ -178,7 +178,7 @@ pub static PROFILE_REGISTRY: crate::stores::entity_store::GlobalEntityStore<Stri
 
 fn mirror_profile_to_registry(profile: &Profile) {
     use crate::stores::entity_store::EntityStoreExt;
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         PROFILE_REGISTRY
             .resolve()
             .insert_entry(profile.pubkey.clone(), profile.clone());
@@ -253,7 +253,7 @@ pub fn clear_cache() {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clear();
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         PROFILE_REQUEST_QUEUE.write().clear();
         PROFILE_FETCH_ERRORED.write().clear();
         RECENT_FEED_PUBKEYS.write().clear();
@@ -361,7 +361,7 @@ const PROFILE_BATCH_NETWORK_BUDGET_MS: u32 = 15_000;
 /// `dioxus-signals-0.7.9/src/global/mod.rs:100` that occurs when `.peek()`
 /// and `.write()` overlap on the same signal.
 pub fn bump_cache_version() {
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         PROFILE_CACHE_VERSION.with_mut(|v| *v = v.wrapping_add(1));
     }
 }
@@ -932,7 +932,7 @@ pub fn evict_profile(pubkey: &str) {
         .unwrap_or_else(|e| e.into_inner())
         .pop(pubkey)
         .is_some();
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         use crate::stores::entity_store::EntityStoreExt;
         let key = pubkey.to_string();
         PROFILE_REGISTRY.resolve().remove_entry(&key);
@@ -955,7 +955,7 @@ pub fn trim_profiles_cache(keep_cap: usize) -> usize {
             evicted += 1;
         }
     }
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         use crate::stores::entity_store::EntityStoreExt;
         PROFILE_REGISTRY.resolve().trim_lru(keep_cap);
     }
@@ -2229,7 +2229,7 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let vdom = VirtualDom::new(|| rsx! { div {} });
-        let _rt_guard = dioxus_core::RuntimeGuard::new(vdom.runtime());
+        let _rt_guard = dioxus::core::RuntimeGuard::new(vdom.runtime());
 
         let pk = nostr::key::Keys::generate().public_key();
         let pk_hex = pk.to_hex();

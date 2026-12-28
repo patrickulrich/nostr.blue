@@ -130,7 +130,7 @@ fn refresh_quran_catalog_in_background() {
                     audio_editions: cached_audio,
                 },
             );
-            if dioxus_core::Runtime::try_current().is_some() {
+            if dioxus::core::Runtime::try_current().is_some() {
                 let offline_editions = match QuranOffline::open().await {
                     Ok(store) => store.load_offline_catalog().await.1,
                     Err(_) => Vec::new(),

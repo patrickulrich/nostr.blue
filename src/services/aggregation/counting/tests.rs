@@ -130,7 +130,7 @@ fn t2_pending_receipts_reverify_after_provider_key_resolves() {
 
     let vdom = VirtualDom::new(|| rsx! { div {} });
     let runtime = vdom.runtime();
-    let _rt_guard = dioxus_core::RuntimeGuard::new(runtime.clone());
+    let _rt_guard = dioxus::core::RuntimeGuard::new(runtime.clone());
     runtime.in_scope(ScopeId::ROOT, || {
         let poll_author = Keys::generate();
         let provider = Keys::generate();

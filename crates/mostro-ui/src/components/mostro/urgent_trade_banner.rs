@@ -7,7 +7,7 @@ use dioxus::prelude::*;
 
 pub(crate) fn is_urgent_for_user(trade: &Trade) -> Option<String> {
     let now = crate::platform::timestamp::now_secs() as i64;
-    let requires_payer = if dioxus_core::Runtime::try_current().is_some() {
+    let requires_payer = if dioxus::core::Runtime::try_current().is_some() {
         crate::stores::mostro::node_config::resolve_daemon_for_trade(trade)
             .ok()
             .and_then(|d| d.config.payer_declaration_required)

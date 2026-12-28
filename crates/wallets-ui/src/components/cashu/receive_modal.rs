@@ -4,7 +4,7 @@ use crate::stores::cashu;
 use crate::stores::cashu::{ReceiveTokensOptions, TokenPreview};
 use crate::stores::ui::online_status::ONLINE_STATUS;
 use dioxus::prelude::*;
-use dioxus_core::Task;
+use dioxus::core::Task;
 use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use std::time::Duration;
 use crate::components::modal::DialogTitle;

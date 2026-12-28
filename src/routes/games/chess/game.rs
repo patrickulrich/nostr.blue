@@ -6,7 +6,7 @@
 
 use nostrblue_protocol::CompactSortExt;
 use dioxus::prelude::*;
-use dioxus_core::Task;
+use dioxus::core::Task;
 use nostr_sdk::prelude::{EventId, PublicKey};
 
 use crate::components::chess::ChessBoard;

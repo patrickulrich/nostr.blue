@@ -367,7 +367,7 @@ mod tests {
         let mut vdom = VirtualDom::new(App);
         // A new VirtualDom has not run its root component yet.
         vdom.rebuild_in_place();
-        vdom.render_immediate(&mut dioxus::dioxus_core::NoOpMutations);
+        vdom.render_immediate(&mut dioxus::core::NoOpMutations);
 
         assert!(*lower().shown.peek(), "the lower dialog is in the tree");
         assert!(*upper().shown.peek());
@@ -379,7 +379,7 @@ mod tests {
 
         let lower_before = lower().id;
         SHOW_UPPER.with(|slot| slot.get().unwrap().set(false));
-        vdom.render_immediate(&mut dioxus::dioxus_core::NoOpMutations);
+        vdom.render_immediate(&mut dioxus::core::NoOpMutations);
         assert_eq!(lower().id, lower_before, "the lower overlay is the same one: it was not shown again");
         // The upper overlay's own signal went with its component; what is
         // left to see is that its place on the stack went too.
@@ -388,7 +388,7 @@ mod tests {
 
         let last_showing = upper();
         SHOW_UPPER.with(|slot| slot.get().unwrap().set(true));
-        vdom.render_immediate(&mut dioxus::dioxus_core::NoOpMutations);
+        vdom.render_immediate(&mut dioxus::core::NoOpMutations);
         assert!(*upper().shown.peek());
         assert_ne!(upper().id, last_showing.id, "shown again is a new showing");
         assert_eq!(upper().z_index(), 51);

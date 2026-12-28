@@ -229,7 +229,7 @@ pub fn ResilientImage(props: ResilientImageProps) -> Element {
                 class: "{props.class} transition-opacity duration-200 {img_opacity}",
                 loading: "{props.loading}",
                 decoding: "async",
-                onload: move |_evt: Event<ImageData>| {
+                onload: move |_evt| {
                     loaded.set(true);
                     if let Some(ref sha) = sha_for_load
                         && src_for_load != url_for_load {

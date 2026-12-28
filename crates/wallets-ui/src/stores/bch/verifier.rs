@@ -114,7 +114,7 @@ fn persisted_storage_key(pubkey: &str) -> String {
 /// Returns `true` iff on-chain BCH verification is opted-in for this user AND permitted
 /// under the active proxy policy.
 pub fn is_bch_verification_enabled() -> bool {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return false;
     }
     if crate::platform::http::is_full_proxy_active() && !cfg!(feature = "bch_native") {
@@ -135,7 +135,7 @@ pub fn is_bch_verification_enabled() -> bool {
 /// Reactive variant of [`is_bch_verification_enabled`] for Dioxus render/effect
 /// contexts so components re-render when the BCH wallet initializes or settings toggle.
 pub fn is_bch_verification_enabled_tracked() -> bool {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return false;
     }
     if crate::platform::http::is_full_proxy_active() && !cfg!(feature = "bch_native") {
@@ -273,7 +273,7 @@ pub fn drain_tip_events_for_resolved_address(recipient_pubkey: &str, addresses: 
 pub fn clear_verifier_caches() {
     let mut st = VERIFIER_STATE.lock().unwrap_or_else(|e| e.into_inner());
     *st = VerifierState::default();
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         *VERIFIED_BCH_TIPS_VERSION.write() = 0;
     }
 }
@@ -658,7 +658,7 @@ fn bump_verified_version_and_update_registry(
     target_event_id: Option<&str>,
     delta: Option<(u64, bool)>,
 ) {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return;
     }
     let next = VERIFIED_BCH_TIPS_VERSION.peek().wrapping_add(1);

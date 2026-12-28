@@ -18,10 +18,10 @@ use std::collections::{HashMap, HashSet};
 /// [`InteractionStreamHandle`]. Holds the stream task until something
 /// explicitly cancels it.
 #[derive(Debug)]
-struct TaskSlot(std::sync::Mutex<Option<dioxus::dioxus_core::Task>>);
+struct TaskSlot(std::sync::Mutex<Option<dioxus::core::Task>>);
 
 impl TaskSlot {
-    fn new(task: dioxus::dioxus_core::Task) -> Self {
+    fn new(task: dioxus::core::Task) -> Self {
         Self(std::sync::Mutex::new(Some(task)))
     }
 

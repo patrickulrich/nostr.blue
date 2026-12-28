@@ -2,7 +2,7 @@ use crate::stores::cashu;
 use crate::stores::cashu::{PaymentRequestProgress, PAYMENT_CANCELLED_MSG};
 use crate::stores::cashu_cdk_bridge::WALLET_BALANCES;
 use dioxus::prelude::*;
-use dioxus_core::use_drop;
+use dioxus::core::use_drop;
 use crate::hooks::use_stale_guard::use_stale_guard;
 use crate::components::modal::DialogTitle;
 use crate::components::Modal;

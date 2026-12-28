@@ -38,7 +38,7 @@ const KEY_TRADE_INDEX: &str = "mostro_trade_index";
 const KEY_PRIVACY_MODE: &str = "mostro_privacy_mode";
 
 fn active_account_scope() -> Option<String> {
-    dioxus_core::Runtime::try_current()?;
+    dioxus::core::Runtime::try_current()?;
     crate::stores::auth_store::get_pubkey()
         .map(|pk| pk.trim().to_ascii_lowercase())
         .filter(|pk| !pk.is_empty())

@@ -2,7 +2,7 @@
 name = "nostrblue-cashu-engine"
 version = "0.8.24"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.96.1"
 authors = ["Patrick Ulrich"]
 description = "CDK 0.18 Cashu wallet engine, IndexedDB/redb localstore, and RPC dispatcher shared by native nostr.blue and the lazy Cashu Web Worker"
 license = "MIT"

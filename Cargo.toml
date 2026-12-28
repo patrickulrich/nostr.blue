@@ -50,7 +50,6 @@ blake3 = { version = "1.5", features = ["pure"] }
 chacha20poly1305 = "0.10"
 chrono = { version = "0.4", default-features = false }
 dioxus = { version = "=0.7.10", default-features = false }
-dioxus-core = "=0.7.10"
 dioxus-stores = "=0.7.10"
 futures = { version = "0.3", default-features = false }
 geohash = "0.13"
@@ -91,7 +90,7 @@ zeroize = "1.8"
 name = "nostrblue"
 version = "0.8.24"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.96.1"
 authors = ["Patrick Ulrich"]
 description = "A decentralized social network client built on the Nostr protocol using Rust and Dioxus"
 license = "MIT"

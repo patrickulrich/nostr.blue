@@ -2,7 +2,7 @@
 //! Shows a notification when a new service worker version is available
 use dioxus::prelude::*;
 #[cfg(feature = "web")]
-use dioxus_core::use_drop;
+use dioxus::core::use_drop;
 #[cfg(feature = "web")]
 use wasm_bindgen::JsCast;
 

@@ -26,7 +26,7 @@ use crate::services::profile_search::{
 use crate::stores::profiles::PROFILE_CACHE_VERSION;
 use crate::stores::ui::mention_mru;
 use dioxus::prelude::*;
-use dioxus_core::Task;
+use dioxus::core::Task;
 use nostr_sdk::prelude::*;
 
 const DEBOUNCE_MS: u32 = 300;

@@ -118,7 +118,7 @@ pub fn init_from_cache() {
 /// Clear in-memory restore state and own reputation only (pure memory — safe on
 /// Web Vault lock and `account_reset::reset_account_signals`).
 pub fn clear_memory() {
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         *RESTORE_STATE.write() = RestoreState::default();
         *OWN_REPUTATION.write() = None;
     }
@@ -526,7 +526,7 @@ async fn request_restore_inner() -> Result<(), String> {
     let identity_for_lti = mostro_keys.identity_keys.clone();
     let ephemeral_for_lti = ephemeral_keys.clone();
     let relays_for_lti = node.relays.clone();
-    dioxus_core::spawn_forever(async move {
+    dioxus::core::spawn_forever(async move {
         crate::platform::timer::sleep(std::time::Duration::from_secs(2)).await;
         if crate::stores::auth_store::session_generation() != expected_gen {
             return;
@@ -645,7 +645,7 @@ fn spawn_restore_watcher_and_watchdog(
     expected_started_at: i64,
     expected_gen: u64,
 ) {
-    dioxus_core::spawn_forever(async move {
+    dioxus::core::spawn_forever(async move {
         let ephemeral_pk = ephemeral_keys.public_key();
         let deadline = crate::platform::timestamp::now_secs().saturating_add(35);
         let mut got_restore = false;
@@ -1182,7 +1182,7 @@ fn request_order_details(order_ids: Vec<uuid::Uuid>) {
     let node_clone = node.clone();
     let expected_gen = crate::stores::auth_store::session_generation();
 
-    dioxus_core::spawn_forever(async move {
+    dioxus::core::spawn_forever(async move {
         let pow = resolve_effective_pow(&node_clone, node_pk).await;
         for chunk in order_ids.chunks(chunk_size) {
             if crate::stores::auth_store::session_generation() != expected_gen {
@@ -1926,7 +1926,7 @@ fn enrich_from_order_events() {
         .unwrap_or_default();
     let expected_gen = crate::stores::auth_store::session_generation();
 
-    dioxus_core::spawn_forever(async move {
+    dioxus::core::spawn_forever(async move {
         let mut enriched = 0;
 
         let mut filter = Filter::new()
@@ -2046,7 +2046,7 @@ mod tests {
     async fn restore_fallback_rejects_forged_seal() {
         // GlobalSignal access needs a Dioxus runtime on this thread.
         let vdom = dioxus::prelude::VirtualDom::new(|| dioxus::prelude::rsx! { div {} });
-        let _rt_guard = dioxus_core::RuntimeGuard::new(vdom.runtime());
+        let _rt_guard = dioxus::core::RuntimeGuard::new(vdom.runtime());
 
         let receiver = nostr::key::Keys::generate();
         let attacker = nostr::key::Keys::generate();
@@ -2149,7 +2149,7 @@ mod tests {
     #[tokio::test]
     async fn restore_fallback_accepts_daemon_signed_seal() {
         let vdom = dioxus::prelude::VirtualDom::new(|| dioxus::prelude::rsx! { div {} });
-        let _rt_guard = dioxus_core::RuntimeGuard::new(vdom.runtime());
+        let _rt_guard = dioxus::core::RuntimeGuard::new(vdom.runtime());
 
         let receiver = nostr::key::Keys::generate();
         let ephemeral = nostr::key::Keys::generate();

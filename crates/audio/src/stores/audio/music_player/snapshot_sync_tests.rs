@@ -127,7 +127,7 @@ fn now_playing_is_cleared_only_for_a_non_live_track() {
 #[test]
 fn current_stream_is_hls_does_not_subscribe_effect_to_music_player() {
     use dioxus::prelude::*;
-    use dioxus_core::NoOpMutations;
+    use dioxus::core::NoOpMutations;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static EFFECT_RUNS: AtomicUsize = AtomicUsize::new(0);
@@ -148,7 +148,7 @@ fn current_stream_is_hls_does_not_subscribe_effect_to_music_player() {
     assert_eq!(EFFECT_RUNS.load(Ordering::SeqCst), 1);
 
     let rt = vdom.runtime();
-    let _guard = dioxus_core::RuntimeGuard::new(rt.clone());
+    let _guard = dioxus::core::RuntimeGuard::new(rt.clone());
     rt.in_scope(ScopeId::ROOT, || {
         super::set_playback_error(Some("transient error".to_string()));
         super::set_playback_error(None);

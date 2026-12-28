@@ -125,7 +125,7 @@ fn refresh_catalog_in_background() {
             && !remote.is_empty()
         {
             let _ = crate::platform::storage::set(BIBLE_CATALOG_CACHE_KEY, &remote);
-            if dioxus_core::Runtime::try_current().is_some() {
+            if dioxus::core::Runtime::try_current().is_some() {
                 let offline_tr = match BibleOffline::open().await {
                     Ok(store) => store.load_offline_translations().await,
                     Err(_) => Vec::new(),

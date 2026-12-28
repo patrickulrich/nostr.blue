@@ -12,7 +12,7 @@ use crate::utils::nip58::{self, BadgeAward, BadgeDefinition};
 use crate::utils::time::format_relative_time;
 use crate::utils::truncate_pubkey;
 use crate::utils::validation::is_valid_http_url;
-use dioxus::dioxus_core::Task;
+use dioxus::core::Task;
 use dioxus::prelude::*;
 use nostr_sdk::prelude::Timestamp;
 

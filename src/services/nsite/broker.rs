@@ -118,7 +118,7 @@ pub fn cancel_site_consents(site_key: &str) {
     if site_key.is_empty() {
         return;
     }
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         let should_clear = PENDING_NSITE_CONSENT
             .peek()
             .as_ref()

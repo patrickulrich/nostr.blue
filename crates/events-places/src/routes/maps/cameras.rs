@@ -88,7 +88,7 @@ pub(super) fn CameraLayer(
             warmed.set(true);
         }
     });
-    let mut pending = use_signal(|| None::<dioxus::dioxus_core::Task>);
+    let mut pending = use_signal(|| None::<dioxus::core::Task>);
     use_effect(move || {
         if custom || !warmed() {
             return;

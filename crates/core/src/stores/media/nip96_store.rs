@@ -157,7 +157,7 @@ pub async fn upload_to_nip96(
     *NIP96_UPLOAD_PROGRESS.write() = Some(100.0);
     let upload_id = uuid::Uuid::new_v4();
     *CURRENT_UPLOAD_ID.write() = Some(upload_id);
-    dioxus_core::spawn_forever(async move {
+    dioxus::core::spawn_forever(async move {
         crate::platform::timer::sleep_ms(1000).await;
         if *CURRENT_UPLOAD_ID.read() == Some(upload_id) {
             *NIP96_UPLOAD_PROGRESS.write() = None;

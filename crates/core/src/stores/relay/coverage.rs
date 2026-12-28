@@ -1108,7 +1108,7 @@ pub async fn plan_and_connect_outbox_relays(
     if update_global_plan {
         let next_ver = FOLLOW_OUTBOX_PLAN.peek().version.wrapping_add(1);
         plan.version = next_ver;
-        if dioxus_core::Runtime::try_current().is_some() {
+        if dioxus::core::Runtime::try_current().is_some() {
             *FOLLOW_OUTBOX_PLAN.write() = plan.clone();
         }
     }
@@ -1978,7 +1978,7 @@ pub async fn cleanup_gossip_relays(client: &Client) -> usize {
 /// `NotificationDispatcher` funnel, replacing the old separate notification
 /// listener task).
 pub fn ingest_event_provenance(event: &nostr::event::Event, relay_url: &str) {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return;
     }
     let pubkey_hex = event.pubkey.to_hex();
@@ -2332,8 +2332,8 @@ mod bound_tests {
     fn with_root_scope(f: impl FnOnce()) {
         let vdom = VirtualDom::new(|| rsx! { div {} });
         let runtime = vdom.runtime();
-        let _rt_guard = dioxus_core::RuntimeGuard::new(runtime.clone());
-        runtime.in_scope(dioxus_core::ScopeId::ROOT, f);
+        let _rt_guard = dioxus::core::RuntimeGuard::new(runtime.clone());
+        runtime.in_scope(dioxus::core::ScopeId::ROOT, f);
     }
 
     /// A distinct 32-byte hex key per index.

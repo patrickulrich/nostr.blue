@@ -21,7 +21,7 @@ use crate::stores::{auth_store, nostr_client};
 use crate::utils::is_safe_path;
 use crate::utils::nip34::{decode_naddr, Repository};
 use dioxus::prelude::*;
-use dioxus_core::use_drop;
+use dioxus::core::use_drop;
 #[cfg(feature = "web")]
 use wasm_bindgen::prelude::*;
 #[cfg(feature = "web")]

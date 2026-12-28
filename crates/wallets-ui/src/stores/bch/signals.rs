@@ -198,7 +198,7 @@ pub static BCH_ADDRESS_CACHE: GlobalEntityStore<String, BchRecipientInfo> =
 /// Project an encrypted engine snapshot into `BCH_WALLET` strictly field-by-field so
 /// unchanged fields never trigger downstream component re-renders.
 pub fn project_snapshot_granular(snapshot: &BchProjectedSnapshot, legacy_mnemonics_count: usize) {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return;
     }
     let bal = &snapshot.balance;
@@ -254,7 +254,7 @@ pub fn project_snapshot_granular(snapshot: &BchProjectedSnapshot, legacy_mnemoni
 
 /// Insert or update a recipient CashAddr lookup entry in O(1) reactive `BCH_ADDRESS_CACHE`.
 pub fn cache_recipient_info(info: BchRecipientInfo) {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return;
     }
     let key = info.pubkey.trim().to_ascii_lowercase();
@@ -263,21 +263,21 @@ pub fn cache_recipient_info(info: BchRecipientInfo) {
 
 /// Non-reactive peek of a recipient's cached CashAddr discovery info.
 pub fn peek_recipient_info(pubkey_hex: &str) -> Option<BchRecipientInfo> {
-    dioxus_core::Runtime::try_current()?;
+    dioxus::core::Runtime::try_current()?;
     let key = pubkey_hex.trim().to_ascii_lowercase();
     BCH_ADDRESS_CACHE.resolve().peek_entry(&key)
 }
 
 /// Reactive O(1) tracked read of a recipient's cached CashAddr discovery info.
 pub fn get_recipient_info_tracked(pubkey_hex: &str) -> Option<BchRecipientInfo> {
-    dioxus_core::Runtime::try_current()?;
+    dioxus::core::Runtime::try_current()?;
     let key = pubkey_hex.trim().to_ascii_lowercase();
     BCH_ADDRESS_CACHE.resolve().get_tracked(&key)
 }
 
 /// Evict cached recipient CashAddr entries during memory pressure trimming.
 pub fn trim_address_cache(max_entries: usize) {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return;
     }
     if max_entries == 0 {
@@ -289,7 +289,7 @@ pub fn trim_address_cache(max_entries: usize) {
 
 /// Reset all reactive BCH signals and caches cleanly on logout or account switch.
 pub fn reset_bch_signals() {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return;
     }
     *BCH_WALLET.resolve().write() = BchWalletStore::default();

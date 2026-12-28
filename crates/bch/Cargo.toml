@@ -2,7 +2,7 @@
 name = "nostrblue-bch"
 version = "0.8.24"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.96.1"
 authors = ["Patrick Ulrich"]
 description = "Cross-platform pure-Rust Bitcoin Cash (BCH) wallet engine: BIP-44 HD, BIP-143 SIGHASH_FORKID signing, CashTokens quarantine, Fulcrum Electrum JSON-RPC, SPV Merkle & DSProof verification"
 license = "MIT"

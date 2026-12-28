@@ -294,7 +294,7 @@ mod bbox_merge_tests {
     fn record_bbox_containment_merges() {
         // GlobalSignal access needs a Dioxus runtime on this thread.
         let vdom = dioxus::prelude::VirtualDom::new(|| dioxus::prelude::rsx! { div {} });
-        let _rt_guard = dioxus_core::RuntimeGuard::new(vdom.runtime());
+        let _rt_guard = dioxus::core::RuntimeGuard::new(vdom.runtime());
 
         *FETCHED_BBOXES.write() = Vec::new();
 

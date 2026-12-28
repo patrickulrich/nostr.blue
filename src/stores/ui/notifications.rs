@@ -185,7 +185,7 @@ fn claim_os_notify_id(id: EventId) -> bool {
 }
 
 fn is_event_blocked_or_muted(event: &nostr::event::Event, author_hex: &str) -> bool {
-    if dioxus_core::Runtime::try_current().is_some()
+    if dioxus::core::Runtime::try_current().is_some()
         && let Some(cache) = nostr_client::MUTE_LIST_CACHE.peek().as_ref()
     {
         if !author_hex.is_empty() && cache.blocked_users.contains(author_hex) {
@@ -256,7 +256,7 @@ pub fn dispatch_category_os_alert(
     let now_secs = crate::platform::timestamp::now_secs();
     let local_hour = local_hour_from_offset(now_secs, local_tz_offset_secs());
     let os_enabled = settings_store::load_device_os_alerts_enabled();
-    let policy_cfg = if dioxus_core::Runtime::try_current().is_some() {
+    let policy_cfg = if dioxus::core::Runtime::try_current().is_some() {
         settings_store::SETTINGS
             .peek()
             .notifications
@@ -274,7 +274,7 @@ pub fn dispatch_category_os_alert(
     let mut blocked = already_blocked_or_muted;
     if !blocked
         && !author_hex.is_empty()
-        && dioxus_core::Runtime::try_current().is_some()
+        && dioxus::core::Runtime::try_current().is_some()
         && let Some(cache) = nostr_client::MUTE_LIST_CACHE.peek().as_ref()
         && cache.blocked_users.contains(author_hex)
     {
@@ -1348,7 +1348,7 @@ mod tests {
     #[test]
     fn helpers_are_taken_only_by_their_owner_or_a_stop() {
         let vdom = VirtualDom::new(|| rsx! { div {} });
-        vdom.runtime().in_scope(dioxus_core::ScopeId::ROOT, || {
+        vdom.runtime().in_scope(dioxus::core::ScopeId::ROOT, || {
             let client = Arc::new(nostr_sdk::client::Client::default());
             let guard = |name: &str| {
                 crate::stores::subscription_manager::SpawnedSubscription::track(
@@ -1381,7 +1381,7 @@ mod tests {
     #[test]
     fn live_slot_and_published_id_follow_ownership() {
         let vdom = VirtualDom::new(|| rsx! { div {} });
-        vdom.runtime().in_scope(dioxus_core::ScopeId::ROOT, || {
+        vdom.runtime().in_scope(dioxus::core::ScopeId::ROOT, || {
             let client = Arc::new(nostr_sdk::client::Client::default());
             let sub = crate::stores::subscription_manager::SpawnedSubscription::track(
                 client,

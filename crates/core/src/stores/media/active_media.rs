@@ -184,13 +184,13 @@ pub static MEDIA_ASPECT_CACHE: GlobalEntityStore<String, (u32, u32)> =
 
 /// Subscribe O(1) to the cached `(width, height)` for `url`.
 pub fn get_cached_aspect_tracked(url: &str) -> Option<(u32, u32)> {
-    dioxus_core::Runtime::try_current()?;
+    dioxus::core::Runtime::try_current()?;
     MEDIA_ASPECT_CACHE.resolve().get_tracked(url)
 }
 
 /// Record discovered intrinsic `(width, height)` for `url`.
 pub fn record_aspect_ratio(url: &str, width: u32, height: u32) {
-    if width == 0 || height == 0 || dioxus_core::Runtime::try_current().is_none() {
+    if width == 0 || height == 0 || dioxus::core::Runtime::try_current().is_none() {
         return;
     }
     MEDIA_ASPECT_CACHE
@@ -425,7 +425,7 @@ const VIDEO_COORDINATOR_JS: &str = r#"
 /// Register a mounted inline `<video id="...">` with the single shared
 /// viewport-center coordinator (works on Web WASM, Desktop, and Android WebView).
 pub fn register_inline_video(dom_id: &str) {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return;
     }
     let id_json = serde_json::to_string(dom_id).unwrap_or_else(|_| "\"\"".to_string());
@@ -437,7 +437,7 @@ pub fn register_inline_video(dom_id: &str) {
 
 /// Unregister an unmounted inline `<video id="...">` from the coordinator.
 pub fn unregister_inline_video(dom_id: &str) {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return;
     }
     let id_json = serde_json::to_string(dom_id).unwrap_or_else(|_| "\"\"".to_string());
@@ -450,7 +450,7 @@ pub fn unregister_inline_video(dom_id: &str) {
 /// Pause all inline feed videos (called when music/podcast/voice playback
 /// takes audio focus or when navigating away).
 pub fn pause_all_inline_videos() {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return;
     }
     ACTIVE_MEDIA.resolve().write().audio_focus_taken = true;

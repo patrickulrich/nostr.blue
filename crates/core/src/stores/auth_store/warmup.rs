@@ -17,7 +17,7 @@ pub(super) fn run_post_login_init() {
     let generation = SESSION_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
     // Notify registered synchronous login-start hooks (prefs scheduled, onboarding, notifications).
     crate::lifecycle::run_login_start_sync_hooks();
-    dioxus_core::spawn_forever(async move {
+    dioxus::core::spawn_forever(async move {
         log::info!("Running post-login initialization...");
         struct SettleGuard(u64);
         impl Drop for SettleGuard {
@@ -47,7 +47,7 @@ pub(super) fn run_post_login_init() {
         // profile data for any follows already cached from prior sessions.
         // `spawn_forever` pins the task to `ScopeId::ROOT` so it isn't
         // cancelled when the outer scope ends.
-        dioxus_core::spawn_forever(async move {
+        dioxus::core::spawn_forever(async move {
             warmup_profiles_from_db(pk).await;
         });
 
@@ -203,7 +203,7 @@ pub(super) fn run_post_login_init() {
         // relays, causing follow metadata to never load.
         {
             let pubkey_str_clone = pubkey_str.clone();
-            dioxus_core::spawn_forever(async move {
+            dioxus::core::spawn_forever(async move {
                 warmup_profiles_from_network(&pubkey_str_clone, generation).await;
             });
         }
@@ -285,7 +285,7 @@ pub(super) fn run_post_login_init() {
         crate::stores::relay::start_relay_list_subscription().await;
         superseded!();
         crate::stores::emoji_store::init_emoji_fetch();
-        dioxus_core::spawn_forever(async move {
+        dioxus::core::spawn_forever(async move {
             if let Err(e) = crate::stores::pinned_notes::init_pinned_notes().await {
                 log::warn!("Failed to load user pinned notes: {}", e);
             }

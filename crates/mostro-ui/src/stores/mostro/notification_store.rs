@@ -239,7 +239,7 @@ pub fn clear_all_for_daemon(daemon_pk: Option<&str>) {
 /// Clear in-memory notifications and dirty flag only (pure memory — safe on
 /// Web Vault lock and `account_reset::reset_account_signals`).
 pub fn clear_memory() {
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         *NOTIFICATIONS.write() = Vec::new();
     }
     *dirty_cell()

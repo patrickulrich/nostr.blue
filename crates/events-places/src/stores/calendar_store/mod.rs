@@ -81,7 +81,7 @@ pub static AVAILABILITY_BLOCK_REGISTRY: GlobalEntityStore<String, AvailabilityBl
     Global::new(|| EntityMap::new(256));
 
 fn bump_data_version() {
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         let next = CALENDAR_DATA_VERSION.peek().wrapping_add(1);
         *CALENDAR_DATA_VERSION.write() = next;
     }
@@ -89,19 +89,19 @@ fn bump_data_version() {
 
 /// Get a calendar event reactively (O(1) per-key subscription).
 pub fn get_event_tracked(coordinate: &str) -> Option<CalendarEvent> {
-    dioxus_core::Runtime::try_current()?;
+    dioxus::core::Runtime::try_current()?;
     CALENDAR_EVENT_REGISTRY.resolve().get_tracked(coordinate)
 }
 
 /// Get a calendar event from cache by coordinate (untracked).
 pub fn get_cached_event(coordinate: &str) -> Option<CalendarEvent> {
-    dioxus_core::Runtime::try_current()?;
+    dioxus::core::Runtime::try_current()?;
     CALENDAR_EVENT_REGISTRY.resolve().peek_entry(coordinate)
 }
 
 /// Get a calendar event from cache by naddr (untracked).
 pub fn get_cached_event_by_naddr(naddr: &str) -> Option<CalendarEvent> {
-    dioxus_core::Runtime::try_current()?;
+    dioxus::core::Runtime::try_current()?;
     CALENDAR_EVENT_REGISTRY
         .resolve()
         .snapshot_entries()
@@ -111,7 +111,7 @@ pub fn get_cached_event_by_naddr(naddr: &str) -> Option<CalendarEvent> {
 
 /// Get a live activity event by naddr (untracked).
 pub fn get_cached_live_event_by_naddr(naddr: &str) -> Option<LiveActivityEvent> {
-    dioxus_core::Runtime::try_current()?;
+    dioxus::core::Runtime::try_current()?;
     LIVE_EVENT_REGISTRY
         .resolve()
         .snapshot_entries()
@@ -121,7 +121,7 @@ pub fn get_cached_live_event_by_naddr(naddr: &str) -> Option<LiveActivityEvent> 
 
 /// Cache a single calendar event (newest `created_at` wins).
 pub fn cache_event(event: CalendarEvent) {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return;
     }
     let reg = CALENDAR_EVENT_REGISTRY.resolve();
@@ -139,7 +139,7 @@ pub fn cache_event(event: CalendarEvent) {
 
 /// Remove a deleted event coordinate from all in-memory registries.
 pub fn remove_cached_event(coordinate: &str) {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return;
     }
     let _ = CALENDAR_EVENT_REGISTRY.resolve().remove_entry(coordinate);
@@ -149,7 +149,7 @@ pub fn remove_cached_event(coordinate: &str) {
 
 /// Parse and cache a batch of NIP-52 calendar events.
 pub fn cache_calendar_events(events: &[NostrEvent]) {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return;
     }
     let reg = CALENDAR_EVENT_REGISTRY.resolve();
@@ -174,7 +174,7 @@ pub fn cache_calendar_events(events: &[NostrEvent]) {
 
 /// Cache live activity events (NIP-53 meeting spaces & rooms).
 pub fn cache_live_events(events: &[NostrEvent]) {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return;
     }
     let reg = LIVE_EVENT_REGISTRY.resolve();
@@ -216,7 +216,7 @@ pub fn cache_live_events(events: &[NostrEvent]) {
 
 /// Cache a Kind-31924 calendar collection (newest `created_at` wins).
 pub fn cache_calendar(calendar: Calendar) {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return;
     }
     let reg = CALENDAR_COLLECTION_REGISTRY.resolve();
@@ -252,7 +252,7 @@ pub fn dedupe_events_by_coordinate(events: Vec<UnifiedEvent>) -> Vec<UnifiedEven
 
 /// Get all cached calendar events (untracked snapshot).
 pub fn get_all_cached_events() -> Vec<CalendarEvent> {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return Vec::new();
     }
     CALENDAR_EVENT_REGISTRY
@@ -264,7 +264,7 @@ pub fn get_all_cached_events() -> Vec<CalendarEvent> {
 
 /// Get all cached live activities (untracked snapshot).
 pub fn get_all_live_events() -> Vec<LiveActivityEvent> {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return Vec::new();
     }
     LIVE_EVENT_REGISTRY
@@ -552,7 +552,7 @@ pub fn dedupe_rsvps_by_coordinate(rsvps: Vec<CalendarRsvp>) -> Vec<CalendarRsvp>
 
 /// Cache RSVPs for an event (merges with existing, newest per responder wins, O(1) reactive).
 pub fn cache_rsvps(event_coordinate: &str, rsvps: Vec<CalendarRsvp>) {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return;
     }
     let reg = EVENT_RSVPS_REGISTRY.resolve();
@@ -577,7 +577,7 @@ pub fn upsert_event_rsvp(rsvp: CalendarRsvp) {
 
 /// Reactive O(1) read of RSVPs for an event coordinate.
 pub fn get_rsvps_tracked(event_coordinate: &str) -> Vec<CalendarRsvp> {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return Vec::new();
     }
     EVENT_RSVPS_REGISTRY
@@ -588,7 +588,7 @@ pub fn get_rsvps_tracked(event_coordinate: &str) -> Vec<CalendarRsvp> {
 
 /// Untracked read of RSVPs for an event coordinate.
 pub fn get_rsvps(event_coordinate: &str) -> Vec<CalendarRsvp> {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return Vec::new();
     }
     EVENT_RSVPS_REGISTRY
@@ -607,7 +607,7 @@ pub fn get_rsvp_count(event_coordinate: &str) -> usize {
 
 /// Cache signed-in user's own RSVP (newest-wins, O(1) reactive).
 pub fn cache_my_rsvp(rsvp: CalendarRsvp) {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return;
     }
     let reg = MY_RSVP_REGISTRY.resolve();
@@ -621,19 +621,19 @@ pub fn cache_my_rsvp(rsvp: CalendarRsvp) {
 
 /// Reactive O(1) read of the signed-in user's RSVP for an event coordinate.
 pub fn get_my_rsvp_tracked(event_coordinate: &str) -> Option<CalendarRsvp> {
-    dioxus_core::Runtime::try_current()?;
+    dioxus::core::Runtime::try_current()?;
     MY_RSVP_REGISTRY.resolve().get_tracked(event_coordinate)
 }
 
 /// Untracked read of the signed-in user's RSVP for an event coordinate.
 pub fn get_my_rsvp(event_coordinate: &str) -> Option<CalendarRsvp> {
-    dioxus_core::Runtime::try_current()?;
+    dioxus::core::Runtime::try_current()?;
     MY_RSVP_REGISTRY.resolve().peek_entry(event_coordinate)
 }
 
 /// Untracked snapshot of all of the signed-in user's RSVPs.
 pub fn get_all_my_rsvps() -> Vec<CalendarRsvp> {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return Vec::new();
     }
     MY_RSVP_REGISTRY
@@ -645,7 +645,7 @@ pub fn get_all_my_rsvps() -> Vec<CalendarRsvp> {
 
 /// Reactive O(1) lookup of a Kind-31924 calendar collection.
 pub fn get_calendar_tracked(coordinate: &str) -> Option<Calendar> {
-    dioxus_core::Runtime::try_current()?;
+    dioxus::core::Runtime::try_current()?;
     CALENDAR_COLLECTION_REGISTRY
         .resolve()
         .get_tracked(coordinate)
@@ -653,13 +653,13 @@ pub fn get_calendar_tracked(coordinate: &str) -> Option<Calendar> {
 
 /// Get cached Kind-31924 calendar collection (untracked).
 pub fn get_cached_calendar(coordinate: &str) -> Option<Calendar> {
-    dioxus_core::Runtime::try_current()?;
+    dioxus::core::Runtime::try_current()?;
     CALENDAR_COLLECTION_REGISTRY.resolve().peek_entry(coordinate)
 }
 
 /// Get all cached Kind-31924 calendar collections.
 pub fn get_all_cached_calendars() -> Vec<Calendar> {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return Vec::new();
     }
     CALENDAR_COLLECTION_REGISTRY
@@ -671,7 +671,7 @@ pub fn get_all_cached_calendars() -> Vec<Calendar> {
 
 /// Reactive O(1) lookup of cached external `.ics` feed events by `feed_id`.
 pub fn get_external_ics_events_tracked(feed_id: &str) -> Vec<CalendarEvent> {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return Vec::new();
     }
     EXTERNAL_ICS_EVENTS_REGISTRY
@@ -682,7 +682,7 @@ pub fn get_external_ics_events_tracked(feed_id: &str) -> Vec<CalendarEvent> {
 
 /// Store expanded events for an external `.ics` feed.
 pub fn cache_external_ics_events(feed_id: &str, events: Vec<CalendarEvent>) {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return;
     }
     EXTERNAL_ICS_EVENTS_REGISTRY
@@ -693,7 +693,7 @@ pub fn cache_external_ics_events(feed_id: &str, events: Vec<CalendarEvent>) {
 
 /// Insert or update a Kind-31926 availability template in the O(1) registry.
 pub fn cache_availability_template(template: AvailabilityTemplate) {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return;
     }
     AVAILABILITY_TEMPLATE_REGISTRY
@@ -704,7 +704,7 @@ pub fn cache_availability_template(template: AvailabilityTemplate) {
 
 /// Insert or update a Kind-31927 availability block in the O(1) registry.
 pub fn cache_availability_block(block: AvailabilityBlock) {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return;
     }
     AVAILABILITY_BLOCK_REGISTRY
@@ -715,7 +715,7 @@ pub fn cache_availability_block(block: AvailabilityBlock) {
 
 /// Remove an availability template from the local O(1) registry.
 pub fn remove_availability_template(coordinate: &str) {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return;
     }
     AVAILABILITY_TEMPLATE_REGISTRY
@@ -726,7 +726,7 @@ pub fn remove_availability_template(coordinate: &str) {
 
 /// Remove an availability block from the local O(1) registry.
 pub fn remove_availability_block(coordinate: &str) {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return;
     }
     AVAILABILITY_BLOCK_REGISTRY
@@ -737,7 +737,7 @@ pub fn remove_availability_block(coordinate: &str) {
 
 /// Get cached availability template (untracked).
 pub fn get_cached_availability_template(coordinate: &str) -> Option<AvailabilityTemplate> {
-    dioxus_core::Runtime::try_current()?;
+    dioxus::core::Runtime::try_current()?;
     AVAILABILITY_TEMPLATE_REGISTRY
         .resolve()
         .peek_entry(coordinate)
@@ -954,7 +954,7 @@ pub fn compute_month_grid_bars(
 pub fn clear_caches() {
     clear_ics_fetch_timestamps();
     reminders::clear_fired_reminders();
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         CALENDAR_EVENT_REGISTRY.resolve().clear_entries();
         LIVE_EVENT_REGISTRY.resolve().clear_entries();
         EVENT_RSVPS_REGISTRY.resolve().clear_entries();
@@ -974,7 +974,7 @@ mod tests {
     fn with_runtime(f: impl FnOnce()) {
         let vdom = VirtualDom::new(|| rsx! { div {} });
         let runtime = vdom.runtime();
-        let _rt_guard = dioxus_core::RuntimeGuard::new(runtime.clone());
+        let _rt_guard = dioxus::core::RuntimeGuard::new(runtime.clone());
         runtime.in_scope(ScopeId::ROOT, f);
     }
 

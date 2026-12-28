@@ -163,7 +163,7 @@ pub async fn get_mute_list_data() -> std::result::Result<MuteListData, String> {
                         }
                     }
                     Err(e) => {
-                        let requires_signer = dioxus::dioxus_core::Runtime::try_current()
+                        let requires_signer = dioxus::core::Runtime::try_current()
                             .is_some()
                             && crate::stores::auth_store::AUTH_STATE
                                 .peek()

@@ -59,7 +59,7 @@ pub async fn probe_local_blossom_cache() -> LocalCacheStatus {
 
 /// Synchronous check for whether local cache URLs should be prepended.
 pub fn is_local_cache_available() -> bool {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return false;
     }
     super::BLOSSOM_PREFS.peek().use_local_blossom_cache

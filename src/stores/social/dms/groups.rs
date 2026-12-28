@@ -183,7 +183,7 @@ pub fn record_wrap_delivery_outcome(
     session_gen: u64,
 ) {
     if !auth_store::session_current(session_gen)
-        || dioxus_core::Runtime::try_current().is_none()
+        || dioxus::core::Runtime::try_current().is_none()
     {
         return;
     }
@@ -849,7 +849,7 @@ pub fn has_synced() -> bool {
 
 /// Clear DM caches (called on logout/account switch)
 pub fn clear_caches() {
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         CONVERSATIONS.resolve().clear_entries();
         *CONVERSATIONS_REVISION.write() = 0;
         DECRYPTED_BY_PARTNER.resolve().clear_entries();
@@ -902,8 +902,8 @@ mod delivery_tests {
     fn self_wrap_alone_never_marks_recipient_dm_sent() {
         let vdom = VirtualDom::new(|| rsx! { div {} });
         let rt = vdom.runtime();
-        let _guard = dioxus_core::RuntimeGuard::new(rt.clone());
-        rt.in_scope(dioxus_core::ScopeId::ROOT, || {
+        let _guard = dioxus::core::RuntimeGuard::new(rt.clone());
+        rt.in_scope(dioxus::core::ScopeId::ROOT, || {
             let session_gen = auth_store::session_generation();
             let rid = EventId::from_byte_array([0x11; 32]);
             DM_DELIVERY_STATUS
@@ -1007,8 +1007,8 @@ mod delivery_tests {
     fn unreachable_group_peer_marks_delivery_partial_not_sent() {
         let vdom = VirtualDom::new(|| rsx! { div {} });
         let rt = vdom.runtime();
-        let _guard = dioxus_core::RuntimeGuard::new(rt.clone());
-        rt.in_scope(dioxus_core::ScopeId::ROOT, || {
+        let _guard = dioxus::core::RuntimeGuard::new(rt.clone());
+        rt.in_scope(dioxus::core::ScopeId::ROOT, || {
             let session_gen = auth_store::session_generation();
             let rid = EventId::from_byte_array([0x22; 32]);
             let mut rec = blank_record(3);
@@ -1046,8 +1046,8 @@ mod delivery_tests {
     fn idempotent_mute_and_archive_never_toggles_off() {
         let vdom = VirtualDom::new(|| rsx! { div {} });
         let rt = vdom.runtime();
-        let _guard = dioxus_core::RuntimeGuard::new(rt.clone());
-        rt.in_scope(dioxus_core::ScopeId::ROOT, || {
+        let _guard = dioxus::core::RuntimeGuard::new(rt.clone());
+        rt.in_scope(dioxus::core::ScopeId::ROOT, || {
             *DM_PREFS.write() = DmPrefsData::default();
             toggle_pin_room("room-a");
             toggle_mute_room("room-a");

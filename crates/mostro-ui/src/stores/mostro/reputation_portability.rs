@@ -95,7 +95,7 @@ pub fn init_from_cache() {
 }
 
 pub fn clear_memory() {
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         SAVED_ATTESTATIONS.write().clear();
     }
 }

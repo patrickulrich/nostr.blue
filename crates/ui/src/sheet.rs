@@ -62,17 +62,17 @@ pub fn Sheet(props: DialogRootProps) -> Element {
     let z_index = format!("z-index: {};", overlay.z_index());
     match attributes.iter_mut().find(|attribute| attribute.name == "style") {
         Some(style) => match &style.value {
-            dioxus::dioxus_core::AttributeValue::Text(existing) => {
-                style.value = dioxus::dioxus_core::AttributeValue::Text(format!("{z_index}{existing}"))
+            dioxus::core::AttributeValue::Text(existing) => {
+                style.value = dioxus::core::AttributeValue::Text(format!("{z_index}{existing}"))
             }
-            _ => style.value = dioxus::dioxus_core::AttributeValue::Text(z_index),
+            _ => style.value = dioxus::core::AttributeValue::Text(z_index),
         },
         None => attributes.push(Attribute::new("style", z_index, None, false)),
     }
     let mut root_class = "sheet-root".to_string();
     if let Some(pos) = attributes.iter().position(|attribute| attribute.name == "class") {
         let existing = attributes.remove(pos);
-        if let dioxus::dioxus_core::AttributeValue::Text(extra) = existing.value
+        if let dioxus::core::AttributeValue::Text(extra) = existing.value
             && !extra.is_empty()
         {
             root_class = format!("sheet-root {extra}");

@@ -153,7 +153,7 @@ pub fn is_wot_trusted(pk: &str) -> bool {
 /// Publish a public commerce event via `publish_queue`, fanning out to specialty
 /// marketplace relays ∪ user NIP-65 WRITE relays when [`COMMERCE_RELAY_FANOUT`] is enabled.
 pub async fn publish_commerce_builder(builder: EventBuilder) -> Result<NostrEvent> {
-    let fanout = if dioxus_core::Runtime::try_current().is_some() {
+    let fanout = if dioxus::core::Runtime::try_current().is_some() {
         *COMMERCE_RELAY_FANOUT.peek()
     } else {
         true
@@ -374,7 +374,7 @@ pub fn get_cached_products() -> Vec<Product> {
 /// Get a product from O(1) `PRODUCTS_STORE` (or fallback cache) by coordinate.
 pub fn get_cached_product_by_coord(coordinate: &str) -> Option<Product> {
     let key = coordinate.trim().to_ascii_lowercase();
-    if dioxus_core::Runtime::try_current().is_some()
+    if dioxus::core::Runtime::try_current().is_some()
         && let Some(p) = PRODUCTS_STORE.resolve().peek_entry(&key)
     {
         return Some(p);
@@ -389,7 +389,7 @@ pub fn get_cached_product_by_coord(coordinate: &str) -> Option<Product> {
 
 /// Tracked O(1) read of a product's reactive review summary bucket (for `ProductCard`).
 pub fn get_product_reviews_tracked(product_coordinate: &str) -> Option<ReviewSummaryBucket> {
-    dioxus_core::Runtime::try_current()?;
+    dioxus::core::Runtime::try_current()?;
     let key = product_coordinate.trim().to_ascii_lowercase();
     PRODUCT_REVIEWS_STORE.resolve().get_tracked(&key)
 }
@@ -397,7 +397,7 @@ pub fn get_product_reviews_tracked(product_coordinate: &str) -> Option<ReviewSum
 /// Cache a product into both O(1) `PRODUCTS_STORE` and `PRODUCTS_CACHE` (newest-wins).
 pub fn cache_product(product: Product) {
     let coord_key = product.coordinate.to_ascii_lowercase();
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         let store = PRODUCTS_STORE.resolve();
         let should_insert = store
             .peek_entry(&coord_key)
@@ -434,7 +434,7 @@ pub fn evict_cached_product(naddr: &str, coordinate: &str) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .pop(&naddr.to_string());
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         let key = coordinate.trim().to_ascii_lowercase();
         let _ = PRODUCTS_STORE.resolve().remove_entry(&key);
     }
@@ -451,7 +451,7 @@ pub fn get_cached_shipping(naddr_or_coord: &str) -> Option<ShippingOption> {
         return Some(opt);
     }
     let key = naddr_or_coord.trim().to_ascii_lowercase();
-    if dioxus_core::Runtime::try_current().is_some()
+    if dioxus::core::Runtime::try_current().is_some()
         && let Some(opt) = SHIPPING_STORE.resolve().peek_entry(&key)
     {
         return Some(opt);
@@ -469,7 +469,7 @@ pub fn get_cached_shipping(naddr_or_coord: &str) -> Option<ShippingOption> {
 /// Cache a shipping option into both `SHIPPING_STORE` and `SHIPPING_CACHE`.
 pub fn cache_shipping(shipping: ShippingOption) {
     let coord_key = shipping.coordinate.to_ascii_lowercase();
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         let store = SHIPPING_STORE.resolve();
         let should_insert = store
             .peek_entry(&coord_key)
@@ -485,7 +485,7 @@ pub fn cache_shipping(shipping: ShippingOption) {
 
 /// Cache an Event Market bundle into `EVENT_MARKETS_STORE`.
 pub fn cache_event_market_bundle(bundle: EventMarketBundle) {
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         let key = bundle.roster.coordinate.to_ascii_lowercase();
         EVENT_MARKETS_STORE.resolve().insert_entry(key, bundle);
     }
@@ -567,7 +567,7 @@ pub async fn fetch_shipping_options(coordinates: &[String]) -> Result<Vec<Shippi
 /// Get reviews for a product by coordinate.
 pub fn get_product_reviews(product_coordinate: &str) -> Vec<ProductReview> {
     let key = product_coordinate.trim().to_ascii_lowercase();
-    if dioxus_core::Runtime::try_current().is_some()
+    if dioxus::core::Runtime::try_current().is_some()
         && let Some(bucket) = PRODUCT_REVIEWS_STORE.resolve().peek_entry(&key)
     {
         return bucket.reviews;
@@ -592,7 +592,7 @@ pub fn cache_review(review: ProductReview) {
         }
         reviews.clone()
     };
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         PRODUCT_REVIEWS_STORE
             .resolve()
             .insert_entry(key, ReviewSummaryBucket::from_reviews(updated_list));
@@ -801,7 +801,7 @@ pub fn clear_caches() {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clear();
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         PRODUCTS_STORE.resolve().clear_entries();
         SHIPPING_STORE.resolve().clear_entries();
         PRODUCT_REVIEWS_STORE.resolve().clear_entries();
@@ -1401,7 +1401,7 @@ pub async fn delete_shipping_option(d_tag: &str) -> Result<()> {
     .await
     .map_err(|e| format!("Failed to delete shipping option: {e}"))?;
     MY_SHIPPING_OPTIONS.write().retain(|s| s.d_tag != d_tag);
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         let _ = SHIPPING_STORE
             .resolve()
             .remove_entry(&coordinate.to_ascii_lowercase());

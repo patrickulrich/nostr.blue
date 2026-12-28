@@ -4,7 +4,7 @@
 name = "nostrblue-scruple-wasm"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.96.1"
 license = "MIT"
 description = "Unified lazy-loaded Web Worker WASM sidecar running Scruple SIP-0002 eCash, Winterfell FRI STARK proving, L1 On-Chain HD/Electrum/Multisig, and Mode-2 observer verification for nostr.blue"
 

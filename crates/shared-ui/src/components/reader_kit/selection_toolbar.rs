@@ -8,7 +8,6 @@ use crate::components::Modal;
 use crate::platform::editor_dom::js_string_literal;
 use crate::stores::nostr_client::HAS_SIGNER;
 use crate::utils::nip84::{self, Highlight, HighlightColor};
-use dioxus::html::input_data::keyboard_types::Key;
 use dioxus::prelude::*;
 use serde::{Deserialize, Serialize};
 

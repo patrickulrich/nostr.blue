@@ -7,7 +7,7 @@ use crate::stores::publication_store::{
 };
 use crate::utils::nkbip08::BookReference;
 use dioxus::prelude::*;
-use dioxus_core::Task;
+use dioxus::core::Task;
 use crate::hooks::use_stale_guard::use_stale_guard;
 use crate::components::modal::DialogTitle;
 use crate::components::Modal;

@@ -1242,8 +1242,8 @@ mod upsert_tests {
     fn with_root_scope(f: impl FnOnce()) {
         let vdom = dioxus::prelude::VirtualDom::new(|| dioxus::prelude::rsx! { div {} });
         let runtime = vdom.runtime();
-        let _rt_guard = dioxus_core::RuntimeGuard::new(runtime.clone());
-        runtime.in_scope(dioxus_core::ScopeId::ROOT, f);
+        let _rt_guard = dioxus::core::RuntimeGuard::new(runtime.clone());
+        runtime.in_scope(dioxus::core::ScopeId::ROOT, f);
     }
 
     fn nip04_message() -> ConversationMessage {

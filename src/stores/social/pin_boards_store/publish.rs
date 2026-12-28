@@ -131,7 +131,7 @@ async fn fetch_my_existing_pin_boards(d_tag: &str) -> std::result::Result<Vec<St
         })
         .unwrap_or_default();
     // Also fold in any newer local optimistic state recorded in USER_PINS_BY_TARGET.
-    if dioxus_core::Runtime::try_current().is_some()
+    if dioxus::core::Runtime::try_current().is_some()
         && let Some(local_boards) = USER_PINS_BY_TARGET.resolve().peek_entry(d_tag)
     {
         boards = union_board_addresses(boards, local_boards);

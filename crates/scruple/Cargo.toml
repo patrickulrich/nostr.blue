@@ -2,7 +2,7 @@
 name = "nostrblue-scruple"
 version = "0.8.24"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.96.1"
 authors = ["Patrick Ulrich"]
 description = "Cross-platform pure-Rust Scruple (XSL) wallet engine: SIP-0002 post-quantum eCash + L1 On-Chain HD/Electrum/FSS-RBF + Bridge"
 license = "MIT"

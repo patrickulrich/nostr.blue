@@ -85,7 +85,7 @@ fn evict_dead_transport(server_url: &str, mark_unhealthy: bool) {
             }
         });
     }
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         BCH_WALLET
             .resolve()
             .transport_mode()
@@ -311,7 +311,7 @@ pub fn disconnect_fulcrum_ws() {
             }
         });
     }
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         BCH_WALLET
             .resolve()
             .transport_mode()
@@ -364,7 +364,7 @@ pub async fn get_or_connect_transport(
     }
     *guard = None;
 
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         BCH_WALLET
             .resolve()
             .transport_mode()
@@ -393,7 +393,7 @@ pub async fn get_or_connect_transport(
                     ));
                 }
                 mark_server_healthy(&url);
-                if dioxus_core::Runtime::try_current().is_some() {
+                if dioxus::core::Runtime::try_current().is_some() {
                     let store = BCH_WALLET.resolve();
                     store.transport_mode().set(mode);
                     store.active_server().set(url);
@@ -409,7 +409,7 @@ pub async fn get_or_connect_transport(
         }
     }
 
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         BCH_WALLET
             .resolve()
             .transport_mode()

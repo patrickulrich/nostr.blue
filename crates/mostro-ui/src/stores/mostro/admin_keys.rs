@@ -91,7 +91,7 @@ pub fn set_from_secret(raw_secret: &str, persist: bool) -> Result<String, String
 
 /// Clear admin keys from memory only (used on Web Vault lock).
 pub fn clear_memory() {
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         *ADMIN_KEYS.write() = None;
     }
 }

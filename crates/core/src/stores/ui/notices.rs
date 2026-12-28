@@ -32,7 +32,7 @@ pub static USER_NOTICES: GlobalSignal<Vec<UserNotice>> = Signal::global(Vec::new
 
 /// Queue a typed [`UserNotice`] for display by the root toast drainer.
 pub fn push_notice(notice: UserNotice) {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return;
     }
     let mut queue = USER_NOTICES.write();
@@ -44,7 +44,7 @@ pub fn push_notice(notice: UserNotice) {
 
 /// Drain all queued [`UserNotice`] entries.
 pub fn drain_notices() -> Vec<UserNotice> {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return Vec::new();
     }
     std::mem::take(&mut *USER_NOTICES.write())

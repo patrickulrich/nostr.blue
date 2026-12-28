@@ -44,7 +44,7 @@ fn terms_storage_key(pubkey: &str) -> String {
 /// Check whether the active account has accepted Bitcoin Cash wallet terms
 /// (satisfied automatically if unified app-wide terms are accepted).
 pub fn check_terms_accepted() -> bool {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return false;
     }
     if BCH_WALLET.resolve().terms_accepted().peek().unwrap_or(false) {
@@ -74,7 +74,7 @@ pub async fn accept_terms() -> Result<(), String> {
     {
         log::warn!("bch::accept_terms: main blob publish deferred ({e})");
     }
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         BCH_WALLET.resolve().terms_accepted().set(Some(true));
     }
     Ok(())
@@ -86,7 +86,7 @@ pub fn apply_bch_terms(version: u32) {
         if let Some(pk) = active_pubkey_hex() {
             let _ = crate::platform::storage::set(&terms_storage_key(&pk), &true);
         }
-        if dioxus_core::Runtime::try_current().is_some() {
+        if dioxus::core::Runtime::try_current().is_some() {
             BCH_WALLET.resolve().terms_accepted().set(Some(true));
         }
     }
@@ -94,14 +94,14 @@ pub fn apply_bch_terms(version: u32) {
 
 /// Apply synced non-secret BCH preferences from `UserPrefsBlob`.
 pub fn apply_bch_prefs(prefs: BchPrefsData) {
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         BCH_WALLET.resolve().prefs().set(prefs);
     }
 }
 
 /// Update and persist synced BCH preferences.
 pub fn update_bch_prefs<F: FnOnce(&mut BchPrefsData)>(f: F) {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return;
     }
     let mut prefs = BCH_WALLET.resolve().prefs().peek().clone();
@@ -115,7 +115,7 @@ pub fn update_bch_prefs<F: FnOnce(&mut BchPrefsData)>(f: F) {
 
 /// Returns `true` when the active account's BCH wallet engine is initialized and ready.
 pub fn is_wallet_ready() -> bool {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return false;
     }
     *BCH_WALLET.resolve().status().peek() == BchWalletStatus::Ready
@@ -137,7 +137,7 @@ pub fn all_own_receive_addresses() -> Vec<String> {
             out.push(addr);
         }
     };
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         let store = BCH_WALLET.resolve();
         if let Some(a) = store.published_tip_address().peek().clone() {
             push(a);
@@ -160,7 +160,7 @@ pub fn all_own_receive_addresses() -> Vec<String> {
 }
 
 fn custom_server_pref() -> Option<String> {
-    dioxus_core::Runtime::try_current()?;
+    dioxus::core::Runtime::try_current()?;
     BCH_WALLET
         .resolve()
         .prefs()
@@ -176,7 +176,7 @@ pub async fn init_wallet() -> Result<(), String> {
     let _op = acquire_operation("Opening Bitcoin Cash wallet…").await;
 
     let Some(mnemonic) = onboarding::load_funds_mnemonic() else {
-        if dioxus_core::Runtime::try_current().is_some() {
+        if dioxus::core::Runtime::try_current().is_some() {
             BCH_WALLET
                 .resolve()
                 .status()
@@ -186,7 +186,7 @@ pub async fn init_wallet() -> Result<(), String> {
     };
     let seed_fp = bch_seed_fingerprint_8hex(&mnemonic);
 
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         let store = BCH_WALLET.resolve();
         if *store.status().peek() != BchWalletStatus::Ready {
             store.status().set(BchWalletStatus::Loading);
@@ -209,7 +209,7 @@ pub async fn init_wallet() -> Result<(), String> {
         Ok(BchWorkerResponse::Snapshot { snapshot }) => snapshot,
         Ok(_) => return Err("Unexpected response from BCH Init".to_string()),
         Err(msg) => {
-            if dioxus_core::Runtime::try_current().is_some() {
+            if dioxus::core::Runtime::try_current().is_some() {
                 BCH_WALLET
                     .resolve()
                     .status()
@@ -224,7 +224,7 @@ pub async fn init_wallet() -> Result<(), String> {
     }
 
     apply_projected_snapshot(&snapshot);
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         BCH_WALLET.resolve().status().set(BchWalletStatus::Ready);
     }
 
@@ -245,7 +245,7 @@ pub async fn init_wallet() -> Result<(), String> {
         Ok(BchWorkerResponse::Snapshot { snapshot }) => {
             if auth_store::session_current(session_gen) {
                 apply_projected_snapshot(&snapshot);
-                if dioxus_core::Runtime::try_current().is_some() {
+                if dioxus::core::Runtime::try_current().is_some() {
                     BCH_WALLET.resolve().last_error().set(None);
                 }
             }
@@ -253,7 +253,7 @@ pub async fn init_wallet() -> Result<(), String> {
         Ok(_) => {}
         Err(e) => {
             log::warn!("BCH initial Fulcrum sync failed (cached balance preserved): {e}");
-            if dioxus_core::Runtime::try_current().is_some() {
+            if dioxus::core::Runtime::try_current().is_some() {
                 BCH_WALLET.resolve().last_error().set(Some(e));
             }
         }
@@ -271,7 +271,7 @@ pub async fn init_wallet() -> Result<(), String> {
         }
         if let Ok(exists) = probe_legacy_tip_wallet_exists(&pk).await
             && auth_store::session_current(session_gen)
-            && dioxus_core::Runtime::try_current().is_some()
+            && dioxus::core::Runtime::try_current().is_some()
         {
             BCH_WALLET
                 .resolve()
@@ -293,14 +293,14 @@ pub async fn sync_wallet() -> Result<(), String> {
     {
         Ok(BchWorkerResponse::Snapshot { snapshot }) => {
             apply_projected_snapshot(&snapshot);
-            if dioxus_core::Runtime::try_current().is_some() {
+            if dioxus::core::Runtime::try_current().is_some() {
                 BCH_WALLET.resolve().last_error().set(None);
             }
             Ok(())
         }
         Ok(_) => Err("Unexpected response from BCH Sync".to_string()),
         Err(msg) => {
-            if dioxus_core::Runtime::try_current().is_some() {
+            if dioxus::core::Runtime::try_current().is_some() {
                 BCH_WALLET.resolve().last_error().set(Some(msg.clone()));
             }
             Err(msg)
@@ -318,7 +318,7 @@ pub async fn full_rescan_wallet() -> Result<(), String> {
     {
         BchWorkerResponse::Snapshot { snapshot } => {
             apply_projected_snapshot(&snapshot);
-            if dioxus_core::Runtime::try_current().is_some() {
+            if dioxus::core::Runtime::try_current().is_some() {
                 BCH_WALLET.resolve().last_error().set(None);
             }
             Ok(())
@@ -707,7 +707,7 @@ async fn probe_legacy_tip_wallet_exists(pubkey_hex: &str) -> Result<bool, String
         return Ok(false);
     }
     let newest_id = newest.id.to_hex();
-    let dismissed = dioxus_core::Runtime::try_current().is_some()
+    let dismissed = dioxus::core::Runtime::try_current().is_some()
         && BCH_WALLET
             .resolve()
             .prefs()
@@ -749,7 +749,7 @@ pub async fn sweep_legacy_nostr_tip_wallet(
     let trimmed = decrypted.trim();
     if trimmed.is_empty() || trimmed == LEGACY_WALLET_DELETED_SENTINEL {
         update_bch_prefs(|p| p.dismissed_legacy_wallet_event_id = Some(newest_id));
-        if dioxus_core::Runtime::try_current().is_some() {
+        if dioxus::core::Runtime::try_current().is_some() {
             BCH_WALLET
                 .resolve()
                 .has_legacy_tip_wallet_backup()
@@ -800,7 +800,7 @@ pub async fn sweep_legacy_nostr_tip_wallet(
         } else {
             update_bch_prefs(|p| p.dismissed_legacy_wallet_event_id = Some(newest_id));
         }
-        if dioxus_core::Runtime::try_current().is_some() {
+        if dioxus::core::Runtime::try_current().is_some() {
             BCH_WALLET
                 .resolve()
                 .has_legacy_tip_wallet_backup()
@@ -808,7 +808,7 @@ pub async fn sweep_legacy_nostr_tip_wallet(
         }
     } else {
         update_bch_prefs(|p| p.dismissed_legacy_wallet_event_id = Some(newest_id));
-        if dioxus_core::Runtime::try_current().is_some() {
+        if dioxus::core::Runtime::try_current().is_some() {
             BCH_WALLET
                 .resolve()
                 .has_legacy_tip_wallet_backup()
@@ -874,7 +874,7 @@ pub async fn verify_bch_payment(
 
 /// Clear non-fatal error banner in `/bchwallet`.
 pub fn clear_error_banner() {
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         BCH_WALLET.resolve().last_error().set(None);
     }
 }

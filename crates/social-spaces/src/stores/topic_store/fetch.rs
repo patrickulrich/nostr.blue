@@ -3,7 +3,7 @@ use super::*;
 use std::time::Duration;
 
 pub async fn fetch_topic_metadata(topic: &str) -> Option<TopicMetadata> {
-    if dioxus_core::Runtime::try_current().is_some()
+    if dioxus::core::Runtime::try_current().is_some()
         && let Some(cached) = TOPIC_METADATA_CACHE.resolve().peek_entry(topic)
     {
         return Some(cached);
@@ -23,7 +23,7 @@ pub async fn fetch_topic_metadata(topic: &str) -> Option<TopicMetadata> {
             let nostr_events: Vec<NostrEvent> = events;
             let meta = parse_topic_metadata(&nostr_events, topic);
             if let Some(ref m) = meta
-                && dioxus_core::Runtime::try_current().is_some()
+                && dioxus::core::Runtime::try_current().is_some()
             {
                 TOPIC_METADATA_CACHE
                     .resolve()
@@ -450,7 +450,7 @@ pub async fn discover_topics(limit: usize) -> std::result::Result<Vec<TopicInfo>
     topics.truncate(limit);
 
     // Cache discovered topics in O(1) GlobalEntityStore
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         let store = DISCOVERED_TOPICS.resolve();
         for info in &topics {
             store.insert_entry(info.name.clone(), info.clone());

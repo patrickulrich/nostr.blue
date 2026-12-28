@@ -27,13 +27,13 @@ const KIND_TEXT_NOTE: u16 = 1;
 pub static SCHEDULED_POSTS_VERSION: GlobalSignal<u64> = Signal::global(|| 0);
 
 pub fn reset_account_state() {
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         *SCHEDULED_POSTS_VERSION.write() = 0;
     }
 }
 
 fn bump_version() {
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         let next = SCHEDULED_POSTS_VERSION.peek().wrapping_add(1);
         *SCHEDULED_POSTS_VERSION.write() = next;
     }

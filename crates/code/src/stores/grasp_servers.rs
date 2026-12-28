@@ -101,7 +101,7 @@ pub fn is_grasp_server(domain: &str) -> bool {
 /// Return the user's preferred GRASP server WebSocket URLs (`wss://...`) from
 /// Kind `10317`.
 pub fn get_user_grasp_relays() -> Vec<String> {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return Vec::new();
     }
     USER_GRASP_RELAYS.read().clone()

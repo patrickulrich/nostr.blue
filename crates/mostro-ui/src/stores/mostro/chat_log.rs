@@ -204,7 +204,7 @@ pub fn clear_all_for_account(account_pubkey: Option<&str>) {
     let _ = crate::platform::storage::delete(CHAT_INDEX_KEY_PREFIX);
 
     // Also sweep legacy unscoped and scoped keys referenced by cached trades.
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         let trades = super::trade_store::TRADES.read().clone();
         for trade in &trades {
             let _ = crate::platform::storage::delete(&chat_storage_key_for(

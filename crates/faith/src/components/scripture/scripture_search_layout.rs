@@ -4,7 +4,6 @@
 use crate::components::icons::{ArrowLeftIcon, SearchIcon};
 use crate::components::PublishQueueIndicator;
 use crate::route_paths::RoutePath;
-use dioxus::html::input_data::keyboard_types::Key;
 use dioxus::prelude::*;
 
 /// The frame of a search page. `query` is what the box holds and

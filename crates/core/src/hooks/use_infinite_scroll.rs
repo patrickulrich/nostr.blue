@@ -1,6 +1,6 @@
 use dioxus::prelude::*;
 #[cfg(all(not(feature = "web"), not(test)))]
-use dioxus_core::{use_drop, Task};
+use dioxus::core::{use_drop, Task};
 #[cfg(all(feature = "web", target_arch = "wasm32"))]
 use std::cell::Cell;
 use std::cell::RefCell;
@@ -222,7 +222,7 @@ fn use_infinite_scroll_inner(
             // the marketplace browse rendered its entire catalog in one
             // burst before this guard). The throwaway context collects any
             // such reads and unsubscribes them on drop.
-            let (detached, _rx) = dioxus_core::ReactiveContext::new();
+            let (detached, _rx) = dioxus::core::ReactiveContext::new();
             detached.run_in(&mut *callback);
         } else {
             log::warn!("[InfiniteScroll] Callback already executing, skipping this trigger");
@@ -239,7 +239,7 @@ fn use_infinite_scroll_inner(
             ))
         });
         let setup_task =
-            use_hook(|| Rc::new(RefCell::new(None::<dioxus_core::Task>)));
+            use_hook(|| Rc::new(RefCell::new(None::<dioxus::core::Task>)));
         let handles_for_drop = observer_handles.clone();
         let task_for_drop = setup_task.clone();
         let mut observer_setup_done = use_signal(|| false);
@@ -419,7 +419,7 @@ fn use_infinite_scroll_inner(
         const AUTO_LOAD_BUDGET: u32 = 3;
         let prev_loading = use_hook(|| Rc::new(Cell::new(None::<bool>)));
         let settle_last_generation = use_hook(|| Rc::new(Cell::new(0u64)));
-        let settle_task = use_hook(|| Rc::new(RefCell::new(None::<dioxus_core::Task>)));
+        let settle_task = use_hook(|| Rc::new(RefCell::new(None::<dioxus::core::Task>)));
         let settle_task_for_drop = settle_task.clone();
         let mut auto_load_budget = use_signal(|| AUTO_LOAD_BUDGET);
         use_effect(move || {

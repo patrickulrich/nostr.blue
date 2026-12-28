@@ -892,7 +892,7 @@ mod defaults_if_unseeded_tests {
     fn empty_or_failed_fetch_keeps_seeded_list() {
         // GlobalSignal access needs a Dioxus runtime on this thread.
         let vdom = VirtualDom::new(|| rsx! { div {} });
-        let _rt_guard = dioxus_core::RuntimeGuard::new(vdom.runtime());
+        let _rt_guard = dioxus::core::RuntimeGuard::new(vdom.runtime());
 
         let custom = vec!["wss://custom.example".to_string()];
         let defaults = || vec!["wss://default.example".to_string()];

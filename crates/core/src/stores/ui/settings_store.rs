@@ -2217,8 +2217,8 @@ mod tests {
         use dioxus::prelude::*;
         let vdom = VirtualDom::new(|| rsx! { div {} });
         let runtime = vdom.runtime();
-        let _rt_guard = dioxus_core::RuntimeGuard::new(runtime.clone());
-        runtime.in_scope(dioxus_core::ScopeId::ROOT, || {
+        let _rt_guard = dioxus::core::RuntimeGuard::new(runtime.clone());
+        runtime.in_scope(dioxus::core::ScopeId::ROOT, || {
             let mut next = super::SETTINGS.peek().clone();
             next.faith.enabled = true;
             next.faith.configured = true;
@@ -2229,7 +2229,7 @@ mod tests {
         });
         let res = super::load_settings().await;
         assert!(res.is_ok());
-        runtime.in_scope(dioxus_core::ScopeId::ROOT, || {
+        runtime.in_scope(dioxus::core::ScopeId::ROOT, || {
             let faith = super::SETTINGS.peek().faith.clone();
             assert!(faith.enabled, "legacy load_settings must not clear Faith selection");
             assert_eq!(faith.traditions, vec![super::FaithTradition::Quran]);

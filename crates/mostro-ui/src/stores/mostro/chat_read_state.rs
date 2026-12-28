@@ -41,7 +41,7 @@ pub fn history_unread_key(channel: &str, id: &str) -> String {
 }
 
 pub fn bump_unread_version() {
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         let next = CHAT_UNREAD_VERSION.peek().wrapping_add(1);
         *CHAT_UNREAD_VERSION.write() = next;
     }
@@ -49,7 +49,7 @@ pub fn bump_unread_version() {
 
 /// Pure in-memory reset of all chat unread signals (called on logout & Vault lock).
 pub fn clear_memory() {
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         CHAT_UNREAD_BY_HISTORY.resolve().clear_entries();
         *CHAT_TOTAL_UNREAD.write() = 0;
         *CHAT_UNREAD_VERSION.write() = 0;
@@ -57,7 +57,7 @@ pub fn clear_memory() {
 }
 
 fn recompute_total_from_map() {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return;
     }
     let total: usize = CHAT_UNREAD_BY_HISTORY
@@ -74,7 +74,7 @@ fn recompute_total_from_map() {
 /// from encrypted local chat logs at login/startup so all subsequent UI reads
 /// are strictly O(1).
 pub fn hydrate_unread_counts() {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return;
     }
     let store = CHAT_UNREAD_BY_HISTORY.resolve();
@@ -115,7 +115,7 @@ pub fn hydrate_unread_counts() {
 /// Increment the O(1) unread counter for `(order_id, channel)` when a new
 /// incoming message arrives while the user is not viewing that conversation.
 pub fn record_incoming_unread(order_id: &str, channel: &str) {
-    if order_id.is_empty() || dioxus_core::Runtime::try_current().is_none() {
+    if order_id.is_empty() || dioxus::core::Runtime::try_current().is_none() {
         return;
     }
     let key = history_unread_key(channel, order_id);
@@ -128,7 +128,7 @@ pub fn record_incoming_unread(order_id: &str, channel: &str) {
 }
 
 fn active_account_scope() -> Option<String> {
-    dioxus_core::Runtime::try_current()?;
+    dioxus::core::Runtime::try_current()?;
     crate::stores::auth_store::get_pubkey()
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
@@ -206,7 +206,7 @@ pub fn mark_read_up_to(order_id: &str, channel: &str, newest_msg_ts: Option<i64>
     }
     let prev_last_read = get_last_read_at(order_id, channel).unwrap_or(0);
     let mut cleared_unread = false;
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         let key = history_unread_key(channel, order_id);
         let store = CHAT_UNREAD_BY_HISTORY.resolve();
         if store.peek_entry(&key).unwrap_or(0) > 0 {
@@ -240,7 +240,7 @@ pub fn mark_read(order_id: &str, channel: &str) {
 /// O(1) reactive unread count for a single `(order_id, channel)` — zero storage
 /// reads and zero NIP-44 decryptions during render.
 pub fn unread_count_for(order_id: &str, channel: &str) -> usize {
-    if order_id.is_empty() || dioxus_core::Runtime::try_current().is_none() {
+    if order_id.is_empty() || dioxus::core::Runtime::try_current().is_none() {
         return 0;
     }
     let key = history_unread_key(channel, order_id);
@@ -252,7 +252,7 @@ pub fn unread_count_for(order_id: &str, channel: &str) -> usize {
 
 /// O(1) total unread count across all monitored Mostro trade & dispute chats.
 pub fn total_unread_count() -> usize {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return 0;
     }
     *CHAT_TOTAL_UNREAD.read()
@@ -272,7 +272,7 @@ pub fn reset_all_for_account(account_pubkey: Option<&str>) {
     let _ = storage::delete(&idx_key);
     let _ = storage::delete(READ_INDEX_PREFIX);
 
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         let trades = crate::stores::mostro::trade_store::TRADES.read().clone();
         for trade in &trades {
             let _ = storage::delete(&storage_key_for(account_pubkey, &trade.order_id, PEER));
@@ -361,7 +361,7 @@ mod tests {
     #[test]
     fn o1_unread_store_increments_and_clears_without_storage_decrypt() {
         let vdom = dioxus::prelude::VirtualDom::new(|| dioxus::prelude::rsx! { div {} });
-        let _rt = dioxus_core::RuntimeGuard::new(vdom.runtime());
+        let _rt = dioxus::core::RuntimeGuard::new(vdom.runtime());
         clear_memory();
         assert_eq!(total_unread_count(), 0);
         assert_eq!(unread_count_for("ord-1", PEER), 0);

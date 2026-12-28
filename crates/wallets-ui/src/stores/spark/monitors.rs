@@ -36,7 +36,7 @@ pub(crate) fn build_event_listener(session_gen: u64) -> Arc<dyn Fn(SparkEventSum
 }
 
 fn handle_event_on_ui_thread(event: SparkEventSummary) -> bool {
-    let has_rt = dioxus_core::Runtime::try_current().is_some();
+    let has_rt = dioxus::core::Runtime::try_current().is_some();
     match event {
         SparkEventSummary::Synced => true,
         SparkEventSummary::PaymentSucceeded(_)

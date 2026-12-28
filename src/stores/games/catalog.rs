@@ -42,12 +42,12 @@ pub static ENDORSEMENTS_BY_GAME: GlobalEntityStore<String, Vec<String>> =
     Global::new(|| EntityMap::new(512));
 
 pub fn get_game_listing(coordinate: &str) -> Option<GameListing> {
-    dioxus_core::Runtime::try_current()?;
+    dioxus::core::Runtime::try_current()?;
     GAME_LISTINGS.resolve().get_tracked(coordinate)
 }
 
 pub fn get_endorsement_count(coordinate: &str) -> usize {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return 0;
     }
     ENDORSEMENTS_BY_GAME

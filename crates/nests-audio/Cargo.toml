@@ -2,7 +2,7 @@
 name = "nostrblue-nests-audio"
 version = "0.8.24"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.96.1"
 authors = ["Patrick Ulrich"]
 description = "Native MoQ/WebTransport/Opus/cpal live audio engine for NIP-53 Nests in nostr.blue"
 license = "MIT"

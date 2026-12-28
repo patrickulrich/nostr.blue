@@ -53,7 +53,7 @@ static REPOST_ORIGINALS: crate::stores::entity_store::GlobalEntityStore<EventId,
 /// Clear cached hydrated repost originals (e.g., on logout).
 pub fn clear_repost_originals() {
     use crate::stores::entity_store::EntityStoreExt;
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         REPOST_ORIGINALS.resolve().clear_entries();
     }
 }
@@ -83,7 +83,7 @@ pub(crate) mod account_reset_test_hooks {
 /// fill [`REPOST_ORIGINALS`].
 pub(crate) fn spawn_profile_repost_hydration(events: &[NostrEvent]) {
     use crate::stores::entity_store::EntityStoreExt;
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return;
     }
     let candidates: Vec<NostrEvent> = {

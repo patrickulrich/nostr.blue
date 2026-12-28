@@ -51,7 +51,7 @@ pub fn adaptive_per_relay_limit(relay_count: usize, is_pagination: bool) -> usiz
 /// Read the active Home feed content-type settings (falls back to clean
 /// Kind-1 + Reposts defaults when called outside a Dioxus runtime in tests).
 pub fn current_home_content_types() -> HomeContentTypes {
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         crate::stores::settings_store::SETTINGS
             .peek()
             .home_feed

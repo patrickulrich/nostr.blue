@@ -105,7 +105,7 @@ pub static SERVER_HEALTH: GlobalEntityStore<String, ServerHealthInfo> =
     Global::new(|| EntityMap::new(64));
 
 fn scoped_servers_storage_key() -> String {
-    if dioxus_core::Runtime::try_current().is_some()
+    if dioxus::core::Runtime::try_current().is_some()
         && let Some(pk) = auth_store::get_pubkey()
     {
         let norm = crate::utils::nips::nip19::normalize_pubkey(&pk)
@@ -508,7 +508,7 @@ pub fn get_server_health(server_url: &str) -> Option<ServerHealthInfo> {
 
 /// Untracked lookup of cached health/capabilities for a server URL.
 pub fn peek_server_health(server_url: &str) -> Option<ServerHealthInfo> {
-    dioxus_core::Runtime::try_current()?;
+    dioxus::core::Runtime::try_current()?;
     let key = server_url.trim().trim_end_matches('/').to_ascii_lowercase();
     SERVER_HEALTH.resolve().peek_entry(&key)
 }

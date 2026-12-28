@@ -213,7 +213,7 @@ pub async fn accept_p2p_terms() -> Result<(), String> {
 /// Clear in-memory terms signals only (pure memory — used on Web Vault lock and
 /// `account_reset::reset_account_signals`).
 pub fn clear_memory() {
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         *P2P_TERMS_ACCEPTED.write() = None;
         *P2P_TERMS_VERSION_ACCEPTED.write() = None;
     }
@@ -266,8 +266,8 @@ mod tests {
         // which leaves exactly the plaintext legacy path under test.
         let vdom = VirtualDom::new(|| rsx! { div {} });
         let runtime = vdom.runtime();
-        let _rt_guard = dioxus_core::RuntimeGuard::new(runtime.clone());
-        runtime.in_scope(dioxus_core::ScopeId::ROOT, || {
+        let _rt_guard = dioxus::core::RuntimeGuard::new(runtime.clone());
+        runtime.in_scope(dioxus::core::ScopeId::ROOT, || {
             let user = Keys::generate();
             let other = Keys::generate();
             let version = P2P_TERMS_VERSION + 1;

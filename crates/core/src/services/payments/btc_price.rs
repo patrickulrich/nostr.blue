@@ -271,7 +271,7 @@ pub fn mostro_rates_are_fresh() -> bool {
 /// Clear cached daemon exchange rates (called on daemon switch and logout).
 #[cfg_attr(not(feature = "mostro"), allow(dead_code))]
 pub fn clear_mostro_rates() {
-    if dioxus::prelude::dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         MOSTRO_RATES.resolve().data().write().clear();
         *MOSTRO_RATES_FETCHED_AT.write() = 0;
         *MOSTRO_RATES_EVENT_CREATED_AT.write() = 0;
@@ -406,7 +406,7 @@ pub fn sats_to_fiat(sats: u64, currency: &str) -> Option<f64> {
 
 /// Get cached BCH price for `currency` (from CoinGecko `bitcoin-cash`).
 pub fn get_bch_price(currency: &str) -> Option<f64> {
-    dioxus::prelude::dioxus_core::Runtime::try_current()?;
+    dioxus::core::Runtime::try_current()?;
     let upper = currency.trim().to_uppercase();
     if upper.is_empty() {
         return None;

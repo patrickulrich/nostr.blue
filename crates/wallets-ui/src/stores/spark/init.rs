@@ -82,7 +82,7 @@ pub async fn set_api_key_override(api_key: &str) -> Result<(), String> {
     crate::platform::secure_storage::set_secret_async(KEY_SPARK_API_KEY_OVERRIDE, trimmed)
         .await
         .map_err(|e| format!("Failed saving API key: {e}"))?;
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         SPARK_WALLET.resolve().has_api_key_override().set(true);
     }
     disconnect_wallet().await;
@@ -92,7 +92,7 @@ pub async fn set_api_key_override(api_key: &str) -> Result<(), String> {
 /// Clear any device-local Breez API key override and reconnect if a build-time key exists.
 pub async fn clear_api_key_override() -> Result<(), String> {
     let _ = crate::platform::secure_storage::delete_secret_async(KEY_SPARK_API_KEY_OVERRIDE).await;
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         SPARK_WALLET.resolve().has_api_key_override().set(false);
     }
     disconnect_wallet().await;
@@ -147,7 +147,7 @@ fn resolve_native_proxy() -> Result<Option<SparkProxyConfig>, String> {
 
 /// Resolve the currently selected BIP-39 mnemonic and active [`SparkKeySource`].
 pub fn resolve_active_mnemonic() -> Option<(ZeroizeString, SparkKeySource)> {
-    let pref_source = if dioxus_core::Runtime::try_current().is_some() {
+    let pref_source = if dioxus::core::Runtime::try_current().is_some() {
         SPARK_WALLET.resolve().prefs().peek().key_source
     } else {
         SparkKeySource::UnifiedFundingKey
@@ -182,7 +182,7 @@ pub fn has_active_spark_key() -> bool {
 
 /// Returns `true` when the active account's Spark wallet engine is initialized and ready.
 pub fn is_wallet_ready() -> bool {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return false;
     }
     *SPARK_WALLET.resolve().status().peek() == SparkWalletStatus::Ready
@@ -191,7 +191,7 @@ pub fn is_wallet_ready() -> bool {
 /// Check whether the active account has accepted Spark wallet terms
 /// (satisfied automatically if unified app-wide terms are accepted).
 pub fn check_terms_accepted() -> bool {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return false;
     }
     if SPARK_WALLET.resolve().terms_accepted().peek().unwrap_or(false) {
@@ -221,7 +221,7 @@ pub async fn accept_terms() -> Result<(), String> {
     {
         log::warn!("spark::accept_terms: main blob publish deferred ({e})");
     }
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         SPARK_WALLET.resolve().terms_accepted().set(Some(true));
     }
     Ok(())
@@ -233,7 +233,7 @@ pub fn apply_spark_terms(version: u32) {
         if let Some(pk) = active_pubkey_hex() {
             let _ = crate::platform::storage::set(&terms_storage_key(&pk), &true);
         }
-        if dioxus_core::Runtime::try_current().is_some() {
+        if dioxus::core::Runtime::try_current().is_some() {
             SPARK_WALLET.resolve().terms_accepted().set(Some(true));
         }
     }
@@ -241,7 +241,7 @@ pub fn apply_spark_terms(version: u32) {
 
 /// Apply synced non-secret Spark preferences from `UserPrefsBlob`.
 pub fn apply_spark_prefs(prefs: SparkPrefsData) {
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         let store = SPARK_WALLET.resolve();
         store.key_source().set(prefs.key_source);
         store.prefs().set(prefs);
@@ -250,7 +250,7 @@ pub fn apply_spark_prefs(prefs: SparkPrefsData) {
 
 /// Update and persist synced Spark preferences.
 pub fn update_spark_prefs<F: FnOnce(&mut SparkPrefsData)>(f: F) {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return;
     }
     let store = SPARK_WALLET.resolve();
@@ -279,7 +279,7 @@ pub async fn disconnect_wallet() {
         log::warn!("spark::disconnect_wallet: disconnect returned warning: {e}");
     }
     clear_connected_display_state();
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         SPARK_WALLET
             .resolve()
             .status()
@@ -326,7 +326,7 @@ fn project_current_snapshot(snapshot: &nostrblue_spark::SparkWalletSnapshot, sou
 
 fn build_init_config(mnemonic: ZeroizeString) -> Result<SparkInitConfig, String> {
     let api_key = resolve_effective_api_key();
-    let (custom_domain, private_default) = if dioxus_core::Runtime::try_current().is_some() {
+    let (custom_domain, private_default) = if dioxus::core::Runtime::try_current().is_some() {
         let p = SPARK_WALLET.resolve().prefs().peek().clone();
         (p.custom_lnurl_domain, p.private_mode)
     } else {
@@ -352,7 +352,7 @@ pub async fn init_wallet() -> Result<(), String> {
     let _op = acquire_operation("Opening Spark Lightning wallet…").await;
 
     let Some((mnemonic, active_source)) = resolve_active_mnemonic() else {
-        if dioxus_core::Runtime::try_current().is_some() {
+        if dioxus::core::Runtime::try_current().is_some() {
             let store = SPARK_WALLET.resolve();
             store.status().set(SparkWalletStatus::NeedsKey);
             store
@@ -367,7 +367,7 @@ pub async fn init_wallet() -> Result<(), String> {
     };
 
     if !has_effective_api_key() {
-        if dioxus_core::Runtime::try_current().is_some() {
+        if dioxus::core::Runtime::try_current().is_some() {
             let store = SPARK_WALLET.resolve();
             store.status().set(SparkWalletStatus::NeedsApiKey);
             store.key_source().set(active_source);
@@ -404,13 +404,13 @@ pub async fn init_wallet() -> Result<(), String> {
         if let Ok(snap) = engine.snapshot(false).await {
             project_current_snapshot(&snap, active_source);
         }
-        if dioxus_core::Runtime::try_current().is_some() {
+        if dioxus::core::Runtime::try_current().is_some() {
             SPARK_WALLET.resolve().status().set(SparkWalletStatus::Ready);
         }
         return Ok(());
     }
 
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         let store = SPARK_WALLET.resolve();
         store.status().set(SparkWalletStatus::Loading);
         store.last_error().set(None);
@@ -431,7 +431,7 @@ pub async fn init_wallet() -> Result<(), String> {
         Ok(pair) => pair,
         Err(e) => {
             let msg = e.to_string();
-            if auth_store::session_current(session_gen) && dioxus_core::Runtime::try_current().is_some() {
+            if auth_store::session_current(session_gen) && dioxus::core::Runtime::try_current().is_some() {
                 let store = SPARK_WALLET.resolve();
                 store.status().set(SparkWalletStatus::Error(msg.clone()));
                 store.last_error().set(Some(msg.clone()));
@@ -447,7 +447,7 @@ pub async fn init_wallet() -> Result<(), String> {
 
     let snap = engine.snapshot(false).await.map_err(|e| {
         let msg = e.to_string();
-        if dioxus_core::Runtime::try_current().is_some() {
+        if dioxus::core::Runtime::try_current().is_some() {
             SPARK_WALLET
                 .resolve()
                 .status()
@@ -472,7 +472,7 @@ pub async fn init_wallet() -> Result<(), String> {
     }
 
     project_current_snapshot(&snap, active_source);
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         let store = SPARK_WALLET.resolve();
         store.status().set(SparkWalletStatus::Ready);
         store.last_error().set(None);
@@ -486,7 +486,7 @@ pub async fn init_wallet() -> Result<(), String> {
         if let Err(e) = engine.sync_wallet().await {
             log::warn!("spark initial sync failed (cached snapshot preserved): {e}");
             if auth_store::session_current(session_gen)
-                && dioxus_core::Runtime::try_current().is_some()
+                && dioxus::core::Runtime::try_current().is_some()
             {
                 SPARK_WALLET.resolve().last_error().set(Some(e.to_string()));
             }
@@ -494,7 +494,7 @@ pub async fn init_wallet() -> Result<(), String> {
             && auth_store::session_current(session_gen)
         {
             project_current_snapshot(&fresh, active_source);
-            if dioxus_core::Runtime::try_current().is_some() {
+            if dioxus::core::Runtime::try_current().is_some() {
                 SPARK_WALLET.resolve().last_error().set(None);
             }
         }
@@ -508,7 +508,7 @@ pub async fn init_wallet() -> Result<(), String> {
         }
         if let Ok(exists) = nip78_backup::probe_backup_exists().await
             && auth_store::session_current(session_gen)
-            && dioxus_core::Runtime::try_current().is_some()
+            && dioxus::core::Runtime::try_current().is_some()
         {
             SPARK_WALLET.resolve().has_nip78_backup().set(exists);
         }
@@ -533,7 +533,7 @@ pub(crate) async fn refresh_snapshot_nonblocking(sync_first: bool) {
         let _ = engine.sync_wallet().await;
     }
     if let Ok(snap) = engine.snapshot(false).await {
-        let source = if dioxus_core::Runtime::try_current().is_some() {
+        let source = if dioxus::core::Runtime::try_current().is_some() {
             *SPARK_WALLET.resolve().key_source().peek()
         } else {
             SparkKeySource::UnifiedFundingKey
@@ -548,19 +548,19 @@ pub async fn sync_wallet() -> Result<(), String> {
     let engine = get_active_engine().await?;
     engine.sync_wallet().await.map_err(|e| {
         let msg = e.to_string();
-        if dioxus_core::Runtime::try_current().is_some() {
+        if dioxus::core::Runtime::try_current().is_some() {
             SPARK_WALLET.resolve().last_error().set(Some(msg.clone()));
         }
         msg
     })?;
     let snap = engine.snapshot(false).await.map_err(|e| e.to_string())?;
-    let source = if dioxus_core::Runtime::try_current().is_some() {
+    let source = if dioxus::core::Runtime::try_current().is_some() {
         *SPARK_WALLET.resolve().key_source().peek()
     } else {
         SparkKeySource::UnifiedFundingKey
     };
     project_current_snapshot(&snap, source);
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         SPARK_WALLET.resolve().last_error().set(None);
     }
     Ok(())
@@ -612,7 +612,7 @@ pub async fn import_standalone_mnemonic(words: &str) -> Result<(), String> {
         onboarding::archive_legacy_spark_mnemonic(&prev).map_err(|e| {
             format!("Refusing to overwrite existing standalone Spark phrase: {e}")
         })?;
-        if dioxus_core::Runtime::try_current().is_some() {
+        if dioxus::core::Runtime::try_current().is_some() {
             SPARK_WALLET
                 .resolve()
                 .legacy_spark_mnemonics_count()
@@ -621,7 +621,7 @@ pub async fn import_standalone_mnemonic(words: &str) -> Result<(), String> {
     }
     onboarding::store_standalone_spark_mnemonic(&valid)?;
     disconnect_wallet().await;
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         let store = SPARK_WALLET.resolve();
         store.has_standalone_key().set(true);
     }
@@ -639,7 +639,7 @@ pub async fn import_standalone_mnemonic(words: &str) -> Result<(), String> {
 pub async fn clear_standalone_mnemonic() -> Result<(), String> {
     disconnect_wallet().await;
     onboarding::delete_standalone_spark_mnemonic()?;
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         SPARK_WALLET.resolve().has_standalone_key().set(false);
     }
     update_spark_prefs(|p| p.key_source = SparkKeySource::UnifiedFundingKey);
@@ -649,7 +649,7 @@ pub async fn clear_standalone_mnemonic() -> Result<(), String> {
     if onboarding::load_funds_mnemonic().is_some() {
         init_wallet().await
     } else {
-        if dioxus_core::Runtime::try_current().is_some() {
+        if dioxus::core::Runtime::try_current().is_some() {
             SPARK_WALLET
                 .resolve()
                 .status()
@@ -989,7 +989,7 @@ pub async fn pay_bolt11_verified(
         )
         .await;
     if let Ok(snap) = engine.snapshot(false).await {
-        let source = if dioxus_core::Runtime::try_current().is_some() {
+        let source = if dioxus::core::Runtime::try_current().is_some() {
             *SPARK_WALLET.resolve().key_source().peek()
         } else {
             SparkKeySource::UnifiedFundingKey
@@ -1031,7 +1031,7 @@ pub async fn execute_send(
         .await
         .map_err(|e| e.to_string())?;
     if let Ok(snap) = engine.snapshot(false).await {
-        let source = if dioxus_core::Runtime::try_current().is_some() {
+        let source = if dioxus::core::Runtime::try_current().is_some() {
             *SPARK_WALLET.resolve().key_source().peek()
         } else {
             SparkKeySource::UnifiedFundingKey
@@ -1052,7 +1052,7 @@ pub async fn claim_lnurl_withdraw(
         .await
         .map_err(|e| e.to_string())?;
     if let Ok(snap) = engine.snapshot(false).await {
-        let source = if dioxus_core::Runtime::try_current().is_some() {
+        let source = if dioxus::core::Runtime::try_current().is_some() {
             *SPARK_WALLET.resolve().key_source().peek()
         } else {
             SparkKeySource::UnifiedFundingKey
@@ -1104,7 +1104,7 @@ pub async fn register_lightning_address(
         .register_lightning_address(username, description)
         .await
         .map_err(|e| e.to_string())?;
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         SPARK_WALLET
             .resolve()
             .lightning_address()
@@ -1120,7 +1120,7 @@ pub async fn delete_lightning_address() -> Result<(), String> {
         .delete_lightning_address()
         .await
         .map_err(|e| e.to_string())?;
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         SPARK_WALLET.resolve().lightning_address().set(None);
     }
     Ok(())
@@ -1146,7 +1146,7 @@ pub async fn claim_deposit(
         .await
         .map_err(|e| e.to_string())?;
     if let Ok(snap) = engine.snapshot(false).await {
-        let source = if dioxus_core::Runtime::try_current().is_some() {
+        let source = if dioxus::core::Runtime::try_current().is_some() {
             *SPARK_WALLET.resolve().key_source().peek()
         } else {
             SparkKeySource::UnifiedFundingKey
@@ -1169,7 +1169,7 @@ pub async fn refund_deposit(
         .await
         .map_err(|e| e.to_string())?;
     if let Ok(snap) = engine.snapshot(false).await {
-        let source = if dioxus_core::Runtime::try_current().is_some() {
+        let source = if dioxus::core::Runtime::try_current().is_some() {
             *SPARK_WALLET.resolve().key_source().peek()
         } else {
             SparkKeySource::UnifiedFundingKey
@@ -1200,7 +1200,7 @@ pub async fn execute_quoted_withdraw(
         .await
         .map_err(|e| e.to_string())?;
     if let Ok(snap) = engine.snapshot(false).await {
-        let source = if dioxus_core::Runtime::try_current().is_some() {
+        let source = if dioxus::core::Runtime::try_current().is_some() {
             *SPARK_WALLET.resolve().key_source().peek()
         } else {
             SparkKeySource::UnifiedFundingKey
@@ -1215,7 +1215,7 @@ pub async fn optimize_leaves() -> Result<u32, String> {
     let engine = get_active_engine().await?;
     let rounds = engine.optimize_leaves().await.map_err(|e| e.to_string())?;
     if let Ok(snap) = engine.snapshot(false).await {
-        let source = if dioxus_core::Runtime::try_current().is_some() {
+        let source = if dioxus::core::Runtime::try_current().is_some() {
             *SPARK_WALLET.resolve().key_source().peek()
         } else {
             SparkKeySource::UnifiedFundingKey
@@ -1232,7 +1232,7 @@ pub async fn set_private_mode(enabled: bool) -> Result<(), String> {
         .set_private_mode(enabled)
         .await
         .map_err(|e| e.to_string())?;
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         SPARK_WALLET.resolve().private_mode_enabled().set(enabled);
     }
     update_spark_prefs(|p| p.private_mode = enabled);
@@ -1253,7 +1253,7 @@ pub async fn publish_nip78_backup() -> Result<(), String> {
     let (mnemonic, _) =
         resolve_active_mnemonic().ok_or("No active Spark recovery phrase to back up")?;
     nip78_backup::publish_encrypted_backup(&mnemonic).await?;
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         SPARK_WALLET.resolve().has_nip78_backup().set(true);
     }
     Ok(())
@@ -1268,7 +1268,7 @@ pub async fn restore_from_nip78_backup() -> Result<(), String> {
 
 /// Clear the non-fatal error banner in `/sparkwallet`.
 pub fn clear_error_banner() {
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         SPARK_WALLET.resolve().last_error().set(None);
     }
 }

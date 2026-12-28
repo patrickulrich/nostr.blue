@@ -3,7 +3,7 @@ use crate::platform::clipboard::copy_to_clipboard;
 use crate::platform::spawn::spawn_forever_catch_unwind;
 use crate::utils::{format::truncate_pubkey, shorten_url};
 use dioxus::prelude::*;
-use dioxus_core::use_drop;
+use dioxus::core::use_drop;
 use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use std::cell::Cell;
 use std::rc::Rc;

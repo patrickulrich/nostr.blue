@@ -573,7 +573,7 @@ fn index() -> &'static RwLock<WotIndex> {
 
 /// Configured minimum WoT score threshold (`SETTINGS.wot_min_score`, default 25).
 pub fn configured_min_score() -> u8 {
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         crate::stores::ui::settings_store::SETTINGS
             .peek()
             .wot_min_score
@@ -618,7 +618,7 @@ impl WotGraphSummary {
 
 /// Snapshot the local WoT graph counts and score histogram for Settings UI.
 pub fn trust_graph_summary() -> WotGraphSummary {
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         let _ver = *WOT_VERSION.read();
     }
     let guard = index().read().unwrap_or_else(|e| e.into_inner());
@@ -660,14 +660,14 @@ pub fn trust_graph_summary() -> WotGraphSummary {
 /// Notify reactive WoT consumers that `SETTINGS.wot_min_score` changed.
 pub fn notify_threshold_changed() {
     invalidate_trust_registry();
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         let next = WOT_VERSION.peek().wrapping_add(1);
         *WOT_VERSION.write() = next;
     }
 }
 
 fn sync_reports_to_registries(idx: &WotIndex) {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return;
     }
     let ev_store = WOT_EVENT_REPORTS.resolve();
@@ -683,7 +683,7 @@ fn sync_reports_to_registries(idx: &WotIndex) {
 }
 
 fn invalidate_trust_registry() {
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         // Clearing dirties the root selector recursively so every mounted
         // `get_trust_snapshot_tracked` subscriber refreshes cleanly from the
         // new `WOT_INDEX` without storing 50k+ 2nd-hop entries in the LRU.
@@ -710,7 +710,7 @@ pub fn ingest_live_report(event: &Event) {
     if touched_events.is_empty() && touched_pubkeys.is_empty() {
         return;
     }
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         let ev_store = WOT_EVENT_REPORTS.resolve();
         for (k, v) in event_updates {
             ev_store.insert_entry(k, v);
@@ -726,7 +726,7 @@ pub fn ingest_live_report(event: &Event) {
 pub fn clear_wot_state() {
     LAST_RELAY_HYDRATE_SECS.store(0, Ordering::Release);
     *index().write().unwrap_or_else(|e| e.into_inner()) = WotIndex::default();
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         WOT_TRUST_REGISTRY.resolve().clear_entries();
         WOT_EVENT_REPORTS.resolve().clear_entries();
         WOT_PUBKEY_REPORTS.resolve().clear_entries();
@@ -757,7 +757,7 @@ pub fn mutual_followers_of(pubkey_hex: &str, limit: usize) -> (Vec<String>, usiz
 /// Subscribes strictly to `pubkey_hex`'s key in [`WOT_TRUST_REGISTRY`].
 pub fn get_trust_snapshot_tracked(pubkey_hex: &str) -> WotTrustSnapshot {
     let key = pubkey_hex.to_ascii_lowercase();
-    if dioxus_core::Runtime::try_current().is_some()
+    if dioxus::core::Runtime::try_current().is_some()
         && let Some(snap) = WOT_TRUST_REGISTRY.resolve().get_tracked(&key)
     {
         return snap;
@@ -811,7 +811,7 @@ pub fn is_known_or_trusted(pubkey_hex: &str) -> bool {
 /// inside a Dioxus reactive scope.
 pub fn follow_reports_for_event(event_id_hex: &str) -> Vec<FollowReport> {
     let key = event_id_hex.to_ascii_lowercase();
-    if dioxus_core::Runtime::try_current().is_some()
+    if dioxus::core::Runtime::try_current().is_some()
         && let Some(reports) = WOT_EVENT_REPORTS.resolve().get_tracked(&key)
     {
         return reports;
@@ -830,7 +830,7 @@ pub fn follow_reports_for_event(event_id_hex: &str) -> Vec<FollowReport> {
 /// inside a Dioxus reactive scope.
 pub fn follow_reports_for_pubkey(pubkey_hex: &str) -> Vec<FollowReport> {
     let key = pubkey_hex.to_ascii_lowercase();
-    if dioxus_core::Runtime::try_current().is_some()
+    if dioxus::core::Runtime::try_current().is_some()
         && let Some(reports) = WOT_PUBKEY_REPORTS.resolve().get_tracked(&key)
     {
         return reports;
@@ -1139,7 +1139,7 @@ pub async fn refresh_local_wot_from_db() {
     sync_reports_to_registries(&next);
     *index().write().unwrap_or_else(|e| e.into_inner()) = next;
     invalidate_trust_registry();
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         WOT_VERSION.with_mut(|v| *v = v.wrapping_add(1));
     }
 
@@ -1327,7 +1327,7 @@ async fn hydrate_wot_from_relays(session_gen: u64) {
         sync_reports_to_registries(&guard);
     }
     invalidate_trust_registry();
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         WOT_VERSION.with_mut(|v| *v = v.wrapping_add(1));
     }
 }
@@ -1455,7 +1455,7 @@ pub async fn fetch_user_assertion_for_pubkey(pubkey_hex: String) -> Option<Nip85
     };
 
     if let Some(snap) = snap
-        && dioxus_core::Runtime::try_current().is_some()
+        && dioxus::core::Runtime::try_current().is_some()
     {
         WOT_TRUST_REGISTRY.resolve().insert_entry(target, snap);
     }

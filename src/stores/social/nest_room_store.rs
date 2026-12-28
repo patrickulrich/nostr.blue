@@ -164,10 +164,10 @@ pub static NEST_ROOM: GlobalStore<NestRoomState> = Global::new(NestRoomState::de
 // Sibling task-handle signals. Pattern from `stores/ui/notifications.rs:16`:
 // the store holds the state; task handles live in sibling globals so they can
 // be cancelled on reset without coupling state writes to task lifecycle.
-static HEARTBEAT_TASK: GlobalSignal<Option<dioxus_core::Task>> = Signal::global(|| None);
-static CLIFF_TASK: GlobalSignal<Option<dioxus_core::Task>> = Signal::global(|| None);
-static JWT_REFRESH_TASK: GlobalSignal<Option<dioxus_core::Task>> = Signal::global(|| None);
-static LEVEL_POLL_TASK: GlobalSignal<Option<dioxus_core::Task>> = Signal::global(|| None);
+static HEARTBEAT_TASK: GlobalSignal<Option<dioxus::core::Task>> = Signal::global(|| None);
+static CLIFF_TASK: GlobalSignal<Option<dioxus::core::Task>> = Signal::global(|| None);
+static JWT_REFRESH_TASK: GlobalSignal<Option<dioxus::core::Task>> = Signal::global(|| None);
+static LEVEL_POLL_TASK: GlobalSignal<Option<dioxus::core::Task>> = Signal::global(|| None);
 
 /// Replace the whole state with defaults and cancel all background tasks.
 /// Called when the viewer unmounts (`use_drop`) or when switching rooms.
@@ -180,14 +180,14 @@ pub fn reset() {
         }
     }
     *NEST_ROOM.write() = NestRoomState::default();
-    if dioxus_core::Runtime::try_current().is_some()
+    if dioxus::core::Runtime::try_current().is_some()
         && *nostrblue_core::lifecycle::NEST_ROOM_ACTIVE.peek()
     {
         *nostrblue_core::lifecycle::NEST_ROOM_ACTIVE.write() = false;
     }
     if was_joined
         && !active_pid.is_empty()
-        && dioxus_core::Runtime::try_current().is_some()
+        && dioxus::core::Runtime::try_current().is_some()
     {
         crate::platform::spawn::spawn_forever_catch_unwind("nest_reset_leave", async move {
             let _ = crate::services::nests_audio::room::leave_room(&active_pid).await;
@@ -232,7 +232,7 @@ pub fn init_for_room(naddr: &str) {
     }
     if prev_joined
         && !prev_pid.is_empty()
-        && dioxus_core::Runtime::try_current().is_some()
+        && dioxus::core::Runtime::try_current().is_some()
     {
         crate::platform::spawn::spawn_forever_catch_unwind("nest_switch_leave", async move {
             let _ = crate::services::nests_audio::room::leave_room(&prev_pid).await;
@@ -564,25 +564,25 @@ pub fn mark_not_speaking(pubkey: &str) {
 // Background-task registration. Used by `nest_viewer.rs` and the audio layer.
 // ---------------------------------------------------------------------------
 
-pub fn set_heartbeat_task(t: dioxus_core::Task) {
+pub fn set_heartbeat_task(t: dioxus::core::Task) {
     if let Some(old) = HEARTBEAT_TASK.write().replace(t) {
         old.cancel();
     }
 }
 
-pub fn set_cliff_task(t: dioxus_core::Task) {
+pub fn set_cliff_task(t: dioxus::core::Task) {
     if let Some(old) = CLIFF_TASK.write().replace(t) {
         old.cancel();
     }
 }
 
-pub fn set_jwt_refresh_task(t: dioxus_core::Task) {
+pub fn set_jwt_refresh_task(t: dioxus::core::Task) {
     if let Some(old) = JWT_REFRESH_TASK.write().replace(t) {
         old.cancel();
     }
 }
 
-pub fn set_level_poll_task(t: dioxus_core::Task) {
+pub fn set_level_poll_task(t: dioxus::core::Task) {
     if let Some(old) = LEVEL_POLL_TASK.write().replace(t) {
         old.cancel();
     }

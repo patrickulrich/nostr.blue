@@ -2934,8 +2934,8 @@ mod tests {
         // scope. The dom must outlive the guard: it owns the runtime.
         let vdom = VirtualDom::new(|| rsx! { div {} });
         let runtime = vdom.runtime();
-        let _rt_guard = dioxus_core::RuntimeGuard::new(runtime.clone());
-        runtime.in_scope(dioxus_core::ScopeId::ROOT, || {
+        let _rt_guard = dioxus::core::RuntimeGuard::new(runtime.clone());
+        runtime.in_scope(dioxus::core::ScopeId::ROOT, || {
             #[cfg(feature = "marketplace")]
             crate::routes::shop_split::ensure_shop_chunk_initialized_for_test();
             #[cfg(feature = "code_hosting")]

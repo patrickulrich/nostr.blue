@@ -792,7 +792,7 @@ mod tests {
         use dioxus::prelude::*;
         use nostr::event::FinalizeEvent;
         let vdom = VirtualDom::new(|| rsx! { div {} });
-        let _rt_guard = dioxus_core::RuntimeGuard::new(vdom.runtime());
+        let _rt_guard = dioxus::core::RuntimeGuard::new(vdom.runtime());
 
         let keys = Keys::generate();
         let ev_old_hot = EventBuilder::new(Kind::TextNote, "hot")

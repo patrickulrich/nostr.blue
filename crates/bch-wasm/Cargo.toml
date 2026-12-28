@@ -4,7 +4,7 @@
 name = "nostrblue-bch-wasm"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.96.1"
 license = "MIT"
 description = "Lazy-loaded Web Worker WASM sidecar running Bitcoin Cash (BCH) HD wallet and Fulcrum WSS for nostr.blue /bchwallet"
 

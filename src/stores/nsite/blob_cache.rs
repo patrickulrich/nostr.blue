@@ -57,7 +57,7 @@ static MEMORY_BLOB_CACHE: LazyLock<Mutex<MemoryBlobCache>> =
 
 /// Compute short account-partition hash (anonymous when logged out).
 pub fn current_account_partition() -> String {
-    if dioxus::prelude::dioxus_core::Runtime::try_current().is_some()
+    if dioxus::core::Runtime::try_current().is_some()
         && let Some(pk) = crate::stores::auth_store::get_pubkey()
     {
         let trimmed = pk.trim().to_ascii_lowercase();

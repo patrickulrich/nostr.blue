@@ -2,7 +2,7 @@
 name = "nostrblue-spark"
 version = "0.8.24"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.96.1"
 authors = ["Patrick Ulrich"]
 description = "Cross-platform Spark Bitcoin L2 + Lightning + Hosted Lightning Address wallet engine wrapping breez-sdk-spark with unified encrypted storage"
 license = "MIT"

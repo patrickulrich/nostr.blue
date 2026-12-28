@@ -41,7 +41,7 @@ use crate::services::admission_policy::NostrBlueAdmissionPolicy;
 use crate::stores::relay;
 use crate::stores::signer::SignerType;
 use dioxus::prelude::*;
-use dioxus_core::spawn_forever;
+use dioxus::core::spawn_forever;
 use futures::future::join_all;
 use nostr::types::url::Url;
 #[cfg(feature = "native")]

@@ -231,7 +231,7 @@ fn record_deletion_tombstone(target_id: EventId, deleter: PublicKey) {
 /// expiration, NIP-09 author-verified deletions, and NIP-62 global
 /// (`ALL_RELAYS`) vanish purges. No-op if called outside a Dioxus runtime.
 pub fn ingest_event(event: &Event) {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return;
     }
 
@@ -396,14 +396,14 @@ pub fn ingest_event(event: &Event) {
 /// O(1) reactive tracked lookup of a note by [`EventId`].
 #[allow(dead_code)]
 pub fn get_note(id: &EventId) -> Option<Rc<NoteEntity>> {
-    dioxus_core::Runtime::try_current()?;
+    dioxus::core::Runtime::try_current()?;
     NOTES.resolve().get_tracked(id)
 }
 
 /// Untracked O(1) lookup of a note by [`EventId`].
 #[allow(dead_code)]
 pub fn peek_note(id: &EventId) -> Option<Rc<NoteEntity>> {
-    dioxus_core::Runtime::try_current()?;
+    dioxus::core::Runtime::try_current()?;
     NOTES.resolve().peek_entry(id)
 }
 
@@ -411,7 +411,7 @@ pub fn peek_note(id: &EventId) -> Option<Rc<NoteEntity>> {
 /// [`CoordinateKey`].
 #[allow(dead_code)]
 pub fn get_addressable(key: &CoordinateKey) -> Option<Rc<NoteEntity>> {
-    dioxus_core::Runtime::try_current()?;
+    dioxus::core::Runtime::try_current()?;
     ADDRESSABLES.resolve().get_tracked(key)
 }
 
@@ -419,14 +419,14 @@ pub fn get_addressable(key: &CoordinateKey) -> Option<Rc<NoteEntity>> {
 /// [`CoordinateKey`].
 #[allow(dead_code)]
 pub fn peek_addressable(key: &CoordinateKey) -> Option<Rc<NoteEntity>> {
-    dioxus_core::Runtime::try_current()?;
+    dioxus::core::Runtime::try_current()?;
     ADDRESSABLES.resolve().peek_entry(key)
 }
 
 /// Warm [`NOTES`] and [`ADDRESSABLES`] from local SDK DB query results when
 /// running on the Dioxus runtime thread (no-op off-runtime).
 pub fn warm_events_from_db(events: &[Event]) {
-    if events.is_empty() || dioxus_core::Runtime::try_current().is_none() {
+    if events.is_empty() || dioxus::core::Runtime::try_current().is_none() {
         return;
     }
     for event in events {
@@ -437,7 +437,7 @@ pub fn warm_events_from_db(events: &[Event]) {
 /// Untracked O(1) check whether `author` has issued a verified `kind: 5`
 /// deletion tombstone for `id`. Returns `false` outside a Dioxus runtime.
 pub fn is_event_deleted_peek(id: &EventId, author: &PublicKey) -> bool {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return false;
     }
     DELETED_EVENTS
@@ -449,7 +449,7 @@ pub fn is_event_deleted_peek(id: &EventId, author: &PublicKey) -> bool {
 /// Reactive O(1) per-key check whether `author` has issued a verified `kind: 5`
 /// deletion tombstone for `id`. Subscribes ONLY to `id`'s hashed selector.
 pub fn is_event_deleted_tracked(id: &EventId, author: &PublicKey) -> bool {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return false;
     }
     DELETED_EVENTS
@@ -461,7 +461,7 @@ pub fn is_event_deleted_tracked(id: &EventId, author: &PublicKey) -> bool {
 /// Untracked O(1) check whether a replaceable/addressable coordinate has a
 /// verified `kind: 5` `"a"`-tag deletion watermark at or after `created_at_secs`.
 pub fn is_coordinate_deleted_peek(key: &CoordinateKey, created_at_secs: u64) -> bool {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return false;
     }
     DELETED_COORDINATES
@@ -475,7 +475,7 @@ pub fn is_coordinate_deleted_peek(key: &CoordinateKey, created_at_secs: u64) -> 
 /// Subscribes ONLY to `key`'s hashed selector.
 #[cfg_attr(not(feature = "marketplace"), allow(dead_code))]
 pub fn is_coordinate_deleted_tracked(key: &CoordinateKey, created_at_secs: u64) -> bool {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return false;
     }
     DELETED_COORDINATES
@@ -487,7 +487,7 @@ pub fn is_coordinate_deleted_tracked(key: &CoordinateKey, created_at_secs: u64) 
 /// Untracked O(1) check whether `author` has vanished at or after
 /// `created_at_secs`. Returns `false` outside a Dioxus runtime.
 pub fn is_author_vanished_peek(author: &PublicKey, created_at_secs: u64) -> bool {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return false;
     }
     VANISHED_AUTHORS
@@ -500,7 +500,7 @@ pub fn is_author_vanished_peek(author: &PublicKey, created_at_secs: u64) -> bool
 /// `created_at_secs`. Subscribes ONLY to `author`'s hashed selector.
 #[allow(dead_code)]
 pub fn is_author_vanished_tracked(author: &PublicKey, created_at_secs: u64) -> bool {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return false;
     }
     VANISHED_AUTHORS
@@ -517,7 +517,7 @@ pub fn is_author_vanished_for_card_tracked(
     event_id: Option<&EventId>,
     author: &PublicKey,
 ) -> bool {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return false;
     }
     let Some(vanished_at) = VANISHED_AUTHORS.resolve().get_tracked(author) else {
@@ -534,7 +534,7 @@ pub fn is_author_vanished_for_card_tracked(
 /// Evict least-recently-used entries from [`NOTES`] down to `keep_cap` under
 /// memory pressure. Returns the number of evicted notes.
 pub fn trim_notes_cache(keep_cap: usize) -> usize {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return 0;
     }
     NOTES.resolve().trim_lru(keep_cap)
@@ -551,7 +551,7 @@ pub fn clear_event_cache() {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clear();
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         NOTES.resolve().clear_entries();
         ADDRESSABLES.resolve().clear_entries();
         DELETED_EVENTS.resolve().clear_entries();
@@ -592,8 +592,8 @@ mod tests {
             .unwrap_or_else(|p| p.into_inner());
         let vdom = VirtualDom::new(|| rsx! { div {} });
         let rt = vdom.runtime();
-        let _guard = dioxus_core::RuntimeGuard::new(rt.clone());
-        rt.in_scope(dioxus_core::ScopeId::ROOT, || {
+        let _guard = dioxus::core::RuntimeGuard::new(rt.clone());
+        rt.in_scope(dioxus::core::ScopeId::ROOT, || {
             clear_event_cache();
             let alice = Keys::generate();
             let mallory = Keys::generate();
@@ -717,8 +717,8 @@ mod tests {
             .unwrap_or_else(|p| p.into_inner());
         let vdom = VirtualDom::new(|| rsx! { div {} });
         let rt = vdom.runtime();
-        let _guard = dioxus_core::RuntimeGuard::new(rt.clone());
-        rt.in_scope(dioxus_core::ScopeId::ROOT, || {
+        let _guard = dioxus::core::RuntimeGuard::new(rt.clone());
+        rt.in_scope(dioxus::core::ScopeId::ROOT, || {
             clear_event_cache();
             let keys = Keys::generate();
             let meta = EventBuilder::new(Kind::Metadata, r#"{"name":"Priority"}"#)
@@ -750,8 +750,8 @@ mod tests {
             .unwrap_or_else(|p| p.into_inner());
         let vdom = VirtualDom::new(|| rsx! { div {} });
         let rt = vdom.runtime();
-        let _guard = dioxus_core::RuntimeGuard::new(rt.clone());
-        rt.in_scope(dioxus_core::ScopeId::ROOT, || {
+        let _guard = dioxus::core::RuntimeGuard::new(rt.clone());
+        rt.in_scope(dioxus::core::ScopeId::ROOT, || {
             clear_event_cache();
             let alice = Keys::generate();
             let now = crate::platform::timestamp::now_secs();

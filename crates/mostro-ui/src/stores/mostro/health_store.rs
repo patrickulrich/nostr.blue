@@ -27,7 +27,7 @@ pub fn ingest_health_event(event: &nostr::event::Event) -> bool {
 
 /// Monotonically insert a verified [`DaemonHealth`] snapshot.
 pub fn upsert_health(health: DaemonHealth) -> bool {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return false;
     }
     let key = health.daemon_pubkey.to_ascii_lowercase();
@@ -43,7 +43,7 @@ pub fn upsert_health(health: DaemonHealth) -> bool {
 
 /// O(1) reactively read the latest health telemetry for `daemon_pubkey_hex`.
 pub fn get_health(daemon_pubkey_hex: &str) -> Option<DaemonHealth> {
-    dioxus_core::Runtime::try_current()?;
+    dioxus::core::Runtime::try_current()?;
     let key = daemon_pubkey_hex.trim().to_ascii_lowercase();
     DAEMON_HEALTH.resolve().get_tracked(&key)
 }
@@ -81,7 +81,7 @@ pub async fn fetch_health_for_daemons(pubkeys: &[PublicKey], relays: &[String]) 
 
 /// Clear all cached health telemetry (called on logout / reset).
 pub fn clear_all() {
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         DAEMON_HEALTH.resolve().clear_entries();
     }
 }

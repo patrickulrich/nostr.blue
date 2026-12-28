@@ -64,7 +64,7 @@ pub fn register_active_site_manifest(manifest: NsiteManifest) {
         );
     }
 
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         NSITE_MANIFESTS
             .resolve()
             .insert_entry(manifest.address_key(), manifest);

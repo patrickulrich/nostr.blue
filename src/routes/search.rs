@@ -112,7 +112,7 @@ pub fn Search(q: String) -> Element {
     let observer_mode = use_signal(brainstorm_observer::current_observer_cached);
     let mut dismiss_pov_hint = use_signal(|| false);
     let mut observer_refresh_tick = use_signal(|| 0u64);
-    let mut search_task: Signal<Option<dioxus_core::Task>> = use_signal(|| None);
+    let mut search_task: Signal<Option<dioxus::core::Task>> = use_signal(|| None);
     let stale_guard = use_stale_guard();
     let (cached_muted_posts, cached_blocked_users, cached_muted_words) = use_mute_block_cache();
     let nav = navigator();

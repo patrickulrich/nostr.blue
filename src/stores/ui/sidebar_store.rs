@@ -492,7 +492,7 @@ impl SidebarItem {
             SidebarItem::Blossom => tr("nav.blossom"),
             SidebarItem::Sites => tr("nav.sites"),
             SidebarItem::Faith => {
-                if dioxus_core::Runtime::try_current().is_some() {
+                if dioxus::core::Runtime::try_current().is_some() {
                     use crate::stores::settings_store::{AppSettingsStoreExt, SETTINGS};
                     let faith = SETTINGS.resolve().faith().cloned();
                     if faith.is_bible_only() {
@@ -795,7 +795,7 @@ impl FastPassPreferencesData {
     /// Resolve visible built-in apps AND pinned NIP-5A/5D sites/napplets up to `max_slots`.
     pub fn resolved_entries(&self, is_authenticated: bool) -> Vec<FastPassEntry> {
         let limit = self.normalized_limit();
-        let (faith_active, pinned_sites) = if dioxus_core::Runtime::try_current().is_some() {
+        let (faith_active, pinned_sites) = if dioxus::core::Runtime::try_current().is_some() {
             use crate::stores::settings_store::{AppSettingsStoreExt, SETTINGS};
             let faith = SETTINGS.resolve().faith().read().is_active();
             let pinned = crate::stores::nsite::NSITE_PREFS.read().pinned_sites.clone();
@@ -970,7 +970,7 @@ pub fn compute_visible_items(
     items: &[SidebarItem],
     is_authenticated: bool,
 ) -> Vec<SidebarItem> {
-    let faith_active = if dioxus_core::Runtime::try_current().is_some() {
+    let faith_active = if dioxus::core::Runtime::try_current().is_some() {
         use crate::stores::settings_store::{AppSettingsStoreExt, SETTINGS};
         SETTINGS.resolve().faith().read().is_active()
     } else {

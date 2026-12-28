@@ -55,7 +55,7 @@ pub fn trigger_debounced_sync() {
 }
 
 async fn run_incremental_sync() {
-    if dioxus_core::Runtime::try_current().is_none()
+    if dioxus::core::Runtime::try_current().is_none()
         || *BCH_WALLET.resolve().status().peek() != BchWalletStatus::Ready
     {
         return;
@@ -121,7 +121,7 @@ pub fn ensure_background_monitors_started() {
             }
             match evt {
                 BchWorkerPushEvent::NewTipHeight { height } => {
-                    if dioxus_core::Runtime::try_current().is_some() {
+                    if dioxus::core::Runtime::try_current().is_some() {
                         let prev = *BCH_WALLET.resolve().chain_tip().peek();
                         if height > prev {
                             BCH_WALLET.resolve().chain_tip().set(height);

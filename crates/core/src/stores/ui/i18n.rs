@@ -206,7 +206,7 @@ pub fn ensure_locale_loaded(locale: Locale) {
                         .write()
                         .unwrap_or_else(|e| e.into_inner())
                         .insert(locale, parsed);
-                    if dioxus_core::Runtime::try_current().is_some() {
+                    if dioxus::core::Runtime::try_current().is_some() {
                         *LOCALE_CATALOG_VERSION.write() += 1;
                     }
                 }
@@ -691,7 +691,7 @@ pub fn apply_document_direction(locale: Locale) {
     }
     #[cfg(not(feature = "web"))]
     {
-        if dioxus_core::Runtime::try_current().is_some() {
+        if dioxus::core::Runtime::try_current().is_some() {
             let dir_json = serde_json::to_string(locale.text_dir())
                 .unwrap_or_else(|_| r#""ltr""#.to_string());
             let lang_json = serde_json::to_string(locale.code())

@@ -2,7 +2,7 @@
 name = "nostrblue-services-api"
 version = "0.8.24"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.96.1"
 authors = ["Patrick Ulrich"]
 description = "Stateless external API clients, weather, scripture, RSS, cloud backup crypto, and pure search/git services for nostr.blue"
 license = "MIT"

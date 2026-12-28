@@ -2,7 +2,7 @@
 name = "nostrblue-platform"
 version = "0.8.24"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.96.1"
 authors = ["Patrick Ulrich"]
 description = "Cross-platform abstraction layer (web WASM, Linux desktop, Android WebView) for nostr.blue"
 license = "MIT"
@@ -72,7 +72,6 @@ nostrblue-protocol = { path = "../protocol" }
 base64 = { workspace = true }
 chrono = { workspace = true, default-features = false, features = ["std"] }
 dioxus = { workspace = true, features = ["router", "launch", "lib"] }
-dioxus-core = { workspace = true }
 futures = { workspace = true, features = ["std", "async-await"] }
 getrandom = { workspace = true }
 getrandom_04 = { package = "getrandom", version = "0.4", features = ["wasm_js"], optional = true }

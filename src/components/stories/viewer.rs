@@ -71,7 +71,7 @@ pub fn StoryViewer(
         }
     });
     use_drop(move || {
-        if dioxus_core::Runtime::try_current().is_some() {
+        if dioxus::core::Runtime::try_current().is_some() {
             let mut open_sig = crate::stores::back_navigation::STORY_VIEWER_OPEN.signal();
             if let Ok(mut open_flag) = open_sig.try_write() {
                 *open_flag = false;

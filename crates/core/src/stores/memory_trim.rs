@@ -72,7 +72,7 @@ pub fn trim_caches(level: TrimLevel) {
             );
         }
     }
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         let next = MEMORY_TRIM_GENERATION.peek().wrapping_add(1);
         *MEMORY_TRIM_GENERATION.write() = next;
     }

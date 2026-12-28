@@ -749,7 +749,7 @@ pub struct ResolvedDaemon {
 
 /// Record a daemon config snapshot into `KNOWN_DAEMONS` for multi-daemon routing.
 pub fn record_known_daemon(cfg: &MostroNodeConfig) {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return;
     }
     let pk = cfg.pubkey.trim().to_ascii_lowercase();
@@ -773,7 +773,7 @@ pub fn record_known_daemon_info(
     relays: &[String],
     event_ts: u64,
 ) {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return;
     }
     let pk = pubkey_hex.trim().to_ascii_lowercase();
@@ -858,7 +858,7 @@ pub fn record_known_daemon_info(
 pub fn resolve_daemon_for_trade(
     trade: &super::trade_store::Trade,
 ) -> Result<ResolvedDaemon, String> {
-    let active = if dioxus_core::Runtime::try_current().is_some() {
+    let active = if dioxus::core::Runtime::try_current().is_some() {
         try_get()
     } else {
         None
@@ -888,7 +888,7 @@ pub fn resolve_daemon_for_trade(
     }
 
     // 2. Cached metadata from `KNOWN_DAEMONS` (merging trade's snapshotted relays if needed).
-    if dioxus_core::Runtime::try_current().is_some()
+    if dioxus::core::Runtime::try_current().is_some()
         && let Some(mut cached) = KNOWN_DAEMONS.resolve().peek_entry(&pubkey_hex)
     {
         if cached.relays.is_empty() && !trade.daemon_relays.is_empty() {
@@ -1396,7 +1396,7 @@ pub async fn clear_config() -> Result<(), String> {
 /// Clear in-memory daemon config and metadata signals only (pure memory — safe
 /// on Web Vault lock and `account_reset::reset_account_signals`).
 pub fn clear_memory() {
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         *MOSTRO_NODE_CONFIG.write() = None;
         *MOSTRO_NODE_INFO.write() = None;
         KNOWN_DAEMONS.resolve().clear_entries();
@@ -1608,7 +1608,7 @@ mod tests {
     #[test]
     fn test_update_pow_rejects_foreign_author_and_stale_timestamp() {
         let vdom = dioxus::prelude::VirtualDom::new(|| dioxus::prelude::rsx! { div {} });
-        let _rt_guard = dioxus_core::RuntimeGuard::new(vdom.runtime());
+        let _rt_guard = dioxus::core::RuntimeGuard::new(vdom.runtime());
 
         let daemon = nostr::key::Keys::generate();
         let attacker = nostr::key::Keys::generate();
@@ -1829,7 +1829,7 @@ mod tests {
     #[test]
     fn test_safe_invoice_expiry_and_legacy_v1_guards() {
         let vdom = dioxus::prelude::VirtualDom::new(|| dioxus::prelude::rsx! { div {} });
-        let _rt_guard = dioxus_core::RuntimeGuard::new(vdom.runtime());
+        let _rt_guard = dioxus::core::RuntimeGuard::new(vdom.runtime());
 
         let mut cfg = MostroNodeConfig::new(
             "aa".repeat(32),

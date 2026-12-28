@@ -193,7 +193,7 @@ pub(crate) fn mute_list_hydration_ready(
 /// Safe to call from any mounted card or hook: guarantees at most ONE relay/DB
 /// fetch is in flight for the current `(pubkey, MUTE_BLOCK_INVALIDATE)` tuple.
 pub fn ensure_mute_list_hydrated() {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return;
     }
     let client_initialized = *CLIENT_INITIALIZED.peek();
@@ -235,7 +235,7 @@ pub fn ensure_mute_list_hydrated() {
     {
         return;
     }
-    dioxus_core::spawn_forever(async move {
+    dioxus::core::spawn_forever(async move {
         struct ResetGuard;
         impl Drop for ResetGuard {
             fn drop(&mut self) {

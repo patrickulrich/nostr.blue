@@ -2,7 +2,7 @@
 name = "nostrblue-ai-chat"
 version = "0.8.24"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.96.1"
 authors = ["Patrick Ulrich"]
 description = "AI Chat, Quick AI Drawer, Nostr/MCP Tools, and Provider Settings for nostr.blue"
 license = "MIT"

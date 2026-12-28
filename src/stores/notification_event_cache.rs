@@ -15,7 +15,7 @@ static NOTIFICATION_EVENT_CACHE: GlobalEntityStore<String, Event> =
 /// O(1) per-event-id reactive lookup: subscribes the calling scope ONLY to
 /// updates of `event_id` (not other entries in the cache).
 pub fn get_cached_referenced_event_tracked(event_id: &str) -> Option<Event> {
-    dioxus_core::Runtime::try_current()?;
+    dioxus::core::Runtime::try_current()?;
     NOTIFICATION_EVENT_CACHE.resolve().get_tracked(event_id)
 }
 
@@ -26,7 +26,7 @@ fn evicts_at(cached: usize, incoming: usize) -> bool {
 }
 
 pub fn cache_referenced_events(events: Vec<Event>) {
-    if events.is_empty() || dioxus_core::Runtime::try_current().is_none() {
+    if events.is_empty() || dioxus::core::Runtime::try_current().is_none() {
         return;
     }
     let store = NOTIFICATION_EVENT_CACHE.resolve();
@@ -36,7 +36,7 @@ pub fn cache_referenced_events(events: Vec<Event>) {
 }
 
 pub fn clear_notification_event_cache() {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return;
     }
     NOTIFICATION_EVENT_CACHE.resolve().clear_entries();

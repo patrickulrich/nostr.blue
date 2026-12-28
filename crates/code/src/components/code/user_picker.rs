@@ -12,7 +12,7 @@ use crate::services::search::profile_search::ProfileSearchResult;
 use crate::stores::auth_store;
 use crate::utils::format::format_npub_short;
 use dioxus::prelude::*;
-use dioxus_core::Task;
+use dioxus::core::Task;
 use nostr_sdk::prelude::PublicKey;
 use std::collections::HashSet;
 

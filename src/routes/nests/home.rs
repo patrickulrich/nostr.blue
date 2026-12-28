@@ -181,7 +181,7 @@ pub fn NestsHome() -> Element {
 
     // 30s presence polling (pool + room-specific relays for active rooms).
     {
-        let mut presence_poll_task: Signal<Option<dioxus_core::Task>> = use_signal(|| None);
+        let mut presence_poll_task: Signal<Option<dioxus::core::Task>> = use_signal(|| None);
         let mut task_slot = presence_poll_task;
         use_drop(move || {
             if let Some(t) = task_slot.write().take() {

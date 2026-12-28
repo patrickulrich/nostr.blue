@@ -67,7 +67,7 @@ pub async fn wait_until_coalescers_active() {
 /// foreground cancels any pending pause and resumes coalescers immediately.
 pub fn set_app_visibility(hidden: bool) {
     let generation = VISIBILITY_GEN.fetch_add(1, Ordering::SeqCst) + 1;
-    if dioxus_core::Runtime::try_current().is_some() && *APP_IN_BACKGROUND.peek() != hidden {
+    if dioxus::core::Runtime::try_current().is_some() && *APP_IN_BACKGROUND.peek() != hidden {
         *APP_IN_BACKGROUND.write() = hidden;
     }
     if !hidden {
@@ -77,8 +77,8 @@ pub fn set_app_visibility(hidden: bool) {
         COALESCER_RESUME_NOTIFY.notify_waiters();
         return;
     }
-    if dioxus_core::Runtime::try_current().is_some() {
-        dioxus_core::spawn_forever(async move {
+    if dioxus::core::Runtime::try_current().is_some() {
+        dioxus::core::spawn_forever(async move {
             crate::platform::timer::sleep_ms(BACKGROUND_PAUSE_GRACE_MS).await;
             if VISIBILITY_GEN.load(Ordering::SeqCst) == generation {
                 SCREEN_COALESCERS_PAUSED.store(true, Ordering::SeqCst);
@@ -732,7 +732,7 @@ pub fn is_poll_votes_loaded_tracked(poll_id: &EventId) -> bool {
 /// Merge a single newly arrived or optimistically published NIP-88 vote event
 /// into [`POLL_VOTES_REGISTRY`], enforcing `ends_at` and per-voter dedup.
 pub fn ingest_poll_vote_event(poll_id: EventId, event: Event) {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return;
     }
     let ends_at = POLL_VOTES_META
@@ -760,7 +760,7 @@ fn merge_poll_votes_batch(
     events: Vec<Event>,
     mark_loaded: bool,
 ) {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return;
     }
     let batch_set: HashSet<EventId> = batch.iter().copied().collect();
@@ -1286,7 +1286,7 @@ pub fn clear_coordinator_state() {
         .unwrap_or_else(|e| e.into_inner())
         .clear();
     POLL_LIVE_NOTIFY.notify_one();
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         POLL_VOTES_REGISTRY.resolve().clear_entries();
         POLL_VOTES_LOADED.resolve().clear_entries();
     }

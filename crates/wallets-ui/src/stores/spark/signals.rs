@@ -140,7 +140,7 @@ pub fn project_snapshot_granular(
     legacy_spark_mnemonics_count: usize,
     has_api_key_override: bool,
 ) {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return;
     }
     let store = SPARK_WALLET.resolve();
@@ -175,7 +175,7 @@ pub fn project_snapshot_granular(
 /// Reset all reactive Spark wallet display fields while preserving synced preferences
 /// and terms acceptance (used when disconnecting or switching keys mid-session).
 pub fn clear_connected_display_state() {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return;
     }
     let store = SPARK_WALLET.resolve();
@@ -196,7 +196,7 @@ pub fn clear_connected_display_state() {
 
 /// Reset every reactive Spark signal cleanly on logout or account switch.
 pub fn reset_spark_signals() {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return;
     }
     *SPARK_WALLET.resolve().write() = SparkWalletStore::default();

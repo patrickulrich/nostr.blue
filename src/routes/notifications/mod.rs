@@ -351,7 +351,7 @@ pub fn Notifications() -> Element {
         }
     });
 
-    let mut active_task: Signal<Option<dioxus_core::Task>> = use_signal(|| None);
+    let mut active_task: Signal<Option<dioxus::core::Task>> = use_signal(|| None);
     let (cached_muted_posts, cached_blocked_users, cached_muted_words) = use_mute_block_cache();
 
     // Capture visit read watermark once per account session, resetting route-local

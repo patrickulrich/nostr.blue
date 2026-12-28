@@ -633,14 +633,14 @@ mod hook_tests {
     async fn drive_until(vdom: &mut VirtualDom, mut done: impl FnMut() -> bool) -> bool {
         for _ in 0..250 {
             vdom.process_events();
-            vdom.render_immediate(&mut dioxus::dioxus_core::NoOpMutations);
+            vdom.render_immediate(&mut dioxus::core::NoOpMutations);
             if done() {
                 return true;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         vdom.process_events();
-        vdom.render_immediate(&mut dioxus::dioxus_core::NoOpMutations);
+        vdom.render_immediate(&mut dioxus::core::NoOpMutations);
         done()
     }
 
@@ -693,10 +693,10 @@ mod hook_tests {
 
         let mut vdom = VirtualDom::new(SelectionApp);
         let runtime = vdom.runtime();
-        let _rt_guard = dioxus_core::RuntimeGuard::new(runtime.clone());
+        let _rt_guard = dioxus::core::RuntimeGuard::new(runtime.clone());
         runtime.in_scope(ScopeId::ROOT, reset_globals);
         vdom.rebuild_in_place();
-        vdom.render_immediate(&mut dioxus::dioxus_core::NoOpMutations);
+        vdom.render_immediate(&mut dioxus::core::NoOpMutations);
 
         let items = || ITEMS.with(|s| s.borrow().unwrap().peek().clone());
         let loading = || LOADING.with(|s| *s.borrow().unwrap().peek());
@@ -754,10 +754,10 @@ mod hook_tests {
 
         let mut vdom = VirtualDom::new(RefreshApp);
         let runtime = vdom.runtime();
-        let _rt_guard = dioxus_core::RuntimeGuard::new(runtime.clone());
+        let _rt_guard = dioxus::core::RuntimeGuard::new(runtime.clone());
         runtime.in_scope(ScopeId::ROOT, reset_globals);
         vdom.rebuild_in_place();
-        vdom.render_immediate(&mut dioxus::dioxus_core::NoOpMutations);
+        vdom.render_immediate(&mut dioxus::core::NoOpMutations);
 
         let items = || ITEMS.with(|s| s.borrow().unwrap().peek().clone());
         let loading = || LOADING.with(|s| *s.borrow().unwrap().peek());
@@ -825,10 +825,10 @@ mod hook_tests {
 
         let mut vdom = VirtualDom::new(PaintApp);
         let runtime = vdom.runtime();
-        let _rt_guard = dioxus_core::RuntimeGuard::new(runtime.clone());
+        let _rt_guard = dioxus::core::RuntimeGuard::new(runtime.clone());
         runtime.in_scope(ScopeId::ROOT, reset_globals);
         vdom.rebuild_in_place();
-        vdom.render_immediate(&mut dioxus::dioxus_core::NoOpMutations);
+        vdom.render_immediate(&mut dioxus::core::NoOpMutations);
 
         let items = || ITEMS.with(|s| s.borrow().unwrap().peek().clone());
         let loading = || LOADING.with(|s| *s.borrow().unwrap().peek());
@@ -889,7 +889,7 @@ mod hook_tests {
 
         let mut vdom = VirtualDom::new(AccountApp);
         let runtime = vdom.runtime();
-        let _rt_guard = dioxus_core::RuntimeGuard::new(runtime.clone());
+        let _rt_guard = dioxus::core::RuntimeGuard::new(runtime.clone());
         runtime.in_scope(ScopeId::ROOT, || {
             reset_globals();
             *nostr_client::HAS_SIGNER.write() = true;
@@ -901,7 +901,7 @@ mod hook_tests {
             };
         });
         vdom.rebuild_in_place();
-        vdom.render_immediate(&mut dioxus::dioxus_core::NoOpMutations);
+        vdom.render_immediate(&mut dioxus::core::NoOpMutations);
 
         let items = || ITEMS.with(|s| s.borrow().unwrap().peek().clone());
         let loading = || LOADING.with(|s| *s.borrow().unwrap().peek());
@@ -965,10 +965,10 @@ mod hook_tests {
 
         let mut vdom = VirtualDom::new(ReadyApp);
         let runtime = vdom.runtime();
-        let _rt_guard = dioxus_core::RuntimeGuard::new(runtime.clone());
+        let _rt_guard = dioxus::core::RuntimeGuard::new(runtime.clone());
         runtime.in_scope(ScopeId::ROOT, reset_globals);
         vdom.rebuild_in_place();
-        vdom.render_immediate(&mut dioxus::dioxus_core::NoOpMutations);
+        vdom.render_immediate(&mut dioxus::core::NoOpMutations);
 
         let loading = || LOADING.with(|s| *s.borrow().unwrap().peek());
         assert!(drive_until(&mut vdom, || !loading() && calls.load(Ordering::SeqCst) == 1).await);
@@ -977,13 +977,13 @@ mod hook_tests {
         runtime.in_scope(ScopeId::ROOT, || {
             EXTRA_READY.with(|s| s.borrow().unwrap().set(false));
         });
-        vdom.render_immediate(&mut dioxus::dioxus_core::NoOpMutations);
+        vdom.render_immediate(&mut dioxus::core::NoOpMutations);
         runtime.in_scope(ScopeId::ROOT, || {
             EXTRA_READY.with(|s| s.borrow().unwrap().set(true));
         });
         for _ in 0..10 {
             vdom.process_events();
-            vdom.render_immediate(&mut dioxus::dioxus_core::NoOpMutations);
+            vdom.render_immediate(&mut dioxus::core::NoOpMutations);
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -1033,10 +1033,10 @@ mod hook_tests {
 
         let mut vdom = VirtualDom::new(ClientGenApp);
         let runtime = vdom.runtime();
-        let _rt_guard = dioxus_core::RuntimeGuard::new(runtime.clone());
+        let _rt_guard = dioxus::core::RuntimeGuard::new(runtime.clone());
         runtime.in_scope(ScopeId::ROOT, reset_globals);
         vdom.rebuild_in_place();
-        vdom.render_immediate(&mut dioxus::dioxus_core::NoOpMutations);
+        vdom.render_immediate(&mut dioxus::core::NoOpMutations);
 
         let items = || ITEMS.with(|s| s.borrow().unwrap().peek().clone());
         let loading = || LOADING.with(|s| *s.borrow().unwrap().peek());
@@ -1112,10 +1112,10 @@ mod hook_tests {
 
         let mut vdom = VirtualDom::new(RetryApp);
         let runtime = vdom.runtime();
-        let _rt_guard = dioxus_core::RuntimeGuard::new(runtime.clone());
+        let _rt_guard = dioxus::core::RuntimeGuard::new(runtime.clone());
         runtime.in_scope(ScopeId::ROOT, reset_globals);
         vdom.rebuild_in_place();
-        vdom.render_immediate(&mut dioxus::dioxus_core::NoOpMutations);
+        vdom.render_immediate(&mut dioxus::core::NoOpMutations);
 
         let items = || ITEMS.with(|s| s.borrow().unwrap().peek().clone());
         let loading = || LOADING.with(|s| *s.borrow().unwrap().peek());
@@ -1175,10 +1175,10 @@ mod hook_tests {
 
         let mut manual_vdom = VirtualDom::new(ManualApp);
         let manual_rt = manual_vdom.runtime();
-        let _manual_rt_guard = dioxus_core::RuntimeGuard::new(manual_rt.clone());
+        let _manual_rt_guard = dioxus::core::RuntimeGuard::new(manual_rt.clone());
         manual_rt.in_scope(ScopeId::ROOT, reset_globals);
         manual_vdom.rebuild_in_place();
-        manual_vdom.render_immediate(&mut dioxus::dioxus_core::NoOpMutations);
+        manual_vdom.render_immediate(&mut dioxus::core::NoOpMutations);
         let manual_loading = || MANUAL_LOADING.with(|s| *s.borrow().unwrap().peek());
         assert!(drive_until(&mut manual_vdom, || !manual_loading()).await);
         assert!(!MANUAL_SCROLL.with(|s| *s.borrow().unwrap().peek()));
@@ -1228,10 +1228,10 @@ mod hook_tests {
 
         let mut vdom = VirtualDom::new(SentinelApp);
         let runtime = vdom.runtime();
-        let _rt_guard = dioxus_core::RuntimeGuard::new(runtime.clone());
+        let _rt_guard = dioxus::core::RuntimeGuard::new(runtime.clone());
         runtime.in_scope(ScopeId::ROOT, reset_globals);
         vdom.rebuild_in_place();
-        vdom.render_immediate(&mut dioxus::dioxus_core::NoOpMutations);
+        vdom.render_immediate(&mut dioxus::core::NoOpMutations);
 
         let loading = || SENTINEL_LOADING.with(|s| *s.borrow().unwrap().peek());
         let loading_more = || SENTINEL_LOADING_MORE.with(|s| *s.borrow().unwrap().peek());
@@ -1253,7 +1253,7 @@ mod hook_tests {
         });
         for _ in 0..5 {
             vdom.process_events();
-            vdom.render_immediate(&mut dioxus::dioxus_core::NoOpMutations);
+            vdom.render_immediate(&mut dioxus::core::NoOpMutations);
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(calls.load(Ordering::SeqCst), 2);
@@ -1319,7 +1319,7 @@ mod hook_tests {
 
         let mut vdom = VirtualDom::new(SideEffectApp);
         let runtime = vdom.runtime();
-        let _rt_guard = dioxus_core::RuntimeGuard::new(runtime.clone());
+        let _rt_guard = dioxus::core::RuntimeGuard::new(runtime.clone());
         runtime.in_scope(ScopeId::ROOT, || {
             reset_globals();
             // Simulate signer still restoring: client initialized, signer required, no signer yet.
@@ -1331,7 +1331,7 @@ mod hook_tests {
             *nostr_client::HAS_SIGNER.write() = false;
         });
         vdom.rebuild_in_place();
-        vdom.render_immediate(&mut dioxus::dioxus_core::NoOpMutations);
+        vdom.render_immediate(&mut dioxus::core::NoOpMutations);
 
         let ready = || READY.with(|s| *s.borrow().unwrap().peek());
         let settled = || SETTLED.with(|s| *s.borrow().unwrap().peek());
@@ -1359,7 +1359,7 @@ mod hook_tests {
         slow_gate.notify_one();
         for _ in 0..5 {
             vdom.process_events();
-            vdom.render_immediate(&mut dioxus::dioxus_core::NoOpMutations);
+            vdom.render_immediate(&mut dioxus::core::NoOpMutations);
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(side(), "global");

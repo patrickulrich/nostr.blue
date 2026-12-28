@@ -34,7 +34,7 @@ pub static PERSONAL_WORKOUTS_LOADING: GlobalSignal<bool> = GlobalSignal::new(|| 
 
 /// Reset account-scoped fitness signals on logout (called from `account_reset.rs`).
 pub fn reset_account_state() {
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         *FITNESS_GOALS.write() = FitnessGoals::default();
         PERSONAL_WORKOUTS.write().clear();
         *PERSONAL_WORKOUTS_LOADED.write() = false;
@@ -44,7 +44,7 @@ pub fn reset_account_state() {
 // ─── UserPrefsBlob Sync Helpers ─────────────────────────────────────────────
 
 pub fn snapshot_fitness_goals() -> Option<FitnessGoals> {
-    dioxus_core::Runtime::try_current()?;
+    dioxus::core::Runtime::try_current()?;
     let cur = FITNESS_GOALS.peek().clone();
     if cur == FitnessGoals::default() {
         None
@@ -54,7 +54,7 @@ pub fn snapshot_fitness_goals() -> Option<FitnessGoals> {
 }
 
 pub fn apply_fitness_goals(goals: &FitnessGoals) {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return;
     }
     if *FITNESS_GOALS.peek() != *goals {

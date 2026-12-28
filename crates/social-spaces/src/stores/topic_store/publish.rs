@@ -36,7 +36,7 @@ pub async fn create_topic_metadata(
 
     let event_id = event.id.to_hex();
 
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         TOPIC_METADATA_CACHE.resolve().insert_entry(
             topic.to_string(),
             TopicMetadata {

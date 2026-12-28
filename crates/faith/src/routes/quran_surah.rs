@@ -26,7 +26,6 @@ use crate::stores::quran_store::{self, CachedSurah};
 use crate::stores::settings_store::{self, AppSettingsStoreExt, SETTINGS};
 use crate::stores::{auth_store, faith_store, nostr_client};
 use crate::utils::nip84;
-use dioxus::html::input_data::keyboard_types::Key;
 use dioxus::prelude::*;
 use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use std::collections::{BTreeSet, HashSet};

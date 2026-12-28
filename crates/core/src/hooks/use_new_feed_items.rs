@@ -541,14 +541,14 @@ mod tests {
     async fn drive_until(vdom: &mut VirtualDom, mut done: impl FnMut() -> bool) -> bool {
         for _ in 0..250 {
             vdom.process_events();
-            vdom.render_immediate(&mut dioxus::dioxus_core::NoOpMutations);
+            vdom.render_immediate(&mut dioxus::core::NoOpMutations);
             if done() {
                 return true;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         vdom.process_events();
-        vdom.render_immediate(&mut dioxus::dioxus_core::NoOpMutations);
+        vdom.render_immediate(&mut dioxus::core::NoOpMutations);
         done()
     }
 
@@ -660,10 +660,10 @@ mod tests {
 
         let mut vdom = VirtualDom::new(NewItemsApp);
         let runtime = vdom.runtime();
-        let _rt_guard = dioxus_core::RuntimeGuard::new(runtime.clone());
+        let _rt_guard = dioxus::core::RuntimeGuard::new(runtime.clone());
         runtime.in_scope(ScopeId::ROOT, reset_globals);
         vdom.rebuild_in_place();
-        vdom.render_immediate(&mut dioxus::dioxus_core::NoOpMutations);
+        vdom.render_immediate(&mut dioxus::core::NoOpMutations);
 
         let count = || COUNT.with(|s| *s.borrow().unwrap().peek());
         let stamp = || STAMP.with(|s| *s.borrow().unwrap().peek());
@@ -760,7 +760,7 @@ mod tests {
 
         let mut vdom = VirtualDom::new(PreReadyApp);
         let runtime = vdom.runtime();
-        let _rt_guard = dioxus_core::RuntimeGuard::new(runtime.clone());
+        let _rt_guard = dioxus::core::RuntimeGuard::new(runtime.clone());
         runtime.in_scope(ScopeId::ROOT, || {
             reset_globals();
             *auth_store::AUTH_STATE.write() = auth_store::AuthState {
@@ -771,14 +771,14 @@ mod tests {
             *nostr_client::HAS_SIGNER.write() = false;
         });
         vdom.rebuild_in_place();
-        vdom.render_immediate(&mut dioxus::dioxus_core::NoOpMutations);
+        vdom.render_immediate(&mut dioxus::core::NoOpMutations);
 
         let subscribed = || SUBSCRIBED.with(|s| *s.borrow().unwrap().peek());
         let settled = || SETTLED.with(|s| *s.borrow().unwrap().peek());
 
         for _ in 0..5 {
             vdom.process_events();
-            vdom.render_immediate(&mut dioxus::dioxus_core::NoOpMutations);
+            vdom.render_immediate(&mut dioxus::core::NoOpMutations);
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert!(!settled());

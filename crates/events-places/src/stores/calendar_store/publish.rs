@@ -933,7 +933,7 @@ pub async fn delete_calendar_event_with_reason(
         .await
         .map_err(|e| format!("Failed to sign deletion: {}", e))?;
     remove_cached_event(coordinate);
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         CALENDAR_COLLECTION_REGISTRY
             .resolve()
             .remove_entry(coordinate);

@@ -10,7 +10,6 @@ use crate::components::Modal;
 use crate::stores::auth_store;
 use crate::stores::settings_store::{self, AppSettingsStoreExt, SETTINGS};
 use crate::utils::nip84::{HighlightColor, SCRIPTURE_MOOD_TAGS};
-use dioxus::html::input_data::keyboard_types::Key;
 use dioxus::prelude::*;
 
 /// Submitted payload returned by [`ScriptureHighlightModal`].

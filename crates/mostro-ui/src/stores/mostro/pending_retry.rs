@@ -80,7 +80,7 @@ pub static PENDING_TRADE_RETRY: GlobalSignal<Option<PendingRetryState>> = Signal
 
 /// Record an outgoing order/take attempt passively (hidden until `InvalidTradeIndex`).
 pub fn record_attempt(intent: PendingRetryIntent, daemon_pubkey: String) {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return;
     }
     let now = crate::platform::timestamp::now_secs() as i64;
@@ -95,7 +95,7 @@ pub fn record_attempt(intent: PendingRetryIntent, daemon_pubkey: String) {
 
 /// Stash an order command that already failed with `InvalidTradeIndex` (immediately visible).
 pub fn stash(intent: PendingRetryIntent, daemon_pubkey: String) {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return;
     }
     let now = crate::platform::timestamp::now_secs() as i64;
@@ -111,7 +111,7 @@ pub fn stash(intent: PendingRetryIntent, daemon_pubkey: String) {
 /// Promote a passively recorded attempt to an active retry prompt when
 /// `CantDo::InvalidTradeIndex` arrives from the daemon.
 pub fn activate() {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return;
     }
     let now = crate::platform::timestamp::now_secs() as i64;
@@ -127,7 +127,7 @@ pub fn activate() {
 
 /// Mark a stashed retry intent as ready to execute once `LastTradeIndex` sync completes.
 pub fn mark_synced() {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return;
     }
     let now = crate::platform::timestamp::now_secs() as i64;
@@ -156,7 +156,7 @@ pub fn current_for_daemon(daemon_pubkey: &str) -> Option<PendingRetryState> {
 
 /// Clear any stashed retry state (called on dismiss, completion, daemon switch, or logout).
 pub fn clear() {
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         *PENDING_TRADE_RETRY.write() = None;
     }
 }
@@ -335,7 +335,7 @@ mod tests {
     #[test]
     fn stash_and_mark_synced_roundtrip() {
         let vdom = dioxus::prelude::VirtualDom::new(|| dioxus::prelude::rsx! { div {} });
-        let _rt_guard = dioxus_core::RuntimeGuard::new(vdom.runtime());
+        let _rt_guard = dioxus::core::RuntimeGuard::new(vdom.runtime());
 
         stash(
             PendingRetryIntent::NewOrder {

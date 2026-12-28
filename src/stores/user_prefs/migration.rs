@@ -234,8 +234,8 @@ mod tests {
     fn with_runtime(f: impl FnOnce()) {
         let vdom = VirtualDom::new(|| rsx! { div {} });
         let runtime = vdom.runtime();
-        let _rt_guard = dioxus_core::RuntimeGuard::new(runtime.clone());
-        runtime.in_scope(dioxus_core::ScopeId::ROOT, f);
+        let _rt_guard = dioxus::core::RuntimeGuard::new(runtime.clone());
+        runtime.in_scope(dioxus::core::ScopeId::ROOT, f);
     }
 
     #[test]
@@ -271,7 +271,7 @@ mod tests {
     async fn resolve(cached: bool, blob: bool, legacy: Result<bool, String>) -> Result<bool, String> {
         let vdom = VirtualDom::new(|| rsx! { div {} });
         let runtime = vdom.runtime();
-        let _rt_guard = dioxus_core::RuntimeGuard::new(runtime.clone());
+        let _rt_guard = dioxus::core::RuntimeGuard::new(runtime.clone());
         // A session whose load already ran and found no blob: nothing is
         // worth waiting for, so these exercise the resolution, not the wait.
         *MAIN_SLOT.load_state.write() = Nip78LoadState::LoadedDefaults;
@@ -284,8 +284,8 @@ mod tests {
     async fn a_waiter_is_released_as_soon_as_the_load_settles_and_at_the_timeout_otherwise() {
         let vdom = VirtualDom::new(|| rsx! { div {} });
         let runtime = vdom.runtime();
-        let _rt_guard = dioxus_core::RuntimeGuard::new(runtime.clone());
-        runtime.in_scope(dioxus_core::ScopeId::ROOT, mark_load_scheduled);
+        let _rt_guard = dioxus::core::RuntimeGuard::new(runtime.clone());
+        runtime.in_scope(dioxus::core::ScopeId::ROOT, mark_load_scheduled);
 
         // Both futures run on this thread, so the write happens under the
         // same runtime guard as the wait.
@@ -298,7 +298,7 @@ mod tests {
         );
         assert!(settled, "the settle releases the waiter, long before the timeout");
 
-        runtime.in_scope(dioxus_core::ScopeId::ROOT, mark_load_scheduled);
+        runtime.in_scope(dioxus::core::ScopeId::ROOT, mark_load_scheduled);
         let started = std::time::Instant::now();
         assert!(
             !wait_for_slot(MAIN_SLOT, Duration::from_millis(300), "test").await,

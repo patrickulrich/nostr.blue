@@ -18,7 +18,7 @@ pub struct SparkOperationGuard {
 
 impl Drop for SparkOperationGuard {
     fn drop(&mut self) {
-        if dioxus_core::Runtime::try_current().is_some() {
+        if dioxus::core::Runtime::try_current().is_some() {
             SPARK_WALLET.resolve().active_operation().set(None);
         }
     }
@@ -27,7 +27,7 @@ impl Drop for SparkOperationGuard {
 /// Acquire exclusive access to execute a user-initiated Spark wallet operation.
 pub async fn acquire_operation(label: impl Into<String>) -> SparkOperationGuard {
     let guard = SPARK_OP_LOCK.clone().lock_owned().await;
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         SPARK_WALLET
             .resolve()
             .active_operation()
@@ -39,7 +39,7 @@ pub async fn acquire_operation(label: impl Into<String>) -> SparkOperationGuard 
 /// Non-blocking attempt to acquire exclusive access for background event-driven refreshes.
 pub fn try_acquire_operation(label: impl Into<String>) -> Option<SparkOperationGuard> {
     let guard = SPARK_OP_LOCK.clone().try_lock_owned().ok()?;
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         SPARK_WALLET
             .resolve()
             .active_operation()

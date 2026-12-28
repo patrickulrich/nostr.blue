@@ -102,8 +102,7 @@ fn spawn_forever_catch_unwind_boxed(
     name: &'static str,
     future: std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>,
 ) {
-    use dioxus::core as dioxus_core;
-    dioxus_core::spawn_forever(async move {
+    dioxus::core::spawn_forever(async move {
         use futures::FutureExt;
         use std::panic::AssertUnwindSafe;
         if let Err(p) = AssertUnwindSafe(future).catch_unwind().await {
@@ -130,7 +129,7 @@ pub fn spawn_cleanup_catch_unwind<F>(name: &'static str, future: F)
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         spawn_forever_catch_unwind(name, future);
     } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
         handle.spawn(async move {
@@ -158,7 +157,7 @@ pub fn spawn_cleanup_catch_unwind<F>(name: &'static str, future: F)
 where
     F: std::future::Future<Output = ()> + 'static,
 {
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         spawn_forever_catch_unwind(name, future);
     } else {
         #[cfg(target_arch = "wasm32")]

@@ -271,7 +271,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dioxus_core::NoOpMutations;
+    use dioxus::core::NoOpMutations;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
@@ -341,8 +341,8 @@ mod tests {
 
         let store = std::cell::RefCell::borrow(&store_slot).expect("store mounted");
         let rt = dom.runtime();
-        let _guard = dioxus_core::RuntimeGuard::new(rt.clone());
-        rt.in_scope(dioxus_core::ScopeId::ROOT, || {
+        let _guard = dioxus::core::RuntimeGuard::new(rt.clone());
+        rt.in_scope(dioxus::core::ScopeId::ROOT, || {
             assert!(store.insert_entry("b".to_string(), "hello-b".to_string()));
         });
         dom.render_immediate(&mut NoOpMutations);
@@ -359,14 +359,14 @@ mod tests {
         );
 
         // Inserting the identical value for 'b' is a no-op (zero extra renders).
-        rt.in_scope(dioxus_core::ScopeId::ROOT, || {
+        rt.in_scope(dioxus::core::ScopeId::ROOT, || {
             assert!(!store.insert_entry("b".to_string(), "hello-b".to_string()));
         });
         dom.render_immediate(&mut NoOpMutations);
         assert_eq!(renders_b.load(Ordering::SeqCst), 2);
 
         // Removing 'b' MUST dirty 'b' so its subscriber re-renders (unlike raw HashMap::remove).
-        rt.in_scope(dioxus_core::ScopeId::ROOT, || {
+        rt.in_scope(dioxus::core::ScopeId::ROOT, || {
             assert_eq!(store.remove_entry(&"b".to_string()), Some("hello-b".to_string()));
         });
         dom.render_immediate(&mut NoOpMutations);
@@ -374,7 +374,7 @@ mod tests {
         assert_eq!(renders_b.load(Ordering::SeqCst), 3);
 
         // Re-insert both and verify `clear_entries` wakes both subscribers.
-        rt.in_scope(dioxus_core::ScopeId::ROOT, || {
+        rt.in_scope(dioxus::core::ScopeId::ROOT, || {
             store.insert_entry("a".to_string(), "v1".to_string());
             store.insert_entry("b".to_string(), "v2".to_string());
         });
@@ -382,7 +382,7 @@ mod tests {
         assert_eq!(renders_a.load(Ordering::SeqCst), 2);
         assert_eq!(renders_b.load(Ordering::SeqCst), 4);
 
-        rt.in_scope(dioxus_core::ScopeId::ROOT, || {
+        rt.in_scope(dioxus::core::ScopeId::ROOT, || {
             store.clear_entries();
         });
         dom.render_immediate(&mut NoOpMutations);
@@ -394,8 +394,8 @@ mod tests {
     fn lru_eviction_keeps_recently_read_entries_alive() {
         let vdom = VirtualDom::new(|| rsx! { div {} });
         let rt = vdom.runtime();
-        let _guard = dioxus_core::RuntimeGuard::new(rt.clone());
-        rt.in_scope(dioxus_core::ScopeId::ROOT, || {
+        let _guard = dioxus::core::RuntimeGuard::new(rt.clone());
+        rt.in_scope(dioxus::core::ScopeId::ROOT, || {
             let store = Store::new(EntityMap::<String, String>::new(2));
             store.insert_entry("a".to_string(), "1".to_string());
             store.insert_entry("b".to_string(), "2".to_string());

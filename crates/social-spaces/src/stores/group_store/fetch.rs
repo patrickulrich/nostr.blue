@@ -432,14 +432,14 @@ pub async fn fetch_user_groups_list_full() -> std::result::Result<UserGroupsList
         {
             merge_raw_tag_tuples(&mut parsed, &private_tags);
         }
-        if dioxus_core::Runtime::try_current().is_some() {
+        if dioxus::core::Runtime::try_current().is_some() {
             *USER_GROUP_RELAYS.write() = parsed.relay_servers.clone();
         }
         return Ok(parsed);
     }
 
     if relay_answered(&snapshot, &relay_activity(&client).await) {
-        if dioxus_core::Runtime::try_current().is_some() {
+        if dioxus::core::Runtime::try_current().is_some() {
             USER_GROUP_RELAYS.write().clear();
         }
         Ok(UserGroupsList::default())

@@ -320,7 +320,7 @@ pub fn use_mostro_session() {
                 let event_age = crate::platform::timestamp::now_secs() as i64
                     - event.created_at.as_secs() as i64;
                 if event_age < 120 {
-                    if dioxus_core::Runtime::try_current().is_some() {
+                    if dioxus::core::Runtime::try_current().is_some() {
                         emit_toasts(&toasts);
                     } else {
                         for t in toasts {

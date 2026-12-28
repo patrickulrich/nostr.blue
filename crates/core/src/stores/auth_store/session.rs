@@ -945,7 +945,7 @@ mod mirror_tests {
         let vdom = dioxus::prelude::VirtualDom::new(|| {
             dioxus::prelude::rsx! { div {} }
         });
-        let _rt_guard = dioxus_core::RuntimeGuard::new(vdom.runtime());
+        let _rt_guard = dioxus::core::RuntimeGuard::new(vdom.runtime());
 
         let test_pk = "0f563fe2cfdf180cb104586b95873379a0c1fdcfbc301a80c8255f33d15f039d";
 

@@ -80,7 +80,7 @@ pub fn record_peer_reputation(peer: &mostro_core::prelude::Peer) {
     // GlobalSignal writes require a Dioxus runtime; `apply_mostro_action`
     // unit tests exercise the FSM without one, so skip the cache write
     // there (the mapping itself is covered by its own test below).
-    if dioxus::prelude::dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return;
     }
     upsert_rating(hex, rating);
@@ -187,7 +187,7 @@ pub fn get_rating_tracked(pubkey_hex: &str) -> Option<Rating> {
 /// Insert a rating into the cache (dirties only `pubkey_hex`).
 pub fn upsert_rating(pubkey_hex: String, rating: Rating) {
     use crate::stores::entity_store::EntityStoreExt;
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         RATINGS.resolve().insert_entry(pubkey_hex, CachedRating(rating));
     }
 }
@@ -195,7 +195,7 @@ pub fn upsert_rating(pubkey_hex: String, rating: Rating) {
 /// Clear the ratings cache (e.g., on logout).
 pub fn clear_ratings() {
     use crate::stores::entity_store::EntityStoreExt;
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         RATINGS.resolve().clear_entries();
     }
 }

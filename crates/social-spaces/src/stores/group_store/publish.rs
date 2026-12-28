@@ -665,7 +665,7 @@ pub async fn add_group_relay_server(relay_url: &str) -> std::result::Result<Stri
         return Err("Relay URL must start with wss:// or ws://".to_string());
     }
     let id = publish_groups_list(ListMutation::add(Tag::custom("r", [trimmed.clone()]))).await?;
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         let mut servers = USER_GROUP_RELAYS.write();
         if !servers
             .iter()

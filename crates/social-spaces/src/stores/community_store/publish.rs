@@ -286,7 +286,7 @@ pub async fn update_approved_members(
         .await
         .map_err(|e| format!("Failed to sign approved members: {}", e))?;
     let event_id = event.id.to_hex();
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         APPROVED_MEMBERS_CACHE
             .resolve()
             .insert_entry(community.a_tag.clone(), normalized.into_iter().collect());
@@ -365,7 +365,7 @@ pub async fn submit_join_request(
         created_at: crate::platform::timestamp::now_secs(),
         event: Some(event),
     };
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         USER_PENDING_REQUESTS
             .resolve()
             .insert_entry(community.a_tag.clone(), request);
@@ -391,7 +391,7 @@ pub async fn submit_leave_request(
     let event = enqueue_community_event(builder, &relays)
         .await
         .map_err(|e| format!("Failed to sign leave request: {}", e))?;
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         USER_PENDING_REQUESTS.resolve().remove_entry(&community.a_tag);
         if let Some(mut members) = APPROVED_MEMBERS_CACHE.resolve().peek_entry(&community.a_tag) {
             members.remove(&current_pubkey.to_ascii_lowercase());
@@ -471,7 +471,7 @@ pub async fn approve_join_request(
             "Could not load the current approved members list — check your connection and try again"
                 .to_string()
         })?;
-    let cached = if dioxus_core::Runtime::try_current().is_some() {
+    let cached = if dioxus::core::Runtime::try_current().is_some() {
         APPROVED_MEMBERS_CACHE.resolve().peek_entry(&community.a_tag)
     } else {
         None
@@ -479,7 +479,7 @@ pub async fn approve_join_request(
     let mut members = member_list_base(fetched.as_ref(), cached.as_ref());
     add_member(&mut members, &request.user_pubkey);
     let result = update_approved_members(community, members).await?;
-    if dioxus_core::Runtime::try_current().is_some()
+    if dioxus::core::Runtime::try_current().is_some()
         && let Some(mut requests) = PENDING_JOIN_REQUESTS_CACHE
             .resolve()
             .peek_entry(&community.a_tag)
@@ -503,7 +503,7 @@ pub async fn add_approved_member(
     let fetched = fetch_newest_members_list(community, KIND_APPROVED_MEMBERS)
         .await
         .map_err(|_| "Could not load the current approved members list".to_string())?;
-    let cached = if dioxus_core::Runtime::try_current().is_some() {
+    let cached = if dioxus::core::Runtime::try_current().is_some() {
         APPROVED_MEMBERS_CACHE.resolve().peek_entry(&community.a_tag)
     } else {
         None
@@ -521,7 +521,7 @@ pub async fn remove_approved_member(
     let fetched = fetch_newest_members_list(community, KIND_APPROVED_MEMBERS)
         .await
         .map_err(|_| "Could not load the current approved members list".to_string())?;
-    let cached = if dioxus_core::Runtime::try_current().is_some() {
+    let cached = if dioxus::core::Runtime::try_current().is_some() {
         APPROVED_MEMBERS_CACHE.resolve().peek_entry(&community.a_tag)
     } else {
         None
@@ -546,7 +546,7 @@ pub async fn decline_join_request(
             "Could not load the current declined members list — check your connection and try again"
                 .to_string()
         })?;
-    let cached = if dioxus_core::Runtime::try_current().is_some() {
+    let cached = if dioxus::core::Runtime::try_current().is_some() {
         DECLINED_MEMBERS_CACHE.resolve().peek_entry(&community.a_tag)
     } else {
         None
@@ -560,7 +560,7 @@ pub async fn decline_join_request(
         reason.unwrap_or(""),
     )
     .await?;
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         DECLINED_MEMBERS_CACHE
             .resolve()
             .insert_entry(community.a_tag.clone(), updated_set);
@@ -585,7 +585,7 @@ pub async fn remove_declined_member(
     let fetched = fetch_newest_members_list(community, KIND_DECLINED_MEMBERS)
         .await
         .map_err(|_| "Could not load the current declined members list".to_string())?;
-    let cached = if dioxus_core::Runtime::try_current().is_some() {
+    let cached = if dioxus::core::Runtime::try_current().is_some() {
         DECLINED_MEMBERS_CACHE.resolve().peek_entry(&community.a_tag)
     } else {
         None
@@ -594,7 +594,7 @@ pub async fn remove_declined_member(
     remove_member(&mut declined, user_pubkey);
     let (event_id, updated_set) =
         publish_moderation_member_list(community, KIND_DECLINED_MEMBERS, declined, "").await?;
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         DECLINED_MEMBERS_CACHE
             .resolve()
             .insert_entry(community.a_tag.clone(), updated_set);
@@ -621,7 +621,7 @@ pub async fn ban_member(
     let fetched = fetch_newest_members_list(community, KIND_BANNED_MEMBERS)
         .await
         .map_err(|_| "Could not load the current banned members list".to_string())?;
-    let cached = if dioxus_core::Runtime::try_current().is_some() {
+    let cached = if dioxus::core::Runtime::try_current().is_some() {
         BANNED_MEMBERS_CACHE.resolve().peek_entry(&community.a_tag)
     } else {
         None
@@ -636,7 +636,7 @@ pub async fn ban_member(
     )
     .await?;
 
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         BANNED_MEMBERS_CACHE
             .resolve()
             .insert_entry(community.a_tag.clone(), updated_set);
@@ -669,7 +669,7 @@ pub async fn unban_member(
     let fetched = fetch_newest_members_list(community, KIND_BANNED_MEMBERS)
         .await
         .map_err(|_| "Could not load the current banned members list".to_string())?;
-    let cached = if dioxus_core::Runtime::try_current().is_some() {
+    let cached = if dioxus::core::Runtime::try_current().is_some() {
         BANNED_MEMBERS_CACHE.resolve().peek_entry(&community.a_tag)
     } else {
         None
@@ -678,7 +678,7 @@ pub async fn unban_member(
     remove_member(&mut banned, user_pubkey);
     let (event_id, updated_set) =
         publish_moderation_member_list(community, KIND_BANNED_MEMBERS, banned, "").await?;
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         BANNED_MEMBERS_CACHE
             .resolve()
             .insert_entry(community.a_tag.clone(), updated_set);
@@ -703,7 +703,7 @@ pub async fn pin_post(
         .map_err(|_| "Could not load the current pinned posts list".to_string())?;
     let mut pins = match fetched {
         Some(ev) => nip72::parse_pinned_posts(&ev),
-        None => if dioxus_core::Runtime::try_current().is_some() {
+        None => if dioxus::core::Runtime::try_current().is_some() {
             PINNED_POSTS_CACHE
                 .resolve()
                 .peek_entry(&community.a_tag)
@@ -722,7 +722,7 @@ pub async fn pin_post(
     let event = enqueue_community_event(builder, &relays)
         .await
         .map_err(|e| format!("Failed to sign pinned posts: {}", e))?;
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         PINNED_POSTS_CACHE
             .resolve()
             .insert_entry(community.a_tag.clone(), pins);
@@ -744,7 +744,7 @@ pub async fn unpin_post(
         .map_err(|_| "Could not load the current pinned posts list".to_string())?;
     let mut pins = match fetched {
         Some(ev) => nip72::parse_pinned_posts(&ev),
-        None => if dioxus_core::Runtime::try_current().is_some() {
+        None => if dioxus::core::Runtime::try_current().is_some() {
             PINNED_POSTS_CACHE
                 .resolve()
                 .peek_entry(&community.a_tag)
@@ -761,7 +761,7 @@ pub async fn unpin_post(
     let event = enqueue_community_event(builder, &relays)
         .await
         .map_err(|e| format!("Failed to sign pinned posts: {}", e))?;
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         PINNED_POSTS_CACHE
             .resolve()
             .insert_entry(community.a_tag.clone(), pins);
@@ -789,7 +789,7 @@ pub async fn close_report(
     let event = enqueue_community_event(builder, &relays)
         .await
         .map_err(|e| format!("Failed to sign close report: {}", e))?;
-    if dioxus_core::Runtime::try_current().is_some()
+    if dioxus::core::Runtime::try_current().is_some()
         && let Some(mut reports) = COMMUNITY_REPORTS_CACHE
             .resolve()
             .peek_entry(&community.a_tag)

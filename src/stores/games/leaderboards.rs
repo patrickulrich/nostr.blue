@@ -25,7 +25,7 @@ pub static GAME_SCORES: GlobalEntityStore<String, Vec<GameScore>> =
 pub static RECENT_HIGH_SCORES: GlobalSignal<Vec<GameScore>> = Signal::global(Vec::new);
 
 pub fn get_scores_for_game(game_id: &str) -> Vec<GameScore> {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return Vec::new();
     }
     GAME_SCORES

@@ -688,7 +688,7 @@ pub fn NoteViewer(
         // Safety net: if the user navigates away mid-load (before
         // `loading_replies` settles), restore scroll-anchoring. `spawn_forever`
         // (not `spawn`) so the eval survives this scope's teardown.
-        dioxus_core::spawn_forever(async move {
+        dioxus::core::spawn_forever(async move {
             let _ = dioxus::document::eval(
                 "document.documentElement.style.overflowAnchor = ''",
             )

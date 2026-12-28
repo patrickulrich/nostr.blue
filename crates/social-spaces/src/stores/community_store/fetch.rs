@@ -727,7 +727,7 @@ fn cache_member_list_if_authentic(event: &NostrEvent, coordinate: String) -> Opt
     let payload = nip72::parse_kind_34551(event)?;
     match payload {
         Kind34551Payload::StructuredRules(rules) => {
-            if dioxus_core::Runtime::try_current().is_some() {
+            if dioxus::core::Runtime::try_current().is_some() {
                 COMMUNITY_RULES_CACHE
                     .resolve()
                     .insert_entry(coordinate, rules);
@@ -736,7 +736,7 @@ fn cache_member_list_if_authentic(event: &NostrEvent, coordinate: String) -> Opt
         }
         Kind34551Payload::ApprovedMembers(list) => {
             let members: HashSet<String> = list.pubkeys.into_iter().collect();
-            if dioxus_core::Runtime::try_current().is_some() {
+            if dioxus::core::Runtime::try_current().is_some() {
                 APPROVED_MEMBERS_CACHE
                     .resolve()
                     .insert_entry(coordinate.clone(), members);
@@ -881,7 +881,7 @@ pub async fn fetch_user_communities(
 
     for event in recent_events {
         if let Some(community) = parse_community_event(&event) {
-            let is_member = dioxus_core::Runtime::try_current().is_some()
+            let is_member = dioxus::core::Runtime::try_current().is_some()
                 && APPROVED_MEMBERS_CACHE
                     .resolve()
                     .peek_entry(&community.a_tag)
@@ -1037,7 +1037,7 @@ pub async fn fetch_approved_members(
     }
 
     if let Some((_, latest_rules)) = rules_events.into_iter().max_by_key(|(ts, _)| *ts)
-        && dioxus_core::Runtime::try_current().is_some()
+        && dioxus::core::Runtime::try_current().is_some()
     {
         COMMUNITY_RULES_CACHE
             .resolve()
@@ -1045,7 +1045,7 @@ pub async fn fetch_approved_members(
     }
 
     let Some(event) = newest_community_list_event(member_events, community) else {
-        let cached = if dioxus_core::Runtime::try_current().is_some() {
+        let cached = if dioxus::core::Runtime::try_current().is_some() {
             APPROVED_MEMBERS_CACHE
                 .resolve()
                 .peek_entry(&community.a_tag)
@@ -1056,7 +1056,7 @@ pub async fn fetch_approved_members(
         return Ok(cached);
     };
     let members: HashSet<String> = member_list_pubkeys(&event).into_iter().collect();
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         APPROVED_MEMBERS_CACHE
             .resolve()
             .insert_entry(community.a_tag.clone(), members.clone());
@@ -1074,7 +1074,7 @@ pub async fn fetch_declined_members(
         .await
         .map_err(|e| format!("Failed to fetch declined members: {}", e))?;
     let Some(event) = newest_community_list_event(events, community) else {
-        let cached = if dioxus_core::Runtime::try_current().is_some() {
+        let cached = if dioxus::core::Runtime::try_current().is_some() {
             DECLINED_MEMBERS_CACHE
                 .resolve()
                 .peek_entry(&community.a_tag)
@@ -1085,7 +1085,7 @@ pub async fn fetch_declined_members(
         return Ok(cached);
     };
     let members: HashSet<String> = member_list_pubkeys(&event).into_iter().collect();
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         DECLINED_MEMBERS_CACHE
             .resolve()
             .insert_entry(community.a_tag.clone(), members.clone());
@@ -1103,7 +1103,7 @@ pub async fn fetch_banned_members(
         .await
         .map_err(|e| format!("Failed to fetch banned members: {}", e))?;
     let Some(event) = newest_community_list_event(events, community) else {
-        let cached = if dioxus_core::Runtime::try_current().is_some() {
+        let cached = if dioxus::core::Runtime::try_current().is_some() {
             BANNED_MEMBERS_CACHE
                 .resolve()
                 .peek_entry(&community.a_tag)
@@ -1114,7 +1114,7 @@ pub async fn fetch_banned_members(
         return Ok(cached);
     };
     let members: HashSet<String> = member_list_pubkeys(&event).into_iter().collect();
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         BANNED_MEMBERS_CACHE
             .resolve()
             .insert_entry(community.a_tag.clone(), members.clone());
@@ -1132,7 +1132,7 @@ pub async fn fetch_pinned_posts(
         .await
         .map_err(|e| format!("Failed to fetch pinned posts: {}", e))?;
     let Some(event) = newest_community_list_event(events, community) else {
-        let cached = if dioxus_core::Runtime::try_current().is_some() {
+        let cached = if dioxus::core::Runtime::try_current().is_some() {
             PINNED_POSTS_CACHE
                 .resolve()
                 .peek_entry(&community.a_tag)
@@ -1143,7 +1143,7 @@ pub async fn fetch_pinned_posts(
         return Ok(cached);
     };
     let pinned = nip72::parse_pinned_posts(&event);
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         PINNED_POSTS_CACHE
             .resolve()
             .insert_entry(community.a_tag.clone(), pinned.clone());
@@ -1195,7 +1195,7 @@ pub async fn fetch_user_join_requests(
         .into_iter()
         .filter_map(|e| parse_join_request(&e))
         .collect();
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         let store = USER_PENDING_REQUESTS.resolve();
         for request in &requests {
             store.insert_entry(request.community_a_tag.clone(), request.clone());
@@ -1250,7 +1250,7 @@ pub async fn fetch_community_join_requests(
         }
     }
 
-    let has_rt = dioxus_core::Runtime::try_current().is_some();
+    let has_rt = dioxus::core::Runtime::try_current().is_some();
     let approved_set = has_rt
         .then(|| APPROVED_MEMBERS_CACHE.resolve().peek_entry(&community.a_tag))
         .flatten();
@@ -1358,7 +1358,7 @@ pub async fn fetch_community_reports(
             .then_with(|| b.created_at.cmp(&a.created_at))
     });
 
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         COMMUNITY_REPORTS_CACHE
             .resolve()
             .insert_entry(community.a_tag.clone(), reports.clone());

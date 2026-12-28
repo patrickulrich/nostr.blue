@@ -70,7 +70,7 @@ pub fn CardErrorBoundary(children: Element) -> Element {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dioxus_core::{AttributeValue, ElementId, Template};
+    use dioxus::core::{AttributeValue, ElementId, Template};
 
     #[component]
     fn AlwaysErrChild() -> Element {
@@ -107,7 +107,7 @@ mod tests {
     #[derive(Default)]
     struct TextCollector(String);
 
-    impl dioxus_core::WriteMutations for TextCollector {
+    impl dioxus::core::WriteMutations for TextCollector {
         fn append_children(&mut self, _: ElementId, _: usize) {}
         fn assign_node_id(&mut self, _: &'static [u8], _: ElementId) {}
         fn create_placeholder(&mut self, _: ElementId) {}

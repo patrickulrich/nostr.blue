@@ -218,7 +218,7 @@ pub fn clear_lists_state() {
         .write()
         .unwrap_or_else(|e| e.into_inner()) = CompiledHiddenWordIndex::default();
 
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         USER_LISTS_STORE.resolve().clear_entries();
         *SUBSCRIBED_MUTE_SETS.write() = Vec::new();
         *SUBSCRIBED_MUTE_SET_COORDS.write() = Vec::new();
@@ -384,7 +384,7 @@ pub async fn delete_list_event(event: &Event) -> Result<(), String> {
     publish_list_builder(builder, QueueEventType::Bookmark, is_private).await?;
 
     let key = list_store_key(kind_u16, &d_tag);
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         USER_LISTS_STORE.resolve().remove_entry(&key);
         LISTS_VERSION.with_mut(|v| *v = v.wrapping_add(1));
     }
@@ -625,7 +625,7 @@ pub async fn fetch_all_user_lists() -> Result<Vec<ParsedList>, String> {
     let mut parsed = Vec::with_capacity(newest.len());
     for ev in newest.into_values() {
         if let Some(list) = parse_list_event(&ev, can_decrypt).await {
-            if dioxus_core::Runtime::try_current().is_some() {
+            if dioxus::core::Runtime::try_current().is_some() {
                 USER_LISTS_STORE
                     .resolve()
                     .insert_entry(list.key.clone(), list.clone());
@@ -634,7 +634,7 @@ pub async fn fetch_all_user_lists() -> Result<Vec<ParsedList>, String> {
         }
     }
     parsed.sort_compact_by_key(|l| std::cmp::Reverse(l.created_at));
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         LISTS_VERSION.with_mut(|v| *v = v.wrapping_add(1));
     }
 
@@ -645,7 +645,7 @@ pub async fn fetch_all_user_lists() -> Result<Vec<ParsedList>, String> {
 
 /// Snapshot all lists currently cached in `USER_LISTS_STORE`, sorted newest first.
 pub fn snapshot_user_lists() -> Vec<ParsedList> {
-    if dioxus_core::Runtime::try_current().is_none() {
+    if dioxus::core::Runtime::try_current().is_none() {
         return Vec::new();
     }
     let _ver = *LISTS_VERSION.read();
@@ -777,7 +777,7 @@ pub async fn create_list_hybrid(
         let parsed = parse_list_event(&ev, true)
             .await
             .ok_or("Failed to parse published stealth list")?;
-        if dioxus_core::Runtime::try_current().is_some() {
+        if dioxus::core::Runtime::try_current().is_some() {
             USER_LISTS_STORE
                 .resolve()
                 .insert_entry(parsed.key.clone(), parsed.clone());
@@ -847,7 +847,7 @@ pub async fn create_list_hybrid(
     let parsed = parse_list_event(&ev, true)
         .await
         .ok_or("Failed to parse published list")?;
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         USER_LISTS_STORE
             .resolve()
             .insert_entry(parsed.key.clone(), parsed.clone());
@@ -976,7 +976,7 @@ where
             .await
             .ok_or("Failed to parse updated stealth list")?;
         if crate::stores::auth_store::session_current(session_gen)
-            && dioxus_core::Runtime::try_current().is_some()
+            && dioxus::core::Runtime::try_current().is_some()
         {
             USER_LISTS_STORE
                 .resolve()
@@ -1053,7 +1053,7 @@ where
         .await
         .ok_or("Failed to parse updated list")?;
     if crate::stores::auth_store::session_current(session_gen)
-        && dioxus_core::Runtime::try_current().is_some()
+        && dioxus::core::Runtime::try_current().is_some()
     {
         USER_LISTS_STORE
             .resolve()
@@ -1126,7 +1126,7 @@ pub async fn publish_mute_set(
     let ev = publish_queue::enqueue_builder(builder, QueueEventType::Mute).await?;
     let record = parse_mute_set_event(&ev).ok_or("Failed to parse published Mute Set")?;
     if let Some(parsed) = parse_list_event(&ev, true).await
-        && dioxus_core::Runtime::try_current().is_some()
+        && dioxus::core::Runtime::try_current().is_some()
     {
         USER_LISTS_STORE
             .resolve()
@@ -1302,7 +1302,7 @@ pub async fn hydrate_subscribed_mute_sets_by_coords(coords: Vec<String>) -> Resu
     *COMPILED_MUTE_SET_INDEX
         .write()
         .unwrap_or_else(|e| e.into_inner()) = compiled;
-    if dioxus_core::Runtime::try_current().is_some() {
+    if dioxus::core::Runtime::try_current().is_some() {
         *SUBSCRIBED_MUTE_SET_COORDS.write() = coords;
         *SUBSCRIBED_MUTE_SETS.write() = fetched_sets;
         MUTE_SET_INDEX_VERSION.with_mut(|v| *v = v.wrapping_add(1));
