@@ -157,14 +157,19 @@ pub async fn build_private_zap_request(
             .tags(inner_tags);
     let inner_event = sign_inner_event(&signer, inner_builder).await?;
 
-    // Local keys derive the NIP-57 deterministic ephemeral key so the sender can
-    // also decrypt their own sent private zaps later; remote signers use a random
-    // ephemeral key because raw secret keys are unavailable.
+    // Local keys derive the DIP-03 deterministic ephemeral key (hashing
+    // `event.id` for event zaps and `recipient_pubkey` for profile zaps) so
+    // the sender can decrypt their own sent private zaps across clients;
+    // remote signers use a random ephemeral key because raw secret keys are unavailable.
     let (ephemeral_keys, custom_created_at) = match &signer {
         crate::stores::signer::SignerType::Keys(keys) => {
             let now = Timestamp::from_secs(crate::platform::timestamp::now_secs());
-            let enc_sk = nip57_v::create_encryption_key(keys.secret_key(), &recipient_pubkey, now)
-                .map_err(|e| PrivateZapError::Crypto(e.to_string()))?;
+            let target_hex = event_id
+                .map(|eid| eid.to_hex())
+                .unwrap_or_else(|| recipient_pubkey.to_hex());
+            let enc_sk =
+                nip57_v::create_encryption_key_for_target(keys.secret_key(), &target_hex, now)
+                    .map_err(|e| PrivateZapError::Crypto(e.to_string()))?;
             (Keys::new(enc_sk), Some(now))
         }
         _ => (Keys::generate(), None),
@@ -479,6 +484,19 @@ fn first_p_tag_pubkey(event: &Event) -> Option<PublicKey> {
         .and_then(|hex| PublicKey::from_hex(hex).ok())
 }
 
+fn first_e_tag_id(event: &Event) -> Option<EventId> {
+    event.tags.event_ids().next()
+}
+
+fn first_a_tag_value(event: &Event) -> Option<&str> {
+    event
+        .tags
+        .iter()
+        .find(|t| t.kind() == "a")
+        .and_then(|t| t.content())
+        .filter(|s| !s.is_empty())
+}
+
 fn validate_inner_event(
     inner: Event,
     zap_request: &Event,
@@ -494,13 +512,29 @@ fn validate_inner_event(
             "inner event signature invalid".to_string(),
         ));
     }
-    if let Some(outer_p) = first_p_tag_pubkey(zap_request) {
-        let inner_p = first_p_tag_pubkey(&inner);
-        if inner_p != Some(outer_p) {
-            return Err(PrivateZapError::Malformed(
-                "inner kind-9733 recipient p-tag does not match outer zap request".to_string(),
-            ));
-        }
+    let Some(outer_p) = first_p_tag_pubkey(zap_request) else {
+        return Err(PrivateZapError::Malformed(
+            "outer zap request missing recipient p-tag".to_string(),
+        ));
+    };
+    if first_p_tag_pubkey(&inner) != Some(outer_p) {
+        return Err(PrivateZapError::Malformed(
+            "inner kind-9733 recipient p-tag does not match outer zap request".to_string(),
+        ));
+    }
+    let outer_e = first_e_tag_id(zap_request);
+    let inner_e = first_e_tag_id(&inner);
+    if inner_e != outer_e {
+        return Err(PrivateZapError::Malformed(
+            "inner kind-9733 event e-tag does not match outer zap request".to_string(),
+        ));
+    }
+    let outer_a = first_a_tag_value(zap_request);
+    let inner_a = first_a_tag_value(&inner);
+    if (inner_a.is_some() || outer_e.is_none()) && inner_a != outer_a {
+        return Err(PrivateZapError::Malformed(
+            "inner kind-9733 coordinate a-tag does not match outer zap request".to_string(),
+        ));
     }
     let message = {
         let trimmed = inner.content.trim();
@@ -610,11 +644,15 @@ mod tests {
         let alice = Keys::generate(); // real sender
         let bob = Keys::generate(); // recipient
         let ephemeral = Keys::generate();
+        let target_event = EventId::from_byte_array([0u8; 32]);
 
-        let inner = signed_inner(&alice, &bob.public_key(), "secret message");
+        let inner = EventBuilder::new(Kind::ZapPrivateMessage, "secret message")
+            .tags(vec![Tag::public_key(bob.public_key()), Tag::event(target_event)])
+            .finalize(&alice)
+            .unwrap();
         let data = ZapRequestData::new(bob.public_key(), test_relays())
             .amount(21_000)
-            .event_id(EventId::from_byte_array([0u8; 32]));
+            .event_id(target_event);
         let outer = compose_private_zap_request(inner, &ephemeral, data, &[]).unwrap();
 
         // Outer shape: ephemeral signer, anon tag, valid signature.
@@ -822,6 +860,74 @@ mod tests {
         let as_sender = decrypt_with_keys(alice.secret_key(), &priv_req).unwrap();
         assert_eq!(as_sender.sender_pubkey, alice.public_key());
         assert_eq!(as_sender.message.as_deref(), Some("secret note from sender"));
+    }
+
+    #[test]
+    fn event_zap_uses_event_id_derivation_and_supports_legacy_decrypt_fallback() {
+        let alice = Keys::generate();
+        let bob = Keys::generate();
+        let ts = Timestamp::from_secs(1_700_000_000);
+        let note_id = EventId::from_byte_array([0x33; 32]);
+
+        // Spec-compliant event.id derivation
+        let enc_sk = nip57_v::create_encryption_key_for_target(
+            alice.secret_key(),
+            &note_id.to_hex(),
+            ts,
+        )
+        .unwrap();
+        let ephemeral = Keys::new(enc_sk);
+        let inner = EventBuilder::new(Kind::ZapPrivateMessage, "event secret")
+            .tags(vec![Tag::public_key(bob.public_key()), Tag::event(note_id)])
+            .finalize(&alice)
+            .unwrap();
+        let data = ZapRequestData::new(bob.public_key(), test_relays())
+            .amount(21_000)
+            .event_id(note_id);
+        let priv_req =
+            compose_private_zap_request_impl(inner, &ephemeral, data, &[], Some(ts)).unwrap();
+        let as_sender = decrypt_with_keys(alice.secret_key(), &priv_req).unwrap();
+        assert_eq!(as_sender.message.as_deref(), Some("event secret"));
+
+        // Legacy recipient_pubkey derivation on an event zap still decrypts for sender
+        let legacy_sk =
+            nip57_v::create_encryption_key(alice.secret_key(), &bob.public_key(), ts).unwrap();
+        let legacy_eph = Keys::new(legacy_sk);
+        let legacy_inner = EventBuilder::new(Kind::ZapPrivateMessage, "legacy secret")
+            .tags(vec![Tag::public_key(bob.public_key()), Tag::event(note_id)])
+            .finalize(&alice)
+            .unwrap();
+        let legacy_data = ZapRequestData::new(bob.public_key(), test_relays())
+            .amount(21_000)
+            .event_id(note_id);
+        let legacy_req =
+            compose_private_zap_request_impl(legacy_inner, &legacy_eph, legacy_data, &[], Some(ts))
+                .unwrap();
+        let legacy_as_sender = decrypt_with_keys(alice.secret_key(), &legacy_req).unwrap();
+        assert_eq!(legacy_as_sender.message.as_deref(), Some("legacy secret"));
+    }
+
+    #[test]
+    fn replayed_inner_event_on_different_target_is_rejected() {
+        let alice = Keys::generate();
+        let bob = Keys::generate();
+        let ephemeral = Keys::generate();
+        let note_a = EventId::from_byte_array([0xAA; 32]);
+        let note_b = EventId::from_byte_array([0xBB; 32]);
+
+        let inner_for_a = EventBuilder::new(Kind::ZapPrivateMessage, "for note A")
+            .tags(vec![Tag::public_key(bob.public_key()), Tag::event(note_a)])
+            .finalize(&alice)
+            .unwrap();
+        let outer_for_b = ZapRequestData::new(bob.public_key(), test_relays())
+            .amount(21_000)
+            .event_id(note_b);
+        let forged =
+            compose_private_zap_request(inner_for_a, &ephemeral, outer_for_b, &[]).unwrap();
+        assert!(matches!(
+            decrypt_with_keys(bob.secret_key(), &forged),
+            Err(PrivateZapError::Malformed(_))
+        ));
     }
 
     #[test]

@@ -141,7 +141,8 @@ pub use polls::{
 pub use publish_options::{promote_event_to_feed, PublishOptions};
 pub use profile::publish_metadata;
 pub use reactions::{
-    publish_reaction, publish_reaction_for_event_tracked, publish_reaction_tracked,
+    delete_reaction_for_target_tracked, publish_reaction, publish_reaction_for_event_tracked,
+    publish_reaction_tracked, publish_reaction_with_target_tracked,
 };
 pub use relay_publishing::{
     broadcast_presigned_event, publish_vanish_request_scoped, send_presigned_event_confirmed,
@@ -723,8 +724,22 @@ async fn open_shared_database() -> Result<Arc<dyn NostrDatabase>, String> {
         async fn open(vfs: Option<&'static str>) -> Result<NostrSqlite, nostr_database::error::Error>
         {
             match vfs {
-                Some(v) => NostrSqlite::builder().persistent_with_vfs(EVENT_DB_FILENAME, v).build().await,
-                None => NostrSqlite::builder().in_memory().build().await,
+                Some(v) => {
+                    NostrSqlite::builder()
+                        .persistent_with_vfs(EVENT_DB_FILENAME, v)
+                        .process_nip09(false)
+                        .process_nip62(false)
+                        .build()
+                        .await
+                }
+                None => {
+                    NostrSqlite::builder()
+                        .in_memory()
+                        .process_nip09(false)
+                        .process_nip62(false)
+                        .build()
+                        .await
+                }
             }
         }
 
@@ -780,7 +795,9 @@ async fn open_shared_database() -> Result<Arc<dyn NostrDatabase>, String> {
             log::info!("[db-recovery] boot probes passed (read + write + full sweep)");
         }
 
-        Ok(Arc::new(expiration_db::ExpirationFilterDatabase::new(db)))
+        let policy_db = expiration_db::PolicySqliteDatabase::new(db);
+        policy_db.hydrate_from_inner().await;
+        Ok(Arc::new(policy_db))
     }
     #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
     {
@@ -956,11 +973,33 @@ pub fn parse_proxy_config(raw: &str) -> Option<(std::net::SocketAddr, bool)> {
     None
 }
 
+/// Returns `true` when `url` targets a loopback relay (`localhost`, `*.localhost`,
+/// `127.0.0.0/8`, `::1`, or IPv4-mapped `::ffff:127.0.0.0/104`) that must connect
+/// directly instead of being routed through a remote SOCKS5/Tor proxy.
+#[cfg(not(target_arch = "wasm32"))]
+fn is_loopback_relay_url(url: &nostr::types::url::RelayUrl) -> bool {
+    if url.is_localhost() {
+        return true;
+    }
+    match url.host() {
+        Some(url::Host::Domain(d)) => {
+            let lower = d.trim().to_ascii_lowercase();
+            lower == "localhost" || lower.ends_with(".localhost")
+        }
+        Some(url::Host::Ipv4(v4)) => v4.is_loopback(),
+        Some(url::Host::Ipv6(v6)) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+        None => false,
+    }
+}
+
 /// Build the SDK [`nostr_sdk::proxy::Proxy`] for the active mirror state.
 ///
 /// Fails **closed** when `PROXY_URL_MIRROR` holds an unparseable non-empty
 /// specification by pointing at an unroutable closed loopback sentinel port
 /// (`127.0.0.1:0` -> `127.0.0.1:1`) so relays never silently connect direct.
+/// Valid full-proxy specs bypass loopback relays via [`nostr_sdk::proxy::Proxy::custom`].
 #[cfg(not(target_arch = "wasm32"))]
 fn resolve_sdk_proxy() -> Option<nostr_sdk::proxy::Proxy> {
     let mirror = PROXY_URL_MIRROR
@@ -970,7 +1009,13 @@ fn resolve_sdk_proxy() -> Option<nostr_sdk::proxy::Proxy> {
     let raw = mirror.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
     match parse_proxy_config(raw) {
         Some((addr, true)) => Some(nostr_sdk::proxy::Proxy::onion(addr)),
-        Some((addr, false)) => Some(nostr_sdk::proxy::Proxy::all(addr)),
+        Some((addr, false)) => Some(nostr_sdk::proxy::Proxy::custom(move |url| {
+            if is_loopback_relay_url(url) {
+                None
+            } else {
+                Some(addr)
+            }
+        })),
         None => {
             log::error!(
                 "Invalid configured relay proxy '{raw}'; failing closed instead of connecting direct"

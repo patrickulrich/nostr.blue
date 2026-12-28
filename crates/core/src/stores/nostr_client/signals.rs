@@ -148,6 +148,7 @@ pub struct SharedMuteList {
     pub muted_posts: Arc<HashSet<String>>,
     pub blocked_users: Arc<HashSet<String>>,
     pub muted_words: Arc<HashSet<String>>,
+    pub muted_hashtags: Arc<HashSet<String>>,
 }
 
 /// Global reactive mute/block list cache hydrated once per login / invalidation.
@@ -254,6 +255,7 @@ pub fn ensure_mute_list_hydrated() {
                         muted_posts: Arc::new(data.muted_posts),
                         blocked_users: Arc::new(data.blocked_users),
                         muted_words: Arc::new(data.muted_words),
+                        muted_hashtags: Arc::new(data.muted_hashtags),
                     });
                 }
             }

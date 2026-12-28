@@ -1,21 +1,29 @@
-//! Thin NIP-40 event-expiration enforcing wrapper over any `NostrDatabase`.
+//! Policy-enforcing wrapper over any `NostrDatabase` (Web `NostrSqlite`).
 //!
-//! `nostr-sqlite 0.45` declares `event_expiration: false`, meaning events saved
-//! with a future NIP-40 `["expiration", "<ts>"]` tag continue to be returned by
-//! `event_by_id`, `query`, `count`, and `check_id` after their expiration time
-//! passes. Wrapping the Web `NostrSqlite` backend with
-//! [`ExpirationFilterDatabase`] brings Web into full NIP-40 parity with native
-//! `PolicyNdbDatabase`.
+//! `nostr-sqlite 0.45` has three policy gaps on Web:
+//! 1. `event_expiration: false` (NIP-40 expired rows remain queryable).
+//! 2. Out-of-order NIP-09 `kind:5` deletions are dropped (no speculative
+//!    tombstone) and a single mismatched-author `e` tag aborts the remaining
+//!    valid tags in the same deletion event.
+//! 3. NIP-62 `kind:62` vanish permanently bans the pubkey without storing
+//!    `vanished_at`, rejecting valid future events (`created_at > vanished_at`).
+//!
+//! Configuring `NostrSqlite::builder().process_nip09(false).process_nip62(false)`
+//! and wrapping it with [`PolicySqliteDatabase`] (aliased as
+//! [`ExpirationFilterDatabase`]) brings Web into full NIP-09 / NIP-40 / NIP-62
+//! parity with native `PolicyNdbDatabase`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
 
 use lru::LruCache;
-use nostr::event::{Event, EventId};
+use nostr::event::{Event, EventId, Kind};
 use nostr::filter::Filter;
+use nostr::key::PublicKey;
+use nostr::nips::nip01::Coordinate;
 use nostr::types::Timestamp;
 use nostr_database::error::Error as DbError;
 use nostr_database::{
@@ -23,36 +31,209 @@ use nostr_database::{
 };
 
 const NON_EXPIRING_LRU_CAP: usize = 16_384;
+const KIND_REQUEST_TO_VANISH: u16 = 62;
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+const HYDRATE_PAGE_SIZE: usize = 500;
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+const MAX_HYDRATE_PAGES: usize = 20;
+const MAX_DELETED_IDS: usize = 50_000;
+const MAX_DELETED_COORDS: usize = 10_000;
+const MAX_VANISHED_AUTHORS: usize = 10_000;
 
-/// `NostrDatabase` decorator enforcing NIP-40 `event.is_expired_at(now)` on
-/// saves, point reads, ID checks, counts, and bounded queries.
+type CoordKey = (u16, PublicKey, String);
+
+#[derive(Debug, Default)]
+struct SqlitePolicyState {
+    /// Target event ID -> set of authors who issued a `kind:5` deletion referencing it.
+    deleted_ids: HashMap<EventId, HashSet<PublicKey>>,
+    /// Addressable/replaceable coordinate `(kind, author, d)` -> max deletion `created_at`.
+    deleted_coords: HashMap<CoordKey, u64>,
+    /// Global NIP-62 (`ALL_RELAYS`) vanish watermark per author (`created_at` secs).
+    vanished_authors: HashMap<PublicKey, u64>,
+}
+
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+impl SqlitePolicyState {
+    fn record_deletion_event(&mut self, event: &Event) {
+        let deleter = event.pubkey;
+        let del_ts = event.created_at.as_secs();
+        for tag in event.tags.iter() {
+            let slice = tag.as_slice();
+            match slice.first().map(String::as_str) {
+                Some("e") => {
+                    if let Some(id) = slice.get(1).and_then(|s| EventId::from_hex(s).ok())
+                        && (self.deleted_ids.len() < MAX_DELETED_IDS
+                            || self.deleted_ids.contains_key(&id))
+                    {
+                        self.deleted_ids.entry(id).or_default().insert(deleter);
+                    }
+                }
+                Some("a") => {
+                    if let Some(coord) = slice.get(1).and_then(|s| Coordinate::parse(s).ok())
+                        && coord.public_key == deleter
+                    {
+                        let key = (coord.kind.as_u16(), coord.public_key, coord.identifier);
+                        if self.deleted_coords.len() < MAX_DELETED_COORDS
+                            || self.deleted_coords.contains_key(&key)
+                        {
+                            self.deleted_coords
+                                .entry(key)
+                                .and_modify(|ts| *ts = (*ts).max(del_ts))
+                                .or_insert(del_ts);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn record_vanish_event(&mut self, event: &Event) -> bool {
+        let is_global = event.tags.iter().any(|t| {
+            let s = t.as_slice();
+            s.first().map(String::as_str) == Some("relay")
+                && s.get(1)
+                    .is_some_and(|v| v.eq_ignore_ascii_case("ALL_RELAYS"))
+        });
+        if !is_global {
+            return false;
+        }
+        let ts = event.created_at.as_secs();
+        if self.vanished_authors.len() < MAX_VANISHED_AUTHORS
+            || self.vanished_authors.contains_key(&event.pubkey)
+        {
+            self.vanished_authors
+                .entry(event.pubkey)
+                .and_modify(|cur| *cur = (*cur).max(ts))
+                .or_insert(ts);
+        }
+        true
+    }
+
+    fn is_suppressed(&self, event: &Event, now_secs: u64) -> Option<RejectedReason> {
+        if nostrblue_protocol::event::is_event_expired_at(event, now_secs) {
+            return Some(RejectedReason::Expired);
+        }
+        if event.kind.as_u16() != KIND_REQUEST_TO_VANISH
+            && let Some(&vanished_at) = self.vanished_authors.get(&event.pubkey)
+            && event.created_at.as_secs() <= vanished_at
+        {
+            return Some(RejectedReason::Vanished);
+        }
+        if event.kind != Kind::EventDeletion
+            && self
+                .deleted_ids
+                .get(&event.id)
+                .is_some_and(|deleters| deleters.contains(&event.pubkey))
+        {
+            return Some(RejectedReason::Deleted);
+        }
+        if event.kind != Kind::EventDeletion
+            && let Some(coord) = event.coordinate()
+        {
+            let key = (coord.kind.as_u16(), coord.public_key, coord.identifier);
+            if let Some(&deleted_at) = self.deleted_coords.get(&key)
+                && event.created_at.as_secs() <= deleted_at
+            {
+                return Some(RejectedReason::Deleted);
+            }
+        }
+        None
+    }
+
+    fn has_any_tombstone_for_id(&self, id: &EventId) -> bool {
+        self.deleted_ids.contains_key(id)
+    }
+
+    fn clear(&mut self) {
+        self.deleted_ids.clear();
+        self.deleted_coords.clear();
+        self.vanished_authors.clear();
+    }
+}
+
+/// Backward-compatible type alias for [`PolicySqliteDatabase`].
+#[allow(dead_code)]
+pub type ExpirationFilterDatabase<D> = PolicySqliteDatabase<D>;
+
+/// `NostrDatabase` decorator enforcing NIP-09 deletions (out-of-order +
+/// per-tag author validation), NIP-40 inclusive `<=` expiration, and NIP-62
+/// timestamp-bounded vanish on saves, reads, checks, counts, queries, and
+/// negentropy items.
 #[derive(Debug)]
 #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
-pub struct ExpirationFilterDatabase<D: NostrDatabase> {
+pub struct PolicySqliteDatabase<D: NostrDatabase> {
     inner: D,
-    /// Bounded set of event IDs verified to have NO NIP-40 `expiration` tag,
-    /// allowing `check_id()` to return `Saved` without a second DB fetch.
+    policy: RwLock<SqlitePolicyState>,
+    /// Bounded set of event IDs verified to have NO NIP-40 `expiration` tag
+    /// and not currently tombstoned, allowing fast-path `check_id()`.
     non_expiring_ids: Mutex<LruCache<EventId, ()>>,
 }
 
 #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
-impl<D: NostrDatabase> ExpirationFilterDatabase<D> {
+impl<D: NostrDatabase> PolicySqliteDatabase<D> {
     pub fn new(inner: D) -> Self {
         Self {
             inner,
+            policy: RwLock::new(SqlitePolicyState::default()),
             non_expiring_ids: Mutex::new(LruCache::new(
                 NonZeroUsize::new(NON_EXPIRING_LRU_CAP).expect("non-zero LRU cap"),
             )),
         }
     }
 
+    /// Hydrate NIP-09 `kind:5` and NIP-62 `kind:62` tombstones from the inner
+    /// database in bounded `until`-cursor pages on boot.
+    pub async fn hydrate_from_inner(&self) {
+        for kind in [Kind::EventDeletion, Kind::Custom(KIND_REQUEST_TO_VANISH)] {
+            let mut until: Option<Timestamp> = None;
+            for _ in 0..MAX_HYDRATE_PAGES {
+                let mut filter = Filter::new().kind(kind).limit(HYDRATE_PAGE_SIZE);
+                if let Some(u) = until {
+                    filter = filter.until(u);
+                }
+                let Ok(page) = self.inner.query(filter).await else {
+                    break;
+                };
+                if page.is_empty() {
+                    break;
+                }
+                let count = page.len();
+                let mut oldest_ts = u64::MAX;
+                {
+                    let mut st = self.policy.write().unwrap_or_else(|e| e.into_inner());
+                    for ev in &page {
+                        oldest_ts = oldest_ts.min(ev.created_at.as_secs());
+                        if ev.kind == Kind::EventDeletion {
+                            st.record_deletion_event(ev);
+                        } else if ev.kind.as_u16() == KIND_REQUEST_TO_VANISH {
+                            st.record_vanish_event(ev);
+                        }
+                    }
+                }
+                if count < HYDRATE_PAGE_SIZE || oldest_ts == 0 || oldest_ts == u64::MAX {
+                    break;
+                }
+                until = Some(Timestamp::from(oldest_ts.saturating_sub(1)));
+            }
+        }
+    }
+
     #[inline]
-    fn current_timestamp() -> Timestamp {
-        Timestamp::from(crate::platform::timestamp::now_secs())
+    fn now_secs() -> u64 {
+        crate::platform::timestamp::now_secs()
     }
 
     #[inline]
     fn is_cached_non_expiring(&self, event_id: &EventId) -> bool {
+        let has_tombstone = self
+            .policy
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .has_any_tombstone_for_id(event_id);
+        if has_tombstone {
+            return false;
+        }
         self.non_expiring_ids
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -63,11 +244,27 @@ impl<D: NostrDatabase> ExpirationFilterDatabase<D> {
     #[inline]
     fn remember_non_expiring(&self, event: &Event) {
         if event.tags.expiration().is_none() {
-            self.non_expiring_ids
-                .lock()
+            let has_vanish = self
+                .policy
+                .read()
                 .unwrap_or_else(|e| e.into_inner())
-                .put(event.id, ());
+                .vanished_authors
+                .contains_key(&event.pubkey);
+            if !has_vanish {
+                self.non_expiring_ids
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .put(event.id, ());
+            }
         }
+    }
+
+    #[inline]
+    fn invalidate_non_expiring(&self, event_id: &EventId) {
+        self.non_expiring_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop(event_id);
     }
 
     #[inline]
@@ -77,9 +274,67 @@ impl<D: NostrDatabase> ExpirationFilterDatabase<D> {
             .unwrap_or_else(|e| e.into_inner())
             .clear();
     }
+
+    async fn apply_deletion_to_inner(&self, event: &Event) {
+        let deleter = event.pubkey;
+        let del_ts = event.created_at.as_secs();
+        for tag in event.tags.iter() {
+            let slice = tag.as_slice();
+            match slice.first().map(String::as_str) {
+                Some("e") => {
+                    // Per-tag author validation: never abort remaining tags if one target mismatches.
+                    if let Some(target_id) = slice.get(1).and_then(|s| EventId::from_hex(s).ok()) {
+                        self.invalidate_non_expiring(&target_id);
+                        if let Ok(Some(target)) = self.inner.event_by_id(&target_id).await
+                            && target.pubkey == deleter
+                            && target.kind != Kind::EventDeletion
+                        {
+                            let _ = self.inner.delete(Filter::new().id(target_id)).await;
+                        }
+                    }
+                }
+                Some("a") => {
+                    if let Some(coord) = slice.get(1).and_then(|s| Coordinate::parse(s).ok())
+                        && coord.public_key == deleter
+                    {
+                        let mut f = Filter::new()
+                            .author(coord.public_key)
+                            .kind(coord.kind)
+                            .until(Timestamp::from(del_ts));
+                        if !coord.identifier.is_empty() {
+                            f = f.identifier(coord.identifier);
+                        }
+                        if let Ok(existing) = self.inner.query(f).await {
+                            for ev in existing {
+                                if ev.kind != Kind::EventDeletion {
+                                    self.invalidate_non_expiring(&ev.id);
+                                    let _ = self.inner.delete(Filter::new().id(ev.id)).await;
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    async fn apply_vanish_to_inner(&self, event: &Event) {
+        let f = Filter::new()
+            .author(event.pubkey)
+            .until(event.created_at);
+        if let Ok(existing) = self.inner.query(f).await {
+            for ev in existing {
+                if ev.id != event.id && ev.kind.as_u16() != KIND_REQUEST_TO_VANISH {
+                    self.invalidate_non_expiring(&ev.id);
+                    let _ = self.inner.delete(Filter::new().id(ev.id)).await;
+                }
+            }
+        }
+    }
 }
 
-impl<D: NostrDatabase + 'static> NostrDatabase for ExpirationFilterDatabase<D> {
+impl<D: NostrDatabase + 'static> NostrDatabase for PolicySqliteDatabase<D> {
     fn backend(&self) -> &'static str {
         self.inner.backend()
     }
@@ -87,6 +342,7 @@ impl<D: NostrDatabase + 'static> NostrDatabase for ExpirationFilterDatabase<D> {
     fn features(&self) -> Features {
         let mut f = self.inner.features();
         f.event_expiration = true;
+        f.request_to_vanish = true;
         f
     }
 
@@ -95,12 +351,33 @@ impl<D: NostrDatabase + 'static> NostrDatabase for ExpirationFilterDatabase<D> {
         event: &'a Event,
     ) -> Pin<Box<dyn Future<Output = Result<SaveEventStatus, DbError>> + Send + 'a>> {
         Box::pin(async move {
-            let now = Self::current_timestamp();
-            if event.is_expired_at(now) {
-                return Ok(SaveEventStatus::Rejected(RejectedReason::Expired));
+            let now_secs = Self::now_secs();
+            if let Some(reason) = self
+                .policy
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_suppressed(event, now_secs)
+            {
+                return Ok(SaveEventStatus::Rejected(reason));
             }
             let status = self.inner.save_event(event).await?;
             if status.is_success() {
+                if event.kind == Kind::EventDeletion {
+                    self.policy
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .record_deletion_event(event);
+                    self.apply_deletion_to_inner(event).await;
+                } else if event.kind.as_u16() == KIND_REQUEST_TO_VANISH {
+                    let is_global = self
+                        .policy
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .record_vanish_event(event);
+                    if is_global {
+                        self.apply_vanish_to_inner(event).await;
+                    }
+                }
                 self.remember_non_expiring(event);
             }
             Ok(status)
@@ -112,9 +389,6 @@ impl<D: NostrDatabase + 'static> NostrDatabase for ExpirationFilterDatabase<D> {
         event_id: &'a EventId,
     ) -> Pin<Box<dyn Future<Output = Result<DatabaseEventStatus, DbError>> + Send + 'a>> {
         Box::pin(async move {
-            // Check inner ID existence FIRST so cache misses (the hot path for
-            // newly arriving events) pay only one lightweight lookup instead of
-            // attempting a full event deserialization.
             let status = self.inner.check_id(event_id).await?;
             if status != DatabaseEventStatus::Saved {
                 return Ok(status);
@@ -123,7 +397,14 @@ impl<D: NostrDatabase + 'static> NostrDatabase for ExpirationFilterDatabase<D> {
                 return Ok(DatabaseEventStatus::Saved);
             }
             if let Some(event) = self.inner.event_by_id(event_id).await? {
-                if event.is_expired_at(Self::current_timestamp()) {
+                let now_secs = Self::now_secs();
+                if self
+                    .policy
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_suppressed(&event, now_secs)
+                    .is_some()
+                {
                     let _ = self.inner.delete(Filter::new().id(*event_id)).await;
                     return Ok(DatabaseEventStatus::Deleted);
                 }
@@ -142,7 +423,14 @@ impl<D: NostrDatabase + 'static> NostrDatabase for ExpirationFilterDatabase<D> {
             let Some(event) = self.inner.event_by_id(event_id).await? else {
                 return Ok(None);
             };
-            if event.is_expired_at(Self::current_timestamp()) {
+            let now_secs = Self::now_secs();
+            if self
+                .policy
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_suppressed(&event, now_secs)
+                .is_some()
+            {
                 let _ = self.inner.delete(Filter::new().id(*event_id)).await;
                 return Ok(None);
             }
@@ -155,10 +443,13 @@ impl<D: NostrDatabase + 'static> NostrDatabase for ExpirationFilterDatabase<D> {
         &self,
         filter: Filter,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<(EventId, Timestamp)>, DbError>> + Send + '_>> {
-        // `nostr-sqlite 0.45.2` already filters NIP-40 expiration directly inside
-        // `negentropy_items` without full event construction, and the default
-        // `NostrDatabase` impl also enforces expiration.
-        self.inner.negentropy_items(filter)
+        Box::pin(async move {
+            let events = self.query(filter).await?;
+            Ok(events
+                .into_iter()
+                .map(|ev| (ev.id, ev.created_at))
+                .collect())
+        })
     }
 
     fn count(
@@ -173,10 +464,11 @@ impl<D: NostrDatabase + 'static> NostrDatabase for ExpirationFilterDatabase<D> {
         filter: Filter,
     ) -> Pin<Box<dyn Future<Output = Result<BTreeSet<Event>, DbError>> + Send + '_>> {
         Box::pin(async move {
-            let now = Self::current_timestamp();
+            let now_secs = Self::now_secs();
             let Some(limit) = filter.limit else {
                 let mut events = self.inner.query(filter).await?;
-                events.retain(|ev| !ev.is_expired_at(now));
+                let st = self.policy.read().unwrap_or_else(|e| e.into_inner());
+                events.retain(|ev| st.is_suppressed(ev, now_secs).is_none());
                 return Ok(events);
             };
             if limit == 0 {
@@ -194,7 +486,10 @@ impl<D: NostrDatabase + 'static> NostrDatabase for ExpirationFilterDatabase<D> {
                 };
                 let mut events = self.inner.query(inner_filter).await?;
                 let raw_count = events.len();
-                events.retain(|ev| !ev.is_expired_at(now));
+                {
+                    let st = self.policy.read().unwrap_or_else(|e| e.into_inner());
+                    events.retain(|ev| st.is_suppressed(ev, now_secs).is_none());
+                }
                 if events.len() >= limit
                     || round == MAX_ADAPTIVE_ROUNDS
                     || raw_count < fetch_limit
@@ -220,6 +515,7 @@ impl<D: NostrDatabase + 'static> NostrDatabase for ExpirationFilterDatabase<D> {
 
     fn wipe(&self) -> Pin<Box<dyn Future<Output = Result<(), DbError>> + Send + '_>> {
         self.clear_non_expiring_cache();
+        self.policy.write().unwrap_or_else(|e| e.into_inner()).clear();
         self.inner.wipe()
     }
 }
@@ -403,5 +699,76 @@ mod tests {
             db.save_event(&expired2).await.unwrap(),
             SaveEventStatus::Rejected(RejectedReason::Expired)
         );
+    }
+
+    #[tokio::test]
+    async fn enforces_out_of_order_nip09_per_tag_validation_and_nip62_vanished_at_bounds() {
+        let raw = UnfilteredStubDb::default();
+        let alice = Keys::generate();
+        let bob = Keys::generate();
+
+        let alice_note = EventBuilder::new(Kind::TextNote, "alice note")
+            .custom_created_at(Timestamp::from(1_000))
+            .finalize(&alice)
+            .unwrap();
+        let alice_late_note = EventBuilder::new(Kind::TextNote, "alice late note")
+            .custom_created_at(Timestamp::from(1_001))
+            .finalize(&alice)
+            .unwrap();
+        let bob_note = EventBuilder::new(Kind::TextNote, "bob note")
+            .custom_created_at(Timestamp::from(1_000))
+            .finalize(&bob)
+            .unwrap();
+
+        let db = PolicySqliteDatabase::new(raw);
+        db.hydrate_from_inner().await;
+        db.save_event(&alice_note).await.unwrap();
+        db.save_event(&bob_note).await.unwrap();
+
+        // Single kind:5 referencing bob's note (forged/mismatched author), alice's existing note,
+        // and alice_late_note (out-of-order, not yet arrived).
+        let del = EventBuilder::new(Kind::EventDeletion, "")
+            .tags(vec![
+                Tag::event(bob_note.id),
+                Tag::event(alice_note.id),
+                Tag::event(alice_late_note.id),
+            ])
+            .finalize(&alice)
+            .unwrap();
+        assert!(db.save_event(&del).await.unwrap().is_success());
+
+        // Bob's note MUST survive; Alice's existing note MUST be deleted;
+        // Alice's out-of-order late note MUST be rejected on later arrival.
+        assert!(db.event_by_id(&bob_note.id).await.unwrap().is_some());
+        assert!(db.event_by_id(&alice_note.id).await.unwrap().is_none());
+        assert_eq!(
+            db.save_event(&alice_late_note).await.unwrap(),
+            SaveEventStatus::Rejected(RejectedReason::Deleted)
+        );
+
+        // NIP-62 vanish at t=2000 rejects pre-vanish events (<= 2000) but ACCEPTS future events (> 2000).
+        let vanish = EventBuilder::new(Kind::Custom(62), "bye")
+            .custom_created_at(Timestamp::from(2_000))
+            .tag(Tag::custom("relay", ["ALL_RELAYS"]))
+            .finalize(&bob)
+            .unwrap();
+        assert!(db.save_event(&vanish).await.unwrap().is_success());
+        assert!(db.event_by_id(&bob_note.id).await.unwrap().is_none());
+
+        let bob_old = EventBuilder::new(Kind::TextNote, "old")
+            .custom_created_at(Timestamp::from(2_000))
+            .finalize(&bob)
+            .unwrap();
+        assert_eq!(
+            db.save_event(&bob_old).await.unwrap(),
+            SaveEventStatus::Rejected(RejectedReason::Vanished)
+        );
+
+        let bob_future = EventBuilder::new(Kind::TextNote, "returned after vanish")
+            .custom_created_at(Timestamp::from(2_001))
+            .finalize(&bob)
+            .unwrap();
+        assert!(db.save_event(&bob_future).await.unwrap().is_success());
+        assert!(db.event_by_id(&bob_future.id).await.unwrap().is_some());
     }
 }

@@ -218,12 +218,12 @@ pub fn to_human_datetime(timestamp: Timestamp) -> String {
 ///
 /// Uses `.earliest()` for DST-safe local time conversion.
 pub fn calculate_end_time(preset: &str, custom_time: &str) -> Option<Timestamp> {
-    let now = Timestamp::now();
+    let now_secs = crate::platform::timestamp::now_secs();
     match preset {
-        "1hour" => Some(Timestamp::from(now.as_secs() + 3600)),
-        "1day" => Some(Timestamp::from(now.as_secs() + 86400)),
-        "3days" => Some(Timestamp::from(now.as_secs() + 259200)),
-        "1week" => Some(Timestamp::from(now.as_secs() + 604800)),
+        "1hour" => Some(Timestamp::from(now_secs + 3600)),
+        "1day" => Some(Timestamp::from(now_secs + 86400)),
+        "3days" => Some(Timestamp::from(now_secs + 259200)),
+        "1week" => Some(Timestamp::from(now_secs + 604800)),
         "custom" => {
             if custom_time.is_empty() {
                 return None;
@@ -244,7 +244,7 @@ pub fn calculate_end_time(preset: &str, custom_time: &str) -> Option<Timestamp> 
                 None
             }
         }
-        _ => Some(Timestamp::from(now.as_secs() + 86400)),
+        _ => Some(Timestamp::from(now_secs + 86400)),
     }
 }
 

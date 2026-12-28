@@ -408,13 +408,15 @@ mod imp {
         })
     }
 
+    const SPARK_WORKER_RPC_TIMEOUT_MS: u32 = 60_000;
+
     async fn call_worker(req: SparkWorkerRequest) -> SparkResult<SparkWorkerResponse> {
         ensure_worker()?;
         let payload_json = serde_json::to_string(&req)
             .map_err(|e| SparkError::Sdk(format!("serialize Spark worker request: {e}")))?;
 
         let (tx, rx) = oneshot::channel();
-        SPARK_WORKER.with(|cell| -> SparkResult<()> {
+        let req_id: u64 = SPARK_WORKER.with(|cell| -> SparkResult<u64> {
             let mut slot = cell.borrow_mut();
             let st = slot
                 .as_mut()
@@ -434,13 +436,30 @@ mod imp {
                 st.pending.remove(&id);
                 SparkError::Sdk(format!("postMessage to Spark worker failed: {e:?}"))
             })?;
-            Ok(())
+            Ok(id)
         })?;
 
-        let raw_res = rx
-            .await
-            .map_err(|_| SparkError::Sdk("Spark worker dropped response channel".into()))?
-            .map_err(SparkError::Sdk)?;
+        let raw_res = {
+            use futures::future::{select, Either};
+            use std::pin::pin;
+            let recv_fut = pin!(rx);
+            let timeout_fut = pin!(crate::platform::timer::sleep_ms(SPARK_WORKER_RPC_TIMEOUT_MS));
+            match select(recv_fut, timeout_fut).await {
+                Either::Left((res, _)) => res
+                    .map_err(|_| SparkError::Sdk("Spark worker dropped response channel".into()))?
+                    .map_err(SparkError::Sdk)?,
+                Either::Right((_, _)) => {
+                    SPARK_WORKER.with(|cell| {
+                        if let Some(st) = cell.borrow_mut().as_mut() {
+                            st.pending.remove(&req_id);
+                        }
+                    });
+                    return Err(SparkError::Sdk(
+                        "Spark worker RPC timed out after 60s".into(),
+                    ));
+                }
+            }
+        };
 
         serde_json::from_str::<SparkWorkerResponse>(&raw_res)
             .map_err(|e| SparkError::Sdk(format!("parse Spark worker response: {e}")))

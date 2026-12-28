@@ -28,11 +28,39 @@ use nostrblue_protocol::anti_spam::{classify_spam, DuplicateSpamWindow, SpamVerd
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ContentHideReason {
     Deleted,
+    Expired,
     Vanished,
     BlockedAuthor,
     BlockedReposter,
     MutedEvent,
     MutedWord,
+}
+
+/// Check if an event references any muted thread ID via lowercase `e` or
+/// uppercase `E` tags (ignoring pure `"mention"` `e` tags).
+pub fn event_references_muted_thread(event: &Event, muted_posts: &HashSet<String>) -> bool {
+    if muted_posts.is_empty() {
+        return false;
+    }
+    for tag in event.tags.iter() {
+        let slice = tag.as_slice();
+        let Some(kind) = slice.first().map(String::as_str) else {
+            continue;
+        };
+        if kind != "e" && kind != "E" {
+            continue;
+        }
+        if kind == "e" && slice.get(3).map(String::as_str) == Some("mention") {
+            continue;
+        }
+        if let Some(raw_id) = slice.get(1)
+            && crate::stores::nostr_client::is_post_muted_cached(raw_id, muted_posts)
+                .unwrap_or(false)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Outcome of evaluating an event against user policy + NIP-36 sensitivity.
@@ -134,10 +162,45 @@ pub fn evaluate_event_visibility(
     muted_posts: &HashSet<String>,
     muted_words: &HashSet<String>,
 ) -> VisibilityDecision {
-    if event.kind != Kind::EventDeletion
-        && crate::stores::event_cache::is_event_deleted_peek(&event.id, &event.pubkey)
+    let empty_hashtags = HashSet::new();
+    evaluate_event_visibility_with_hashtags(
+        event,
+        reposter_hex,
+        viewer_pubkey_hex,
+        blocked_users,
+        muted_posts,
+        muted_words,
+        &empty_hashtags,
+    )
+}
+
+/// Same as [`evaluate_event_visibility`], additionally checking NIP-51 `t`
+/// muted hashtags separately from plain-text `muted_words`.
+pub fn evaluate_event_visibility_with_hashtags(
+    event: &Event,
+    reposter_hex: Option<&str>,
+    viewer_pubkey_hex: Option<&str>,
+    blocked_users: &HashSet<String>,
+    muted_posts: &HashSet<String>,
+    muted_words: &HashSet<String>,
+    muted_hashtags: &HashSet<String>,
+) -> VisibilityDecision {
+    if nostrblue_protocol::event::is_event_expired_at(event, crate::platform::timestamp::now_secs())
     {
-        return VisibilityDecision::Hidden(ContentHideReason::Deleted);
+        return VisibilityDecision::Hidden(ContentHideReason::Expired);
+    }
+    if event.kind != Kind::EventDeletion {
+        if crate::stores::event_cache::is_event_deleted_peek(&event.id, &event.pubkey) {
+            return VisibilityDecision::Hidden(ContentHideReason::Deleted);
+        }
+        if let Some(coord_key) = crate::stores::event_cache::CoordinateKey::from_event(event)
+            && crate::stores::event_cache::is_coordinate_deleted_peek(
+                &coord_key,
+                event.created_at.as_secs(),
+            )
+        {
+            return VisibilityDecision::Hidden(ContentHideReason::Deleted);
+        }
     }
     if event.kind.as_u16() != 62
         && crate::stores::event_cache::is_author_vanished_peek(
@@ -159,7 +222,9 @@ pub fn evaluate_event_visibility(
         return VisibilityDecision::Hidden(ContentHideReason::BlockedReposter);
     }
     let event_hex = event.id.to_hex();
-    if crate::stores::nostr_client::is_post_muted_cached(&event_hex, muted_posts).unwrap_or(false) {
+    if crate::stores::nostr_client::is_post_muted_cached(&event_hex, muted_posts).unwrap_or(false)
+        || event_references_muted_thread(event, muted_posts)
+    {
         return VisibilityDecision::Hidden(ContentHideReason::MutedEvent);
     }
     let is_self = viewer_pubkey_hex.is_some_and(|me| me.eq_ignore_ascii_case(&author_hex));
@@ -176,6 +241,11 @@ pub fn evaluate_event_visibility(
                 &hashtags,
                 muted_words,
             )
+        {
+            return VisibilityDecision::Hidden(ContentHideReason::MutedWord);
+        }
+        if !muted_hashtags.is_empty()
+            && crate::utils::content_filter::contains_muted_hashtag(&hashtags, muted_hashtags)
         {
             return VisibilityDecision::Hidden(ContentHideReason::MutedWord);
         }
@@ -208,10 +278,24 @@ pub fn use_event_visibility(event: Event) -> dioxus::prelude::Memo<VisibilityDec
     });
 
     use_memo(use_reactive!(|(event,)| {
-        if event.kind != Kind::EventDeletion
-            && crate::stores::event_cache::is_event_deleted_tracked(&event.id, &event.pubkey)
-        {
-            return VisibilityDecision::Hidden(ContentHideReason::Deleted);
+        if nostrblue_protocol::event::is_event_expired_at(
+            &event,
+            crate::platform::timestamp::now_secs(),
+        ) {
+            return VisibilityDecision::Hidden(ContentHideReason::Expired);
+        }
+        if event.kind != Kind::EventDeletion {
+            if crate::stores::event_cache::is_event_deleted_tracked(&event.id, &event.pubkey) {
+                return VisibilityDecision::Hidden(ContentHideReason::Deleted);
+            }
+            if let Some(coord_key) = crate::stores::event_cache::CoordinateKey::from_event(&event)
+                && crate::stores::event_cache::is_coordinate_deleted_tracked(
+                    &coord_key,
+                    event.created_at.as_secs(),
+                )
+            {
+                return VisibilityDecision::Hidden(ContentHideReason::Deleted);
+            }
         }
         if event.kind.as_u16() != 62
             && crate::stores::event_cache::is_author_vanished_tracked(
@@ -234,22 +318,28 @@ pub fn use_event_visibility(event: Event) -> dioxus::prelude::Memo<VisibilityDec
             _ => None,
         };
         let empty = HashSet::new();
-        let (blocked, muted, words): (&HashSet<String>, &HashSet<String>, &HashSet<String>) =
-            match global_cache {
-                Some(entry) => (
-                    entry.blocked_users.as_ref(),
-                    entry.muted_posts.as_ref(),
-                    entry.muted_words.as_ref(),
-                ),
-                None => (&empty, &empty, &empty),
-            };
-        evaluate_event_visibility(
+        let (blocked, muted, words, hashtags): (
+            &HashSet<String>,
+            &HashSet<String>,
+            &HashSet<String>,
+            &HashSet<String>,
+        ) = match global_cache {
+            Some(entry) => (
+                entry.blocked_users.as_ref(),
+                entry.muted_posts.as_ref(),
+                entry.muted_words.as_ref(),
+                entry.muted_hashtags.as_ref(),
+            ),
+            None => (&empty, &empty, &empty, &empty),
+        };
+        evaluate_event_visibility_with_hashtags(
             &event,
             None,
             current_pk.as_deref(),
             blocked,
             muted,
             words,
+            hashtags,
         )
     }))
 }

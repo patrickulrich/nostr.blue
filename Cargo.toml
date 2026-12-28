@@ -223,7 +223,7 @@ web = [
     "spark",
 ]
 native_audio = ["nostrblue-nests-audio?/native"]
-desktop = ["full", "nostrblue-platform/desktop", "nostrblue-services-api/desktop", "nostrblue-weather?/desktop", "nostrblue-core/desktop", "nostrblue-shared-ui/desktop", "nostrblue-faith?/desktop", "nostrblue-ai-chat?/desktop", "nostrblue-shop?/desktop", "nostrblue-knowledge-base/desktop", "nostrblue-audio/desktop", "nostrblue-code?/desktop", "nostrblue-mostro-ui?/desktop", "nostrblue-video-live/desktop", "nostrblue-social-spaces/desktop", "nostrblue-events-places/desktop", "nostrblue-wallets-ui?/desktop", "dioxus/desktop", "native", "native_audio", "cashu_native", "scruple_native", "bch_native", "spark_native"]
+desktop = ["full", "nostrblue-platform/desktop", "nostrblue-services-api/desktop", "nostrblue-weather?/desktop", "nostrblue-core/desktop", "nostrblue-shared-ui/desktop", "nostrblue-faith?/desktop", "nostrblue-ai-chat?/desktop", "nostrblue-shop?/desktop", "nostrblue-knowledge-base/desktop", "nostrblue-audio/desktop", "nostrblue-code?/desktop", "nostrblue-mostro-ui?/desktop", "nostrblue-video-live/desktop", "nostrblue-social-spaces/desktop", "nostrblue-events-places/desktop", "nostrblue-wallets-ui?/desktop", "dioxus/desktop", "dep:webkit2gtk", "native", "native_audio", "cashu_native", "scruple_native", "bch_native", "spark_native"]
 # FOSS / GitHub / Zapstore APK (`com.nostr.blue.foss`): full feature parity
 # (Cashu + Spark + Scruple + BCH + Mostro + direct payments + payment URIs) with ZERO Google Play Services.
 mobile = ["full", "nostrblue-platform/mobile", "nostrblue-services-api/mobile", "nostrblue-weather?/mobile", "nostrblue-core/mobile", "nostrblue-shared-ui/mobile", "nostrblue-faith?/mobile", "nostrblue-ai-chat?/mobile", "nostrblue-shop?/mobile", "nostrblue-knowledge-base/mobile", "nostrblue-audio/mobile", "nostrblue-code?/mobile", "nostrblue-mostro-ui?/mobile", "nostrblue-video-live/mobile", "nostrblue-social-spaces/mobile", "nostrblue-events-places/mobile", "nostrblue-wallets-ui?/mobile", "dioxus/mobile", "native", "mobile_platform", "cashu", "cashu_native", "scruple_native", "bch_native", "spark_native"]
@@ -512,6 +512,11 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg"]
 rqrr = "0.11"
 # In-memory NostrDatabase (SDK fallback for host non-native builds & tests)
 nostr-memory = { version = "0.45.2", optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Direct WebKitGTK bindings (MIT, already in Cargo.lock via wry) for applying
+# WebView network proxy settings so inline media never leaks clearnet IP under SOCKS5/Tor.
+webkit2gtk = { version = "2.0.1", features = ["v2_32"], optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # Web event store + NIP-07 browser signer + sqlite-wasm-rs (WASM-only; cannot

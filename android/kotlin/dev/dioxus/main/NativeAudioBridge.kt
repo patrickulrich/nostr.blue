@@ -429,6 +429,7 @@ object NativeAudioBridge {
                 put("current_time", snapshotCurrentTime)
                 put("duration", snapshotDuration)
                 put("playback_error", lastError.get())
+                lastDspError.get()?.let { put("dsp_error", it) }
                 liveNowPlayingTitle.get()?.let { put("now_playing_title", it) }
                 liveNowPlayingArtist.get()?.let { put("now_playing_artist", it) }
             }.toString()
@@ -514,6 +515,8 @@ object NativeAudioBridge {
         updateCustomSessionLayout(item)
     }
 
+    private val lastDspError = java.util.concurrent.atomic.AtomicReference<String?>(null)
+
     @Suppress("UnstableApiUsage")
     private fun applySpeechDsp(item: NativeQueueItem?) {
         val p = player ?: return
@@ -522,6 +525,7 @@ object NativeAudioBridge {
 
         val wantBoost = voiceBoostEnabled && (item?.contentTypeSpeech == true)
         if (!wantBoost) {
+            lastDspError.set(null)
             try {
                 loudnessEnhancer?.enabled = false
             } catch (_: Exception) {}
@@ -535,8 +539,12 @@ object NativeAudioBridge {
             }
             loudnessEnhancer?.setTargetGain(600)
             loudnessEnhancer?.enabled = true
+            lastDspError.set(null)
         } catch (e: Exception) {
-            Log.w(AUDIO_TAG, "Voice boost LoudnessEnhancer unavailable: ${e.message}")
+            loudnessEnhancer = null
+            val msg = "Voice boost unavailable on this device: ${e.message ?: "LoudnessEnhancer init failed"}"
+            lastDspError.set(msg)
+            Log.e(AUDIO_TAG, "Voice boost LoudnessEnhancer failed on session=$sessionId: ${e.message}")
         }
     }
 

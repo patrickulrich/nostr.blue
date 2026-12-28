@@ -139,6 +139,34 @@ pub enum ContentToken {
     NostrBlueRssPodcastShow(String),
     NostrBlueMap(String),
 }
+/// Build a map of URL -> lowercase MIME type from NIP-92 `imeta` tags so
+/// extensionless media URLs (e.g. Blossom `https://host/<64-hex>`) classify
+/// accurately as images or videos.
+fn extract_imeta_mimes(tags: &[Tag]) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    for tag in tags {
+        if tag.kind() != "imeta" {
+            continue;
+        }
+        let mut url: Option<&str> = None;
+        let mut mime: Option<&str> = None;
+        for entry in tag.as_slice().iter().skip(1) {
+            if let Some((k, v)) = entry.split_once(' ') {
+                let v = v.trim();
+                match k {
+                    "url" if !v.is_empty() => url = Some(v),
+                    "m" if !v.is_empty() => mime = Some(v),
+                    _ => {}
+                }
+            }
+        }
+        if let (Some(u), Some(m)) = (url, mime) {
+            map.insert(u.to_string(), m.to_ascii_lowercase());
+        }
+    }
+    map
+}
+
 /// Parse note content into structured tokens, also appending standalone NIP-18
 /// `q` tag quotes (events or coordinates referenced via `["q", ...]` tags that
 /// are not already linked inline in `content`).
@@ -146,15 +174,17 @@ pub fn parse_content(content: &str, tags: &[Tag]) -> Vec<ContentToken> {
     let mut tokens = Vec::new();
     let mut last_end = 0;
     let mut matches: Vec<(usize, usize, ContentToken)> = Vec::new();
+    let imeta_mimes = extract_imeta_mimes(tags);
     for mat in URL_PATTERN.find_iter(content) {
         let raw_url = mat.as_str();
         let url = clean_url_trailing_punctuation(raw_url).to_string();
         let actual_end = mat.start() + url.len();
-        let token = if is_image_url(&url) {
+        let imeta_mime = imeta_mimes.get(&url).map(String::as_str);
+        let token = if is_image_url(&url) || imeta_mime.is_some_and(|m| m.starts_with("image/")) {
             ContentToken::Image(url)
         } else if let Some(video_id) = extract_youtube_id(&url) {
             ContentToken::YouTube(video_id)
-        } else if is_video_url(&url) {
+        } else if is_video_url(&url) || imeta_mime.is_some_and(|m| m.starts_with("video/")) {
             ContentToken::Video(url)
         } else if let Some(track_id) = extract_wavlake_track_id(&url) {
             ContentToken::WavlakeTrack(track_id)
@@ -258,6 +288,13 @@ pub fn parse_content(content: &str, tags: &[Tag]) -> Vec<ContentToken> {
         }
     }
     for mat in HASHTAG_PATTERN.find_iter(content) {
+        let leading_ok = content[..mat.start()]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric() && c != '&' && c != '_' && c != '#');
+        if !leading_ok {
+            continue;
+        }
         let hashtag = mat.as_str()[1..].to_string();
         matches.push((mat.start(), mat.end(), ContentToken::Hashtag(hashtag)));
     }

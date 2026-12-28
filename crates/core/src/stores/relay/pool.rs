@@ -110,13 +110,12 @@ pub async fn reset_pool_to_defaults(client: &Client) {
         pool.len()
     );
 }
-/// Default relays to connect to
+/// Default relays to connect to (public, free-write, reliable relays)
 pub const DEFAULT_RELAYS: &[&str] = &[
     "wss://relay.damus.io",
     "wss://nos.lol",
-    "wss://relay.snort.social",
-    "wss://nostr.wine",
     "wss://relay.primal.net",
+    "wss://relay.nostr.band",
 ];
 /// Add a custom relay to the pool
 ///

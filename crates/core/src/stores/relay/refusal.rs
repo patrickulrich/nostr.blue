@@ -32,6 +32,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex, RwLock};
 
+use nostr::event::EventId;
 use nostr::types::url::RelayUrl;
 
 /// How long a refusal stamp keeps a relay out of fetch targets.
@@ -126,15 +127,19 @@ fn auth_available() -> bool {
     is_auth_available()
 }
 
-/// Relays with a NIP-42 authentication in flight: relay → mark expiry (ms).
-/// A deadline, not a plain set: a relay that never `OK`s the AUTH event
-/// (the SDK gives up after 10s, an external signer may be dismissed) would
-/// otherwise stay "in flight" forever and suppress every later
-/// `auth-required` stamp for that relay.
-static IN_FLIGHT_AUTH: LazyLock<Mutex<HashMap<RelayUrl, u64>>> =
+#[derive(Clone, Debug)]
+struct InFlightAuth {
+    expires_at_ms: u64,
+    /// Bounded (last 4) NIP-42 AUTH event IDs signed for this relay so unrelated
+    /// event `OK` replies never prematurely clear the in-flight auth guard.
+    auth_event_ids: Vec<EventId>,
+}
+
+/// Relays with a NIP-42 authentication in flight: relay → deadline + signed AUTH event IDs.
+static IN_FLIGHT_AUTH: LazyLock<Mutex<HashMap<RelayUrl, InFlightAuth>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn in_flight_map() -> std::sync::MutexGuard<'static, HashMap<RelayUrl, u64>> {
+fn in_flight_map() -> std::sync::MutexGuard<'static, HashMap<RelayUrl, InFlightAuth>> {
     IN_FLIGHT_AUTH.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -144,19 +149,56 @@ pub fn mark_auth_in_flight(relay_url: &RelayUrl) {
     mark_auth_in_flight_at(relay_url, clock_now_ms());
 }
 
+/// Record a newly signed NIP-42 AUTH event ID for `relay_url` before the SDK
+/// transmits it on the wire, so `RelayMessage::Ok` only clears `IN_FLIGHT_AUTH`
+/// when `event_id` matches an actual AUTH event.
+pub fn record_auth_event_id(relay_url: &RelayUrl, event_id: EventId) {
+    let now_ms = clock_now_ms();
+    let mut map = in_flight_map();
+    let entry = map
+        .entry(relay_url.clone())
+        .or_insert_with(|| InFlightAuth {
+            expires_at_ms: now_ms.saturating_add(AUTH_IN_FLIGHT_TTL_MS),
+            auth_event_ids: Vec::with_capacity(4),
+        });
+    entry.expires_at_ms = now_ms.saturating_add(AUTH_IN_FLIGHT_TTL_MS);
+    if !entry.auth_event_ids.contains(&event_id) {
+        if entry.auth_event_ids.len() >= 4 {
+            entry.auth_event_ids.remove(0);
+        }
+        entry.auth_event_ids.push(event_id);
+    }
+}
+
 /// Testable core: mark the relay in flight until `AUTH_IN_FLIGHT_TTL_MS`
 /// after `now_ms`.
 fn mark_auth_in_flight_at(relay_url: &RelayUrl, now_ms: u64) {
-    in_flight_map().insert(
-        relay_url.clone(),
-        now_ms.saturating_add(AUTH_IN_FLIGHT_TTL_MS),
-    );
+    let mut map = in_flight_map();
+    let entry = map
+        .entry(relay_url.clone())
+        .or_insert_with(|| InFlightAuth {
+            expires_at_ms: now_ms.saturating_add(AUTH_IN_FLIGHT_TTL_MS),
+            auth_event_ids: Vec::new(),
+        });
+    entry.expires_at_ms = now_ms.saturating_add(AUTH_IN_FLIGHT_TTL_MS);
 }
 
-/// R9: the authentication concluded (the relay `OK`'d the AUTH event).
-/// Called by the notification dispatcher on `RelayMessage::Ok` with
-/// `status: true` from that relay. Returns `true` if an AUTH handshake was
-/// actually in flight for `relay_url`.
+/// R9: clear in-flight AUTH ONLY when `event_id` matches a tracked NIP-42 AUTH
+/// event signed for `relay_url`. Prevents unrelated publish `OK`s from
+/// prematurely clearing the race guard while AUTH is still pending.
+pub fn clear_auth_in_flight_for_event(relay_url: &RelayUrl, event_id: EventId) -> bool {
+    let mut map = in_flight_map();
+    let Some(entry) = map.get(relay_url) else {
+        return false;
+    };
+    if entry.auth_event_ids.contains(&event_id) {
+        map.remove(relay_url);
+        return true;
+    }
+    false
+}
+
+/// R9: unconditionally clear any in-flight authentication entry for `relay_url`.
 pub fn clear_auth_in_flight(relay_url: &RelayUrl) -> bool {
     in_flight_map().remove(relay_url).is_some()
 }
@@ -170,7 +212,7 @@ pub fn is_auth_in_flight(relay_url: &RelayUrl) -> bool {
 fn auth_in_flight_at(relay_url: &RelayUrl, now_ms: u64) -> bool {
     in_flight_map()
         .get(relay_url)
-        .is_some_and(|expires_at| now_ms < *expires_at)
+        .is_some_and(|entry| now_ms < entry.expires_at_ms)
 }
 
 /// Drop every refusal stamp and in-flight authentication mark (R9). The
@@ -236,7 +278,6 @@ pub fn record_learned_hint_from_message(relay_url: &RelayUrl, message: &str) {
 }
 
 /// Return any learned max filter limit for `relay_url` if still within TTL.
-#[allow(dead_code)]
 pub fn learned_max_limit(relay_url: &RelayUrl) -> Option<usize> {
     let now_ms = clock_now_ms();
     LEARNED_HINTS
@@ -378,13 +419,19 @@ pub fn mark_refused(relay_url: &RelayUrl, reason: &str) {
 /// attached and the relay's NIP-42 authentication is in flight — the REQ
 /// raced the handshake and the SDK re-sends it after the `AUTH` `OK`.
 fn mark_refused_at(relay_url: &RelayUrl, reason: &str, now_ms: u64) {
-    if is_auth_required_refusal(reason)
-        && !should_stamp_auth_required(auth_available(), auth_in_flight_at(relay_url, now_ms))
-    {
-        log::debug!(
-            "Relay {relay_url} answered auth-required while its NIP-42 authentication is in flight — not stamping a refusal"
-        );
-        return;
+    if is_auth_required_refusal(reason) {
+        if !should_stamp_auth_required(auth_available(), auth_in_flight_at(relay_url, now_ms)) {
+            log::debug!(
+                "Relay {relay_url} answered auth-required while its NIP-42 authentication is in flight — not stamping a refusal"
+            );
+            return;
+        }
+        if crate::stores::relay::auth_coordinator::has_pending_prompt(relay_url) {
+            log::debug!(
+                "Relay {relay_url} answered auth-required while an interactive NIP-42 prompt is pending — deferring refusal stamp"
+            );
+            return;
+        }
     }
     let structural = is_structural_refusal(reason);
     let mut map = REFUSALS.write().unwrap_or_else(|e| e.into_inner());

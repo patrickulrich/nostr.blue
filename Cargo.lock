@@ -6973,6 +6973,7 @@ dependencies = [
  "opaquerr",
  "reqwest",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -7204,6 +7205,7 @@ dependencies = [
  "wasm-bindgen-test",
  "wasm-splitter",
  "web-sys",
+ "webkit2gtk",
  "zeroize",
 ]
 
@@ -7659,6 +7661,7 @@ version = "0.8.24"
 dependencies = [
  "arboard",
  "base64 0.22.1",
+ "chacha20poly1305 0.10.1",
  "chrono",
  "chrono-tz",
  "dioxus",
@@ -7682,6 +7685,7 @@ dependencies = [
  "notify-rust",
  "reqwest",
  "rfd",
+ "scrypt",
  "serde",
  "serde_json",
  "sha2 0.11.0",

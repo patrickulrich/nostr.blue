@@ -73,10 +73,33 @@ impl FeedRules {
 /// require it, and reposts whose embedded original fails to parse — NIP-18
 /// permits empty content; async call sites recover those via
 /// [`crate::feeds::repost_hydration`]).
+/// Whether an unwrapped NIP-18 repost target is a renderable feed card kind
+/// (preventing metadata/lists/zaps/edits/etc. from falling through into raw `NoteCard`).
+fn is_renderable_repost_original(event: &Event) -> bool {
+    match event.kind {
+        Kind::TextNote
+        | Kind::Comment
+        | Kind::LongFormTextNote
+        | Kind::Poll
+        | Kind::VoiceMessage
+        | Kind::VoiceMessageReply => true,
+        Kind::Custom(20) => !crate::utils::stories::is_story_event(event),
+        Kind::Custom(21) | Kind::Custom(34235) | Kind::Custom(9802) => true,
+        Kind::Custom(22) | Kind::Custom(34236) => !crate::utils::stories::is_story_event(event),
+        Kind::Custom(k) if k == crate::utils::nips::zap_poll::KIND_ZAP_POLL => true,
+        _ => false,
+    }
+}
+
 pub fn classify_event(event: &Event, rules: FeedRules) -> Option<FeedItem> {
     if crate::utils::repost::is_repost(event) {
         return match crate::utils::repost::extract_reposted_event(event) {
-            Ok(original) => Some(FeedItem::repost(original, event.pubkey, event.created_at)),
+            Ok(original) => {
+                if !is_renderable_repost_original(&original) {
+                    return None;
+                }
+                Some(FeedItem::repost(original, event.pubkey, event.created_at))
+            }
             Err(e) => {
                 // Debug, not warn: empty-content reposts are spec-legal and
                 // common; the hydration fallback owns recovery, and this
@@ -317,6 +340,14 @@ pub fn classify_event_dynamic(event: &Event, rules: &DynamicFeedRules) -> Option
                 if rules.excluded_authors.contains(&original.pubkey)
                     || event_matches_excluded_keyword(&original, &rules.excluded_keywords)
                     || !event_matches_any_hashtag(&original, &rules.required_hashtags)
+                {
+                    return None;
+                }
+                // Enforce the exact same content-type & renderability gate as
+                // `filter_hydrated_repost_item` so inline kind-16 generic reposts
+                // cannot bypass disabled content toggles or leak non-carded kinds.
+                if original.kind != Kind::TextNote
+                    && classify_non_repost_kind(&original, rules).is_none()
                 {
                     return None;
                 }

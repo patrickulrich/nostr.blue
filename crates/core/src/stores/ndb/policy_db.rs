@@ -45,10 +45,11 @@ static ACTIVE_POLICY_STATE: OnceLock<RwLock<Option<Arc<RwLock<PolicyState>>>>> =
 /// suppression). Used by direct `nostrdb` bridge readers (`ndb/mod.rs`,
 /// `fetching::fetch_events_ndb_first`) so suppressed rows never bypass policy.
 pub fn is_event_suppressed_by_policy(event: &Event) -> bool {
-    let now = Timestamp::now();
-    if event.is_expired_at(now) {
+    let now_secs = crate::platform::timestamp::now_secs();
+    if nostrblue_protocol::event::is_event_expired_at(event, now_secs) {
         return true;
     }
+    let now = Timestamp::from(now_secs);
     let Some(state_arc) = ACTIVE_POLICY_STATE
         .get()
         .and_then(|slot| slot.read().ok().and_then(|g| g.clone()))
@@ -70,7 +71,7 @@ pub fn is_note_data_suppressed_by_policy(
     created_at: u64,
     tags: &[Vec<String>],
 ) -> bool {
-    let now_secs = Timestamp::now().as_secs();
+    let now_secs = crate::platform::timestamp::now_secs();
     // NIP-40 expiration check on raw tags
     for tag in tags {
         if tag.first().map(String::as_str) == Some("expiration")
@@ -402,7 +403,7 @@ impl PolicyState {
     }
 
     fn is_event_suppressed(&self, event: &Event, now: Timestamp) -> Option<RejectedReason> {
-        if event.is_expired_at(now) {
+        if nostrblue_protocol::event::is_event_expired_at(event, now.as_secs()) {
             return Some(RejectedReason::Expired);
         }
         if (self.wiped_in_session && !self.readmitted_after_wipe.contains(&event.id))
@@ -429,7 +430,7 @@ impl PolicyState {
 
     fn is_event_rejected_for_save(&self, event: &Event, now: Timestamp) -> Option<RejectedReason> {
         // Explicit re-saves after `wipe()` are allowed (only NIP-09/40/62 reject saves).
-        if event.is_expired_at(now) {
+        if nostrblue_protocol::event::is_event_expired_at(event, now.as_secs()) {
             return Some(RejectedReason::Expired);
         }
         if self.is_vanished(event) {

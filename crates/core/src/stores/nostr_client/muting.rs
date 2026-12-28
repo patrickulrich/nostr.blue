@@ -43,31 +43,57 @@ async fn fetch_mute_list(fresh: bool) -> std::result::Result<Option<nostr::event
                 other => other,
             })
     };
-    if fresh {
+    let mut all_events = Vec::new();
+    let pool_res = if fresh {
         let client = get_client().ok_or("Client not initialized")?;
         super::fetching::ensure_relays_ready(&client).await;
-        match super::facade::fetch_with_client(
+        super::facade::fetch_with_client(
             &client,
-            super::facade::FetchTarget::Auto(vec![filter]),
+            super::facade::FetchTarget::Auto(vec![filter.clone()]),
             super::facade::FetchProfile::Std,
         )
         .await
-        {
-            Ok(events) => Ok(select_newest(events)),
-            Err(e) => {
-                log::error!("Failed to fetch fresh mute list: {}", e);
-                Err(format!("Failed to fetch fresh mute list: {}", e))
-            }
-        }
+        .map_err(|e| e.to_string())
     } else {
-        match fetch_events_aggregated(filter, Duration::from_secs(10)).await {
-            Ok(events) => Ok(select_newest(events)),
-            Err(e) => {
-                log::error!("Failed to fetch mute list: {}", e);
-                Err(format!("Failed to fetch mute list: {}", e))
-            }
+        fetch_events_aggregated(filter.clone(), Duration::from_secs(10)).await
+    };
+    if let Ok(events) = &pool_res {
+        all_events.extend(events.iter().cloned());
+    }
+    // Also check configured kind-10013 Private Outbox relays so a mute list
+    // written strictly to Private Outbox via `lists_store` is symmetrically
+    // readable here (resolving the 10000 / 10013 split-brain).
+    let outbox = crate::stores::relay::nip65::OUTBOX_RELAYS.peek().clone();
+    let mut outbox_ok = false;
+    if !outbox.is_empty()
+        && let Some(client) = get_client()
+    {
+        let connected: Vec<String> =
+            crate::stores::relay::coverage::ensure_gossip_relays_connected(&client, &outbox)
+                .await
+                .into_iter()
+                .map(|u| u.to_string())
+                .collect();
+        if !connected.is_empty()
+            && let Ok(events) = crate::stores::relay::connection::fetch_events_from_relays(
+                &client,
+                filter,
+                connected,
+                Duration::from_secs(6),
+            )
+            .await
+        {
+            outbox_ok = true;
+            all_events.extend(events);
         }
     }
+    if let Err(e) = pool_res
+        && !outbox_ok
+    {
+        log::error!("Failed to fetch mute list: {}", e);
+        return Err(format!("Failed to fetch mute list: {}", e));
+    }
+    Ok(select_newest(all_events))
 }
 /// Get all muted event IDs (both public and NIP-44/NIP-04 private entries)
 pub async fn get_muted_posts() -> std::result::Result<Vec<String>, String> {
@@ -84,6 +110,9 @@ pub struct MuteListData {
     pub muted_posts: HashSet<String>,
     pub blocked_users: HashSet<String>,
     pub muted_words: HashSet<String>,
+    /// NIP-51 `t` tags (muted hashtags), kept distinct from plain-text `word` tags
+    /// so muting `#topic` does not hide prose containing the plain word `topic`.
+    pub muted_hashtags: HashSet<String>,
 }
 
 /// Fold one mute-list tag into `data`.
@@ -111,7 +140,7 @@ fn absorb_tag(data: &mut MuteListData, tag: &nostr::event::Tag) {
             if let Some(hashtag) = tag.content() {
                 let normalized = hashtag.trim().trim_start_matches('#');
                 if !normalized.is_empty() {
-                    data.muted_words.insert(normalized.to_string());
+                    data.muted_hashtags.insert(normalized.to_string());
                 }
             }
         }

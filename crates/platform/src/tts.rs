@@ -120,6 +120,85 @@ pub fn speak(text: &str) -> Result<(), String> {
     }
 }
 
+/// Speak `text` aloud and await natural completion (or cancellation via [`stop`]).
+///
+/// - On Web, pins the `SpeechSynthesisUtterance` on `window.__nbTtsUtterance` so
+///   Chromium GC never drops `onend`/`onerror` mid-speech.
+/// - On Android, blocks a Tokio blocking worker on `UtteranceProgressListener`.
+pub async fn speak_and_wait(text: &str) -> Result<(), String> {
+    let cleaned = strip_markdown_for_speech(text);
+    if cleaned.is_empty() {
+        return Ok(());
+    }
+    #[cfg(feature = "web")]
+    {
+        let encoded = crate::editor_dom::js_string_literal(&cleaned);
+        let script = format!(
+            r#"
+            return new Promise((resolve) => {{
+                if (!window.speechSynthesis) {{ resolve("unsupported"); return; }}
+                if (typeof window.__nbTtsResolve === "function") {{
+                    try {{ window.__nbTtsResolve("cancelled"); }} catch (_) {{}}
+                }}
+                window.speechSynthesis.cancel();
+                const u = new SpeechSynthesisUtterance({encoded});
+                window.__nbTtsUtterance = u;
+                let done = false;
+                const finish = (status) => {{
+                    if (done) return;
+                    done = true;
+                    if (window.__nbTtsUtterance === u) window.__nbTtsUtterance = null;
+                    if (window.__nbTtsResolve === finish) window.__nbTtsResolve = null;
+                    resolve(status);
+                }};
+                window.__nbTtsResolve = finish;
+                u.onend = () => finish("done");
+                u.onerror = () => finish("error");
+                window.speechSynthesis.speak(u);
+            }});
+            "#
+        );
+        let _ = dioxus::document::eval(&script).await;
+        Ok(())
+    }
+    #[cfg(feature = "mobile_platform")]
+    {
+        tokio::task::spawn_blocking(move || {
+            use crate::android_jni::{jni_err, main_activity_class, read_java_string, with_attached_env};
+            use jni::objects::JValue;
+
+            let res = with_attached_env(|env, context| {
+                let cls = main_activity_class(env, context)?;
+                let j_text = env.new_string(&cleaned).map_err(|e| jni_err(env, e))?;
+                let obj = env
+                    .call_static_method(
+                        cls,
+                        "speakTextAndWait",
+                        "(Landroid/content/Context;Ljava/lang/String;)Ljava/lang/String;",
+                        &[JValue::Object(context), JValue::Object(&j_text)],
+                    )
+                    .map_err(|e| jni_err(env, e))?
+                    .l()
+                    .map_err(|e| jni_err(env, e))?;
+                read_java_string(env, "speakTextAndWait", &obj)
+            })?;
+            if res == "ok" {
+                Ok(())
+            } else if let Some(msg) = res.strip_prefix("error:") {
+                Err(msg.to_string())
+            } else {
+                Err(format!("Unexpected speakTextAndWait response: {res}"))
+            }
+        })
+        .await
+        .map_err(|e| format!("TTS blocking task failed: {e}"))?
+    }
+    #[cfg(feature = "desktop")]
+    {
+        Err("Read aloud is not supported on this platform".to_string())
+    }
+}
+
 /// Immediately stop any active speech output.
 ///
 /// Safe to invoke directly inside Dioxus `use_drop` (no scope-bound `spawn`).
@@ -127,7 +206,7 @@ pub fn stop() {
     #[cfg(feature = "web")]
     {
         let _ = dioxus::document::eval(
-            "if (window.speechSynthesis) { window.speechSynthesis.cancel(); }",
+            "if (window.speechSynthesis) { window.speechSynthesis.cancel(); } if (typeof window.__nbTtsResolve === 'function') { try { window.__nbTtsResolve('stopped'); } catch (_) {} }",
         );
     }
     #[cfg(feature = "mobile_platform")]

@@ -374,7 +374,8 @@ pub fn use_new_feed_items_for_list<T: 'static, K: Eq + Hash + 'static>(
                 spawn(async move {
                     let target = match filter {
                         LiveSubscriptionFilter::Global(base) => {
-                            let sub_filter = base.since(Timestamp::from(stamp)).limit(0);
+                            let overlap_since = Timestamp::from(stamp.saturating_sub(60));
+                            let sub_filter = base.since(overlap_since);
                             subscription_manager::SubTarget::Auto(sub_filter)
                         }
                         LiveSubscriptionFilter::Following { base, authors } => {

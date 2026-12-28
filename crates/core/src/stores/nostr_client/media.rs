@@ -253,6 +253,34 @@ pub async fn publish_nip22_comment_tracked(
     let mut builder = nostr::nips::nip22::CommentBuilder::new(trimmed.clone(), comment_to)
         .root(root_event)
         .into_event_builder();
+    // NIP-22 requires both `A` and `E` for addressable roots (and both `a` and `e`
+    // for addressable parents); `nostr 0.45` `CommentTarget::Coordinate` omits `E`/`e`.
+    if root_event.coordinate().is_some()
+        && !builder.tags.iter().any(|t| t.kind() == "E")
+    {
+        let root_hint = crate::stores::relay::hint_index::hints_for_event(&root_event.id)
+            .into_iter()
+            .find_map(|u| nostr::types::url::RelayUrl::parse(&u).ok());
+        builder = builder.tag(nostr::event::Tag::from(nostr::nips::nip22::Nip22Tag::Event {
+            id: root_event.id,
+            relay_hint: root_hint,
+            public_key: Some(root_event.pubkey),
+            uppercase: true,
+        }));
+    }
+    if comment_to.coordinate().is_some()
+        && !builder.tags.iter().any(|t| t.kind() == "e")
+    {
+        let parent_hint = crate::stores::relay::hint_index::hints_for_event(&comment_to.id)
+            .into_iter()
+            .find_map(|u| nostr::types::url::RelayUrl::parse(&u).ok());
+        builder = builder.tag(nostr::event::Tag::from(nostr::nips::nip22::Nip22Tag::Event {
+            id: comment_to.id,
+            relay_hint: parent_hint,
+            public_key: Some(comment_to.pubkey),
+            uppercase: false,
+        }));
+    }
     let enrichment = super::publish_options::extract_text_enrichment_tags(&trimmed);
     if !enrichment.is_empty() {
         builder = builder.tags(enrichment);

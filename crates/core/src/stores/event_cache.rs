@@ -235,9 +235,9 @@ pub fn ingest_event(event: &Event) {
         return;
     }
 
-    // NIP-40: never admit expired events into the reactive cache.
-    let now = nostr::types::Timestamp::from(crate::platform::timestamp::now_secs());
-    if event.is_expired_at(now) {
+    // NIP-40: never admit expired events into the reactive cache (inclusive `exp <= now`).
+    if nostrblue_protocol::event::is_event_expired_at(event, crate::platform::timestamp::now_secs())
+    {
         return;
     }
 

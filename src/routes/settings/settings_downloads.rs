@@ -428,6 +428,7 @@ fn SettingSlider(
             div { class: "text-xs text-muted-foreground mt-0.5", "{description}" }
             input {
                 r#type: "range",
+                aria_label: "{label}",
                 class: "w-full mt-3 accent-primary",
                 min: "{min}",
                 max: "{max}",

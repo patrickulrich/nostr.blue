@@ -1017,6 +1017,7 @@ const NOT_CLEARED_AT_LOGOUT: &[(&str, &str)] = &[
     ("crates/core/src/stores/ui/emoji_store.rs", "RECENT_EMOJIS"),
     ("crates/core/src/stores/ui/i18n.rs", "ACTIVE_LOCALE"),
     ("crates/core/src/stores/ui/i18n.rs", "LOCALE_OVERRIDE"),
+    ("crates/core/src/stores/ui/i18n.rs", "LOCALE_CATALOG_VERSION"),
     ("crates/core/src/stores/ui/notices.rs", "USER_NOTICES"),
     ("crates/core/src/stores/ui/online_status.rs", "ONLINE_STATUS"),
     ("stores/ui/scroll_restore.rs", "HOME_SCROLL_ANCHOR"),

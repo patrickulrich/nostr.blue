@@ -461,7 +461,7 @@ pub async fn pay_payment_request(
                     )]
                     let result = client
                         .send_event(&gift_wrap)
-                        .to(nprofile.relays.clone())
+                        .broadcast()
                         .await
                         .map_err(|e| format!("Failed to send gift wrap: {}", e))?;
                     log::info!(

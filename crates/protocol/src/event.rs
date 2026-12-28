@@ -28,33 +28,89 @@ pub fn tag_is_reply(tag: &Tag) -> bool {
     Nip10Tag::try_from(tag).map(|t| t.is_reply()).unwrap_or(false)
 }
 
+/// Check NIP-40 expiration using inclusive `exp <= now_secs` comparison
+/// (working around `nostr` 0.45's strict `<` comparison).
+pub fn is_event_expired_at(event: &Event, now_secs: u64) -> bool {
+    event.tags.iter().any(|tag| {
+        tag.kind() == "expiration"
+            && tag
+                .content()
+                .and_then(|s| s.parse::<u64>().ok())
+                .is_some_and(|exp| exp <= now_secs)
+    })
+}
+
 /// Check if an event is a thread reply:
 /// - Any event carrying explicit NIP-10 `root` or `reply` markers on an `e` tag.
-/// - Any kind-1 text note with a legacy positional (unmarked, non-mention) `e` tag.
-/// - Any kind-1111 NIP-22 comment with a lowercase (non-mention) `e` parent tag
-///   (top-level topic posts use `I`/`i` hashtag tags and have no `e` tag).
+/// - Any kind-1 text note with a legacy positional (unmarked, non-mention,
+///   non-fork, non-quoted) `e` tag.
+/// - Any kind-1111 NIP-22 comment with a lowercase (non-mention, non-fork) `e`
+///   parent tag whose ID differs from any uppercase `E` root tag on the same
+///   event (top-level comments on an event have `E == e`; top-level topic posts
+///   use `I`/`i` hashtag tags and have no `e` tag).
 ///
-/// Pure mention `e` tags (`["e", id, relay, "mention"]`) are never treated as replies.
+/// Pure mention (`"mention"`), `"fork"`, and `q`-quoted `e` tags are never
+/// treated as replies.
 pub fn is_thread_reply(event: &Event) -> bool {
-    let has_valid_non_mention_e = |tag: &Tag| -> bool {
+    let mut quoted_ids: std::collections::HashSet<nostr::event::EventId> =
+        std::collections::HashSet::new();
+    let mut upper_e_ids: std::collections::HashSet<nostr::event::EventId> =
+        std::collections::HashSet::new();
+
+    for tag in event.tags.iter() {
+        match tag.kind() {
+            "q" => {
+                if let Some(id) = tag
+                    .as_slice()
+                    .get(1)
+                    .and_then(|s| nostr::event::EventId::from_hex(s).ok())
+                {
+                    quoted_ids.insert(id);
+                }
+            }
+            "E" if event.kind == Kind::Comment => {
+                if let Some(id) = tag
+                    .as_slice()
+                    .get(1)
+                    .and_then(|s| nostr::event::EventId::from_hex(s).ok())
+                {
+                    upper_e_ids.insert(id);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let has_valid_reply_e = |tag: &Tag| -> bool {
         if tag.kind() != "e" {
             return false;
         }
         let slice = tag.as_slice();
-        if slice.get(3).map(String::as_str) == Some("mention") {
+        if matches!(slice.get(3).map(String::as_str), Some("mention" | "fork")) {
             return false;
         }
-        slice
+        let Some(id) = slice
             .get(1)
             .and_then(|id| nostr::event::EventId::from_hex(id).ok())
-            .is_some()
+        else {
+            return false;
+        };
+        // Unmarked `e` tag duplicating a `q` quote citation is not a thread reply.
+        if slice.get(3).is_none_or(|m| m.is_empty()) && quoted_ids.contains(&id) {
+            return false;
+        }
+        // Top-level NIP-22 comment on an event carries `E == e` for the root item.
+        if event.kind == Kind::Comment && upper_e_ids.contains(&id) {
+            return false;
+        }
+        true
     };
 
     for tag in event.tags.iter() {
         if tag_is_root(tag) || tag_is_reply(tag) {
             return true;
         }
-        if matches!(event.kind, Kind::TextNote | Kind::Comment) && has_valid_non_mention_e(tag) {
+        if matches!(event.kind, Kind::TextNote | Kind::Comment) && has_valid_reply_e(tag) {
             return true;
         }
     }
@@ -286,5 +342,42 @@ mod tests {
             .finalize(&keys)
             .unwrap();
         assert!(is_thread_reply(&topic_reply));
+
+        // NIP-22 top-level comment on an event (`E == e`) is NOT a reply
+        let top_comment = EventBuilder::new(Kind::Comment, "top comment")
+            .tags(vec![
+                Tag::parse(["E", &target_hex, "", &keys.public_key().to_hex()]).unwrap(),
+                Tag::parse(["K", "20"]).unwrap(),
+                Tag::parse(["e", &target_hex, "", &keys.public_key().to_hex()]).unwrap(),
+                Tag::parse(["k", "20"]).unwrap(),
+            ])
+            .finalize(&keys)
+            .unwrap();
+        assert!(!is_thread_reply(&top_comment));
+
+        // `"fork"` marker and `q`-quoted unmarked `e` tags are NOT thread replies
+        let fork_note = EventBuilder::new(Kind::TextNote, "fork")
+            .tag(Tag::parse(["e", &target_hex, "", "fork"]).unwrap())
+            .finalize(&keys)
+            .unwrap();
+        assert!(!is_thread_reply(&fork_note));
+
+        let quote_note = EventBuilder::new(Kind::TextNote, "quote")
+            .tags(vec![
+                Tag::parse(["q", &target_hex]).unwrap(),
+                Tag::parse(["e", &target_hex]).unwrap(),
+            ])
+            .finalize(&keys)
+            .unwrap();
+        assert!(!is_thread_reply(&quote_note));
+
+        // Inclusive NIP-40 expiration (`exp <= now`)
+        let exp_note = EventBuilder::new(Kind::TextNote, "expiring")
+            .tag(Tag::parse(["expiration", "1000"]).unwrap())
+            .finalize(&keys)
+            .unwrap();
+        assert!(!is_event_expired_at(&exp_note, 999));
+        assert!(is_event_expired_at(&exp_note, 1000));
+        assert!(is_event_expired_at(&exp_note, 1001));
     }
 }

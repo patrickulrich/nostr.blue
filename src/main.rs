@@ -43,7 +43,42 @@ fn main() {
     log::info!("Starting nostr.blue Rust client");
     #[cfg(feature = "desktop")]
     {
+        if std::env::args().any(|arg| arg == "--keyring-self-test") {
+            match crate::platform::secure_storage::desktop_keyring_self_test() {
+                Ok(msg) => {
+                    println!("{msg}");
+                    std::process::exit(0);
+                }
+                Err(err) => {
+                    eprintln!("Keyring self-test failed: {err}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        // Single-instance `nostr://` URI handoff via `$XDG_RUNTIME_DIR/nostrblue.sock`.
+        if let Some(uri) = crate::platform::desktop_linux::extract_nostr_uri_from_args() {
+            if crate::platform::desktop_linux::try_forward_nostr_uri_to_running_instance(&uri) {
+                std::process::exit(0);
+            }
+            crate::platform::desktop_commands::send_desktop_command(
+                crate::platform::desktop_commands::DesktopCommand::OpenNostrUri(uri),
+            );
+        }
+        crate::platform::desktop_linux::start_single_instance_listener();
+
+        let mut window_builder = dioxus::desktop::WindowBuilder::new().with_title("nostr.blue");
+        if let Some(geom) = crate::platform::desktop_linux::load_window_geometry() {
+            window_builder = window_builder
+                .with_inner_size(dioxus::desktop::LogicalSize::new(geom.width, geom.height))
+                .with_maximized(geom.maximized);
+            if let (Some(x), Some(y)) = (geom.x, geom.y) {
+                window_builder =
+                    window_builder.with_position(dioxus::desktop::tao::dpi::PhysicalPosition::new(x, y));
+            }
+        }
+
         let cfg = dioxus::desktop::Config::default()
+            .with_window(window_builder)
             .with_navigation_handler(|url| {
                 // Dioxus's built-in handler already intercepts `dioxus://`, `http://`,
                 // `https://`, and `mailto:` before invoking this fallback. Restrict

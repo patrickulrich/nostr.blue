@@ -42,6 +42,20 @@ pub fn RelayDisplayName(url: String) -> Element {
                     "Paid"
                 }
             }
+            if info.as_ref().is_some_and(|i| i.auth_required) {
+                span {
+                    class: "px-1.5 py-0.5 shrink-0 bg-blue-500/15 text-blue-700 dark:text-blue-300 border border-blue-500/30 rounded text-[10px] font-semibold uppercase",
+                    title: "This relay requires NIP-42 authentication (NIP-11 auth_required)",
+                    "Auth"
+                }
+            }
+            if info.as_ref().is_some_and(|i| i.restricted_writes) {
+                span {
+                    class: "px-1.5 py-0.5 shrink-0 bg-muted text-muted-foreground border border-border rounded text-[10px] font-semibold uppercase",
+                    title: "This relay restricts writes (NIP-11 restricted_writes)",
+                    "Restricted"
+                }
+            }
         }
     }
 }

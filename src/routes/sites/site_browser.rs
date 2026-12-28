@@ -534,7 +534,7 @@ pub fn SiteBrowser(address: String) -> Element {
                                     id: "{frame_dom_id}",
                                     srcdoc: "{html}",
                                     title: "{title}",
-                                    "sandbox": "{sandbox_attr}",
+                                    "sandbox": "allow-scripts allow-forms allow-pointer-lock",
                                     allow: "fullscreen; clipboard-write",
                                     referrerpolicy: "no-referrer",
                                     class: "w-full h-full border-0 bg-white",

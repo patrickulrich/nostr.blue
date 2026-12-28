@@ -176,6 +176,7 @@ pub(super) fn prompt_for_password(ncryptsec: String) {
         ncryptsec: Some(ncryptsec),
         expected_pubkey: None,
         pending_switch_label: None,
+        is_account_switch: false,
         error: None,
         loading: false,
     };
@@ -243,6 +244,7 @@ pub async fn restore_session_async() {
                         ncryptsec: None,
                         expected_pubkey: None,
                         pending_switch_label: None,
+                        is_account_switch: false,
                         error: Some(
                             "Your key needs to be encrypted for security. Please set a password."
                                 .to_string(),
@@ -535,25 +537,66 @@ pub async fn restore_with_password(password: &str) -> Result<(), String> {
     if let Some(ncryptsec) = prompt_state.ncryptsec {
         match crate::utils::nip49::decrypt_ncryptsec(&ncryptsec, password) {
             Ok(keys) => {
-                if let Some(ref expected) = prompt_state.expected_pubkey {
-                    let decrypted_hex = keys.public_key().to_hex();
-                    if !decrypted_hex.eq_ignore_ascii_case(expected) {
-                        return fail(format!(
-                            "Decrypted key ({}) does not match selected account ({})",
-                            crate::utils::format::truncate_pubkey(&decrypted_hex),
-                            crate::utils::format::truncate_pubkey(expected),
-                        ));
+                let decrypted_hex = keys.public_key().to_hex();
+                if let Some(ref expected) = prompt_state.expected_pubkey
+                    && !decrypted_hex.eq_ignore_ascii_case(expected)
+                {
+                    return fail(format!(
+                        "Decrypted key ({}) does not match selected account ({})",
+                        crate::utils::format::truncate_pubkey(&decrypted_hex),
+                        crate::utils::format::truncate_pubkey(expected),
+                    ));
+                }
+                if prompt_state.is_account_switch {
+                    // Detach the logout -> storage-write -> login transition into
+                    // `spawn_forever_catch_unwind` so that `logout()` resetting
+                    // `PASSWORD_PROMPT` and unmounting `PasswordModalInner` never
+                    // cancels the in-flight account switch task.
+                    let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+                    let ncryptsec_owned = ncryptsec.clone();
+                    let label_owned = pending_label.clone();
+                    crate::platform::spawn::spawn_forever_catch_unwind(
+                        "private_key_account_switch",
+                        async move {
+                            let res = async {
+                                logout().await?;
+                                let switch_gen = session_generation();
+                                crate::platform::storage::set(
+                                    STORAGE_KEY_NCRYPTSEC,
+                                    &ncryptsec_owned,
+                                )?;
+                                crate::platform::storage::set(STORAGE_KEY_NPUB, &decrypted_hex)?;
+                                crate::platform::storage::set(STORAGE_KEY_METHOD, "private_key")?;
+                                if !session_current(switch_gen) {
+                                    return Err("Session changed during account switch".to_string());
+                                }
+                                login_with_keys_internal(keys).await?;
+                                *PASSWORD_PROMPT.write() = PasswordPromptState::default();
+                                if let Some(label) = label_owned {
+                                    notices::push_notice(UserNotice::AccountSwitched { label });
+                                }
+                                Ok(())
+                            }
+                            .await;
+                            let _ = tx.send(res);
+                        },
+                    );
+                    match rx.await {
+                        Ok(Ok(())) => Ok(()),
+                        Ok(Err(e)) => fail(e),
+                        Err(_) => fail("Account switch interrupted".to_string()),
                     }
+                } else {
+                    let _ = crate::platform::storage::set(STORAGE_KEY_NPUB, &decrypted_hex);
+                    if let Err(e) = login_with_keys_internal(keys).await {
+                        return fail(e);
+                    }
+                    *PASSWORD_PROMPT.write() = PasswordPromptState::default();
+                    if let Some(label) = pending_label {
+                        notices::push_notice(UserNotice::AccountSwitched { label });
+                    }
+                    Ok(())
                 }
-                let _ = crate::platform::storage::set(STORAGE_KEY_NPUB, &keys.public_key().to_hex());
-                if let Err(e) = login_with_keys_internal(keys).await {
-                    return fail(e);
-                }
-                *PASSWORD_PROMPT.write() = PasswordPromptState::default();
-                if let Some(label) = pending_label {
-                    notices::push_notice(UserNotice::AccountSwitched { label });
-                }
-                Ok(())
             }
             Err(e) => fail(e.to_string()),
         }
@@ -593,18 +636,22 @@ pub async fn restore_with_password(password: &str) -> Result<(), String> {
         fail("No stored key found".to_string())
     }
 }
-/// Cancel password prompt and perform full session teardown (`D5`).
+/// Cancel password prompt. Performs full session teardown on cold-boot unlock
+/// (`D5`), but leaves the currently signed-in account untouched when canceling
+/// an in-progress account switch.
 pub fn cancel_password_prompt() {
+    let was_account_switch = PASSWORD_PROMPT.peek().is_account_switch;
     *PASSWORD_PROMPT.write() = PasswordPromptState::default();
-    teardown_cancelled_session();
+    if !was_account_switch {
+        teardown_cancelled_session();
+    }
 }
 
 /// Switch the active session to a previously saved account from [`account_roster`].
 ///
-/// Pre-validates target credentials, platform availability, and NIP-07 pubkey
-/// match BEFORE calling `logout()` so a failed switch never strands the user
-/// signed out (`D11`). Emits `UserNotice::AccountSwitched` only once the
-/// session is actually active (deferred until password unlock for `PrivateKey`).
+/// Pre-validates target credentials, platform availability, NIP-07/NIP-46/NIP-55
+/// pubkey match, and NIP-49 password unlock BEFORE calling `logout()` so a failed
+/// or canceled switch never strands the user signed out (`D11`).
 pub async fn switch_to_account(target_pubkey_hex: &str) -> Result<(), String> {
     use crate::stores::account_roster::{self, RosterLoginMethod};
     use crate::stores::ui::notices::{self, UserNotice};
@@ -631,17 +678,19 @@ pub async fn switch_to_account(target_pubkey_hex: &str) -> Result<(), String> {
         .or_else(|| account.display_name.clone())
         .unwrap_or_else(|| crate::utils::format::format_npub_short(&account.pubkey_hex));
 
-    // Pre-validate credentials & platform support BEFORE calling `logout()` (`D11`).
+    let pre_gen = session_generation();
+
+    // Pre-validate credentials, remote connections, and pubkey matches BEFORE
+    // calling `logout()` so failures leave the active account untouched (`D11`).
     enum PrevalidatedTarget {
         ReadOnly,
         #[cfg(target_family = "wasm")]
         BrowserExtension,
         RemoteSigner {
-            uri: String,
-            app_keys: Option<crate::utils::zeroize_string::ZeroizeString>,
-        },
-        PrivateKey {
-            ncryptsec: String,
+            clean_bunker_uri: String,
+            app_keys: crate::utils::zeroize_string::ZeroizeString,
+            nostr_connect: Box<nostr_connect::client::NostrConnect>,
+            public_key: PublicKey,
         },
         #[cfg(feature = "mobile_platform")]
         AndroidSigner {
@@ -678,17 +727,74 @@ pub async fn switch_to_account(target_pubkey_hex: &str) -> Result<(), String> {
             }
         }
         RosterLoginMethod::RemoteSigner => {
-            let uri = account
+            let uri_str = account
                 .bunker_uri
                 .clone()
                 .ok_or_else(|| "Saved bunker URI missing; please reconnect".to_string())?;
-            nostr::nips::nip46::NostrConnectUri::parse(&uri)
+            let parsed_uri = nostr::nips::nip46::NostrConnectUri::parse(&uri_str)
                 .map_err(|e| format!("Saved bunker URI is invalid: {e}"))?;
-            let app_keys = crate::platform::secure_storage::get_secret(
+            let saved_app_keys = crate::platform::secure_storage::get_secret(
                 &account_roster::account_app_keys_key(&account.pubkey_hex),
             )
             .map(crate::utils::zeroize_string::ZeroizeString);
-            PrevalidatedTarget::RemoteSigner { uri, app_keys }
+
+            let connect_res: Result<(nostr_connect::client::NostrConnect, PublicKey, String, crate::utils::zeroize_string::ZeroizeString), String> =
+                if let Some(app_keys) = saved_app_keys {
+                    let (nc, remote_pk) = restore_nostr_connect(&uri_str, &app_keys).await?;
+                    let clean_uri = nc
+                        .bunker_uri()
+                        .await
+                        .map(|u| u.to_string())
+                        .unwrap_or_else(|_| uri_str.clone());
+                    Ok((nc, remote_pk, clean_uri, app_keys))
+                } else {
+                    use nostr::key::AsyncGetPublicKey;
+                    let fresh_keys = Keys::generate();
+                    let nc = build_nostr_connect(
+                        parsed_uri,
+                        fresh_keys,
+                        std::time::Duration::from_secs(120),
+                    )
+                    .map_err(|e| format!("Failed to connect remote signer: {e}"))?;
+                    let remote_pk = nc
+                        .get_public_key_async()
+                        .await
+                        .map_err(|e| format!("Remote signer not responding: {e}"))?;
+                    let clean_uri = nc
+                        .bunker_uri()
+                        .await
+                        .map(|u| u.to_string())
+                        .unwrap_or_else(|_| uri_str.clone());
+                    let app_keys_bech32 = crate::utils::zeroize_string::ZeroizeString(
+                        nc.local_keys()
+                            .secret_key()
+                            .to_bech32()
+                            .map_err(|e| format!("Failed to encode NIP-46 app keys: {e}"))?,
+                    );
+                    Ok((nc, remote_pk, clean_uri, app_keys_bech32))
+                };
+
+            let (nostr_connect, public_key, clean_bunker_uri, app_keys) = match connect_res {
+                Ok(v) => v,
+                Err(e) => {
+                    clear_nip46_auth_url();
+                    return Err(e);
+                }
+            };
+            if !session_current(pre_gen) {
+                clear_nip46_auth_url();
+                return Err("Session changed during remote signer switch".to_string());
+            }
+            if !public_key.to_hex().eq_ignore_ascii_case(&account.pubkey_hex) {
+                clear_nip46_auth_url();
+                return Err("Remote signer returned a different account pubkey".to_string());
+            }
+            PrevalidatedTarget::RemoteSigner {
+                clean_bunker_uri,
+                app_keys,
+                nostr_connect: Box::new(nostr_connect),
+                public_key,
+            }
         }
         RosterLoginMethod::PrivateKey => {
             let ncryptsec = crate::platform::secure_storage::get_secret(
@@ -703,11 +809,43 @@ pub async fn switch_to_account(target_pubkey_hex: &str) -> Result<(), String> {
                         .to_string(),
                 );
             }
-            PrevalidatedTarget::PrivateKey { ncryptsec }
+            // Leave the current account signed in while prompting for the target
+            // account's NIP-49 password; `restore_with_password` will atomically
+            // tear down Account A and activate Account B once decryption succeeds.
+            *PASSWORD_PROMPT.write() = PasswordPromptState {
+                required: true,
+                ncryptsec: Some(ncryptsec),
+                expected_pubkey: Some(account.pubkey_hex.clone()),
+                pending_switch_label: Some(label),
+                is_account_switch: true,
+                error: None,
+                loading: false,
+            };
+            return Ok(());
         }
         RosterLoginMethod::AndroidSigner => {
             #[cfg(feature = "mobile_platform")]
             {
+                if !crate::platform::Nip55Signer::is_signer_installed() {
+                    return Err("No Android NIP-55 signer app is installed".to_string());
+                }
+                if let Some(ref pkg) = account.signer_package {
+                    let pkg_owned = pkg.clone();
+                    let resolved = tokio::task::spawn_blocking(move || {
+                        crate::platform::Nip55Signer::request_public_key(&pkg_owned)
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    if let Some(resolved_pk) = resolved
+                        && !resolved_pk.to_hex().eq_ignore_ascii_case(&account.pubkey_hex)
+                    {
+                        return Err(format!(
+                            "Android signer is active for a different account ({}); switch accounts in your signer app first",
+                            crate::utils::format::truncate_pubkey(&resolved_pk.to_hex()),
+                        ));
+                    }
+                }
                 PrevalidatedTarget::AndroidSigner {
                     package: account.signer_package.clone(),
                 }
@@ -718,6 +856,11 @@ pub async fn switch_to_account(target_pubkey_hex: &str) -> Result<(), String> {
             }
         }
     };
+
+    if !session_current(pre_gen) {
+        clear_nip46_auth_url();
+        return Err("Session changed during account switch".to_string());
+    }
 
     logout().await?;
 
@@ -731,62 +874,42 @@ pub async fn switch_to_account(target_pubkey_hex: &str) -> Result<(), String> {
             login_with_browser_extension().await?;
             notices::push_notice(UserNotice::AccountSwitched { label });
         }
-        PrevalidatedTarget::RemoteSigner { uri, app_keys } => {
-            if let Some(app_keys) = app_keys {
-                let switch_gen = session_generation();
-                let (nostr_connect, public_key) = restore_nostr_connect(&uri, &app_keys).await?;
-                if !session_current(switch_gen) {
-                    return Err("Session changed during remote signer switch".to_string());
-                }
-                if !public_key.to_hex().eq_ignore_ascii_case(&account.pubkey_hex) {
-                    return Err("Remote signer returned a different account pubkey".to_string());
-                }
-                let _ = crate::platform::secure_storage::set_secret_async(
-                    STORAGE_KEY_APP_KEYS,
-                    &app_keys,
-                )
-                .await;
-                if !session_current(switch_gen) {
-                    return Err("Session changed during remote signer switch".to_string());
-                }
-                let _ = crate::platform::storage::set(STORAGE_KEY_BUNKER_URI, &uri);
-                let _ = crate::platform::storage::set(STORAGE_KEY_METHOD, "remote_signer");
-                let _ = crate::platform::storage::set(STORAGE_KEY_NPUB, &public_key.to_hex());
-                set_bunker_reconnect_error(None);
-                clear_nip46_auth_url();
-                let signer_type = SignerType::NostrConnect(Arc::new(nostr_connect));
-                set_signer_with_pubkey(signer_type.clone(), public_key).await?;
-                if !session_current(switch_gen) {
-                    return Err("Session changed during remote signer switch".to_string());
-                }
-                nostr_client::set_signer(signer_type).await?;
-                if !session_current(switch_gen) {
-                    return Err("Session changed during remote signer switch".to_string());
-                }
-                write_auth_state(AuthState {
-                    pubkey: Some(public_key.to_hex()),
-                    is_authenticated: true,
-                    login_method: Some(LoginMethod::RemoteSigner),
-                });
-                run_post_login_init();
-            } else {
-                login_with_nostr_connect(&uri).await?;
+        PrevalidatedTarget::RemoteSigner {
+            clean_bunker_uri,
+            app_keys,
+            nostr_connect,
+            public_key,
+        } => {
+            let switch_gen = session_generation();
+            let _ = crate::platform::secure_storage::set_secret_async(
+                STORAGE_KEY_APP_KEYS,
+                &app_keys,
+            )
+            .await;
+            if !session_current(switch_gen) {
+                return Err("Session changed during remote signer switch".to_string());
             }
+            let _ = crate::platform::storage::set(STORAGE_KEY_BUNKER_URI, &clean_bunker_uri);
+            let _ = crate::platform::storage::set(STORAGE_KEY_METHOD, "remote_signer");
+            let _ = crate::platform::storage::set(STORAGE_KEY_NPUB, &public_key.to_hex());
+            set_bunker_reconnect_error(None);
+            clear_nip46_auth_url();
+            let signer_type = SignerType::NostrConnect(Arc::new(*nostr_connect));
+            set_signer_with_pubkey(signer_type.clone(), public_key).await?;
+            if !session_current(switch_gen) {
+                return Err("Session changed during remote signer switch".to_string());
+            }
+            nostr_client::set_signer(signer_type).await?;
+            if !session_current(switch_gen) {
+                return Err("Session changed during remote signer switch".to_string());
+            }
+            write_auth_state(AuthState {
+                pubkey: Some(public_key.to_hex()),
+                is_authenticated: true,
+                login_method: Some(LoginMethod::RemoteSigner),
+            });
+            run_post_login_init();
             notices::push_notice(UserNotice::AccountSwitched { label });
-        }
-        PrevalidatedTarget::PrivateKey { ncryptsec } => {
-            let _ = crate::platform::storage::set(STORAGE_KEY_NCRYPTSEC, &ncryptsec);
-            let _ = crate::platform::storage::set(STORAGE_KEY_NPUB, &account.pubkey_hex);
-            let _ = crate::platform::storage::set(STORAGE_KEY_METHOD, "private_key");
-            // Notice is deferred until `restore_with_password` succeeds (`D11`).
-            *PASSWORD_PROMPT.write() = PasswordPromptState {
-                required: true,
-                ncryptsec: Some(ncryptsec),
-                expected_pubkey: Some(account.pubkey_hex.clone()),
-                pending_switch_label: Some(label),
-                error: None,
-                loading: false,
-            };
         }
         #[cfg(feature = "mobile_platform")]
         PrevalidatedTarget::AndroidSigner { package } => {

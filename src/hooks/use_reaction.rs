@@ -11,7 +11,9 @@ use crate::hooks::use_global_interaction::{
     update_global_user_reaction,
 };
 use crate::services::aggregation::{invalidate_interaction_counts, InteractionCounts};
-use crate::stores::nostr_client::{publish_reaction_tracked, HAS_SIGNER};
+use crate::stores::nostr_client::{
+    delete_reaction_for_target_tracked, publish_reaction_tracked, HAS_SIGNER,
+};
 use dioxus::prelude::*;
 
 /// Maximum reactions to fetch per event
@@ -82,7 +84,7 @@ impl PartialEq for UseReaction {
 /// leaf count-sync components so both produce identical emoji state.
 pub fn reaction_emoji_from_counts(counts: &InteractionCounts) -> Option<ReactionEmoji> {
     counts.user_reaction.as_ref().map(|r| {
-        if r == "+" {
+        if r == "+" || r.is_empty() {
             ReactionEmoji::Like
         } else if r == "-" {
             ReactionEmoji::Unlike
@@ -248,7 +250,6 @@ pub fn use_reaction_with_batch(
         }
         let was_liked = *is_liked.peek();
         let prev_count = *like_count.peek();
-        let content = if was_liked { "-" } else { "+" };
         let prev_reaction = user_reaction.peek().clone();
         let next_liked = !was_liked;
         let next_count = if was_liked {
@@ -275,22 +276,30 @@ pub fn use_reaction_with_batch(
         );
         let event_id_clone = event_id_handler.clone();
         let event_author_clone = event_author_handler.clone();
-        let content_str = content.to_string();
         crate::platform::spawn::spawn_forever_catch_unwind("reaction_toggle_like", async move {
-            match publish_reaction_tracked(
-                event_id_clone.clone(),
-                event_author_clone,
-                content_str,
-                None,
-            )
-            .await
-            {
-                Ok(result) => {
+            // NIP-25: unlike via NIP-09 `kind:5` deletion of the prior reaction
+            // rather than publishing `"-"` (which is a dislike reaction).
+            let op_result: Result<String, String> = if was_liked {
+                delete_reaction_for_target_tracked(event_id_clone.clone())
+                    .await
+                    .map(|opt| opt.map(|r| r.event_id).unwrap_or_default())
+            } else {
+                publish_reaction_tracked(
+                    event_id_clone.clone(),
+                    event_author_clone,
+                    "+".to_string(),
+                    None,
+                )
+                .await
+                .map(|r| r.event_id)
+            };
+            match op_result {
+                Ok(result_id) => {
                     log::info!(
-                        "{} event {}, reaction ID: {}",
-                        if was_liked { "Unliked" } else { "Liked" },
+                        "{} event {}, event ID: {}",
+                        if was_liked { "Unliked (NIP-09)" } else { "Liked" },
                         event_id_clone,
-                        result.event_id,
+                        result_id,
                     );
                     invalidate_interaction_counts(&event_id_clone);
                     if let Ok(mut s) = state.try_write() {
@@ -352,16 +361,15 @@ pub fn use_reaction_with_batch(
         let content = emoji.content();
         let emoji_tag = emoji.emoji_tag();
         let is_positive = !matches!(emoji, ReactionEmoji::Unlike);
-        if !is_positive && !prev_liked {
-            return;
-        }
         state.set(ReactionState::Pending);
         let (next_liked, next_count, next_reaction) = if is_positive && !prev_liked {
             (true, prev_count.saturating_add(1), Some(emoji.clone()))
         } else if is_positive && prev_liked {
             (true, prev_count, Some(emoji.clone()))
+        } else if prev_liked {
+            (false, prev_count.saturating_sub(1), Some(emoji.clone()))
         } else {
-            (false, prev_count.saturating_sub(1), None)
+            (false, prev_count, Some(emoji.clone()))
         };
         is_liked.set(next_liked);
         like_count.set(next_count);

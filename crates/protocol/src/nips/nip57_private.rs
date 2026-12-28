@@ -63,18 +63,30 @@ pub fn anonymous_zap_request(
         .map_err(|e| PrivateZapCryptoError::Sign(e.to_string()))
 }
 
-/// Create the NIP-57 encryption key for a **private** zap
+/// Create the DIP-03 / NIP-57 deterministic encryption key for a **private** zap:
+/// `sha256(secret_hex || target_id_hex || created_at)` where `target_id_hex` is
+/// the target event's hex ID for event zaps or the recipient's hex pubkey for
+/// profile zaps.
+pub fn create_encryption_key_for_target(
+    secret_key: &SecretKey,
+    target_hex: &str,
+    created_at: nostr::types::time::Timestamp,
+) -> Result<SecretKey, PrivateZapCryptoError> {
+    let mut unhashed = secret_key.to_secret_hex();
+    unhashed.push_str(target_hex);
+    unhashed.push_str(&created_at.to_string());
+    let hash = Sha256::digest(unhashed.as_bytes());
+    SecretKey::from_slice(&hash).map_err(|e| PrivateZapCryptoError::Crypto(e.to_string()))
+}
+
+/// Create the NIP-57 encryption key for a **private** profile zap
 /// (`sha256(secret_hex || recipient_pubkey || created_at)`).
 pub fn create_encryption_key(
     secret_key: &SecretKey,
     public_key: &PublicKey,
     created_at: nostr::types::time::Timestamp,
 ) -> Result<SecretKey, PrivateZapCryptoError> {
-    let mut unhashed = secret_key.to_secret_hex();
-    unhashed.push_str(&public_key.to_string());
-    unhashed.push_str(&created_at.to_string());
-    let hash = Sha256::digest(unhashed.as_bytes());
-    SecretKey::from_slice(&hash).map_err(|e| PrivateZapCryptoError::Crypto(e.to_string()))
+    create_encryption_key_for_target(secret_key, &public_key.to_hex(), created_at)
 }
 
 /// ECDH shared secret (x-coordinate of the shared point), matching the
@@ -135,13 +147,29 @@ pub fn decrypt_received_private_zap_message(
 
 /// Decrypt a **private** zap message that was sent by the owner of
 /// `secret_key` to `public_key`.
+///
+/// For event zaps (carrying an `e` tag), tries DIP-03 `event.id` derivation
+/// first and falls back to legacy `recipient_pubkey` derivation so previously
+/// sent private zaps remain decryptable.
 pub fn decrypt_sent_private_zap_message(
     secret_key: &SecretKey,
     public_key: &PublicKey,
     private_zap_event: &Event,
 ) -> Result<Event, PrivateZapCryptoError> {
-    let secret_key = create_encryption_key(secret_key, public_key, private_zap_event.created_at)?;
-    let key: [u8; 32] = generate_shared_key(&secret_key, public_key)?;
+    if let Some(target_event_id) = private_zap_event.tags.event_ids().next() {
+        let event_target_hex = target_event_id.to_hex();
+        if let Ok(enc_sk) = create_encryption_key_for_target(
+            secret_key,
+            &event_target_hex,
+            private_zap_event.created_at,
+        ) && let Ok(key) = generate_shared_key(&enc_sk, public_key)
+            && let Ok(decrypted) = decrypt_private_zap_message(key, private_zap_event)
+        {
+            return Ok(decrypted);
+        }
+    }
+    let enc_sk = create_encryption_key(secret_key, public_key, private_zap_event.created_at)?;
+    let key: [u8; 32] = generate_shared_key(&enc_sk, public_key)?;
     decrypt_private_zap_message(key, private_zap_event)
 }
 

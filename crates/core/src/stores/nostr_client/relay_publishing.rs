@@ -82,8 +82,16 @@ pub async fn publish_vanish_request_scoped(
     let _ = client.database().save_event(&event).await;
     crate::stores::event_cache::enqueue_ingested_event(event.clone());
 
-    // Ensure every target relay is added and connected, then send directly so
-    // the caller sees real relay OK/rejection compliance before logging out.
+    // Ensure every target relay is temporarily connected via the refcounted
+    // ephemeral write guard so non-pool relays are cleanly removed afterward.
+    let url_strings: Vec<String> = urls.iter().map(ToString::to_string).collect();
+    let eph_guard =
+        crate::stores::relay::coverage::connect_ephemeral_relays_for_write_guarded(
+            &client,
+            &url_strings,
+        )
+        .await;
+
     let mut successful_relays = Vec::new();
     let mut failed_relays: Vec<(String, String)> = Vec::new();
     let mut futs = Vec::with_capacity(urls.len());
@@ -92,13 +100,6 @@ pub async fn publish_vanish_request_scoped(
         let ev_clone = event.clone();
         futs.push(async move {
             let url_str = url.to_string();
-            let _ = client_clone
-                .add_relay(url.clone())
-                .capabilities(nostr_sdk::relay::RelayCapabilities::GOSSIP)
-                .await;
-            let _ = client_clone
-                .try_connect_relay(url.clone(), std::time::Duration::from_secs(5))
-                .await;
             #[allow(clippy::disallowed_methods)]
             // NIP-62 compliance check requires per-relay OK acknowledgment before wiping local state.
             match client_clone
@@ -125,6 +126,7 @@ pub async fn publish_vanish_request_scoped(
             Err(e) => failed_relays.push((url_str, e)),
         }
     }
+    eph_guard.cleanup().await;
 
     log::info!(
         "Vanish request {} delivered: {}/{} relays acknowledged OK",

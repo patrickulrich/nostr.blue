@@ -68,10 +68,28 @@ pub(crate) fn build_community_post_builder(
         .and_then(|u| RelayUrl::parse(&u).ok());
     let root_target =
         CommentTarget::coordinate(Cow::Owned(coord.clone()), hint.clone().map(Cow::Owned));
-    let parent_target = CommentTarget::coordinate(Cow::Owned(coord), hint.map(Cow::Owned));
-    Ok(CommentBuilder::new(content, parent_target)
+    let parent_target = CommentTarget::coordinate(Cow::Owned(coord), hint.clone().map(Cow::Owned));
+    let mut builder = CommentBuilder::new(content, parent_target)
         .root(root_target)
-        .into_event_builder())
+        .into_event_builder();
+    // NIP-22 requires `E` and `e` alongside `A` and `a` for addressable community roots.
+    if !builder.tags.iter().any(|t| t.kind() == "E") {
+        builder = builder.tag(Tag::from(nostr::nips::nip22::Nip22Tag::Event {
+            id: community.event.id,
+            relay_hint: hint.clone(),
+            public_key: Some(community.event.pubkey),
+            uppercase: true,
+        }));
+    }
+    if !builder.tags.iter().any(|t| t.kind() == "e") {
+        builder = builder.tag(Tag::from(nostr::nips::nip22::Nip22Tag::Event {
+            id: community.event.id,
+            relay_hint: hint,
+            public_key: Some(community.event.pubkey),
+            uppercase: false,
+        }));
+    }
+    Ok(builder)
 }
 
 /// Publish a top-level post (`kind 1111`) to `community` with optional extra tags
@@ -121,11 +139,21 @@ pub(crate) fn build_community_reply_builder(
         parent_id,
         Kind::from_u16(parent_post.kind),
         Some(parent_pubkey),
-        hint.map(Cow::Owned),
+        hint.clone().map(Cow::Owned),
     );
-    Ok(CommentBuilder::new(content, parent_target)
+    let mut builder = CommentBuilder::new(content, parent_target)
         .root(root_target)
-        .into_event_builder())
+        .into_event_builder();
+    // NIP-22 requires uppercase `E` alongside uppercase `A` for addressable community roots.
+    if !builder.tags.iter().any(|t| t.kind() == "E") {
+        builder = builder.tag(Tag::from(nostr::nips::nip22::Nip22Tag::Event {
+            id: community.event.id,
+            relay_hint: hint,
+            public_key: Some(community.event.pubkey),
+            uppercase: true,
+        }));
+    }
+    Ok(builder)
 }
 
 pub async fn reply_to_post_with_tags(
@@ -870,7 +898,8 @@ mod tests {
         assert!(top_event.tags.iter().any(|t| t.kind() == "k" && t.content() == Some("34550")));
         assert!(top_event.tags.iter().any(|t| t.kind() == "P"));
         assert!(top_event.tags.iter().any(|t| t.kind() == "p"));
-        assert!(!top_event.tags.iter().any(|t| t.kind() == "e"));
+        assert!(top_event.tags.iter().any(|t| t.kind() == "E" && t.content() == Some(community.id.as_str())));
+        assert!(top_event.tags.iter().any(|t| t.kind() == "e" && t.content() == Some(community.id.as_str())));
 
         let parsed_top = parse_community_post(&top_event, &a_tag).expect("top-level post parses");
         assert!(parsed_top.is_top_level);

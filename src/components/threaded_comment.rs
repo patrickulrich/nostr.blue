@@ -386,6 +386,7 @@ pub fn ThreadedComment(
         }
     };
     let follow_reports = crate::stores::social::wot_store::follow_reports_for_event(&event_id);
+    let is_protected = event.is_protected();
     let is_hidden = (is_muted.read().unwrap_or(false)
         || is_author_blocked.read().unwrap_or(false)
         || is_word_filtered.read().unwrap_or(false)
@@ -676,11 +677,12 @@ pub fn ThreadedComment(
                                 }
                             }
                             button {
-                                class: "{repost_button_class} hover:bg-green-500/10 gap-1 px-2 py-1.5 rounded",
-                                disabled: !has_signer || *is_reposting.read(),
+                                class: "{repost_button_class} hover:bg-green-500/10 gap-1 px-2 py-1.5 rounded disabled:opacity-50 disabled:cursor-not-allowed",
+                                disabled: !has_signer || *is_reposting.read() || is_protected,
+                                title: if is_protected { "Protected reply (NIP-70) cannot be reposted" } else { "Repost" },
                                 onclick: move |e: MouseEvent| {
                                     e.stop_propagation();
-                                    if !has_signer || *is_reposting.read() {
+                                    if !has_signer || *is_reposting.read() || is_protected {
                                         return;
                                     }
                                     let event_id_clone = event_id_repost.clone();

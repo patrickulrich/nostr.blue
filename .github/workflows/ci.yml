@@ -55,23 +55,23 @@ jobs:
       - name: Cargo check
         run: cargo check --workspace --target wasm32-unknown-unknown
 
-      - name: Cargo check (lazy Scruple SDK WASM)
-        run: cargo check --manifest-path crates/scruple-wasm/Cargo.toml --target wasm32-unknown-unknown
+      - name: Clippy (lazy Scruple SDK WASM)
+        run: cargo clippy --manifest-path crates/scruple-wasm/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
 
-      - name: Cargo check (lazy Spark SDK WASM)
-        run: cargo check --manifest-path crates/spark-wasm/Cargo.toml --target wasm32-unknown-unknown
+      - name: Clippy (lazy Spark SDK WASM)
+        run: cargo clippy --manifest-path crates/spark-wasm/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
 
-      - name: Cargo check (lazy QR fallback WASM)
-        run: cargo check --manifest-path crates/qr-wasm/Cargo.toml --target wasm32-unknown-unknown
+      - name: Clippy (lazy QR fallback WASM)
+        run: cargo clippy --manifest-path crates/qr-wasm/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
 
-      - name: Cargo check (lazy Marmot OpenMLS WASM)
-        run: cargo check --manifest-path crates/marmot-wasm/Cargo.toml --target wasm32-unknown-unknown
+      - name: Clippy (lazy Marmot OpenMLS WASM)
+        run: cargo clippy --manifest-path crates/marmot-wasm/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
 
-      - name: Cargo check (lazy Bitcoin Cash WASM)
-        run: cargo check --manifest-path crates/bch-wasm/Cargo.toml --target wasm32-unknown-unknown
+      - name: Clippy (lazy Bitcoin Cash WASM)
+        run: cargo clippy --manifest-path crates/bch-wasm/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
 
-      - name: Cargo check (lazy Cashu CDK WASM)
-        run: cargo check --manifest-path crates/cashu-wasm/Cargo.toml --target wasm32-unknown-unknown
+      - name: Clippy (lazy Cashu CDK WASM)
+        run: cargo clippy --manifest-path crates/cashu-wasm/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
 
       - name: Clippy
         run: cargo clippy --workspace --target wasm32-unknown-unknown -- -D warnings
@@ -609,6 +609,69 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: playwright-e2e-report
+          path: |
+            playwright-report/
+            test-results/
+
+  web-e2e-split:
+    name: Web E2E (Split Bundle)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-e2e-split-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-e2e-split-cargo-
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Install Dioxus CLI
+        run: cargo install dioxus-cli --version 0.7.12 --locked --force
+
+      - name: Install desktop libs for e2e_relay example
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config cmake protobuf-compiler libglib2.0-dev libgtk-3-dev libwebkit2gtk-4.1-dev libjavascriptcoregtk-4.1-dev libsoup-3.0-dev libayatana-appindicator3-dev libxdo-dev libasound2-dev libopus-dev libudev-dev libatk1.0-dev libcairo2-dev libpango1.0-dev libgdk-pixbuf-2.0-dev
+
+      - name: Build local E2E relay and split web+e2e bundle
+        run: |
+          npm run e2e:relay
+          npm run e2e:build:split
+
+      - name: Run Playwright split-bundle & deep-link E2E suite
+        env:
+          E2E_WEB_ROOT: target/dx/nostrblue/release/web/public
+          E2E_REQUIRE_SPLIT: '1'
+        run: npx playwright test e2e/22-wasm-split.spec.ts e2e/23-deep-links-and-share-target.spec.ts
+
+      - name: Upload Playwright split report on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: playwright-e2e-split-report
           path: |
             playwright-report/
             test-results/

@@ -23,6 +23,22 @@ pub struct EditInfo {
     pub edited_at: u64,
     pub edit_event_id: String,
     pub edit_count: usize,
+    /// Full tag list from the winning `kind:1010` edit event so `:emoji:`,
+    /// `imeta`, and `q` tags added in an edit render alongside the edited body.
+    pub edited_tags: std::sync::Arc<Vec<Tag>>,
+}
+
+/// Deterministic NIP-01 recency ordering for competing `kind:1010` edits:
+/// higher `created_at` wins; on equal `created_at`, lexicographically smaller
+/// `event_id` wins.
+fn edit_is_newer(
+    candidate_ts: u64,
+    candidate_id_hex: &str,
+    existing_ts: u64,
+    existing_id_hex: &str,
+) -> bool {
+    candidate_ts > existing_ts
+        || (candidate_ts == existing_ts && candidate_id_hex < existing_id_hex)
 }
 
 #[derive(Clone, Debug)]
@@ -192,25 +208,44 @@ pub fn process_edit_event(
     if edit_event.pubkey != original_author {
         return;
     }
+    // NIP-40: ignore expired kind-1010 edit events (`exp <= now`).
+    if nostrblue_protocol::event::is_event_expired_at(
+        edit_event,
+        crate::platform::timestamp::now_secs(),
+    ) {
+        return;
+    }
     let key = original_note_id.to_hex();
     let history_len = append_to_history(&key, edit_event);
     let mut cache = get_cache().lock().unwrap_or_else(|p| p.into_inner());
     let new_created_at = edit_event.created_at.as_secs();
+    let new_id_hex = edit_event.id.to_hex();
+    let is_winner = match cache.edits.get(&key) {
+        Some(existing) => edit_is_newer(
+            new_created_at,
+            &new_id_hex,
+            existing.edited_at,
+            &existing.edit_event_id,
+        ),
+        None => true,
+    };
     let should_update = match cache.edits.get(&key) {
-        Some(existing) => new_created_at > existing.edited_at || history_len > existing.edit_count,
+        Some(existing) => is_winner || history_len > existing.edit_count,
         None => true,
     };
     if should_update {
-        let (edited_content, edited_at, edit_event_id) = match cache.edits.get(&key) {
-            Some(existing) if existing.edited_at >= new_created_at => (
+        let (edited_content, edited_at, edit_event_id, edited_tags) = match cache.edits.get(&key) {
+            Some(existing) if !is_winner => (
                 existing.edited_content.clone(),
                 existing.edited_at,
                 existing.edit_event_id.clone(),
+                std::sync::Arc::clone(&existing.edited_tags),
             ),
             _ => (
                 edit_event.content.clone(),
                 new_created_at,
-                edit_event.id.to_hex(),
+                new_id_hex,
+                std::sync::Arc::new(edit_event.tags.iter().cloned().collect()),
             ),
         };
         let info = EditInfo {
@@ -218,6 +253,7 @@ pub fn process_edit_event(
             edited_at,
             edit_event_id,
             edit_count: history_len.max(1),
+            edited_tags,
         };
         insert_edit(&mut cache, key.clone(), info.clone());
         drop(cache);
@@ -248,10 +284,13 @@ pub fn apply_edits_to_event_map(
     for (original_id_hex, edits) in edits_by_original {
         if let Some(original_event) = event_map.get(&original_id_hex) {
             let original_author = original_event.pubkey;
+            let now_secs = crate::platform::timestamp::now_secs();
             let same_author_edits: Vec<&&NostrEvent> = edits
                 .iter()
                 .filter(|e| {
-                    e.pubkey == original_author && e.created_at >= original_event.created_at
+                    e.pubkey == original_author
+                        && e.created_at >= original_event.created_at
+                        && !nostrblue_protocol::event::is_event_expired_at(e, now_secs)
                 })
                 .collect();
             if same_author_edits.is_empty() {
@@ -263,33 +302,45 @@ pub fn apply_edits_to_event_map(
             }
             let latest = same_author_edits
                 .iter()
-                .max_by_key(|e| e.created_at)
+                .max_by_key(|e| (e.created_at, std::cmp::Reverse(e.id)))
                 .unwrap();
             let new_created_at = latest.created_at.as_secs();
+            let new_id_hex = latest.id.to_hex();
+            let is_winner = match cache.edits.get(&original_id_hex) {
+                Some(existing) => edit_is_newer(
+                    new_created_at,
+                    &new_id_hex,
+                    existing.edited_at,
+                    &existing.edit_event_id,
+                ),
+                None => true,
+            };
             let should_update = match cache.edits.get(&original_id_hex) {
-                Some(existing) => {
-                    new_created_at > existing.edited_at || history_len > existing.edit_count
-                }
+                Some(existing) => is_winner || history_len > existing.edit_count,
                 None => true,
             };
             if should_update {
-                let (edited_content, edited_at, edit_event_id) = match cache.edits.get(&original_id_hex) {
-                    Some(existing) if existing.edited_at >= new_created_at => (
-                        existing.edited_content.clone(),
-                        existing.edited_at,
-                        existing.edit_event_id.clone(),
-                    ),
-                    _ => (
-                        latest.content.clone(),
-                        new_created_at,
-                        latest.id.to_hex(),
-                    ),
-                };
+                let (edited_content, edited_at, edit_event_id, edited_tags) =
+                    match cache.edits.get(&original_id_hex) {
+                        Some(existing) if !is_winner => (
+                            existing.edited_content.clone(),
+                            existing.edited_at,
+                            existing.edit_event_id.clone(),
+                            std::sync::Arc::clone(&existing.edited_tags),
+                        ),
+                        _ => (
+                            latest.content.clone(),
+                            new_created_at,
+                            new_id_hex,
+                            std::sync::Arc::new(latest.tags.iter().cloned().collect()),
+                        ),
+                    };
                 let info = EditInfo {
                     edited_content,
                     edited_at,
                     edit_event_id,
                     edit_count: history_len.max(same_author_edits.len()),
+                    edited_tags,
                 };
                 insert_edit(&mut cache, original_id_hex.clone(), info.clone());
                 registry_updates.push((original_id_hex, info));

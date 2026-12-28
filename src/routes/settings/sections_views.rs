@@ -170,7 +170,7 @@ pub fn SettingsAppearance() -> Element {
     rsx! {
         SettingsShell {
             active_category: SettingsCategory::Appearance,
-            page_title: "Appearance & Navigation".to_string(),
+            page_title: tr("settings.appearance_title"),
             page_subtitle: Some("Theme, language, + launcher, sidebar, reactions, and units".to_string()),
 
             // 1. Theme & Language
@@ -185,7 +185,7 @@ pub fn SettingsAppearance() -> Element {
                 tone: SettingsTone::Violet,
 
                 SettingsSegmentedRow {
-                    title: "Color Mode".to_string(),
+                    title: tr("settings.color_mode"),
                     options: vec![
                         SegmentedChoice::new("light", tr("settings.theme_light")),
                         SegmentedChoice::new("dark", tr("settings.theme_dark")),
@@ -512,10 +512,135 @@ pub fn SettingsAppearance() -> Element {
                     },
                 }
             }
+
+            // 6. Linux Desktop Integration & Updates (Desktop only)
+            {
+                #[cfg(feature = "desktop")]
+                {
+                    rsx! { DesktopLinuxIntegrationCard {} }
+                }
+                #[cfg(not(feature = "desktop"))]
+                {
+                    rsx! {}
+                }
+            }
         }
 
         if *show_reactions_modal.read() {
             ReactionDefaultsModal { on_close: move |_| show_reactions_modal.set(false) }
+        }
+    }
+}
+
+#[cfg(feature = "desktop")]
+#[component]
+fn DesktopLinuxIntegrationCard() -> Element {
+    let mut entry_installed =
+        use_signal(crate::platform::desktop_linux::is_linux_desktop_entry_installed);
+    let mut entry_status = use_signal(|| Option::<String>::None);
+    let mut update_checking = use_signal(|| false);
+    let mut update_result =
+        use_signal(|| Option::<Result<crate::platform::desktop_linux::ReleaseUpdateInfo, String>>::None);
+
+    rsx! {
+        SettingsSectionCard {
+            title: "Linux Desktop Integration".to_string(),
+            description: Some(
+                "Register nostr:// URI links for AppImage or local installs and check for new releases."
+                    .to_string(),
+            ),
+            icon: Some(rsx! { GlobeIcon { class: "w-5 h-5".to_string() } }),
+            tone: SettingsTone::Primary,
+
+            div { class: "flex items-center justify-between gap-3 flex-wrap",
+                div {
+                    div { class: "text-sm font-medium text-foreground",
+                        "Register nostr:// Protocol Handler"
+                    }
+                    p { class: "text-xs text-muted-foreground mt-0.5",
+                        "Writes ~/.local/share/applications/nostrblue.desktop so clicking nostr: links opens this window."
+                    }
+                }
+                button {
+                    r#type: "button",
+                    class: "px-3.5 py-1.5 rounded-xl bg-primary text-primary-foreground text-xs font-semibold hover:opacity-90 transition cursor-pointer",
+                    onclick: move |_| {
+                        match crate::platform::desktop_linux::install_linux_desktop_entry() {
+                            Ok(path) => {
+                                entry_installed.set(true);
+                                entry_status.set(Some(format!("Installed handler at {path}")));
+                            }
+                            Err(err) => {
+                                entry_status.set(Some(format!("Install failed: {err}")));
+                            }
+                        }
+                    },
+                    if *entry_installed.read() {
+                        "Reinstall Handler"
+                    } else {
+                        "Install Handler"
+                    }
+                }
+            }
+            if let Some(msg) = entry_status.read().as_ref() {
+                p { class: "text-xs text-muted-foreground", "{msg}" }
+            }
+
+            div { class: "pt-4 border-t border-border/60 flex items-center justify-between gap-3 flex-wrap",
+                div {
+                    div { class: "text-sm font-medium text-foreground",
+                        "Application Updates (v{env!(\"CARGO_PKG_VERSION\")})"
+                    }
+                    p { class: "text-xs text-muted-foreground mt-0.5",
+                        "Check GitHub Releases for a newer nostr.blue desktop version."
+                    }
+                }
+                button {
+                    r#type: "button",
+                    disabled: *update_checking.read(),
+                    class: "px-3.5 py-1.5 rounded-xl border border-border bg-background hover:bg-accent text-xs font-semibold text-foreground transition disabled:opacity-50 cursor-pointer",
+                    onclick: move |_| {
+                        update_checking.set(true);
+                        spawn(async move {
+                            let res = crate::platform::desktop_linux::check_latest_release(
+                                env!("CARGO_PKG_VERSION"),
+                            )
+                            .await;
+                            update_result.set(Some(res));
+                            update_checking.set(false);
+                        });
+                    },
+                    if *update_checking.read() {
+                        "Checking..."
+                    } else {
+                        "Check for Updates"
+                    }
+                }
+            }
+            if let Some(res) = update_result.read().as_ref() {
+                match res {
+                    Ok(info) if info.update_available => rsx! {
+                        div { class: "text-xs text-emerald-600 dark:text-emerald-400 flex items-center gap-2 flex-wrap",
+                            span { "Update available: v{info.latest_version}" }
+                            a {
+                                href: "{info.release_url}",
+                                target: "_blank",
+                                rel: "noopener noreferrer",
+                                class: "underline font-semibold",
+                                "Open Release Page"
+                            }
+                        }
+                    },
+                    Ok(info) => rsx! {
+                        p { class: "text-xs text-muted-foreground",
+                            "You are up to date (latest: v{info.latest_version})."
+                        }
+                    },
+                    Err(err) => rsx! {
+                        p { class: "text-xs text-destructive", "{err}" }
+                    },
+                }
+            }
         }
     }
 }
@@ -648,13 +773,13 @@ pub fn SettingsPrivacy() -> Element {
                             }
                         }
                         if settings.proxy_url.is_some() {
-                            div { class: "rounded-xl border border-amber-500/35 bg-amber-500/10 p-3.5 text-xs text-amber-800 dark:text-amber-200 space-y-2",
+                            div { class: "rounded-xl border border-cyan-500/35 bg-cyan-500/10 p-3.5 text-xs text-cyan-900 dark:text-cyan-200 space-y-2",
                                 div { class: "font-semibold flex items-center gap-1.5",
-                                    AlertTriangleIcon { class: "w-4 h-4 shrink-0".to_string() }
-                                    "WebView media privacy notice"
+                                    LockIcon { class: "w-4 h-4 shrink-0".to_string() }
+                                    "Proxy coverage active"
                                 }
                                 p { class: "leading-relaxed",
-                                    "Relay WebSockets, HTTP APIs, NWC, NIP-46, Cashu mints, and Git clones are routed through your SOCKS5/Tor proxy (and silent background NIP-05, LNURL, third-party stats, and UDP Nests audio are disabled). However, inline images, audio, and video loaded directly by the system WebView bypass app-level SOCKS5 unless your OS routes all traffic via Tor/Orbot or a VPN."
+                                    "Relay WebSockets, HTTP APIs, NWC, NIP-46, Cashu mints, Git clones, and inline WebView media (images, audio, video) are routed through your SOCKS5/Tor proxy via a local loopback SOCKS5h bridge (remote DNS). Localhost relays bypass the proxy automatically; in onion:// mode, only .onion hosts are proxied."
                                 }
                                 if settings.link_preview_policy != settings_store::LinkPreviewPolicy::Never {
                                     button {

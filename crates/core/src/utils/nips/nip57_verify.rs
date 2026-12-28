@@ -219,11 +219,17 @@ pub fn verify_zap_receipt(receipt: &Event, expected: &ZapExpectation<'_>) -> Res
             return Err(ZapError::TargetMismatch);
         }
     }
-    // Per NIP-57, a zap request must name a single unambiguous recipient `p` tag.
+    // Per NIP-57, a zap request must name a single unambiguous recipient `p` tag,
+    // and if the outer kind-9735 receipt carries a `p` tag it must agree.
     let mut p_tags = request.tags.public_keys();
     let recipient = p_tags.next().ok_or(ZapError::InvalidZapRequest)?;
     if p_tags.any(|other| other != recipient) {
         return Err(ZapError::InvalidZapRequest);
+    }
+    if let Some(receipt_p) = receipt.tags.public_keys().next()
+        && receipt_p != recipient
+    {
+        return Err(ZapError::TargetMismatch);
     }
     if let Some(target) = expected.target_pubkey
         && recipient != *target {
@@ -312,11 +318,14 @@ pub mod fixtures {
     /// Build a receipt around a zap request, signed by `signer`.
     pub fn receipt(
         signer: &Keys,
-        _request: &Event,
+        request: &Event,
         bolt11: Option<String>,
         description: Option<String>,
     ) -> Event {
         let mut tags: Vec<Tag> = Vec::new();
+        if let Some(recipient) = request.tags.public_keys().next() {
+            tags.push(Tag::public_key(recipient));
+        }
         if let Some(bolt11) = bolt11 {
             tags.push(Tag::parse(["bolt11", &bolt11]).unwrap());
         }
@@ -781,6 +790,30 @@ mod tests {
             },
         );
         assert_eq!(mismatch.unwrap_err(), ZapError::TargetMismatch);
+        clear_seeded();
+    }
+
+    #[test]
+    fn receipt_mismatched_outer_p_tag_is_rejected() {
+        clear_seeded();
+        let provider = Keys::generate();
+        let fx = fixture(&provider);
+        seed_provider_key(&fx.recipient, Some(provider.public_key()));
+
+        let wrong_recipient = Keys::generate().public_key();
+        let tags = vec![
+            Tag::public_key(wrong_recipient),
+            Tag::parse(["bolt11", &invoice(21_000, &fx.request_json, Currency::Bitcoin)]).unwrap(),
+            Tag::parse(["description", &fx.request_json]).unwrap(),
+        ];
+        let mismatched = EventBuilder::new(Kind::ZapReceipt, "")
+            .tags(tags)
+            .finalize(&provider)
+            .unwrap();
+        assert_eq!(
+            verify_zap_receipt(&mismatched, &expected(&fx)).unwrap_err(),
+            ZapError::TargetMismatch
+        );
         clear_seeded();
     }
 }

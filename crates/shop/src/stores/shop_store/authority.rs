@@ -283,7 +283,9 @@ pub async fn run_checkout_authority_preflight(
     // 4. Parse merchant shipping policies & flat options
     let mut shipping_by_merchant: HashMap<String, HashMap<String, ShippingOption>> = HashMap::new();
     for ev in ship_res.unwrap_or_default() {
-        if ev.is_expired_at(now_ts) || ev.verify().is_err() {
+        if nostrblue_protocol::event::is_event_expired_at(&ev, now_ts.as_secs())
+            || ev.verify().is_err()
+        {
             continue;
         }
         if let Ok(opt) = parse_shipping(&ev) {
@@ -408,7 +410,7 @@ pub async fn run_checkout_authority_preflight(
         let live_ev = newest_event_by_coord.get(&coord_lower);
 
         let (live_product, is_expired) = if let Some(ev) = live_ev {
-            let expired = ev.is_expired_at(now_ts);
+            let expired = nostrblue_protocol::event::is_event_expired_at(ev, now_ts.as_secs());
             match parse_product(ev) {
                 Ok(p) => {
                     cache_product(p.clone());

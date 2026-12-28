@@ -16,8 +16,13 @@ pub fn validate_repost_target(repost: &Event, original: &Event) -> Result<(), St
     original
         .verify()
         .map_err(|e| format!("Reposted event failed signature verification: {}", e))?;
-    let now = nostr::types::time::Timestamp::from(crate::platform::timestamp::now_secs());
-    if original.is_expired_at(now) {
+    if original.is_protected() {
+        return Err("Protected event (NIP-70) cannot be reposted".to_string());
+    }
+    if nostrblue_protocol::event::is_event_expired_at(
+        original,
+        crate::platform::timestamp::now_secs(),
+    ) {
         return Err("Reposted event has expired (NIP-40)".to_string());
     }
     if let Some(expected_id) = repost_original_ref(repost)
@@ -96,7 +101,49 @@ pub fn repost_original_ref(repost: &Event) -> Option<nostr::event::EventId> {
     if !is_repost(repost) {
         return None;
     }
-    repost.tags.event_ids().next()
+    // NIP-18: take the last `e` tag when multiple `e` tags appear.
+    repost.tags.event_ids().last()
+}
+
+/// Extract the optional `a`-tag addressable coordinate + inline relay hint
+/// from a NIP-18 kind-16 generic repost.
+pub fn repost_original_coordinate(
+    repost: &Event,
+) -> Option<(nostr::nips::nip01::Coordinate, Option<String>)> {
+    if repost.kind != Kind::GenericRepost {
+        return None;
+    }
+    for tag in repost.tags.iter().rev() {
+        let slice = tag.as_slice();
+        if slice.first().map(String::as_str) == Some("a")
+            && let Some(raw) = slice.get(1)
+            && let Ok(coord) = nostr::nips::nip01::Coordinate::parse(raw)
+        {
+            let hint = slice
+                .get(2)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            return Some((coord, hint));
+        }
+    }
+    None
+}
+
+/// Extract the inline `slice[2]` relay hint from the repost's target `e` or `a` tag.
+pub fn repost_original_relay_hint(repost: &Event) -> Option<String> {
+    if !is_repost(repost) {
+        return None;
+    }
+    for tag in repost.tags.iter().rev() {
+        let slice = tag.as_slice();
+        if matches!(slice.first().map(String::as_str), Some("e" | "a"))
+            && let Some(hint) = slice.get(2).map(|s| s.trim()).filter(|s| !s.is_empty())
+        {
+            return Some(hint.to_string());
+        }
+    }
+    None
 }
 /// Represents a feed item: an original post, a repost, or a composite
 /// interaction cluster.
@@ -212,6 +259,21 @@ mod tests {
         let err = extract_reposted_event(&repost)
             .expect_err("embedded event disagreeing with e-tag must be rejected");
         assert!(err.contains("does not match"), "{err}");
+    }
+    #[test]
+    fn test_extract_reposted_event_rejects_protected_event() {
+        let keys = test_keys();
+        let protected = EventBuilder::new(Kind::TextNote, "Protected note")
+            .tag(nostr::event::Tag::protected())
+            .finalize(&keys)
+            .unwrap();
+        let repost = EventBuilder::new(Kind::Repost, protected.as_json())
+            .tags(vec![nostr::event::Tag::event(protected.id)])
+            .finalize(&test_keys())
+            .unwrap();
+        let err = extract_reposted_event(&repost)
+            .expect_err("NIP-70 protected event must not be unwrapped in repost");
+        assert!(err.contains("Protected"), "{err}");
     }
     #[test]
     fn test_extract_reposted_event_accepts_verified_matching_e_tag() {

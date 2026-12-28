@@ -306,7 +306,10 @@ pub async fn fetch_metadata_targeted(
         .kind(Kind::Metadata)
         .limit(1);
     match super::super::streaming::collect_stream_events(&client, filter, timeout).await {
-        Ok(events) => match events.into_iter().max_by_key(|e| (e.created_at, e.id)) {
+        Ok(events) => match events
+            .into_iter()
+            .max_by_key(|e| (e.created_at, std::cmp::Reverse(e.id)))
+        {
             Some(event) => parse_metadata_content(&event).map(|metadata| Some((metadata, event.created_at.as_secs()))),
             None => Ok(None),
         },
@@ -337,8 +340,11 @@ pub async fn fetch_metadata_from_indexers(
         .limit(1);
     match relay::nip65::fetch_events_from_indexers(&client, filter, timeout).await {
         Ok(events) => {
-            // Pick the newest kind 0 event (replaceable: highest created_at wins).
-            if let Some(event) = events.into_iter().max_by_key(|e| e.created_at) {
+            // Pick the newest kind 0 event (NIP-01: highest created_at, lowest id tie-break).
+            if let Some(event) = events
+                .into_iter()
+                .max_by_key(|e| (e.created_at, std::cmp::Reverse(e.id)))
+            {
                 match parse_metadata_content(&event) {
                     Ok(metadata) => {
                         log::debug!("fetch_metadata_from_indexers: found via indexers");
@@ -360,7 +366,10 @@ pub async fn fetch_metadata_from_indexers(
                 .kind(Kind::Metadata)
                 .limit(1);
             match super::super::streaming::collect_stream_events(&client, filter, timeout).await {
-                Ok(events) => match events.into_iter().max_by_key(|e| (e.created_at, e.id)) {
+                Ok(events) => match events
+                    .into_iter()
+                    .max_by_key(|e| (e.created_at, std::cmp::Reverse(e.id)))
+                {
                     Some(event) => parse_metadata_content(&event).map(|metadata| Some((metadata, event.created_at.as_secs()))),
                     None => Ok(None),
                 },

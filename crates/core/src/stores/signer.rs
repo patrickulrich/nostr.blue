@@ -152,9 +152,18 @@ pub async fn unwrap_gift_wrap_typed(
             seal.kind
         )));
     }
-    if !seal.tags.is_empty() {
+    // NIP-59 seals normally carry no tags, but some clients attach a NIP-40
+    // `["expiration", ...]` tag to disappearing DM seals. Tolerate `expiration`
+    // while rejecting any other unexpected tag, and reject expired seals.
+    if seal.tags.iter().any(|t| t.kind() != "expiration") {
         return Err(UnwrapError::Permanent(
-            "NIP-59 seal must not carry tags".to_string(),
+            "NIP-59 seal must not carry non-expiration tags".to_string(),
+        ));
+    }
+    if nostrblue_protocol::event::is_event_expired_at(&seal, crate::platform::timestamp::now_secs())
+    {
+        return Err(UnwrapError::Permanent(
+            "NIP-59 seal has expired (NIP-40)".to_string(),
         ));
     }
     seal.verify()
@@ -272,7 +281,7 @@ fn tweaked_timestamp() -> nostr::types::Timestamp {
     use rand::Rng;
     let backoff: u64 = rand::thread_rng().gen_range(0..172_800);
     nostr::types::Timestamp::from_secs(
-        nostr::types::Timestamp::now().as_secs().saturating_sub(backoff),
+        crate::platform::timestamp::now_secs().saturating_sub(backoff),
     )
 }
 
@@ -332,6 +341,7 @@ impl Authenticator for BlueAuthenticator {
                 .sign_event(unsigned)
                 .await
                 .map_err(SdkError::other)?;
+            crate::stores::relay::refusal::record_auth_event_id(relay_url, event.id);
             Ok(event)
         })
     }
@@ -533,7 +543,37 @@ mod tests {
         let err = unwrap_gift_wrap(&receiver, &wrap)
             .await
             .expect_err("tagged seal must be rejected per NIP-59");
-        assert!(err.contains("must not carry tags"), "{err}");
+        assert!(err.contains("must not carry non-expiration tags"), "{err}");
+
+        // Live NIP-40 expiration tag on kind-13 seal is accepted for interop
+        // with disappearing DM senders, while an expired seal is rejected.
+        let encrypted_rumor_2 = nip44::encrypt(
+            sender.secret_key(),
+            &receiver.public_key(),
+            rumor.as_json(),
+            Version::V2,
+        )
+        .unwrap();
+        let future_exp = crate::platform::timestamp::now_secs() + 3_600;
+        let live_exp_seal = EventBuilder::new(Kind::Seal, encrypted_rumor_2.clone())
+            .tag(Tag::expiration(nostr::types::Timestamp::from(future_exp)))
+            .finalize(&sender)
+            .unwrap();
+        let live_wrap = make_wrap(&receiver, &live_exp_seal);
+        let unwrapped = unwrap_gift_wrap(&receiver, &live_wrap)
+            .await
+            .expect("live NIP-40 expiration tag on seal must be tolerated");
+        assert_eq!(unwrapped.rumor.content, "tagged");
+
+        let expired_seal = EventBuilder::new(Kind::Seal, encrypted_rumor_2)
+            .tag(Tag::expiration(nostr::types::Timestamp::from(1_000)))
+            .finalize(&sender)
+            .unwrap();
+        let expired_wrap = make_wrap(&receiver, &expired_seal);
+        let exp_err = unwrap_gift_wrap(&receiver, &expired_wrap)
+            .await
+            .expect_err("expired NIP-40 seal must be rejected");
+        assert!(exp_err.contains("expired"), "{exp_err}");
     }
 
     #[tokio::test]

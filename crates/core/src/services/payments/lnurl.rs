@@ -177,6 +177,21 @@ pub fn decode_lud06(lud06: &str) -> Result<String, LnUrlError> {
     let url = String::from_utf8(data).map_err(|e| LnUrlError::InvalidLud06(e.to_string()))?;
     Ok(url)
 }
+/// Encode a recipient's LNURL pay endpoint (`lud16` or `lud06`) as lowercase
+/// bech32 `lnurl1...` for the NIP-57 `["lnurl", ...]` zap request tag.
+pub fn encode_lnurl_bech32(lud16: Option<&str>, lud06: Option<&str>) -> Option<String> {
+    if let Some(addr) = lud16 {
+        let url = lud16_to_url(addr).ok()?;
+        let hrp = bech32::Hrp::parse_unchecked("lnurl");
+        bech32::encode::<bech32::Bech32>(hrp, url.as_bytes()).ok()
+    } else if let Some(raw) = lud06 {
+        let trimmed = raw.trim();
+        decode_lud06(trimmed).ok()?;
+        Some(trimmed.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
 /// GET `url` — validated by the caller — and parse its JSON: the request
 /// every call here makes of a pay point.
 async fn get_json<T: serde::de::DeserializeOwned>(url: &str) -> Result<T, LnUrlError> {

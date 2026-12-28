@@ -32,8 +32,8 @@ pub fn PollTimer(ends_at: Timestamp) -> Element {
     }
 }
 fn calculate_time_remaining(ends_at: Timestamp) -> i64 {
-    let now = Timestamp::now();
-    let remaining = ends_at.as_secs() as i64 - now.as_secs() as i64;
+    let now_secs = crate::platform::timestamp::now_secs();
+    let remaining = ends_at.as_secs() as i64 - now_secs as i64;
     remaining.max(0)
 }
 fn format_time_remaining(seconds: i64) -> String {
@@ -59,8 +59,8 @@ fn format_time_remaining(seconds: i64) -> String {
     }
 }
 fn format_ended_date(ends_at: Timestamp) -> String {
-    let now = Timestamp::now();
-    let diff = now.as_secs() as i64 - ends_at.as_secs() as i64;
+    let now_secs = crate::platform::timestamp::now_secs();
+    let diff = now_secs as i64 - ends_at.as_secs() as i64;
     if diff < 60 {
         "just now".to_string()
     } else if diff < 3600 {

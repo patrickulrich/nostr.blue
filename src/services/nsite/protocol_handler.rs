@@ -22,7 +22,7 @@ const SANDBOX_CSP: &str = "sandbox allow-scripts allow-forms allow-pointer-lock 
     base-uri 'none'; \
     object-src 'none'; \
     default-src 'self' data: blob: https:; \
-    script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob: data: https:; \
+    script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' blob:; \
     style-src 'self' 'unsafe-inline' data: https:; \
     img-src 'self' data: blob: https:; \
     media-src 'self' data: blob: https:; \
@@ -33,7 +33,7 @@ const SANDBOX_CSP: &str = "sandbox allow-scripts allow-forms allow-pointer-lock 
     base-uri 'none'; \
     object-src 'none'; \
     default-src 'self' data: blob: https:; \
-    script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob: data: https:; \
+    script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' blob:; \
     style-src 'self' 'unsafe-inline' data: https:; \
     img-src 'self' data: blob: https:; \
     media-src 'self' data: blob: https:; \
@@ -44,7 +44,7 @@ const SANDBOX_CSP: &str = "sandbox allow-scripts allow-forms allow-pointer-lock;
     base-uri 'none'; \
     object-src 'none'; \
     default-src 'self' data: blob: https:; \
-    script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob: data: https:; \
+    script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' blob:; \
     style-src 'self' 'unsafe-inline' data: https:; \
     img-src 'self' data: blob: https:; \
     media-src 'self' data: blob: https:; \
@@ -55,19 +55,25 @@ const SANDBOX_CSP: &str = "sandbox allow-scripts allow-forms allow-pointer-lock;
     base-uri 'none'; \
     object-src 'none'; \
     default-src 'self' data: blob: https:; \
-    script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob: data: https:; \
+    script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' blob:; \
     style-src 'self' 'unsafe-inline' data: https:; \
     img-src 'self' data: blob: https:; \
     media-src 'self' data: blob: https:; \
     connect-src 'self' https: wss:;";
 
+fn is_valid_site_key(key: &str) -> bool {
+    key.starts_with("s-")
+        && key.len() == 34
+        && key[2..].bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Extract `(site_key, relative_path)` from a WRY custom-protocol request URI:
-/// - Desktop: `nsite://s-<32hex>/<path>`
+/// - Desktop: `nsite://s-<32hex>/<path>` (dedicated per-site origin only)
 /// - Android (`with_https_scheme(true)`): `https://nsite.localhost/s-<32hex>/<path>`
 fn parse_site_uri(uri_str: &str) -> Option<(String, String)> {
     let parsed = url::Url::parse(uri_str).ok()?;
     let host = parsed.host_str().unwrap_or("");
-    if host.starts_with("s-") && host.len() == 34 {
+    if is_valid_site_key(host) {
         let rel = if parsed.path().is_empty() {
             "/"
         } else {
@@ -75,13 +81,17 @@ fn parse_site_uri(uri_str: &str) -> Option<(String, String)> {
         };
         return Some((host.to_string(), rel.to_string()));
     }
-    // Path-prefixed form (`https://nsite.localhost/s-<32hex>/...` or `nsite://localhost/s-<32hex>/...`)
-    let path = parsed.path().trim_start_matches('/');
-    let mut parts = path.splitn(2, '/');
-    let first = parts.next()?;
-    if first.starts_with("s-") && first.len() == 34 {
-        let rest = parts.next().unwrap_or("");
-        return Some((first.to_string(), format!("/{rest}")));
+    // Path-prefixed form is strictly Android-only (`https://nsite.localhost/s-<32hex>/...`).
+    // Desktop must never collapse multiple sites onto one shared host.
+    #[cfg(feature = "mobile_platform")]
+    if host.eq_ignore_ascii_case("nsite.localhost") {
+        let path = parsed.path().trim_start_matches('/');
+        let mut parts = path.splitn(2, '/');
+        let first = parts.next()?;
+        if is_valid_site_key(first) {
+            let rest = parts.next().unwrap_or("");
+            return Some((first.to_string(), format!("/{rest}")));
+        }
     }
     None
 }

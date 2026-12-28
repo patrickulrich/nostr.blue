@@ -80,10 +80,127 @@ pub async fn get_current_position() -> Result<(f64, f64), String> {
         let position: GeoPosition = eval.join().await.map_err(|e| e.to_string())?;
         position.into_coords()
     }
-    #[cfg(not(any(feature = "web", feature = "mobile_platform")))]
+    #[cfg(feature = "desktop")]
     {
-        Err("Geolocation only available on web".to_string())
+        // Try Linux GeoClue2 over system D-Bus first; fall back to IP-based
+        // coarse geolocation via `crate::http::http_client()` (respecting proxy settings).
+        if let Ok(coords) = geoclue2_current_position().await {
+            return Ok(coords);
+        }
+        ip_geolocation_fallback().await
     }
+    #[cfg(not(any(feature = "web", feature = "mobile_platform", feature = "desktop")))]
+    {
+        Err("Geolocation not supported on this platform".to_string())
+    }
+}
+
+#[cfg(feature = "desktop")]
+async fn geoclue2_current_position() -> Result<(f64, f64), String> {
+    #[cfg(target_os = "linux")]
+    {
+        use mpris_server::zbus::{Connection, Proxy};
+        use mpris_server::zbus::zvariant::OwnedObjectPath;
+
+        let conn = Connection::system()
+            .await
+            .map_err(|e| format!("System D-Bus unavailable: {e}"))?;
+        let manager = Proxy::new(
+            &conn,
+            "org.freedesktop.GeoClue2",
+            "/org/freedesktop/GeoClue2/Manager",
+            "org.freedesktop.GeoClue2.Manager",
+        )
+        .await
+        .map_err(|e| format!("GeoClue2 manager unavailable: {e}"))?;
+
+        let client_path: OwnedObjectPath = manager
+            .call("GetClient", &())
+            .await
+            .map_err(|e| format!("GeoClue2 GetClient failed: {e}"))?;
+
+        let client = Proxy::new(
+            &conn,
+            "org.freedesktop.GeoClue2",
+            client_path.as_str(),
+            "org.freedesktop.GeoClue2.Client",
+        )
+        .await
+        .map_err(|e| format!("GeoClue2 client proxy failed: {e}"))?;
+
+        let _ = client.set_property("DesktopId", "nostrblue").await;
+        let _ = client.set_property("RequestedAccuracyLevel", 6u32).await;
+        client
+            .call::<_, _, ()>("Start", &())
+            .await
+            .map_err(|e| format!("GeoClue2 Start failed: {e}"))?;
+
+        let mut resolved: Option<(f64, f64)> = None;
+        for _ in 0..20 {
+            if let Ok(loc_path) = client.get_property::<OwnedObjectPath>("Location").await
+                && loc_path.as_str() != "/"
+                && let Ok(loc) = Proxy::new(
+                    &conn,
+                    "org.freedesktop.GeoClue2",
+                    loc_path.as_str(),
+                    "org.freedesktop.GeoClue2.Location",
+                )
+                .await
+                && let (Ok(lat), Ok(lon)) = (
+                    loc.get_property::<f64>("Latitude").await,
+                    loc.get_property::<f64>("Longitude").await,
+                )
+                && lat.is_finite()
+                && lon.is_finite()
+            {
+                resolved = Some((lat, lon));
+                break;
+            }
+            crate::timer::sleep_ms(250).await;
+        }
+        let _ = client.call::<_, _, ()>("Stop", &()).await;
+        resolved.ok_or_else(|| "GeoClue2 did not return a location fix".to_string())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err("GeoClue2 is only available on Linux".to_string())
+    }
+}
+
+#[cfg(feature = "desktop")]
+async fn ip_geolocation_fallback() -> Result<(f64, f64), String> {
+    let client = crate::http::http_client().map_err(|e| format!("HTTP client error: {e}"))?;
+    let resp = client
+        .get("https://get.geojs.io/v1/ip/geo.json")
+        .send()
+        .await
+        .map_err(|e| format!("IP geolocation fallback failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("IP geolocation returned HTTP {}", resp.status()));
+    }
+    #[derive(serde::Deserialize)]
+    struct GeoJsResp {
+        latitude: String,
+        longitude: String,
+    }
+    let body: GeoJsResp = resp
+        .json()
+        .await
+        .map_err(|e| format!("Invalid IP geolocation payload: {e}"))?;
+    let lat = body
+        .latitude
+        .trim()
+        .parse::<f64>()
+        .map_err(|_| "Invalid latitude from IP geolocation".to_string())?;
+    let lon = body
+        .longitude
+        .trim()
+        .parse::<f64>()
+        .map_err(|_| "Invalid longitude from IP geolocation".to_string())?;
+    if !lat.is_finite() || !lon.is_finite() {
+        return Err("Non-finite coordinates from IP geolocation".to_string());
+    }
+    Ok((lat, lon))
 }
 
 #[cfg(any(feature = "web", feature = "mobile_platform"))]

@@ -363,6 +363,357 @@ pub fn PersistentMusicPlayer() -> Element {
         }));
     }
 
+    // Source-bind `use_effect` MUST be declared BEFORE the Web Audio DSP
+    // `use_effect` below so toggling `dsp_lane` resets `native_source_bound`
+    // before the DSP effect runs on the freshly mounted `<audio>` element.
+    #[cfg(not(feature = "mobile_platform"))]
+    {
+        let current_track_for_bind = store.current_track().cloned();
+        let is_playing_for_bind = store.is_playing().cloned();
+        let is_visible_for_bind = store.is_visible().cloned();
+        let replay_seq_for_bind = store.replay_seq().cloned();
+        let dsp_lane_for_bind = *dsp_lane.read();
+        let mut last_replay_seq = use_signal(|| replay_seq_for_bind);
+        use_effect(use_reactive(
+            (
+                &current_track_for_bind,
+                &is_playing_for_bind,
+                &is_visible_for_bind,
+                &replay_seq_for_bind,
+                &dsp_lane_for_bind,
+            ),
+            move |(current_track, is_playing, is_visible, replay_seq, _lane)| {
+            let force_replay = replay_seq != *last_replay_seq.peek();
+            if force_replay {
+                last_replay_seq.set(replay_seq);
+            }
+            native_source_bound.set(false);
+            let bind_token = native_bind_token.bump();
+
+            let Some(track) = (if is_visible { current_track.as_ref() } else { None }) else {
+                spawn(async move {
+                    let audio_id_json = serde_json::to_string(&"global-music-player-audio")
+                        .unwrap_or_else(|_| "\"global-music-player-audio\"".to_string());
+                    let script = format!(
+                        r#"
+                        (function() {{
+                            let audio = document.getElementById({audio_id});
+                            if (window.hlsManager) {{
+                                window.hlsManager.detach({audio_id});
+                            }}
+                            if (!audio) return;
+                            audio.pause();
+                            audio.src = "";
+                            audio.currentTime = 0;
+                            if (window.podcastStorage && audio.dataset.opfsId) {{
+                                window.podcastStorage.revokeBlobUrl(audio.dataset.opfsId);
+                                delete audio.dataset.opfsId;
+                            }}
+                            delete audio.dataset.currentUrl;
+                            delete audio.dataset.pendingUrl;
+                            delete audio.dataset.bindToken;
+                        }})();
+                        "#,
+                        audio_id = audio_id_json,
+                    );
+                    let _ = document::eval(&script).await;
+                });
+                return;
+            };
+
+            let media_url = track.media_url.clone();
+            let is_live_stream = track.is_live_stream;
+            let is_hls = music_player::current_stream_is_hls()
+                || crate::utils::radio::StreamFormat::from_url(&media_url).is_hls();
+            #[cfg(feature = "web")]
+            let web_opfs_id = if !is_live_stream && !is_hls {
+                crate::stores::downloads::store::completed_download_id_for_track(track)
+            } else {
+                None
+            };
+            let effective_speed = music_player::effective_playback_speed(
+                Some(track),
+                *MUSIC_PLAYER.resolve().playback_speed().peek(),
+            );
+            let pending_seek = music_player::take_pending_seek();
+            let pending_seek_js = pending_seek
+                .filter(|s| s.is_finite() && *s > 0.0 && !is_live_stream)
+                .map(|s| format!("{s:.3}"))
+                .unwrap_or_else(|| "null".to_string());
+            let force_replay_literal = if force_replay { "true" } else { "false" };
+            let hls_mode_literal = if is_live_stream { "\"radio\"" } else { "\"vod\"" };
+            spawn(async move {
+                if is_hls
+                    && let Err(e) = ensure_audio_hls_manager().await {
+                        if native_bind_token.current() == bind_token {
+                            native_source_bound.set(false);
+                            if !music_player::try_next_stream() {
+                                music_player::set_playback_error(Some(format!(
+                                    "Failed to load HLS support: {}",
+                                    e
+                                )));
+                            }
+                        }
+                        return;
+                    }
+                #[cfg(feature = "web")]
+                let (effective_media_url, resolved_opfs_id): (String, Option<String>) =
+                    if let Some(ref dl_id) = web_opfs_id {
+                        match crate::stores::downloads::web_media::resolve_blob_url(dl_id).await {
+                            Some(blob_url) => (blob_url, Some(dl_id.clone())),
+                            None => (media_url.clone(), None),
+                        }
+                    } else {
+                        (media_url.clone(), None)
+                    };
+                #[cfg(not(feature = "web"))]
+                let (effective_media_url, resolved_opfs_id): (String, Option<String>) =
+                    (media_url.clone(), None);
+                let audio_id_json = serde_json::to_string(&audio_id)
+                    .unwrap_or_else(|_| "\"global-music-player-audio\"".to_string());
+                let media_url_json = serde_json::to_string(&effective_media_url)
+                    .unwrap_or_else(|_| "\"\"".to_string());
+                let opfs_id_json = match &resolved_opfs_id {
+                    Some(id) => serde_json::to_string(id).unwrap_or_else(|_| "null".to_string()),
+                    None => "null".to_string(),
+                };
+                let is_playing_literal = if is_playing { "true" } else { "false" };
+                let script = if is_hls {
+                    format!(
+                        r#"
+                            return (async function() {{
+                                try {{
+                                    let audio = document.getElementById({audio_id});
+                                    if (!audio) return "missing";
+                                    audio.dataset.isPlaying = {is_playing};
+                                    audio.playbackRate = {effective_speed};
+                                    if (audio.dataset.currentUrl === {media_url}) {{
+                                        audio.dataset.bindToken = "{bind_token}";
+                                        if ({force_replay}) {{
+                                            try {{ audio.currentTime = 0; }} catch (_) {{}}
+                                            try {{ await audio.play(); }} catch (e) {{
+                                                audio.dataset.isPlaying = 'false';
+                                                console.log('Play failed:', e);
+                                                return "play_rejected:" + (e.name || e.message || 'blocked');
+                                            }}
+                                        }} else if ({pending_seek} !== null) {{
+                                            try {{ audio.currentTime = {pending_seek}; }} catch (_) {{}}
+                                            if ({is_playing} && audio.paused) {{
+                                                try {{ await audio.play(); }} catch (e) {{
+                                                    audio.dataset.isPlaying = 'false';
+                                                    console.log('Play failed:', e);
+                                                    return "play_rejected:" + (e.name || e.message || 'blocked');
+                                                }}
+                                            }}
+                                        }} else if ({is_playing} && audio.paused) {{
+                                            try {{ await audio.play(); }} catch (e) {{
+                                                audio.dataset.isPlaying = 'false';
+                                                console.log('Play failed:', e);
+                                                return "play_rejected:" + (e.name || e.message || 'blocked');
+                                            }}
+                                        }} else if (!{is_playing} && !audio.paused) {{
+                                            audio.pause();
+                                        }}
+                                        return "bound:" + audio.dataset.currentUrl;
+                                    }}
+                                    if (!window.hlsManager) {{
+                                        return "error:HLS manager unavailable";
+                                    }}
+                                    const result = await window.hlsManager.attachToMedia(
+                                        {audio_id},
+                                        {media_url},
+                                        {{ forceHls: true, mode: {hls_mode} }}
+                                    );
+                                    console.log('[Radio] Stream attached:', result);
+                                    if (result && result.type === 'error') {{
+                                        console.error('[Radio] Stream attach returned error:', result.error || 'unknown');
+                                        return "error:" + (result.error || 'Failed to attach stream');
+                                    }}
+                                    if (result && result.type === 'cancelled') {{
+                                        return "cancelled";
+                                    }}
+                                    audio.dataset.currentUrl = {media_url};
+                                    audio.dataset.bindToken = "{bind_token}";
+                                    audio.playbackRate = {effective_speed};
+                                    if ({pending_seek} !== null) {{
+                                        try {{ audio.currentTime = {pending_seek}; }} catch (_) {{}}
+                                    }}
+                                    if ({is_playing}) {{
+                                        try {{ await audio.play(); }} catch (e) {{
+                                            audio.dataset.isPlaying = 'false';
+                                            console.log('Play failed:', e);
+                                            return "play_rejected:" + (e.name || e.message || 'blocked');
+                                        }}
+                                    }}
+                                    return "bound:" + audio.dataset.currentUrl;
+                                }} catch (e) {{
+                                    console.error('[Radio] Stream attach failed:', e);
+                                    return "error:" + (e.message || "Failed to attach stream");
+                                }}
+                            }})();
+                            "#,
+                        audio_id = audio_id_json,
+                        media_url = media_url_json,
+                        is_playing = is_playing_literal,
+                        bind_token = bind_token,
+                        force_replay = force_replay_literal,
+                        effective_speed = effective_speed,
+                        pending_seek = pending_seek_js,
+                        hls_mode = hls_mode_literal,
+                    )
+                } else {
+                    format!(
+                        r#"
+                            return (async function() {{
+                                let audio = document.getElementById({audio_id});
+                                if (!audio) return "missing";
+                                audio.dataset.isPlaying = {is_playing};
+                                if (window.hlsManager) {{
+                                    window.hlsManager.detach({audio_id});
+                                }}
+                                const urlChanged = audio.dataset.currentUrl !== {media_url};
+                                if (audio._nostrBlueOnCanPlay) {{
+                                    audio.removeEventListener('canplay', audio._nostrBlueOnCanPlay);
+                                    audio._nostrBlueOnCanPlay = null;
+                                }}
+                                if (audio._nostrBlueOnLoadedMeta) {{
+                                    audio.removeEventListener('loadedmetadata', audio._nostrBlueOnLoadedMeta);
+                                    audio._nostrBlueOnLoadedMeta = null;
+                                }}
+                                const seekTarget = {pending_seek};
+                                const nextOpfsId = {opfs_id};
+                                if (urlChanged) {{
+                                    if (window.podcastStorage && audio.dataset.opfsId && audio.dataset.opfsId !== nextOpfsId) {{
+                                        window.podcastStorage.revokeBlobUrl(audio.dataset.opfsId);
+                                    }}
+                                    if (nextOpfsId) {{
+                                        audio.dataset.opfsId = nextOpfsId;
+                                    }} else {{
+                                        delete audio.dataset.opfsId;
+                                    }}
+                                    audio.dataset.currentUrl = {media_url};
+                                    audio.dataset.bindToken = "{bind_token}";
+                                    audio.src = {media_url};
+                                    audio.playbackRate = {effective_speed};
+                                    const onLoadedMeta = function() {{
+                                        if (audio.dataset.currentUrl !== {media_url}) return;
+                                        audio.removeEventListener('loadedmetadata', onLoadedMeta);
+                                        audio._nostrBlueOnLoadedMeta = null;
+                                        audio.playbackRate = {effective_speed};
+                                        if (seekTarget !== null) {{
+                                            try {{ audio.currentTime = seekTarget; }} catch (_) {{}}
+                                        }}
+                                    }};
+                                    audio._nostrBlueOnLoadedMeta = onLoadedMeta;
+                                    audio.addEventListener('loadedmetadata', onLoadedMeta);
+                                    if ({is_playing}) {{
+                                        const onCanPlay = function() {{
+                                            if (audio.dataset.currentUrl !== {media_url}) return;
+                                            if (audio.dataset.currentUrl !== audio.dataset.pendingUrl) return;
+                                            if (audio.dataset.isPlaying !== 'true') return;
+                                            audio.removeEventListener('canplay', onCanPlay);
+                                            audio._nostrBlueOnCanPlay = null;
+                                            audio.playbackRate = {effective_speed};
+                                            if (seekTarget !== null && audio.currentTime < 1.0) {{
+                                                try {{ audio.currentTime = seekTarget; }} catch (_) {{}}
+                                            }}
+                                            audio.play().catch(e => {{
+                                                audio.dataset.isPlaying = 'false';
+                                                console.log('Play failed:', e.name, e.message);
+                                                audio.dispatchEvent(new Event('pause'));
+                                            }});
+                                        }};
+                                        audio._nostrBlueOnCanPlay = onCanPlay;
+                                        audio.dataset.pendingUrl = {media_url};
+                                        audio.addEventListener('canplay', onCanPlay);
+                                        audio.load();
+                                    }}
+                                }} else {{
+                                    audio.dataset.bindToken = "{bind_token}";
+                                    audio.playbackRate = {effective_speed};
+                                    if ({force_replay}) {{
+                                        try {{ audio.currentTime = 0; }} catch (_) {{}}
+                                        try {{ await audio.play(); }} catch (e) {{
+                                            audio.dataset.isPlaying = 'false';
+                                            console.log('Play failed:', e.name, e.message);
+                                            return "play_rejected:" + (e.name || e.message || 'blocked');
+                                        }}
+                                    }} else if (seekTarget !== null) {{
+                                        try {{ audio.currentTime = seekTarget; }} catch (_) {{}}
+                                        if ({is_playing} && audio.paused) {{
+                                            try {{ await audio.play(); }} catch (e) {{
+                                                audio.dataset.isPlaying = 'false';
+                                                console.log('Play failed:', e.name, e.message);
+                                                return "play_rejected:" + (e.name || e.message || 'blocked');
+                                            }}
+                                        }}
+                                    }} else if ({is_playing} && audio.paused) {{
+                                        try {{ await audio.play(); }} catch (e) {{
+                                            audio.dataset.isPlaying = 'false';
+                                            console.log('Play failed:', e.name, e.message);
+                                            return "play_rejected:" + (e.name || e.message || 'blocked');
+                                        }}
+                                    }} else if (!{is_playing} && !audio.paused) {{
+                                        audio.pause();
+                                    }}
+                                }}
+                                return "bound:" + audio.dataset.currentUrl;
+                            }})();
+                            "#,
+                        audio_id = audio_id_json,
+                        media_url = media_url_json,
+                        is_playing = is_playing_literal,
+                        bind_token = bind_token,
+                        force_replay = force_replay_literal,
+                        effective_speed = effective_speed,
+                        pending_seek = pending_seek_js,
+                        opfs_id = opfs_id_json,
+                    )
+                };
+                match document::eval(&script).await {
+                    Ok(val) => {
+                        let result = parse_audio_bind_result(val);
+                        if native_bind_token.current() == bind_token {
+                            if result == format!("bound:{}", effective_media_url) {
+                                native_source_bound.set(true);
+                                music_player::set_playback_error(None);
+                            } else if result.starts_with("play_rejected:") {
+                                // Clear `is_playing` when browser autoplay or audio.play() rejects
+                                // so V4V streaming and UI state never think stalled audio is playing.
+                                native_source_bound.set(true);
+                                music_player::pause_if_playing();
+                            } else {
+                                native_source_bound.set(false);
+                                if result == "cancelled" {
+                                    log::warn!("[Audio] Stream attach cancelled for {}", media_url);
+                                } else if !music_player::try_next_stream() {
+                                    let error_msg = result
+                                        .strip_prefix("error:")
+                                        .unwrap_or("Failed to attach stream")
+                                        .to_string();
+                                    log::error!("[Audio] {}", error_msg);
+                                    music_player::set_playback_error(Some(error_msg));
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        if native_bind_token.current() == bind_token {
+                            native_source_bound.set(false);
+                            if !music_player::try_next_stream() {
+                                let error_msg =
+                                    format!("Failed to apply audio source script: {:?}", e);
+                                log::warn!("{}", error_msg);
+                                music_player::set_playback_error(Some(error_msg));
+                            }
+                        }
+                    }
+                }
+            });
+            },
+    ));
+    }
+
     // Unified Web/Desktop Web Audio DSP graph (Voice Boost + Skip Silence) with
     // two-lane `<audio key="audio-{dsp_lane}">` isolation so opaque cross-origin
     // streams NEVER get permanently muted by a prior `createMediaElementSource`.
@@ -990,354 +1341,6 @@ pub fn PersistentMusicPlayer() -> Element {
 
     #[cfg(not(feature = "mobile_platform"))]
     {
-        let current_track_for_bind = store.current_track().cloned();
-        let is_playing_for_bind = store.is_playing().cloned();
-        let is_visible_for_bind = store.is_visible().cloned();
-        let replay_seq_for_bind = store.replay_seq().cloned();
-        let dsp_lane_for_bind = *dsp_lane.read();
-        let mut last_replay_seq = use_signal(|| replay_seq_for_bind);
-        use_effect(use_reactive(
-            (
-                &current_track_for_bind,
-                &is_playing_for_bind,
-                &is_visible_for_bind,
-                &replay_seq_for_bind,
-                &dsp_lane_for_bind,
-            ),
-            move |(current_track, is_playing, is_visible, replay_seq, _lane)| {
-            let force_replay = replay_seq != *last_replay_seq.peek();
-            if force_replay {
-                last_replay_seq.set(replay_seq);
-            }
-            native_source_bound.set(false);
-            let bind_token = native_bind_token.bump();
-
-            let Some(track) = (if is_visible { current_track.as_ref() } else { None }) else {
-                spawn(async move {
-                    let audio_id_json = serde_json::to_string(&"global-music-player-audio")
-                        .unwrap_or_else(|_| "\"global-music-player-audio\"".to_string());
-                    let script = format!(
-                        r#"
-                        (function() {{
-                            let audio = document.getElementById({audio_id});
-                            if (window.hlsManager) {{
-                                window.hlsManager.detach({audio_id});
-                            }}
-                            if (!audio) return;
-                            audio.pause();
-                            audio.src = "";
-                            audio.currentTime = 0;
-                            if (window.podcastStorage && audio.dataset.opfsId) {{
-                                window.podcastStorage.revokeBlobUrl(audio.dataset.opfsId);
-                                delete audio.dataset.opfsId;
-                            }}
-                            delete audio.dataset.currentUrl;
-                            delete audio.dataset.pendingUrl;
-                            delete audio.dataset.bindToken;
-                        }})();
-                        "#,
-                        audio_id = audio_id_json,
-                    );
-                    let _ = document::eval(&script).await;
-                });
-                return;
-            };
-
-            let media_url = track.media_url.clone();
-            let is_live_stream = track.is_live_stream;
-            let is_hls = music_player::current_stream_is_hls()
-                || crate::utils::radio::StreamFormat::from_url(&media_url).is_hls();
-            #[cfg(feature = "web")]
-            let web_opfs_id = if !is_live_stream && !is_hls {
-                crate::stores::downloads::store::completed_download_id_for_track(track)
-            } else {
-                None
-            };
-            let effective_speed = music_player::effective_playback_speed(
-                Some(track),
-                *MUSIC_PLAYER.resolve().playback_speed().peek(),
-            );
-            let pending_seek = music_player::take_pending_seek();
-            let pending_seek_js = pending_seek
-                .filter(|s| s.is_finite() && *s > 0.0 && !is_live_stream)
-                .map(|s| format!("{s:.3}"))
-                .unwrap_or_else(|| "null".to_string());
-            let force_replay_literal = if force_replay { "true" } else { "false" };
-            let hls_mode_literal = if is_live_stream { "\"radio\"" } else { "\"vod\"" };
-            spawn(async move {
-                if is_hls
-                    && let Err(e) = ensure_audio_hls_manager().await {
-                        if native_bind_token.current() == bind_token {
-                            native_source_bound.set(false);
-                            if !music_player::try_next_stream() {
-                                music_player::set_playback_error(Some(format!(
-                                    "Failed to load HLS support: {}",
-                                    e
-                                )));
-                            }
-                        }
-                        return;
-                    }
-                #[cfg(feature = "web")]
-                let (effective_media_url, resolved_opfs_id): (String, Option<String>) =
-                    if let Some(ref dl_id) = web_opfs_id {
-                        match crate::stores::downloads::web_media::resolve_blob_url(dl_id).await {
-                            Some(blob_url) => (blob_url, Some(dl_id.clone())),
-                            None => (media_url.clone(), None),
-                        }
-                    } else {
-                        (media_url.clone(), None)
-                    };
-                #[cfg(not(feature = "web"))]
-                let (effective_media_url, resolved_opfs_id): (String, Option<String>) =
-                    (media_url.clone(), None);
-                let audio_id_json = serde_json::to_string(&audio_id)
-                    .unwrap_or_else(|_| "\"global-music-player-audio\"".to_string());
-                let media_url_json = serde_json::to_string(&effective_media_url)
-                    .unwrap_or_else(|_| "\"\"".to_string());
-                let opfs_id_json = match &resolved_opfs_id {
-                    Some(id) => serde_json::to_string(id).unwrap_or_else(|_| "null".to_string()),
-                    None => "null".to_string(),
-                };
-                let is_playing_literal = if is_playing { "true" } else { "false" };
-                let script = if is_hls {
-                    format!(
-                        r#"
-                            return (async function() {{
-                                try {{
-                                    let audio = document.getElementById({audio_id});
-                                    if (!audio) return "missing";
-                                    audio.dataset.isPlaying = {is_playing};
-                                    audio.playbackRate = {effective_speed};
-                                    if (audio.dataset.currentUrl === {media_url}) {{
-                                        audio.dataset.bindToken = "{bind_token}";
-                                        if ({force_replay}) {{
-                                            try {{ audio.currentTime = 0; }} catch (_) {{}}
-                                            try {{ await audio.play(); }} catch (e) {{
-                                                audio.dataset.isPlaying = 'false';
-                                                console.log('Play failed:', e);
-                                                return "play_rejected:" + (e.name || e.message || 'blocked');
-                                            }}
-                                        }} else if ({pending_seek} !== null) {{
-                                            try {{ audio.currentTime = {pending_seek}; }} catch (_) {{}}
-                                            if ({is_playing} && audio.paused) {{
-                                                try {{ await audio.play(); }} catch (e) {{
-                                                    audio.dataset.isPlaying = 'false';
-                                                    console.log('Play failed:', e);
-                                                    return "play_rejected:" + (e.name || e.message || 'blocked');
-                                                }}
-                                            }}
-                                        }} else if ({is_playing} && audio.paused) {{
-                                            try {{ await audio.play(); }} catch (e) {{
-                                                audio.dataset.isPlaying = 'false';
-                                                console.log('Play failed:', e);
-                                                return "play_rejected:" + (e.name || e.message || 'blocked');
-                                            }}
-                                        }} else if (!{is_playing} && !audio.paused) {{
-                                            audio.pause();
-                                        }}
-                                        return "bound:" + audio.dataset.currentUrl;
-                                    }}
-                                    if (!window.hlsManager) {{
-                                        return "error:HLS manager unavailable";
-                                    }}
-                                    const result = await window.hlsManager.attachToMedia(
-                                        {audio_id},
-                                        {media_url},
-                                        {{ forceHls: true, mode: {hls_mode} }}
-                                    );
-                                    console.log('[Radio] Stream attached:', result);
-                                    if (result && result.type === 'error') {{
-                                        console.error('[Radio] Stream attach returned error:', result.error || 'unknown');
-                                        return "error:" + (result.error || 'Failed to attach stream');
-                                    }}
-                                    if (result && result.type === 'cancelled') {{
-                                        return "cancelled";
-                                    }}
-                                    audio.dataset.currentUrl = {media_url};
-                                    audio.dataset.bindToken = "{bind_token}";
-                                    audio.playbackRate = {effective_speed};
-                                    if ({pending_seek} !== null) {{
-                                        try {{ audio.currentTime = {pending_seek}; }} catch (_) {{}}
-                                    }}
-                                    if ({is_playing}) {{
-                                        try {{ await audio.play(); }} catch (e) {{
-                                            audio.dataset.isPlaying = 'false';
-                                            console.log('Play failed:', e);
-                                            return "play_rejected:" + (e.name || e.message || 'blocked');
-                                        }}
-                                    }}
-                                    return "bound:" + audio.dataset.currentUrl;
-                                }} catch (e) {{
-                                    console.error('[Radio] Stream attach failed:', e);
-                                    return "error:" + (e.message || "Failed to attach stream");
-                                }}
-                            }})();
-                            "#,
-                        audio_id = audio_id_json,
-                        media_url = media_url_json,
-                        is_playing = is_playing_literal,
-                        bind_token = bind_token,
-                        force_replay = force_replay_literal,
-                        effective_speed = effective_speed,
-                        pending_seek = pending_seek_js,
-                        hls_mode = hls_mode_literal,
-                    )
-                } else {
-                    format!(
-                        r#"
-                            return (async function() {{
-                                let audio = document.getElementById({audio_id});
-                                if (!audio) return "missing";
-                                audio.dataset.isPlaying = {is_playing};
-                                if (window.hlsManager) {{
-                                    window.hlsManager.detach({audio_id});
-                                }}
-                                const urlChanged = audio.dataset.currentUrl !== {media_url};
-                                if (audio._nostrBlueOnCanPlay) {{
-                                    audio.removeEventListener('canplay', audio._nostrBlueOnCanPlay);
-                                    audio._nostrBlueOnCanPlay = null;
-                                }}
-                                if (audio._nostrBlueOnLoadedMeta) {{
-                                    audio.removeEventListener('loadedmetadata', audio._nostrBlueOnLoadedMeta);
-                                    audio._nostrBlueOnLoadedMeta = null;
-                                }}
-                                const seekTarget = {pending_seek};
-                                const nextOpfsId = {opfs_id};
-                                if (urlChanged) {{
-                                    if (window.podcastStorage && audio.dataset.opfsId && audio.dataset.opfsId !== nextOpfsId) {{
-                                        window.podcastStorage.revokeBlobUrl(audio.dataset.opfsId);
-                                    }}
-                                    if (nextOpfsId) {{
-                                        audio.dataset.opfsId = nextOpfsId;
-                                    }} else {{
-                                        delete audio.dataset.opfsId;
-                                    }}
-                                    audio.dataset.currentUrl = {media_url};
-                                    audio.dataset.bindToken = "{bind_token}";
-                                    audio.src = {media_url};
-                                    audio.playbackRate = {effective_speed};
-                                    const onLoadedMeta = function() {{
-                                        if (audio.dataset.currentUrl !== {media_url}) return;
-                                        audio.removeEventListener('loadedmetadata', onLoadedMeta);
-                                        audio._nostrBlueOnLoadedMeta = null;
-                                        audio.playbackRate = {effective_speed};
-                                        if (seekTarget !== null) {{
-                                            try {{ audio.currentTime = seekTarget; }} catch (_) {{}}
-                                        }}
-                                    }};
-                                    audio._nostrBlueOnLoadedMeta = onLoadedMeta;
-                                    audio.addEventListener('loadedmetadata', onLoadedMeta);
-                                    if ({is_playing}) {{
-                                        const onCanPlay = function() {{
-                                            if (audio.dataset.currentUrl !== {media_url}) return;
-                                            if (audio.dataset.currentUrl !== audio.dataset.pendingUrl) return;
-                                            if (audio.dataset.isPlaying !== 'true') return;
-                                            audio.removeEventListener('canplay', onCanPlay);
-                                            audio._nostrBlueOnCanPlay = null;
-                                            audio.playbackRate = {effective_speed};
-                                            if (seekTarget !== null && audio.currentTime < 1.0) {{
-                                                try {{ audio.currentTime = seekTarget; }} catch (_) {{}}
-                                            }}
-                                            audio.play().catch(e => {{
-                                                audio.dataset.isPlaying = 'false';
-                                                console.log('Play failed:', e.name, e.message);
-                                                audio.dispatchEvent(new Event('pause'));
-                                            }});
-                                        }};
-                                        audio._nostrBlueOnCanPlay = onCanPlay;
-                                        audio.dataset.pendingUrl = {media_url};
-                                        audio.addEventListener('canplay', onCanPlay);
-                                        audio.load();
-                                    }}
-                                }} else {{
-                                    audio.dataset.bindToken = "{bind_token}";
-                                    audio.playbackRate = {effective_speed};
-                                    if ({force_replay}) {{
-                                        try {{ audio.currentTime = 0; }} catch (_) {{}}
-                                        try {{ await audio.play(); }} catch (e) {{
-                                            audio.dataset.isPlaying = 'false';
-                                            console.log('Play failed:', e.name, e.message);
-                                            return "play_rejected:" + (e.name || e.message || 'blocked');
-                                        }}
-                                    }} else if (seekTarget !== null) {{
-                                        try {{ audio.currentTime = seekTarget; }} catch (_) {{}}
-                                        if ({is_playing} && audio.paused) {{
-                                            try {{ await audio.play(); }} catch (e) {{
-                                                audio.dataset.isPlaying = 'false';
-                                                console.log('Play failed:', e.name, e.message);
-                                                return "play_rejected:" + (e.name || e.message || 'blocked');
-                                            }}
-                                        }}
-                                    }} else if ({is_playing} && audio.paused) {{
-                                        try {{ await audio.play(); }} catch (e) {{
-                                            audio.dataset.isPlaying = 'false';
-                                            console.log('Play failed:', e.name, e.message);
-                                            return "play_rejected:" + (e.name || e.message || 'blocked');
-                                        }}
-                                    }} else if (!{is_playing} && !audio.paused) {{
-                                        audio.pause();
-                                    }}
-                                }}
-                                return "bound:" + audio.dataset.currentUrl;
-                            }})();
-                            "#,
-                        audio_id = audio_id_json,
-                        media_url = media_url_json,
-                        is_playing = is_playing_literal,
-                        bind_token = bind_token,
-                        force_replay = force_replay_literal,
-                        effective_speed = effective_speed,
-                        pending_seek = pending_seek_js,
-                        opfs_id = opfs_id_json,
-                    )
-                };
-                match document::eval(&script).await {
-                    Ok(val) => {
-                        let result = parse_audio_bind_result(val);
-                        if native_bind_token.current() == bind_token {
-                            if result == format!("bound:{}", effective_media_url) {
-                                native_source_bound.set(true);
-                                music_player::set_playback_error(None);
-                            } else if result.starts_with("play_rejected:") {
-                                // Clear `is_playing` when browser autoplay or audio.play() rejects
-                                // so V4V streaming and UI state never think stalled audio is playing.
-                                native_source_bound.set(true);
-                                music_player::pause_if_playing();
-                            } else {
-                                native_source_bound.set(false);
-                                if result == "cancelled" {
-                                    log::warn!("[Audio] Stream attach cancelled for {}", media_url);
-                                } else if !music_player::try_next_stream() {
-                                    let error_msg = result
-                                        .strip_prefix("error:")
-                                        .unwrap_or("Failed to attach stream")
-                                        .to_string();
-                                    log::error!("[Audio] {}", error_msg);
-                                    music_player::set_playback_error(Some(error_msg));
-                                }
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        if native_bind_token.current() == bind_token {
-                            native_source_bound.set(false);
-                            if !music_player::try_next_stream() {
-                                let error_msg =
-                                    format!("Failed to apply audio source script: {:?}", e);
-                                log::warn!("{}", error_msg);
-                                music_player::set_playback_error(Some(error_msg));
-                            }
-                        }
-                    }
-                }
-            });
-            },
-    ));
-    }
-
-    #[cfg(not(feature = "mobile_platform"))]
-    {
         let audio_id_for_volume = audio_id.to_string();
         let volume_memo = use_memo(move || {
             let store = MUSIC_PLAYER.resolve();
@@ -1350,6 +1353,7 @@ pub fn PersistentMusicPlayer() -> Element {
         });
         use_effect(move || {
             let volume_value = *volume_memo.read();
+            let _lane = *dsp_lane.read();
             let audio_id_clone = audio_id_for_volume.clone();
             spawn(async move {
                 let audio_id_json = serde_json::to_string(&audio_id_clone)

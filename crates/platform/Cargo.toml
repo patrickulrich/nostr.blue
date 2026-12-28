@@ -31,10 +31,12 @@ desktop = [
     "native",
     "external_payment_uris",
     "dep:arboard",
+    "dep:chacha20poly1305",
     "dep:keyring",
     "dep:mpris-server",
     "dep:notify-rust",
     "dep:rfd",
+    "dep:scrypt",
     "dep:webbrowser",
 ]
 mobile = [
@@ -60,6 +62,7 @@ native = [
     "reqwest/socks",
     "tokio/rt-multi-thread",
     "tokio/fs",
+    "tokio/io-util",
     "tokio/net",
     "getrandom/std",
 ]
@@ -145,6 +148,7 @@ web-sys = { workspace = true, optional = true, features = [
 ] }
 
 # Native / desktop / mobile dependencies
+chacha20poly1305 = { workspace = true, optional = true }
 dirs = { version = "6.0.0", optional = true }
 arboard = { version = "3.4", optional = true }
 # OS keyring (Secret Service via pure-Rust zbus on Linux, Keychain on macOS,
@@ -153,6 +157,8 @@ keyring = { version = "4.2", optional = true }
 # Desktop OS notifications (verified MIT OR Apache-2.0 in Cargo.lock / LICENSE-{MIT,Apache}).
 notify-rust = { version = "4", optional = true }
 rfd = { version = "0.17", optional = true }
+# Scrypt KDF for encrypted headless desktop fallback vault (verified MIT OR Apache-2.0 in Cargo.lock).
+scrypt = { version = "0.12", default-features = false, optional = true }
 webbrowser = { version = "1.0", optional = true }
 jni = { version = "0.21", optional = true }
 ndk-context = { version = "0.1", optional = true }

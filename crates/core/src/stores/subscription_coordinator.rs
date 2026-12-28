@@ -1014,8 +1014,9 @@ pub async fn run_poll_votes_live_loop() {
         let live_filter = Filter::new()
             .kind(Kind::PollResponse)
             .events(active_ids.clone())
-            .since(Timestamp::now())
-            .limit(0);
+            .since(Timestamp::from_secs(
+                crate::platform::timestamp::now_secs().saturating_sub(60),
+            ));
         let sub_target = if !target_urls.is_empty() {
             let targets: Vec<_> = target_urls
                 .into_iter()

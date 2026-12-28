@@ -340,17 +340,17 @@ pub async fn publish_issue_comment(
     use nostr::nips::nip22::CommentTarget;
     let root_target = CommentTarget::event(issue_id, Kind::GitIssue, Some(issue_author), None);
     let comment_to = CommentTarget::event(issue_id, Kind::GitIssue, Some(issue_author), None);
-    let mut builder = CommentBuilder::new(content, comment_to)
+    let builder = CommentBuilder::new(content, comment_to)
         .root(root_target)
         .into_event_builder();
-    let (resolved_coord, relays) = if let Some(coord) = repository {
+    let (_resolved_coord, relays) = if let Some(coord) = repository {
         (Some(coord.clone()), repo_relays_for_coordinate(coord))
     } else {
         issue_repo_context(&issue_id.to_hex())
     };
-    if let Some(coord) = resolved_coord {
-        builder = builder.tag(Tag::coordinate(coord, None));
-    }
+    // Do NOT attach the repository coordinate as a lowercase `a` tag: in NIP-22
+    // `kind:1111`, lowercase `a` declares the direct parent (which is the issue
+    // `e`, not the repository). We still publish to `relays` resolved above.
     let event = publish_code_event(builder, &relays, QueueEventType::GitHosting).await?;
     Ok(event.id)
 }

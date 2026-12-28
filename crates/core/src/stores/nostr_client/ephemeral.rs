@@ -43,7 +43,10 @@ pub async fn ephemeral_client(
             continue;
         };
         match client.add_relay(relay_url).capabilities(caps).await {
-            Ok(_) => added += 1,
+            Ok(true) => added += 1,
+            Ok(false) => {
+                log::debug!("ephemeral_client: relay '{url}' already present in ephemeral pool");
+            }
             Err(e) => log::warn!("ephemeral_client: failed to add relay '{url}': {e}"),
         }
     }

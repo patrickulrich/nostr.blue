@@ -135,20 +135,30 @@ pub async fn hydrate_original(original_id: &EventId) -> Option<Event> {
 /// IDs so multi-reposter bundling (`FeedItem::Composite`) works identically for
 /// empty-content NIP-18 reposts and inline reposts.
 pub fn select_hydration_candidates(events: &[Event]) -> Vec<Event> {
-    let mut unique_originals: HashSet<EventId> = HashSet::new();
-    let mut seen_pairs: HashSet<(EventId, nostr::key::PublicKey)> = HashSet::new();
+    let mut unique_originals: HashSet<String> = HashSet::new();
+    let mut seen_pairs: HashSet<(String, nostr::key::PublicKey)> = HashSet::new();
     let mut out = Vec::new();
     for event in events {
         if crate::utils::repost::is_repost(event)
             && crate::utils::repost::extract_reposted_event(event).is_err()
-            && let Some(ref_id) = crate::utils::repost::repost_original_ref(event)
         {
-            if !unique_originals.contains(&ref_id) && unique_originals.len() >= MAX_HYDRATION_BATCH
+            let target_key = if let Some(ref_id) = crate::utils::repost::repost_original_ref(event)
+            {
+                Some(format!("e:{}", ref_id.to_hex()))
+            } else {
+                crate::utils::repost::repost_original_coordinate(event)
+                    .map(|(coord, _)| format!("a:{coord}"))
+            };
+            let Some(target_key) = target_key else {
+                continue;
+            };
+            if !unique_originals.contains(&target_key)
+                && unique_originals.len() >= MAX_HYDRATION_BATCH
             {
                 continue;
             }
-            if seen_pairs.insert((ref_id, event.pubkey)) {
-                unique_originals.insert(ref_id);
+            if seen_pairs.insert((target_key.clone(), event.pubkey)) {
+                unique_originals.insert(target_key);
                 out.push(event.clone());
             }
         }
@@ -157,55 +167,149 @@ pub fn select_hydration_candidates(events: &[Event]) -> Vec<Event> {
 }
 
 /// Batch hydration for load paths, returning `(repost, original)` pairs:
-/// one `ids` REQ for the whole page's dropped reposts (bounded by
-/// [`MAX_HYDRATION_BATCH`] unique originals). Unfound originals are recorded
-/// against the dead-list; cooldown-exhausted ones are skipped entirely.
+/// one `ids` REQ (plus coordinate filters for `a`-only kind-16 reposts) for
+/// the whole page's dropped reposts, honoring inline `slice[2]` relay hints.
 pub async fn hydrate_repost_pairs(reposts: Vec<Event>) -> Vec<(Event, Event)> {
     if reposts.is_empty() {
         return Vec::new();
     }
 
-    // Collect up to MAX_HYDRATION_BATCH unique eligible original IDs while
-    // preserving all reposters referencing each eligible ID.
     let mut unique_ids: Vec<EventId> = Vec::new();
     let mut unique_set: HashSet<EventId> = HashSet::new();
-    let mut eligible: Vec<(Event, EventId)> = Vec::new();
+    let mut eligible_by_id: Vec<(Event, EventId)> = Vec::new();
+    let mut eligible_by_coord: Vec<(Event, nostr::nips::nip01::Coordinate)> = Vec::new();
+    let mut unique_coords: Vec<nostr::nips::nip01::Coordinate> = Vec::new();
+    let mut unique_coord_keys: HashSet<String> = HashSet::new();
+    let mut hint_relays: Vec<String> = Vec::new();
+
     for repost in reposts {
-        let Some(ref_id) = crate::utils::repost::repost_original_ref(&repost) else {
-            continue;
-        };
-        if !hydration_eligible(&ref_id) {
-            continue;
+        if let Some(hint) = crate::utils::repost::repost_original_relay_hint(&repost) {
+            let upgraded = crate::utils::relay::upgrade_to_secure_relay_url(&hint);
+            if crate::stores::relay::coverage::is_connectable_relay_url(&upgraded)
+                && !hint_relays.contains(&upgraded)
+                && hint_relays.len() < 6
+            {
+                hint_relays.push(upgraded);
+            }
         }
-        if !unique_set.contains(&ref_id) {
-            if unique_ids.len() >= MAX_HYDRATION_BATCH {
+        if let Some(ref_id) = crate::utils::repost::repost_original_ref(&repost) {
+            if !hydration_eligible(&ref_id) {
                 continue;
             }
-            unique_set.insert(ref_id);
-            unique_ids.push(ref_id);
+            if !unique_set.contains(&ref_id) {
+                if unique_ids.len() + unique_coords.len() >= MAX_HYDRATION_BATCH {
+                    continue;
+                }
+                unique_set.insert(ref_id);
+                unique_ids.push(ref_id);
+            }
+            eligible_by_id.push((repost, ref_id));
+        } else if let Some((coord, _)) = crate::utils::repost::repost_original_coordinate(&repost) {
+            let key = coord.to_string();
+            if !unique_coord_keys.contains(&key) {
+                if unique_ids.len() + unique_coords.len() >= MAX_HYDRATION_BATCH {
+                    continue;
+                }
+                unique_coord_keys.insert(key);
+                unique_coords.push(coord.clone());
+            }
+            eligible_by_coord.push((repost, coord));
         }
-        eligible.push((repost, ref_id));
     }
-    if unique_ids.is_empty() {
+    if unique_ids.is_empty() && unique_coords.is_empty() {
         return Vec::new();
     }
 
-    let filter = Filter::new().ids(unique_ids.clone()).limit(unique_ids.len());
-    let fetched = match nostr_client::fetch(filter, nostr_client::FetchProfile::Fast).await {
-        Ok(events) => events,
-        Err(e) => {
-            log::debug!("Repost-original batch fetch failed: {}", e);
-            return Vec::new();
+    let mut by_id: HashMap<EventId, Event> = HashMap::new();
+    let mut by_coord: HashMap<String, Event> = HashMap::new();
+
+    if !unique_ids.is_empty() {
+        let filter = Filter::new().ids(unique_ids.clone()).limit(unique_ids.len());
+        if let Ok(events) =
+            nostr_client::fetch(filter.clone(), nostr_client::FetchProfile::Fast).await
+        {
+            for ev in events {
+                by_id.insert(ev.id, ev);
+            }
         }
-    };
-    let by_id: HashMap<EventId, Event> = fetched
-        .into_iter()
-        .map(|event| (event.id, event))
-        .collect();
+        // Fallback to inline `slice[2]` relay hints for any IDs missed by the main pool.
+        let missing_ids: Vec<EventId> = unique_ids
+            .iter()
+            .copied()
+            .filter(|id| !by_id.contains_key(id))
+            .collect();
+        if !missing_ids.is_empty()
+            && !hint_relays.is_empty()
+            && let Some(client) = nostr_client::get_client()
+        {
+            let hint_filter = Filter::new().ids(missing_ids.clone()).limit(missing_ids.len());
+            let ephemeral =
+                crate::stores::relay::coverage::connect_ephemeral_relays_guarded(&client, &hint_relays)
+                    .await;
+            let targets: Vec<String> = ephemeral.connected.iter().map(|u| u.to_string()).collect();
+            if !targets.is_empty()
+                && let Ok(events) = crate::stores::relay::connection::fetch_events_from_relays(
+                    &client,
+                    hint_filter,
+                    targets,
+                    std::time::Duration::from_secs(3),
+                )
+                .await
+            {
+                for ev in events {
+                    by_id.insert(ev.id, ev);
+                }
+            }
+            ephemeral.cleanup().await;
+        }
+    }
+
+    for coord in &unique_coords {
+        let mut f = Filter::new()
+            .author(coord.public_key)
+            .kind(coord.kind)
+            .limit(1);
+        if !coord.identifier.is_empty() {
+            f = f.identifier(coord.identifier.as_str());
+        }
+        let mut found = nostr_client::fetch(f.clone(), nostr_client::FetchProfile::Fast)
+            .await
+            .ok()
+            .and_then(|evs| {
+                evs.into_iter()
+                    .max_by_key(|e| (e.created_at, std::cmp::Reverse(e.id)))
+            });
+        if found.is_none()
+            && !hint_relays.is_empty()
+            && let Some(client) = nostr_client::get_client()
+        {
+            let ephemeral =
+                crate::stores::relay::coverage::connect_ephemeral_relays_guarded(&client, &hint_relays)
+                    .await;
+            let targets: Vec<String> = ephemeral.connected.iter().map(|u| u.to_string()).collect();
+            if !targets.is_empty()
+                && let Ok(evs) = crate::stores::relay::connection::fetch_events_from_relays(
+                    &client,
+                    f,
+                    targets,
+                    std::time::Duration::from_secs(3),
+                )
+                .await
+            {
+                found = evs
+                    .into_iter()
+                    .max_by_key(|e| (e.created_at, std::cmp::Reverse(e.id)));
+            }
+            ephemeral.cleanup().await;
+        }
+        if let Some(ev) = found {
+            by_coord.insert(coord.to_string(), ev);
+        }
+    }
 
     let mut pairs = Vec::new();
     let mut failed_ids: HashSet<EventId> = HashSet::new();
-    for (repost, ref_id) in eligible {
+    for (repost, ref_id) in eligible_by_id {
         match by_id.get(&ref_id) {
             Some(original) => {
                 if let Err(reason) = crate::utils::repost::validate_repost_target(&repost, original)
@@ -225,6 +329,20 @@ pub async fn hydrate_repost_pairs(reposts: Vec<Event>) -> Vec<(Event, Event)> {
             None => {
                 failed_ids.insert(ref_id);
             }
+        }
+    }
+    for (repost, coord) in eligible_by_coord {
+        if let Some(original) = by_coord.get(&coord.to_string()) {
+            if let Err(reason) = crate::utils::repost::validate_repost_target(&repost, original) {
+                log::debug!(
+                    "Skipping hydrated coordinate repost {} -> {}: {}",
+                    repost.id,
+                    coord,
+                    reason
+                );
+                continue;
+            }
+            pairs.push((repost, original.clone()));
         }
     }
     for ref_id in failed_ids {

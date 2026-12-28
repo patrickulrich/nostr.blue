@@ -81,13 +81,19 @@ mod imp {
 
     impl RootInterface for MprisPlayer {
         async fn raise(&self) -> fdo::Result<()> {
+            crate::desktop_commands::send_desktop_command(
+                crate::desktop_commands::DesktopCommand::ShowWindow,
+            );
             Ok(())
         }
         async fn quit(&self) -> fdo::Result<()> {
+            crate::desktop_commands::send_desktop_command(
+                crate::desktop_commands::DesktopCommand::QuitApp,
+            );
             Ok(())
         }
         async fn can_quit(&self) -> fdo::Result<bool> {
-            Ok(false)
+            Ok(true)
         }
         async fn fullscreen(&self) -> fdo::Result<bool> {
             Ok(false)
@@ -99,7 +105,7 @@ mod imp {
             Ok(false)
         }
         async fn can_raise(&self) -> fdo::Result<bool> {
-            Ok(false)
+            Ok(true)
         }
         async fn has_track_list(&self) -> fdo::Result<bool> {
             Ok(false)

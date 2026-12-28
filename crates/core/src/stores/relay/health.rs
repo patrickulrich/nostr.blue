@@ -139,10 +139,18 @@ pub(crate) fn next_failure_streak(
 }
 
 /// Query the SDK pool and update RELAY_HEALTH with current status.
-/// Returns the number of connected relays.
+/// Returns the number of connected user/default/discovery relays (excluding
+/// ephemeral GOSSIP-only relays from user-relay health & eviction streaks).
 pub async fn poll_relay_health(client: &Client) -> usize {
-    let relays = client.relays().await;
-    let connected = relays.values().filter(|r| r.status().is_connected()).count();
+    let relays = client.relays().all().await;
+    let is_tracked_relay = |relay: &nostr_sdk::relay::Relay| {
+        let caps = relay.capabilities();
+        caps.has_read() || caps.has_write() || caps.has_discovery()
+    };
+    let connected = relays
+        .values()
+        .filter(|r| is_tracked_relay(r) && r.status().is_connected())
+        .count();
     let is_online = *crate::stores::ui::online_status::ONLINE_STATUS.peek();
     // E5: Never accrue consecutive failure streaks while offline or when zero
     // relays are connected (full network outage / device sleep), otherwise a
@@ -151,7 +159,7 @@ pub async fn poll_relay_health(client: &Client) -> usize {
     let mut new_state = RelayHealthState::default();
 
     for (url, relay) in &relays {
-        let url_str = url.to_string();
+        let url_str = url.as_str().trim_end_matches('/').to_string();
         let status = relay.status();
         let is_connected = status.is_connected();
 
@@ -162,17 +170,17 @@ pub async fn poll_relay_health(client: &Client) -> usize {
             .cloned()
             .unwrap_or_default();
 
-        // R4 + E5: only genuine outage states accrue failures, and only when
-        // the device is online with at least one reachable relay.
-        let (consecutive_failures, consecutive_connecting_polls) = if freeze_failures {
-            (prev.consecutive_failures, prev.consecutive_connecting_polls)
-        } else {
-            next_failure_streak(
-                status,
-                prev.consecutive_failures,
-                prev.consecutive_connecting_polls,
-            )
-        };
+        // Only accrue eviction failure streaks for non-GOSSIP-only pool members.
+        let (consecutive_failures, consecutive_connecting_polls) =
+            if freeze_failures || !is_tracked_relay(relay) {
+                (prev.consecutive_failures, prev.consecutive_connecting_polls)
+            } else {
+                next_failure_streak(
+                    status,
+                    prev.consecutive_failures,
+                    prev.consecutive_connecting_polls,
+                )
+            };
 
         let last_connected_at = if is_connected {
             Some(now_millis())
@@ -422,8 +430,10 @@ pub async fn prune_unconnectable_relays(client: &Client, pruned: &mut std::colle
 
 /// Update the `RELAY_CONNECTED` and `RELAY_POOL` UI signals from SDK state.
 pub async fn sync_ui_signals(client: &Client) {
-    let relays = client.relays().await;
-    let any_connected = relays.values().any(|r| r.status().is_connected());
+    let all_relays = client.relays().all().await;
+    let any_connected = all_relays
+        .values()
+        .any(|r| (r.capabilities().has_read() || r.capabilities().has_write()) && r.status().is_connected());
 
     if any_connected && !*super::signals::RELAY_CONNECTED.peek() {
         *super::signals::RELAY_CONNECTED.write() = true;
@@ -434,24 +444,34 @@ pub async fn sync_ui_signals(client: &Client) {
     let metadata = super::nip65::USER_RELAY_METADATA.read().clone();
     let mut relay_infos = Vec::new();
 
-    for (url, relay) in &relays {
-        let url_str = url.to_string();
+    for (url, relay) in &all_relays {
+        let caps = relay.capabilities();
+        if !caps.has_read() && !caps.has_write() {
+            continue;
+        }
+        let url_str = url.as_str().trim_end_matches('/').to_string();
         let status = if relay.status().is_connected() {
             nostr_sdk::relay::RelayStatus::Connected
         } else {
             nostr_sdk::relay::RelayStatus::Disconnected
         };
 
-        let caps = relay.capabilities();
+        let is_default = super::pool::DEFAULT_RELAYS
+            .iter()
+            .any(|d| d.trim_end_matches('/') == url_str);
         let (has_read, has_write, source) = if let Some(ref m) = metadata {
-            if let Some(user_relay) = m.relays.iter().find(|r| r.url == url_str) {
+            if let Some(user_relay) = m
+                .relays
+                .iter()
+                .find(|r| r.url.trim_end_matches('/') == url_str)
+            {
                 (user_relay.read, user_relay.write, super::signals::RelaySource::UserNip65)
-            } else if super::pool::DEFAULT_RELAYS.contains(&url_str.as_str()) {
+            } else if is_default {
                 (true, true, super::signals::RelaySource::Default)
             } else {
                 (caps.has_read(), caps.has_write(), super::signals::RelaySource::Manual)
             }
-        } else if super::pool::DEFAULT_RELAYS.contains(&url_str.as_str()) {
+        } else if is_default {
             (true, true, super::signals::RelaySource::Default)
         } else {
             (caps.has_read(), caps.has_write(), super::signals::RelaySource::Manual)

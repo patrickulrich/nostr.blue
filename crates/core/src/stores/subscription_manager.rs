@@ -99,9 +99,11 @@ impl SpawnedSubscription {
     pub async fn shutdown(mut self) {
         crate::stores::subscription_coordinator::unregister_subscription_holder(&self.sub_id);
         if let Some(handle) = self.handle.take() {
+            // `SubscriptionHandle::unregister()` already issues `client.unsubscribe()`.
             handle.unregister().await;
+        } else {
+            let _ = self.client.unsubscribe(&self.sub_id).await;
         }
-        let _ = self.client.unsubscribe(&self.sub_id).await;
         log::debug!("spawn_subscription: closed {:?}", self.sub_id);
         self.closed = true;
         // Release the fallback lifeline explicitly: dropping the sender ends
@@ -131,8 +133,9 @@ impl Drop for SpawnedSubscription {
         crate::platform::spawn::spawn_cleanup_catch_unwind("sub_drop", async move {
             if let Some(handle) = handle {
                 handle.unregister().await;
+            } else {
+                let _ = client.unsubscribe(&sub_id).await;
             }
-            let _ = client.unsubscribe(&sub_id).await;
         });
     }
 }

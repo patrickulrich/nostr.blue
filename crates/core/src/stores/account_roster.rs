@@ -265,18 +265,21 @@ pub fn record_active_account(
         return;
     }
     // Mirror active encrypted key material into per-account namespace if present.
-    // Skip mirroring Google-Drive-backup sessions whose ncryptsec uses an
-    // un-unlockable generated password (they restore via Google OAuth instead).
-    if method == RosterLoginMethod::PrivateKey
-        && storage::get_string("google_backup_user").is_none()
-    {
+    // Skip recording Google-Drive-backup sessions whose ncryptsec uses a
+    // one-shot auto-generated password: they cannot be unlocked via the roster
+    // password prompt and restore through Google OAuth instead.
+    if method == RosterLoginMethod::PrivateKey {
+        if storage::get_string("google_backup_user").is_some() {
+            return;
+        }
         if let Some(ncryptsec) = storage::get_string("nostr_ncryptsec") {
             let _ = secure_storage::set_secret(&account_ncryptsec_key(&pk), &ncryptsec);
         }
     } else if method == RosterLoginMethod::RemoteSigner
-        && let Some(app_keys) = secure_storage::get_secret("nostr_app_keys") {
-            let _ = secure_storage::set_secret(&account_app_keys_key(&pk), &app_keys);
-        }
+        && let Some(app_keys) = secure_storage::get_secret("nostr_app_keys")
+    {
+        let _ = secure_storage::set_secret(&account_app_keys_key(&pk), &app_keys);
+    }
 
     let mut roster = load_roster();
     upsert_account_in(

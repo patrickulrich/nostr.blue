@@ -154,6 +154,10 @@ pub struct PasswordPromptState {
     /// Optional account display label to announce via `UserNotice::AccountSwitched`
     /// only after unlock completes (`D11`).
     pub pending_switch_label: Option<String>,
+    /// True when this prompt was opened to switch from an already-signed-in
+    /// account to another roster account (so canceling must leave the current
+    /// session intact rather than calling `teardown_cancelled_session`).
+    pub is_account_switch: bool,
     /// Error message from last attempt
     pub error: Option<String>,
     /// Whether decryption is in progress

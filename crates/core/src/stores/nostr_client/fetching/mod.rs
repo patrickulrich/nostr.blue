@@ -99,8 +99,11 @@ pub async fn query_db_multi(
 /// Summary of a deduplicated multi-relay NIP-77 negentropy reconciliation.
 #[derive(Debug, Clone, Default)]
 pub struct DedupedSyncReport {
+    pub local: usize,
+    pub remote: usize,
     pub received: usize,
     pub sent: usize,
+    pub send_failures: usize,
     pub succeeded: usize,
     pub failed: Vec<(RelayUrl, String)>,
 }
@@ -108,12 +111,8 @@ pub struct DedupedSyncReport {
 /// Reconcile a single `filter` against multiple target relays while querying
 /// `database().negentropy_items(filter)` **once** instead of once per relay.
 ///
-/// `Client::sync(filter).with(targets)` calls `database.negentropy_items(...)`
-/// inside a loop per target relay (`nostr-sdk 0.45.4` `client/api/sync.rs`),
-/// which repeats full SQLite scans and tag JSON parsing N times on WASM and
-/// runs all relays concurrently. Precomputing `items` once and driving
-/// `Relay::sync(filter).items(items)` with bounded concurrency avoids the
-/// N× DB scan and smooths CPU/memory pressure.
+/// Deduplicates `targets`, skips relays without `can_read()`, and drives
+/// `Relay::sync(filter).items(items)` with bounded concurrency.
 pub async fn sync_filter_with_relays_deduped(
     client: &Client,
     filter: Filter,
@@ -128,6 +127,12 @@ pub async fn sync_filter_with_relays_deduped(
         return Ok(DedupedSyncReport::default());
     }
 
+    let mut seen_targets: HashSet<RelayUrl> = HashSet::with_capacity(targets.len());
+    let deduped_targets: Vec<RelayUrl> = targets
+        .into_iter()
+        .filter(|u| seen_targets.insert(u.clone()))
+        .collect();
+
     let items = client
         .database()
         .negentropy_items(filter.clone())
@@ -135,11 +140,17 @@ pub async fn sync_filter_with_relays_deduped(
         .map_err(|e| format!("negentropy_items failed: {e}"))?;
 
     let mut pool_relays = client.relays().all().await;
-    let mut resolved = Vec::with_capacity(targets.len());
+    let mut resolved = Vec::with_capacity(deduped_targets.len());
     let mut report = DedupedSyncReport::default();
 
-    for url in targets {
+    for url in deduped_targets {
         if let Some(relay) = pool_relays.remove(&url) {
+            if !relay.capabilities().can_read() {
+                report
+                    .failed
+                    .push((url, "relay does not have READ capability".to_string()));
+                continue;
+            }
             resolved.push((url, relay));
         } else {
             report
@@ -166,22 +177,35 @@ pub async fn sync_filter_with_relays_deduped(
         .collect()
         .await;
 
+    let mut local_ids: HashSet<EventId> = HashSet::new();
+    let mut remote_ids: HashSet<EventId> = HashSet::new();
     let mut received_ids: HashSet<EventId> = HashSet::new();
     let mut sent_ids: HashSet<EventId> = HashSet::new();
+    let mut send_failures = 0usize;
     for (url, res) in results {
         match res {
             Ok(summary) => {
                 report.succeeded += 1;
+                local_ids.extend(summary.local);
+                remote_ids.extend(summary.remote);
                 received_ids.extend(summary.received);
                 sent_ids.extend(summary.sent);
+                send_failures += summary
+                    .send_failures
+                    .values()
+                    .map(|events| events.len())
+                    .sum::<usize>();
             }
             Err(e) => {
                 report.failed.push((url, e.to_string()));
             }
         }
     }
+    report.local = local_ids.len();
+    report.remote = remote_ids.len();
     report.received = received_ids.len();
     report.sent = sent_ids.len();
+    report.send_failures = send_failures;
     Ok(report)
 }
 

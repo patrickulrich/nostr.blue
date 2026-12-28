@@ -112,7 +112,7 @@ pub async fn hydrate_commerce_deletions_from_db() {
 /// Check whether a signed commerce event is live (not NIP-40 expired, not NIP-09
 /// deleted by `e` or `a` tag, and author not NIP-62 vanished).
 pub fn is_event_live_commerce(event: &NostrEvent, now_secs_val: u64) -> bool {
-    if event.is_expired_at(Timestamp::from(now_secs_val)) {
+    if nostrblue_protocol::event::is_event_expired_at(event, now_secs_val) {
         return false;
     }
     if event_cache::is_event_deleted_peek(&event.id, &event.pubkey) {
@@ -409,10 +409,15 @@ pub async fn sync_my_catalog_negentropy() -> Result<usize> {
             .filter_map(|u| nostr::types::url::RelayUrl::parse(&u).ok())
             .collect();
     for (url, relay) in client.relays().all().await {
-        if relay.capabilities().has_write() && !urls.contains(&url) {
+        if relay.capabilities().can_read()
+            && (relay.capabilities().has_write() || urls.contains(&url))
+            && !crate::stores::relay::nip11_info::is_nip77_unsupported(url.as_str())
+            && !urls.contains(&url)
+        {
             urls.push(url);
         }
     }
+    urls.retain(|u| !crate::stores::relay::nip11_info::is_nip77_unsupported(u.as_str()));
     if urls.is_empty() {
         return Ok(0);
     }
@@ -432,6 +437,17 @@ pub async fn sync_my_catalog_negentropy() -> Result<usize> {
         4,
     )
     .await?;
+    for (failed_url, err_msg) in &report.failed {
+        let lower = err_msg.to_ascii_lowercase();
+        if lower.contains("negentropy")
+            || lower.contains("unsupported")
+            || lower.contains("not supported")
+            || lower.contains("neg-err")
+            || lower.contains("unknown message")
+        {
+            crate::stores::relay::nip11_info::mark_nip77_unsupported(failed_url.as_str());
+        }
+    }
     hydrate_commerce_deletions_from_db().await;
     Ok(report.received)
 }

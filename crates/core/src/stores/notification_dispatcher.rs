@@ -252,11 +252,10 @@ impl NotificationDispatcher {
     ) -> (u64, tokio::sync::mpsc::UnboundedReceiver<std::sync::Arc<nostr::event::Event>>) {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let client_gen = if inner.active_generation != 0 {
-            inner.active_generation
-        } else {
-            crate::stores::nostr_client::client_generation()
-        };
+        // Always stamp the current global client generation so a subscription
+        // registered right after a client rebuild is never tagged with the old
+        // dispatcher generation before `start_listener` swaps clients.
+        let client_gen = crate::stores::nostr_client::client_generation();
         let id = inner.next_id;
         inner.next_id += 1;
         inner.subscribers.entry(sub_id).or_default().push((id, client_gen, tx));
@@ -395,29 +394,32 @@ impl NotificationDispatcher {
                                                     crate::stores::relay::refusal::mark_auth_in_flight(&relay_url);
                                                 }
                                             }
-                                            RelayMessage::Ok { status: true, .. } => {
-                                                if crate::stores::relay::refusal::clear_auth_in_flight(&relay_url) {
+                                            RelayMessage::Ok {
+                                                event_id,
+                                                status: true,
+                                                ..
+                                            } => {
+                                                if crate::stores::relay::refusal::clear_auth_in_flight_for_event(
+                                                    &relay_url,
+                                                    *event_id,
+                                                ) {
                                                     crate::stores::relay::refusal::clear_relay_refusal(&relay_url);
                                                     log::debug!("NIP-42 AUTH completed on {relay_url}; cleared refusal stamp");
                                                 }
                                             }
                                             RelayMessage::Ok {
+                                                event_id,
                                                 status: false,
                                                 message,
-                                                ..
                                             } => {
                                                 crate::stores::relay::refusal::record_learned_hint_from_message(
                                                     &relay_url,
                                                     message,
                                                 );
-                                                let lower = message.trim().to_ascii_lowercase();
-                                                if lower.contains("auth")
-                                                    || lower.starts_with("restricted:")
-                                                    || lower.starts_with("blocked:")
-                                                    || lower.starts_with("invalid:")
-                                                {
-                                                    let _ = crate::stores::relay::refusal::clear_auth_in_flight(&relay_url);
-                                                }
+                                                let _ = crate::stores::relay::refusal::clear_auth_in_flight_for_event(
+                                                    &relay_url,
+                                                    *event_id,
+                                                );
                                             }
                                             _ => {}
                                         }
@@ -658,29 +660,32 @@ impl NotificationDispatcher {
                                         crate::stores::relay::refusal::mark_auth_in_flight(&relay_url);
                                     }
                                 }
-                                RelayMessage::Ok { status: true, .. } => {
-                                    if crate::stores::relay::refusal::clear_auth_in_flight(&relay_url) {
+                                RelayMessage::Ok {
+                                    event_id,
+                                    status: true,
+                                    ..
+                                } => {
+                                    if crate::stores::relay::refusal::clear_auth_in_flight_for_event(
+                                        &relay_url,
+                                        *event_id,
+                                    ) {
                                         crate::stores::relay::refusal::clear_relay_refusal(&relay_url);
                                         log::debug!("NIP-42 AUTH completed on {relay_url}; cleared refusal stamp");
                                     }
                                 }
                                 RelayMessage::Ok {
+                                    event_id,
                                     status: false,
                                     message,
-                                    ..
                                 } => {
                                     crate::stores::relay::refusal::record_learned_hint_from_message(
                                         &relay_url,
                                         message,
                                     );
-                                    let lower = message.trim().to_ascii_lowercase();
-                                    if lower.contains("auth")
-                                        || lower.starts_with("restricted:")
-                                        || lower.starts_with("blocked:")
-                                        || lower.starts_with("invalid:")
-                                    {
-                                        let _ = crate::stores::relay::refusal::clear_auth_in_flight(&relay_url);
-                                    }
+                                    let _ = crate::stores::relay::refusal::clear_auth_in_flight_for_event(
+                                        &relay_url,
+                                        *event_id,
+                                    );
                                 }
                                 _ => {}
                             }

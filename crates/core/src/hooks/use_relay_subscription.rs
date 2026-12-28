@@ -547,9 +547,12 @@ fn spawn_fallback_listener(
     cancelled_flag: Arc<AtomicBool>,
 ) -> tokio::sync::oneshot::Sender<()> {
     let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
+    // Subscribe to the broadcast notification stream synchronously BEFORE
+    // spawning so early events emitted right after `client.subscribe()` never
+    // race the spawned task's first poll.
+    let mut notifications = client.notifications();
     crate::platform::spawn::spawn_catch_unwind("relay_fallback", async move {
         use futures::FutureExt;
-        let mut notifications = client.notifications();
         let mut recent = crate::stores::notification_dispatcher::RecentEvents::new();
         loop {
             if cancelled_flag.load(Ordering::Relaxed)

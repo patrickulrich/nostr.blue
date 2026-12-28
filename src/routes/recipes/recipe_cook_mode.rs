@@ -291,9 +291,12 @@ pub fn RecipeCookMode(naddr: String) -> Element {
                                                                         class: "inline-flex items-center gap-1 px-3 py-1 rounded-full border border-border hover:bg-accent text-foreground font-medium cursor-pointer",
                                                                         title: "Read step aloud",
                                                                         onclick: move |_| {
-                                                                            if crate::platform::tts::speak(&text_for_tts).is_ok() {
-                                                                                tts_speaking.set(true);
-                                                                            }
+                                                                            let text = text_for_tts.clone();
+                                                                            tts_speaking.set(true);
+                                                                            spawn(async move {
+                                                                                let _ = crate::platform::tts::speak_and_wait(&text).await;
+                                                                                tts_speaking.set(false);
+                                                                            });
                                                                         },
                                                                         VolumeIcon { class: "w-3.5 h-3.5".to_string() }
                                                                         "Read Aloud"

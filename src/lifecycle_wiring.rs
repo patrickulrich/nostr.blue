@@ -12,6 +12,13 @@ use nostrblue_core::stores::memory_trim::TrimLevel;
 
 const EMOJI_CATALOG_ASSET: Asset = asset!("/assets/data/emoji-catalog.json");
 const EMOJI_SUBDIVISIONS_ASSET: Asset = asset!("/assets/data/emoji-subdivisions.json");
+const LOCALE_ES_ASSET: Asset = asset!("/assets/locales/es.json");
+const LOCALE_IT_ASSET: Asset = asset!("/assets/locales/it.json");
+const LOCALE_DE_ASSET: Asset = asset!("/assets/locales/de.json");
+const LOCALE_FR_ASSET: Asset = asset!("/assets/locales/fr.json");
+const LOCALE_AR_ASSET: Asset = asset!("/assets/locales/ar.json");
+const LOCALE_PT_ASSET: Asset = asset!("/assets/locales/pt.json");
+const LOCALE_JA_ASSET: Asset = asset!("/assets/locales/ja.json");
 
 static REGISTERED: Once = Once::new();
 
@@ -68,6 +75,16 @@ pub fn register_all() {
             EMOJI_CATALOG_ASSET.to_string(),
             EMOJI_SUBDIVISIONS_ASSET.to_string(),
         );
+        {
+            use nostrblue_core::stores::ui::i18n::{register_locale_asset_url, Locale};
+            register_locale_asset_url(Locale::Es, LOCALE_ES_ASSET.to_string());
+            register_locale_asset_url(Locale::It, LOCALE_IT_ASSET.to_string());
+            register_locale_asset_url(Locale::De, LOCALE_DE_ASSET.to_string());
+            register_locale_asset_url(Locale::Fr, LOCALE_FR_ASSET.to_string());
+            register_locale_asset_url(Locale::Ar, LOCALE_AR_ASSET.to_string());
+            register_locale_asset_url(Locale::Pt, LOCALE_PT_ASSET.to_string());
+            register_locale_asset_url(Locale::Ja, LOCALE_JA_ASSET.to_string());
+        }
         nostrblue_shared_ui::register_rich_content_renderer(|props| {
             rsx! {
                 crate::components::rich_content::RichContent {

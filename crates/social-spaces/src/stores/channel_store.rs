@@ -363,11 +363,11 @@ pub fn channel_metadata_filter(channel_id: EventId) -> Filter {
 }
 
 pub fn channel_messages_realtime_filter_since(channel_id: EventId, since: Timestamp) -> Filter {
+    let overlap_since = Timestamp::from_secs(since.as_secs().saturating_sub(60));
     Filter::new()
         .kind(Kind::ChannelMessage)
         .event(channel_id)
-        .since(since)
-        .limit(0)
+        .since(overlap_since)
 }
 
 /// Parse a NIP-25 `kind:7` reaction targeting a NIP-28 `kind:42` message.
@@ -444,12 +444,12 @@ pub fn channel_reactions_realtime_filter(
     if message_ids.is_empty() {
         return None;
     }
+    let overlap_since = Timestamp::from_secs(since.as_secs().saturating_sub(60));
     Some(
         Filter::new()
             .kind(Kind::Reaction)
             .events(message_ids)
-            .since(since)
-            .limit(0),
+            .since(overlap_since),
     )
 }
 

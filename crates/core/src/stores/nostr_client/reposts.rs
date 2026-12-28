@@ -35,6 +35,9 @@ pub async fn publish_repost_tracked(
                 .ok_or_else(|| format!("Event not found locally or on relays: {}", event_id))?
         }
     };
+    if event.is_protected() {
+        return Err("Protected events (NIP-70) cannot be reposted.".to_string());
+    }
     let write_relay_urls: Vec<RelayUrl> = client
         .relays()
         .with_capabilities(RelayCapabilities::WRITE)
@@ -44,6 +47,16 @@ pub async fn publish_repost_tracked(
     let relay = relay_url
         .as_deref()
         .and_then(|u| RelayUrl::parse(u).ok())
+        .or_else(|| {
+            crate::stores::relay::hint_index::hints_for_event(&event.id)
+                .into_iter()
+                .find_map(|u| RelayUrl::parse(&u).ok())
+        })
+        .or_else(|| {
+            crate::stores::relay::hint_index::hints_for_pubkey(&event.pubkey)
+                .into_iter()
+                .find_map(|u| RelayUrl::parse(&u).ok())
+        })
         .or_else(|| write_relay_urls.first().cloned());
     if relay.is_none() {
         log::warn!(
@@ -83,6 +96,9 @@ pub async fn publish_repost_for_event_tracked(
     if !*HAS_SIGNER.read() {
         return Err("No signer attached. Cannot publish events.".to_string());
     }
+    if event.is_protected() {
+        return Err("Protected events (NIP-70) cannot be reposted.".to_string());
+    }
     use nostr::types::url::RelayUrl;
     let write_relay_urls: Vec<RelayUrl> = client
         .relays()
@@ -93,6 +109,16 @@ pub async fn publish_repost_for_event_tracked(
     let relay = relay_url
         .as_deref()
         .and_then(|u| RelayUrl::parse(u).ok())
+        .or_else(|| {
+            crate::stores::relay::hint_index::hints_for_event(&event.id)
+                .into_iter()
+                .find_map(|u| RelayUrl::parse(&u).ok())
+        })
+        .or_else(|| {
+            crate::stores::relay::hint_index::hints_for_pubkey(&event.pubkey)
+                .into_iter()
+                .find_map(|u| RelayUrl::parse(&u).ok())
+        })
         .or_else(|| write_relay_urls.first().cloned());
     let mut repost_builder = nostr::nips::nip18::RepostBuilder::new(event);
     if let Some(relay_url) = relay {

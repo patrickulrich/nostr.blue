@@ -43,13 +43,13 @@ pub static USER_RELAY_METADATA: GlobalSignal<Option<RelayListMetadata>> = Signal
 pub const DEFAULT_NIP65_RELAYS: &[&str] = &[
     "wss://relay.damus.io",
     "wss://nos.lol",
-    "wss://relay.snort.social",
+    "wss://relay.primal.net",
 ];
-/// Default DM inbox relay URLs (NIP-17)
+/// Default DM inbox relay URLs (NIP-17 — AUTH-enforcing relays)
 pub const DEFAULT_DM_RELAYS: &[&str] = &[
-    "wss://relay.damus.io",
     "wss://auth.nostr1.com",
     "wss://relay.0xchat.com",
+    "wss://nip17.com",
 ];
 /// Default relays to use when no kind 10002 is found
 pub fn default_relays() -> Vec<RelayConfig> {
@@ -99,21 +99,26 @@ pub static OUTBOX_RELAYS: GlobalSignal<Vec<String>> = Signal::global(Vec::new);
 /// Favorite/feed relays (kind 10012) for feed aggregation
 pub static FAVORITE_RELAYS: GlobalSignal<Vec<String>> = Signal::global(Vec::new);
 pub const DEFAULT_INDEXER_RELAYS: &[&str] = &[
-    "wss://purplepag.es",
     "wss://indexer.coracle.social",
-    "wss://user.kindpag.es",
     "wss://directory.yabu.me",
     "wss://profiles.nostr1.com",
     "wss://relay.nos.social",
+    "wss://relay.primal.net",
 ];
 pub const DEFAULT_FAVORITE_RELAYS: &[&str] = &[
     "wss://nostr.wine",
     "wss://news.utxo.one",
 ];
 pub fn default_indexer_relays() -> Vec<String> {
+    if let Some(e2e_url) = crate::stores::relay::e2e_override::active_e2e_relay() {
+        return vec![e2e_url];
+    }
     DEFAULT_INDEXER_RELAYS.iter().map(|s| s.to_string()).collect()
 }
 pub fn default_favorite_relays() -> Vec<String> {
+    if let Some(e2e_url) = crate::stores::relay::e2e_override::active_e2e_relay() {
+        return vec![e2e_url];
+    }
     DEFAULT_FAVORITE_RELAYS.iter().map(|s| s.to_string()).collect()
 }
 pub fn get_indexer_relay_urls() -> Vec<String> {
@@ -213,6 +218,9 @@ pub fn reset_dm_relays_to_default() {
 /// Returns relays from kind 10002 with read flag set, or defaults if none configured
 /// Reserved for future outbox model optimization
 pub fn get_read_relays() -> Vec<String> {
+    if let Some(e2e_url) = crate::stores::relay::e2e_override::active_e2e_relay() {
+        return vec![e2e_url];
+    }
     let metadata = USER_RELAY_METADATA.read();
     match metadata.as_ref() {
         Some(m) => m
@@ -227,6 +235,9 @@ pub fn get_read_relays() -> Vec<String> {
 /// Get the user's write-enabled relays (for publishing content)
 /// Returns relays from kind 10002 with write flag set, or defaults if none configured
 pub fn get_write_relays() -> Vec<String> {
+    if let Some(e2e_url) = crate::stores::relay::e2e_override::active_e2e_relay() {
+        return vec![e2e_url];
+    }
     let metadata = USER_RELAY_METADATA.read();
     match metadata.as_ref() {
         Some(m) => m

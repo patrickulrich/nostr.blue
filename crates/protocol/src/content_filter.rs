@@ -26,6 +26,22 @@ pub fn contains_muted_word(
     false
 }
 
+/// Check if any event `#t` hashtag matches a muted hashtag (`t` tag in kind-10000).
+/// Kept separate from [`contains_muted_word`] so muting `#tag` does not hide
+/// unrelated plain-prose occurrences of `tag`.
+pub fn contains_muted_hashtag(hashtags: &[String], muted_hashtags: &HashSet<String>) -> bool {
+    if muted_hashtags.is_empty() || hashtags.is_empty() {
+        return false;
+    }
+    hashtags.iter().any(|h| {
+        let norm = h.trim().trim_start_matches('#').to_lowercase();
+        !norm.is_empty()
+            && muted_hashtags
+                .iter()
+                .any(|m| m.trim().trim_start_matches('#').to_lowercase() == norm)
+    })
+}
+
 fn is_whole_word_match(text_lower: &str, word_lower: &str) -> bool {
     let mut start = 0;
     while let Some(pos) = text_lower[start..].find(word_lower) {

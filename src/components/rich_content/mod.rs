@@ -301,6 +301,22 @@ fn group_tokens(tokens: &[ContentToken], interactive_media: bool) -> Vec<TokenGr
                 if is_gallery_image(&tokens[idx]) {
                     gallery.push((idx, &tokens[idx]));
                     idx += 1;
+                } else if matches!(&tokens[idx], ContentToken::Text(t) if t.trim().is_empty()) {
+                    // Look ahead past consecutive whitespace-only text tokens:
+                    // absorb them ONLY if another gallery image follows (never
+                    // swallowing trailing whitespace or non-image content).
+                    let mut lookahead = idx + 1;
+                    while lookahead < tokens.len()
+                        && matches!(&tokens[lookahead], ContentToken::Text(t) if t.trim().is_empty())
+                    {
+                        lookahead += 1;
+                    }
+                    if lookahead < tokens.len() && is_gallery_image(&tokens[lookahead]) {
+                        gallery.push((lookahead, &tokens[lookahead]));
+                        idx = lookahead + 1;
+                    } else {
+                        break;
+                    }
                 } else {
                     break;
                 }

@@ -52,8 +52,9 @@ reqwest = { version = "0.12", default-features = false, features = ["http2", "js
 # standalone crate builds without relying on nostr.blue's feature unification.
 futures-util = { version = "0.3", default-features = false }
 serde = { version = "1.0", default-features = false, features = ["derive"] }
+# nostr.blue: parse bounded 64 KiB descriptor JSON bodies (ported from upstream 2e367417).
+serde_json = "1.0"
 
 [dev-dependencies]
 nostr = { version = "0.45.12", features = ["std", "os-rng"] }
-serde_json = "1.0"
 tokio = { version = "1", features = ["full"] }

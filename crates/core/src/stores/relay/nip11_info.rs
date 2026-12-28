@@ -25,6 +25,8 @@ pub struct Nip11RowInfo {
     pub paid: bool,
     /// `limitation.auth_required == true`
     pub auth_required: bool,
+    /// `limitation.restricted_writes == true`
+    pub restricted_writes: bool,
     /// `limitation.max_subscriptions`
     pub max_subscriptions: Option<u32>,
     /// `limitation.max_message_length`
@@ -63,6 +65,7 @@ impl Nip11RowInfo {
                 .map(|i| i.to_string()),
             paid: lim.and_then(|l| l.payment_required).unwrap_or(false),
             auth_required: lim.and_then(|l| l.auth_required).unwrap_or(false),
+            restricted_writes: lim.and_then(|l| l.restricted_writes).unwrap_or(false),
             max_subscriptions: lim.and_then(|l| l.max_subscriptions).and_then(|v| u32::try_from(v).ok()),
             max_message_length: lim
                 .and_then(|l| l.max_message_length)
@@ -85,6 +88,46 @@ impl Nip11RowInfo {
     pub fn signing_pubkey_hex(&self) -> Option<&str> {
         self.self_pubkey.as_deref().or(self.pubkey.as_deref())
     }
+}
+
+/// Effective filter `limit` ceiling for `relay_url`, taking the tighter of the
+/// cached NIP-11 `limitation.max_limit` and any runtime-learned limit from
+/// `refusal::learned_max_limit` (`CLOSED`/`OK` feedback).
+pub fn effective_max_limit(relay_url: &nostr::types::url::RelayUrl) -> Option<usize> {
+    let normalized = normalize_known_relay_url(relay_url.as_str());
+    let nip11_limit = NIP11_INFO
+        .peek()
+        .docs
+        .get(&normalized)
+        .and_then(|info| info.max_limit)
+        .map(|v| v as usize);
+    let learned = crate::stores::relay::refusal::learned_max_limit(relay_url);
+    match (nip11_limit, learned) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+/// Cached NIP-11 `limitation.max_message_length` for `relay_url`, if known.
+pub fn max_message_length_for(relay_url: &nostr::types::url::RelayUrl) -> Option<u32> {
+    let normalized = normalize_known_relay_url(relay_url.as_str());
+    NIP11_INFO
+        .peek()
+        .docs
+        .get(&normalized)
+        .and_then(|info| info.max_message_length)
+}
+
+/// Cached NIP-11 `limitation.max_subscriptions` for `relay_url`, if known.
+pub fn max_subscriptions_for(relay_url: &nostr::types::url::RelayUrl) -> Option<u32> {
+    let normalized = normalize_known_relay_url(relay_url.as_str());
+    NIP11_INFO
+        .peek()
+        .docs
+        .get(&normalized)
+        .and_then(|info| info.max_subscriptions)
 }
 
 /// Positive NIP-11 cache TTL: 24 hours.
@@ -268,6 +311,10 @@ fn parse_row_info(body: &str) -> Result<Nip11RowInfo, String> {
         .and_then(|l| l.get("auth_required"))
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let restricted_writes = lim
+        .and_then(|l| l.get("restricted_writes"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let max_subscriptions = lim
         .and_then(|l| l.get("max_subscriptions"))
         .and_then(|v| v.as_u64())
@@ -291,6 +338,7 @@ fn parse_row_info(body: &str) -> Result<Nip11RowInfo, String> {
         self_pubkey,
         paid,
         auth_required,
+        restricted_writes,
         max_subscriptions,
         max_message_length,
         max_limit,

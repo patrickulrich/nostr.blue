@@ -111,19 +111,27 @@ fn safe_download_redirect_policy(allow_onion_http: bool) -> reqwest::redirect::P
 }
 
 #[cfg(feature = "mobile_platform")]
-fn sync_android_okhttp_proxy(proxy_url: Option<&str>) {
+fn sync_android_okhttp_proxy(proxy_url: Option<&str>, webview_bridge_url: Option<&str>) {
     use jni::objects::JValue;
     let spec = proxy_url.unwrap_or("").to_string();
+    let bridge = webview_bridge_url.unwrap_or("").to_string();
     let _ = crate::android_jni::with_attached_env(|env, context| {
         let class = crate::android_jni::main_activity_class(env, context)?;
         let j_spec = env.new_string(&spec).map_err(|e| e.to_string())?;
         env.call_static_method(
-            class,
+            &class,
             "setOkHttpProxy",
             "(Ljava/lang/String;)V",
             &[JValue::Object(&j_spec)],
         )
         .map_err(|e| e.to_string())?;
+        let j_bridge = env.new_string(&bridge).map_err(|e| e.to_string())?;
+        let _ = env.call_static_method(
+            &class,
+            "setWebViewProxy",
+            "(Ljava/lang/String;)V",
+            &[JValue::Object(&j_bridge)],
+        );
         Ok(())
     });
 }
@@ -161,8 +169,11 @@ fn build_proxy_for_spec(spec: &str) -> Result<reqwest::Proxy, String> {
             }
         }))
     } else {
-        reqwest::Proxy::all(&normalized)
-            .map_err(|e| format!("Invalid proxy URL '{spec}': {e}"))
+        let proxy = reqwest::Proxy::all(&normalized)
+            .map_err(|e| format!("Invalid proxy URL '{spec}': {e}"))?;
+        Ok(proxy.no_proxy(reqwest::NoProxy::from_string(
+            "localhost,.localhost,127.0.0.1,::1",
+        )))
     }
 }
 
@@ -200,8 +211,10 @@ pub fn set_http_proxy(proxy_url: Option<&str>) -> Result<(), String> {
                     .write()
                     .unwrap_or_else(|e| e.into_inner()) = Socks5ProxyTarget::Direct;
                 FULL_PROXY_ACTIVE.store(false, std::sync::atomic::Ordering::SeqCst);
+                #[cfg(feature = "native")]
+                let _webview_bridge = crate::webview_proxy::sync_webview_proxy(None);
                 #[cfg(feature = "mobile_platform")]
-                sync_android_okhttp_proxy(None);
+                sync_android_okhttp_proxy(None, _webview_bridge.as_deref());
                 Ok(())
             }
             Some(spec) => {
@@ -284,8 +297,10 @@ pub fn set_http_proxy(proxy_url: Option<&str>) -> Result<(), String> {
                             socks_target.unwrap_or(Socks5ProxyTarget::NonSocksProxy);
                         FULL_PROXY_ACTIVE
                             .store(!is_onion_only, std::sync::atomic::Ordering::SeqCst);
+                        #[cfg(feature = "native")]
+                        let _webview_bridge = crate::webview_proxy::sync_webview_proxy(Some(spec));
                         #[cfg(feature = "mobile_platform")]
-                        sync_android_okhttp_proxy(Some(spec));
+                        sync_android_okhttp_proxy(Some(spec), _webview_bridge.as_deref());
                         Ok(())
                     }
                     Err(err) => {
@@ -311,8 +326,10 @@ pub fn set_http_proxy(proxy_url: Option<&str>) -> Result<(), String> {
                             Socks5ProxyTarget::FailedClosed(err.clone());
                         FULL_PROXY_ACTIVE
                             .store(!is_onion_only, std::sync::atomic::Ordering::SeqCst);
+                        #[cfg(feature = "native")]
+                        let _webview_bridge = crate::webview_proxy::sync_webview_proxy(Some(spec));
                         #[cfg(feature = "mobile_platform")]
-                        sync_android_okhttp_proxy(Some(spec));
+                        sync_android_okhttp_proxy(Some(spec), _webview_bridge.as_deref());
                         Err(err)
                     }
                 }

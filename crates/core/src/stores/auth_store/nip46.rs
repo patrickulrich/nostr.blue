@@ -125,7 +125,7 @@ pub async fn retry_bunker_reconnect() -> Result<(), String> {
 /// Single NIP-46 transport constructor: guarantees native SOCKS5/Tor proxy
 /// options and [`BlueAuthUrlHandler`] are attached identically across every
 /// remote signer flow (`restore`, `bunker://`, `nostrconnect://` QR, and proxy reapply).
-fn build_nostr_connect(
+pub(super) fn build_nostr_connect(
     uri: nostr::nips::nip46::NostrConnectUri,
     app_keys: Keys,
     timeout: Duration,

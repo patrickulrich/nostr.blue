@@ -108,6 +108,7 @@ pub fn Layout() -> Element {
     #[cfg_attr(not(feature = "mobile_platform"), allow(unused_variables))]
     let navigator = navigator();
     let mut previous_route_key: Signal<Option<String>> = use_signal(|| None);
+    let mut route_announcement: Signal<String> = use_signal(String::new);
 
     let current_route_key = format!("{:?}", current_route);
     let route_for_intent_check = current_route.clone();
@@ -128,6 +129,17 @@ pub fn Layout() -> Element {
                 *back_navigation::PENDING_CREATE_MODAL.write() = None;
             }
             let prev_key = (*previous_route_key.peek()).clone();
+            if let Some(ref pk) = prev_key
+                && pk != &route_key
+            {
+                // Skip initial mount; announce subsequent SPA route transitions to
+                // assistive tech via the persistent polite `aria-live` region.
+                let section_label = mobile_header_title(&active_route);
+                route_announcement.set(crate::stores::ui::i18n::tr_with_args(
+                    "a11y.navigated_to",
+                    &[("section", section_label)],
+                ));
+            }
             previous_route_key.set(Some(route_key.clone()));
             spawn(async move {
                 if let Some(pk) = prev_key {
@@ -213,6 +225,7 @@ pub fn Layout() -> Element {
     };
     let active_locale = *crate::stores::ui::i18n::ACTIVE_LOCALE.read();
     use_effect(use_reactive(&active_locale, move |loc| {
+        crate::stores::ui::i18n::ensure_locale_loaded(loc);
         crate::stores::ui::i18n::apply_document_direction(loc);
     }));
 
@@ -260,6 +273,24 @@ pub fn Layout() -> Element {
                 }
             },
             LayoutBackgroundWatchers {}
+            a {
+                href: "#main-content",
+                class: "sr-only focus:not-sr-only focus:fixed focus:top-2 focus:start-2 focus:z-50 focus:px-4 focus:py-2 focus:rounded-lg focus:bg-primary focus:text-primary-foreground focus:shadow-lg focus:outline-none focus:ring-2 focus:ring-ring",
+                onclick: move |evt: MouseEvent| {
+                    evt.prevent_default();
+                    let _ = dioxus::document::eval(
+                        "const el = document.getElementById('main-content'); if (el) { el.focus(); el.scrollIntoView({ block: 'start' }); }",
+                    );
+                },
+                "{crate::stores::ui::i18n::tr(\"a11y.skip_to_main\")}"
+            }
+            div {
+                role: "status",
+                aria_live: "polite",
+                aria_atomic: "true",
+                class: "sr-only",
+                "{route_announcement.read()}"
+            }
             div {
                 class: if is_full_viewport_page {
                     "flex w-full min-w-0"
@@ -268,7 +299,7 @@ pub fn Layout() -> Element {
                 },
                 // Tier 1: Desktop permanent navigation sidebar (>= 1024px)
                 aside {
-                    aria_label: "Primary navigation",
+                    aria_label: "{crate::stores::ui::i18n::tr(\"a11y.primary_nav\")}",
                     class: "w-[260px] shrink-0 border-e border-border sticky top-0 h-screen hidden lg:flex flex-col bg-background",
                     SidebarNav {}
                     SidebarFooter {}
@@ -412,12 +443,14 @@ pub fn Layout() -> Element {
                     }
                 }
                 main {
+                    id: "main-content",
+                    tabindex: -1,
                     class: if is_full_viewport_page {
-                        "w-full flex-1 min-w-0 h-dynamic-screen flex flex-col overflow-hidden pb-mobile-shell sm:pb-safe-player"
+                        "w-full flex-1 min-w-0 h-dynamic-screen flex flex-col overflow-hidden pb-mobile-shell sm:pb-safe-player focus:outline-none"
                     } else if is_wide_page {
-                        "w-full flex-1 min-w-0 overflow-x-clip border-e border-border pb-mobile-shell sm:pb-safe-player"
+                        "w-full flex-1 min-w-0 overflow-x-clip border-e border-border pb-mobile-shell sm:pb-safe-player focus:outline-none"
                     } else {
-                        "w-full max-w-[600px] min-w-0 shrink grow overflow-x-clip border-e border-border pb-mobile-shell sm:pb-safe-player"
+                        "w-full max-w-[600px] min-w-0 shrink grow overflow-x-clip border-e border-border pb-mobile-shell sm:pb-safe-player focus:outline-none"
                     },
                     // On Home and Photos, each page renders its own single unified 52px mobile bar
                     // (avoiding stacked sticky headers and duplicate controls).
@@ -430,7 +463,7 @@ pub fn Layout() -> Element {
                                     crate::components::PublishQueueIndicator {}
                                     button {
                                         r#type: "button",
-                                        aria_label: "Search",
+                                        aria_label: "{crate::stores::ui::i18n::tr(\"a11y.search\")}",
                                         class: "p-2 hover:bg-accent rounded-lg text-muted-foreground hover:text-foreground transition cursor-pointer",
                                         onclick: move |_| *mobile_search_open.write() = true,
                                         crate::components::icons::SearchIcon { class: "w-5 h-5".to_string() }
@@ -467,14 +500,14 @@ pub fn Layout() -> Element {
                     ErrorBoundary {
                         handle_error: |ctx: ErrorContext| rsx! {
                             div { class: "container mx-auto px-4 py-8 max-w-5xl text-center",
-                                h2 { class: "text-xl font-semibold mb-2", "Something went wrong" }
+                                h2 { class: "text-xl font-semibold mb-2", "{crate::stores::ui::i18n::tr(\"shell.something_went_wrong\")}" }
                                 if let Some(err) = ctx.error() {
                                     p { class: "text-muted-foreground", "{err}" }
                                 }
                                 button {
                                     class: "mt-4 px-4 py-2 bg-primary text-primary-foreground rounded-lg",
                                     onclick: move |_| ctx.clear_errors(),
-                                    "Try again"
+                                    "{crate::stores::ui::i18n::tr(\"shell.try_again\")}"
                                 }
                             }
                         },
@@ -509,19 +542,19 @@ pub fn Layout() -> Element {
                                 Link {
                                     to: Route::Terms {},
                                     class: "hover:underline",
-                                    "Terms of Service"
+                                    "{crate::stores::ui::i18n::tr(\"shell.terms\")}"
                                 }
                                 span { "·" }
                                 Link {
                                     to: Route::Privacy {},
                                     class: "hover:underline",
-                                    "Privacy Policy"
+                                    "{crate::stores::ui::i18n::tr(\"shell.privacy\")}"
                                 }
                                 span { "·" }
                                 Link {
                                     to: Route::About {},
                                     class: "hover:underline",
-                                    "About"
+                                    "{crate::stores::ui::i18n::tr(\"shell.about\")}"
                                 }
                                 div { class: "w-full mt-1",
                                     "nostr.blue · v{env!(\"CARGO_PKG_VERSION\")}"
@@ -544,10 +577,10 @@ pub fn Layout() -> Element {
                         style: "bottom: calc(1rem + var(--persistent-player-offset, 0px));",
                         onclick: move |e| e.stop_propagation(),
                         div { class: "flex items-center justify-between px-4 py-3 border-b border-border shrink-0",
-                            span { class: "text-sm font-bold text-foreground", "All Apps" }
+                            span { class: "text-sm font-bold text-foreground", "{crate::stores::ui::i18n::tr(\"shell.all_apps\")}" }
                             button {
                                 r#type: "button",
-                                aria_label: "Close All Apps",
+                                aria_label: "{crate::stores::ui::i18n::tr(\"a11y.close_all_apps\")}",
                                 class: "p-1 rounded-full text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer",
                                 onclick: move |_| *all_apps_open.write() = false,
                                 crate::components::icons::XIcon { class: "w-4 h-4".to_string() }

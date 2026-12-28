@@ -777,8 +777,8 @@ fn calculate_relevance(
             relevance += 300;
         }
     }
-    let now = Timestamp::now();
-    let age_seconds = now.as_secs().saturating_sub(event.created_at.as_secs());
+    let now_secs = crate::platform::timestamp::now_secs();
+    let age_seconds = now_secs.saturating_sub(event.created_at.as_secs());
     let age_days = age_seconds / 86400;
     if age_days < 1 {
         relevance += 200;

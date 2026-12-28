@@ -62,9 +62,14 @@ test('progressive vertical routes load cleanly (and defer wasm-split chunks when
   if (waitWelcome) {
     await waitWelcome;
     const eagerExtras = fetchedWasms.filter(
-      (p) => p.includes('/module_') && p.includes('extras'),
+      (p) =>
+        p.includes('/module_') &&
+        (p.includes('settings_ops') ||
+          p.includes('games_chess') ||
+          p.includes('nests_sites_dvm') ||
+          p.includes('recipes_tools')),
     );
-    expect(eagerExtras, '/welcome must not pull the extras chunk').toEqual([]);
+    expect(eagerExtras, '/welcome must not pull deferred secondary chunks').toEqual([]);
   }
   await expect(page.locator('main, body').first()).toBeVisible({ timeout: 20_000 });
 
@@ -77,7 +82,8 @@ test('progressive vertical routes load cleanly (and defer wasm-split chunks when
     ['/nips', 'kb'],
     ['/mostro', 'mostro'],
     ['/cashuwallet', 'wallets'],
-    ['/games/chess', 'extras'],
+    ['/games/chess', 'games_chess'],
+    ['/settings', 'settings_ops'],
   ];
 
   for (const [route, chunkHint] of verticalRoutes) {

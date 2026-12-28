@@ -19,6 +19,7 @@ use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 const FIRED_REMINDERS_KEY: &str = "calendar_reminders_fired_v1";
+const HAS_ANY_CALENDAR_EVENTS_KEY: &str = "nb_has_any_calendar_events_v1";
 const MAX_STORED_REMINDER_KEYS: usize = 500;
 const PERSONAL_SNAPSHOT_TTL_SECS: u64 = 10 * 60;
 
@@ -35,6 +36,9 @@ static PERSONAL_REMINDER_SNAPSHOT: LazyLock<Mutex<PersonalReminderSnapshot>> =
 /// Update the in-memory personal-events snapshot used by the global background
 /// calendar reminder watcher (called by `/calendar` after fetching or mutating events).
 pub fn cache_personal_events_for_reminders(events: Vec<UnifiedEvent>) {
+    if !events.is_empty() {
+        let _ = storage::set(HAS_ANY_CALENDAR_EVENTS_KEY, &true);
+    }
     let mut snap = PERSONAL_REMINDER_SNAPSHOT
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -133,18 +137,47 @@ pub fn plan_due_reminders(
 /// (called on account reset).
 pub fn clear_fired_reminders() {
     let _ = storage::delete(FIRED_REMINDERS_KEY);
+    let _ = storage::delete(HAS_ANY_CALENDAR_EVENTS_KEY);
     let mut snap = PERSONAL_REMINDER_SNAPSHOT
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     *snap = PersonalReminderSnapshot::default();
 }
 
+/// Offline-safe local DB fallback: hydrate personal calendar events directly
+/// from the local Nostr database when the device is offline or relays are not
+/// yet connected, so reminders continue firing without network access.
+async fn load_personal_calendar_events_from_db() -> Vec<UnifiedEvent> {
+    let Some(pk_hex) = auth_store::get_pubkey() else {
+        return Vec::new();
+    };
+    let Ok(pk) = nostr::key::PublicKey::parse(&pk_hex) else {
+        return Vec::new();
+    };
+    let filter = nostr::filter::Filter::new()
+        .kinds([
+            nostr::event::Kind::Custom(31922),
+            nostr::event::Kind::Custom(31923),
+        ])
+        .author(pk)
+        .limit(200);
+    let Ok(events) = nostr_client::query_db(filter).await else {
+        return Vec::new();
+    };
+    events
+        .iter()
+        .filter_map(|ev| super::parse_calendar_event(ev).ok().map(UnifiedEvent::Calendar))
+        .collect()
+}
+
 /// Global background reminder tick invoked every 60 seconds by `watchers.rs`
 /// via `lifecycle::CalendarRemindersTickHook`.
 ///
 /// Refreshes personal calendar events at most once every 10 minutes (or on
-/// session change), merges Marmot MLS encrypted group events + cached external
-/// `.ics` feed events, and fires due OS reminders across every route.
+/// session change) when online and user relays are applied, falls back to the
+/// local DB / cached snapshot when offline (never clobbering a non-empty
+/// snapshot with an empty offline result), merges Marmot MLS encrypted group
+/// events + cached external `.ics` feed events, and fires due OS reminders.
 pub async fn tick_background_reminders() {
     if !auth_store::is_authenticated() || !*nostr_client::CLIENT_INITIALIZED.peek() {
         return;
@@ -156,45 +189,67 @@ pub async fn tick_background_reminders() {
 
     let now = crate::platform::timestamp::now_secs();
     let session_gen = auth_store::session_generation();
-    let (mut check_list, needs_refresh) = {
+    let (mut check_list, needs_refresh, had_non_empty_snap) = {
         let snap = PERSONAL_REMINDER_SNAPSHOT
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let fresh = snap.session_gen == session_gen
+        let same_session = snap.session_gen == session_gen;
+        let fresh = same_session
             && snap.fetched_at > 0
             && now.saturating_sub(snap.fetched_at) < PERSONAL_SNAPSHOT_TTL_SECS;
         if fresh {
-            (snap.events.clone(), false)
+            (snap.events.clone(), false, !snap.events.is_empty())
+        } else if same_session {
+            (snap.events.clone(), true, !snap.events.is_empty())
         } else {
-            (Vec::new(), true)
+            (Vec::new(), true, false)
         }
     };
 
     if needs_refresh {
-        relay::wait_for_user_relays(
-            Duration::from_secs(5),
-            "calendar_store::tick_background_reminders",
-        )
-        .await;
-        if !auth_store::session_current(session_gen) {
-            return;
-        }
-        match super::fetch_personal_calendar_events().await {
-            Ok(fetched) => {
-                if !auth_store::session_current(session_gen) {
-                    return;
-                }
-                cache_personal_events_for_reminders(fetched.clone());
-                check_list = fetched;
+        let is_online = *crate::stores::ui::online_status::ONLINE_STATUS.peek();
+        let relays_ready = *relay::USER_RELAYS_APPLIED.peek();
+        if is_online && relays_ready {
+            relay::wait_for_user_relays(
+                Duration::from_secs(5),
+                "calendar_store::tick_background_reminders",
+            )
+            .await;
+            if !auth_store::session_current(session_gen) {
+                return;
             }
-            Err(e) => {
-                log::debug!("Background calendar reminder refresh skipped: {e}");
-                let snap = PERSONAL_REMINDER_SNAPSHOT
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if snap.session_gen == session_gen {
-                    check_list = snap.events.clone();
+            match super::fetch_personal_calendar_events().await {
+                Ok(fetched) => {
+                    if !auth_store::session_current(session_gen) {
+                        return;
+                    }
+                    let still_online = *crate::stores::ui::online_status::ONLINE_STATUS.peek();
+                    // Never overwrite a non-empty snapshot with an empty result if
+                    // we went offline mid-fetch.
+                    if !fetched.is_empty() || (still_online && !had_non_empty_snap) {
+                        cache_personal_events_for_reminders(fetched.clone());
+                        check_list = fetched;
+                    } else if fetched.is_empty() && still_online {
+                        cache_personal_events_for_reminders(Vec::new());
+                        check_list = Vec::new();
+                    }
                 }
+                Err(e) => {
+                    log::debug!("Background calendar reminder refresh skipped: {e}");
+                    if check_list.is_empty() {
+                        let db_events = load_personal_calendar_events_from_db().await;
+                        if !db_events.is_empty() {
+                            check_list = db_events;
+                        }
+                    }
+                }
+            }
+        } else if check_list.is_empty() {
+            // Offline or relays not yet applied: fall back to local DB so reminders still fire.
+            let db_events = load_personal_calendar_events_from_db().await;
+            if !db_events.is_empty() {
+                cache_personal_events_for_reminders(db_events.clone());
+                check_list = db_events;
             }
         }
     }

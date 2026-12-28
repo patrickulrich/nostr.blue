@@ -201,10 +201,12 @@ async fn send_routed(
     send_timeout: std::time::Duration,
 ) -> std::result::Result<nostr_sdk::client::SendEventOutput, String> {
     let never_public = is_never_broadcast_publicly(event_obj);
+    let is_protected = event_obj.is_protected();
     let explicitly_strict =
         event.metadata.get(super::STRICT_TARGET).map(String::as_str) == Some("1");
-    let allows_fallback =
-        !never_public && event.metadata.get(ALLOW_WRITE_FALLBACK).map(String::as_str) == Some("1");
+    let allows_fallback = !never_public
+        && !is_protected
+        && event.metadata.get(ALLOW_WRITE_FALLBACK).map(String::as_str) == Some("1");
 
     let failed_retry_urls: Vec<nostr::types::url::RelayUrl> = event
         .relay_outcomes
@@ -365,6 +367,12 @@ async fn send_routed(
                 sender = sender.to(send_urls);
             }
         } else if current_write.is_empty() {
+            if is_protected {
+                return Err(nostr_sdk::error::Error::other(format!(
+                    "Protected event {} requires at least one configured WRITE relay (gossip fallback disabled per NIP-70)",
+                    event.event_id
+                )));
+            }
             // No WRITE relays: plain send resolves URLs via gossip routing.
             log::warn!(
                 "[PQ] No WRITE relays, falling back to gossip path for {}",
@@ -875,10 +883,14 @@ async fn recover_stuck_publishing() {
 /// Kind-aware gossip routing predicate: determines whether an event carrying
 /// `p` tags should be gossip-propagated to tagged users' NIP-65 inbox relays.
 ///
-/// Personal lists, preferences, drafts, wallet/private events, and NIP-29
-/// group-scoped (`h`-tag) events MUST NEVER be broadcast to tagged users'
-/// inbox relays.
+/// Personal lists, preferences, drafts, wallet/private events, NIP-70
+/// protected (`["-"]`) events, and NIP-29 group-scoped (`h`-tag) events
+/// MUST NEVER be broadcast to tagged users' inbox relays.
 fn should_gossip_propagate(event: &nostr::event::Event) -> bool {
+    // NIP-70 protected events belong strictly on relays chosen by the author.
+    if event.is_protected() {
+        return false;
+    }
     if event.tags.public_keys().next().is_none() {
         return false;
     }

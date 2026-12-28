@@ -120,6 +120,9 @@ jobs:
         # bytes shared with live main.wasm symbols.
         run: RUSTFLAGS="-C link-arg=-O0 --remap-path-prefix=${PWD}=. --remap-path-prefix=${HOME}/.cargo/registry/src=cargo" dx build --release --wasm-split --features wasm_split --debug-symbols=false
 
+      - name: Generate Service Worker precache & retention manifest
+        run: node scripts/gen-sw-manifest.mjs ./target/dx/nostrblue/release/web
+
       - name: Enforce WASM gzip bundle size budget & vertical leakage gate
         # Uses the shared budget in `scripts/wasm-budget.env` (matching ci.yml).
         run: WASM_REQUIRE_SPLIT=1 ./scripts/check-wasm-size.sh ./target/dx/nostrblue/release/web/public

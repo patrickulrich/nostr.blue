@@ -4,19 +4,35 @@
 
 let wasmModulePromise = null;
 
+async function resolveVersionSuffix() {
+  try {
+    const resp = await fetch('/qr-sdk/version.json', { cache: 'no-store' });
+    if (resp.ok) {
+      const meta = await resp.json();
+      if (meta && typeof meta.hash === 'string' && /^[a-f0-9]{8,64}$/i.test(meta.hash)) {
+        return `?v=${meta.hash}`;
+      }
+    }
+  } catch {
+    // Fall back cleanly to unversioned sidecar paths when version.json is absent.
+  }
+  return '';
+}
+
 async function ensureQrWasmLoaded() {
   if (!wasmModulePromise) {
     wasmModulePromise = (async () => {
+      const verSuffix = await resolveVersionSuffix();
       let mod;
       try {
-        mod = await import('/qr-sdk/nostrblue_qr_wasm.js');
+        mod = await import(`/qr-sdk/nostrblue_qr_wasm.js${verSuffix}`);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         throw new Error(
           `QR decoder WASM sidecar could not be loaded (run npm run qr-wasm:build): ${msg}`
         );
       }
-      await mod.default('/qr-sdk/nostrblue_qr_wasm_bg.wasm');
+      await mod.default(`/qr-sdk/nostrblue_qr_wasm_bg.wasm${verSuffix}`);
       return mod;
     })().catch((err) => {
       wasmModulePromise = null;

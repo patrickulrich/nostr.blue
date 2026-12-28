@@ -455,7 +455,8 @@ pub async fn fetch_discoverable_emoji_packs(limit: usize) -> std::result::Result
     packs.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
 
     *DISCOVERABLE_EMOJI_PACKS.resolve().data().write() = packs;
-    *DISCOVERABLE_EMOJI_PACKS_FETCH_TIME.write() = Some(Timestamp::now());
+    *DISCOVERABLE_EMOJI_PACKS_FETCH_TIME.write() =
+        Some(Timestamp::from_secs(crate::platform::timestamp::now_secs()));
     *DISCOVERABLE_EMOJI_PACKS_LOADING.write() = false;
 
     Ok(())
@@ -463,8 +464,8 @@ pub async fn fetch_discoverable_emoji_packs(limit: usize) -> std::result::Result
 
 pub fn should_refresh_discoverable_emoji_packs() -> bool {
     if let Some(last_fetch) = *DISCOVERABLE_EMOJI_PACKS_FETCH_TIME.read() {
-        let now = Timestamp::now();
-        now.as_secs().saturating_sub(last_fetch.as_secs()) > 300
+        let now_secs = crate::platform::timestamp::now_secs();
+        now_secs.saturating_sub(last_fetch.as_secs()) > 300
     } else {
         true
     }

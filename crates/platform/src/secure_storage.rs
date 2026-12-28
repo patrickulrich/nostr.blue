@@ -46,17 +46,26 @@ pub enum WebVaultInitStatus {
     UnsupportedOrFallback,
 }
 
-/// Snapshot of the Web encrypted vault configuration and lock state.
+/// Snapshot of the local encrypted vault configuration and lock state
+/// (WebCrypto IndexedDB vault on Web WASM, or encrypted passphrase fallback
+/// vault on headless Linux Desktop without an OS secret service).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WebVaultInfo {
-    /// True on Web WASM when WebCrypto + IndexedDB are available.
+    /// True on Web WASM when WebCrypto + IndexedDB are available, or on Desktop
+    /// when running in encrypted passphrase fallback mode.
     pub supported: bool,
     /// True once `init_web_vault()` has completed.
     pub initialized: bool,
-    /// True when the user has enabled optional passphrase/PIN protection.
+    /// True when passphrase/PIN protection is enabled.
     pub passphrase_enabled: bool,
     /// True when passphrase/PIN protection is active and the vault is locked.
     pub locked: bool,
+    /// True on headless Desktop when a legacy plaintext `vault.secure` (or
+    /// first-time headless write) requires setting a passphrase to encrypt at rest.
+    pub needs_migration: bool,
+    /// True when the active passphrase vault is the Desktop headless fallback
+    /// (rather than the browser WebCrypto vault).
+    pub is_desktop_fallback: bool,
 }
 
 /// Look up a secret value by key, preserving backend errors.
@@ -208,71 +217,98 @@ pub async fn init_web_vault() -> WebVaultInitStatus {
     {
         web_vault::init().await
     }
-    #[cfg(not(all(feature = "web", target_arch = "wasm32")))]
+    #[cfg(feature = "desktop")]
+    {
+        tokio::task::spawn_blocking(backend::init_desktop_vault)
+            .await
+            .unwrap_or(WebVaultInitStatus::UnsupportedOrFallback)
+    }
+    #[cfg(not(any(all(feature = "web", target_arch = "wasm32"), feature = "desktop")))]
     {
         WebVaultInitStatus::UnsupportedOrFallback
     }
 }
 
-/// Inspect the current Web encrypted vault status.
+/// Inspect the current local encrypted vault status (Web or Desktop fallback).
 pub fn web_vault_info() -> WebVaultInfo {
     #[cfg(all(feature = "web", target_arch = "wasm32"))]
     {
         web_vault::info()
     }
-    #[cfg(not(all(feature = "web", target_arch = "wasm32")))]
+    #[cfg(feature = "desktop")]
+    {
+        backend::desktop_vault_info()
+    }
+    #[cfg(not(any(all(feature = "web", target_arch = "wasm32"), feature = "desktop")))]
     {
         WebVaultInfo::default()
     }
 }
 
-/// Opt into protecting the Web encrypted vault with a user passphrase or PIN.
-///
-/// Atomically re-encrypts the secret vault and all MLS blobs under a
-/// non-extractable AES-GCM-256 key derived via PBKDF2-HMAC-SHA256 and deletes
-/// the unguarded device key from IndexedDB.
+/// Opt into protecting the local encrypted vault with a user passphrase or PIN
+/// (or set the initial passphrase for a headless Desktop fallback vault).
 pub async fn enable_web_vault_passphrase(passphrase: &str) -> Result<(), String> {
     #[cfg(all(feature = "web", target_arch = "wasm32"))]
     {
         web_vault::enable_passphrase(passphrase).await
     }
-    #[cfg(not(all(feature = "web", target_arch = "wasm32")))]
+    #[cfg(feature = "desktop")]
+    {
+        let pass = ZeroizeString(passphrase.to_string());
+        tokio::task::spawn_blocking(move || backend::setup_desktop_passphrase(&pass))
+            .await
+            .map_err(|e| format!("desktop vault task failed: {e}"))?
+    }
+    #[cfg(not(any(all(feature = "web", target_arch = "wasm32"), feature = "desktop")))]
     {
         let _ = passphrase;
-        Err("Web vault passphrase lock is only available on web builds".to_string())
+        Err("Vault passphrase lock is only available on web and headless desktop builds".to_string())
     }
 }
 
-/// Unlock a passphrase/PIN-protected Web vault for the current browser session.
+/// Unlock a passphrase/PIN-protected vault for the current session.
 pub async fn unlock_web_vault_with_passphrase(passphrase: &str) -> Result<(), String> {
     #[cfg(all(feature = "web", target_arch = "wasm32"))]
     {
         web_vault::unlock_with_passphrase(passphrase).await
     }
-    #[cfg(not(all(feature = "web", target_arch = "wasm32")))]
+    #[cfg(feature = "desktop")]
+    {
+        let pass = ZeroizeString(passphrase.to_string());
+        tokio::task::spawn_blocking(move || backend::unlock_desktop_with_passphrase(&pass))
+            .await
+            .map_err(|e| format!("desktop vault unlock task failed: {e}"))?
+    }
+    #[cfg(not(any(all(feature = "web", target_arch = "wasm32"), feature = "desktop")))]
     {
         let _ = passphrase;
-        Err("Web vault passphrase lock is only available on web builds".to_string())
+        Err("Vault passphrase lock is only available on web and headless desktop builds".to_string())
     }
 }
 
-/// Change the user's optional Web vault passphrase or PIN, re-encrypting the
-/// vault and all MLS blobs atomically with a fresh random salt.
+/// Change the user's vault passphrase or PIN, re-encrypting the vault atomically
+/// with a fresh random salt.
 pub async fn change_web_vault_passphrase(current: &str, next: &str) -> Result<(), String> {
     #[cfg(all(feature = "web", target_arch = "wasm32"))]
     {
         web_vault::change_passphrase(current, next).await
     }
-    #[cfg(not(all(feature = "web", target_arch = "wasm32")))]
+    #[cfg(feature = "desktop")]
+    {
+        let cur = ZeroizeString(current.to_string());
+        let nxt = ZeroizeString(next.to_string());
+        tokio::task::spawn_blocking(move || backend::change_desktop_passphrase(&cur, &nxt))
+            .await
+            .map_err(|e| format!("desktop vault change-passphrase task failed: {e}"))?
+    }
+    #[cfg(not(any(all(feature = "web", target_arch = "wasm32"), feature = "desktop")))]
     {
         let _ = (current, next);
-        Err("Web vault passphrase lock is only available on web builds".to_string())
+        Err("Vault passphrase lock is only available on web and headless desktop builds".to_string())
     }
 }
 
-/// Disable optional passphrase/PIN protection (after verifying the current
-/// passphrase/PIN), atomically re-encrypting the vault and MLS blobs back under
-/// a freshly generated non-extractable device key in IndexedDB.
+/// Disable optional passphrase/PIN protection on Web builds.
 pub async fn disable_web_vault_passphrase(current: &str) -> Result<(), String> {
     #[cfg(all(feature = "web", target_arch = "wasm32"))]
     {
@@ -281,35 +317,51 @@ pub async fn disable_web_vault_passphrase(current: &str) -> Result<(), String> {
     #[cfg(not(all(feature = "web", target_arch = "wasm32")))]
     {
         let _ = current;
-        Err("Web vault passphrase lock is only available on web builds".to_string())
+        Err("Cannot disable encryption on a headless desktop fallback vault".to_string())
     }
 }
 
-/// Flush any pending encrypted Web vault writes to IndexedDB, then lock the
-/// passphrase/PIN-protected vault and wipe all cached secrets + derived key
-/// from memory.
+/// Flush pending writes, then lock the passphrase-protected vault and wipe
+/// cached secrets + derived key material from memory.
 pub async fn lock_web_vault_now_async() -> Result<(), String> {
     #[cfg(all(feature = "web", target_arch = "wasm32"))]
     {
         web_vault::lock_now_async().await
     }
-    #[cfg(not(all(feature = "web", target_arch = "wasm32")))]
+    #[cfg(feature = "desktop")]
     {
-        Err("Web vault passphrase lock is only available on web builds".to_string())
+        backend::lock_desktop_vault_now();
+        Ok(())
+    }
+    #[cfg(not(any(all(feature = "web", target_arch = "wasm32"), feature = "desktop")))]
+    {
+        Err("Vault passphrase lock is only available on web and headless desktop builds".to_string())
     }
 }
 
-/// Reset a forgotten passphrase/PIN-locked Web vault by clearing its encrypted
-/// IndexedDB stores and re-initializing a clean automatic device-key vault.
+/// Reset a forgotten passphrase/PIN-locked vault by clearing its encrypted
+/// local store and starting clean.
 pub async fn reset_locked_web_vault() -> Result<(), String> {
     #[cfg(all(feature = "web", target_arch = "wasm32"))]
     {
         web_vault::reset_vault().await
     }
-    #[cfg(not(all(feature = "web", target_arch = "wasm32")))]
+    #[cfg(feature = "desktop")]
     {
-        Err("Web vault reset is only available on web builds".to_string())
+        tokio::task::spawn_blocking(backend::reset_desktop_fallback_vault)
+            .await
+            .map_err(|e| format!("desktop vault reset task failed: {e}"))?
     }
+    #[cfg(not(any(all(feature = "web", target_arch = "wasm32"), feature = "desktop")))]
+    {
+        Err("Vault reset is only available on web and headless desktop builds".to_string())
+    }
+}
+
+/// Self-test the OS keyring backend (used by `--keyring-self-test` in Desktop CI).
+#[cfg(feature = "desktop")]
+pub fn desktop_keyring_self_test() -> Result<String, String> {
+    backend::keyring_self_test()
 }
 
 // ---------------------------------------------------------------------------
@@ -1258,6 +1310,8 @@ mod web_vault {
                 initialized: st.initialized,
                 passphrase_enabled: st.mode == VaultMode::Passphrase,
                 locked: st.locked,
+                needs_migration: false,
+                is_desktop_fallback: false,
             }
         })
     }
@@ -1978,23 +2032,74 @@ mod blob_backend {
 
 #[cfg(feature = "desktop")]
 mod backend {
+    use chacha20poly1305::aead::{Aead, KeyInit};
+    use chacha20poly1305::{ChaCha20Poly1305, Nonce};
     use nostrblue_protocol::zeroize_string::ZeroizeString;
     use std::collections::BTreeMap;
     use std::sync::{Mutex, OnceLock};
+    use zeroize::Zeroizing;
 
     const SERVICE_NAME: &str = "nostr.blue";
     const VAULT_ENTRY: &str = "vault-v1";
+    const SELF_TEST_ENTRY: &str = "keyring-self-test";
     const FALLBACK_FILE: &str = "vault.secure";
     const KEYRING_MARKER_FILE: &str = "vault.keyring_active";
 
+    /// Binary AEAD envelope magic for encrypted headless desktop fallback files.
+    /// Layout: `NBDV1` (5) | `log_n` (1) | `r_le` (4) | `p_le` (4) | `salt` (16) | `nonce` (12) | `ciphertext+tag`.
+    const ENVELOPE_MAGIC: &[u8; 5] = b"NBDV1";
+    const ENVELOPE_HEADER_LEN: usize = 5 + 1 + 4 + 4 + 16 + 12;
+    const SCRYPT_LOG_N: u8 = 15;
+    const SCRYPT_R: u32 = 8;
+    const SCRYPT_P: u32 = 1;
+
+    #[derive(Default)]
+    struct DesktopVaultRuntime {
+        initialized: bool,
+        using_fallback: bool,
+        locked: bool,
+        needs_migration: bool,
+        passphrase_key: Option<Zeroizing<[u8; 32]>>,
+        salt: Option<[u8; 16]>,
+        /// Temporary plaintext JSON read from a legacy pre-encryption `vault.secure`
+        /// waiting for the user to choose a passphrase to encrypt it at rest.
+        legacy_plaintext: Option<BTreeMap<String, ZeroizeString>>,
+    }
+
     static VAULT_CACHE: OnceLock<Mutex<Option<BTreeMap<String, ZeroizeString>>>> = OnceLock::new();
+    static RUNTIME: OnceLock<Mutex<DesktopVaultRuntime>> = OnceLock::new();
 
     fn cache() -> &'static Mutex<Option<BTreeMap<String, ZeroizeString>>> {
         VAULT_CACHE.get_or_init(|| Mutex::new(None))
     }
 
+    fn runtime() -> &'static Mutex<DesktopVaultRuntime> {
+        RUNTIME.get_or_init(|| Mutex::new(DesktopVaultRuntime::default()))
+    }
+
     pub fn is_distinct_from_plain_storage() -> bool {
-        true
+        let rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+        if !rt.using_fallback {
+            true
+        } else {
+            // Encrypted fallback is distinct from plain storage once keyed.
+            rt.passphrase_key.is_some() || (rt.locked && !rt.needs_migration)
+        }
+    }
+
+    pub fn desktop_vault_info() -> super::WebVaultInfo {
+        let rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+        if !rt.using_fallback {
+            return super::WebVaultInfo::default();
+        }
+        super::WebVaultInfo {
+            supported: true,
+            initialized: rt.initialized,
+            passphrase_enabled: rt.passphrase_key.is_some() || rt.locked,
+            locked: rt.locked,
+            needs_migration: rt.needs_migration,
+            is_desktop_fallback: true,
+        }
     }
 
     pub fn clear_memory_cache() {
@@ -2002,6 +2107,15 @@ mod backend {
             let mut guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
             // Dropping the BTreeMap runs Drop on every ZeroizeString value.
             *guard = None;
+        }
+    }
+
+    pub fn lock_desktop_vault_now() {
+        clear_memory_cache();
+        let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+        if rt.using_fallback {
+            rt.passphrase_key = None;
+            rt.locked = true;
         }
     }
 
@@ -2018,28 +2132,310 @@ mod backend {
         crate::storage::data_dir().join(KEYRING_MARKER_FILE)
     }
 
-    /// True if falling back to the owner-only `0o600` file is permitted after
-    /// an OS keyring error: ONLY on true headless hosts with no secret service
-    /// (`NoStorageAccess`) where a keyring vault was never previously created.
-    pub(super) fn allow_plaintext_file_fallback(
+    /// True if falling back to an encrypted owner-only `0o600` file is permitted
+    /// after an OS keyring error: ONLY on true headless hosts with no secret
+    /// service (`NoStorageAccess`) where a keyring vault was never previously created.
+    pub(super) fn allow_encrypted_file_fallback(
         prior_keyring_vault: bool,
         is_headless_no_service: bool,
     ) -> bool {
         !prior_keyring_vault && is_headless_no_service
     }
 
+    pub(super) fn derive_key(
+        passphrase: &str,
+        salt: &[u8; 16],
+        log_n: u8,
+        r: u32,
+        p: u32,
+    ) -> Result<Zeroizing<[u8; 32]>, String> {
+        let params = scrypt::Params::new(log_n, r, p)
+            .map_err(|e| format!("invalid scrypt params: {e}"))?;
+        let mut key = Zeroizing::new([0u8; 32]);
+        scrypt::scrypt(passphrase.as_bytes(), salt, &params, key.as_mut())
+            .map_err(|e| format!("scrypt KDF failed: {e}"))?;
+        Ok(key)
+    }
+
+    pub(super) fn encrypt_envelope_with_key(
+        plaintext: &[u8],
+        key: &[u8; 32],
+        salt: &[u8; 16],
+    ) -> Result<Vec<u8>, String> {
+        let mut nonce_bytes = [0u8; 12];
+        getrandom::getrandom(&mut nonce_bytes)
+            .map_err(|e| format!("CSPRNG failure generating vault nonce: {e}"))?;
+        let cipher = ChaCha20Poly1305::new(key.into());
+        let ciphertext = cipher
+            .encrypt(Nonce::from_slice(&nonce_bytes), plaintext)
+            .map_err(|e| format!("vault encryption failed: {e}"))?;
+        let mut out = Vec::with_capacity(ENVELOPE_HEADER_LEN + ciphertext.len());
+        out.extend_from_slice(ENVELOPE_MAGIC);
+        out.push(SCRYPT_LOG_N);
+        out.extend_from_slice(&SCRYPT_R.to_le_bytes());
+        out.extend_from_slice(&SCRYPT_P.to_le_bytes());
+        out.extend_from_slice(salt);
+        out.extend_from_slice(&nonce_bytes);
+        out.extend_from_slice(&ciphertext);
+        Ok(out)
+    }
+
+    pub(super) type DecryptedDesktopVault = (ZeroizeString, Zeroizing<[u8; 32]>, [u8; 16]);
+
+    pub(super) fn decrypt_envelope(
+        raw: &[u8],
+        passphrase: &str,
+    ) -> Result<DecryptedDesktopVault, String> {
+        if raw.len() < ENVELOPE_HEADER_LEN + 16 || &raw[..5] != ENVELOPE_MAGIC {
+            return Err("Invalid encrypted desktop vault header".to_string());
+        }
+        let log_n = raw[5];
+        let r = u32::from_le_bytes(raw[6..10].try_into().unwrap());
+        let p = u32::from_le_bytes(raw[10..14].try_into().unwrap());
+        let mut salt = [0u8; 16];
+        salt.copy_from_slice(&raw[14..30]);
+        let nonce = Nonce::from_slice(&raw[30..42]);
+        let ciphertext = &raw[42..];
+        let key = derive_key(passphrase, &salt, log_n, r, p)?;
+        let cipher = ChaCha20Poly1305::new(key.as_ref().into());
+        let plain_bytes = Zeroizing::new(
+            cipher
+                .decrypt(nonce, ciphertext)
+                .map_err(|_| "Incorrect vault passphrase".to_string())?,
+        );
+        let json = String::from_utf8(plain_bytes.to_vec())
+            .map_err(|e| format!("Decrypted vault is not valid UTF-8: {e}"))?;
+        Ok((ZeroizeString(json), key, salt))
+    }
+
+    /// Probe the OS keyring at startup (off the UI thread). If running headless
+    /// without a secret service and an encrypted or legacy `vault.secure` exists,
+    /// transition cleanly into the non-blocking passphrase unlock/migration flow.
+    pub fn init_desktop_vault() -> super::WebVaultInitStatus {
+        let keyring_ok = match keyring_entry() {
+            Ok(entry) => match entry.get_password() {
+                Ok(json) => {
+                    let json = ZeroizeString(json);
+                    if let Ok(map) = serde_json::from_str::<BTreeMap<String, ZeroizeString>>(&json)
+                    {
+                        *cache().lock().unwrap_or_else(|e| e.into_inner()) = Some(map);
+                    }
+                    true
+                }
+                Err(keyring::Error::NoEntry) => true,
+                Err(keyring::Error::NoStorageAccess(_)) => false,
+                Err(e) => {
+                    log::warn!("Desktop keyring probe returned error: {e}");
+                    true
+                }
+            },
+            Err(_) => false,
+        };
+
+        if keyring_ok {
+            let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+            rt.initialized = true;
+            rt.using_fallback = false;
+            rt.locked = false;
+            rt.needs_migration = false;
+            return super::WebVaultInitStatus::UnlockedDevice;
+        }
+
+        if keyring_marker_path().exists() {
+            // Prior OS keyring vault existed — fail closed rather than creating a fallback vault.
+            let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+            rt.initialized = true;
+            return super::WebVaultInitStatus::UnsupportedOrFallback;
+        }
+
+        let path = fallback_path();
+        let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+        rt.initialized = true;
+        rt.using_fallback = true;
+
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                if bytes.starts_with(ENVELOPE_MAGIC) {
+                    rt.locked = true;
+                    rt.needs_migration = false;
+                    return super::WebVaultInitStatus::LockedPassphrase;
+                }
+                // Legacy pre-encryption plaintext `vault.secure` detected: hold in memory
+                // and require passphrase encryption migration on unlock before any reads.
+                if let Ok(text) = String::from_utf8(bytes) {
+                    let text = ZeroizeString(text);
+                    if let Ok(map) =
+                        serde_json::from_str::<BTreeMap<String, ZeroizeString>>(&text)
+                    {
+                        rt.legacy_plaintext = Some(map);
+                        rt.locked = true;
+                        rt.needs_migration = true;
+                        return super::WebVaultInitStatus::LockedPassphrase;
+                    }
+                }
+                rt.locked = true;
+                rt.needs_migration = false;
+                super::WebVaultInitStatus::LockedPassphrase
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                rt.locked = false;
+                rt.needs_migration = false;
+                super::WebVaultInitStatus::UnlockedDevice
+            }
+            Err(e) => {
+                log::error!("Failed to inspect desktop fallback vault: {e}");
+                rt.locked = true;
+                super::WebVaultInitStatus::LockedPassphrase
+            }
+        }
+    }
+
+    /// Set the passphrase on a headless desktop fallback vault (encrypting any
+    /// legacy plaintext `vault.secure` in place, or initializing a fresh encrypted file).
+    pub fn setup_desktop_passphrase(passphrase: &str) -> Result<(), String> {
+        if passphrase.len() < 4 {
+            return Err("Please enter a passphrase of at least 4 characters.".to_string());
+        }
+        let mut salt = [0u8; 16];
+        getrandom::getrandom(&mut salt)
+            .map_err(|e| format!("CSPRNG failure generating vault salt: {e}"))?;
+        let key = derive_key(passphrase, &salt, SCRYPT_LOG_N, SCRYPT_R, SCRYPT_P)?;
+
+        let map = {
+            let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(legacy) = rt.legacy_plaintext.take() {
+                legacy
+            } else {
+                cache()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+                    .unwrap_or_default()
+            }
+        };
+
+        let json = ZeroizeString(
+            serde_json::to_string(&map)
+                .map_err(|e| format!("Failed to serialize secure vault: {e}"))?,
+        );
+        let encrypted = encrypt_envelope_with_key(json.as_bytes(), &key, &salt)?;
+        let path = fallback_path();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        crate::storage::write_private_file(&path, &encrypted)
+            .map_err(|e| format!("Failed to write encrypted vault file: {e}"))?;
+
+        *cache().lock().unwrap_or_else(|e| e.into_inner()) = Some(map);
+        let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+        rt.using_fallback = true;
+        rt.initialized = true;
+        rt.locked = false;
+        rt.needs_migration = false;
+        rt.passphrase_key = Some(key);
+        rt.salt = Some(salt);
+        Ok(())
+    }
+
+    /// Unlock an existing `NBDV1`-encrypted headless desktop fallback vault.
+    pub fn unlock_desktop_with_passphrase(passphrase: &str) -> Result<(), String> {
+        let needs_migration = runtime()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .needs_migration;
+        if needs_migration {
+            return setup_desktop_passphrase(passphrase);
+        }
+        let path = fallback_path();
+        let raw = std::fs::read(&path)
+            .map_err(|e| format!("Failed to read encrypted desktop vault: {e}"))?;
+        let (json, key, salt) = decrypt_envelope(&raw, passphrase)?;
+        let map = serde_json::from_str::<BTreeMap<String, ZeroizeString>>(&json)
+            .map_err(|e| format!("Corrupt encrypted desktop vault JSON: {e}"))?;
+        *cache().lock().unwrap_or_else(|e| e.into_inner()) = Some(map);
+        let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+        rt.using_fallback = true;
+        rt.locked = false;
+        rt.needs_migration = false;
+        rt.passphrase_key = Some(key);
+        rt.salt = Some(salt);
+        Ok(())
+    }
+
+    pub fn change_desktop_passphrase(current: &str, next: &str) -> Result<(), String> {
+        if next.len() < 4 {
+            return Err("New passphrase must be at least 4 characters.".to_string());
+        }
+        let path = fallback_path();
+        let raw = std::fs::read(&path)
+            .map_err(|e| format!("Failed to read encrypted desktop vault: {e}"))?;
+        let (json, _, _) = decrypt_envelope(&raw, current)?;
+        let map = serde_json::from_str::<BTreeMap<String, ZeroizeString>>(&json)
+            .map_err(|e| format!("Corrupt encrypted desktop vault JSON: {e}"))?;
+
+        let mut new_salt = [0u8; 16];
+        getrandom::getrandom(&mut new_salt)
+            .map_err(|e| format!("CSPRNG failure generating vault salt: {e}"))?;
+        let new_key = derive_key(next, &new_salt, SCRYPT_LOG_N, SCRYPT_R, SCRYPT_P)?;
+        let encrypted = encrypt_envelope_with_key(json.as_bytes(), &new_key, &new_salt)?;
+        crate::storage::write_private_file(&path, &encrypted)
+            .map_err(|e| format!("Failed to re-encrypt desktop vault: {e}"))?;
+
+        *cache().lock().unwrap_or_else(|e| e.into_inner()) = Some(map);
+        let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+        rt.passphrase_key = Some(new_key);
+        rt.salt = Some(new_salt);
+        rt.locked = false;
+        rt.needs_migration = false;
+        Ok(())
+    }
+
+    pub fn reset_desktop_fallback_vault() -> Result<(), String> {
+        let _ = std::fs::remove_file(fallback_path());
+        *cache().lock().unwrap_or_else(|e| e.into_inner()) = Some(BTreeMap::new());
+        let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+        rt.locked = false;
+        rt.needs_migration = false;
+        rt.passphrase_key = None;
+        rt.salt = None;
+        rt.legacy_plaintext = None;
+        Ok(())
+    }
+
+    /// Smoke-test the active OS keyring (`--keyring-self-test`).
+    pub fn keyring_self_test() -> Result<String, String> {
+        let entry = keyring::Entry::new(SERVICE_NAME, SELF_TEST_ENTRY)
+            .map_err(|e| format!("OS keyring init failed: {e}"))?;
+        let probe = format!("nb-probe-{}", crate::timestamp::now_millis());
+        entry
+            .set_password(&probe)
+            .map_err(|e| format!("OS keyring write failed: {e}"))?;
+        let read_back = entry
+            .get_password()
+            .map_err(|e| format!("OS keyring read-back failed: {e}"))?;
+        let _ = entry.delete_credential();
+        if read_back != probe {
+            return Err("OS keyring read-back value mismatch".to_string());
+        }
+        Ok("OS keyring read/write/delete self-test passed".to_string())
+    }
+
     /// Result of probing the underlying storage backends.
     enum LoadedVault {
-        /// Confirmed vault contents (may be cached in `VAULT_CACHE`).
         Confirmed(BTreeMap<String, ZeroizeString>),
-        /// Headless environment with no secret service (`NoStorageAccess`) and
-        /// no fallback file or prior keyring marker: empty for now, must NOT
-        /// be cached as a confirmed empty vault in case a keyring becomes
-        /// available later.
         HeadlessUnseeded,
     }
 
     fn load_vault_from_backend() -> Result<LoadedVault, String> {
+        {
+            let rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+            if rt.using_fallback && rt.locked {
+                return Err(
+                    "Desktop fallback vault is locked; unlock with your vault passphrase".to_string(),
+                );
+            }
+        }
+
         let mut keyring_error: Option<keyring::Error> = None;
         let mut keyring_init_error: Option<String> = None;
         match keyring_entry() {
@@ -2050,33 +2446,48 @@ mod backend {
                         .map_err(|e| format!("corrupt OS keyring vault JSON: {e}"))?;
                     return Ok(LoadedVault::Confirmed(map));
                 }
-                Err(keyring::Error::NoEntry) => {
-                    // Check if fallback file has entries from a prior headless run.
-                }
+                Err(keyring::Error::NoEntry) => {}
                 Err(e) => {
-                    log::warn!("OS keyring read error ({e}); checking 0600 fallback file");
+                    log::warn!("OS keyring read error ({e}); checking encrypted fallback file");
                     keyring_error = Some(e);
                 }
             },
             Err(err) => {
-                log::warn!("OS keyring init error ({err}); checking 0600 fallback file");
+                log::warn!("OS keyring init error ({err}); checking encrypted fallback file");
                 keyring_init_error = Some(err);
             }
         }
         let path = fallback_path();
-        match std::fs::read_to_string(&path) {
-            Ok(json) => {
-                let json = ZeroizeString(json);
-                serde_json::from_str::<BTreeMap<String, ZeroizeString>>(&json)
-                    .map(LoadedVault::Confirmed)
-                    .map_err(|e| format!("corrupt fallback vault file: {e}"))
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                if bytes.starts_with(ENVELOPE_MAGIC) {
+                    let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+                    rt.using_fallback = true;
+                    rt.locked = true;
+                    return Err(
+                        "Desktop fallback vault is locked; unlock with your vault passphrase"
+                            .to_string(),
+                    );
+                }
+                // Legacy plaintext file present: refuse silent plaintext use; require migration.
+                let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+                rt.using_fallback = true;
+                rt.locked = true;
+                rt.needs_migration = true;
+                if let Ok(text) = String::from_utf8(bytes)
+                    && let Ok(map) =
+                        serde_json::from_str::<BTreeMap<String, ZeroizeString>>(&ZeroizeString(text))
+                {
+                    rt.legacy_plaintext = Some(map);
+                }
+                Err("Legacy unencrypted desktop vault requires passphrase encryption".to_string())
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 if let Some(kr_err) = keyring_error {
                     let prior_keyring_vault = keyring_marker_path().exists();
                     let is_headless_no_service =
                         matches!(kr_err, keyring::Error::NoStorageAccess(_));
-                    if !allow_plaintext_file_fallback(prior_keyring_vault, is_headless_no_service) {
+                    if !allow_encrypted_file_fallback(prior_keyring_vault, is_headless_no_service) {
                         return Err(format!(
                             "OS keyring unavailable ({kr_err}); refusing to treat vault as empty"
                         ));
@@ -2116,8 +2527,6 @@ mod backend {
                 };
                 match res {
                     Ok(()) => {
-                        // Record that secrets live in the OS keyring so a future
-                        // transient D-Bus/keyring failure always fails closed.
                         let marker = keyring_marker_path();
                         if map.is_empty() {
                             let _ = std::fs::remove_file(&marker);
@@ -2127,7 +2536,6 @@ mod backend {
                             }
                             let _ = crate::storage::write_private_file(&marker, b"1");
                         }
-                        // Remove any fallback file once persisted in the OS keyring.
                         let _ = std::fs::remove_file(fallback_path());
                         return Ok(());
                     }
@@ -2135,16 +2543,16 @@ mod backend {
                         let prior_keyring_vault = keyring_marker_path().exists();
                         let is_headless_no_service =
                             matches!(e, keyring::Error::NoStorageAccess(_));
-                        if !allow_plaintext_file_fallback(
+                        if !allow_encrypted_file_fallback(
                             prior_keyring_vault,
                             is_headless_no_service,
                         ) {
                             return Err(format!(
-                                "OS keyring write failed ({e}); refusing to fall back to plaintext vault file"
+                                "OS keyring write failed ({e}); refusing to write fallback vault"
                             ));
                         }
                         log::warn!(
-                            "No OS keyring service available ({e}); using owner-only 0600 vault file"
+                            "No OS keyring service available ({e}); using encrypted desktop fallback vault"
                         );
                     }
                 }
@@ -2152,10 +2560,10 @@ mod backend {
             Err(err) => {
                 if keyring_marker_path().exists() {
                     return Err(format!(
-                        "{err}; refusing to fall back to plaintext vault file when keyring vault is active"
+                        "{err}; refusing to fall back when keyring vault is active"
                     ));
                 }
-                log::warn!("{err}; falling back to owner-only 0600 vault file");
+                log::warn!("{err}; using encrypted desktop fallback vault");
             }
         }
 
@@ -2164,11 +2572,30 @@ mod backend {
             let _ = std::fs::remove_file(&path);
             return Ok(());
         }
+
+        // NEVER write plaintext JSON to `vault.secure`: require an unlocked AEAD key.
+        let (key_copy, salt) = {
+            let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+            rt.using_fallback = true;
+            match (&rt.passphrase_key, rt.salt) {
+                (Some(k), Some(s)) => (Zeroizing::new(**k), s),
+                _ => {
+                    rt.locked = true;
+                    rt.needs_migration = true;
+                    return Err(
+                        "No OS keyring service available; set a local vault passphrase to encrypt secrets at rest"
+                            .to_string(),
+                    );
+                }
+            }
+        };
+
+        let encrypted = encrypt_envelope_with_key(json.as_bytes(), &key_copy, &salt)?;
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        crate::storage::write_private_file(&path, json.as_bytes())
-            .map_err(|e| format!("Failed to write secure vault file: {e}"))
+        crate::storage::write_private_file(&path, &encrypted)
+            .map_err(|e| format!("Failed to write encrypted vault file: {e}"))
     }
 
     fn with_vault<R>(
@@ -2395,9 +2822,35 @@ mod tests {
     #[cfg(feature = "desktop")]
     #[test]
     fn desktop_keyring_fallback_fails_closed_when_marker_exists_or_error_is_transient() {
-        assert!(backend::allow_plaintext_file_fallback(false, true));
-        assert!(!backend::allow_plaintext_file_fallback(true, true));
-        assert!(!backend::allow_plaintext_file_fallback(false, false));
-        assert!(!backend::allow_plaintext_file_fallback(true, false));
+        assert!(backend::allow_encrypted_file_fallback(false, true));
+        assert!(!backend::allow_encrypted_file_fallback(true, true));
+        assert!(!backend::allow_encrypted_file_fallback(false, false));
+        assert!(!backend::allow_encrypted_file_fallback(true, false));
+    }
+
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn desktop_fallback_envelope_encrypts_and_rejects_wrong_passphrase() {
+        let salt = [0x42u8; 16];
+        let key = backend::derive_key("correct horse battery", &salt, 14, 8, 1)
+            .expect("derive key");
+        let plaintext = r#"{"nwc_uri":"nostr+walletconnect://secret"}"#;
+        let encrypted = backend::encrypt_envelope_with_key(plaintext.as_bytes(), &key, &salt)
+            .expect("encrypt envelope");
+        assert!(encrypted.starts_with(b"NBDV1"));
+        assert!(!encrypted
+            .windows(b"walletconnect".len())
+            .any(|w| w == b"walletconnect"));
+
+        // Re-encrypt with default params to verify decrypt_envelope round-trip.
+        let key_def = backend::derive_key("correct horse battery", &salt, 15, 8, 1)
+            .expect("derive default key");
+        let enc_def = backend::encrypt_envelope_with_key(plaintext.as_bytes(), &key_def, &salt)
+            .expect("encrypt default envelope");
+        let (decrypted, _, out_salt) =
+            backend::decrypt_envelope(&enc_def, "correct horse battery").expect("decrypt");
+        assert_eq!(&*decrypted, plaintext);
+        assert_eq!(out_salt, salt);
+        assert!(backend::decrypt_envelope(&enc_def, "wrong passphrase").is_err());
     }
 }

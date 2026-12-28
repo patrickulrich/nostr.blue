@@ -21,7 +21,7 @@ test('NIPs registry lazy-loads externalized markdown docs cleanly', async ({
   });
 
   // Verify heading anchor (#fragment) links exist inside rendered spec markdown
-  const fragmentLinks = page.locator('a[href^="#"]');
+  const fragmentLinks = page.locator('main a[href^="#"]');
   const fragCount = await fragmentLinks.count();
   if (fragCount > 0) {
     await fragmentLinks.first().click();

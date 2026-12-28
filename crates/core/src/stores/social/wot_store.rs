@@ -140,11 +140,23 @@ impl WotTrustSnapshot {
                 mutual_count: self.mutual_count,
                 nip85_rank,
             },
-            Some(2) => TrustVerdict::SecondHop {
-                mutual_count: self.mutual_count,
-                score: self.score,
-                nip85_rank,
-            },
+            Some(2) => {
+                // Respect explicit NIP-85 rank == 0 assertions and `min_score`
+                // on 2nd-hop follows rather than blindly overriding them.
+                if nip85_rank == Some(0) {
+                    TrustVerdict::BelowThreshold { rank: 0 }
+                } else if self.score < min_score {
+                    TrustVerdict::BelowThreshold {
+                        rank: nip85_rank.unwrap_or(self.score),
+                    }
+                } else {
+                    TrustVerdict::SecondHop {
+                        mutual_count: self.mutual_count,
+                        score: self.score,
+                        nip85_rank,
+                    }
+                }
+            }
             _ => match nip85_rank {
                 Some(rank) if rank >= min_score => TrustVerdict::Nip85Trusted { rank },
                 Some(rank) => TrustVerdict::BelowThreshold { rank },
@@ -227,12 +239,20 @@ impl WotIndex {
     }
 
     fn is_known(&self, pubkey_hex: &str, min_score: u8) -> bool {
-        self.distance(pubkey_hex).is_some()
-            || self
-                .nip85_user_summaries
-                .get(pubkey_hex)
-                .and_then(|s| s.rank)
-                .is_some_and(|rank| rank >= min_score)
+        let nip85_rank = self
+            .nip85_user_summaries
+            .get(pubkey_hex)
+            .and_then(|s| s.rank);
+        match self.distance(pubkey_hex) {
+            Some(0 | 1) => true,
+            Some(2) => {
+                if nip85_rank == Some(0) {
+                    return false;
+                }
+                self.score(pubkey_hex) >= min_score
+            }
+            _ => nip85_rank.is_some_and(|rank| rank >= min_score),
+        }
     }
 
     fn mutual_followers_of(&self, pubkey_hex: &str, limit: usize) -> (Vec<String>, usize) {
@@ -1000,25 +1020,36 @@ pub async fn refresh_local_wot_from_db() {
         // Decrypt NIP-44 private kind-10040 provider delegations when present.
         if !latest.content.trim().is_empty()
             && let Some(signer) = crate::stores::signer::CURRENT_SIGNER.peek().clone()
-            && let Ok(plaintext) = signer
+        {
+            match signer
                 .as_nostr_signer()
                 .nip44_decrypt(&my_pk, &latest.content)
                 .await
-        {
-            let private_tags = nip85::parse_private_kind_10040_tags(&plaintext);
-            for p in nip85::parse_trusted_providers(&private_tags) {
-                if !providers.contains(&p) {
-                    providers.push(p);
+            {
+                Ok(plaintext) => {
+                    let private_tags = nip85::parse_private_kind_10040_tags(&plaintext);
+                    for p in nip85::parse_trusted_providers(&private_tags) {
+                        if !providers.contains(&p) {
+                            providers.push(p);
+                        }
+                    }
+                }
+                Err(e) => {
+                    log::warn!(
+                        "Failed to decrypt private NIP-85 kind-10040 trusted providers: {e}"
+                    );
                 }
             }
         }
     }
     let mut user_assertions = Vec::new();
     let mut seen_assertion_ids: HashSet<nostr::event::EventId> = HashSet::new();
+    let mut seen_provider_pks: HashSet<PublicKey> = HashSet::new();
     let provider_pks: Vec<PublicKey> = providers
         .iter()
         .filter(|p| p.assertion_kind == KIND_USER_ASSERTION)
         .filter_map(|p| PublicKey::parse(&p.provider_pubkey).ok())
+        .filter(|pk| seen_provider_pks.insert(*pk))
         .collect();
     if !provider_pks.is_empty() {
         let f_assertions = Filter::new()
@@ -1032,7 +1063,9 @@ pub async fn refresh_local_wot_from_db() {
                 }
             }
         }
-        if user_assertions.is_empty() {
+        // Always refresh kind-30382 assertions from relays (never let a single
+        // stale DB row permanently suppress network updates).
+        {
             let mut hint_urls: Vec<String> = Vec::new();
             for p in providers
                 .iter()
@@ -1076,7 +1109,7 @@ pub async fn refresh_local_wot_from_db() {
                         }
                     }
                 }
-                drop(ephemeral);
+                ephemeral.cleanup().await;
             }
             if let Ok(events) =
                 nostr_client::fetch(f_assertions, nostr_client::FetchProfile::Ui).await

@@ -871,10 +871,37 @@ where
     if !crate::stores::auth_store::session_current(session_gen) {
         return Err("Account session changed while waiting to edit list".to_string());
     }
-    let current = USER_LISTS_STORE
+    let mut current = USER_LISTS_STORE
         .resolve()
         .peek_entry(&list.key)
         .unwrap_or_else(|| list.clone());
+    // Remote-base verification: probe DB + relays (including 10013 Private Outbox)
+    // for a newer version of this list before mutating so changes from other
+    // devices are never silently overwritten.
+    {
+        let query_kind = if current.is_stealth {
+            Kind::Custom(KIND_STEALTH_PRIVATE_LIST)
+        } else {
+            Kind::from(current.kind)
+        };
+        let mut base_filter = Filter::new().author(pubkey).kind(query_kind).limit(1);
+        if !current.d_tag.is_empty() {
+            base_filter = base_filter.identifier(&current.d_tag);
+        }
+        if let Ok(remote_events) =
+            fetch_events_including_outbox(base_filter, Duration::from_secs(4)).await
+            && let Some(newest_remote) = remote_events
+                .into_iter()
+                .max_by_key(|e| (e.created_at, std::cmp::Reverse(e.id)))
+            && newest_remote.created_at.as_secs() > current.created_at
+            && let Some(fresh_parsed) = parse_list_event(&newest_remote, true).await
+        {
+            current = fresh_parsed;
+        }
+    }
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return Err("Account session changed while verifying list base".to_string());
+    }
     if !current.pubkey.eq_ignore_ascii_case(&pubkey_hex) {
         return Err("Cannot modify a list owned by another account.".to_string());
     }
@@ -959,7 +986,8 @@ where
         return Ok(updated);
     }
 
-    // Standard NIP-51 list/set update
+    // Standard NIP-51 list/set update (preserving unknown public metadata tags
+    // such as `alt` and `client` verbatim from `current.raw_event`).
     let mut tag_objs = Vec::new();
     if !current.d_tag.is_empty() {
         tag_objs.push(Tag::identifier(&current.d_tag));
@@ -972,6 +1000,11 @@ where
     }
     if let Some(ref img) = current.image {
         tag_objs.push(Tag::custom("image", vec![img.clone()]));
+    }
+    for orig_tag in current.raw_event.tags.iter() {
+        if matches!(orig_tag.kind(), "alt" | "client") {
+            tag_objs.push(orig_tag.clone());
+        }
     }
     for arr in &public_tags {
         if let Ok(t) = Tag::parse(arr.clone()) {
@@ -994,7 +1027,19 @@ where
     let builder = EventBuilder::new(Kind::from(current.kind), content)
         .custom_created_at(ts)
         .tags(tag_objs);
-    let ev = publish_list_builder(builder, QueueEventType::Bookmark, keep_private_mode).await?;
+    let event_type = if current.kind == Kind::MuteList.as_u16() {
+        QueueEventType::Mute
+    } else {
+        QueueEventType::Bookmark
+    };
+    // Resolve the 10000 / 10013 split-brain: kind-10000 mute lists publish to
+    // the user's standard WRITE relays (matching `muting.rs`, which also reads
+    // 10013 Private Outbox), while non-10000 private lists honor 10013 isolation.
+    let route_private_only = keep_private_mode && current.kind != Kind::MuteList.as_u16();
+    let ev = publish_list_builder(builder, event_type, route_private_only).await?;
+    if current.kind == Kind::MuteList.as_u16() {
+        nostr_client::invalidate_mute_block_cache();
+    }
     if !crate::stores::auth_store::session_current(session_gen) {
         return Err("Account session changed after publishing list update".to_string());
     }
@@ -1362,20 +1407,42 @@ pub async fn scan_quiet_follows(quiet_days: u64) -> Result<Vec<QuietFollowCandid
     let cutoff = now.saturating_sub(quiet_days.saturating_mul(86_400));
     let mut latest_by_author: HashMap<String, u64> = HashMap::new();
 
-    // Query recent activity across contacts in chunks of 80 authors.
-    for chunk in contacts.chunks(80) {
-        let pks: Vec<PublicKey> = chunk
-            .iter()
-            .filter_map(|pk| PublicKey::parse(pk).ok())
-            .collect();
-        if pks.is_empty() {
+    // Phase 1: check local DB per-author (`limit(1)`) so active follows already
+    // present locally are resolved without crowding shared relay limits.
+    let mut unresolved: Vec<PublicKey> = Vec::new();
+    let db = nostr_client::get_client().map(|c| c.database().clone());
+    for pk_hex in &contacts {
+        let Ok(pk) = PublicKey::parse(pk_hex) else {
             continue;
+        };
+        let mut found_in_db = false;
+        if let Some(ref db) = db {
+            let f = Filter::new()
+                .author(pk)
+                .kinds([Kind::TextNote, Kind::Repost, Kind::LongFormTextNote])
+                .since(Timestamp::from(cutoff))
+                .limit(1);
+            if let Ok(events) = db.query(f).await
+                && let Some(ev) = events.into_iter().max_by_key(|e| e.created_at)
+            {
+                latest_by_author.insert(pk.to_hex(), ev.created_at.as_secs());
+                found_in_db = true;
+            }
         }
+        if !found_in_db {
+            unresolved.push(pk);
+        }
+    }
+
+    // Phase 2: query relays for remaining unconfirmed authors in small chunks of
+    // 10 authors (eliminating 80-author `.limit(400)` crowding where prolific
+    // accounts starve lower-volume active follows).
+    for chunk in unresolved.chunks(10) {
         let filter = Filter::new()
-            .authors(pks)
+            .authors(chunk.to_vec())
             .kinds([Kind::TextNote, Kind::Repost, Kind::LongFormTextNote])
             .since(Timestamp::from(cutoff))
-            .limit(400);
+            .limit(200);
         if let Ok(events) =
             nostr_client::fetch_events_db_merge(filter, Duration::from_secs(6)).await
         {

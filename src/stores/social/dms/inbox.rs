@@ -74,15 +74,52 @@ pub(super) async fn fetch_recipient_inbox_relays_network(
             nostr_client::FetchTarget::Auto(vec![filter.clone()]),
             nostr_client::FetchProfile::Fast,
         ),
-        relay::nip65::fetch_events_from_indexers(client, filter, Duration::from_secs(5))
+        relay::nip65::fetch_events_from_indexers(client, filter.clone(), Duration::from_secs(5))
     );
-    let any_succeeded = pool_res.is_ok() || indexer_res.is_ok();
+    let mut any_succeeded = pool_res.is_ok() || indexer_res.is_ok();
     let mut combined: Vec<Event> = Vec::new();
     if let Ok(events) = pool_res {
         combined.extend(events);
     }
     if let Ok(events) = indexer_res {
         combined.extend(events);
+    }
+    // Phase 2: if general pool + indexers returned no kind-10050 inbox list,
+    // query the recipient's NIP-65 kind-10002 write relays directly so users
+    // who publish kind-10050 only to their own outbox relays remain reachable.
+    if inbox_relays_from(combined.clone()).is_empty() {
+        let recipient_hex = recipient_pk.to_hex();
+        let write_relays = relay::coverage::resolve_user_relays(
+            &recipient_hex,
+            relay::coverage::RelayPurpose::Write,
+        )
+        .await;
+        if !write_relays.is_empty() {
+            let ephemeral =
+                relay::coverage::connect_ephemeral_relays_guarded(client, &write_relays).await;
+            let targets: Vec<String> = ephemeral.connected.iter().map(|u| u.to_string()).collect();
+            if !targets.is_empty() {
+                match relay::connection::fetch_events_from_relays(
+                    client,
+                    filter,
+                    targets,
+                    Duration::from_secs(4),
+                )
+                .await
+                {
+                    Ok(events) => {
+                        any_succeeded = true;
+                        combined.extend(events);
+                    }
+                    Err(e) => {
+                        log::debug!(
+                            "Phase-2 kind-10050 fetch from recipient write relays failed: {e}"
+                        );
+                    }
+                }
+            }
+            ephemeral.cleanup().await;
+        }
     }
     if any_succeeded {
         mark_recipient_inbox_refreshed(recipient_pk);
@@ -237,7 +274,7 @@ pub(super) async fn own_inbox_relay_urls(client: &nostr_sdk::client::Client) -> 
             metadata
                 .relays
                 .iter()
-                .filter(|relay| relay.write)
+                .filter(|relay| relay.read)
                 .map(|relay| relay.url.clone())
                 .collect()
         })

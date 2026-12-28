@@ -259,6 +259,7 @@ pub(super) fn render_account_info() -> Element {
                 }
                 input {
                     r#type: "range",
+                    aria_label: "NIP-13 Proof-of-Work Difficulty",
                     min: "0",
                     max: "24",
                     step: "4",

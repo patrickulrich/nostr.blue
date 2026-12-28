@@ -263,6 +263,7 @@ pub fn PollCard(
     let nav = use_navigator();
     let event_id_for_nav = event.id.to_hex();
     let author_for_nav = event.pubkey.to_hex();
+    let is_protected = event.is_protected();
     let content_warning = nip36::get_content_warning(&event.tags);
     if crate::stores::social::content_policy::is_hidden(&visibility.read()) {
         return rsx! {};
@@ -594,13 +595,19 @@ pub fn PollCard(
                             is_open: show_repost_menu,
                             class: Some("absolute bottom-full left-0 mb-1 bg-card border border-border rounded-lg shadow-lg py-1 min-w-[120px] z-50".to_string()),
                             button {
-                                class: "w-full px-3 py-2 text-left hover:bg-accent text-sm flex items-center gap-2",
+                                class: "w-full px-3 py-2 text-left hover:bg-accent text-sm flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed",
+                                disabled: is_protected && !*is_reposted.read(),
+                                title: if is_protected && !*is_reposted.read() {
+                                    "Protected poll (NIP-70) cannot be reposted"
+                                } else {
+                                    ""
+                                },
                                 onclick: move |e: MouseEvent| {
                                     e.stop_propagation();
                                     show_repost_menu.set(false);
                                     if *is_reposted.read() {
                                         show_undo_repost_confirm.set(true);
-                                    } else {
+                                    } else if !is_protected {
                                         let event_id_clone = event_id_repost.clone();
                                         is_reposting.set(true);
                                         spawn(async move {

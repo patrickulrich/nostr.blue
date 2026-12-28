@@ -822,18 +822,22 @@ fn MomentCardInner(
                                     span { class: "text-sm tabular-nums", "{reply_count}" }
                                 }
                             }
+                            {
+                                let is_protected = post.event.as_ref().is_some_and(|ev| ev.is_protected());
+                                rsx! {
                             button {
                                 r#type: "button",
                                 class: if *is_reposted.read() {
-                                    "inline-flex items-center gap-1.5 text-emerald-500 transition cursor-pointer"
+                                    "inline-flex items-center gap-1.5 text-emerald-500 transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                                 } else {
-                                    "inline-flex items-center gap-1.5 text-foreground/80 hover:text-emerald-500 transition cursor-pointer"
+                                    "inline-flex items-center gap-1.5 text-foreground/80 hover:text-emerald-500 transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                                 },
-                                disabled: !has_signer || *is_reposting.read(),
+                                disabled: !has_signer || *is_reposting.read() || is_protected,
+                                title: if is_protected { "Protected photo (NIP-70) cannot be reposted" } else { "Repost photo" },
                                 aria_label: "Repost photo",
                                 onclick: move |e: MouseEvent| {
                                     e.stop_propagation();
-                                    if !has_signer || *is_reposting.peek() {
+                                    if !has_signer || *is_reposting.peek() || is_protected {
                                         return;
                                     }
                                     let eid = eid_repost.clone();
@@ -873,6 +877,8 @@ fn MomentCardInner(
                                             if count > 500 { "500+".to_string() } else { count.to_string() }
                                         }
                                     }
+                                }
+                            }
                                 }
                             }
                             if has_lightning {

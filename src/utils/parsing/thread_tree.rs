@@ -152,17 +152,19 @@ pub fn get_parent_id(event: &Event) -> Option<EventId> {
 /// 4. Returns `None` if the event has no parent references (it IS the root)
 pub fn resolve_thread_root_id(event: &Event) -> Option<EventId> {
     let mut root_marker_id = None;
+    let mut reply_marker_id = None;
     let mut first_e_tag_id = None;
     let mut e_tag_count = 0usize;
     let mut nip22_parent_seen = false;
 
     for tag in event.tags.iter() {
+        // Skip `"fork"` markers as well as `"mention"` markers so fork/quote
+        // references never poison root inference.
+        if tag.kind() == "e" && tag.as_slice().get(3).map(String::as_str) == Some("fork") {
+            continue;
+        }
         // Nip10Tag only parses lowercase `e` tags (uppercase `E` is a different kind string)
         if let Ok(Nip10Tag::Event { id, marker, .. }) = Nip10Tag::try_from(tag) {
-            // Pure mentions are neither roots nor positional thread tags
-            // (see `tag_marker_is_mention`): skipping them keeps
-            // mention-only notes top-level and stops multiple mentions
-            // from poisoning first-e-tag root inference.
             if tag_marker_is_mention(tag) {
                 continue;
             }
@@ -172,19 +174,16 @@ pub fn resolve_thread_root_id(event: &Event) -> Option<EventId> {
             }
             if marker == Some(Marker::Root) && root_marker_id.is_none() {
                 root_marker_id = Some(id);
+            } else if marker == Some(Marker::Reply) && reply_marker_id.is_none() {
+                reply_marker_id = Some(id);
             }
-        } else if event.kind == nostr::event::Kind::Comment {
-            // NIP-22 lowercase `e` (parent) tags that `Nip10Tag` rejects —
-            // the parent pubkey hint in the marker slot (see
-            // `nip22_parent_e_tag_id`) — still count toward the positional
-            // root-inference rule below. Uppercase `E` tags never reach this
-            // arm (`nip22_parent_e_tag_id` only matches lowercase).
-            if let Some(id) = nip22_parent_e_tag_id(tag) {
-                nip22_parent_seen = true;
-                e_tag_count += 1;
-                if first_e_tag_id.is_none() {
-                    first_e_tag_id = Some(id);
-                }
+        } else if event.kind == nostr::event::Kind::Comment
+            && let Some(id) = nip22_parent_e_tag_id(tag)
+        {
+            nip22_parent_seen = true;
+            e_tag_count += 1;
+            if first_e_tag_id.is_none() {
+                first_e_tag_id = Some(id);
             }
         }
     }
@@ -197,22 +196,19 @@ pub fn resolve_thread_root_id(event: &Event) -> Option<EventId> {
         for tag in event.tags.iter() {
             if tag.kind() == "E"
                 && let Some(id) = tag.as_slice().get(1)
-                    && let Ok(event_id) = EventId::from_hex(id) {
-                        return Some(event_id);
-                    }
+                && let Ok(event_id) = EventId::from_hex(id)
+            {
+                return Some(event_id);
+            }
         }
     }
 
-    // R5 review: a kind-1111 comment with an explicit NIP-22 parent tag but
-    // no explicit root (no `root` marker, no uppercase `E`) must not guess a
-    // root from the positional rule — the first `e` tag may be a citation,
-    // sending the note viewer to the wrong thread. Returning `None` leaves
-    // the comment as its own thread root (callers `unwrap_or` the clicked
-    // id). Comments take the same no-positional stance
-    // (unmarked reply-tos are ignored).
-    // For kind-1 text notes, a single unmarked non-mention `e` tag is a direct
-    // NIP-10 positional reply to that root note (`e_tag_count >= 1`). For
-    // non-kind-1 (e.g. kind-1111 comments), keep the stricter `>= 2` rule.
+    // Prefer an explicit `"reply"` marker over legacy positional `first_e_tag_id`
+    // so an unmarked citation tag preceding `"reply"` cannot hijack thread root resolution.
+    if reply_marker_id.is_some() {
+        return reply_marker_id;
+    }
+
     let min_positional_e_tags = if event.kind == nostr::event::Kind::TextNote {
         1
     } else {
@@ -378,6 +374,13 @@ pub fn build_thread_tree(replies: Vec<Event>, root_event_id: &EventId) -> Vec<Th
             }
     }
 
+    // If the root is an addressable event that was edited (changing its EventId),
+    // pre-edit NIP-22 comments still carry its stable coordinate in their `a`/`A`
+    // tags with `e == E` (or `e` absent from `replies`). Recognize them as direct
+    // top-level replies to the root so they aren't treated as orphans.
+    let root_coord_str: Option<String> = crate::stores::event_cache::peek_note(root_event_id)
+        .and_then(|n| n.event.coordinate().map(|c| c.to_string()));
+    let reply_ids: HashSet<EventId> = replies.iter().map(|r| r.id).collect();
     let mut node_map: HashMap<EventId, ThreadNode> = replies
         .iter()
         .map(|r| (r.id, ThreadNode::new(r.clone())))
@@ -385,10 +388,19 @@ pub fn build_thread_tree(replies: Vec<Event>, root_event_id: &EventId) -> Vec<Th
     let mut root_replies: Vec<ThreadNode> = Vec::new();
     for reply in &replies {
         let parent_event_id = parent_of.get(&reply.id).copied().flatten();
-        let is_top_level = match parent_event_id {
-            None => true,
-            Some(parent_id) => parent_id == reply.id || parent_id == *root_event_id,
-        };
+        let matches_edited_addressable_root = root_coord_str.as_deref().is_some_and(|rc| {
+            reply.kind == Kind::Comment
+                && reply
+                    .tags
+                    .iter()
+                    .any(|t| t.kind() == "a" && t.content() == Some(rc))
+                && parent_event_id.is_none_or(|pid| !reply_ids.contains(&pid))
+        });
+        let is_top_level = matches_edited_addressable_root
+            || match parent_event_id {
+                None => true,
+                Some(parent_id) => parent_id == reply.id || parent_id == *root_event_id,
+            };
         if is_top_level
             && let Some(node) = node_map.remove(&reply.id) {
                 root_replies.push(node);

@@ -71,3 +71,12 @@ pub mod geolocation;
 pub mod external_nav;
 pub mod map;
 pub mod mpris;
+
+#[cfg(feature = "desktop")]
+pub mod desktop_commands;
+
+#[cfg(feature = "desktop")]
+pub mod desktop_linux;
+
+#[cfg(feature = "native")]
+pub mod webview_proxy;

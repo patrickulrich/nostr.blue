@@ -12,7 +12,7 @@ pub const INTERACTIVE_ELEMENT_SELECTOR: &str = "a, button, input, textarea, sele
 /// the card belongs to that control, and only a press anywhere else is
 /// the card's own. Without the exclusion every press inside the card
 /// matched the card itself, and a card with a key press never got one.
-pub const CONTROL_IN_CARD_SELECTOR: &str = "a, button, input, textarea, select, summary, [role='button']:not([data-card-root]), [role='link']:not([data-card-root]), [tabindex]:not([data-card-root]), [contenteditable='true'], video, audio, iframe, [data-interactive]";
+pub const CONTROL_IN_CARD_SELECTOR: &str = "a, button, input, textarea, select, summary, [role='button']:not([data-card-root]), [role='link']:not([data-card-root]), [tabindex]:not([tabindex='-1']):not([data-card-root]), [contenteditable='true'], video, audio, iframe, [data-interactive]";
 
 /// Whether the event's target is one of `selector`, or sits inside one.
 #[cfg(feature = "web")]

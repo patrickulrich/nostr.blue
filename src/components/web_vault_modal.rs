@@ -78,28 +78,55 @@ pub fn WebVaultUnlockModal() -> Element {
 
 #[component]
 fn WebVaultUnlockModalInner() -> Element {
+    let vault_info = secure_storage::web_vault_info();
+    let needs_migration = vault_info.needs_migration;
+    let is_desktop_fallback = vault_info.is_desktop_fallback;
     let mut passphrase = use_signal(ZeroizeString::default);
+    let mut confirm_passphrase = use_signal(ZeroizeString::default);
     let mut show_secret = use_signal(|| false);
     let mut loading = use_signal(|| false);
     let mut error = use_signal(|| None::<String>);
     let mut confirm_reset = use_signal(|| false);
     let open = use_signal(|| true);
 
-    let can_submit = !passphrase.read().is_empty() && !*loading.read();
+    let can_submit = if needs_migration {
+        passphrase.read().len() >= 4
+            && passphrase.read().as_ref() == confirm_passphrase.read().as_ref()
+            && !*loading.read()
+    } else {
+        !passphrase.read().is_empty() && !*loading.read()
+    };
 
     let mut do_unlock = move || {
         if *loading.read() || passphrase.read().is_empty() {
             return;
         }
         let secret: ZeroizeString = passphrase.read().clone();
+        if needs_migration {
+            if secret.len() < 4 {
+                error.set(Some(
+                    "Please enter a passphrase of at least 4 characters.".to_string(),
+                ));
+                return;
+            }
+            if secret.as_ref() != confirm_passphrase.read().as_ref() {
+                error.set(Some("Passphrase entries do not match.".to_string()));
+                return;
+            }
+        }
         loading.set(true);
         error.set(None);
         spawn(async move {
-            let res = secure_storage::unlock_web_vault_with_passphrase(&secret).await;
+            let res = if needs_migration {
+                secure_storage::enable_web_vault_passphrase(&secret).await
+            } else {
+                secure_storage::unlock_web_vault_with_passphrase(&secret).await
+            };
             drop(secret);
             match res {
                 Ok(()) => {
                     passphrase.set(ZeroizeString::default());
+                    confirm_passphrase.set(ZeroizeString::default());
                     loading.set(false);
                     // Detach post-unlock restoration BEFORE calling `refresh_web_vault_signals()`,
                     // because clearing `WEB_VAULT_LOCKED` immediately unmounts this modal and
@@ -183,10 +210,22 @@ fn WebVaultUnlockModalInner() -> Element {
             class: "relative w-full max-w-md p-6".to_string(),
             DialogTitle { class: "flex items-center gap-2 text-lg font-bold text-foreground",
                 LockIcon { class: "w-5 h-5 text-blue-500".to_string() }
-                "Unlock Local Browser Vault"
+                if needs_migration {
+                    "Encrypt Local Fallback Vault"
+                } else if is_desktop_fallback {
+                    "Unlock Local Encrypted Vault"
+                } else {
+                    "Unlock Local Browser Vault"
+                }
             }
             DialogDescription { class: "text-muted-foreground text-sm mt-2",
-                "Enter your passphrase or PIN to unlock your encrypted browser vault (saved wallet, bunker, AI, and MLS group keys)."
+                if needs_migration {
+                    "No OS keyring service is available on this system. Set a passphrase to encrypt your local secrets (wallet, bunker, AI, and MLS keys) at rest."
+                } else if is_desktop_fallback {
+                    "Enter your vault passphrase to unlock your locally encrypted desktop secrets (wallet, bunker, AI, and MLS group keys)."
+                } else {
+                    "Enter your passphrase or PIN to unlock your encrypted browser vault (saved wallet, bunker, AI, and MLS group keys)."
+                }
             }
             if let Some(err) = error.read().as_ref() {
                 div { class: "mt-4 p-3 bg-destructive/10 border border-destructive/25 rounded-xl",
@@ -223,12 +262,32 @@ fn WebVaultUnlockModalInner() -> Element {
                         }
                     }
                 }
+                if needs_migration {
+                    div {
+                        label { class: "block text-sm font-medium text-foreground mb-1", "Confirm Passphrase" }
+                        input {
+                            class: "w-full px-4 py-2 border border-border rounded-lg bg-background text-foreground focus:outline-hidden focus:ring-2 focus:ring-primary",
+                            r#type: if *show_secret.read() { "text" } else { "password" },
+                            placeholder: "Re-enter passphrase",
+                            value: "{confirm_passphrase}",
+                            oninput: move |evt| confirm_passphrase.set(ZeroizeString(evt.value())),
+                            onkeypress: handle_key_press,
+                            disabled: *loading.read(),
+                        }
+                    }
+                }
                 button {
                     r#type: "button",
                     class: "w-full px-4 py-2.5 bg-primary text-primary-foreground rounded-full font-medium hover:bg-primary/90 transition disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer",
                     disabled: !can_submit,
                     onclick: move |_| do_unlock(),
-                    if *loading.read() { "Unlocking..." } else { "Unlock Vault" }
+                    if *loading.read() {
+                        if needs_migration { "Encrypting..." } else { "Unlocking..." }
+                    } else if needs_migration {
+                        "Encrypt & Unlock Vault"
+                    } else {
+                        "Unlock Vault"
+                    }
                 }
             }
             div { class: "mt-5 pt-4 border-t border-border",

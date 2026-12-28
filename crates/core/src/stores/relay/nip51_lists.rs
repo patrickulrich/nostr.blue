@@ -217,21 +217,101 @@ pub async fn encrypt_relay_list_content(urls: &[String]) -> Result<String, Strin
         .map_err(|e| format!("Failed to encrypt: {}", e))
 }
 
-/// Publish one of the user's private relay lists: relay URLs go into the
-/// NIP-44-encrypted `.content` (no public relay tags — private-by-default
-/// per the community convention), plus a NIP-31 `alt` tag so other clients can describe
-/// the event.
+/// Publish one of the user's private relay lists using verified-base delta
+/// semantics: fetches the newest existing event (DB + relays), fails closed if
+/// existing encrypted `content` cannot be decrypted (never wiping unknown
+/// private entries), preserves non-`relay` private tags and unknown public
+/// tags verbatim, replaces `relay` entries with `urls`, and enqueues the
+/// updated list with a NIP-31 `alt` tag.
 pub async fn publish_private_relay_list(
     kind: Kind,
     urls: Vec<String>,
-    _client: Arc<Client>,
+    client: Arc<Client>,
     alt: &str,
 ) -> Result<String, String> {
-    let content = encrypt_relay_list_content(&urls).await?;
-    let tags = vec![Tag::custom("alt",
-        vec![alt.to_string()],
-    )];
-    let builder = EventBuilder::new(kind, content).tags(tags);
+    let pubkey = crate::stores::nostr_client::get_cached_pubkey()?;
+    let filter = nostr::filter::Filter::new().author(pubkey).kind(kind).limit(1);
+
+    let db_base = client
+        .database()
+        .query(filter.clone())
+        .await
+        .ok()
+        .and_then(|evs| {
+            evs.into_iter()
+                .max_by_key(|e| (e.created_at, std::cmp::Reverse(e.id)))
+        });
+    let relay_base =
+        crate::stores::nostr_client::fetch_newest_with_quorum(&client, filter, std::time::Duration::from_secs(4))
+            .await
+            .ok()
+            .flatten();
+    let base_event = match (db_base, relay_base) {
+        (Some(d), Some(r)) => {
+            if (r.created_at, std::cmp::Reverse(r.id)) >= (d.created_at, std::cmp::Reverse(d.id)) {
+                Some(r)
+            } else {
+                Some(d)
+            }
+        }
+        (Some(d), None) => Some(d),
+        (None, Some(r)) => Some(r),
+        (None, None) => None,
+    };
+
+    // Preserve any existing non-`relay` private tags (fail-closed if encrypted content cannot be decrypted).
+    let mut preserved_private: Vec<Tag> = Vec::new();
+    let mut public_tags: Vec<Tag> = Vec::new();
+    if let Some(ref base) = base_event {
+        if !base.content.trim().is_empty() {
+            let existing_private = crate::utils::list_encryption::decrypt_private_tags(base)
+                .await
+                .map_err(|e| {
+                    format!(
+                        "Refusing to overwrite private relay list (kind {}): failed to decrypt existing entries ({e})",
+                        kind.as_u16()
+                    )
+                })?;
+            for tag in existing_private {
+                if tag.kind() != "relay" && tag.kind() != "r" {
+                    preserved_private.push(tag);
+                }
+            }
+        }
+        // Preserve unknown non-relay public tags (e.g. client/alt/custom metadata).
+        for tag in base.tags.iter() {
+            if tag.kind() != "relay" && tag.kind() != "r" {
+                public_tags.push(tag.clone());
+            }
+        }
+    }
+    if !public_tags.iter().any(|t| t.kind() == "alt") {
+        public_tags.push(Tag::custom("alt", vec![alt.to_string()]));
+    }
+
+    let mut private_tag_vecs: Vec<Vec<String>> = urls
+        .iter()
+        .map(|u| vec!["relay".to_string(), u.clone()])
+        .collect();
+    for tag in preserved_private {
+        private_tag_vecs.push(tag.to_vec());
+    }
+    let json = serde_json::to_string(&private_tag_vecs)
+        .map_err(|e| format!("Failed to encode private relay tags: {e}"))?;
+    let signer = crate::stores::signer::get_signer()
+        .ok_or("No signer available")?
+        .as_nostr_signer();
+    let content = signer
+        .nip44_encrypt(&pubkey, &json)
+        .await
+        .map_err(|e| format!("Failed to encrypt: {e}"))?;
+
+    let mut builder = EventBuilder::new(kind, content).tags(public_tags);
+    if let Some(ref base) = base_event {
+        let now = crate::platform::timestamp::now_secs();
+        let next_ts = now.max(base.created_at.as_secs().saturating_add(1));
+        builder = builder.custom_created_at(nostr::types::Timestamp::from(next_ts));
+    }
     let event = crate::stores::publish_queue::enqueue_builder(
         builder,
         crate::stores::publish_queue::types::QueueEventType::RelayList,

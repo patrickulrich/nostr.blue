@@ -87,21 +87,31 @@ pub async fn plan_publish_relays(client: &Client, event: &Event) -> Vec<String> 
         }
     }
 
-    // 2. Relay hints for parent `e` / `q` / `a` targets from HintIndex.
+    // 2. Relay hints for parent `e` / `q` / `a` / `E` / `A` targets: honor both
+    //    inline `slice[2]` relay hints embedded on the outgoing tags AND our
+    //    observed `HintIndex`.
     for tag in event.tags.iter() {
         let slice = tag.as_slice();
         if slice.len() < 2 {
             continue;
         }
         match slice[0].as_str() {
-            "e" | "q" => {
+            "e" | "q" | "E" => {
+                if let Some(inline_hint) = slice.get(2).map(|s| s.trim()).filter(|s| !s.is_empty())
+                {
+                    push(&mut planned, &mut seen, inline_hint);
+                }
                 if let Ok(id) = EventId::from_hex(&slice[1]) {
                     for hint in super::hint_index::hints_for_event(&id) {
                         push(&mut planned, &mut seen, &hint);
                     }
                 }
             }
-            "a" => {
+            "a" | "A" => {
+                if let Some(inline_hint) = slice.get(2).map(|s| s.trim()).filter(|s| !s.is_empty())
+                {
+                    push(&mut planned, &mut seen, inline_hint);
+                }
                 for hint in super::hint_index::hints_for_coordinate(&slice[1]) {
                     push(&mut planned, &mut seen, &hint);
                 }

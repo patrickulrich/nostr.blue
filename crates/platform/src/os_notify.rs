@@ -111,7 +111,31 @@ pub fn permission_state() -> NotificationPermissionState {
     {
         NotificationPermissionState::Default
     }
-    #[cfg(not(feature = "web"))]
+    #[cfg(feature = "mobile_platform")]
+    {
+        use crate::android_jni;
+        use jni::objects::JValue;
+        let granted = android_jni::with_attached_env(|env, context| {
+            let cls = android_jni::find_app_class(env, context, android_jni::MAIN_ACTIVITY_CLASS)
+                .ok_or_else(|| "MainActivity class not found".to_string())?;
+            env.call_static_method(
+                cls,
+                "hasNotificationPermission",
+                "(Landroid/content/Context;)Z",
+                &[JValue::Object(context)],
+            )
+            .map_err(|e| android_jni::jni_err(env, e))?
+            .z()
+            .map_err(|e| android_jni::jni_err(env, e))
+        })
+        .unwrap_or(false);
+        if granted {
+            NotificationPermissionState::Granted
+        } else {
+            NotificationPermissionState::Default
+        }
+    }
+    #[cfg(feature = "desktop")]
     {
         NotificationPermissionState::Granted
     }
@@ -194,6 +218,23 @@ pub fn request_permission() {
             let _ = req.call0(&notification_ctor);
         }
     }
+    #[cfg(feature = "mobile_platform")]
+    {
+        use crate::android_jni;
+        use jni::objects::JValue;
+        let _ = android_jni::with_attached_env(|env, context| {
+            let cls = android_jni::find_app_class(env, context, android_jni::MAIN_ACTIVITY_CLASS)
+                .ok_or_else(|| "MainActivity class not found".to_string())?;
+            env.call_static_method(
+                cls,
+                "requestNotificationPermission",
+                "(Landroid/content/Context;)V",
+                &[JValue::Object(context)],
+            )
+            .map_err(|e| android_jni::jni_err(env, e))?;
+            Ok(())
+        });
+    }
 }
 
 /// Dispatch an OS / browser notification.
@@ -224,8 +265,8 @@ pub fn send(
 
     #[cfg(feature = "desktop")]
     {
-        let _ = (kind, target_path, force_when_visible);
-        send_desktop(&clean_title, &clean_body);
+        let _ = (kind, force_when_visible);
+        send_desktop(&clean_title, &clean_body, target_path);
     }
 
     #[cfg(feature = "mobile_platform")]
@@ -279,20 +320,67 @@ fn send_web(kind: NotifyKind, title: &str, body: &str, target_path: Option<&str>
     let args = js_sys::Array::new();
     args.push(&wasm_bindgen::JsValue::from_str(title));
     args.push(&opts);
-    let _ = js_sys::Reflect::construct(&ctor_fn, &args);
+    if let Ok(notif_obj) = js_sys::Reflect::construct(&ctor_fn, &args) {
+        let safe_path = target_path
+            .filter(|p| p.starts_with('/') && !p.starts_with("//"))
+            .map(str::to_string);
+        let onclick = wasm_bindgen::closure::Closure::once_into_js(move || {
+            if let Some(win) = web_sys::window() {
+                let _ = win.focus();
+                if let Some(path) = safe_path {
+                    let _ = win.location().assign(&path);
+                }
+            }
+        });
+        let _ = js_sys::Reflect::set(&notif_obj, &"onclick".into(), &onclick);
+    }
 }
 
 #[cfg(feature = "desktop")]
-fn send_desktop(title: &str, body: &str) {
+fn send_desktop(title: &str, body: &str, target_path: Option<&str>) {
     use notify_rust::Notification;
-    if let Err(e) = Notification::new()
-        .appname("nostr.blue")
-        .summary(title)
-        .body(body)
-        .show()
-    {
-        log::warn!("Desktop notification failed: {e}");
-    }
+    let title = title.to_string();
+    let body = body.to_string();
+    let safe_path = target_path
+        .filter(|p| p.starts_with('/') && !p.starts_with("//"))
+        .map(str::to_string);
+    let _ = std::thread::Builder::new()
+        .name("nb-desktop-notify".to_string())
+        .spawn(move || {
+            let mut notif = Notification::new();
+            notif.appname("nostr.blue").summary(&title).body(&body);
+            #[cfg(target_os = "linux")]
+            notif.action("default", "Open");
+            match notif.show() {
+                Ok(handle) => {
+                    #[cfg(target_os = "linux")]
+                    {
+                        handle.wait_for_action(|action| {
+                            if action == "default" {
+                                if let Some(ref path) = safe_path {
+                                    crate::desktop_commands::send_desktop_command(
+                                        crate::desktop_commands::DesktopCommand::Navigate(
+                                            path.clone(),
+                                        ),
+                                    );
+                                } else {
+                                    crate::desktop_commands::send_desktop_command(
+                                        crate::desktop_commands::DesktopCommand::ShowWindow,
+                                    );
+                                }
+                            }
+                        });
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        let _ = (handle, safe_path);
+                    }
+                }
+                Err(e) => {
+                    log::warn!("Desktop notification failed: {e}");
+                }
+            }
+        });
 }
 
 #[cfg(feature = "mobile_platform")]

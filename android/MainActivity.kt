@@ -20,6 +20,9 @@ import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
+import androidx.webkit.ProxyConfig
+import androidx.webkit.ProxyController
+import androidx.webkit.WebViewFeature
 import java.io.File
 import java.io.ByteArrayInputStream
 import java.io.IOException
@@ -378,12 +381,14 @@ class MainActivity : WryActivity() {
 
     override fun onStart() {
         super.onStart()
+        isActivityForeground = true
         try {
             notifyAppForegroundChanged(true)
         } catch (_: UnsatisfiedLinkError) {}
     }
 
     override fun onStop() {
+        isActivityForeground = false
         try {
             notifyAppForegroundChanged(false)
         } catch (_: UnsatisfiedLinkError) {}
@@ -406,6 +411,7 @@ class MainActivity : WryActivity() {
         synchronized(lock) {
             if (instance === this) {
                 instance = null
+                isActivityForeground = false
             }
         }
         CloudAuthBridge.onDestroy()
@@ -636,6 +642,9 @@ class MainActivity : WryActivity() {
 
         @Volatile
         private var instance: MainActivity? = null
+
+        @Volatile
+        private var isActivityForeground: Boolean = false
 
         @Volatile
         private var pendingPubkey: String? = null
@@ -1445,6 +1454,10 @@ class MainActivity : WryActivity() {
                     Log.e(TAG, "launchSignerOperationIntent: no Activity instance")
                     return "no_instance"
                 }
+                if (!isActivityForeground) {
+                    Log.w(TAG, "launchSignerOperationIntent: Activity not in foreground; failing fast for $requestType")
+                    return "not_in_foreground"
+                }
 
                 synchronized(lock) {
                     if (intentInFlight) {
@@ -2239,6 +2252,15 @@ class MainActivity : WryActivity() {
             TextToSpeechBridge.speak(context, text)
 
         /**
+         * Speak text via pure AOSP Android TextToSpeech and block the calling
+         * background thread until the utterance finishes, errors, or is stopped.
+         * Called from Rust (`platform::tts::speak_and_wait`) via `spawn_blocking`.
+         */
+        @JvmStatic
+        fun speakTextAndWait(context: Context, text: String): String =
+            TextToSpeechBridge.speakAndAwait(context, text)
+
+        /**
          * Stop any active Android TextToSpeech utterance.
          * Called from Rust (`platform::tts`) via JNI.
          */
@@ -2593,6 +2615,40 @@ class MainActivity : WryActivity() {
             AutoMediaBridge.setHttpClient(client)
         }
 
+        @JvmStatic
+        fun setWebViewProxy(bridgeUrl: String?) {
+            try {
+                if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
+                    Log.w(TAG, "WebView PROXY_OVERRIDE not supported on this device")
+                    return
+                }
+                val controller = ProxyController.getInstance()
+                val executor = java.util.concurrent.Executor { r -> r.run() }
+                val trimmed = bridgeUrl?.trim().orEmpty()
+                if (trimmed.isEmpty()) {
+                    controller.clearProxyOverride(executor) {
+                        Log.i(TAG, "Cleared Android WebView proxy override")
+                    }
+                } else {
+                    // Fail closed (no .addDirect() fallback) while bypassing only local
+                    // loopback & Dioxus/nsite internal hosts.
+                    val config = ProxyConfig.Builder()
+                        .addProxyRule(trimmed)
+                        .addBypassRule("127.0.0.1")
+                        .addBypassRule("localhost")
+                        .addBypassRule("*.localhost")
+                        .addBypassRule("dioxus.localhost")
+                        .addBypassRule("nsite.localhost")
+                        .build()
+                    controller.setProxyOverride(config, executor) {
+                        Log.i(TAG, "Applied Android WebView proxy override via $trimmed")
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to update Android WebView proxy override", e)
+            }
+        }
+
         private fun jsonError(msg: String?): String =
             org.json.JSONObject().put("error", msg ?: "Unknown error").toString()
 
@@ -2867,6 +2923,35 @@ class MainActivity : WryActivity() {
             } catch (e: Exception) {
                 Log.w(TAG, "stopNestNotification failed", e)
                 "error:${e.message ?: e.javaClass.simpleName}"
+            }
+        }
+
+        @JvmStatic
+        fun hasNotificationPermission(context: Context): Boolean {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+                return true
+            }
+            return ContextCompat.checkSelfPermission(
+                context,
+                android.Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+        }
+
+        @JvmStatic
+        fun requestNotificationPermission(context: Context) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+            if (hasNotificationPermission(context)) return
+            val activity = synchronized(lock) { instance } ?: return
+            activity.runOnUiThread {
+                try {
+                    androidx.core.app.ActivityCompat.requestPermissions(
+                        activity,
+                        arrayOf(android.Manifest.permission.POST_NOTIFICATIONS),
+                        9401
+                    )
+                } catch (e: Exception) {
+                    Log.w(TAG, "requestNotificationPermission failed: ${e.message}")
+                }
             }
         }
 

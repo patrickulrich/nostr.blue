@@ -678,6 +678,18 @@ pub fn NoteCard(props: NoteCardProps) -> Element {
                                 .as_ref()
                                 .map(|e| e.edited_content.clone())
                                 .unwrap_or_else(|| content.clone());
+                            let display_tags: Vec<nostr::event::Tag> = if let Some(ref ei) = edit_info {
+                                let mut merged: Vec<nostr::event::Tag> =
+                                    event.tags.iter().cloned().collect();
+                                for tag in ei.edited_tags.iter() {
+                                    if !merged.contains(tag) {
+                                        merged.push(tag.clone());
+                                    }
+                                }
+                                merged
+                            } else {
+                                event.tags.iter().cloned().collect()
+                            };
                             let content_warning = nip36::get_content_warning(&event.tags);
                             let kind_num = event.kind.as_u16();
                             let specialized_card: Option<Element> = match kind_num {
@@ -852,7 +864,7 @@ pub fn NoteCard(props: NoteCardProps) -> Element {
                                         } else {
                                             RichContent {
                                                 content: display_content,
-                                                tags: event.tags.iter().cloned().collect(),
+                                                tags: display_tags,
                                                 collapsible,
                                                 interactive_media: true,
                                                 author_pubkey: Some(author_pubkey.clone()),
@@ -1567,6 +1579,7 @@ fn NoteActionBar(
     let mut user_repost_id = user_repost_id;
     let mut repost_count = repost_count;
     let mut is_bookmarking = is_bookmarking;
+    let is_protected = event.is_protected();
     let repost_button_class = if *is_reposted.read() {
         "flex items-center text-green-500 transition"
     } else {
@@ -1658,13 +1671,19 @@ fn NoteActionBar(
                         is_open: show_repost_menu,
                         class: Some("absolute bottom-full left-0 mb-1 bg-card border border-border rounded-lg shadow-lg py-1 min-w-[120px] z-50".to_string()),
                         button {
-                            class: "w-full px-3 py-2 text-left hover:bg-accent text-sm flex items-center gap-2",
+                            class: "w-full px-3 py-2 text-left hover:bg-accent text-sm flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed",
+                            disabled: is_protected && !*is_reposted.read(),
+                            title: if is_protected && !*is_reposted.read() {
+                                "Protected post (NIP-70) cannot be reposted"
+                            } else {
+                                ""
+                            },
                             onclick: move |e: MouseEvent| {
                                 e.stop_propagation();
                                 show_repost_menu.set(false);
                                 if *is_reposted.read() {
                                     active_modal.set(NoteModal::UndoRepostConfirm);
-                                } else {
+                                } else if !is_protected {
                                     let event_id_clone = event_id_repost.clone();
                                     is_reposting.set(true);
                                     crate::platform::spawn::spawn_forever_catch_unwind(

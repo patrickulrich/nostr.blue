@@ -43,14 +43,28 @@ pub fn parse_zap_splits(tags: &[Tag]) -> Vec<ZapSplit> {
         let Ok(pk) = PublicKey::parse(pk_raw) else {
             continue;
         };
-        let relay_hint = slice
-            .get(2)
-            .map(|s| s.trim().to_string())
-            .filter(|s| s.starts_with("wss://") || s.starts_with("ws://"));
+        let slot2 = slice.get(2).map(|s| s.trim());
+        let slot2_is_relay = slot2.is_some_and(|s| s.starts_with("wss://") || s.starts_with("ws://"));
+        let relay_hint = if slot2_is_relay {
+            slot2.map(str::to_string)
+        } else {
+            None
+        };
+        // Standard 4-element `["zap", pubkey, relay, weight]` plus legacy
+        // 3-element `["zap", pubkey, weight]` when slot 2 is a non-URL number.
         let weight = slice
             .get(3)
             .and_then(|s| s.trim().parse::<f64>().ok())
-            .filter(|w| w.is_finite() && *w >= 0.0);
+            .filter(|w| w.is_finite() && *w >= 0.0)
+            .or_else(|| {
+                if slice.len() == 3 && !slot2_is_relay {
+                    slot2
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .filter(|w| w.is_finite() && *w >= 0.0)
+                } else {
+                    None
+                }
+            });
         raw.push((pk.to_hex(), relay_hint, weight));
     }
 
@@ -184,7 +198,7 @@ pub fn parse_zapraiser_sats(tags: &[Tag]) -> Option<u64> {
         if msats == 0 {
             return None;
         }
-        Some((msats / 1000).max(1))
+        Some(msats.div_ceil(1000))
     })
 }
 
@@ -263,5 +277,28 @@ mod tests {
         let tag = build_zapraiser_tag(50_000);
         assert_eq!(parse_zapraiser_sats(&[tag]), Some(50_000));
         assert_eq!(parse_zapraiser_sats(&[]), None);
+        // Ceiling matches VerifiedZap::amount_sats()
+        let sub_sat = Tag::custom("zapraiser", vec!["2099".to_string()]);
+        assert_eq!(parse_zapraiser_sats(&[sub_sat]), Some(3));
+    }
+
+    #[test]
+    fn parse_zap_splits_supports_three_element_weight_tags() {
+        let a = pk_hex();
+        let b = pk_hex();
+        let tags = vec![
+            Tag::custom("zap", vec![a.clone(), "3".to_string()]),
+            Tag::custom(
+                "zap",
+                vec![b.clone(), "wss://relay.example".to_string(), "1".to_string()],
+            ),
+        ];
+        let parsed = parse_zap_splits(&tags);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].pubkey_hex, a);
+        assert_eq!(parsed[0].relay_hint, None);
+        assert_eq!(parsed[0].weight, 3);
+        assert_eq!(parsed[1].pubkey_hex, b);
+        assert_eq!(parsed[1].weight, 1);
     }
 }

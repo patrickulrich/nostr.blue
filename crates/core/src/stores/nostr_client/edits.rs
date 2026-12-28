@@ -48,6 +48,12 @@ pub async fn publish_edit(
     let mut mention_tags = create_mention_tags(&mentioned_pubkeys);
     let custom_emoji_tags = build_custom_emoji_tags(&content);
     mention_tags.extend(custom_emoji_tags);
+    let quote_tags = super::notes::extract_quote_tags(&content);
+    mention_tags.extend(quote_tags);
+    let imeta_raw = crate::stores::media::imeta::take_imeta_tags_for(&content);
+    if !imeta_raw.is_empty() {
+        mention_tags.extend(crate::stores::media::imeta::to_nostr_tags(imeta_raw));
+    }
     let mut seen_pubkeys = std::collections::HashSet::new();
     if let Some(ref notify) = notify_pubkey {
         seen_pubkeys.insert(notify.to_hex());

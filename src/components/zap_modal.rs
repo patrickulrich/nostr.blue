@@ -539,6 +539,8 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
         let message = zap_message.read().clone();
         let visibility = *zap_visibility.read();
         let event_id_str = props.event_id.clone();
+        let target_coordinate_str = props.target_coordinate.clone();
+        let target_kind_prop = props.target_kind;
         let relay_hints = props.relay_hints.clone();
         let zap_splits = props.zap_splits.clone();
         let toast_api = toast;
@@ -547,6 +549,25 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
         invoice.set(None);
         split_invoices.set(Vec::new());
         spawn(async move {
+            let target_coordinate = target_coordinate_str
+                .as_deref()
+                .and_then(|c| nostr::nips::nip01::Coordinate::parse(c).ok());
+            let effective_kind = target_kind_prop
+                .or_else(|| target_coordinate.as_ref().map(|c| c.kind.as_u16()));
+            let augment_zap_tags = |base: &[nostr::event::Tag], lnurl_val: Option<String>| {
+                let mut tags = base.to_vec();
+                if let Some(k) = effective_kind
+                    && !tags.iter().any(|t| t.kind() == "k")
+                {
+                    tags.push(nostr::event::Tag::custom("k", [k.to_string()]));
+                }
+                if let Some(lnurl_str) = lnurl_val
+                    && !tags.iter().any(|t| t.kind() == "lnurl")
+                {
+                    tags.push(nostr::event::Tag::custom("lnurl", [lnurl_str]));
+                }
+                tags
+            };
             let signer_type = match signer::get_signer() {
                 Some(s) => s,
                 None => {
@@ -586,6 +607,7 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                     let extra_tags = extra_tags.clone();
                     let signer_clone = signer_type.clone();
                     let msg_clone = msg_opt.clone();
+                    let split_coord = target_coordinate.clone();
                     async move {
                         let pk = PublicKey::parse(&alloc.split.pubkey_hex)
                             .map_err(|e| format!("Invalid split pubkey: {e}"))?;
@@ -618,6 +640,11 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                         )
                         .await
                         .map_err(|e| format!("{label}: {e}"))?;
+                        let split_lnurl = lnurl::encode_lnurl_bech32(
+                            s_lud16.as_deref(),
+                            s_lud06.as_deref(),
+                        );
+                        let split_extra_tags = augment_zap_tags(&extra_tags, split_lnurl);
                         let zap_req = match visibility {
                             ZapVisibility::Public => {
                                 let builder = lnurl::create_zap_request_unsigned(
@@ -626,8 +653,8 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                                     amount_msats,
                                     msg_clone,
                                     event_id,
-                                    None,
-                                    &extra_tags,
+                                    split_coord.clone(),
+                                    &split_extra_tags,
                                 );
                                 sign_event_builder_with_signer(builder, signer_clone)
                                     .await
@@ -639,8 +666,8 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                                 amount_msats,
                                 msg_clone,
                                 event_id,
-                                None,
-                                &extra_tags,
+                                split_coord.clone(),
+                                &split_extra_tags,
                             )
                             .map_err(|e| format!("{label}: {e}"))?,
                             ZapVisibility::Private => dip03::build_private_zap_request(
@@ -649,8 +676,8 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                                 amount_msats,
                                 msg_clone,
                                 event_id,
-                                None,
-                                &extra_tags,
+                                split_coord.clone(),
+                                &split_extra_tags,
                             )
                             .await
                             .map_err(|e| format!("{label}: {e}"))?,
@@ -764,6 +791,8 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
             } else {
                 Some(message.clone())
             };
+            let single_lnurl = lnurl::encode_lnurl_bech32(lud16.as_deref(), lud06.as_deref());
+            let single_extra_tags = augment_zap_tags(&extra_tags, single_lnurl);
             let zap_request = match visibility {
                 ZapVisibility::Public => {
                     let builder = lnurl::create_zap_request_unsigned(
@@ -772,8 +801,8 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                         amount_msats,
                         msg_opt,
                         event_id,
-                        None,
-                        &extra_tags,
+                        target_coordinate.clone(),
+                        &single_extra_tags,
                     );
                     match sign_event_builder_with_signer(builder, signer_type.clone()).await {
                         Ok(event) => event,
@@ -791,8 +820,8 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                         amount_msats,
                         msg_opt,
                         event_id,
-                        None,
-                        &extra_tags,
+                        target_coordinate.clone(),
+                        &single_extra_tags,
                     ) {
                         Ok(event) => event,
                         Err(e) => {
@@ -809,8 +838,8 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                         amount_msats,
                         msg_opt,
                         event_id,
-                        None,
-                        &extra_tags,
+                        target_coordinate.clone(),
+                        &single_extra_tags,
                     )
                     .await
                     {

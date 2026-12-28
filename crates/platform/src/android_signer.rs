@@ -198,6 +198,9 @@ fn classify_launch_result(result: &str) -> Result<bool, String> {
         "launched" => Ok(true),
         "already_in_flight" => Ok(false),
         "no_instance" => Err("No Activity instance available".to_string()),
+        "not_in_foreground" => Err(
+            "App is in background; cannot prompt external NIP-55 signer in foreground".to_string(),
+        ),
         other if other.starts_with("error:") => {
             Err(other.strip_prefix("error:").unwrap_or(other).to_string())
         }

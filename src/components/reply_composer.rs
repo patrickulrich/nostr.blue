@@ -18,17 +18,46 @@ use crate::components::modal::DialogTitle;
 use crate::components::modal::ModalAnchor;
 use crate::components::modal::ModalSize;
 
-fn get_relay_hint(parent_tags: &nostr::event::Tags) -> String {
-    for tag in parent_tags.iter() {
-        let tag_vec = tag.clone().to_vec();
-        if tag_vec.len() >= 3 && tag_vec[0] == "e" && !tag_vec[2].is_empty() {
-            return tag_vec[2].clone();
+fn get_relay_hint_for_event(target: &NostrEvent) -> String {
+    if let Some(hint) = relay::hint_index::hints_for_event(&target.id)
+        .into_iter()
+        .next()
+    {
+        return hint;
+    }
+    if let Some(hint) = relay::hint_index::hints_for_pubkey(&target.pubkey)
+        .into_iter()
+        .next()
+    {
+        return hint;
+    }
+    for tag in target.tags.iter() {
+        let slice = tag.as_slice();
+        if slice.len() >= 3 && slice[0] == "e" && !slice[2].is_empty() {
+            return slice[2].clone();
         }
     }
     relay::nip65::get_write_relays()
         .first()
         .cloned()
         .unwrap_or_default()
+}
+
+fn hint_for_event_id(id: &EventId) -> Option<RelayUrl> {
+    relay::hint_index::hints_for_event(id)
+        .into_iter()
+        .find_map(|u| RelayUrl::parse(&u).ok())
+}
+
+fn p_tag_with_hint(pk: PublicKey) -> Tag {
+    if let Some(hint) = relay::hint_index::hints_for_pubkey(&pk)
+        .into_iter()
+        .find(|u| !u.trim().is_empty())
+    {
+        Tag::custom("p", vec![pk.to_hex(), hint])
+    } else {
+        Tag::public_key(pk)
+    }
 }
 
 /// Extract an existing NIP-10 root `e` tag's relay hint and author pubkey hint
@@ -85,23 +114,28 @@ pub(crate) fn build_reply_event_builder(
         {
             // Target is itself a reply and caller didn't pass `root_event`:
             // preserve the thread root with `marker = "root"` and point
-            // `marker = "reply"` at `target_event`.
+            // `marker = "reply"` at `target_event`, resolving distinct hints per target.
             let (root_hint, root_pk) = find_root_e_tag_hints(&target_event.tags, existing_root_id);
+            let resolved_root_hint = root_hint
+                .or_else(|| hint_for_event_id(&existing_root_id))
+                .or_else(|| relay_url.clone());
+            let resolved_parent_hint =
+                hint_for_event_id(&target_event.id).or_else(|| relay_url.clone());
             tags.push(Tag::from(nostr::nips::nip10::Nip10Tag::Event {
                 id: existing_root_id,
-                relay_hint: root_hint.or_else(|| relay_url.clone()),
+                relay_hint: resolved_root_hint,
                 marker: Some(nostr::nips::nip10::Marker::Root),
                 public_key: root_pk,
             }));
             tags.push(Tag::from(nostr::nips::nip10::Nip10Tag::Event {
                 id: target_event.id,
-                relay_hint: relay_url.clone(),
+                relay_hint: resolved_parent_hint,
                 marker: Some(nostr::nips::nip10::Marker::Reply),
                 public_key: Some(target_event.pubkey),
             }));
-            tags.push(Tag::public_key(target_event.pubkey));
+            tags.push(p_tag_with_hint(target_event.pubkey));
             if let Some(pk) = root_pk {
-                tags.push(Tag::public_key(pk));
+                tags.push(p_tag_with_hint(pk));
             }
         } else {
             // Direct reply to a root text note: passing `.root(target_event)`
@@ -115,15 +149,29 @@ pub(crate) fn build_reply_event_builder(
             tags.extend(base.tags);
         }
 
-        // Propagate parent/root thread `p` tags (NIP-10), plus @mentions and `q` tags.
+        // Propagate parent/root thread `p` tags (NIP-10) with relay hints, plus @mentions and `q` tags.
         for pk in target_event.tags.public_keys() {
-            tags.push(Tag::public_key(pk));
+            tags.push(p_tag_with_hint(pk));
         }
         if let Some(root_ev) = root {
             for pk in root_ev.tags.public_keys() {
-                tags.push(Tag::public_key(pk));
+                tags.push(p_tag_with_hint(pk));
             }
         }
+        // NIP-22 requires preserving standalone uppercase `P` root-author tags on
+        // depth-2+ replies (workaround for `nostr::nips::nip22::extract_root`
+        // dropping `P` when `E` lacks a slot-4 pubkey).
+        if root.is_none()
+            && target_event.kind == Kind::Comment
+            && !tags.iter().any(|t| t.kind() == "P")
+        {
+            for tag in target_event.tags.iter() {
+                if tag.kind() == "P" {
+                    tags.push(tag.clone());
+                }
+            }
+        }
+
         tags.extend(mention_tags);
         tags.extend(quote_tags);
 
@@ -223,6 +271,20 @@ pub(crate) fn build_reply_event_builder(
                 public_key: Some(target_event.pubkey),
                 uppercase: false,
             }));
+        }
+
+        // NIP-22 requires preserving standalone uppercase `P` root-author tags on
+        // depth-2+ replies (workaround for `nostr::nips::nip22::extract_root`
+        // dropping `P` when `E` lacks a slot-4 pubkey).
+        if root.is_none()
+            && target_event.kind == Kind::Comment
+            && !tags.iter().any(|t| t.kind() == "P")
+        {
+            for tag in target_event.tags.iter() {
+                if tag.kind() == "P" {
+                    tags.push(tag.clone());
+                }
+            }
         }
 
         tags.extend(mention_tags);
@@ -327,7 +389,7 @@ pub fn ReplyComposer(
             // present in the reply content are attached). Computed before
             // the builders below, one of which takes the content by value.
             let imeta_raw = crate::stores::media::imeta::take_imeta_tags_for(&content_owned);
-            let hint = get_relay_hint(&target_event.tags);
+            let hint = get_relay_hint_for_event(&target_event);
             let relay_url = if hint.is_empty() {
                 None
             } else {

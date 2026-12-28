@@ -375,11 +375,11 @@ pub async fn load_cached_feed_ordered(
         }
     };
 
-    let now_ts = Timestamp::from(crate::platform::timestamp::now_secs());
+    let now_secs = crate::platform::timestamp::now_secs();
     let mut by_id: HashMap<String, Event> = HashMap::with_capacity(db_events.len());
     let mut warm_batch: Vec<Event> = Vec::with_capacity(db_events.len());
     for event in db_events {
-        if event.is_expired_at(now_ts)
+        if nostrblue_protocol::event::is_event_expired_at(&event, now_secs)
             || crate::stores::event_cache::is_event_deleted_peek(&event.id, &event.pubkey)
             || crate::stores::event_cache::is_author_vanished_peek(
                 &event.pubkey,

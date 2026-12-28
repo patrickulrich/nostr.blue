@@ -41,6 +41,9 @@ const OPTIONS_PROBE_SHA256: &str =
 // Content-Length; the streaming reader below also aborts the moment this cap
 // (or a tighter expected-size cap) is exceeded.
 const BLOB_FETCH_HARD_CAP: u64 = 64 * 1024 * 1024;
+// nostr.blue: 64 KiB cap on upload, mirror, and media descriptor JSON responses
+// (ported from upstream commit 2e367417).
+const MAX_DESCRIPTOR_BYTES: usize = 64 * 1024;
 
 // nostr.blue: per-request timeout for blob fetches. Set per request (not on
 // the client builder) because reqwest's wasm backend has no builder-level
@@ -69,6 +72,38 @@ fn response_content_length(response: &Response) -> Option<u64> {
         .get(CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse().ok())
+}
+
+// nostr.blue: read and deserialize a single BlobDescriptor response with a
+// strict 64 KiB ceiling across both Content-Length and streamed chunks
+// (ported from upstream commit 2e367417).
+async fn read_descriptor_bounded(response: Response) -> Result<BlobDescriptor, Error> {
+    use futures_util::StreamExt;
+    use std::pin::pin;
+
+    let too_large = || {
+        Error::new(
+            ErrorKind::Invalid,
+            "Blob descriptor exceeds the 64 KiB response limit",
+        )
+    };
+    if response_content_length(&response)
+        .or_else(|| response.content_length())
+        .is_some_and(|size| size > MAX_DESCRIPTOR_BYTES as u64)
+    {
+        return Err(too_large());
+    }
+    let mut body = Vec::new();
+    let mut chunks = pin!(response.bytes_stream());
+    while let Some(chunk) = chunks.next().await {
+        let chunk = chunk?;
+        if chunk.len() > MAX_DESCRIPTOR_BYTES - body.len() {
+            return Err(too_large());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&body)
+        .map_err(|error| Error::new(ErrorKind::Http, error.to_string()))
 }
 
 /// Outcome of a Blossom upload request that may surface an inline BUD-07 `402 Payment Required` challenge.
@@ -527,7 +562,7 @@ impl BlossomClient {
 
         match response.status() {
             StatusCode::OK | StatusCode::CREATED => {
-                let descriptor: BlobDescriptor = response.json().await?;
+                let descriptor: BlobDescriptor = read_descriptor_bounded(response).await?;
                 if descriptor.sha256 != sha256 {
                     return Err(Error::new(
                         ErrorKind::Invalid,
@@ -639,7 +674,7 @@ impl BlossomClient {
 
         match response.status() {
             StatusCode::OK | StatusCode::CREATED => {
-                let descriptor: BlobDescriptor = response.json().await?;
+                let descriptor: BlobDescriptor = read_descriptor_bounded(response).await?;
                 if descriptor.sha256 != sha256 {
                     return Err(Error::new(
                         ErrorKind::Invalid,
@@ -748,7 +783,7 @@ impl BlossomClient {
 
         match response.status() {
             StatusCode::OK | StatusCode::CREATED => {
-                let descriptor: BlobDescriptor = response.json().await?;
+                let descriptor: BlobDescriptor = read_descriptor_bounded(response).await?;
                 if descriptor.sha256 != hash {
                     return Err(Error::new(
                         ErrorKind::Invalid,
@@ -831,7 +866,7 @@ impl BlossomClient {
 
         match response.status() {
             StatusCode::OK | StatusCode::CREATED => {
-                let descriptor: BlobDescriptor = response.json().await?;
+                let descriptor: BlobDescriptor = read_descriptor_bounded(response).await?;
                 // nostr.blue: BUD-02 — the server MUST NOT modify the blob on
                 // PUT /upload. A descriptor whose hash differs from the
                 // locally computed one describes different bytes (buggy or
@@ -1598,7 +1633,7 @@ impl BlossomClient {
         }
         match response.status() {
             StatusCode::OK | StatusCode::CREATED => {
-                let descriptor: BlobDescriptor = response.json().await?;
+                let descriptor: BlobDescriptor = read_descriptor_bounded(response).await?;
                 if descriptor.sha256 != blob.sha256 {
                     return Err(Error::new(
                         ErrorKind::Invalid,
@@ -1758,7 +1793,7 @@ impl BlossomClient {
         }
         match response.status() {
             StatusCode::OK | StatusCode::CREATED => {
-                let descriptor: BlobDescriptor = response.json().await?;
+                let descriptor: BlobDescriptor = read_descriptor_bounded(response).await?;
                 Self::validate_descriptor_url(&descriptor.url, &self.base_url)?;
                 Ok(BlossomTransferOutcome::Ok(descriptor))
             }

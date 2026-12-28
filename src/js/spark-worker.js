@@ -62,19 +62,35 @@ function emitEvent(eventJson) {
   self.postMessage({ type: 'event', eventJson });
 }
 
+async function resolveVersionSuffix() {
+  try {
+    const resp = await fetch('/spark-sdk/version.json', { cache: 'no-store' });
+    if (resp.ok) {
+      const meta = await resp.json();
+      if (meta && typeof meta.hash === 'string' && /^[a-f0-9]{8,64}$/i.test(meta.hash)) {
+        return `?v=${meta.hash}`;
+      }
+    }
+  } catch {
+    // Fall back cleanly to unversioned sidecar paths when version.json is absent.
+  }
+  return '';
+}
+
 async function ensureSparkWasmLoaded() {
   if (!wasmModulePromise) {
     wasmModulePromise = (async () => {
+      const verSuffix = await resolveVersionSuffix();
       let mod;
       try {
-        mod = await import('/spark-sdk/nostrblue_spark_wasm.js');
+        mod = await import(`/spark-sdk/nostrblue_spark_wasm.js${verSuffix}`);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         throw new Error(
           `Spark SDK WASM sidecar could not be loaded (run npm run spark-wasm:build): ${msg}`
         );
       }
-      await mod.default('/spark-sdk/nostrblue_spark_wasm_bg.wasm');
+      await mod.default(`/spark-sdk/nostrblue_spark_wasm_bg.wasm${verSuffix}`);
       mod.spark_wasm_init(emitEvent, idbLoad, idbSave, idbDelete);
       return mod;
     })().catch((err) => {

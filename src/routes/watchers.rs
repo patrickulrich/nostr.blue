@@ -98,6 +98,185 @@ pub(super) fn LayoutBackgroundWatchers() -> Element {
         }
     });
 
+    // Drain unified desktop commands (WebView proxy updates, notification clicks,
+    // tray Show/Hide/Quit, MPRIS Raise/Quit, single-instance `nostr:` URI links).
+    #[cfg(feature = "desktop")]
+    {
+        // Safe Linux system tray initialization via `TrayIconBuilder::new().build()`
+        // (never `init_tray_icon()`, which panics on headless/GNOME environments without
+        // AppIndicator). Falls back cleanly to `WindowCloses` on error.
+        let _tray_handle = use_hook(|| {
+            use dioxus::desktop::trayicon::menu::{Menu, MenuEvent, MenuItem};
+            use dioxus::desktop::trayicon::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+            use crate::platform::desktop_commands::{send_desktop_command, DesktopCommand};
+
+            let menu = Menu::new();
+            let toggle_item = MenuItem::new("Show / Hide", true, None);
+            let quit_item = MenuItem::new("Quit nostr.blue", true, None);
+            let toggle_id = toggle_item.id().clone();
+            let quit_id = quit_item.id().clone();
+            if menu.append_items(&[&toggle_item, &quit_item]).is_err() {
+                return None;
+            }
+
+            let mut builder = TrayIconBuilder::new()
+                .with_tooltip("nostr.blue")
+                .with_menu(Box::new(menu))
+                .with_menu_on_left_click(false);
+            if let Ok(icon) = dioxus::desktop::default_icon() {
+                builder = builder.with_icon(icon);
+            }
+            match builder.build() {
+                Ok(tray) => {
+                    MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+                        if event.id == toggle_id {
+                            send_desktop_command(DesktopCommand::ToggleWindow);
+                        } else if event.id == quit_id {
+                            send_desktop_command(DesktopCommand::QuitApp);
+                        }
+                    }));
+                    TrayIconEvent::set_event_handler(Some(|event: TrayIconEvent| {
+                        if let TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            ..
+                        } = event
+                        {
+                            send_desktop_command(DesktopCommand::ToggleWindow);
+                        }
+                    }));
+                    dioxus::desktop::window()
+                        .set_close_behavior(dioxus::desktop::WindowCloseBehaviour::WindowHides);
+                    Some(tray)
+                }
+                Err(err) => {
+                    log::info!(
+                        "System tray unavailable on this desktop environment ({err}); using normal window close"
+                    );
+                    dioxus::desktop::window()
+                        .set_close_behavior(dioxus::desktop::WindowCloseBehaviour::WindowCloses);
+                    None
+                }
+            }
+        });
+
+        // Validate restored window position against connected monitors once at mount
+        // (guards against off-screen restoration when a secondary display is unplugged).
+        use_hook(|| {
+            let win = dioxus::desktop::window();
+            if let Some(saved) = crate::platform::desktop_linux::load_window_geometry()
+                && saved.x.is_some()
+                && saved.y.is_some()
+            {
+                let monitors: Vec<(i32, i32, u32, u32)> = win
+                    .window
+                    .available_monitors()
+                    .map(|m| {
+                        let pos = m.position();
+                        let size = m.size();
+                        (pos.x, pos.y, size.width, size.height)
+                    })
+                    .collect();
+                let clamped = saved.clamp_to_monitors(&monitors);
+                if (clamped.x.is_none() || clamped.y.is_none())
+                    && let Some(primary) = win.window.primary_monitor()
+                {
+                    let p = primary.position();
+                    win.window.set_outer_position(
+                        dioxus::desktop::tao::dpi::PhysicalPosition::new(p.x + 64, p.y + 64),
+                    );
+                }
+            }
+        });
+
+        // Persist window geometry on resize/move/close (Dioxus built-in persistence is debug-only).
+        dioxus::desktop::use_wry_event_handler(|event, _| {
+            use dioxus::desktop::tao::event::{Event, WindowEvent};
+            if let Event::WindowEvent {
+                event:
+                    WindowEvent::Resized(_) | WindowEvent::Moved(_) | WindowEvent::CloseRequested,
+                ..
+            } = event
+            {
+                let win = dioxus::desktop::window();
+                let scale = win.window.scale_factor().max(1.0);
+                let size = win.window.inner_size().to_logical::<f64>(scale);
+                let pos = win.window.outer_position().ok();
+                let geom = crate::platform::desktop_linux::WindowGeometry {
+                    width: size.width,
+                    height: size.height,
+                    x: pos.map(|p| p.x),
+                    y: pos.map(|p| p.y),
+                    maximized: win.window.is_maximized(),
+                };
+                crate::platform::desktop_linux::save_window_geometry(&geom);
+            }
+        });
+
+        let nav = use_navigator();
+        let _desktop_command_loop = use_future(move || {
+            let nav = nav;
+            async move {
+                // Apply any proxy that was already configured during cold boot
+                // before LayoutBackgroundWatchers mounted.
+                apply_desktop_webview_proxy(
+                    crate::platform::webview_proxy::current_webview_proxy_url().as_deref(),
+                );
+                let Some(mut rx) = crate::platform::desktop_commands::take_desktop_command_rx()
+                else {
+                    return;
+                };
+                while let Some(cmd) = rx.recv().await {
+                    use crate::platform::desktop_commands::DesktopCommand;
+                    match cmd {
+                        DesktopCommand::ApplyWebViewProxy(proxy_url) => {
+                            apply_desktop_webview_proxy(proxy_url.as_deref());
+                        }
+                        DesktopCommand::Navigate(path) => {
+                            if path.starts_with('/') {
+                                nav.push(path);
+                            }
+                            let win = dioxus::desktop::window();
+                            win.set_visible(true);
+                            win.set_minimized(false);
+                            win.set_focus();
+                        }
+                        DesktopCommand::OpenNostrUri(uri) => {
+                            navigate_desktop_deep_link(&nav, &uri);
+                            let win = dioxus::desktop::window();
+                            win.set_visible(true);
+                            win.set_minimized(false);
+                            win.set_focus();
+                        }
+                        DesktopCommand::ShowWindow => {
+                            let win = dioxus::desktop::window();
+                            win.set_visible(true);
+                            win.set_minimized(false);
+                            win.set_focus();
+                        }
+                        DesktopCommand::ToggleWindow => {
+                            let win = dioxus::desktop::window();
+                            if win.is_visible() {
+                                win.set_visible(false);
+                            } else {
+                                win.set_visible(true);
+                                win.set_minimized(false);
+                                win.set_focus();
+                            }
+                        }
+                        DesktopCommand::QuitApp => {
+                            let win = dioxus::desktop::window();
+                            win.set_close_behavior(
+                                dioxus::desktop::WindowCloseBehaviour::WindowCloses,
+                            );
+                            win.close();
+                        }
+                    }
+                }
+            }
+        });
+    }
+
     // Navigate when the user taps an Android local notification, incoming deep link,
     // or Android ACTION_SEND / ACTION_SEND_MULTIPLE share intent (cold start or onNewIntent).
     #[cfg(feature = "mobile_platform")]
@@ -206,24 +385,29 @@ pub(super) fn LayoutBackgroundWatchers() -> Element {
     });
 
     // Global 60-second OS calendar reminder watcher (split-safe: strictly gated
-    // BEFORE touching `EVENTS_PLACES_LOADER` so signed-out visitors and users
-    // with reminders disabled never load `chunk:events_places`).
+    // BEFORE touching `EVENTS_PLACES_LOADER` so signed-out visitors, users with
+    // reminders disabled, and users who have never had calendar events or `.ics`
+    // feeds never eagerly download `chunk:events_places` on boot).
     let _calendar_reminders_loop = use_future(move || async move {
         use crate::stores::settings_store::{AppSettingsStoreExt, SETTINGS};
         crate::platform::timer::sleep(std::time::Duration::from_secs(5)).await;
         loop {
-            let reminders_enabled = SETTINGS
-                .resolve()
-                .calendar()
-                .peek()
-                .reminder_lead_minutes
-                .unwrap_or(0)
-                > 0;
+            let (reminders_enabled, has_ics_feeds) = {
+                let cal = SETTINGS.resolve().calendar();
+                let cal_peek = cal.peek();
+                (
+                    cal_peek.reminder_lead_minutes.unwrap_or(0) > 0,
+                    cal_peek.external_ics_feeds.iter().any(|f| f.enabled),
+                )
+            };
+            let has_calendar_events = crate::platform::storage::get::<bool>(
+                "nb_has_any_calendar_events_v1",
+            )
+            .unwrap_or(false);
             if reminders_enabled
+                && (has_calendar_events || has_ics_feeds)
                 && crate::stores::auth_store::is_authenticated()
                 && *crate::stores::nostr_client::CLIENT_INITIALIZED.peek()
-                && *crate::stores::relay::USER_RELAYS_APPLIED.peek()
-                && *crate::stores::ui::online_status::ONLINE_STATUS.peek()
                 && crate::routes::events_places_split::ensure_events_places_loaded().await
             {
                 nostrblue_core::lifecycle::run_calendar_reminders_tick_hook().await;
@@ -652,6 +836,73 @@ fn is_feature_disabled_app_link_path(path: &str) -> bool {
     }
     let _ = base;
     false
+}
+
+#[cfg(feature = "desktop")]
+fn apply_desktop_webview_proxy(proxy_url: Option<&str>) {
+    #[cfg(target_os = "linux")]
+    {
+        use dioxus::desktop::wry::WebViewExtUnix;
+        use webkit2gtk::{NetworkProxyMode, NetworkProxySettings, WebViewExt, WebsiteDataManagerExt};
+
+        let ctx = dioxus::desktop::window();
+        let wk_view = ctx.webview.webview();
+        let Some(data_manager) = wk_view.website_data_manager() else {
+            log::warn!("WebKitGTK website_data_manager unavailable; cannot apply WebView proxy");
+            return;
+        };
+        match proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(url) => {
+                let mut settings = NetworkProxySettings::new(
+                    Some(url),
+                    &[
+                        "localhost",
+                        "*.localhost",
+                        "127.0.0.1",
+                        "::1",
+                        "dioxus.localhost",
+                        "nsite.localhost",
+                    ],
+                );
+                data_manager
+                    .set_network_proxy_settings(NetworkProxyMode::Custom, Some(&mut settings));
+                log::info!("Applied WebKitGTK WebView proxy via {url}");
+            }
+            None => {
+                data_manager.set_network_proxy_settings(NetworkProxyMode::Default, None);
+                log::info!("Cleared WebKitGTK WebView proxy (default mode)");
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = proxy_url;
+    }
+}
+
+#[cfg(feature = "desktop")]
+fn navigate_desktop_deep_link(nav: &dioxus::router::Navigator, raw_uri: &str) {
+    use nostrblue_protocol::deep_links::{
+        resolve_incoming_deep_link, strip_nostr_scheme, DeepLinkError,
+    };
+    match resolve_incoming_deep_link(raw_uri) {
+        Ok(path) => {
+            nav.push(NavigationTarget::<String>::Internal(path));
+        }
+        Err(DeepLinkError::PrivateKeyRejected) => {
+            nav.push(Route::ProtocolOpen {
+                uri: Some("nostr:nsec1blocked".to_string()),
+            });
+        }
+        Err(err) => {
+            log::warn!("Rejected incoming desktop deep link: {err}");
+            if strip_nostr_scheme(raw_uri).is_some() {
+                nav.push(Route::ProtocolOpen {
+                    uri: Some(raw_uri.to_string()),
+                });
+            }
+        }
+    }
 }
 
 #[cfg(feature = "mobile_platform")]

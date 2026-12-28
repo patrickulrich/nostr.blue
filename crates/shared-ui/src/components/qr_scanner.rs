@@ -316,6 +316,14 @@ async fn decode_qr_luma_via_worker(
                 for (_, sender) in pending_err.borrow_mut().drain() {
                     let _ = sender.send(Err(msg.clone()));
                 }
+                // Reset the crashed worker slot so the next decode frame spawns a clean worker.
+                QR_WORKER.with(|cell| {
+                    if let Ok(mut slot) = cell.try_borrow_mut()
+                        && let Some(dead) = slot.take()
+                    {
+                        dead.worker.terminate();
+                    }
+                });
             }) as Box<dyn FnMut(web_sys::ErrorEvent)>);
             worker.set_onerror(Some(on_error.as_ref().unchecked_ref()));
 
@@ -348,9 +356,23 @@ async fn decode_qr_luma_via_worker(
             })?;
         Ok(id)
     })?;
-    let _ = req_id;
-    rx.await
-        .map_err(|_| "QR decoder worker channel closed".to_string())?
+    const QR_WORKER_TIMEOUT_MS: u32 = 15_000;
+    use futures::future::{select, Either};
+    use std::pin::pin;
+    let recv_fut = pin!(rx);
+    let timeout_fut = pin!(crate::platform::timer::sleep_ms(QR_WORKER_TIMEOUT_MS));
+    match select(recv_fut, timeout_fut).await {
+        Either::Left((res, _)) => res
+            .map_err(|_| "QR decoder worker channel closed".to_string())?,
+        Either::Right((_, _)) => {
+            QR_WORKER.with(|cell| {
+                if let Some(client) = cell.borrow_mut().as_mut() {
+                    client.pending.borrow_mut().remove(&req_id);
+                }
+            });
+            Err("QR decoder worker timed out".to_string())
+        }
+    }
 }
 
 #[cfg(target_arch = "wasm32")]

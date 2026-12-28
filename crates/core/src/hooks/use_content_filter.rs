@@ -10,6 +10,7 @@ use std::rc::Rc;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum HiddenReason {
     Deleted,
+    Expired,
     Vanished,
     BlockedUser,
     MutedPost,
@@ -22,6 +23,7 @@ impl HiddenReason {
     pub fn label(self) -> &'static str {
         match self {
             HiddenReason::Deleted => "Post deleted by author",
+            HiddenReason::Expired => "Post expired",
             HiddenReason::Vanished => "Author vanished",
             HiddenReason::BlockedUser => "Post from blocked user",
             HiddenReason::MutedPost => "Muted post",
@@ -32,7 +34,10 @@ impl HiddenReason {
 
     /// Whether the user may click "Show anyway" to reveal this card.
     pub fn allow_reveal(self) -> bool {
-        !matches!(self, HiddenReason::Deleted | HiddenReason::Vanished)
+        !matches!(
+            self,
+            HiddenReason::Deleted | HiddenReason::Expired | HiddenReason::Vanished
+        )
     }
 }
 
@@ -171,10 +176,34 @@ pub fn use_content_filter_with_reposter(
     )| {
         let parsed_event_id = nostr::event::EventId::from_hex(&event_id).ok();
         let parsed_author_pk = nostr::key::PublicKey::from_hex(&author_pubkey).ok();
-        let is_deleted = match (parsed_event_id.as_ref(), parsed_author_pk.as_ref()) {
+        let cached_note = parsed_event_id
+            .as_ref()
+            .and_then(crate::stores::event_cache::peek_note);
+        if let Some(ref note) = cached_note
+            && nostrblue_protocol::event::is_event_expired_at(
+                &note.event,
+                crate::platform::timestamp::now_secs(),
+            )
+        {
+            return Some(HiddenReason::Expired);
+        }
+        let mut is_deleted = match (parsed_event_id.as_ref(), parsed_author_pk.as_ref()) {
             (Some(eid), Some(pk)) => crate::stores::event_cache::is_event_deleted_tracked(eid, pk),
             _ => false,
         };
+        // Check addressable/replaceable coordinate deletion (`a`-tag NIP-09) without
+        // adding any reactive subscription on regular `kind:1` notes (`from_event` is `None`).
+        if !is_deleted
+            && let Some(ref note) = cached_note
+            && let Some(coord_key) =
+                crate::stores::event_cache::CoordinateKey::from_event(&note.event)
+            && crate::stores::event_cache::is_coordinate_deleted_tracked(
+                &coord_key,
+                note.event.created_at.as_secs(),
+            )
+        {
+            is_deleted = true;
+        }
         let is_vanished = parsed_author_pk.as_ref().is_some_and(|pk| {
             crate::stores::event_cache::is_author_vanished_for_card_tracked(
                 parsed_event_id.as_ref(),
@@ -202,13 +231,21 @@ pub fn use_content_filter_with_reposter(
             None
         };
 
-        let muted = if let Some(ref muted_set) = cached_muted_posts {
-            nostr_client::is_post_muted_cached(&event_id, muted_set).unwrap_or(false)
-        } else if let Some(ref global) = global_cache {
-            nostr_client::is_post_muted_cached(&event_id, &global.muted_posts).unwrap_or(false)
+        let active_muted_posts: Option<&HashSet<String>> = if let Some(ref set) = cached_muted_posts
+        {
+            Some(set.as_ref())
         } else {
-            false
+            global_cache.as_ref().map(|g| g.muted_posts.as_ref())
         };
+        let muted = active_muted_posts.is_some_and(|muted_set| {
+            nostr_client::is_post_muted_cached(&event_id, muted_set).unwrap_or(false)
+                || cached_note.as_ref().is_some_and(|note| {
+                    crate::stores::social::content_policy::event_references_muted_thread(
+                        &note.event,
+                        muted_set,
+                    )
+                })
+        });
 
         let is_pk_blocked = |pk: &str| {
             if let Some(ref blocked_set) = cached_blocked_users {
@@ -225,16 +262,39 @@ pub fn use_content_filter_with_reposter(
         let _mute_set_ver = *crate::stores::social::lists_store::MUTE_SET_INDEX_VERSION.read();
         let word_filtered = if author_pubkey == my_pubkey_for_filter {
             false
-        } else if let Some(ref words_set) = cached_muted_words {
-            crate::utils::content_filter::contains_muted_word(&content, &hashtags, words_set)
-        } else if let Some(ref global) = global_cache {
-            crate::utils::content_filter::contains_muted_word(
-                &content,
-                &hashtags,
-                &global.muted_words,
-            )
         } else {
-            false
+            let word_hit = if let Some(ref words_set) = cached_muted_words {
+                crate::utils::content_filter::contains_muted_word(&content, &hashtags, words_set)
+            } else if let Some(ref global) = global_cache {
+                crate::utils::content_filter::contains_muted_word(
+                    &content,
+                    &hashtags,
+                    &global.muted_words,
+                )
+            } else {
+                false
+            };
+            if word_hit {
+                true
+            } else if !hashtags.is_empty() {
+                // Separate NIP-51 `t` muted-hashtag check without adding extra signal
+                // subscriptions when caller already supplied cached sets.
+                if let Some(ref global) = global_cache {
+                    crate::utils::content_filter::contains_muted_hashtag(
+                        &hashtags,
+                        &global.muted_hashtags,
+                    )
+                } else {
+                    nostr_client::MUTE_LIST_CACHE.peek().as_ref().is_some_and(|g| {
+                        crate::utils::content_filter::contains_muted_hashtag(
+                            &hashtags,
+                            &g.muted_hashtags,
+                        )
+                    })
+                }
+            } else {
+                false
+            }
         };
 
         if let Some(base) = hidden_reason(is_deleted, is_vanished, blocked, muted, word_filtered) {

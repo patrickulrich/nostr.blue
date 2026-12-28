@@ -485,6 +485,17 @@ async fn admit_auth_challenge_with_timeout(
     }
 }
 
+/// Returns `true` when `relay_url` currently has an interactive Tier-3 NIP-42
+/// approval banner pending user action.
+pub fn has_pending_prompt(relay_url: &RelayUrl) -> bool {
+    let key = relay_key(relay_url.as_str());
+    STATE
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .pending
+        .contains_key(&key)
+}
+
 /// Apply the user's decision for a pending (or previously timed-out) relay.
 ///
 /// If approved after `admit_auth` already timed out (no active waiters left),
