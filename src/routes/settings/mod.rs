@@ -31,7 +31,6 @@ pub use sections_views::{
 #[cfg(feature = "ai_chat")]
 pub use settings_ai::SettingsAi;
 pub use settings_blocklist::SettingsBlocklist;
-pub use settings_downloads::SettingsDownloads;
 pub use settings_muted::SettingsMuted;
 pub use settings_notifications::SettingsNotifications;
 pub use settings_payments::SettingsPayments;

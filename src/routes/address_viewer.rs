@@ -355,7 +355,7 @@ pub fn AddressViewer(address: String) -> Element {
             rsx! { crate::routes::code_split::CodeSnippetViewerLazy { key: "{address}", note_id } }
         }
         AddressState::Article { naddr } => {
-            rsx! { ArticleViewer { key: "{address}", naddr } }
+            rsx! { crate::routes::knowledge_base_split::ArticleViewerLazy { key: "{address}", naddr } }
         }
         AddressState::LongForm { naddr } => {
             rsx! { LongFormResolver { key: "{address}", naddr } }
@@ -380,22 +380,22 @@ pub fn AddressViewer(address: String) -> Element {
             rsx! { WebBookmarkViewer { key: "{address}", naddr } }
         }
         AddressState::Publication { naddr } => {
-            rsx! { PublicationViewer { key: "{address}", naddr } }
+            rsx! { crate::routes::knowledge_base_split::PublicationViewerLazy { key: "{address}", naddr } }
         }
         AddressState::PublicationSection { naddr } => {
-            rsx! { PublicationSectionViewer { key: "{address}", naddr } }
+            rsx! { crate::routes::knowledge_base_split::PublicationSectionViewerLazy { key: "{address}", naddr } }
         }
         AddressState::Directory { naddr } => {
-            rsx! { DirectoryViewer { key: "{address}", naddr } }
+            rsx! { crate::routes::knowledge_base_split::DirectoryViewerLazy { key: "{address}", naddr } }
         }
         AddressState::CalendarEvent { naddr, from } => {
-            rsx! { CalendarEventViewer { key: "{address}", naddr, from } }
+            rsx! { crate::routes::events_places_split::CalendarEventViewerLazy { key: "{address}", naddr, from } }
         }
         AddressState::CalendarCollection { naddr } => {
-            rsx! { CalendarCollectionViewer { key: "{address}", naddr } }
+            rsx! { crate::routes::events_places_split::CalendarCollectionViewerLazy { key: "{address}", naddr } }
         }
         AddressState::AvailabilityTemplate { naddr } => {
-            rsx! { AvailabilityViewer { key: "{address}", naddr } }
+            rsx! { crate::routes::events_places_split::AvailabilityViewerLazy { key: "{address}", naddr } }
         }
         #[cfg(feature = "marketplace")]
         AddressState::ShopProduct { naddr } => {
@@ -426,20 +426,20 @@ pub fn AddressViewer(address: String) -> Element {
         }
         #[cfg(feature = "podcasts")]
         AddressState::PodcastNostr { naddr } => {
-            rsx! { PodcastNostrViewer { key: "{address}", naddr } }
+            rsx! { crate::routes::audio_split::PodcastNostrViewerLazy { key: "{address}", naddr } }
         }
         #[cfg(feature = "podcasts")]
         AddressState::PodcastEpisode { naddr } => {
-            rsx! { PodcastEpisodeViewer { key: "{address}", naddr } }
+            rsx! { crate::routes::audio_split::PodcastEpisodeViewerLazy { key: "{address}", naddr } }
         }
         AddressState::Playlist { naddr } => {
-            rsx! { PlaylistViewer { key: "{address}", naddr } }
+            rsx! { crate::routes::audio_split::PlaylistViewerLazy { key: "{address}", naddr } }
         }
         AddressState::BookmarkSet { naddr } => {
             rsx! { BookmarkSetViewer { key: "{address}", naddr } }
         }
         AddressState::Citation { naddr } => {
-            rsx! { CitationViewer { key: "{address}", naddr } }
+            rsx! { crate::routes::knowledge_base_split::CitationViewerLazy { key: "{address}", naddr } }
         }
         #[cfg(feature = "mostro")]
         AddressState::P2POrder { naddr } => {
@@ -449,20 +449,20 @@ pub fn AddressViewer(address: String) -> Element {
             rsx! { RecipeViewer { key: "{address}", naddr } }
         }
         AddressState::RadioStation { naddr } => {
-            rsx! { RadioViewer { key: "{address}", naddr } }
+            rsx! { crate::routes::audio_split::RadioViewerLazy { key: "{address}", naddr } }
         }
         AddressState::MusicTrack { track_id } => {
-            rsx! { MusicTrackViewer { key: "{address}", track_id } }
+            rsx! { crate::routes::audio_split::MusicTrackViewerLazy { key: "{address}", track_id } }
         }
         AddressState::Wiki { npub, identifier, naddr } => {
-            rsx! { WikiViewer { key: "{address}", npub, identifier, naddr } }
+            rsx! { crate::routes::knowledge_base_split::WikiViewerLazy { key: "{address}", npub, identifier, naddr } }
         }
         #[cfg(feature = "places")]
         AddressState::Place { naddr } => {
-            rsx! { PlaceViewer { key: "{address}", naddr } }
+            rsx! { crate::routes::events_places_split::PlaceViewerLazy { key: "{address}", naddr } }
         }
         AddressState::CustomNip { naddr } => {
-            rsx! { crate::routes::nips::NipDetail { key: "{address}", nip_id: naddr } }
+            rsx! { crate::routes::knowledge_base_split::NipDetail { key: "{address}", nip_id: naddr } }
         }
         AddressState::Attestation { naddr } => {
             rsx! { AttestationViewer { key: "{address}", naddr } }
@@ -556,7 +556,9 @@ fn LongFormResolver(naddr: String) -> Element {
         Some(AddressState::CodeDiscussion { note_id, event }) => {
             rsx! { crate::routes::code_split::CodeDiscussionViewerLazy { note_id, prefetched_event: event } }
         }
-        Some(_) => rsx! { ArticleViewer { naddr } },
+        Some(_) => {
+            rsx! { crate::routes::knowledge_base_split::ArticleViewerLazy { naddr } }
+        }
         None => rsx! {
             div { class: "min-h-dynamic-screen flex flex-col",
                 ViewerHeader { back_to: None, title: "Resolving".to_string() }

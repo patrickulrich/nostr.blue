@@ -692,7 +692,7 @@ fn RouteCorridorSuggestions(route_points: Vec<Point>, pinned_coords: Vec<String>
                 for (place, dist_km) in nearby {
                     Link {
                         key: "corr-{place.id}",
-                        to: crate::routes::places::place_route(&place),
+                        to: nostrblue_events_places::routes::places::place_route(&place),
                         class: "w-48 shrink-0 rounded-xl border border-border/70 bg-background p-2.5 hover:border-primary/40 transition space-y-1",
                         p { class: "text-xs font-semibold text-foreground truncate", "{place.name}" }
                         p { class: "text-[11px] text-muted-foreground",

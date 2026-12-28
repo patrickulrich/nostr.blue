@@ -499,7 +499,16 @@ pub fn register_all() {
             }
         });
 
-        lifecycle::register_playback_port(Arc::new(RootPlaybackPort));
+        lifecycle::register_playback_port(Arc::new(LazyPlaybackPort));
+        nostrblue_shared_ui::register_mini_map_renderer(|props| {
+            rsx! {
+                crate::routes::events_places_split::MiniMapLazy {
+                    point: props.point,
+                    label: props.label,
+                    query: props.query,
+                }
+            }
+        });
         lifecycle::register_ai_nostr_tools_host_port(Arc::new(RootAiNostrToolsHostPort));
         lifecycle::register_dms_action_port(Arc::new(RootDmsActionPort));
         lifecycle::register_marmot_group_port(Arc::new(RootMarmotGroupPort));
@@ -536,13 +545,8 @@ pub fn register_all() {
         ))]
         nostrblue_wallets_ui::init();
 
-        nostrblue_knowledge_base::init();
-        nostrblue_audio::init();
-
         #[cfg(feature = "mostro")]
         nostrblue_mostro_ui::init();
-
-        nostrblue_events_places::init();
 
         #[cfg(feature = "chess")]
         lifecycle::register_chess_relays_provider(
@@ -772,13 +776,9 @@ fn account_purge_async(pk: String) -> lifecycle::SendBoxFuture<'static, ()> {
 
 fn memory_trim(level: TrimLevel) {
     crate::stores::ui::search_results_cache::invalidate_all();
+    lifecycle::run_vertical_trim_hooks(level);
     match level {
         TrimLevel::Moderate => {
-            #[cfg(feature = "places")]
-            {
-                crate::stores::places_store::trim_places_caches(1_000);
-                crate::stores::deflock_store::trim_deflock_caches(2_500);
-            }
             #[cfg(feature = "cashu")]
             crate::stores::cashu::nutzap_signals::trim_nutzap_info_cache(500);
             #[cfg(feature = "scruple")]
@@ -788,12 +788,6 @@ fn memory_trim(level: TrimLevel) {
         }
         TrimLevel::Critical => {
             crate::services::aggregation::clear_interaction_counts_cache();
-            #[cfg(feature = "places")]
-            {
-                crate::services::places_directory::clear_cache();
-                crate::stores::places_store::trim_places_caches(250);
-                crate::stores::deflock_store::trim_deflock_caches(500);
-            }
             #[cfg(feature = "cashu")]
             crate::stores::cashu::nutzap_signals::trim_nutzap_info_cache(0);
             #[cfg(feature = "scruple")]
@@ -829,69 +823,21 @@ fn proxy_change() -> lifecycle::LocalBoxFuture<'static, ()> {
     })
 }
 
-struct RootPlaybackPort;
+struct LazyPlaybackPort;
 
-fn audio_req_to_music_track(
-    req: lifecycle::AudioTrackRequest,
-) -> crate::stores::audio::music_player::MusicTrack {
-    use crate::stores::audio::nostr_music::TrackSource;
-    let source = match req.source {
-        lifecycle::AudioSourceMeta::Bible {
-            translation,
-            book,
-            chapter,
-            reader,
-        } => TrackSource::Bible {
-            translation,
-            book,
-            chapter,
-            reader,
-        },
-        lifecycle::AudioSourceMeta::Quran {
-            surah,
-            ayah,
-            reciter,
-        } => TrackSource::Quran {
-            reciter,
-            surah,
-            ayah: Some(ayah),
-        },
-        lifecycle::AudioSourceMeta::Generic => TrackSource::RssMusic {
-            feed_id: 0,
-            feed_url: req.audio_url.clone(),
-            episode_id: req.id.parse::<u64>().unwrap_or(0),
-            album_title: req.album.clone().unwrap_or_default(),
-            artist: Some(req.artist.clone()),
-        },
-    };
-    crate::stores::audio::music_player::MusicTrack {
-        id: req.id,
-        title: req.title,
-        artist: req.artist,
-        album: req.album,
-        media_url: req.audio_url,
-        album_art_url: req.cover_url,
-        artist_art_url: None,
-        duration: req.duration_secs.map(|d| d as u32),
-        artist_id: None,
-        album_id: None,
-        artist_npub: None,
-        source,
-        msat_total: None,
-        created_at: None,
-        is_podcast: req.is_podcast,
-        is_live_stream: false,
-        value_block: None,
-        chapters_url: None,
-        transcripts: Vec::new(),
-        description: None,
-        alternate_enclosures: Vec::new(),
-    }
+fn dispatch_after_audio_load(action: impl FnOnce(&dyn lifecycle::PlaybackCommandPort) + 'static) {
+    crate::platform::spawn::spawn_forever_catch_unwind("lazy_audio_playback", async move {
+        if crate::routes::audio_split::ensure_audio_loaded().await
+            && let Some(port) = lifecycle::playback_port()
+        {
+            action(port.as_ref());
+        }
+    });
 }
 
-impl lifecycle::PlaybackCommandPort for RootPlaybackPort {
+impl lifecycle::PlaybackCommandPort for LazyPlaybackPort {
     fn play_track(&self, req: lifecycle::AudioTrackRequest) {
-        crate::stores::audio::music_player::play_track(audio_req_to_music_track(req), None, None);
+        dispatch_after_audio_load(move |port| port.play_track(req));
     }
 
     fn play_track_at(
@@ -901,13 +847,9 @@ impl lifecycle::PlaybackCommandPort for RootPlaybackPort {
         start_index: Option<usize>,
         start_secs: f64,
     ) {
-        let q = queue.map(|v| v.into_iter().map(audio_req_to_music_track).collect());
-        crate::stores::audio::music_player::play_track_at(
-            audio_req_to_music_track(req),
-            q,
-            start_index,
-            start_secs,
-        );
+        dispatch_after_audio_load(move |port| {
+            port.play_track_at(req, queue, start_index, start_secs);
+        });
     }
 
     fn play_or_toggle(
@@ -916,12 +858,7 @@ impl lifecycle::PlaybackCommandPort for RootPlaybackPort {
         queue: Option<Vec<lifecycle::AudioTrackRequest>>,
         start_index: Option<usize>,
     ) {
-        let q = queue.map(|v| v.into_iter().map(audio_req_to_music_track).collect());
-        crate::stores::audio::music_player::play_or_toggle_track(
-            audio_req_to_music_track(req),
-            q,
-            start_index,
-        );
+        dispatch_after_audio_load(move |port| port.play_or_toggle(req, queue, start_index));
     }
 
     fn play_track_with_queue(
@@ -930,59 +867,33 @@ impl lifecycle::PlaybackCommandPort for RootPlaybackPort {
         queue: Option<Vec<lifecycle::AudioTrackRequest>>,
         start_index: Option<usize>,
     ) {
-        let q = queue.map(|v| v.into_iter().map(audio_req_to_music_track).collect());
-        crate::stores::audio::music_player::play_track(
-            audio_req_to_music_track(req),
-            q,
-            start_index,
-        );
+        dispatch_after_audio_load(move |port| {
+            port.play_track_with_queue(req, queue, start_index);
+        });
     }
 
     fn append_to_queue(&self, tracks: Vec<lifecycle::AudioTrackRequest>) {
-        crate::stores::audio::music_player::append_to_playlist(
-            tracks.into_iter().map(audio_req_to_music_track).collect(),
-        );
+        dispatch_after_audio_load(move |port| port.append_to_queue(tracks));
     }
 
     fn set_active_markers(&self, track_id: String, markers: Vec<lifecycle::PlaybackMarker>) {
-        let converted = markers
-            .into_iter()
-            .map(|m| crate::stores::audio::music_player::PlayerMarker {
-                start_time: m.start_time,
-                title: m.title,
-                img: m.img,
-                url: m.url,
-                is_verse: m.is_verse,
-            })
-            .collect();
-        crate::stores::audio::music_player::set_active_markers(track_id, converted);
+        dispatch_after_audio_load(move |port| port.set_active_markers(track_id, markers));
     }
 
     fn set_stop_at_end(&self, stop_at_end: bool) {
-        crate::stores::audio::music_player::MUSIC_PLAYER
-            .write()
-            .stop_at_end = stop_at_end;
+        dispatch_after_audio_load(move |port| port.set_stop_at_end(stop_at_end));
     }
 
     fn pause(&self) {
-        crate::stores::audio::music_player::pause_if_playing();
+        // Audio chunk has not loaded yet, so nothing is playing.
     }
 
-    fn toggle_play_pause(&self) {
-        crate::stores::audio::music_player::toggle_play();
-    }
+    fn toggle_play_pause(&self) {}
 
-    fn seek_to(&self, position_secs: f64) {
-        crate::stores::audio::music_player::seek_to(position_secs);
-    }
+    fn seek_to(&self, _position_secs: f64) {}
 
-    fn is_playing_id(&self, id: &str) -> bool {
-        let state = crate::stores::audio::music_player::MUSIC_PLAYER.peek();
-        state.is_playing
-            && state
-                .current_track
-                .as_ref()
-                .is_some_and(|t| t.id == id)
+    fn is_playing_id(&self, _id: &str) -> bool {
+        false
     }
 }
 
@@ -2177,7 +2088,42 @@ impl lifecycle::EngagementPort for RootEngagementPort {
     }
 
     fn fetch_user_interests(&self) -> lifecycle::LocalBoxFuture<'static, Vec<String>> {
-        Box::pin(async move { crate::stores::calendar_store::fetch_user_interests().await })
+        Box::pin(async move {
+            let Some(pubkey_hex) = crate::stores::auth_store::get_pubkey() else {
+                return Vec::new();
+            };
+            let Ok(pk) = nostr::key::PublicKey::from_hex(&pubkey_hex) else {
+                return Vec::new();
+            };
+            let filter = nostr::filter::Filter::new()
+                .kind(nostr::event::Kind::Interests)
+                .author(pk)
+                .limit(1);
+            let Ok(events) = crate::stores::nostr_client::fetch(
+                filter,
+                crate::stores::nostr_client::FetchProfile::Ui,
+            )
+            .await
+            else {
+                return Vec::new();
+            };
+            let Some(latest) = events.into_iter().max_by_key(|e| e.created_at) else {
+                return Vec::new();
+            };
+            let mut seen = std::collections::HashSet::new();
+            let mut tags = Vec::new();
+            for tag in latest.tags.iter() {
+                if tag.kind() == "t"
+                    && let Some(val) = tag.content()
+                {
+                    let norm = val.trim().trim_start_matches('#').to_ascii_lowercase();
+                    if !norm.is_empty() && seen.insert(norm.clone()) {
+                        tags.push(norm);
+                    }
+                }
+            }
+            tags
+        })
     }
 
     fn push_optimistic_event(&self, event: nostr::event::Event) {

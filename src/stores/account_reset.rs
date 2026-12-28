@@ -137,7 +137,10 @@ pub async fn reset_all_account_state_async() {
     #[cfg(feature = "web")]
     crate::services::nsite::web_bridge::clear_web_nsite_cache().await;
     #[cfg(feature = "places")]
-    if crate::services::btcmap_account::clear().await.is_err() {
+    if crate::platform::secure_storage::delete_secret_async("btcmap_session_v4")
+        .await
+        .is_err()
+    {
         log::warn!("Could not clear the local BTCMap session");
     }
     #[cfg(feature = "ai_chat")]
@@ -205,7 +208,6 @@ fn reset_account_signals() {
     crate::stores::social::agent_attestation_store::clear_agent_attestation_state();
     crate::stores::social::ratings_store::clear_ratings_cache();
     crate::stores::social::lists_store::clear_lists_state();
-    crate::stores::trip_companion_store::clear_trip_companion_state();
     crate::services::brainstorm::clear_caches();
     crate::services::search::brainstorm_observer::clear_observer_cache();
     // NIP-51 lists: bookmarks (10003), pinned notes (10001) — pinned
@@ -329,21 +331,13 @@ fn reset_per_account_content() {
     crate::feeds::cache::clear_optimistic_feed_items();
     crate::stores::ui::emoji_store::reset_custom_emojis();
     crate::stores::draft_store::reset();
-    #[cfg(feature = "podcasts")]
-    crate::stores::podcast_subscription::reset();
-    crate::stores::audio::podcast_favorites::reset();
-    crate::stores::audio::music_library::reset();
-    crate::stores::audio::nostr_music::clear_caches();
     crate::stores::webbookmarks::reset();
     crate::stores::dvm_store::reset_account_state();
-    crate::stores::audio::radio_favorites::reset();
-    crate::stores::audio::v4v_stream::reset();
     crate::stores::fitness_store::reset_account_state();
     crate::stores::social::marmot_store::reset();
     crate::stores::onboarding::reset();
     crate::routes::home::types::reset_home_feed_session();
     crate::routes::photos::loader::reset_photos_feed_session();
-    crate::routes::articles::home::reset_articles_feed_session();
 }
 
 /// Caches that hold the previous account's data: shop, DMs, search results,
@@ -355,19 +349,13 @@ fn reset_caches() {
     crate::stores::map_store::clear();
     crate::stores::dms::clear_caches();
     crate::stores::ui::search_results_cache::invalidate_all();
-    crate::stores::calendar_store::clear_caches();
     crate::stores::profiles::clear_cache();
     crate::services::payments::lnurl::clear_lnurl_pubkey_cache();
     crate::feeds::repost_hydration::clear_hydration_exhaustion_all();
     crate::components::viewers::profile_viewer::clear_repost_originals();
     crate::stores::recipe_store::clear_cache();
     crate::stores::kitchen_store::clear_kitchen_state();
-    crate::stores::citation_store::clear_cache();
-    crate::stores::wiki_store::clear_cache();
-    crate::stores::publication_store::clear_cache();
     crate::stores::social::pin_boards_store::clear_cache();
-    crate::stores::directory_store::clear_cache();
-    crate::stores::embedding_store::clear_cache();
     #[cfg(feature = "nests")]
     crate::stores::nest_room_store::reset();
 }
@@ -381,6 +369,8 @@ fn reset_platform_and_prompt_state() {
     *crate::stores::ui::back_navigation::PENDING_CREATE_MODAL.write() = None;
     *nostrblue_core::lifecycle::CART_DRAWER_OPEN.write() = false;
     *nostrblue_core::lifecycle::LIVE_MINI_PLAYER_ACTIVE.write() = false;
+    *nostrblue_core::lifecycle::AUDIO_PLAYER_CHROME.write() =
+        nostrblue_core::lifecycle::AudioPlayerChrome::default();
     *nostrblue_core::lifecycle::ACTIVE_QUICK_AI_CONTEXT.write() = None;
     nostrblue_core::lifecycle::clear_pending_commerce_rumors();
     nostrblue_core::lifecycle::set_main_prefs_settled(false);
@@ -427,10 +417,7 @@ fn delete_per_pubkey_cache_keys(pubkey: &str) {
         let _ = crate::platform::storage::delete(&format!("{prefix}{pubkey}"));
         let _ = crate::platform::storage::delete(&format!("{prefix}{pk_lower}"));
     }
-    let _ = crate::platform::storage::delete(&format!(
-        "{}{pubkey}",
-        crate::stores::audio::podcast_favorites::PC20_FLOOR_STORAGE_PREFIX
-    ));
+    let _ = crate::platform::storage::delete(&format!("pc20_favorites_floor/{pubkey}"));
     crate::stores::stories_store::receipts::clear(pubkey);
     crate::stores::stories_store::seen::clear_storage(pubkey);
     crate::stores::close_friends_store::clear_storage(pubkey);
@@ -760,6 +747,7 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("crates/shop/src/stores/shop_store/mod.rs", "BUYER_ORDERS", "crates/shop/src/stores/shop_store/mod.rs"),
     ("crates/core/src/lifecycle.rs", "CART_DRAWER_OPEN", "stores/account_reset.rs"),
     ("crates/core/src/lifecycle.rs", "LIVE_MINI_PLAYER_ACTIVE", "stores/account_reset.rs"),
+    ("crates/core/src/lifecycle.rs", "AUDIO_PLAYER_CHROME", "stores/account_reset.rs"),
     ("crates/shop/src/stores/shop_store/mod.rs", "CART_ITEMS", "crates/shop/src/stores/shop_store/mod.rs"),
     ("crates/shop/src/stores/shop_store/mod.rs", "CART_TOTAL_BCH_SATS", "crates/shop/src/stores/shop_store/mod.rs"),
     ("crates/shop/src/stores/shop_store/mod.rs", "CART_TOTAL_GRAINS", "crates/shop/src/stores/shop_store/mod.rs"),
@@ -2922,6 +2910,9 @@ mod tests {
             crate::routes::ai_chat_split::ensure_ai_chat_chunk_initialized_for_test();
             crate::routes::video_live_split::ensure_video_live_chunk_initialized_for_test();
             crate::routes::social_spaces_split::ensure_social_spaces_chunk_initialized_for_test();
+            crate::routes::knowledge_base_split::ensure_kb_chunk_initialized_for_test();
+            crate::routes::audio_split::ensure_audio_chunk_initialized_for_test();
+            crate::routes::events_places_split::ensure_events_places_chunk_initialized_for_test();
             for (name, seed, cleared) in listed() {
                 seed();
                 assert!(

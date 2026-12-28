@@ -1,8 +1,6 @@
 use dioxus::prelude::*;
 mod map_query;
 pub use map_query::MapQuery;
-pub use nostrblue_events_places::routes::maps;
-use maps::Maps;
 mod nav_link;
 mod redirects;
 mod sidebar_icons;
@@ -14,7 +12,7 @@ pub mod about_donate;
 pub mod address_viewer;
 #[cfg(feature = "ai_chat")]
 pub mod ai_chat_split;
-pub use nostrblue_knowledge_base::routes::articles;
+pub mod knowledge_base_split;
 pub mod attestations;
 pub mod badges;
 pub mod blossom;
@@ -30,14 +28,13 @@ pub use nostrblue_wallets_ui::routes::bch_wallet;
 #[cfg(feature = "spark")]
 pub use nostrblue_wallets_ui::routes::spark_wallet;
 pub mod social_spaces_split;
-pub use nostrblue_knowledge_base::routes::citations;
 #[cfg(feature = "code_hosting")]
 pub mod code_split;
 pub mod cookies;
 pub mod csae;
 pub mod dms;
 pub mod dvm;
-pub use nostrblue_events_places::routes::events;
+pub mod events_places_split;
 pub mod explore;
 pub mod hashtag;
 pub mod highlight_new;
@@ -45,11 +42,10 @@ pub mod highlights;
 pub mod home;
 mod list_detail;
 mod lists;
-pub use nostrblue_audio::routes::music;
+pub mod audio_split;
 #[cfg(feature = "nests")]
 pub mod nests;
 pub mod games;
-pub use nostrblue_knowledge_base::routes::nips;
 pub mod note_new;
 pub mod notifications;
 #[cfg(feature = "mostro")]
@@ -59,13 +55,10 @@ pub mod photo_new;
 pub mod photos;
 pub mod story_new;
 pub mod pin;
-#[cfg(feature = "podcasts")]
-pub use nostrblue_audio::routes::podcast;
 pub mod polls;
 pub mod publish_queue;
 pub mod privacy;
 pub mod workouts;
-pub use nostrblue_audio::routes::radio;
 pub mod recipes;
 pub mod relay_detail;
 pub mod relay_explorer;
@@ -82,18 +75,16 @@ pub mod voice;
 pub mod weather;
 pub mod webbookmarks;
 pub mod welcome;
-pub use nostrblue_knowledge_base::routes::wiki;
 pub mod zapgoals;
-#[cfg(feature = "places")]
-pub use nostrblue_events_places::routes::places;
-#[cfg(feature = "places")]
-pub use nostrblue_events_places::routes::deflock;
 use about::About;
 use about_donate::AboutDonate;
 use address_viewer::AddressViewer;
 #[cfg(feature = "ai_chat")]
 use ai_chat_split::AIChat;
-use articles::{ArticleNew, Articles, PublicationNew, PublicationSearch, PublicationsHome};
+use knowledge_base_split::{
+    ArticleNew, Articles, CitationsHome, NipDetail, NipNew, NipsHome, PublicationNew,
+    PublicationSearch, PublicationsHome, WikiDetail, WikiHome, WikiNew, WikiSlug,
+};
 use attestations::Attestations;
 use badges::{BadgeNew, BadgesHome};
 #[cfg(feature = "scripture")]
@@ -113,7 +104,6 @@ use social_spaces_split::{
     GroupNew, Groups, TopicCreate, TopicDiscover, TopicFeed, TopicNewPost, TopicPostDetail,
     TopicSearch, TopicsBrowse, TopicsHome, TopicsPopular,
 };
-use citations::{CitationsHome};
 #[cfg(feature = "code_hosting")]
 use code_split::{
     CodeBounties, CodeDiscussionNew, CodeExplore, CodeGlobalIssues, CodeGlobalPulls, CodeHome,
@@ -131,7 +121,9 @@ use cookies::Cookies;
 use csae::Csae;
 use dms::DMs;
 use dvm::DVM;
-use events::{Calendar, CalendarEventDetail, CalendarEventNew, Events};
+use events_places_split::{Calendar, CalendarEventDetail, CalendarEventNew, Events, Maps};
+#[cfg(feature = "places")]
+use events_places_split::{DeflockHome, OsmPlace, PlaceGuide, PlacesHome, PlacesMap};
 use explore::Explore;
 use hashtag::Hashtag;
 use highlight_new::HighlightNew;
@@ -139,12 +131,19 @@ use highlights::Highlights;
 use home::Home;
 use list_detail::ListDetail;
 use lists::{Lists, ListsQuietFollows};
-use music::{
-    MusicAlbum, MusicAlbums, MusicArtist, MusicArtists, MusicHome, MusicLeaderboard, MusicPlaylistNew, MusicPlaylists, MusicRadio, MusicRssAlbum, MusicRssArtist, MusicSearch, MusicTrackDetail, MusicTrackNew, MusicTracks,
+use audio_split::{
+    MusicAlbum, MusicAlbums, MusicArtist, MusicArtists, MusicHome, MusicLeaderboard,
+    MusicPlaylistNew, MusicPlaylists, MusicRadio, MusicRssAlbum, MusicRssArtist, MusicSearch,
+    MusicTrackDetail, MusicTrackNew, MusicTracks, RadioHome, RadioStationNew,
+    SettingsDownloadsLazy as SettingsDownloads,
+};
+#[cfg(feature = "podcasts")]
+use audio_split::{
+    PodcastEpisodeNew, PodcastHome, PodcastRssEpisodeDetail, PodcastRssFeedDetail,
+    PodcastTrending,
 };
 #[cfg(feature = "nests")]
 use nests::{NestCreate, NestServers, NestsHome};
-use nips::{NipDetail, NipNew, NipsHome};
 use note_new::NoteNew;
 use notifications::Notifications;
 #[cfg(feature = "mostro")]
@@ -158,15 +157,10 @@ use photo_new::PhotoNew;
 use photos::{Photos};
 use story_new::StoryNew;
 use pin::{PinBoardEdit, PinBoardNew, PinBoardsHome, PinNew, UserPins};
-#[cfg(feature = "podcasts")]
-use podcast::{
-    PodcastEpisodeNew, PodcastHome, PodcastRssEpisodeDetail, PodcastRssFeedDetail, PodcastTrending,
-};
 use polls::{PollNew, Polls};
 use publish_queue::PublishQueue;
 use workouts::{WorkoutDetail, WorkoutNew, WorkoutsHome as Workouts};
 use privacy::Privacy;
-use radio::{RadioHome, RadioStationNew};
 use recipes::{
     RecipeChef, RecipeCookMode, RecipeFork, RecipeKitchen, RecipeNew, RecipesAll, RecipesByTag,
     RecipesHome,
@@ -175,9 +169,9 @@ use relay_detail::RelayDetail;
 use relay_explorer::RelayExplorer;
 use search::Search;
 use settings::{
-    Settings, SettingsAccount, SettingsAppearance, SettingsApps, SettingsBlocklist,
-    SettingsDownloads, SettingsMuted, SettingsNotifications, SettingsPayments, SettingsPrivacy,
-    SettingsRelays, SettingsSafety, SettingsSystem, SettingsTrust,
+    Settings, SettingsAccount, SettingsAppearance, SettingsApps, SettingsBlocklist, SettingsMuted,
+    SettingsNotifications, SettingsPayments, SettingsPrivacy, SettingsRelays, SettingsSafety,
+    SettingsSystem, SettingsTrust,
 };
 #[cfg(feature = "ai_chat")]
 use settings::SettingsAi;
@@ -204,12 +198,7 @@ use voice::{VoiceMessageNew, VoiceMessages};
 use weather::{WeatherDetail, WeatherHome, WeatherSearch};
 use webbookmarks::WebBookmarks;
 use welcome::Welcome;
-use wiki::{WikiDetail, WikiHome, WikiNew, WikiSlug};
 use zapgoals::{ZapGoalsHome, ZapGoalsNew};
-#[cfg(feature = "places")]
-use places::{OsmPlace, PlaceGuide, PlacesHome, PlacesMap};
-#[cfg(feature = "places")]
-use deflock::DeflockHome;
 
 mod app_directory;
 mod layout;

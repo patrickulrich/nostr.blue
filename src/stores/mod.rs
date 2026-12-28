@@ -2,6 +2,7 @@ pub use nostrblue_core::stores::map_store;
 pub mod content;
 #[allow(unused_imports)]
 pub use content::article_progress;
+#[cfg(test)]
 pub use content::citation_store;
 #[cfg(all(test, feature = "code_hosting"))]
 pub use content::code_store;
@@ -18,7 +19,7 @@ pub mod audio;
 pub use audio::music_library;
 pub use audio::music_player;
 pub use audio::nostr_music;
-#[cfg(feature = "podcasts")]
+#[cfg(all(test, feature = "podcasts"))]
 pub use audio::podcast_subscription;
 pub use audio::voice_messages_store;
 
@@ -96,6 +97,7 @@ pub use nostrblue_wallets_ui::stores::scruple;
 pub use nostrblue_wallets_ui::stores::bch;
 #[cfg(feature = "spark")]
 pub use nostrblue_wallets_ui::stores::spark;
+#[cfg(test)]
 pub use nostrblue_knowledge_base::stores::directory_store;
 pub mod dvm_store;
 pub use nostrblue_core::stores::edit_cache;
@@ -103,6 +105,8 @@ pub use nostrblue_core::stores::entity_store;
 pub use nostrblue_core::stores::event_cache;
 pub mod fitness_store;
 pub use nostrblue_core::stores::eose_tracker;
+#[cfg(test)]
+#[allow(unused_imports)]
 pub use nostrblue_knowledge_base::stores::embedding_store;
 #[cfg(all(test, feature = "code_hosting"))]
 #[allow(unused_imports)]
@@ -140,6 +144,7 @@ pub use nostrblue_events_places::stores::places_store;
 #[allow(unused_imports)]
 pub use nostrblue_events_places::stores::map_cache;
 #[cfg(feature = "places")]
+#[allow(unused_imports)]
 pub use nostrblue_events_places::stores::deflock_store;
 #[cfg(feature = "places")]
 #[allow(unused_imports)]

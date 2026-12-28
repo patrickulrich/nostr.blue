@@ -205,6 +205,16 @@ pub fn init_player() {
             if state.shuffle_enabled {
                 state.shuffle_order = rebuild_shuffle_order(state.playlist.len(), idx);
             }
+            let bar_active = state.is_visible
+                && state.current_track.is_some()
+                && !matches!(state.view_mode, PlayerViewMode::Floating);
+            let player_mounted = state.is_visible && state.current_track.is_some();
+            *nostrblue_core::lifecycle::AUDIO_PLAYER_CHROME.write() =
+                nostrblue_core::lifecycle::AudioPlayerChrome {
+                    player_mounted,
+                    bar_active,
+                    zap_dialog_open: state.show_zap_dialog,
+                };
             log::info!(
                 "Restored queue: {} tracks, index {}, position {}s, loop {:?}, shuffle {}",
                 state.playlist.len(),
@@ -618,6 +628,12 @@ fn play_track_internal(
             state.active_markers_track_id = None;
             state.active_markers.clear();
         }
+        *nostrblue_core::lifecycle::AUDIO_PLAYER_CHROME.write() =
+            nostrblue_core::lifecycle::AudioPlayerChrome {
+                player_mounted: true,
+                bar_active: true,
+                zap_dialog_open: state.show_zap_dialog,
+            };
         if state.shuffle_enabled {
             state.shuffle_order = rebuild_shuffle_order(state.playlist.len(), index);
         }
@@ -1432,6 +1448,12 @@ pub fn next_track() {
             state.is_playing = false;
             state.is_visible = false;
             state.current_track = None;
+            *nostrblue_core::lifecycle::AUDIO_PLAYER_CHROME.write() =
+                nostrblue_core::lifecycle::AudioPlayerChrome {
+                    player_mounted: false,
+                    bar_active: false,
+                    zap_dialog_open: state.show_zap_dialog,
+                };
             #[cfg(feature = "mobile_platform")]
             let _ = android_media::stop();
             mark_queue_dirty();
@@ -1774,6 +1796,12 @@ pub fn close_player() {
     state.sleep_timer = SleepTimerState::Off;
     state.clip_stop_at_secs = None;
     restore_pre_fade_volume(&mut state);
+    *nostrblue_core::lifecycle::AUDIO_PLAYER_CHROME.write() =
+        nostrblue_core::lifecycle::AudioPlayerChrome {
+            player_mounted: false,
+            bar_active: false,
+            zap_dialog_open: state.show_zap_dialog,
+        };
     #[cfg(feature = "mobile_platform")]
     {
         if let Err(e) = android_media::stop() {
@@ -1788,17 +1816,34 @@ pub fn close_player() {
         clear_music_status().await;
     });
 }
+fn sync_chrome_from_store() {
+    let store = MUSIC_PLAYER.resolve();
+    let is_visible = *store.is_visible().peek();
+    let has_track = store.current_track().peek().is_some();
+    let is_floating = matches!(*store.view_mode().peek(), PlayerViewMode::Floating);
+    let zap_dialog_open = *store.show_zap_dialog().peek();
+    *nostrblue_core::lifecycle::AUDIO_PLAYER_CHROME.write() =
+        nostrblue_core::lifecycle::AudioPlayerChrome {
+            player_mounted: is_visible && has_track,
+            bar_active: is_visible && has_track && !is_floating,
+            zap_dialog_open,
+        };
+}
+
 pub fn set_view_mode(mode: PlayerViewMode) {
     *MUSIC_PLAYER.resolve().view_mode().write() = mode;
+    sync_chrome_from_store();
 }
 pub fn set_floating_pos(x: f64, y: f64) {
     *MUSIC_PLAYER.resolve().floating_pos().write() = (x, y);
 }
 pub fn minimize_to_floating() {
     *MUSIC_PLAYER.resolve().view_mode().write() = PlayerViewMode::Floating;
+    sync_chrome_from_store();
 }
 pub fn restore_from_floating() {
     *MUSIC_PLAYER.resolve().view_mode().write() = PlayerViewMode::Bar;
+    sync_chrome_from_store();
 }
 /// Show zap dialog for a specific track (or current track if None)
 pub fn show_zap_dialog_for_track(track: Option<MusicTrack>) {
@@ -1806,6 +1851,7 @@ pub fn show_zap_dialog_for_track(track: Option<MusicTrack>) {
     let current = store.current_track().peek().clone();
     *store.zap_track().write() = track.or(current);
     *store.show_zap_dialog().write() = true;
+    sync_chrome_from_store();
 }
 /// Show zap dialog for current track
 pub fn show_zap_dialog() {
@@ -1816,6 +1862,7 @@ pub fn hide_zap_dialog() {
     let store = MUSIC_PLAYER.resolve();
     *store.show_zap_dialog().write() = false;
     *store.zap_track().write() = None;
+    sync_chrome_from_store();
 }
 /// Vote for a track using Kind 33169 (Music Vote - addressable, one per user)
 /// Supports both Wavlake and Nostr tracks via TrackSource

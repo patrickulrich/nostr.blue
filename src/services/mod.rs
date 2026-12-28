@@ -64,10 +64,13 @@ pub mod nsite;
 pub mod scheduler;
 pub mod sync;
 #[cfg(feature = "places")]
+#[allow(unused_imports)]
 pub use nostrblue_events_places::services::places;
 #[cfg(feature = "places")]
+#[allow(unused_imports)]
 pub use nostrblue_events_places::services::places_directory;
 #[cfg(feature = "places")]
+#[allow(unused_imports)]
 pub use nostrblue_events_places::services::btcmap_account;
 #[cfg(feature = "places")]
 #[allow(unused_imports)]

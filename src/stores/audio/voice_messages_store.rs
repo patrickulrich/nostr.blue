@@ -46,8 +46,10 @@ pub fn pause_voice_message() {
 /// whenever a voice message starts playing so audio streams never collide.
 pub fn toggle_voice_message(event_id: EventId) {
     let starting = VOICE_PLAYBACK.peek().currently_playing != Some(event_id);
-    if starting {
-        crate::stores::music_player::pause_if_playing();
+    if starting
+        && let Some(port) = nostrblue_core::lifecycle::playback_port()
+    {
+        port.pause();
     }
     let mut state = VOICE_PLAYBACK.write();
     if state.currently_playing == Some(event_id) {

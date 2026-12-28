@@ -271,7 +271,9 @@ pub fn VoiceRecorder(
     let rec_id_for_start = recorder_id.clone();
     let start_recording = use_callback(move |_: ()| {
         // Pause any playing music or voice feed item before capturing mic audio.
-        crate::stores::music_player::pause_if_playing();
+        if let Some(port) = nostrblue_core::lifecycle::playback_port() {
+            port.pause();
+        }
         voice_messages_store::pause_voice_message();
 
         let stamp = session_guard.bump();
@@ -411,7 +413,9 @@ pub fn VoiceRecorder(
         let aid = audio_id_toggle.clone();
         let next_play = !*preview_playing.peek();
         if next_play {
-            crate::stores::music_player::pause_if_playing();
+            if let Some(port) = nostrblue_core::lifecycle::playback_port() {
+                port.pause();
+            }
             voice_messages_store::pause_voice_message();
         }
         preview_playing.set(next_play);

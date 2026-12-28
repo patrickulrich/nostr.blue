@@ -1841,3 +1841,33 @@ pub async fn run_vertical_legacy_sync_hooks() {
         hook().await;
     }
 }
+
+/// Lightweight layout-chrome flags mirroring `nostrblue-audio`'s persistent
+/// music player and zap dialog state so `Layout` can adjust bottom bar padding
+/// and mount the audio player lazily without statically linking `nostrblue-audio`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AudioPlayerChrome {
+    pub player_mounted: bool,
+    pub bar_active: bool,
+    pub zap_dialog_open: bool,
+}
+
+pub static AUDIO_PLAYER_CHROME: GlobalSignal<AudioPlayerChrome> =
+    Signal::global(AudioPlayerChrome::default);
+
+/// Memory trim hooks registered lazily by split vertical chunks (such as
+/// `events_places` and `wallets`), invoked by root's `memory_trim` handler.
+pub type VerticalTrimHook = fn(crate::stores::memory_trim::TrimLevel);
+
+static VERTICAL_TRIM_HOOKS: LazyLock<Mutex<Vec<VerticalTrimHook>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+
+pub fn register_vertical_trim_hook(hook: VerticalTrimHook) {
+    push_unique(&VERTICAL_TRIM_HOOKS, hook);
+}
+
+pub fn run_vertical_trim_hooks(level: crate::stores::memory_trim::TrimLevel) {
+    for hook in snapshot(&VERTICAL_TRIM_HOOKS) {
+        hook(level);
+    }
+}

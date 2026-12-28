@@ -7,7 +7,6 @@
 //! NIP-44 private-member tabs for the owner.
 use super::ViewerShell;
 use crate::components::icons::{AlertTriangleIcon, BookmarkIcon, GlobeIcon, LockIcon};
-use crate::components::viewers::playlist_viewer::PlaylistBody;
 use crate::components::{BookmarkItemCard, NoteCardSkeleton};
 use crate::hooks::{use_author_metadata, use_stale_guard, use_viewer_event, ViewerEventRef};
 use crate::routes::Route;
@@ -62,15 +61,27 @@ pub fn BookmarkSetViewer(naddr: String) -> Element {
             })
         {
             return rsx! {
-                crate::routes::places::guides::GuideBody { key: "{ev.id}", naddr: naddr.clone(), event: ev }
+                crate::routes::events_places_split::GuideBodyLazy {
+                    key: "{ev.id}",
+                    naddr: naddr.clone(),
+                    event: Some(Box::new(ev)),
+                }
             };
         }
         // Playlist-shaped bookmark sets render (and play) like any playlist.
-        if let Ok(playlist) = crate::stores::nostr_music::parse_playlist_event(&ev) {
+        let looks_like_playlist = ev.kind.as_u16() == 34139
+            || (ev.kind.as_u16() == 30003
+                && ev.tags.iter().any(|t| {
+                    t.as_slice().first().map(String::as_str) == Some("t")
+                        && t.content().is_some_and(|v| v.eq_ignore_ascii_case("playlist"))
+                })
+                && ev.tags.iter().any(|t| {
+                    t.as_slice().first().map(String::as_str) == Some("a")
+                        && t.content().is_some_and(|v| v.starts_with("36787:"))
+                }));
+        if looks_like_playlist {
             return rsx! {
-                div { class: "p-4",
-                    PlaylistBody { playlist }
-                }
+                crate::routes::audio_split::PlaylistBodyLazy { event: Box::new(ev) }
             };
         }
 

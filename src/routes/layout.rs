@@ -90,10 +90,7 @@ fn mobile_header_title(route: &Route) -> &'static str {
 
 #[component]
 pub fn Layout() -> Element {
-    use crate::stores::{
-        auth_store, back_navigation,
-        music_player::{MusicPlayerStateStoreExt, PlayerViewMode, MUSIC_PLAYER},
-    };
+    use crate::stores::{auth_store, back_navigation};
     let auth = auth_store::AUTH_STATE.read();
     let mut sidebar_open = back_navigation::MOBILE_SIDEBAR_OPEN.signal();
     let mut sidebar_page = back_navigation::MOBILE_SIDEBAR_PAGE.signal();
@@ -197,13 +194,8 @@ pub fn Layout() -> Element {
     let is_full_viewport_page = is_ai_chat_full_viewport
         || is_address_full_viewport_page
         || matches!(current_route, Route::SiteBrowser { .. });
-    let music_bar_active = {
-        let store = MUSIC_PLAYER.resolve();
-        let is_visible = *store.is_visible().read();
-        let has_track = store.current_track().read().is_some();
-        let view_mode = store.view_mode().cloned();
-        is_visible && has_track && !matches!(view_mode, PlayerViewMode::Floating)
-    };
+    let audio_chrome = *nostrblue_core::lifecycle::AUDIO_PLAYER_CHROME.read();
+    let music_bar_active = audio_chrome.bar_active;
     let player_offset = if music_bar_active {
         "calc(76px + var(--safe-area-bottom))"
     } else {
@@ -516,8 +508,10 @@ pub fn Layout() -> Element {
 
             // Tier 3: Phone fixed bottom navigation bar (< 640px), stacked above true-bottom music bar
             MobileBottomBar { music_bar_active }
-            crate::components::PanelErrorBoundary { label: "music player",
-                crate::components::PersistentMusicPlayer {}
+            if audio_chrome.player_mounted {
+                crate::components::PanelErrorBoundary { label: "music player",
+                    crate::routes::audio_split::PersistentMusicPlayerLazy {}
+                }
             }
             if *nostrblue_core::lifecycle::LIVE_MINI_PLAYER_ACTIVE.read() {
                 crate::components::PanelErrorBoundary { label: "live mini player",
@@ -538,8 +532,10 @@ pub fn Layout() -> Element {
                     rsx! {}
                 }
             }
-            crate::components::PanelErrorBoundary { label: "music zap dialog",
-                crate::components::MusicZapDialog {}
+            if audio_chrome.zap_dialog_open {
+                crate::components::PanelErrorBoundary { label: "music zap dialog",
+                    crate::routes::audio_split::MusicZapDialogLazy {}
+                }
             }
             crate::components::PwaUpdateBanner {}
             crate::components::PanelErrorBoundary { label: "blossom payment",

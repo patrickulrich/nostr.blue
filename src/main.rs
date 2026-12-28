@@ -1,7 +1,7 @@
 #![allow(non_snake_case)]
 use dioxus::prelude::*;
 use stores::{
-    auth_store, music_player, nostr_client, nwc_store, reactions_store, relay,
+    auth_store, nostr_client, nwc_store, reactions_store, relay,
     settings_store, sidebar_store, theme_store,
 };
 #[cfg(feature = "mostro")]
@@ -370,12 +370,6 @@ fn App() -> Element {
         );
         theme_store::init_theme();
         auth_store::init_auth();
-        music_player::init_player();
-        stores::downloads::store::init_downloads();
-        stores::downloads::maps::init_map_packs();
-        nostrblue_platform::map::register_offline_pack_resolver(
-            stores::downloads::maps::resolve_pack_url,
-        );
         nostrblue_core::lifecycle::register_main_prefs_sync_hook(|| {
             crate::stores::user_prefs::blob::cache_main_prefs_snapshot();
             if crate::stores::auth_store::is_authenticated() {

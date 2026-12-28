@@ -2,6 +2,7 @@
 pub use nostrblue_knowledge_base::stores::article_progress;
 #[allow(unused_imports)]
 pub use nostrblue_events_places::stores::calendar_draft_store;
+#[cfg(test)]
 pub use nostrblue_knowledge_base::stores::citation_store;
 #[cfg(all(test, feature = "code_hosting"))]
 pub use nostrblue_code::stores::code_store;
