@@ -525,10 +525,14 @@ pub fn Layout() -> Element {
             {
                 #[cfg(feature = "nests")]
                 {
-                    rsx! {
-                        crate::components::PanelErrorBoundary { label: "nest mini bar",
-                            crate::components::nests::NestMiniBar {}
+                    if *nostrblue_core::lifecycle::NEST_ROOM_ACTIVE.read() {
+                        rsx! {
+                            crate::components::PanelErrorBoundary { label: "nest mini bar",
+                                crate::routes::extras_split::NestMiniBarLazy {}
+                            }
                         }
+                    } else {
+                        rsx! {}
                     }
                 }
                 #[cfg(not(feature = "nests"))]

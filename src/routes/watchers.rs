@@ -454,7 +454,11 @@ pub(super) fn LayoutBackgroundWatchers() -> Element {
         {
             #[cfg(feature = "nests")]
             {
-                rsx! { crate::components::nests::NestSessionHost {} }
+                if *nostrblue_core::lifecycle::NEST_ROOM_ACTIVE.read() {
+                    rsx! { crate::routes::extras_split::NestSessionHostLazy {} }
+                } else {
+                    rsx! {}
+                }
             }
             #[cfg(not(feature = "nests"))]
             {

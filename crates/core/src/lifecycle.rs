@@ -1886,6 +1886,12 @@ pub static MOSTRO_UNREAD_TOTAL: GlobalSignal<usize> = Signal::global(|| 0);
 /// Funding Key rotation, mirrored by the Mostro split chunk.
 pub static MOSTRO_HAS_BLOCKERS: GlobalSignal<bool> = Signal::global(|| false);
 
+/// Whether the user is currently joined to a live Nests audio room (mirrors
+/// `nest_room_store::NEST_ROOM.is_joined` so `Layout` and `AppWatchers` can
+/// mount `NestMiniBar` / `NestSessionHost` lazily without statically linking
+/// `nests` / `services::nests_audio` into `main.wasm`).
+pub static NEST_ROOM_ACTIVE: GlobalSignal<bool> = Signal::global(|| false);
+
 /// Optional dismiss-topmost-overlay hook registered by `chunk:mostro`.
 pub type BoolUnitHook = fn() -> bool;
 

@@ -34,6 +34,7 @@ pub mod csae;
 pub mod dms;
 pub mod dvm;
 pub mod events_places_split;
+pub mod extras_split;
 pub mod explore;
 pub mod hashtag;
 pub mod highlight_new;
@@ -75,8 +76,6 @@ pub mod weather;
 pub mod webbookmarks;
 pub mod welcome;
 pub mod zapgoals;
-use about::About;
-use about_donate::AboutDonate;
 use address_viewer::AddressViewer;
 #[cfg(feature = "ai_chat")]
 use ai_chat_split::AIChat;
@@ -84,11 +83,8 @@ use knowledge_base_split::{
     ArticleNew, Articles, CitationsHome, NipDetail, NipNew, NipsHome, PublicationNew,
     PublicationSearch, PublicationsHome, WikiDetail, WikiHome, WikiNew, WikiSlug,
 };
-use attestations::Attestations;
-use badges::{BadgeNew, BadgesHome};
 #[cfg(feature = "scripture")]
 use faith_split::{FaithBibleChapter, FaithBibleSearch, FaithHome, FaithQuranSearch, FaithQuranSurah};
-use blossom::BlossomPage;
 use bookmarks::Bookmarks;
 #[cfg(feature = "cashu")]
 use wallets_split::CashuWallet;
@@ -113,20 +109,27 @@ use code_split::{
     CodeRepoSettings, CodeRepoTree, CodeRepoUpload, CodeRepositories, CodeSearch, CodeSettings,
     CodeSnippetNew, CodeSnippets, CodeStars, CodeUserProfile,
 };
-use games::{GameDetail, GameSubmit, GamesHub};
-#[cfg(feature = "chess")]
-use games::{ChessGameDetail, ChessGameNew, ChessHome};
-use cookies::Cookies;
-use csae::Csae;
 use dms::DMs;
-use dvm::DVM;
 use events_places_split::{Calendar, CalendarEventDetail, CalendarEventNew, Events, Maps};
 #[cfg(feature = "places")]
 use events_places_split::{DeflockHome, OsmPlace, PlaceGuide, PlacesHome, PlacesMap};
 use explore::Explore;
+use extras_split::{
+    About, AboutDonate, Attestations, BadgeNew, BadgesHome, BlossomPage, Cookies, Csae, DVM,
+    GameDetail, GameSubmit, GamesHub, HighlightNew, Highlights, PackNew, PacksHome, PinBoardEdit,
+    PinBoardNew, PinBoardsHome, PinNew, PollNew, Polls, Privacy, PublishQueue, RecipeChef,
+    RecipeCookMode, RecipeFork, RecipeKitchen, RecipeNew, RecipesAll, RecipesByTag, RecipesHome,
+    RelayDetail, RelayExplorer, Settings, SettingsAccount, SettingsAppearance, SettingsApps,
+    SettingsBlocklist, SettingsMuted, SettingsNotifications, SettingsPrivacy, SettingsRelays,
+    SettingsSafety, SettingsSystem, SettingsTrust, SiteBrowser, SiteNew, SitesHome, Terms,
+    UserPins, VoiceMessageNew, VoiceMessages, WebBookmarks, Welcome, WorkoutDetail, WorkoutNew,
+    Workouts, ZapGoalsHome, ZapGoalsNew,
+};
+#[cfg(feature = "chess")]
+use extras_split::{ChessGameDetail, ChessGameNew, ChessHome};
+#[cfg(feature = "nests")]
+use extras_split::{NestCreate, NestServers, NestsHome};
 use hashtag::Hashtag;
-use highlight_new::HighlightNew;
-use highlights::Highlights;
 use home::Home;
 use list_detail::ListDetail;
 use lists::{Lists, ListsQuietFollows};
@@ -141,8 +144,6 @@ use audio_split::{
     PodcastEpisodeNew, PodcastHome, PodcastRssEpisodeDetail, PodcastRssFeedDetail,
     PodcastTrending,
 };
-#[cfg(feature = "nests")]
-use nests::{NestCreate, NestServers, NestsHome};
 use note_new::NoteNew;
 use notifications::Notifications;
 #[cfg(feature = "mostro")]
@@ -151,27 +152,10 @@ use mostro_split::{
     MostroHome, MostroMyTrades, MostroNodeInfo, MostroNotifications, MostroOrderDetail,
     MostroTradeDetail, SettingsMostro,
 };
-use packs::{PackNew, PacksHome};
 use photo_new::PhotoNew;
 use photos::{Photos};
 use story_new::StoryNew;
-use pin::{PinBoardEdit, PinBoardNew, PinBoardsHome, PinNew, UserPins};
-use polls::{PollNew, Polls};
-use publish_queue::PublishQueue;
-use workouts::{WorkoutDetail, WorkoutNew, WorkoutsHome as Workouts};
-use privacy::Privacy;
-use recipes::{
-    RecipeChef, RecipeCookMode, RecipeFork, RecipeKitchen, RecipeNew, RecipesAll, RecipesByTag,
-    RecipesHome,
-};
-use relay_detail::RelayDetail;
-use relay_explorer::RelayExplorer;
 use search::Search;
-use settings::{
-    Settings, SettingsAccount, SettingsAppearance, SettingsApps, SettingsBlocklist, SettingsMuted,
-    SettingsNotifications, SettingsPrivacy, SettingsRelays, SettingsSafety, SettingsSystem,
-    SettingsTrust,
-};
 #[cfg(any(
     feature = "cashu",
     feature = "scruple",
@@ -197,19 +181,13 @@ use shop_split::{
     ShopMerchants, ShopOrders, ShopProductEdit, ShopProductNew, ShopSearch, ShopShippingNew,
     ShopShippingPolicy, ShopStorefront,
 };
-use sites::{SiteBrowser, SiteNew, SitesHome};
-use terms::Terms;
 use trending::Trending;
 use video_live_split::{
     LiveStreamNew, VideoNewLandscape, VideoNewPortrait, Videos, VideosLive, VideosLiveTag,
     VideosVerts,
 };
-use voice::{VoiceMessageNew, VoiceMessages};
 #[cfg(feature = "weather")]
 use weather::{WeatherDetail, WeatherHome, WeatherSearch};
-use webbookmarks::WebBookmarks;
-use welcome::Welcome;
-use zapgoals::{ZapGoalsHome, ZapGoalsNew};
 
 mod app_directory;
 mod layout;

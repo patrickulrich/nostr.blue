@@ -288,9 +288,6 @@ fn reset_per_account_content() {
     crate::feeds::cache::clear_optimistic_feed_items();
     crate::stores::ui::emoji_store::reset_custom_emojis();
     crate::stores::draft_store::reset();
-    crate::stores::webbookmarks::reset();
-    crate::stores::dvm_store::reset_account_state();
-    crate::stores::fitness_store::reset_account_state();
     crate::stores::social::marmot_store::reset();
     crate::stores::onboarding::reset();
     crate::routes::home::types::reset_home_feed_session();
@@ -310,11 +307,6 @@ fn reset_caches() {
     crate::services::payments::lnurl::clear_lnurl_pubkey_cache();
     crate::feeds::repost_hydration::clear_hydration_exhaustion_all();
     crate::components::viewers::profile_viewer::clear_repost_originals();
-    crate::stores::recipe_store::clear_cache();
-    crate::stores::kitchen_store::clear_kitchen_state();
-    crate::stores::social::pin_boards_store::clear_cache();
-    #[cfg(feature = "nests")]
-    crate::stores::nest_room_store::reset();
 }
 
 /// UI state tied to the account leaving: a pending password prompt (it holds
@@ -331,6 +323,7 @@ fn reset_platform_and_prompt_state() {
     *nostrblue_core::lifecycle::MOSTRO_ACTIVATED.write() = false;
     *nostrblue_core::lifecycle::MOSTRO_UNREAD_TOTAL.write() = 0;
     *nostrblue_core::lifecycle::MOSTRO_HAS_BLOCKERS.write() = false;
+    *nostrblue_core::lifecycle::NEST_ROOM_ACTIVE.write() = false;
     *nostrblue_core::lifecycle::ACTIVE_QUICK_AI_CONTEXT.write() = None;
     nostrblue_core::lifecycle::clear_pending_commerce_rumors();
     nostrblue_core::lifecycle::set_main_prefs_settled(false);
@@ -723,6 +716,7 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("crates/core/src/lifecycle.rs", "MOSTRO_ACTIVATED", "stores/account_reset.rs"),
     ("crates/core/src/lifecycle.rs", "MOSTRO_UNREAD_TOTAL", "stores/account_reset.rs"),
     ("crates/core/src/lifecycle.rs", "MOSTRO_HAS_BLOCKERS", "stores/account_reset.rs"),
+    ("crates/core/src/lifecycle.rs", "NEST_ROOM_ACTIVE", "stores/account_reset.rs"),
     ("crates/shop/src/stores/shop_store/mod.rs", "CART_ITEMS", "crates/shop/src/stores/shop_store/mod.rs"),
     ("crates/shop/src/stores/shop_store/mod.rs", "CART_TOTAL_BCH_SATS", "crates/shop/src/stores/shop_store/mod.rs"),
     ("crates/shop/src/stores/shop_store/mod.rs", "CART_TOTAL_GRAINS", "crates/shop/src/stores/shop_store/mod.rs"),
@@ -2888,6 +2882,7 @@ mod tests {
             crate::routes::knowledge_base_split::ensure_kb_chunk_initialized_for_test();
             crate::routes::audio_split::ensure_audio_chunk_initialized_for_test();
             crate::routes::events_places_split::ensure_events_places_chunk_initialized_for_test();
+            crate::routes::extras_split::ensure_extras_chunk_initialized_for_test();
             #[cfg(feature = "mostro")]
             crate::routes::mostro_split::ensure_mostro_chunk_initialized_for_test();
             #[cfg(any(

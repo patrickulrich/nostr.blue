@@ -586,25 +586,6 @@ pub fn register_all() {
                 }
             }
         });
-
-        #[cfg(feature = "chess")]
-        lifecycle::register_chess_relays_provider(
-            crate::stores::chess::chess_config::chess_relay_urls,
-        );
-
-        #[cfg(feature = "nests")]
-        lifecycle::register_room_relays_provider(|| {
-            match crate::stores::social::nest_room_store::NEST_ROOM.try_peek() {
-                Ok(state) => state.pool_added_relays.iter().cloned().collect(),
-                Err(e) => {
-                    log::warn!(
-                        "Active-room relay registry unreadable ({}); sweep sees no room relays",
-                        e
-                    );
-                    std::collections::HashSet::new()
-                }
-            }
-        });
     });
 }
 

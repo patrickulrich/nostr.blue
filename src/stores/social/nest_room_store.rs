@@ -180,6 +180,11 @@ pub fn reset() {
         }
     }
     *NEST_ROOM.write() = NestRoomState::default();
+    if dioxus_core::Runtime::try_current().is_some()
+        && *nostrblue_core::lifecycle::NEST_ROOM_ACTIVE.peek()
+    {
+        *nostrblue_core::lifecycle::NEST_ROOM_ACTIVE.write() = false;
+    }
     if was_joined
         && !active_pid.is_empty()
         && dioxus_core::Runtime::try_current().is_some()
@@ -265,6 +270,9 @@ pub fn clear_session_audio_state() {
         }
     }
     *NEST_ROOM.resolve().is_joined().write() = false;
+    if *nostrblue_core::lifecycle::NEST_ROOM_ACTIVE.peek() {
+        *nostrblue_core::lifecycle::NEST_ROOM_ACTIVE.write() = false;
+    }
     *NEST_ROOM.resolve().is_muted().write() = true;
     *NEST_ROOM.resolve().is_publishing().write() = false;
     *NEST_ROOM.resolve().hand_raised().write() = false;
@@ -331,6 +339,9 @@ pub fn set_error(e: Option<String>) {
 
 pub fn set_joined(v: bool) {
     *NEST_ROOM.resolve().is_joined().write() = v;
+    if *nostrblue_core::lifecycle::NEST_ROOM_ACTIVE.peek() != v {
+        *nostrblue_core::lifecycle::NEST_ROOM_ACTIVE.write() = v;
+    }
 }
 
 pub fn set_muted(v: bool) {

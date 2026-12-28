@@ -314,22 +314,22 @@ pub fn AddressViewer(address: String) -> Element {
             rsx! { crate::routes::video_live_split::VideoListViewerLazy { key: "{address}", naddr } }
         }
         AddressState::VoiceMessage { voice_id } => {
-            rsx! { VoiceViewer { key: "{address}", voice_id } }
+            rsx! { crate::routes::extras_split::VoiceViewerLazy { key: "{address}", voice_id } }
         }
         AddressState::Note { note_id, from_voice, event } => {
             rsx! { NoteViewer { key: "{address}", note_id, from_voice, prefetched_event: event.map(|e| *e) } }
         }
         AddressState::Poll { noteid } => {
-            rsx! { PollViewer { key: "{address}", noteid } }
+            rsx! { crate::routes::extras_split::PollViewerLazy { key: "{address}", noteid } }
         }
         AddressState::Workout { note_id } => {
-            rsx! { WorkoutViewer { key: "{address}", note_id } }
+            rsx! { crate::routes::extras_split::WorkoutViewerLazy { key: "{address}", note_id } }
         }
         AddressState::Highlight { note_id, event } => {
-            rsx! { HighlightViewer { key: "{address}", note_id, prefetched_event: event.map(|e| *e) } }
+            rsx! { crate::routes::extras_split::HighlightViewerLazy { key: "{address}", note_id, prefetched_event: event } }
         }
         AddressState::ExerciseTemplate { naddr } => {
-            rsx! { ExerciseTemplateViewer { key: "{address}", naddr } }
+            rsx! { crate::routes::extras_split::ExerciseTemplateViewerLazy { key: "{address}", naddr } }
         }
         AddressState::LiveStream { note_id } => {
             rsx! { crate::routes::video_live_split::LiveStreamViewerLazy { key: "{address}", note_id } }
@@ -344,7 +344,7 @@ pub fn AddressViewer(address: String) -> Element {
         }
         #[cfg(feature = "chess")]
         AddressState::ChessPgn { note_id } => {
-            rsx! { ChessPgnViewer { key: "{address}", note_id } }
+            rsx! { crate::routes::extras_split::ChessPgnViewerLazy { key: "{address}", note_id } }
         }
         #[cfg(feature = "code_hosting")]
         AddressState::CodeDiscussion { note_id, event } => {
@@ -365,19 +365,19 @@ pub fn AddressViewer(address: String) -> Element {
             rsx! { crate::routes::code_split::CodeRepoViewerLazy { key: "{address}", naddr } }
         }
         AddressState::Badge { naddr } => {
-            rsx! { BadgeViewer { key: "{address}", naddr } }
+            rsx! { crate::routes::extras_split::BadgeViewerLazy { key: "{address}", naddr } }
         }
         AddressState::EmojiPack { naddr } => {
-            rsx! { EmojiPackViewer { key: "{address}", naddr } }
+            rsx! { crate::routes::extras_split::EmojiPackViewerLazy { key: "{address}", naddr } }
         }
         AddressState::Pack { naddr } => {
-            rsx! { PackViewer { key: "{address}", naddr } }
+            rsx! { crate::routes::extras_split::PackViewerLazy { key: "{address}", naddr } }
         }
         AddressState::Pinboard { naddr } => {
-            rsx! { PinboardViewer { key: "{address}", naddr } }
+            rsx! { crate::routes::extras_split::PinboardViewerLazy { key: "{address}", naddr } }
         }
         AddressState::WebBookmark { naddr } => {
-            rsx! { WebBookmarkViewer { key: "{address}", naddr } }
+            rsx! { crate::routes::extras_split::WebBookmarkViewerLazy { key: "{address}", naddr } }
         }
         AddressState::Publication { naddr } => {
             rsx! { crate::routes::knowledge_base_split::PublicationViewerLazy { key: "{address}", naddr } }
@@ -419,7 +419,7 @@ pub fn AddressViewer(address: String) -> Element {
         }
         #[cfg(feature = "nests")]
         AddressState::Nest { naddr } => {
-            rsx! { NestViewer { key: "{address}", naddr } }
+            rsx! { crate::routes::extras_split::NestViewerLazy { key: "{address}", naddr } }
         }
         AddressState::Community { naddr } => {
             rsx! { crate::routes::social_spaces_split::CommunityViewerLazy { key: "{address}", naddr } }
@@ -446,7 +446,7 @@ pub fn AddressViewer(address: String) -> Element {
             rsx! { crate::routes::mostro_split::P2POrderViewerLazy { key: "{address}", naddr } }
         }
         AddressState::Recipe { naddr } => {
-            rsx! { RecipeViewer { key: "{address}", naddr } }
+            rsx! { crate::routes::extras_split::RecipeViewerLazy { key: "{address}", naddr } }
         }
         AddressState::RadioStation { naddr } => {
             rsx! { crate::routes::audio_split::RadioViewerLazy { key: "{address}", naddr } }
@@ -465,7 +465,7 @@ pub fn AddressViewer(address: String) -> Element {
             rsx! { crate::routes::knowledge_base_split::NipDetail { key: "{address}", nip_id: naddr } }
         }
         AddressState::Attestation { naddr } => {
-            rsx! { AttestationViewer { key: "{address}", naddr } }
+            rsx! { crate::routes::extras_split::AttestationViewerLazy { key: "{address}", naddr } }
         }
         AddressState::EntityRating { naddr } => {
             rsx! { EntityRatingAddressView { key: "{address}", naddr } }
@@ -515,13 +515,6 @@ fn LongFormResolver(naddr: String) -> Element {
                     {
                         Ok(Some(event)) => {
                             if crate::utils::recipe::is_recipe_event(&event) {
-                                // Warm the recipe cache so RecipeViewer renders
-                                // without re-fetching.
-                                if let Some(recipe) =
-                                    crate::stores::recipe_store::parse_recipe_event(&event)
-                                {
-                                    crate::stores::recipe_store::cache_recipe(recipe);
-                                }
                                 AddressState::Recipe { naddr: naddr_str.clone() }
                             } else {
                                 #[cfg(feature = "code_hosting")]
@@ -551,7 +544,9 @@ fn LongFormResolver(naddr: String) -> Element {
     }));
 
     match resolved.cloned() {
-        Some(AddressState::Recipe { naddr }) => rsx! { RecipeViewer { naddr } },
+        Some(AddressState::Recipe { naddr }) => {
+            rsx! { crate::routes::extras_split::RecipeViewerLazy { naddr } }
+        }
         #[cfg(feature = "code_hosting")]
         Some(AddressState::CodeDiscussion { note_id, event }) => {
             rsx! { crate::routes::code_split::CodeDiscussionViewerLazy { note_id, prefetched_event: event } }
