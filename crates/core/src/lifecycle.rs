@@ -1610,3 +1610,125 @@ pub fn mostro_key_sync_port() -> Option<Arc<dyn MostroKeySyncPort>> {
         .unwrap_or_else(|e| e.into_inner())
         .clone()
 }
+
+// ─── 21. Lazy Split-Chunk Lifecycle & JSON Preferences Adapters ─────────
+
+/// Pure in-memory signal reset hooks registered lazily when a split vertical
+/// chunk mounts, invoked by `account_reset::reset_account_signals()` without
+/// creating static call edges from `main.wasm` into vertical crates.
+static VERTICAL_SIGNAL_RESET_HOOKS: LazyLock<Mutex<Vec<SyncUnitHook>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+
+pub fn register_vertical_signal_reset_hook(hook: SyncUnitHook) {
+    push_unique(&VERTICAL_SIGNAL_RESET_HOOKS, hook);
+}
+
+pub fn run_vertical_signal_reset_hooks() {
+    for hook in snapshot(&VERTICAL_SIGNAL_RESET_HOOKS) {
+        hook();
+    }
+}
+
+/// Callback registered once at app boot to persist/enqueue encrypted NIP-78
+/// main preferences when any vertical updates a syncable preference locally.
+static MAIN_PREFS_SYNC_HOOK: LazyLock<Mutex<Option<SyncUnitHook>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+pub fn register_main_prefs_sync_hook(hook: SyncUnitHook) {
+    *MAIN_PREFS_SYNC_HOOK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(hook);
+}
+
+pub fn notify_main_prefs_changed() {
+    let hook = *MAIN_PREFS_SYNC_HOOK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(cb) = hook {
+        cb();
+    }
+}
+
+/// Wire-compatible JSON preferences adapter registered lazily by split
+/// vertical chunks so `UserPrefsBlob` can apply and snapshot vertical fields
+/// without statically linking the vertical crate into `main.wasm`.
+#[derive(Clone, Copy)]
+pub struct VerticalPrefsAdapter {
+    pub apply_json: fn(serde_json::Value),
+    pub snapshot_json: fn() -> Option<serde_json::Value>,
+}
+
+static VERTICAL_PREFS_ADAPTERS: LazyLock<Mutex<std::collections::HashMap<&'static str, VerticalPrefsAdapter>>> =
+    LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+static PENDING_VERTICAL_PREFS: LazyLock<Mutex<std::collections::HashMap<&'static str, serde_json::Value>>> =
+    LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+/// Register a vertical's JSON preferences adapter and immediately apply any
+/// remote NIP-78 payload that arrived before the vertical chunk mounted.
+pub fn register_vertical_prefs_adapter(key: &'static str, adapter: VerticalPrefsAdapter) {
+    VERTICAL_PREFS_ADAPTERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, adapter);
+    let pending = PENDING_VERTICAL_PREFS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(key)
+        .cloned();
+    if let Some(value) = pending {
+        (adapter.apply_json)(value);
+    }
+}
+
+/// Apply an incoming NIP-78 JSON preference field for a vertical. If the chunk
+/// has not loaded yet, retains the JSON payload so subsequent saves preserve it
+/// and applies it automatically upon first chunk mount.
+pub fn apply_vertical_prefs_json(key: &'static str, value: serde_json::Value, retain_pending: bool) {
+    if retain_pending {
+        PENDING_VERTICAL_PREFS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, value.clone());
+    } else {
+        PENDING_VERTICAL_PREFS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(key)
+            .or_insert_with(|| value.clone());
+    }
+    let adapter = VERTICAL_PREFS_ADAPTERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(key)
+        .copied();
+    if let Some(adapter) = adapter {
+        (adapter.apply_json)(value);
+    }
+}
+
+/// Snapshot a vertical's syncable JSON preferences: delegates to the live
+/// adapter if the chunk is loaded, otherwise preserves the last synced JSON.
+pub fn snapshot_vertical_prefs_json(key: &'static str) -> Option<serde_json::Value> {
+    let adapter = VERTICAL_PREFS_ADAPTERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(key)
+        .copied();
+    if let Some(adapter) = adapter {
+        return (adapter.snapshot_json)();
+    }
+    PENDING_VERTICAL_PREFS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(key)
+        .cloned()
+}
+
+/// Clear buffered remote vertical preferences on logout / account switch.
+pub fn clear_pending_vertical_prefs() {
+    PENDING_VERTICAL_PREFS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}

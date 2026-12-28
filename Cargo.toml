@@ -146,6 +146,13 @@ external_payment_uris = ["nostrblue-platform/external_payment_uris", "nostrblue-
 # ws://127.0.0.1:<port> MockRelay via `?e2e_relay=...`. MUST NEVER be enabled
 # in default, desktop, mobile, playstore, or production deploy builds.
 e2e = ["nostrblue-core/e2e", "nostrblue-shared-ui/e2e"]
+# Progressive Web WASM coarse vertical bundle splitting
+# (`dx build --release --wasm-split --features wasm_split`).
+# Depend directly on `wasm-splitter` rather than `dioxus/wasm-split`: the
+# latter also activates `dioxus-config-macros/wasm-split`, causing
+# `#[derive(Routable)]` to emit 270+ individual per-route split modules instead
+# of our coarse per-vertical `define_vertical_loader!` boundaries.
+wasm_split = ["dep:wasm-splitter"]
 cashu = ["dep:nostrblue-wallets-ui", "nostrblue-wallets-ui/cashu", "nostr/nip60", "nostrblue-protocol/cashu", "nostrblue-core/cashu", "nostrblue-shared-ui/cashu", "nostrblue-ai-chat?/cashu", "nostrblue-shop?/cashu", "nostrblue-audio/cashu", "nostrblue-code?/cashu", "nostrblue-mostro-ui?/cashu", "nostrblue-events-places/cashu"]
 cashu_native = ["cashu", "nostrblue-wallets-ui/cashu_native"]
 scruple = ["dep:nostrblue-wallets-ui", "nostrblue-wallets-ui/scruple", "nostrblue-core/scruple", "nostrblue-shared-ui/scruple", "nostrblue-shop?/scruple", "nostrblue-mostro-ui?/scruple"]
@@ -513,6 +520,8 @@ nostr-sqlite = { version = "0.45.3", default-features = false, optional = true }
 nostr-browser-signer = { version = "0.45.1", optional = true }
 sqlite-wasm-rs = { version = "0.5", optional = true }
 sqlite-wasm-vfs = { version = "0.2", optional = true }
+# Coarse vertical WASM splitting runtime (MIT OR Apache-2.0; matches dioxus 0.7.10).
+wasm-splitter = { version = "0.7.10", optional = true }
 
 [profile.release]
 opt-level = "z"
@@ -543,6 +552,7 @@ debug = false
 
 [profile.wasm-release]
 inherits = "release"
+lto = true
 # LLVM 23's `llvm-objcopy --strip-all` (run by `dx` before `wasm-bindgen` when
 # `strip = "symbols"` is inherited from `[profile.release]`) strips all custom
 # sections including `__wasm_bindgen_unstable`. Leave pre-bindgen stripping off

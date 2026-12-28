@@ -448,13 +448,28 @@ pub fn register_all() {
         #[cfg(feature = "weather")]
         nostrblue_shared_ui::register_weather_radar_controls_renderer(|props| {
             rsx! {
-                RootWeatherRadarControls {
+                crate::routes::weather::WeatherRadarControlsLazy {
                     handle: props.handle,
                     center: props.center,
                     server: props.server,
                 }
             }
         });
+        #[cfg(feature = "scripture")]
+        nostrblue_shared_ui::register_verse_card_modal_renderer(|props| {
+            rsx! {
+                crate::routes::faith_split::VerseCardModalLazy {
+                    verse_text: props.verse_text,
+                    reference: props.reference,
+                    initial_reflection: props.initial_reflection,
+                    share_url: props.share_url,
+                    is_quran: props.is_quran,
+                    on_close: props.on_close,
+                }
+            }
+        });
+        #[cfg(feature = "scripture")]
+        lifecycle::register_scripture_places_port(Arc::new(LazyScripturePlacesPort));
         nostrblue_shared_ui::register_entity_rating_summary_renderer(|props| {
             rsx! {
                 crate::components::EntityRatingSummary {
@@ -518,9 +533,6 @@ pub fn register_all() {
 
         #[cfg(feature = "ai_chat")]
         nostrblue_ai_chat::init();
-
-        #[cfg(feature = "scripture")]
-        nostrblue_faith::init();
 
         #[cfg(feature = "marketplace")]
         nostrblue_shop::init();
@@ -1326,46 +1338,34 @@ impl lifecycle::PinboardQueryPort for RootPinboardQueryPort {
     }
 }
 
-#[cfg(feature = "weather")]
-#[component]
-fn RootWeatherRadarControls(
-    handle: nostrblue_platform::map::MapHandle,
-    center: nostrblue_protocol::places::Point,
-    server: String,
-) -> Element {
-    let nav = use_navigator();
-    rsx! {
-        nostrblue_weather::components::weather_radar::RadarControls {
-            handle,
-            point: center,
-            server,
-        }
-        button {
-            class: "text-xs text-primary px-3 pb-2",
-            onclick: move |_| {
-                use nostrblue_weather::stores::location_store::*;
-                let nostrblue_protocol::places::Point { lat, lon } = center;
-                add_location(SavedLocation {
-                    id: format!("map-{lat}-{lon}"),
-                    name: format!("{lat:.3}, {lon:.3}"),
-                    lat,
-                    lon,
-                    timezone: None,
-                    country: None,
-                    admin1: None,
-                    is_current_gps: false,
-                });
-                let idx = LOCATIONS
-                    .peek()
-                    .iter()
-                    .position(|l| (l.lat - lat).abs() < 0.01 && (l.lon - lon).abs() < 0.01);
-                if let Some(idx) = idx {
-                    select_location(idx)
-                }
-                nav.push(crate::routes::Route::WeatherHome {});
-            },
-            "Forecast at map center ↗"
-        }
+#[cfg(feature = "scripture")]
+struct LazyScripturePlacesPort;
+
+#[cfg(feature = "scripture")]
+impl lifecycle::ScripturePlacesPort for LazyScripturePlacesPort {
+    fn load_chapter_places(
+        &self,
+        book: String,
+        chapter: u32,
+    ) -> lifecycle::LocalBoxFuture<'static, Result<Vec<lifecycle::ScripturePlaceSummary>, String>>
+    {
+        Box::pin(async move {
+            static LOADING_GUARD: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if LOADING_GUARD.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                return Err("Scripture places port is still initializing".to_string());
+            }
+            let loaded = crate::routes::faith_split::ensure_faith_loaded().await;
+            LOADING_GUARD.store(false, std::sync::atomic::Ordering::SeqCst);
+            if !loaded {
+                return Err("Failed to load Faith & Scripture module".to_string());
+            }
+            // `nostrblue_faith::init()` replaced this lazy port with the real implementation.
+            let Some(port) = lifecycle::scripture_places_port() else {
+                return Err("Scripture places port unavailable".to_string());
+            };
+            port.load_chapter_places(book, chapter).await
+        })
     }
 }
 

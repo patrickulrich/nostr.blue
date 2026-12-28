@@ -39,6 +39,7 @@ pub use ratings::{EntityRatingCard, EntityRatingSummary, EntityRatingsList, Rate
 pub mod badge_award_sheet;
 pub use badge_award_sheet::BadgeAwardSheet;
 pub mod badge_detail_modal;
+pub mod lazy_vertical;
 pub use nostrblue_shared_ui::components::blossom_library_picker;
 #[allow(unused_imports)]
 pub use blossom_library_picker::BlossomLibraryPicker;

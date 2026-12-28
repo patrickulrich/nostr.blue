@@ -378,30 +378,21 @@ fn App() -> Element {
         nostrblue_platform::map::register_offline_pack_resolver(
             stores::downloads::maps::resolve_pack_url,
         );
-        #[cfg(feature = "weather")]
-        {
-            stores::weather::location_store::init_from_cache();
-            stores::weather::weather_store::init_from_cache();
-            stores::weather::weather_settings::init_settings();
-        }
+        nostrblue_core::lifecycle::register_main_prefs_sync_hook(|| {
+            crate::stores::user_prefs::blob::cache_main_prefs_snapshot();
+            if crate::stores::auth_store::is_authenticated() {
+                crate::platform::spawn::spawn_forever_catch_unwind(
+                    "vertical_prefs_sync",
+                    async move {
+                        crate::stores::user_prefs::sidecar::enqueue_main_from_signals().await;
+                    },
+                );
+            }
+        });
         if !stores::user_prefs::blob::init_main_prefs_from_cache() {
             sidebar_store::init_sidebar_from_cache();
             reactions_store::init_reactions_from_cache();
             settings_store::init_settings_from_cache();
-        }
-        #[cfg(feature = "weather")]
-        {
-            nostrblue_weather::register_prefs_change_hook(|| {
-                crate::stores::user_prefs::blob::cache_main_prefs_snapshot();
-                if crate::stores::auth_store::is_authenticated() {
-                    crate::platform::spawn::spawn_forever_catch_unwind(
-                        "weather_prefs_sync",
-                        async move {
-                            crate::stores::user_prefs::sidecar::enqueue_main_from_signals().await;
-                        },
-                    );
-                }
-            });
         }
         relay::init_local_relays_from_cache();
         #[cfg(feature = "code_hosting")]

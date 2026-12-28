@@ -215,7 +215,9 @@ pub fn HighlightCard(props: HighlightCardProps) -> Element {
             } => {
                 let trans = translation
                     .clone()
-                    .unwrap_or_else(|| crate::stores::bible_store::DEFAULT_TRANSLATION.to_string());
+                    .unwrap_or_else(|| {
+                        nostrblue_core::route_paths::DEFAULT_BIBLE_TRANSLATION.to_string()
+                    });
                 let label = highlight.context.clone().unwrap_or_else(|| {
                     if let Some(v) = verses.first() {
                         format!("{book} {chapter}:{v} ({trans})")
@@ -266,9 +268,9 @@ pub fn HighlightCard(props: HighlightCardProps) -> Element {
         }) => {
             let trans = translation
                 .as_deref()
-                .unwrap_or(crate::stores::bible_store::DEFAULT_TRANSLATION);
+                .unwrap_or(nostrblue_core::route_paths::DEFAULT_BIBLE_TRANSLATION);
             (
-                Some(crate::stores::bible_store::get_nostr_blue_bible_verse_url(
+                Some(nostrblue_core::route_paths::get_nostr_blue_bible_verse_url(
                     trans,
                     book,
                     *chapter,
@@ -278,7 +280,7 @@ pub fn HighlightCard(props: HighlightCardProps) -> Element {
             )
         }
         Some(ScriptureHighlightRef::Quran { surah, ayahs, .. }) => (
-            Some(crate::stores::quran_store::get_nostr_blue_quran_faith_url(
+            Some(nostrblue_core::route_paths::get_nostr_blue_quran_faith_url(
                 *surah,
                 ayahs.first().copied(),
             )),

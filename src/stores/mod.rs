@@ -75,11 +75,11 @@ pub mod games;
 pub mod account_reset;
 pub use nostrblue_core::stores::account_roster;
 pub use nostrblue_core::stores::auth_store;
-#[cfg(feature = "scripture")]
+#[cfg(all(test, feature = "scripture"))]
 pub use nostrblue_faith::stores::bible_store;
-#[cfg(feature = "scripture")]
+#[cfg(all(test, feature = "scripture"))]
 pub use nostrblue_faith::stores::faith_store;
-#[cfg(feature = "scripture")]
+#[cfg(all(test, feature = "scripture"))]
 pub use nostrblue_faith::stores::quran_store;
 pub use nostrblue_core::stores::bookmarks;
 pub use nostrblue_events_places::stores::calendar_store;
@@ -128,8 +128,6 @@ pub use nostrblue_core::stores::subscription_manager;
 pub use nostrblue_core::stores::sub_assembler;
 pub use nostrblue_core::stores::subscription_coordinator;
 pub use nostrblue_core::stores::memory_trim;
-#[cfg(feature = "weather")]
-pub use nostrblue_weather::stores as weather;
 pub mod webbookmarks;
 pub mod workout_template_cache;
 pub use nostrblue_core::stores::payto_targets_cache;

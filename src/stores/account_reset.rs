@@ -277,8 +277,8 @@ fn reset_nip78_preference_signals() {
     crate::stores::notification_event_cache::clear_notification_event_cache();
     *crate::stores::ui::sync_store::SYNC_SERVICE_STATE.write() =
         crate::stores::ui::sync_store::SyncServiceState::default();
-    #[cfg(feature = "weather")]
-    nostrblue_weather::reset_account_state();
+    // Run in-memory resets registered lazily by loaded vertical chunks (weather, faith, ...).
+    nostrblue_core::lifecycle::run_vertical_signal_reset_hooks();
 }
 
 /// The unified preference blobs' markers: the applied and the self-published
@@ -364,12 +364,6 @@ fn reset_caches() {
     crate::stores::social::pin_boards_store::clear_cache();
     crate::stores::directory_store::clear_cache();
     crate::stores::embedding_store::clear_cache();
-    #[cfg(feature = "scripture")]
-    {
-        crate::stores::bible_store::clear_store();
-        crate::stores::quran_store::clear_store();
-        crate::stores::faith_store::clear_store();
-    }
     #[cfg(feature = "nests")]
     crate::stores::nest_room_store::reset();
 }
@@ -440,11 +434,21 @@ fn delete_per_pubkey_cache_keys(pubkey: &str) {
     crate::stores::notifications::clear_checked_at_storage(pubkey);
     #[cfg(feature = "scripture")]
     {
-        crate::stores::bible_store::delete_per_pubkey_storage(pubkey);
-        crate::stores::quran_store::delete_per_pubkey_storage(pubkey);
-        let _ = crate::platform::storage::delete(&format!(
-            "nostr_blue_faith_private_highlights_{pk_lower}"
-        ));
+        if !pk_lower.is_empty() {
+            for prefix in [
+                "nostr_blue_bible_favorite_translations",
+                "nostr_blue_bible_last_position",
+                "nostr_blue_bible_recent_positions_v1",
+                "nostr_blue_quran_favorite_editions",
+                "nostr_blue_quran_last_position",
+                "nostr_blue_quran_recent_positions_v1",
+            ] {
+                let _ = crate::platform::storage::delete(&format!("{prefix}/{pk_lower}"));
+            }
+            let _ = crate::platform::storage::delete(&format!(
+                "nostr_blue_faith_private_highlights_{pk_lower}"
+            ));
+        }
     }
     // Decrypted private NIP-78 offline mirrors (kitchen, recipe keepers, trip companion,
     // scheduled posts, DM prefs/read state, NIP-29 admin cache, NIP-OA attestation).
@@ -2448,6 +2452,7 @@ mod tests {
         }
         #[cfg(feature = "scripture")]
         {
+            crate::routes::faith_split::ensure_faith_chunk_initialized_for_test();
             *crate::stores::quran_store::QURAN_STORE_INITIALIZED.write() = true;
             *crate::stores::faith_store::PRIVATE_HIGHLIGHTS_LOADED.write() = true;
         }
@@ -2623,6 +2628,7 @@ mod tests {
         crate::components::viewers::profile_viewer::account_reset_test_hooks::seed();
         #[cfg(feature = "scripture")]
         {
+            crate::routes::faith_split::ensure_faith_chunk_initialized_for_test();
             *crate::stores::bible_store::BIBLE_STORE_INITIALIZED.write() = true;
             *crate::stores::bible_store::FAVORITE_TRANSLATIONS.write() = vec!["BSB".to_string()];
             *crate::stores::quran_store::FAVORITE_EDITIONS.write() = vec!["en.asad".to_string()];
@@ -2646,6 +2652,7 @@ mod tests {
             .last_error = Some("seed error".to_string());
         #[cfg(feature = "weather")]
         {
+            crate::routes::weather::ensure_weather_chunk_initialized_for_test();
             nostrblue_weather::stores::location_store::LOCATIONS.write().push(
                 nostrblue_weather::stores::location_store::SavedLocation {
                     id: "seed-city".to_string(),

@@ -1021,3 +1021,33 @@ pub fn workouts() -> RoutePath {
 pub fn workout_detail(note_id: &str) -> RoutePath {
     RoutePath(format!("/workouts/{}", enc(note_id)))
 }
+
+/// Default Bible translation ID shared with highlight cards and scripture links.
+pub const DEFAULT_BIBLE_TRANSLATION: &str = "BSB";
+
+/// Canonical external `/faith/bible/...` share URL with optional `?verse=N`.
+pub fn get_nostr_blue_bible_verse_url(
+    translation: &str,
+    book: &str,
+    chapter: u32,
+    verse: Option<u32>,
+) -> String {
+    let base = format!(
+        "https://nostr.blue/faith/bible/{}/{}/{}",
+        enc(translation),
+        enc(book),
+        chapter,
+    );
+    match verse {
+        Some(v) => format!("{base}?verse={v}"),
+        None => base,
+    }
+}
+
+/// Canonical external `/faith/quran/{surah}` share URL with optional `?ayah=N`.
+pub fn get_nostr_blue_quran_faith_url(surah: u32, ayah: Option<u32>) -> String {
+    match ayah {
+        Some(a) => format!("https://nostr.blue/faith/quran/{surah}?ayah={a}"),
+        None => format!("https://nostr.blue/faith/quran/{surah}"),
+    }
+}

@@ -29,12 +29,10 @@ pub type AiCredentialsField = AiProviderState;
 pub type AiCredentialsField = serde_json::Value;
 
 /// Wire-compatible weather preferences payload (non-GPS saved cities + unit
-/// settings). Full builds deserialize directly into `WeatherPrefsData`; lean
-/// builds without `feature = "weather"` retain the raw JSON so cross-device
-/// preference saves never clobber saved cities.
-#[cfg(feature = "weather")]
-pub type WeatherPrefsField = nostrblue_weather::WeatherPrefsData;
-#[cfg(not(feature = "weather"))]
+/// settings). Stored as raw JSON in `UserPrefsBlob` and bridged to
+/// `nostrblue_weather` via `nostrblue_core::lifecycle` JSON preferences
+/// adapters so `main.wasm` never statically links `nostrblue-weather` while
+/// cross-device saves still preserve weather preferences seamlessly.
 pub type WeatherPrefsField = serde_json::Value;
 
 /// Wire-compatible `/code` vertical preferences (git display name, default branch,
@@ -79,8 +77,6 @@ pub type ShopperPresetsField = serde_json::Value;
 struct PreservedDisabledFields {
     #[cfg(not(feature = "ai_chat"))]
     ai_credentials: Option<serde_json::Value>,
-    #[cfg(not(feature = "weather"))]
-    weather: Option<serde_json::Value>,
     #[cfg(not(feature = "code_hosting"))]
     code_prefs: Option<serde_json::Value>,
     #[cfg(not(feature = "mostro"))]
@@ -114,11 +110,12 @@ struct PreservedDisabledFields {
 static PRESERVED_DISABLED_FIELDS: LazyLock<Mutex<PreservedDisabledFields>> =
     LazyLock::new(|| Mutex::new(PreservedDisabledFields::default()));
 
-/// Clear carry-forward fields retained for compile-time-disabled verticals.
+/// Clear carry-forward fields retained for compile-time-disabled or deferred verticals.
 pub fn clear_preserved_disabled_fields() {
     *PRESERVED_DISABLED_FIELDS
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = PreservedDisabledFields::default();
+    nostrblue_core::lifecycle::clear_pending_vertical_prefs();
 }
 
 /// Unified user preference blob.
@@ -805,17 +802,11 @@ impl PrefsBlob for UserPrefsBlob {
 
         // Weather saved cities & unit preferences (device GPS stays local).
         if let Some(ref remote_weather) = self.weather {
-            #[cfg(feature = "weather")]
-            {
-                nostrblue_weather::apply_synced_prefs(remote_weather.clone());
-            }
-            #[cfg(not(feature = "weather"))]
-            if !matches!(source, BlobSource::Cache) {
-                PRESERVED_DISABLED_FIELDS
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .weather = Some(remote_weather.clone());
-            }
+            nostrblue_core::lifecycle::apply_vertical_prefs_json(
+                "weather",
+                remote_weather.clone(),
+                !matches!(source, BlobSource::Cache),
+            );
         }
 
         // Code vertical preferences.
@@ -1042,18 +1033,8 @@ fn snapshot_ai_state() -> AiCredentialsField {
         .unwrap_or_default()
 }
 
-#[cfg(feature = "weather")]
 fn snapshot_weather_prefs() -> Option<WeatherPrefsField> {
-    Some(nostrblue_weather::snapshot_syncable_prefs())
-}
-
-#[cfg(not(feature = "weather"))]
-fn snapshot_weather_prefs() -> Option<WeatherPrefsField> {
-    PRESERVED_DISABLED_FIELDS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .weather
-        .clone()
+    nostrblue_core::lifecycle::snapshot_vertical_prefs_json("weather")
 }
 
 #[cfg(feature = "code_hosting")]

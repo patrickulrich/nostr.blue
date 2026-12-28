@@ -19,7 +19,7 @@ pub mod attestations;
 pub mod badges;
 pub mod blossom;
 #[cfg(feature = "scripture")]
-pub use nostrblue_faith::routes as faith;
+pub mod faith_split;
 pub mod bookmarks;
 #[cfg(feature = "cashu")]
 pub use nostrblue_wallets_ui::routes::cashu_wallet;
@@ -102,7 +102,7 @@ use articles::{ArticleNew, Articles, PublicationNew, PublicationSearch, Publicat
 use attestations::Attestations;
 use badges::{BadgeNew, BadgesHome};
 #[cfg(feature = "scripture")]
-use faith::{FaithBibleChapter, FaithBibleSearch, FaithHome, FaithQuranSearch, FaithQuranSurah};
+use faith_split::{FaithBibleChapter, FaithBibleSearch, FaithHome, FaithQuranSearch, FaithQuranSurah};
 use blossom::BlossomPage;
 use bookmarks::Bookmarks;
 #[cfg(feature = "cashu")]
