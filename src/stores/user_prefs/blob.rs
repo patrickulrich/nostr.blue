@@ -68,9 +68,7 @@ pub type ShopperPresetsField = serde_json::Value;
 /// erases data authored on a full build. Cleared on logout.
 #[derive(Default)]
 struct PreservedDisabledFields {
-    #[cfg(not(feature = "mostro"))]
     p2p_terms_accepted: Option<u32>,
-    #[cfg(not(feature = "mostro"))]
     mostro_mnemonic: Option<ZeroizeString>,
     /// Scruple wallet preferences & terms preserved when `feature = "scruple"` is disabled (e.g. Play Store).
     #[cfg(not(feature = "scruple"))]
@@ -437,14 +435,15 @@ impl UserPrefsBlob {
         // Back up the Mostro mnemonic (if keys are ready) and unified BIP-39
         // funds recovery phrase + archived legacy Cashu keys so everything
         // survives a storage wipe and syncs across devices (encrypted via NIP-44).
-        #[cfg(feature = "mostro")]
-        let mostro_mnemonic = crate::stores::mostro::try_get().map(|k| k.mnemonic.clone());
-        #[cfg(not(feature = "mostro"))]
-        let mostro_mnemonic = PRESERVED_DISABLED_FIELDS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .mostro_mnemonic
-            .clone();
+        let mostro_mnemonic = nostrblue_core::lifecycle::mostro_key_sync_port()
+            .and_then(|p| p.stored_mnemonic().map(ZeroizeString::from))
+            .or_else(|| {
+                PRESERVED_DISABLED_FIELDS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .mostro_mnemonic
+                    .clone()
+            });
         let funds_schema_version = *crate::stores::onboarding::FUNDS_SCHEMA_VERSION.read();
         let app_terms_accepted = *crate::stores::onboarding::APP_TERMS_ACCEPTED.read();
 
@@ -619,12 +618,9 @@ impl PrefsBlob for UserPrefsBlob {
             }
         }
         if let Some(version) = self.p2p_terms_accepted {
-            #[cfg(feature = "mostro")]
-            {
-                *crate::stores::mostro::nip78::P2P_TERMS_ACCEPTED.write() = Some(version >= 1);
-                *crate::stores::mostro::nip78::P2P_TERMS_VERSION_ACCEPTED.write() = Some(version);
+            if let Some(port) = nostrblue_core::lifecycle::mostro_runtime_port() {
+                port.apply_p2p_terms(version);
             }
-            #[cfg(not(feature = "mostro"))]
             if !matches!(source, BlobSource::Cache) {
                 PRESERVED_DISABLED_FIELDS
                     .lock()
@@ -739,29 +735,45 @@ impl PrefsBlob for UserPrefsBlob {
         if !matches!(source, BlobSource::Cache)
             && let Some(ref remote_mnemonic) = self.mostro_mnemonic
         {
+            PRESERVED_DISABLED_FIELDS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .mostro_mnemonic = Some(remote_mnemonic.clone());
             #[cfg(feature = "mostro")]
             {
-                let local_mnemonic = crate::stores::mostro::keys::stored_mnemonic();
-                if local_mnemonic.as_deref() != Some(remote_mnemonic.as_ref()) {
-                    // Surface the replacement: 'last relay write wins' can confuse a
-                    // user who intentionally changed their Mostro identity locally
-                    // (e.g. via import_mnemonic). Log so the change is traceable.
-                    log::info!(
-                        "apply (main): replacing local Mostro mnemonic with \
-                         the value from the {:?} blob (cross-device / recovery sync)",
-                        source
-                    );
-                    if let Err(e) = crate::stores::mostro::keys::restore_mnemonic(remote_mnemonic) {
-                        log::warn!("apply (main): failed to restore Mostro mnemonic: {e}");
+                let words = remote_mnemonic.to_string();
+                let src = format!("{source:?}");
+                if let Some(port) = nostrblue_core::lifecycle::mostro_key_sync_port() {
+                    if port.stored_mnemonic().as_deref() != Some(words.as_str()) {
+                        log::info!(
+                            "apply (main): replacing local Mostro mnemonic with \
+                             the value from the {src} blob (cross-device / recovery sync)"
+                        );
+                        if let Err(e) = port.restore_mnemonic(&words) {
+                            log::warn!("apply (main): failed to restore Mostro mnemonic: {e}");
+                        }
                     }
+                } else {
+                    // Lazy cross-device recovery: load `chunk:mostro` and apply the
+                    // synced mnemonic without statically linking `mostro` into `main.wasm`.
+                    crate::platform::spawn::spawn_forever_catch_unwind(
+                        "mostro_mnemonic_lazy_restore",
+                        async move {
+                            if crate::routes::mostro_split::ensure_mostro_loaded().await
+                                && let Some(port) = nostrblue_core::lifecycle::mostro_key_sync_port()
+                                && port.stored_mnemonic().as_deref() != Some(words.as_str())
+                            {
+                                log::info!(
+                                    "apply (main): replacing local Mostro mnemonic with \
+                                     the value from the {src} blob (cross-device / recovery sync)"
+                                );
+                                if let Err(e) = port.restore_mnemonic(&words) {
+                                    log::warn!("apply (main): failed to restore Mostro mnemonic: {e}");
+                                }
+                            }
+                        },
+                    );
                 }
-            }
-            #[cfg(not(feature = "mostro"))]
-            {
-                PRESERVED_DISABLED_FIELDS
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .mostro_mnemonic = Some(remote_mnemonic.clone());
             }
         }
 
@@ -1028,21 +1040,14 @@ fn snapshot_cashu_terms() -> Option<u32> {
 }
 
 fn snapshot_p2p_terms() -> Option<u32> {
-    #[cfg(feature = "mostro")]
-    {
-        crate::stores::mostro::nip78::P2P_TERMS_VERSION_ACCEPTED
-            .read()
-            .filter(|_| {
-                *crate::stores::mostro::nip78::P2P_TERMS_ACCEPTED.read() == Some(true)
-            })
-    }
-    #[cfg(not(feature = "mostro"))]
-    {
-        PRESERVED_DISABLED_FIELDS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .p2p_terms_accepted
-    }
+    nostrblue_core::lifecycle::mostro_runtime_port()
+        .and_then(|port| port.snapshot_p2p_terms())
+        .or_else(|| {
+            PRESERVED_DISABLED_FIELDS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .p2p_terms_accepted
+        })
 }
 
 fn snapshot_scruple_terms() -> Option<u32> {

@@ -571,13 +571,7 @@ pub(super) fn SidebarNav() -> Element {
                         }
                         #[cfg(feature = "mostro")]
                         SidebarItem::Mostro => {
-                            let notif_unread =
-                                crate::stores::mostro::notification_store::unread_count_for_daemon(
-                                    None,
-                                );
-                            let chat_unread =
-                                crate::stores::mostro::chat_read_state::total_unread_count();
-                            let unread = notif_unread.saturating_add(chat_unread);
+                            let unread = *nostrblue_core::lifecycle::MOSTRO_UNREAD_TOTAL.read();
                             if let Some(route) = item.as_route(auth.pubkey.as_deref()) {
                                 rsx! {
                                     div {

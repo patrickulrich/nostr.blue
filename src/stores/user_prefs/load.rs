@@ -16,8 +16,6 @@ use crate::stores::relay::{wait_for_user_relays, USER_RELAYS_APPLIED};
 use crate::stores::ui::sidebar_store::Nip78LoadState;
 use crate::stores::user_prefs::apply::{check_and_lock, mark_applied, mark_failed, BlobSource};
 use crate::stores::user_prefs::blob::UserPrefsBlob;
-#[cfg(feature = "mostro")]
-use crate::stores::user_prefs::mostro_blob::MostroPrefsBlob;
 use crate::stores::user_prefs::PrefsBlob;
 
 /// How long the loader waits for the user's NIP-65 relays to join the pool.
@@ -176,11 +174,4 @@ pub async fn load_slot<B: PrefsBlob>() -> SlotLoad<B> {
 /// with the main signer.
 pub async fn load_user_prefs() -> SlotLoad<UserPrefsBlob> {
     load_slot::<UserPrefsBlob>().await
-}
-
-/// Load the unified Mostro preferences blob (`nostr.blue/p2p`), encrypted
-/// with the Mostro identity key (sync NIP-44 via `private_app_data`).
-#[cfg(feature = "mostro")]
-pub async fn load_mostro_prefs() -> SlotLoad<MostroPrefsBlob> {
-    load_slot::<MostroPrefsBlob>().await
 }

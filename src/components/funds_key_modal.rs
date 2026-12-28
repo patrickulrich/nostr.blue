@@ -83,13 +83,7 @@ fn FundsKeyModalInner() -> Element {
     let prefs_failed = !is_legacy_12_upgrade && matches!(prefs_state, Nip78LoadState::Failed(_));
 
     #[cfg(feature = "mostro")]
-    let has_mostro_blockers = {
-        let active = !crate::stores::mostro::active_trades().is_empty();
-        let unclaimed_bonds = crate::stores::mostro::all_trades_for_daemon()
-            .into_iter()
-            .any(|t| t.status.is_terminal() && t.needs_bond_payout && !t.bond_payout_accepted);
-        active || unclaimed_bonds
-    };
+    let has_mostro_blockers = *nostrblue_core::lifecycle::MOSTRO_HAS_BLOCKERS.read();
     #[cfg(not(feature = "mostro"))]
     let has_mostro_blockers = false;
 

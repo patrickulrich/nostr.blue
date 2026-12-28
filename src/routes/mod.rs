@@ -19,14 +19,13 @@ pub mod blossom;
 #[cfg(feature = "scripture")]
 pub mod faith_split;
 pub mod bookmarks;
-#[cfg(feature = "cashu")]
-pub use nostrblue_wallets_ui::routes::cashu_wallet;
-#[cfg(feature = "scruple")]
-pub use nostrblue_wallets_ui::routes::scruple_wallet;
-#[cfg(feature = "bch")]
-pub use nostrblue_wallets_ui::routes::bch_wallet;
-#[cfg(feature = "spark")]
-pub use nostrblue_wallets_ui::routes::spark_wallet;
+#[cfg(any(
+    feature = "cashu",
+    feature = "scruple",
+    feature = "bch",
+    feature = "spark"
+))]
+pub mod wallets_split;
 pub mod social_spaces_split;
 #[cfg(feature = "code_hosting")]
 pub mod code_split;
@@ -49,7 +48,7 @@ pub mod games;
 pub mod note_new;
 pub mod notifications;
 #[cfg(feature = "mostro")]
-pub use nostrblue_mostro_ui::routes::mostro;
+pub mod mostro_split;
 pub mod packs;
 pub mod photo_new;
 pub mod photos;
@@ -92,13 +91,13 @@ use faith_split::{FaithBibleChapter, FaithBibleSearch, FaithHome, FaithQuranSear
 use blossom::BlossomPage;
 use bookmarks::Bookmarks;
 #[cfg(feature = "cashu")]
-use cashu_wallet::CashuWallet;
+use wallets_split::CashuWallet;
 #[cfg(feature = "scruple")]
-use scruple_wallet::ScrupleWallet;
+use wallets_split::ScrupleWallet;
 #[cfg(feature = "bch")]
-use bch_wallet::BchWallet;
+use wallets_split::BchWallet;
 #[cfg(feature = "spark")]
-use spark_wallet::SparkWallet;
+use wallets_split::SparkWallet;
 use social_spaces_split::{
     ChatDetail, ChatNew, Chats, Communities, CommunityNew, CommunityPostDetail, GroupDetail,
     GroupNew, Groups, TopicCreate, TopicDiscover, TopicFeed, TopicNewPost, TopicPostDetail,
@@ -147,10 +146,10 @@ use nests::{NestCreate, NestServers, NestsHome};
 use note_new::NoteNew;
 use notifications::Notifications;
 #[cfg(feature = "mostro")]
-use mostro::{
+use mostro_split::{
     MostroAdminDisputeDetail, MostroAdminDisputes, MostroAdminSolvers, MostroCreateOrder,
     MostroHome, MostroMyTrades, MostroNodeInfo, MostroNotifications, MostroOrderDetail,
-    MostroTradeDetail,
+    MostroTradeDetail, SettingsMostro,
 };
 use packs::{PackNew, PacksHome};
 use photo_new::PhotoNew;
@@ -170,13 +169,25 @@ use relay_explorer::RelayExplorer;
 use search::Search;
 use settings::{
     Settings, SettingsAccount, SettingsAppearance, SettingsApps, SettingsBlocklist, SettingsMuted,
-    SettingsNotifications, SettingsPayments, SettingsPrivacy, SettingsRelays, SettingsSafety,
-    SettingsSystem, SettingsTrust,
+    SettingsNotifications, SettingsPrivacy, SettingsRelays, SettingsSafety, SettingsSystem,
+    SettingsTrust,
 };
+#[cfg(any(
+    feature = "cashu",
+    feature = "scruple",
+    feature = "bch",
+    feature = "spark"
+))]
+use wallets_split::SettingsPaymentsLazy as SettingsPayments;
+#[cfg(not(any(
+    feature = "cashu",
+    feature = "scruple",
+    feature = "bch",
+    feature = "spark"
+)))]
+use settings::SettingsPayments;
 #[cfg(feature = "ai_chat")]
 use settings::SettingsAi;
-#[cfg(feature = "mostro")]
-use settings::SettingsMostro;
 #[cfg(feature = "marketplace")]
 pub use shop_split::ShopBrowseQuery;
 #[cfg(feature = "marketplace")]

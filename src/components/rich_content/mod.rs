@@ -31,8 +31,6 @@ use nostr_blue_renderers::{
     NostrBlueVideoRenderer, NostrBlueVoiceRenderer, NostrBlueWikiRenderer,
 };
 
-#[cfg(feature = "cashu")]
-use crate::components::CashuTokenCard;
 use crate::components::ScrupleTokenCard;
 use crate::routes::Route;
 use crate::stores::media::{self, ImetaEntry, LightboxImage};
@@ -567,7 +565,7 @@ fn render_cashu_token(token: &str) -> Element {
     if let Some(el) = nostrblue_shared_ui::render_cashu_token_card(token.to_string()) {
         return el;
     }
-    rsx! { CashuTokenCard { token: token.to_string() } }
+    rsx! { crate::routes::wallets_split::CashuTokenCardLazy { token: token.to_string() } }
 }
 
 #[cfg(not(feature = "cashu"))]

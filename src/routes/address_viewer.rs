@@ -443,7 +443,7 @@ pub fn AddressViewer(address: String) -> Element {
         }
         #[cfg(feature = "mostro")]
         AddressState::P2POrder { naddr } => {
-            rsx! { P2POrderViewer { key: "{address}", naddr } }
+            rsx! { crate::routes::mostro_split::P2POrderViewerLazy { key: "{address}", naddr } }
         }
         AddressState::Recipe { naddr } => {
             rsx! { RecipeViewer { key: "{address}", naddr } }

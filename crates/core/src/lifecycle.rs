@@ -1871,3 +1871,85 @@ pub fn run_vertical_trim_hooks(level: crate::stores::memory_trim::TrimLevel) {
         hook(level);
     }
 }
+
+/// Whether the Mostro P2P vertical has been activated for this session (via
+/// local Mostro state, a remote mnemonic restore, or visiting a `/mostro` route).
+/// Keeps `nostrblue-mostro-ui` + `mostro-core` out of first-visit `main.wasm`.
+pub static MOSTRO_ACTIVATED: GlobalSignal<bool> = Signal::global(|| false);
+
+/// Total Mostro unread count (notifications + trade chats) mirrored by the
+/// Mostro split chunk so the sidebar and notifications header stay reactive
+/// without statically linking `nostrblue-mostro-ui`.
+pub static MOSTRO_UNREAD_TOTAL: GlobalSignal<usize> = Signal::global(|| 0);
+
+/// Whether Mostro currently has active trades or unclaimed bonds blocking
+/// Funding Key rotation, mirrored by the Mostro split chunk.
+pub static MOSTRO_HAS_BLOCKERS: GlobalSignal<bool> = Signal::global(|| false);
+
+/// Optional dismiss-topmost-overlay hook registered by `chunk:mostro`.
+pub type BoolUnitHook = fn() -> bool;
+
+static MOSTRO_OVERLAY_DISMISS_HOOK: LazyLock<Mutex<Option<BoolUnitHook>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+pub fn register_mostro_overlay_dismiss_hook(hook: BoolUnitHook) {
+    *MOSTRO_OVERLAY_DISMISS_HOOK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(hook);
+}
+
+pub fn dismiss_topmost_mostro_overlay() -> bool {
+    let hook = *MOSTRO_OVERLAY_DISMISS_HOOK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    hook.is_some_and(|f| f())
+}
+
+/// Runtime lifecycle bridge registered lazily by `chunk:mostro` so `main.wasm`
+/// can coordinate Mostro NIP-78 prefs, session teardown, vault unlock, and
+/// terms acceptance without statically linking `nostrblue-mostro-ui` or
+/// `mostro-core`.
+pub trait MostroRuntimePort: Send + Sync {
+    fn unregister_monitors(&self) -> LocalBoxFuture<'static, ()>;
+    fn on_vault_unlock(&self);
+    fn on_login_post_lists(&self, generation: u64) -> LocalBoxFuture<'static, ()>;
+    fn accept_p2p_terms(&self) -> LocalBoxFuture<'static, Result<(), String>>;
+    fn load_and_migrate_prefs(&self) -> LocalBoxFuture<'static, ()>;
+    fn start_prefs_subscription(&self) -> LocalBoxFuture<'static, ()>;
+    fn stop_prefs_subscription(&self) -> LocalBoxFuture<'static, ()>;
+    fn flush_prefs(&self) -> LocalBoxFuture<'static, ()>;
+    fn reset_prefs_in_flight(&self);
+    fn discard_prefs_pending(&self);
+    fn enqueue_prefs(&self) -> LocalBoxFuture<'static, ()>;
+    fn publish_prefs_now(&self) -> LocalBoxFuture<'static, Result<(), String>>;
+    fn legacy_load_failed(&self) -> bool;
+    fn retry_failed_legacy_loads(&self) -> LocalBoxFuture<'static, ()>;
+    fn clear_memory(&self);
+    fn reset_state_for_account(&self, pubkey: Option<&str>);
+    fn apply_p2p_terms(&self, version: u32);
+    fn snapshot_p2p_terms(&self) -> Option<u32>;
+}
+
+static MOSTRO_RUNTIME_PORT: LazyLock<Mutex<Option<Arc<dyn MostroRuntimePort>>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+pub fn register_mostro_runtime_port(port: Arc<dyn MostroRuntimePort>) {
+    *MOSTRO_RUNTIME_PORT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(port);
+}
+
+pub fn mostro_runtime_port() -> Option<Arc<dyn MostroRuntimePort>> {
+    MOSTRO_RUNTIME_PORT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// Activate the Mostro vertical for the current session (safe to call outside a
+/// Dioxus runtime in unit tests).
+pub fn activate_mostro() {
+    if dioxus_core::Runtime::try_current().is_some() && !*MOSTRO_ACTIVATED.peek() {
+        *MOSTRO_ACTIVATED.write() = true;
+    }
+}

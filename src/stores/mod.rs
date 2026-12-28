@@ -89,7 +89,7 @@ pub use nostrblue_events_places::stores::calendar_store;
 pub mod close_friends_store;
 #[cfg(feature = "cashu")]
 pub use nostrblue_wallets_ui::stores::cashu;
-#[cfg(feature = "cashu")]
+#[cfg(all(feature = "cashu", any(test, not(target_arch = "wasm32"))))]
 pub use nostrblue_wallets_ui::stores::cashu_cdk_bridge;
 #[cfg(feature = "scruple")]
 pub use nostrblue_wallets_ui::stores::scruple;

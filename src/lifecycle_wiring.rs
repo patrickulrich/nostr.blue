@@ -537,16 +537,55 @@ pub fn register_all() {
 
         lifecycle::register_group_query_port(Arc::new(LazyGroupQueryPort));
 
-        #[cfg(any(
-            feature = "cashu",
-            feature = "scruple",
-            feature = "bch",
-            feature = "spark"
-        ))]
-        nostrblue_wallets_ui::init();
+        #[cfg(any(feature = "cashu", feature = "bch", feature = "spark"))]
+        lifecycle::register_app_terms_accepted_hook(|pk| {
+            if let Some(pk_str) = pk {
+                #[cfg(feature = "cashu")]
+                let _ = crate::platform::storage::set(
+                    &format!("cashu_terms_accepted/{pk_str}"),
+                    &true,
+                );
+                #[cfg(feature = "bch")]
+                let _ =
+                    crate::platform::storage::set(&format!("bch_terms_accepted/{pk_str}"), &true);
+                #[cfg(feature = "spark")]
+                let _ =
+                    crate::platform::storage::set(&format!("spark_terms_accepted/{pk_str}"), &true);
+            }
+        });
 
-        #[cfg(feature = "mostro")]
-        nostrblue_mostro_ui::init();
+        #[cfg(feature = "cashu")]
+        {
+            lifecycle::register_cashu_ecash_port(Arc::new(LazyCashuEcashPort));
+            lifecycle::register_cashu_reclaim_hook(lazy_cashu_reclaim_proof);
+            lifecycle::register_cashu_blossom_pay_hook(lazy_cashu_blossom_pay);
+            nostrblue_shared_ui::register_cashu_send_lightning_modal_renderer(|props| {
+                rsx! {
+                    crate::routes::wallets_split::CashuSendLightningModalLazy {
+                        initial_invoice: props.initial_invoice,
+                        on_close: props.on_close,
+                    }
+                }
+            });
+            nostrblue_shared_ui::register_cashu_token_renderer(|token| {
+                rsx! {
+                    crate::routes::wallets_split::CashuTokenCardLazy { token }
+                }
+            });
+        }
+
+        #[cfg(feature = "scruple")]
+        nostrblue_shared_ui::register_scruplepay_checkout_modal_renderer(|props| {
+            rsx! {
+                crate::routes::wallets_split::ScruplePayCheckoutModalLazy {
+                    open: props.open,
+                    origin: props.origin,
+                    invoice_id: props.invoice_id,
+                    on_close: props.on_close,
+                    on_settled: props.on_settled,
+                }
+            }
+        });
 
         #[cfg(feature = "chess")]
         lifecycle::register_chess_relays_provider(
@@ -592,7 +631,9 @@ fn pre_clear_auth() -> lifecycle::LocalBoxFuture<'static, ()> {
         #[cfg(feature = "spark")]
         crate::stores::spark::disconnect_wallet().await;
         #[cfg(feature = "mostro")]
-        crate::stores::mostro::client::unregister_monitors().await;
+        if let Some(port) = lifecycle::mostro_runtime_port() {
+            port.unregister_monitors().await;
+        }
     })
 }
 
@@ -725,26 +766,12 @@ fn login_post_lists(generation: u64) -> lifecycle::LocalBoxFuture<'static, ()> {
         }
         #[cfg(feature = "mostro")]
         {
-            crate::stores::mostro::client::start_background_trade_monitor().await;
-            if !crate::stores::auth_store::session_current(generation) {
-                return;
-            }
-            crate::platform::spawn::spawn_forever_catch_unwind(
-                "mostro_cleanup_loops",
-                async move {
-                    crate::stores::mostro::cleanup::run_all_cleanup_loops().await;
-                },
-            );
-            crate::stores::mostro::notification_store::init_from_cache();
-            crate::stores::mostro::chat_read_state::hydrate_unread_counts();
-            crate::platform::spawn::spawn_forever_catch_unwind(
-                "mostro_notifications_refresh",
-                async move {
-                    let _ = crate::stores::mostro::notification_store::refresh_from_relays().await;
-                },
-            );
-            if !crate::stores::auth_store::session_current(generation) {
-                return;
+            crate::routes::mostro_split::maybe_activate_mostro_from_local_state();
+            if let Some(port) = lifecycle::mostro_runtime_port() {
+                port.on_login_post_lists(generation).await;
+                if !crate::stores::auth_store::session_current(generation) {
+                    return;
+                }
             }
         }
         crate::stores::user_prefs::sidecar::stop_subscriptions().await;
@@ -757,7 +784,7 @@ fn login_post_lists(generation: u64) -> lifecycle::LocalBoxFuture<'static, ()> {
 
 fn account_purge_sync(pk: &str) {
     #[cfg(feature = "mostro")]
-    crate::stores::mostro::keys::purge_account_storage(pk);
+    crate::routes::mostro_split::purge_account_storage_lightweight(pk);
     crate::stores::onboarding::purge_account_funds_storage(pk);
 }
 
@@ -777,24 +804,8 @@ fn account_purge_async(pk: String) -> lifecycle::SendBoxFuture<'static, ()> {
 fn memory_trim(level: TrimLevel) {
     crate::stores::ui::search_results_cache::invalidate_all();
     lifecycle::run_vertical_trim_hooks(level);
-    match level {
-        TrimLevel::Moderate => {
-            #[cfg(feature = "cashu")]
-            crate::stores::cashu::nutzap_signals::trim_nutzap_info_cache(500);
-            #[cfg(feature = "scruple")]
-            crate::stores::scruple::trim_tip_config_cache(500);
-            #[cfg(feature = "bch")]
-            crate::stores::bch::trim_address_cache(500);
-        }
-        TrimLevel::Critical => {
-            crate::services::aggregation::clear_interaction_counts_cache();
-            #[cfg(feature = "cashu")]
-            crate::stores::cashu::nutzap_signals::trim_nutzap_info_cache(0);
-            #[cfg(feature = "scruple")]
-            crate::stores::scruple::trim_tip_config_cache(0);
-            #[cfg(feature = "bch")]
-            crate::stores::bch::trim_address_cache(0);
-        }
+    if matches!(level, TrimLevel::Critical) {
+        crate::services::aggregation::clear_interaction_counts_cache();
     }
 }
 
@@ -820,6 +831,79 @@ fn proxy_change() -> lifecycle::LocalBoxFuture<'static, ()> {
         if crate::platform::http::is_full_proxy_active() {
             crate::services::nests_audio::reconnect::disconnect_all_for_proxy().await;
         }
+    })
+}
+
+#[cfg(feature = "cashu")]
+struct LazyCashuEcashPort;
+
+#[cfg(feature = "cashu")]
+impl lifecycle::CashuEcashPort for LazyCashuEcashPort {
+    fn get_mints_with_balances(&self) -> Vec<(String, u64)> {
+        Vec::new()
+    }
+
+    fn send_tokens(
+        &self,
+        mint: String,
+        amount: u64,
+    ) -> lifecycle::LocalBoxFuture<'static, Result<String, String>> {
+        Box::pin(async move {
+            if !crate::routes::wallets_split::is_wallets_chunk_initialized()
+                && crate::routes::wallets_split::ensure_wallets_loaded().await
+                && crate::routes::wallets_split::is_wallets_chunk_initialized()
+                && let Some(port) = lifecycle::cashu_ecash_port()
+            {
+                return port.send_tokens(mint, amount).await;
+            }
+            Err("Cashu wallet module failed to load".to_string())
+        })
+    }
+
+    fn receive_tokens(
+        &self,
+        token: String,
+    ) -> lifecycle::LocalBoxFuture<'static, Result<u64, String>> {
+        Box::pin(async move {
+            if !crate::routes::wallets_split::is_wallets_chunk_initialized()
+                && crate::routes::wallets_split::ensure_wallets_loaded().await
+                && crate::routes::wallets_split::is_wallets_chunk_initialized()
+                && let Some(port) = lifecycle::cashu_ecash_port()
+            {
+                return port.receive_tokens(token).await;
+            }
+            Err("Cashu wallet module failed to load".to_string())
+        })
+    }
+}
+
+#[cfg(feature = "cashu")]
+fn lazy_cashu_reclaim_proof(
+    proof: nostr_blossom::client::BlossomPaymentProof,
+) -> lifecycle::LocalBoxFuture<'static, ()> {
+    Box::pin(async move {
+        if !crate::routes::wallets_split::is_wallets_chunk_initialized()
+            && crate::routes::wallets_split::ensure_wallets_loaded().await
+            && crate::routes::wallets_split::is_wallets_chunk_initialized()
+        {
+            lifecycle::reclaim_cashu_proof(proof).await;
+        }
+    })
+}
+
+#[cfg(feature = "cashu")]
+fn lazy_cashu_blossom_pay(
+    mints: Vec<String>,
+    amount: u64,
+) -> lifecycle::LocalBoxFuture<'static, Result<nostr_blossom::client::BlossomPaymentProof, String>> {
+    Box::pin(async move {
+        if !crate::routes::wallets_split::is_wallets_chunk_initialized()
+            && crate::routes::wallets_split::ensure_wallets_loaded().await
+            && crate::routes::wallets_split::is_wallets_chunk_initialized()
+        {
+            return lifecycle::pay_blossom_cashu(mints, amount).await;
+        }
+        Err("Cashu wallet module failed to load".to_string())
     })
 }
 

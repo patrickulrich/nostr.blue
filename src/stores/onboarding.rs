@@ -66,7 +66,7 @@ pub async fn discover_returning_user_state() -> OnboardingDiscovery {
     #[cfg(feature = "mostro")]
     {
         result.has_legacy_mostro_mnemonic =
-            crate::stores::mostro::keys::has_dedicated_mostro_mnemonic();
+            crate::routes::mostro_split::has_dedicated_mostro_mnemonic_lightweight();
     }
 
     // Check kind 0 / 10002 / 10050 / 10063 already hydrated by bootstrap.

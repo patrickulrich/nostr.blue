@@ -32,7 +32,7 @@ use crate::stores::relay::wait_for_user_relays;
 use crate::stores::ui::sidebar_store::Nip78LoadState;
 use crate::stores::user_prefs::apply::{check_and_lock, mark_applied, BlobSource};
 use crate::stores::user_prefs::blob::UserPrefsBlob;
-#[cfg(feature = "mostro")]
+#[cfg(all(test, feature = "mostro"))]
 use crate::stores::user_prefs::mostro_blob::MostroPrefsBlob;
 use crate::stores::user_prefs::save;
 use crate::stores::user_prefs::PrefsBlob;
@@ -79,7 +79,7 @@ pub fn version_watcher_allowed(
 /// Wait briefly for a slot's initial NIP-78 load to leave `Pending`/`Loading`
 /// so edits made right after login merge onto the remote blob instead of
 /// clobbering it. Returns `true` when settled to `Loaded` or `LoadedDefaults`.
-async fn wait_for_slot_settled<B: PrefsBlob>(session_gen: u64, max_wait: Duration) -> bool {
+pub(crate) async fn wait_for_slot_settled<B: PrefsBlob>(session_gen: u64, max_wait: Duration) -> bool {
     let deadline = crate::platform::timestamp::now_millis()
         .saturating_add(max_wait.as_millis().min(u64::MAX as u128) as u64);
     loop {
@@ -131,7 +131,9 @@ pub async fn enqueue_main_from_signals() {
 /// Enqueue a Mostro blob save (`nostr.blue/p2p`) from current GlobalSignals.
 #[cfg(feature = "mostro")]
 pub async fn enqueue_mostro_from_signals() {
-    enqueue_from_signals::<MostroPrefsBlob>().await
+    if let Some(port) = nostrblue_core::lifecycle::mostro_runtime_port() {
+        port.enqueue_prefs().await;
+    }
 }
 
 /// Publish the main blob (`nostr.blue/prefs`) now, snapshotted fail-closed from
@@ -152,15 +154,10 @@ pub async fn publish_main_now() -> Result<(), String> {
 /// [`publish_main_now`] for the Mostro blob (`nostr.blue/p2p`).
 #[cfg(feature = "mostro")]
 pub async fn publish_mostro_now() -> Result<(), String> {
-    let session_gen = crate::stores::auth_store::session_generation();
-    if !wait_for_slot_settled::<MostroPrefsBlob>(session_gen, Duration::from_secs(10)).await {
-        return Err(format!(
-            "Refusing to publish mostro prefs before initial NIP-78 load settles (state: {:?})",
-            super::MOSTRO_PREFS_LOAD_STATE.peek()
-        ));
-    }
-    let blob = MostroPrefsBlob::try_snapshot()?;
-    save::publish_now(blob).await
+    let Some(port) = nostrblue_core::lifecycle::mostro_runtime_port() else {
+        return Err("Mostro module is not active".to_string());
+    };
+    port.publish_prefs_now().await
 }
 
 /// Debounce + publish drain loop for one blob.
@@ -308,19 +305,21 @@ pub async fn flush_all() {
 /// bound to the previous session's client.
 pub async fn start_subscriptions() {
     start_slot_subscription::<UserPrefsBlob>().await;
-    #[cfg(feature = "mostro")]
-    start_slot_subscription::<MostroPrefsBlob>().await;
+    if let Some(port) = nostrblue_core::lifecycle::mostro_runtime_port() {
+        port.start_prefs_subscription().await;
+    }
 }
 
 /// Stop both persistent subscriptions. Call from `logout()` and before a
 /// re-login's [`start_subscriptions`]. Idempotent.
 pub async fn stop_subscriptions() {
     stop_slot_subscription::<UserPrefsBlob>().await;
-    #[cfg(feature = "mostro")]
-    stop_slot_subscription::<MostroPrefsBlob>().await;
+    if let Some(port) = nostrblue_core::lifecycle::mostro_runtime_port() {
+        port.stop_prefs_subscription().await;
+    }
 }
 
-async fn start_slot_subscription<B: PrefsBlob>() {
+pub(crate) async fn start_slot_subscription<B: PrefsBlob>() {
     if !crate::stores::auth_store::is_authenticated() {
         return;
     }
@@ -457,7 +456,7 @@ fn apply_live_event<B: PrefsBlob>(
     });
 }
 
-async fn stop_slot_subscription<B: PrefsBlob>() {
+pub(crate) async fn stop_slot_subscription<B: PrefsBlob>() {
     // End the Write borrow before the await (edition-2021 if-let scrutinee
     // temporaries live to the end of the statement — a guard held across
     // `shutdown().await` panics if the restart path writes the slot here).

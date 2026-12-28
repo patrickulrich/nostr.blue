@@ -192,6 +192,27 @@ pub struct ZapModalProps {
 }
 #[component]
 pub fn ZapModal(props: ZapModalProps) -> Element {
+    #[cfg(any(
+        feature = "cashu",
+        feature = "scruple",
+        feature = "bch",
+        feature = "spark"
+    ))]
+    {
+        rsx! { crate::routes::wallets_split::ZapModalLazy { inner: props } }
+    }
+    #[cfg(not(any(
+        feature = "cashu",
+        feature = "scruple",
+        feature = "bch",
+        feature = "spark"
+    )))]
+    {
+        ZapModalInner(props)
+    }
+}
+
+pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
     let open = use_signal(|| true);
     let initial_amount = clamp_zap_amount(
         props.initial_amount.unwrap_or(21),

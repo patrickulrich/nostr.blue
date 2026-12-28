@@ -143,7 +143,7 @@ pub fn close_topmost_mobile_overlay() -> bool {
     }
 
     #[cfg(feature = "mostro")]
-    if crate::stores::mostro::dismiss_topmost_mostro_overlay() {
+    if nostrblue_core::lifecycle::dismiss_topmost_mostro_overlay() {
         return true;
     }
 

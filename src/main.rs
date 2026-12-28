@@ -4,8 +4,6 @@ use stores::{
     auth_store, nostr_client, nwc_store, reactions_store, relay,
     settings_store, sidebar_store, theme_store,
 };
-#[cfg(feature = "mostro")]
-use stores::mostro;
 
 mod components;
 pub use nostrblue_core::error;
@@ -263,8 +261,10 @@ fn spawn_unified_prefs_load_retry() {
             #[cfg(feature = "mostro")]
             if !retried_mostro && MOSTRO_PREFS_LOAD_STATE.peek().is_failed() {
                 retried_mostro = true;
-                log::info!("Retrying failed unified prefs load (nostr.blue/p2p, once)");
-                let _ = crate::stores::user_prefs::load::load_mostro_prefs().await;
+                if let Some(port) = nostrblue_core::lifecycle::mostro_runtime_port() {
+                    log::info!("Retrying failed unified prefs load (nostr.blue/p2p, once)");
+                    port.load_and_migrate_prefs().await;
+                }
             }
             let main_done = retried_main
                 || !matches!(
@@ -273,6 +273,7 @@ fn spawn_unified_prefs_load_retry() {
                 );
             #[cfg(feature = "mostro")]
             let mostro_done = retried_mostro
+                || !*nostrblue_core::lifecycle::MOSTRO_ACTIVATED.peek()
                 || !matches!(
                     &*MOSTRO_PREFS_LOAD_STATE.peek(),
                     Nip78LoadState::Pending | Nip78LoadState::Loading
@@ -387,13 +388,6 @@ fn App() -> Element {
             settings_store::init_settings_from_cache();
         }
         relay::init_local_relays_from_cache();
-        #[cfg(feature = "mostro")]
-        {
-            mostro::init_node_config_from_cache();
-            mostro::init_trades_from_cache();
-            mostro::init_restore_from_cache();
-            stores::ui::p2p_settings::init_from_cache();
-        }
         // Initialize app-wide display locale (saved preference or system/browser auto-detect).
         stores::ui::i18n::init_locale();
         spawn(async move {
@@ -407,12 +401,12 @@ fn App() -> Element {
                 components::web_vault_modal::mark_boot_restore_deferred();
             }
             components::web_vault_modal::refresh_web_vault_signals();
-            // Hydrate Mostro keys only after WebCrypto vault init (and only when
-            // unlocked; if locked, `WebVaultUnlockModal` calls `mostro::init()`
-            // after unlock).
+            // Activate the lazy Mostro split chunk on boot only when the user
+            // has local Mostro keys/trades/config or a `/mostro` deep-link
+            // (and only after WebCrypto vault init if unlocked).
             if !vault_locked {
                 #[cfg(feature = "mostro")]
-                mostro::init();
+                routes::mostro_split::maybe_activate_mostro_from_local_state();
             }
             match nostr_client::initialize_client().await {
                 Ok(_) => {
@@ -506,19 +500,5 @@ fn App() -> Element {
         components::nip46_overlay::Nip46Overlay {}
         components::MediaLightbox {}
         components::GlobalToastDrainer {}
-        if cfg!(feature = "mostro") {
-            {
-                #[cfg(feature = "mostro")]
-                {
-                    rsx! {
-                        components::mostro::MostroBackgroundUpkeep {}
-                    }
-                }
-                #[cfg(not(feature = "mostro"))]
-                {
-                    rsx! {}
-                }
-            }
-        }
     }
 }

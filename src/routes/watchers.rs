@@ -98,62 +98,6 @@ pub(super) fn LayoutBackgroundWatchers() -> Element {
         }
     });
 
-    // Global Mostro session subscription across all routes.
-    #[cfg(feature = "mostro")]
-    crate::hooks::use_mostro_session::use_mostro_session();
-
-    // Persist Mostro creation ledger to the unified NIP-78 p2p blob.
-    #[cfg(feature = "mostro")]
-    {
-        let ledger_version =
-            *crate::stores::mostro::creation_ledger::CREATION_LEDGER_VERSION.read();
-        use_effect(use_reactive(
-            &ledger_version,
-            move |version| {
-                spawn(async move {
-                    let state = crate::stores::user_prefs::MOSTRO_PREFS_LOAD_STATE
-                        .read()
-                        .clone();
-                    if !crate::stores::user_prefs::sidecar::version_watcher_allowed(
-                        version,
-                        crate::stores::auth_store::is_authenticated(),
-                        &state,
-                        "creation ledger → p2p blob",
-                    ) {
-                        return;
-                    }
-                    let _ =
-                        crate::stores::user_prefs::sidecar::enqueue_mostro_from_signals().await;
-                });
-            },
-        ));
-    }
-
-    // Back up Mostro mnemonic to the main NIP-78 encrypted blob when keys change.
-    #[cfg(feature = "mostro")]
-    {
-        let keys_version = *crate::stores::mostro::keys::MOSTRO_KEYS_VERSION.read();
-        use_effect(use_reactive(
-            &keys_version,
-            move |version| {
-                spawn(async move {
-                    let state =
-                        crate::stores::user_prefs::USER_PREFS_STATE.read().clone();
-                    if !crate::stores::user_prefs::sidecar::version_watcher_allowed(
-                        version,
-                        crate::stores::auth_store::is_authenticated(),
-                        &state,
-                        "Mostro keys → main blob",
-                    ) {
-                        return;
-                    }
-                    let _ =
-                        crate::stores::user_prefs::sidecar::enqueue_main_from_signals().await;
-                });
-            },
-        ));
-    }
-
     // Navigate when the user taps an Android local notification (cold start or onNewIntent).
     #[cfg(feature = "mobile_platform")]
     {
@@ -182,71 +126,6 @@ pub(super) fn LayoutBackgroundWatchers() -> Element {
             crate::platform::timer::sleep(std::time::Duration::from_secs(30)).await;
             if *crate::stores::ui::online_status::ONLINE_STATUS.peek() {
                 crate::stores::content::scheduled_posts::publish_due_scheduled_posts().await;
-            }
-        }
-    });
-
-    #[cfg(feature = "mostro")]
-    let _mostro_restore = use_future(move || async move {
-        use crate::stores::mostro::restore::RestoreStage;
-        let mut failed_attempts = 0u32;
-        // Stay alive for the lifetime of the app shell (never `break` on Done)
-        // so logout/login, account switches, daemon switches, and mnemonic
-        // imports automatically re-trigger session restore when stage resets
-        // back to `Idle`.
-        loop {
-            crate::platform::timer::sleep(std::time::Duration::from_secs(3)).await;
-            if !*crate::stores::nostr_client::CLIENT_INITIALIZED.peek() {
-                continue;
-            }
-            if crate::stores::mostro::try_get().is_none() {
-                continue;
-            }
-            if crate::stores::mostro::try_get_node_config().is_none() {
-                continue;
-            }
-            let stage = crate::stores::mostro::restore::RESTORE_STATE.peek().stage;
-            match stage {
-                RestoreStage::Done => {
-                    failed_attempts = 0;
-                    crate::platform::timer::sleep(std::time::Duration::from_secs(5)).await;
-                }
-                RestoreStage::Idle => {
-                    let relays_ready = crate::stores::relay::wait_for_user_relays(
-                        std::time::Duration::from_secs(10),
-                        "mostro_restore",
-                    )
-                    .await;
-                    if !relays_ready {
-                        continue;
-                    }
-                    if let Err(e) = crate::stores::mostro::request_restore().await {
-                        log::warn!("Mostro restore failed: {e}");
-                        let _ = crate::stores::mostro::restore::request_last_trade_index().await;
-                    }
-                }
-                RestoreStage::Failed => {
-                    failed_attempts = failed_attempts.saturating_add(1);
-                    let backoff_secs = std::cmp::min(
-                        15u64.saturating_mul(2u64.saturating_pow(
-                            failed_attempts.saturating_sub(1).min(5),
-                        )),
-                        300,
-                    );
-                    log::warn!(
-                        "Mostro restore Failed (attempt {}); auto-retrying in {backoff_secs}s",
-                        failed_attempts
-                    );
-                    crate::platform::timer::sleep(std::time::Duration::from_secs(backoff_secs))
-                        .await;
-                    {
-                        let mut s = crate::stores::mostro::restore::RESTORE_STATE.write();
-                        s.stage = RestoreStage::Idle;
-                        s.last_error = None;
-                        s.started_at = 0;
-                    }
-                }
-                _ => {}
             }
         }
     });

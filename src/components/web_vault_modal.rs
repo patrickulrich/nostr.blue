@@ -108,7 +108,11 @@ fn WebVaultUnlockModalInner() -> Element {
                         "web_vault_post_unlock_restore",
                         async move {
                             #[cfg(feature = "mostro")]
-                            crate::stores::mostro::init();
+                            if let Some(port) = nostrblue_core::lifecycle::mostro_runtime_port() {
+                                port.on_vault_unlock();
+                            } else {
+                                crate::routes::mostro_split::maybe_activate_mostro_from_local_state();
+                            }
                             if BOOT_RESTORE_DEFERRED.swap(false, Ordering::SeqCst) {
                                 wait_for_client_initialized().await;
                                 auth_store::restore_session_async().await;
@@ -434,7 +438,9 @@ pub fn WebVaultSettingsCard() -> Element {
             #[cfg(feature = "spark")]
             crate::stores::spark::disconnect_wallet().await;
             #[cfg(feature = "mostro")]
-            crate::stores::mostro::client::unregister_monitors().await;
+            if let Some(port) = nostrblue_core::lifecycle::mostro_runtime_port() {
+                port.unregister_monitors().await;
+            }
             auth_store::clear_auth();
             crate::stores::account_reset::reset_in_memory_account_state();
             crate::stores::signer::clear_signer();

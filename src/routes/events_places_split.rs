@@ -7,6 +7,7 @@
 use std::sync::Once;
 
 use dioxus::prelude::*;
+#[cfg(feature = "places")]
 use nostr::event::Event as NostrEvent;
 use nostrblue_core::lifecycle;
 use nostrblue_core::stores::memory_trim::TrimLevel;

@@ -394,8 +394,12 @@ pub fn Layout() -> Element {
                         {
                             #[cfg(feature = "mostro")]
                             {
-                                rsx! {
-                                    crate::components::mostro::MostroUrgentTradeBanner {}
+                                if *nostrblue_core::lifecycle::MOSTRO_ACTIVATED.read() {
+                                    rsx! {
+                                        crate::routes::mostro_split::MostroUrgentTradeBannerLazy {}
+                                    }
+                                } else {
+                                    rsx! {}
                                 }
                             }
                             #[cfg(not(feature = "mostro"))]
@@ -548,8 +552,12 @@ pub fn Layout() -> Element {
                 {
                     #[cfg(feature = "mostro")]
                     {
-                        rsx! {
-                            crate::components::mostro_deeplink_handler::MostroDeepLinkHandler {}
+                        if *nostrblue_core::lifecycle::MOSTRO_ACTIVATED.read() {
+                            rsx! {
+                                crate::routes::mostro_split::MostroShellRuntimeLazy {}
+                            }
+                        } else {
+                            rsx! {}
                         }
                     }
                     #[cfg(not(feature = "mostro"))]

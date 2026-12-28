@@ -12,8 +12,6 @@ use crate::components::icons::AlertTriangleIcon;
 #[cfg(feature = "mostro")]
 use crate::components::icons::UsersIcon;
 use crate::components::modal::{DialogDescription, DialogTitle, Modal};
-#[cfg(feature = "mostro")]
-use crate::stores::mostro::nip78;
 use dioxus::prelude::*;
 
 /// One run of text within a paragraph of the terms, and how it is drawn.
@@ -100,7 +98,15 @@ impl Terms {
             #[cfg(feature = "spark")]
             Self::SparkWallet => crate::stores::spark::accept_terms().await,
             #[cfg(feature = "mostro")]
-            Self::MostroTrading => nip78::accept_p2p_terms().await,
+            Self::MostroTrading => {
+                if crate::routes::mostro_split::ensure_mostro_loaded().await
+                    && let Some(port) = nostrblue_core::lifecycle::mostro_runtime_port()
+                {
+                    port.accept_p2p_terms().await
+                } else {
+                    Err("Mostro trading module failed to load".to_string())
+                }
+            }
         }
     }
 

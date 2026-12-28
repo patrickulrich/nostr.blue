@@ -11,8 +11,6 @@ pub use nostrblue_audio::components::viewers::music_track_viewer;
 #[cfg(feature = "nests")]
 pub mod nest_viewer;
 pub mod note_viewer;
-#[cfg(feature = "mostro")]
-pub use nostrblue_mostro_ui::components::viewers::p2p_order_viewer;
 pub mod pack_viewer;
 pub mod photo_viewer;
 pub mod pinboard_viewer;
@@ -37,8 +35,6 @@ pub use highlight_viewer::HighlightViewer;
 #[cfg(feature = "nests")]
 pub use nest_viewer::NestViewer;
 pub use note_viewer::NoteViewer;
-#[cfg(feature = "mostro")]
-pub use p2p_order_viewer::P2POrderViewer;
 pub use pack_viewer::PackViewer;
 pub use photo_viewer::PhotoViewer;
 pub use pinboard_viewer::PinboardViewer;

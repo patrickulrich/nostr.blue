@@ -5,8 +5,6 @@
 //! converge here into one typed [`UserNotice`] rendering pipeline.
 
 use crate::stores::ui::notices::{self, NoticeLevel, UserNotice};
-#[cfg(feature = "mostro")]
-use crate::stores::mostro;
 use crate::stores::publish_queue;
 use dioxus::prelude::*;
 use nostrblue_ui::toast::{consume_toast, ToastOptions, Toasts};
@@ -117,17 +115,6 @@ pub fn GlobalToastDrainer() -> Element {
         let toast = consume_toast();
         for notice in notices::drain_notices() {
             render_user_notice(&toast, notice);
-        }
-    });
-
-    #[cfg(feature = "mostro")]
-    use_effect(move || {
-        if mostro::MOSTRO_BACKGROUND_TOASTS.read().is_empty() {
-            return;
-        }
-        let toast = consume_toast();
-        for (title, body) in mostro::drain_background_toasts() {
-            render_user_notice(&toast, UserNotice::TradeAlert { title, body });
         }
     });
 

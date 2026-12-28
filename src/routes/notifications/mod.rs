@@ -1107,11 +1107,7 @@ pub fn Notifications() -> Element {
         && *perm_state.read() == NotificationPermissionState::Default;
 
     #[cfg(feature = "mostro")]
-    let mostro_unread: usize = {
-        let n = crate::stores::mostro::notification_store::unread_count_for_daemon(None);
-        let c = crate::stores::mostro::chat_read_state::total_unread_count();
-        n.saturating_add(c)
-    };
+    let mostro_unread: usize = *nostrblue_core::lifecycle::MOSTRO_UNREAD_TOTAL.read();
 
     let notif_list_id = use_hook(|| format!("nb-notif-list-{}", uuid::Uuid::new_v4()));
     let notif_window = crate::hooks::use_windowed_list_scoped(

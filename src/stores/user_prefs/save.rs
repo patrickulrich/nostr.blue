@@ -24,8 +24,6 @@ use dioxus::prelude::ReadableExt;
 use std::sync::{Mutex, MutexGuard};
 
 use crate::stores::user_prefs::blob::UserPrefsBlob;
-#[cfg(feature = "mostro")]
-use crate::stores::user_prefs::mostro_blob::MostroPrefsBlob;
 use crate::stores::user_prefs::PrefsBlob;
 
 // ─── Debounce state ─────────────────────────────────────────────────────
@@ -183,14 +181,14 @@ fn pop_latest<T: 'static>(queue: Queue<T>) -> Option<T> {
 }
 
 /// Force the queue back to idle (logout path). The pending snapshot is kept.
-fn reset_queue<T: 'static>(queue: Queue<T>) {
+pub(crate) fn reset_queue<T: 'static>(queue: Queue<T>) {
     let mut q = lock(queue);
     q.in_flight = false;
     q.owner_gen = q.owner_gen.wrapping_add(1);
 }
 
 /// Drop any still-pending snapshot and reset the flag.
-fn discard_queue<T: 'static>(queue: Queue<T>) {
+pub(crate) fn discard_queue<T: 'static>(queue: Queue<T>) {
     let mut q = lock(queue);
     q.latest = None;
     q.in_flight = false;
@@ -223,8 +221,9 @@ pub(crate) fn requeue_if_empty_slot<B: PrefsBlob>(blob: B) {
 /// session's first save.
 pub fn reset_in_flight() {
     reset_queue(UserPrefsBlob::queue());
-    #[cfg(feature = "mostro")]
-    reset_queue(MostroPrefsBlob::queue());
+    if let Some(port) = nostrblue_core::lifecycle::mostro_runtime_port() {
+        port.reset_prefs_in_flight();
+    }
 }
 
 /// Drop any still-pending snapshot in both queues and reset their flags.
@@ -237,8 +236,9 @@ pub fn reset_in_flight() {
 /// of a session (logout, or a login that replaces a live session).
 pub fn discard_pending() {
     discard_queue(UserPrefsBlob::queue());
-    #[cfg(feature = "mostro")]
-    discard_queue(MostroPrefsBlob::queue());
+    if let Some(port) = nostrblue_core::lifecycle::mostro_runtime_port() {
+        port.discard_prefs_pending();
+    }
 }
 
 // ─── Publish ────────────────────────────────────────────────────────────
@@ -382,10 +382,11 @@ pub async fn flush_slot<B: PrefsBlob>() {
 
 /// Flush both pending saves (convenience for logout).
 pub async fn flush_all() {
-    #[cfg(feature = "mostro")]
-    tokio::join!(flush_slot::<UserPrefsBlob>(), flush_slot::<MostroPrefsBlob>());
-    #[cfg(not(feature = "mostro"))]
-    flush_slot::<UserPrefsBlob>().await;
+    if let Some(port) = nostrblue_core::lifecycle::mostro_runtime_port() {
+        futures::join!(flush_slot::<UserPrefsBlob>(), port.flush_prefs());
+    } else {
+        flush_slot::<UserPrefsBlob>().await;
+    }
 }
 
 #[cfg(test)]

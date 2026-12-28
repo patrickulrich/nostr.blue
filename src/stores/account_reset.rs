@@ -46,8 +46,6 @@
 
 use crate::stores::ui::sidebar_store::Nip78LoadState;
 use crate::stores::user_prefs::{MOSTRO_PREFS_CACHE_PREFIX, PREFS_CACHE_PREFIX};
-#[cfg(feature = "mostro")]
-use crate::stores::mostro;
 use crate::stores::{nostr_client, relay};
 
 /// The localStorage keys of the legacy global NIP-78 & device-global stores.
@@ -94,12 +92,10 @@ pub fn reset_all_account_state(pubkey: Option<&str>) {
         .proxy_url()
         .set(crate::stores::settings_store::load_device_proxy_url());
     #[cfg(feature = "mostro")]
-    {
-        mostro::admin_keys::clear_for_account(pubkey);
-        // Storage-backed resets (see the module docs for why these are not in
-        // `reset_account_signals`). Passes `pubkey` explicitly because
-        // `clear_auth()` has already nulled `auth_store::get_pubkey()`.
-        mostro::reset_mostro_state(pubkey);
+    if let Some(port) = nostrblue_core::lifecycle::mostro_runtime_port() {
+        port.reset_state_for_account(pubkey);
+    } else {
+        crate::routes::mostro_split::reset_mostro_storage_lightweight(pubkey);
     }
     for key in LEGACY_NIP78_CACHE_KEYS {
         let _ = crate::platform::storage::delete(key);
@@ -124,9 +120,8 @@ pub fn reset_in_memory_account_state() {
         .proxy_url()
         .set(crate::stores::settings_store::load_device_proxy_url());
     #[cfg(feature = "mostro")]
-    {
-        mostro::keys::clear_memory();
-        *mostro::admin_keys::ADMIN_KEYS.write() = None;
+    if let Some(port) = nostrblue_core::lifecycle::mostro_runtime_port() {
+        port.clear_memory();
     }
 }
 
@@ -178,11 +173,6 @@ pub async fn reset_all_account_state_async() {
 /// memory writes — no storage, no async — which is what makes it testable
 /// as a whole.
 fn reset_account_signals() {
-    // Mostro solver/admin keys (the stored nsec is deleted by the caller).
-    #[cfg(feature = "mostro")]
-    {
-        *mostro::admin_keys::ADMIN_KEYS.write() = None;
-    }
     // Replaceable-list bookkeeping: the rebased-mutation queue, the remembered
     // published events and the mutation locks. Left in place, one account's
     // undelivered change was reconciled — and resolved its base — under the
@@ -230,37 +220,10 @@ fn reset_account_signals() {
     crate::stores::nsite::clear_in_memory_state();
     crate::services::nsite::broker::reset_broker_state();
     crate::utils::nips::dip03::clear_private_zap_cache();
-    // Cashu wallet: the repository, derived seed, NIP-44 decrypt cache and
-    // every wallet signal (which also drops the shared localstore).
-    #[cfg(feature = "cashu")]
-    {
-        crate::stores::cashu_cdk_bridge::clear_multi_wallet();
-        crate::stores::cashu::internal::clear_seed_cache();
-        crate::stores::cashu::internal::clear_nip44_decrypt_cache();
-        crate::stores::cashu::offline_receive::clear_pending_offline_tokens();
-        crate::stores::cashu::signals::reset_wallet_state();
-    }
-    #[cfg(feature = "scruple")]
-    {
-        crate::stores::scruple::reset_scruple_state();
-    }
-    #[cfg(feature = "bch")]
-    {
-        crate::stores::bch::reset_bch_state();
-    }
-    #[cfg(feature = "spark")]
-    {
-        crate::stores::spark::reset_spark_state();
-    }
     reset_nip78_preference_signals();
     reset_user_prefs_markers();
     reset_per_account_content();
     reset_caches();
-    // The Mostro stores whose reset is a pure signal write. The ones that
-    // also delete their persisted copies are reset by `reset_all_account_state`
-    // (see the module docs); this half is the one the contract test covers.
-    #[cfg(feature = "mostro")]
-    mostro::reset_mostro_memory();
     // The mute/block cache generation is bumped (not zeroed): every mounted
     // cache refetches for the logged-out state instead of showing the
     // previous account's muted and blocked lists.
@@ -285,12 +248,6 @@ fn reset_nip78_preference_signals() {
     *crate::stores::reactions_store::PREFERRED_REACTIONS.write() =
         crate::stores::reactions_store::default_reactions();
     *crate::stores::reactions_store::REACTIONS_STATE.write() = Nip78LoadState::default();
-    #[cfg(feature = "mostro")]
-    {
-        *crate::stores::p2p_settings::MOSTRO_SETTINGS.write() =
-            crate::stores::p2p_settings::MostroSettings::default();
-        *crate::stores::p2p_settings::MOSTRO_SETTINGS_STATE.write() = Nip78LoadState::default();
-    }
     *crate::stores::notifications::UNREAD_COUNT.write() = 0;
     *crate::stores::notifications::NOTIFICATIONS_CHECKED_AT.write() = 0;
     *crate::stores::notifications::PREVIOUS_CHECKED_AT.write() = 0;
@@ -371,6 +328,9 @@ fn reset_platform_and_prompt_state() {
     *nostrblue_core::lifecycle::LIVE_MINI_PLAYER_ACTIVE.write() = false;
     *nostrblue_core::lifecycle::AUDIO_PLAYER_CHROME.write() =
         nostrblue_core::lifecycle::AudioPlayerChrome::default();
+    *nostrblue_core::lifecycle::MOSTRO_ACTIVATED.write() = false;
+    *nostrblue_core::lifecycle::MOSTRO_UNREAD_TOTAL.write() = 0;
+    *nostrblue_core::lifecycle::MOSTRO_HAS_BLOCKERS.write() = false;
     *nostrblue_core::lifecycle::ACTIVE_QUICK_AI_CONTEXT.write() = None;
     nostrblue_core::lifecycle::clear_pending_commerce_rumors();
     nostrblue_core::lifecycle::set_main_prefs_settled(false);
@@ -474,8 +434,20 @@ fn delete_per_pubkey_cache_keys(pubkey: &str) {
     ] {
         let _ = crate::platform::storage::delete(&key);
     }
-    #[cfg(feature = "scruple")]
-    crate::stores::scruple::storage::clear_scruple_auxiliary_storage_keys(pubkey);
+    if !pk_lower.is_empty() {
+        for key in [
+            format!("nostr_blue_scruple_blocked_quotes_{pk_lower}"),
+            format!("nostr_blue_scruple_paid_deposits_{pk_lower}"),
+            format!("nostr_blue_unsent_scruple_tips_{pk_lower}"),
+            format!("nostr_blue_scruple_tip_cursor_{pk_lower}"),
+            format!("nostr_blue_scruple_verified_cms_{pk_lower}"),
+            format!("nostr_blue_scruple_claimed_cms_{pk_lower}"),
+            format!("nostr_blue_scruple_pending_tips_{pk_lower}"),
+            format!("nostr_blue_scruple_restore_commit_{pk_lower}"),
+        ] {
+            let _ = crate::platform::storage::delete(&key);
+        }
+    }
     let _ = crate::platform::storage::delete_by_prefix(&format!("nostrblue_trip_pad_v1:{pubkey}:"));
     if pk_lower != pubkey {
         let _ =
@@ -748,6 +720,9 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("crates/core/src/lifecycle.rs", "CART_DRAWER_OPEN", "stores/account_reset.rs"),
     ("crates/core/src/lifecycle.rs", "LIVE_MINI_PLAYER_ACTIVE", "stores/account_reset.rs"),
     ("crates/core/src/lifecycle.rs", "AUDIO_PLAYER_CHROME", "stores/account_reset.rs"),
+    ("crates/core/src/lifecycle.rs", "MOSTRO_ACTIVATED", "stores/account_reset.rs"),
+    ("crates/core/src/lifecycle.rs", "MOSTRO_UNREAD_TOTAL", "stores/account_reset.rs"),
+    ("crates/core/src/lifecycle.rs", "MOSTRO_HAS_BLOCKERS", "stores/account_reset.rs"),
     ("crates/shop/src/stores/shop_store/mod.rs", "CART_ITEMS", "crates/shop/src/stores/shop_store/mod.rs"),
     ("crates/shop/src/stores/shop_store/mod.rs", "CART_TOTAL_BCH_SATS", "crates/shop/src/stores/shop_store/mod.rs"),
     ("crates/shop/src/stores/shop_store/mod.rs", "CART_TOTAL_GRAINS", "crates/shop/src/stores/shop_store/mod.rs"),
@@ -859,8 +834,8 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("stores/ui/notifications.rs", "REALTIME_SUB", "stores/ui/notifications.rs"),
     ("stores/ui/notifications.rs", "SUBSCRIPTION_ID", "stores/ui/notifications.rs"),
     ("stores/ui/notifications.rs", "UNREAD_COUNT", "stores/account_reset.rs"),
-    ("crates/mostro-ui/src/stores/p2p_settings.rs", "MOSTRO_SETTINGS", "stores/account_reset.rs"),
-    ("crates/mostro-ui/src/stores/p2p_settings.rs", "MOSTRO_SETTINGS_STATE", "stores/account_reset.rs"),
+    ("crates/mostro-ui/src/stores/p2p_settings.rs", "MOSTRO_SETTINGS", "routes/mostro_split.rs"),
+    ("crates/mostro-ui/src/stores/p2p_settings.rs", "MOSTRO_SETTINGS_STATE", "routes/mostro_split.rs"),
     ("crates/core/src/stores/ui/settings_store.rs", "SETTINGS", "crates/core/src/stores/ui/settings_store.rs"),
     ("crates/core/src/stores/ui/settings_store.rs", "SETTINGS_STATE", "stores/account_reset.rs"),
     ("stores/ui/sidebar_store.rs", "FAST_PASS_PREFS", "stores/account_reset.rs"),
@@ -1377,7 +1352,7 @@ mod tests {
 
     use crate::stores::edit_cache::{self, EDIT_CACHE_TEST_LOCK};
     #[cfg(feature = "mostro")]
-    use crate::stores::mostro::admin_keys;
+    use crate::stores::mostro::{self, admin_keys};
     use crate::stores::relay::coverage;
     use crate::stores::{blossom_store, bookmarks, pinned_communities, pinned_notes};
     #[cfg(feature = "cashu")]
@@ -2913,6 +2888,15 @@ mod tests {
             crate::routes::knowledge_base_split::ensure_kb_chunk_initialized_for_test();
             crate::routes::audio_split::ensure_audio_chunk_initialized_for_test();
             crate::routes::events_places_split::ensure_events_places_chunk_initialized_for_test();
+            #[cfg(feature = "mostro")]
+            crate::routes::mostro_split::ensure_mostro_chunk_initialized_for_test();
+            #[cfg(any(
+                feature = "cashu",
+                feature = "scruple",
+                feature = "bch",
+                feature = "spark"
+            ))]
+            crate::routes::wallets_split::ensure_wallets_chunk_initialized_for_test();
             for (name, seed, cleared) in listed() {
                 seed();
                 assert!(
