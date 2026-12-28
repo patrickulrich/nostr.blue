@@ -1022,6 +1022,11 @@ pub trait ShopWalletSettlementPort: Send + Sync {
         check_dsproof: bool,
     ) -> LocalBoxFuture<'static, Result<BchPaymentVerification, String>>;
 
+    // Spark
+    fn is_spark_wallet_ready(&self) -> bool {
+        false
+    }
+
     // Scruple
     fn is_scruple_wallet_ready(&self) -> bool;
     fn merchant_scruple_wallet_info(&self) -> Option<ScrupleMerchantWalletInfo>;
@@ -1839,6 +1844,29 @@ pub fn register_vertical_legacy_sync_hook(hook: VerticalLegacySyncHook) {
 pub async fn run_vertical_legacy_sync_hooks() {
     for hook in snapshot(&VERTICAL_LEGACY_SYNC_HOOKS) {
         hook().await;
+    }
+}
+
+/// Async calendar-reminders tick hook registered lazily by `chunk:events_places`
+/// so global background watchers (`src/routes/watchers.rs`) can fire OS calendar
+/// reminders across every route without statically linking `nostrblue-events-places`.
+pub type CalendarRemindersTickHook = fn() -> LocalBoxFuture<'static, ()>;
+
+static CALENDAR_REMINDERS_TICK_HOOK: LazyLock<Mutex<Option<CalendarRemindersTickHook>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+pub fn register_calendar_reminders_tick_hook(hook: CalendarRemindersTickHook) {
+    *CALENDAR_REMINDERS_TICK_HOOK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(hook);
+}
+
+pub async fn run_calendar_reminders_tick_hook() {
+    let hook = *CALENDAR_REMINDERS_TICK_HOOK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(f) = hook {
+        f().await;
     }
 }
 

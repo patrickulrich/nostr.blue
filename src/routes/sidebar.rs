@@ -209,6 +209,9 @@ pub(super) fn CompactNavRail() -> Element {
             onclick: move |_| {
                 back_navigation::close_create_launcher();
                 let next = !*ALL_APPS_OPEN.peek();
+                if next {
+                    back_navigation::close_account_switcher();
+                }
                 *ALL_APPS_OPEN.write() = next;
             },
             crate::components::icons::GridIcon { class: "w-5 h-5".to_string() }
@@ -274,23 +277,55 @@ pub(super) fn CompactNavRail() -> Element {
                     }
                 }
             }
-            if let Some(ref pubkey) = auth.pubkey {
-                Link {
-                    to: Route::AddressViewer {
-                        address: crate::utils::nips::nip19_urls::profile_route_id(pubkey),
-                    },
-                    title: "Profile",
-                    aria_label: "Profile",
-                    class: "rounded-full hover:ring-2 hover:ring-blue-500/40 transition",
-                    CurrentUserAvatar { class: "w-9 h-9 rounded-full".to_string() }
+            if auth.pubkey.is_some() {
+                {
+                    let switcher_open = *back_navigation::ACCOUNT_SWITCHER_OPEN.read();
+                    rsx! {
+                        button {
+                            r#type: "button",
+                            title: "Switch account",
+                            aria_label: "Switch account",
+                            aria_expanded: switcher_open,
+                            class: if switcher_open {
+                                "rounded-full ring-2 ring-blue-500 transition cursor-pointer"
+                            } else {
+                                "rounded-full hover:ring-2 hover:ring-blue-500/40 transition cursor-pointer"
+                            },
+                            onclick: move |e| {
+                                e.stop_propagation();
+                                back_navigation::toggle_account_switcher();
+                            },
+                            CurrentUserAvatar { class: "w-9 h-9 rounded-full".to_string() }
+                        }
+                    }
                 }
             } else {
-                Link {
-                    to: Route::Settings {},
-                    title: "Settings",
-                    aria_label: "Settings",
-                    class: "p-2.5 rounded-xl text-muted-foreground hover:bg-accent hover:text-foreground transition",
-                    crate::components::icons::SettingsIcon { class: "w-5 h-5".to_string() }
+                {
+                    let roster_count = crate::stores::account_roster::load_roster().len();
+                    let switcher_open = *back_navigation::ACCOUNT_SWITCHER_OPEN.read();
+                    rsx! {
+                        if roster_count > 0 {
+                            button {
+                                r#type: "button",
+                                title: "Saved accounts",
+                                aria_label: "Saved accounts",
+                                aria_expanded: switcher_open,
+                                class: "relative p-2.5 rounded-xl text-muted-foreground hover:bg-accent hover:text-foreground transition cursor-pointer",
+                                onclick: move |e| {
+                                    e.stop_propagation();
+                                    back_navigation::toggle_account_switcher();
+                                },
+                                crate::components::icons::UsersIcon { class: "w-5 h-5".to_string() }
+                            }
+                        }
+                        Link {
+                            to: Route::Settings {},
+                            title: "Settings",
+                            aria_label: "Settings",
+                            class: "p-2.5 rounded-xl text-muted-foreground hover:bg-accent hover:text-foreground transition",
+                            crate::components::icons::SettingsIcon { class: "w-5 h-5".to_string() }
+                        }
+                    }
                 }
             }
         }
@@ -625,6 +660,9 @@ pub(super) fn SidebarNav() -> Element {
                     e.stop_propagation();
                     back_navigation::close_create_launcher();
                     let next = !*ALL_APPS_OPEN.peek();
+                    if next {
+                        back_navigation::close_account_switcher();
+                    }
                     *ALL_APPS_OPEN.write() = next;
                 },
                 crate::components::icons::GridIcon { class: "w-5 h-5 shrink-0".to_string() }
@@ -699,6 +737,7 @@ pub(super) fn SidebarFooter() -> Element {
     let _keystone = effective.primary[KEYSTONE_SLOT_INDEX];
     let close_all_apps = use_callback(move |_: MouseEvent| {
         *ALL_APPS_OPEN.write() = false;
+        back_navigation::close_account_switcher();
     });
 
     rsx! {
@@ -740,8 +779,10 @@ pub(super) fn SidebarFooter() -> Element {
                     let profile_route = Route::AddressViewer {
                         address: crate::utils::nips::nip19_urls::profile_route_id(pubkey),
                     };
+                    let roster_count = crate::stores::account_roster::load_roster().len();
+                    let switcher_open = *back_navigation::ACCOUNT_SWITCHER_OPEN.read();
                     rsx! {
-                        div { class: "flex items-center justify-between gap-2 px-2 py-1.5 rounded-xl hover:bg-accent/60 transition",
+                        div { class: "flex items-center justify-between gap-1 px-2 py-1.5 rounded-xl hover:bg-accent/60 transition",
                             Link {
                                 to: profile_route,
                                 onclick: close_all_apps,
@@ -758,6 +799,33 @@ pub(super) fn SidebarFooter() -> Element {
                                     }
                                 }
                             }
+                            button {
+                                r#type: "button",
+                                title: "Switch account",
+                                aria_label: "Switch account",
+                                aria_expanded: switcher_open,
+                                class: if switcher_open {
+                                    "relative p-1.5 rounded-lg bg-accent text-foreground transition shrink-0 cursor-pointer"
+                                } else {
+                                    "relative p-1.5 rounded-lg text-muted-foreground hover:text-foreground hover:bg-card transition shrink-0 cursor-pointer"
+                                },
+                                onclick: move |e| {
+                                    e.stop_propagation();
+                                    back_navigation::toggle_account_switcher();
+                                },
+                                crate::components::icons::ChevronDownIcon {
+                                    class: if switcher_open {
+                                        "w-4 h-4 transition-transform rotate-180".to_string()
+                                    } else {
+                                        "w-4 h-4 transition-transform".to_string()
+                                    },
+                                }
+                                if roster_count > 1 {
+                                    span { class: "absolute -top-1 -right-1 min-w-[15px] h-[15px] px-1 rounded-full bg-primary text-primary-foreground text-[9px] font-bold flex items-center justify-center leading-none",
+                                        "{roster_count}"
+                                    }
+                                }
+                            }
                             Link {
                                 to: Route::Settings {},
                                 title: "Settings",
@@ -770,20 +838,43 @@ pub(super) fn SidebarFooter() -> Element {
                     }
                 }
             } else {
-                div { class: "flex items-center justify-between gap-2",
-                    Link {
-                        to: Route::Welcome {},
-                        onclick: close_all_apps,
-                        class: "flex-1 py-2 px-3 rounded-xl bg-blue-500 hover:bg-blue-600 text-white text-xs font-semibold text-center transition",
-                        "Sign in"
-                    }
-                    Link {
-                        to: Route::Settings {},
-                        title: "Settings",
-                        aria_label: "Settings",
-                        onclick: close_all_apps,
-                        class: "p-2 rounded-xl border border-border text-muted-foreground hover:text-foreground hover:bg-accent transition",
-                        crate::components::icons::SettingsIcon { class: "w-4 h-4".to_string() }
+                {
+                    let roster_count = crate::stores::account_roster::load_roster().len();
+                    let switcher_open = *back_navigation::ACCOUNT_SWITCHER_OPEN.read();
+                    rsx! {
+                        div { class: "flex items-center justify-between gap-2",
+                            Link {
+                                to: Route::Welcome {},
+                                onclick: close_all_apps,
+                                class: "flex-1 py-2 px-3 rounded-xl bg-blue-500 hover:bg-blue-600 text-white text-xs font-semibold text-center transition",
+                                "Sign in"
+                            }
+                            if roster_count > 0 {
+                                button {
+                                    r#type: "button",
+                                    title: "Saved accounts",
+                                    aria_label: "Saved accounts",
+                                    aria_expanded: switcher_open,
+                                    class: "relative p-2 rounded-xl border border-border text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer shrink-0",
+                                    onclick: move |e| {
+                                        e.stop_propagation();
+                                        back_navigation::toggle_account_switcher();
+                                    },
+                                    crate::components::icons::UsersIcon { class: "w-4 h-4".to_string() }
+                                    span { class: "absolute -top-1 -right-1 min-w-[15px] h-[15px] px-1 rounded-full bg-primary text-primary-foreground text-[9px] font-bold flex items-center justify-center leading-none",
+                                        "{roster_count}"
+                                    }
+                                }
+                            }
+                            Link {
+                                to: Route::Settings {},
+                                title: "Settings",
+                                aria_label: "Settings",
+                                onclick: close_all_apps,
+                                class: "p-2 rounded-xl border border-border text-muted-foreground hover:text-foreground hover:bg-accent transition",
+                                crate::components::icons::SettingsIcon { class: "w-4 h-4".to_string() }
+                            }
+                        }
                     }
                 }
             }

@@ -9,7 +9,10 @@ pub mod shell;
 
 #[allow(unused_imports)]
 pub use media_tray::{ComposerMediaItem, ComposerMediaTray};
-pub use nostr_options::{NostrOptionsCaps, NostrOptionsState, NostrPublishOptionsBar};
+pub use nostr_options::{
+    format_future_countdown, format_schedule_local_short, NostrOptionsCaps, NostrOptionsState,
+    NostrPublishOptionsBar, ScheduleTarget,
+};
 pub use primitives::{
     ComposerCard, ComposerField, ComposerSegmentedControl, ComposerTagChips, SegmentedOption,
 };

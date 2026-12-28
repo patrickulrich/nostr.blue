@@ -34,6 +34,7 @@ pub mod attestations;
 pub mod ratings;
 #[allow(unused_imports)]
 pub use ratings::{EntityRatingCard, EntityRatingSummary, EntityRatingsList, RateEntityModal, StarRatingRow};
+pub mod account_switcher;
 pub mod badge_award_sheet;
 pub use badge_award_sheet::BadgeAwardSheet;
 pub mod badge_detail_modal;
@@ -79,7 +80,7 @@ pub mod composer;
 pub use composer::{
     ComposerCard, ComposerDraftBadge, ComposerField, ComposerSegmentedControl, ComposerShell,
     ComposerTagChips, ComposerWidth, NostrOptionsCaps, NostrOptionsState, NostrPublishOptionsBar,
-    SegmentedOption,
+    ScheduleTarget, SegmentedOption,
 };
 #[allow(unused_imports)]
 pub use composer::{ComposerMediaItem, ComposerMediaTray};
@@ -308,7 +309,8 @@ pub use live::{
     LiveRaidCard, LiveStreamBubble, LiveStreamCard, LiveStreamCoordRenderer, LiveStreamPlayer,
     MiniLiveStreamCard, StreamStatus,
 };
-pub use login_modal::LoginModal;
+pub use account_switcher::{AccountSwitcherPanel, AccountSwitcherPopover};
+pub use login_modal::{LoginModal, LoginModalMode};
 pub use media::MediaLightbox;
 pub use media_uploader::MediaUploader;
 pub use mobile_search_slideout::MobileSearchSlideout;

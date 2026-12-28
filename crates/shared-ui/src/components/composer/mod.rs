@@ -4,7 +4,10 @@ pub mod primitives;
 pub mod shell;
 
 pub use media_tray::{ComposerMediaItem, ComposerMediaTray};
-pub use nostr_options::{NostrOptionsCaps, NostrOptionsState, NostrPublishOptionsBar};
+pub use nostr_options::{
+    format_future_countdown, format_schedule_local_short, NostrOptionsCaps, NostrOptionsState,
+    NostrPublishOptionsBar, SchedulePickerControls, ScheduleTarget,
+};
 pub use primitives::{
     ComposerCard, ComposerField, ComposerSegmentedControl, ComposerTagChips, SegmentedOption,
 };

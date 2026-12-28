@@ -307,19 +307,44 @@ pub fn AiSettingsPanel(#[props(default = false)] headerless: bool) -> Element {
                         }
                         p { class: "text-xs text-muted-foreground", "Optional preferred model. Available models are still discovered automatically (falling back to this model if discovery is unavailable)." }
                     }
-                    div { class: "space-y-2 md:col-span-2",
-                        span { class: "text-sm font-medium text-foreground", "Authentication" }
-                        p { class: "text-sm text-muted-foreground", "API Key" }
-                    }
-                    label { class: "block space-y-2 md:col-span-2",
-                        span { class: "text-sm font-medium text-foreground", "API Key *" }
-                        input {
-                            r#type: "password",
-                            autocomplete: "new-password",
-                            class: "w-full rounded-lg border border-border bg-background px-3 py-2 text-sm focus:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2",
-                            value: "{api_key}",
-                            disabled: !provider_state_ready || *is_saving.read(),
-                            oninput: move |evt| api_key.set(evt.value()),
+                    {
+                        let is_local_endpoint = crate::services::ai_chat::is_local_or_private_base_url(
+                            &normalize_base_url(&base_url.read()),
+                        );
+                        let key_is_empty = api_key.read().trim().is_empty();
+                        rsx! {
+                            div { class: "space-y-2 md:col-span-2",
+                                span { class: "text-sm font-medium text-foreground", "Authentication" }
+                                p { class: "text-sm text-muted-foreground",
+                                    if is_local_endpoint && key_is_empty {
+                                        "None (Local)"
+                                    } else {
+                                        "API Key"
+                                    }
+                                }
+                            }
+                            label { class: "block space-y-2 md:col-span-2",
+                                span { class: "text-sm font-medium text-foreground",
+                                    if is_local_endpoint {
+                                        "API Key (optional for local server)"
+                                    } else {
+                                        "API Key *"
+                                    }
+                                }
+                                input {
+                                    r#type: "password",
+                                    autocomplete: "new-password",
+                                    placeholder: if is_local_endpoint {
+                                        "Optional for Ollama / local servers"
+                                    } else {
+                                        "Enter provider API key"
+                                    },
+                                    class: "w-full rounded-lg border border-border bg-background px-3 py-2 text-sm focus:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2",
+                                    value: "{api_key}",
+                                    disabled: !provider_state_ready || *is_saving.read(),
+                                    oninput: move |evt| api_key.set(evt.value()),
+                                }
+                            }
                         }
                     }
                 }
@@ -352,7 +377,12 @@ pub fn AiSettingsPanel(#[props(default = false)] headerless: bool) -> Element {
                     button {
                         r#type: "button",
                         class: "inline-flex items-center gap-1.5 rounded-lg border border-border px-4 py-2 text-sm font-medium transition hover:bg-accent disabled:cursor-not-allowed disabled:opacity-60 cursor-pointer",
-                        disabled: !provider_state_ready || test_connection_action.pending() || base_url.read().trim().is_empty() || api_key.read().trim().is_empty(),
+                        disabled: !provider_state_ready
+                            || test_connection_action.pending()
+                            || base_url.read().trim().is_empty()
+                            || (!crate::services::ai_chat::is_local_or_private_base_url(
+                                &normalize_base_url(&base_url.read()),
+                            ) && api_key.read().trim().is_empty()),
                         onclick: move |_| {
                             let url = normalize_base_url(&base_url.read());
                             let key = sanitize_provider_input(&api_key.read());
@@ -741,7 +771,7 @@ fn build_custom_provider(
         return Err("Base URL is required".to_string());
     }
     validate_provider_base_url(&base_url)?;
-    if api_key.is_empty() {
+    if api_key.is_empty() && !crate::services::ai_chat::is_local_or_private_base_url(&base_url) {
         return Err("API key is required".to_string());
     }
 
@@ -860,5 +890,41 @@ mod tests {
     fn rejects_base_url_with_query_or_fragment() {
         assert!(validate_provider_base_url("https://api.example.com/v1?token=secret").is_err());
         assert!(validate_provider_base_url("https://api.example.com/v1#fragment").is_err());
+    }
+
+    #[test]
+    fn allows_empty_api_key_for_local_ollama_but_requires_it_for_public_hosts() {
+        let state = AiProviderState::default();
+        for local_url in [
+            "http://127.0.0.1:11434/v1",
+            "http://localhost:11434/v1",
+            "http://192.168.1.5:11434/v1",
+        ] {
+            let p = build_custom_provider(
+                "Ollama (Local)",
+                "ollama",
+                local_url,
+                "",
+                &AiProviderKind::OpenAiCompatible,
+                "llama3.2",
+                &state,
+                None,
+            )
+            .expect("empty api key should be allowed for local/LAN endpoints");
+            assert!(p.api_key.is_empty());
+        }
+
+        let err = build_custom_provider(
+            "OpenAI",
+            "openai",
+            "https://api.openai.com/v1",
+            "",
+            &AiProviderKind::OpenAiCompatible,
+            "",
+            &state,
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("API key"));
     }
 }

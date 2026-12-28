@@ -67,8 +67,29 @@ pub fn is_health_connect_available() -> bool {
     call_static_string("isHealthConnectAvailable").as_deref() == Some("true")
 }
 
-/// True when every read permission we need is granted. Also returns
-/// false on OEM service-bind failures (some builds report the SDK as
+/// Health Connect permission grant level on Android.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HealthPermissionStatus {
+    /// Required `ExerciseSessionRecord` permission has not been granted.
+    None,
+    /// `ExerciseSessionRecord` is granted, with one or more optional metric
+    /// permissions (e.g. heart rate, steps, elevation) declined.
+    Partial,
+    /// Every requested Health Connect read permission is granted.
+    Full,
+}
+
+/// Query detailed Health Connect permission grant level (`None`, `Partial`, `Full`).
+pub fn health_permission_status() -> HealthPermissionStatus {
+    match call_static_string("getHealthConnectPermissionStatus").as_deref() {
+        Some("full") => HealthPermissionStatus::Full,
+        Some("partial") => HealthPermissionStatus::Partial,
+        _ => HealthPermissionStatus::None,
+    }
+}
+
+/// True when at least the minimum read permission (`ExerciseSessionRecord`) is granted.
+/// Also returns false on OEM service-bind failures (some builds report the SDK as
 /// available yet fail to bind).
 pub fn has_all_health_permissions() -> bool {
     call_static_string("hasHealthConnectPermissions").as_deref() == Some("true")

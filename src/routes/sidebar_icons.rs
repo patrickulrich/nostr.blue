@@ -87,7 +87,7 @@ pub(super) fn render_sidebar_icon(item: &SidebarItem, class: &str) -> Element {
         }
         SidebarItem::WebBookmarks => {
             rsx! {
-                crate::components::icons::BookmarkIcon { class: class.to_string() }
+                crate::components::icons::GlobeIcon { class: class.to_string() }
             }
         }
         SidebarItem::Podcasts => {

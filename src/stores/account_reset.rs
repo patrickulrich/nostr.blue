@@ -288,6 +288,7 @@ fn reset_per_account_content() {
     crate::feeds::cache::clear_optimistic_feed_items();
     crate::stores::ui::emoji_store::reset_custom_emojis();
     crate::stores::draft_store::reset();
+    crate::stores::content::scheduled_posts::reset_account_state();
     crate::stores::social::marmot_store::reset();
     crate::stores::onboarding::reset();
     crate::routes::home::types::reset_home_feed_session();
@@ -316,6 +317,7 @@ fn reset_platform_and_prompt_state() {
     *crate::stores::auth_store::PASSWORD_PROMPT.write() =
         crate::stores::auth_store::PasswordPromptState::default();
     *crate::stores::ui::back_navigation::PENDING_CREATE_MODAL.write() = None;
+    *crate::stores::ui::back_navigation::ACCOUNT_SWITCHER_OPEN.write() = false;
     *nostrblue_core::lifecycle::CART_DRAWER_OPEN.write() = false;
     *nostrblue_core::lifecycle::LIVE_MINI_PLAYER_ACTIVE.write() = false;
     *nostrblue_core::lifecycle::AUDIO_PLAYER_CHROME.write() =
@@ -419,6 +421,8 @@ fn delete_per_pubkey_cache_keys(pubkey: &str) {
         format!("nostrblue_travel_passport_v1:{pk_lower}"),
         format!("nostr_blue_scheduled_posts_{pubkey}"),
         format!("nostr_blue_scheduled_posts_{pk_lower}"),
+        format!("nostr_blue_scheduled_tombstones_{pubkey}"),
+        format!("nostr_blue_scheduled_tombstones_{pk_lower}"),
         format!("nb_dm_last_read_v1:{pk_lower}"),
         format!("nb_dm_prefs_v1:{pk_lower}"),
         format!("nostr_blue_group_admins_v2_{pk_lower}"),
@@ -582,6 +586,7 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("stores/content/kitchen_store.rs", "PANTRY_INVENTORY", "stores/content/kitchen_store.rs"),
     ("stores/content/recipe_store.rs", "KITCHEN_KEEPERS", "stores/content/recipe_store.rs"),
     ("stores/content/recipe_store.rs", "KITCHEN_KEEPERS_HYDRATED", "stores/content/recipe_store.rs"),
+    ("stores/content/scheduled_posts.rs", "SCHEDULED_POSTS_VERSION", "stores/content/scheduled_posts.rs"),
     ("crates/knowledge-base/src/stores/wiki_store.rs", "WIKI_CACHE_REVISION", "crates/knowledge-base/src/stores/wiki_store.rs"),
     ("crates/knowledge-base/src/stores/wiki_store.rs", "WIKI_PREFERRED_AUTHORS", "crates/knowledge-base/src/stores/wiki_store.rs"),
     ("crates/knowledge-base/src/stores/wiki_store.rs", "WIKI_USER_RELAYS", "crates/knowledge-base/src/stores/wiki_store.rs"),
@@ -814,6 +819,7 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("crates/core/src/lifecycle.rs", "ACTIVE_QUICK_AI_CONTEXT", "stores/account_reset.rs"),
     ("crates/ai-chat/src/stores/ai_chat_seed_store.rs", "PENDING_AI_CHAT_PROMOTION", "routes/ai_chat_split.rs"),
     ("crates/core/src/stores/ui/mod.rs", "PENDING_CREATE_MODAL", "stores/account_reset.rs"),
+    ("stores/ui/back_navigation.rs", "ACCOUNT_SWITCHER_OPEN", "stores/account_reset.rs"),
     ("crates/ai-chat/src/stores/ai_provider_store.rs", "AI_PROVIDER_STATE", "crates/ai-chat/src/stores/ai_provider_store.rs"),
     ("crates/ai-chat/src/stores/ai_provider_store.rs", "PROVIDER_STATE_SAVE_EVENT", "crates/ai-chat/src/stores/ai_provider_store.rs"),
     ("crates/core/src/stores/ui/emoji_store.rs", "CUSTOM_EMOJIS", "crates/core/src/stores/ui/emoji_store.rs"),
@@ -971,6 +977,7 @@ const NOT_CLEARED_AT_LOGOUT: &[(&str, &str)] = &[
     ("stores/stories_store/mod.rs", "STORIES_TICK"),
     ("crates/core/src/stores/subscription_coordinator.rs", "APP_IN_BACKGROUND"),
     ("stores/ui/back_navigation.rs", "ACTIVE_NOTE_BACK_CONTEXT"),
+    ("stores/ui/back_navigation.rs", "ADD_ACCOUNT_MODAL_OPEN"),
     ("stores/ui/back_navigation.rs", "ADDRESS_CUSTOM_HEADER_ACTIVE"),
     ("stores/ui/back_navigation.rs", "ADDRESS_FULL_VIEWPORT_MODE"),
     ("stores/ui/back_navigation.rs", "ADDRESS_WIDE_MODE"),
@@ -1539,6 +1546,11 @@ mod tests {
             "wave4 caches: DELETED_EVENTS, VANISHED_AUTHORS, FOLLOW_OUTBOX_PLAN, DM_OLDEST_WRAP_TS, DM_HAS_MORE_HISTORY, SESSION_SPAM_WINDOW, RELAY_PURPOSES",
             seed_wave4_caches,
             wave4_caches_cleared,
+        ),
+        (
+            "scheduled_posts::SCHEDULED_POSTS_VERSION; back_navigation::ACCOUNT_SWITCHER_OPEN",
+            seed_scheduled_and_switcher_state,
+            scheduled_and_switcher_state_cleared,
         ),
     ];
 
@@ -2839,6 +2851,15 @@ mod tests {
             && !prompt.required
             && prompt.ncryptsec.is_none()
             && prompt.error.is_none()
+    }
+
+    fn seed_scheduled_and_switcher_state() {
+        *crate::stores::content::scheduled_posts::SCHEDULED_POSTS_VERSION.write() = 7;
+        *crate::stores::ui::back_navigation::ACCOUNT_SWITCHER_OPEN.write() = true;
+    }
+    fn scheduled_and_switcher_state_cleared() -> bool {
+        *crate::stores::content::scheduled_posts::SCHEDULED_POSTS_VERSION.peek() == 0
+            && !*crate::stores::ui::back_navigation::ACCOUNT_SWITCHER_OPEN.peek()
     }
 
     #[cfg(any(target_family = "wasm", feature = "mobile_platform"))]

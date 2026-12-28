@@ -1617,6 +1617,21 @@ impl lifecycle::ShopWalletSettlementPort for RootShopWalletSettlementPort {
         })
     }
 
+    fn is_spark_wallet_ready(&self) -> bool {
+        #[cfg(feature = "spark")]
+        {
+            use crate::stores::spark;
+            spark::is_wallet_ready()
+                || (spark::has_active_spark_key()
+                    && spark::has_effective_api_key()
+                    && spark::check_terms_accepted())
+        }
+        #[cfg(not(feature = "spark"))]
+        {
+            false
+        }
+    }
+
     fn is_scruple_wallet_ready(&self) -> bool {
         #[cfg(feature = "scruple")]
         {

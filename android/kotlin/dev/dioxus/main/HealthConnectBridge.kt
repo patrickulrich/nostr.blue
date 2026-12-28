@@ -43,6 +43,12 @@ object HealthConnectBridge {
     private const val MAX_SESSIONS = 200
     private const val MAX_AGGREGATE_CALLS = 50
 
+    /** Minimum permission required to read finished workout sessions. */
+    val REQUIRED_PERMISSIONS = setOf(
+        androidx.health.connect.client.permission.HealthPermission
+            .getReadPermission(ExerciseSessionRecord::class),
+    )
+
     /** Read permissions for the seven record types the suggestion needs. */
     val PERMISSIONS = setOf(
         androidx.health.connect.client.permission.HealthPermission
@@ -77,6 +83,70 @@ object HealthConnectBridge {
     } catch (t: Throwable) {
         android.util.Log.w(TAG, "Health Connect availability check failed", t)
         false
+    }
+
+    /**
+     * True when the minimum required permission ([ExerciseSessionRecord]) is granted,
+     * allowing workout import even when optional metric permissions were declined.
+     */
+    fun hasMinimumPermissions(context: Context): Boolean = try {
+        val client = HealthConnectClient.getOrCreate(context)
+        runBlocking {
+            client.permissionController.getGrantedPermissions().containsAll(REQUIRED_PERMISSIONS)
+        }
+    } catch (e: Throwable) {
+        android.util.Log.w(TAG, "Health Connect minimum permission check failed", e)
+        false
+    }
+
+    /**
+     * Returns `"full"` when all 7 permissions are granted, `"partial"` when
+     * [REQUIRED_PERMISSIONS] are granted (optional metrics may be missing),
+     * or `"none"` otherwise / on OEM service-bind failure.
+     */
+    fun getPermissionStatus(context: Context): String = try {
+        val client = HealthConnectClient.getOrCreate(context)
+        runBlocking {
+            val granted = client.permissionController.getGrantedPermissions()
+            when {
+                granted.containsAll(PERMISSIONS) -> "full"
+                granted.containsAll(REQUIRED_PERMISSIONS) -> "partial"
+                else -> "none"
+            }
+        }
+    } catch (e: Throwable) {
+        android.util.Log.w(TAG, "Health Connect permission status check failed", e)
+        "none"
+    }
+
+    /**
+     * Build the subset of aggregate metrics for which the user actually granted
+     * read permission so [HealthConnectClient.aggregate] never throws
+     * [SecurityException] under partial grants.
+     */
+    private fun buildAllowedAggregateMetrics(granted: Set<String>): Set<AggregateMetric<*>> {
+        val metrics = mutableSetOf<AggregateMetric<*>>()
+        val hp = androidx.health.connect.client.permission.HealthPermission
+        if (granted.contains(hp.getReadPermission(DistanceRecord::class))) {
+            metrics.add(DistanceRecord.DISTANCE_TOTAL)
+        }
+        if (granted.contains(hp.getReadPermission(ActiveCaloriesBurnedRecord::class))) {
+            metrics.add(ActiveCaloriesBurnedRecord.ACTIVE_CALORIES_TOTAL)
+        }
+        if (granted.contains(hp.getReadPermission(TotalCaloriesBurnedRecord::class))) {
+            metrics.add(TotalCaloriesBurnedRecord.ENERGY_TOTAL)
+        }
+        if (granted.contains(hp.getReadPermission(HeartRateRecord::class))) {
+            metrics.add(HeartRateRecord.BPM_AVG)
+            metrics.add(HeartRateRecord.BPM_MAX)
+        }
+        if (granted.contains(hp.getReadPermission(StepsRecord::class))) {
+            metrics.add(StepsRecord.COUNT_TOTAL)
+        }
+        if (granted.contains(hp.getReadPermission(ElevationGainedRecord::class))) {
+            metrics.add(ElevationGainedRecord.ELEVATION_GAINED_TOTAL)
+        }
+        return metrics
     }
 
     /**
@@ -162,6 +232,11 @@ object HealthConnectBridge {
         }
         return try {
             runBlocking {
+                val granted = client.permissionController.getGrantedPermissions()
+                if (!granted.containsAll(REQUIRED_PERMISSIONS)) {
+                    return@runBlocking "[]"
+                }
+                val allowedMetrics = buildAllowedAggregateMetrics(granted)
                 val now = Instant.now()
                 // Clamp since < now so clock skew or stale cursors never throw IllegalArgumentException.
                 val sinceCandidate = Instant.ofEpochSecond(sinceEpochSeconds.coerceAtLeast(0L))
@@ -195,8 +270,8 @@ object HealthConnectBridge {
                 val array = JSONArray()
                 var aggregateCount = 0
                 for (session in collected) {
-                    val allowAggregate = aggregateCount < MAX_AGGREGATE_CALLS
-                    val mapped = mapSession(context, client, session, allowAggregate)
+                    val allowAggregate = allowedMetrics.isNotEmpty() && aggregateCount < MAX_AGGREGATE_CALLS
+                    val mapped = mapSession(context, client, session, allowAggregate, allowedMetrics)
                     if (mapped != null) {
                         if (allowAggregate) aggregateCount += 1
                         array.put(mapped)
@@ -216,6 +291,7 @@ object HealthConnectBridge {
         client: HealthConnectClient,
         session: ExerciseSessionRecord,
         allowAggregate: Boolean,
+        allowedMetrics: Set<AggregateMetric<*>>,
     ): JSONObject? {
         val code = exerciseCode(session.exerciseType) ?: run {
             android.util.Log.d(
@@ -230,7 +306,11 @@ object HealthConnectBridge {
             android.util.Log.d(TAG, "Skipping session with non-positive duration")
             return null
         }
-        val totals = if (allowAggregate) aggregate(client, session) else null
+        val totals = if (allowAggregate && allowedMetrics.isNotEmpty()) {
+            aggregate(client, session, allowedMetrics)
+        } else {
+            null
+        }
         val obj = JSONObject()
         obj.put("id", session.metadata.id)
         obj.put("exercise", code)
@@ -266,28 +346,24 @@ object HealthConnectBridge {
     private fun longValue(totals: AggregationResult?, metric: AggregateMetric<Long>): Long? =
         totals?.get(metric)
 
-    /** One aggregate request over the exact session window, all 7 metrics. */
+    /** One aggregate request over the exact session window for granted metrics only. */
     private suspend fun aggregate(
         client: HealthConnectClient,
         session: ExerciseSessionRecord,
-    ): AggregationResult? = try {
-        client.aggregate(
-            AggregateRequest(
-                metrics = setOf(
-                    DistanceRecord.DISTANCE_TOTAL,
-                    ActiveCaloriesBurnedRecord.ACTIVE_CALORIES_TOTAL,
-                    TotalCaloriesBurnedRecord.ENERGY_TOTAL,
-                    HeartRateRecord.BPM_AVG,
-                    HeartRateRecord.BPM_MAX,
-                    StepsRecord.COUNT_TOTAL,
-                    ElevationGainedRecord.ELEVATION_GAINED_TOTAL,
-                ),
-                timeRangeFilter = TimeRangeFilter.between(session.startTime, session.endTime),
+        allowedMetrics: Set<AggregateMetric<*>>,
+    ): AggregationResult? {
+        if (allowedMetrics.isEmpty()) return null
+        return try {
+            client.aggregate(
+                AggregateRequest(
+                    metrics = allowedMetrics,
+                    timeRangeFilter = TimeRangeFilter.between(session.startTime, session.endTime),
+                )
             )
-        )
-    } catch (e: Throwable) {
-        android.util.Log.w(TAG, "Failed to aggregate workout metrics", e)
-        null
+        } catch (e: Throwable) {
+            android.util.Log.w(TAG, "Failed to aggregate workout metrics", e)
+            null
+        }
     }
 
     /**

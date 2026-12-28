@@ -600,6 +600,20 @@ pub fn validate_outbound_url(raw: &str, allow_onion_http: bool) -> Result<reqwes
     )
 }
 
+/// Validate an explicitly user-configured self-hosted HTTP(S) server URL (such
+/// as a LAN/localhost LibreWXR radar server) while still enforcing HTTPS on
+/// public clearnet hosts and rejecting embedded credentials, link-local/metadata
+/// ranges (`169.254.0.0/16`, `fe80::/10`), and unspecified addresses.
+pub fn validate_user_configured_url(
+    raw: &str,
+    allow_onion_http: bool,
+) -> Result<reqwest::Url, String> {
+    nostrblue_protocol::validation::validate_user_configured_http_url(
+        raw,
+        allow_onion_http && is_proxy_active(),
+    )
+}
+
 /// Validate a remote media/feed download URL (podcast RSS, chapters, transcripts,
 /// enclosures) against SSRF and embedded credentials while permitting public
 /// clearnet `http://` URLs.

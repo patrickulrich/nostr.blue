@@ -113,6 +113,7 @@ pub fn Calendar() -> Element {
             if let Some(pk) = pk_opt {
                 match calendar_store::fetch_personal_calendar_events().await {
                     Ok(fetched) if !load_guard.is_stale(stamp) => {
+                        calendar_store::cache_personal_events_for_reminders(fetched.clone());
                         calendar_store::check_and_fire_due_reminders(&fetched);
                         personal_events.set(fetched);
                     }
@@ -223,25 +224,9 @@ pub fn Calendar() -> Element {
         calendar_store::collect_marmot_group_events()
     });
 
-    // Periodic 60-second OS reminder check while mounted and signed in.
-    use_effect(move || {
-        if !is_logged_in {
-            return;
-        }
-        spawn(async move {
-            loop {
-                crate::platform::timer::sleep_ms(60_000).await;
-                if auth_store::get_pubkey().is_none() {
-                    break;
-                }
-                let mut check_list = personal_events.peek().clone();
-                if SETTINGS.resolve().calendar().peek().layer_visibility.marmot_groups {
-                    check_list.extend(marmot_collected.peek().0.clone());
-                }
-                calendar_store::check_and_fire_due_reminders(&check_list);
-            }
-        });
-    });
+    // Background 60-second OS reminders run globally in `watchers.rs` via
+    // `calendar_store::tick_background_reminders()`, so reminders continue
+    // firing after navigating away from `/calendar`.
 
     // Classify personal events into core layers & Pending Invitations Inbox.
     let layer_stats = use_memo(move || {

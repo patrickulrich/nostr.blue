@@ -87,6 +87,56 @@ const MAX_RECENT_POSITIONS: usize = 4;
 const FAVORITES_STORAGE_KEY_PREFIX: &str = "nostr_blue_bible_favorite_translations";
 const LAST_POSITION_STORAGE_KEY_PREFIX: &str = "nostr_blue_bible_last_position";
 const RECENT_POSITIONS_STORAGE_KEY_PREFIX: &str = "nostr_blue_bible_recent_positions_v1";
+const BIBLE_CATALOG_CACHE_KEY: &str = "nostr_blue_bible_catalog_v1";
+
+static BIBLE_CATALOG_REFRESH_IN_FLIGHT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn apply_translations_catalog(translations: Vec<Translation>) {
+    let favorites = FAVORITE_TRANSLATIONS.peek().clone();
+    let sorted = sort_translations_by_priority(translations.clone(), &favorites);
+    let grouped: Vec<(String, Vec<Translation>)> =
+        group_by_language(&sorted).into_iter().collect();
+    *ALL_TRANSLATIONS.write() = sorted;
+    *GROUPED_TRANSLATIONS.write() = std::sync::Arc::new(grouped);
+    *TRANSLATIONS.write() = translations;
+}
+
+fn merge_translations_dedup(
+    primary: Vec<Translation>,
+    secondary: Vec<Translation>,
+) -> Vec<Translation> {
+    let mut out = Vec::with_capacity(primary.len() + secondary.len());
+    let mut seen: HashSet<String> = HashSet::new();
+    for tr in primary.into_iter().chain(secondary) {
+        if seen.insert(tr.id.clone()) {
+            out.push(tr);
+        }
+    }
+    out
+}
+
+fn refresh_catalog_in_background() {
+    if BIBLE_CATALOG_REFRESH_IN_FLIGHT.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    crate::platform::spawn::spawn_forever_catch_unwind("bible_catalog_refresh", async move {
+        if let Ok(remote) = fetch_translations().await
+            && !remote.is_empty()
+        {
+            let _ = crate::platform::storage::set(BIBLE_CATALOG_CACHE_KEY, &remote);
+            if dioxus_core::Runtime::try_current().is_some() {
+                let offline_tr = match BibleOffline::open().await {
+                    Ok(store) => store.load_offline_translations().await,
+                    Err(_) => Vec::new(),
+                };
+                let merged = merge_translations_dedup(remote, offline_tr);
+                apply_translations_catalog(merged);
+            }
+        }
+        BIBLE_CATALOG_REFRESH_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
+    });
+}
 
 fn scoped_bible_key(prefix: &str) -> String {
     let scope = crate::stores::auth_store::get_pubkey()
@@ -217,8 +267,10 @@ pub fn cache_chapter(translation: &str, book: &str, chapter: u32, response: Chap
 pub fn cached_chapter_count() -> usize {
     CHAPTER_CACHE.lock().unwrap_or_else(|e| e.into_inner()).len()
 }
-/// Initialize the Bible store - fetch translations and default books
-/// Only marks as initialized after ALL setup completes successfully
+/// Initialize the Bible store offline-first:
+/// 1. Hydrate downloaded offline translations/books + cached catalog immediately.
+/// 2. Refresh the full online catalog non-blockingly in the background.
+/// 3. Only block on the network during a cold first run with zero offline/cached data.
 pub async fn initialize() -> StdResult<(), String> {
     if FAVORITE_TRANSLATIONS.peek().is_empty()
         && let Ok(favs) = crate::platform::storage::get::<Vec<String>>(
@@ -248,24 +300,69 @@ pub async fn initialize() -> StdResult<(), String> {
         return Ok(());
     }
     *LOADING_TRANSLATIONS.write() = true;
+
+    // Step 1: Hydrate offline downloaded translations + cached catalog first.
+    let offline_store = match BibleOffline::open().await {
+        Ok(store) => Some(store),
+        Err(e) => {
+            log::warn!("The offline Bible is not available: {e}");
+            None
+        }
+    };
+    let downloaded_ids = match offline_store.as_ref() {
+        Some(store) => store.downloaded().await.unwrap_or_default(),
+        None => Vec::new(),
+    };
+    *DOWNLOADED_TRANSLATIONS.write() = downloaded_ids.clone();
+
+    let offline_translations = match offline_store.as_ref() {
+        Some(store) if !downloaded_ids.is_empty() => store.load_offline_translations().await,
+        _ => Vec::new(),
+    };
+    let cached_catalog = crate::platform::storage::get::<Vec<Translation>>(BIBLE_CATALOG_CACHE_KEY)
+        .unwrap_or_default();
+    let local_translations = merge_translations_dedup(offline_translations, cached_catalog);
+
+    if !local_translations.is_empty() {
+        apply_translations_catalog(local_translations);
+        let desired = CURRENT_TRANSLATION.peek().clone();
+        let target_translation = if downloaded_ids.iter().any(|id| id == &desired) {
+            desired
+        } else if let Some(first_offline) = downloaded_ids.first() {
+            first_offline.clone()
+        } else {
+            desired
+        };
+
+        if let Some(store) = offline_store.as_ref()
+            && let Some(offline_books) = store.load_books_offline(&target_translation).await
+            && !offline_books.is_empty()
+        {
+            *CURRENT_BOOKS.write() = offline_books;
+            *CURRENT_TRANSLATION.write() = target_translation;
+            *LOADING_TRANSLATIONS.write() = false;
+            *BIBLE_STORE_INITIALIZED.write() = true;
+            refresh_catalog_in_background();
+            return Ok(());
+        }
+
+        // Cached catalog exists, but the selected translation isn't downloaded offline yet:
+        // try fetching its book list while still keeping catalog refresh non-blocking.
+        let books_res = load_books(&target_translation).await;
+        *LOADING_TRANSLATIONS.write() = false;
+        if books_res.is_ok() {
+            *BIBLE_STORE_INITIALIZED.write() = true;
+            refresh_catalog_in_background();
+            return Ok(());
+        }
+        return books_res.map(|_| ());
+    }
+
+    // Step 2: Cold first run with zero offline/cached data — fetch online inline.
     let result = async {
         let translations = fetch_translations().await?;
-        let favorites = FAVORITE_TRANSLATIONS.read().clone();
-        let sorted = sort_translations_by_priority(translations.clone(), &favorites);
-        let grouped: Vec<(String, Vec<Translation>)> =
-            group_by_language(&sorted).into_iter().collect();
-        *ALL_TRANSLATIONS.write() = sorted;
-        *GROUPED_TRANSLATIONS.write() = std::sync::Arc::new(grouped);
-        *TRANSLATIONS.write() = translations;
-        // A store that cannot be opened is logged and reads as empty: it
-        // must not keep the reader from starting.
-        *DOWNLOADED_TRANSLATIONS.write() = match BibleOffline::open().await {
-            Ok(store) => store.downloaded().await.unwrap_or_default(),
-            Err(e) => {
-                log::warn!("The offline Bible is not available: {e}");
-                Vec::new()
-            }
-        };
+        let _ = crate::platform::storage::set(BIBLE_CATALOG_CACHE_KEY, &translations);
+        apply_translations_catalog(translations);
         load_books(DEFAULT_TRANSLATION).await?;
         Ok(())
     }
@@ -276,13 +373,29 @@ pub async fn initialize() -> StdResult<(), String> {
     }
     result
 }
-/// Load books for a translation
+/// Load books for a translation (offline-first when downloaded).
 pub async fn load_books(translation: &str) -> StdResult<Vec<Book>, String> {
     *LATEST_REQUESTED_TRANSLATION.write() = translation.to_string();
     *LOADING_BOOKS.write() = true;
+    let is_downloaded = DOWNLOADED_TRANSLATIONS
+        .peek()
+        .iter()
+        .any(|id| id == translation);
+    if is_downloaded
+        && let Ok(store) = BibleOffline::open().await
+        && let Some(books) = store.load_books_offline(translation).await
+        && !books.is_empty()
+    {
+        if *LATEST_REQUESTED_TRANSLATION.peek() == translation {
+            *CURRENT_BOOKS.write() = books.clone();
+            *CURRENT_TRANSLATION.write() = translation.to_string();
+            *LOADING_BOOKS.write() = false;
+        }
+        return Ok(books);
+    }
     match fetch_books(translation).await {
         Ok(books) => {
-            if *LATEST_REQUESTED_TRANSLATION.read() == translation {
+            if *LATEST_REQUESTED_TRANSLATION.peek() == translation {
                 *CURRENT_BOOKS.write() = books.clone();
                 *CURRENT_TRANSLATION.write() = translation.to_string();
                 *LOADING_BOOKS.write() = false;
@@ -290,7 +403,7 @@ pub async fn load_books(translation: &str) -> StdResult<Vec<Book>, String> {
             Ok(books)
         }
         Err(e) => {
-            if *LATEST_REQUESTED_TRANSLATION.read() == translation {
+            if *LATEST_REQUESTED_TRANSLATION.peek() == translation {
                 *LOADING_BOOKS.write() = false;
             }
             Err(e)

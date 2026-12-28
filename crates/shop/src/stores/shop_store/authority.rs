@@ -361,31 +361,9 @@ pub async fn run_checkout_authority_preflight(
                         }
                     }
                 }
-                Kind::Metadata => {
-                    if let Some(auth) = merchant_authorities.get_mut(&author_hex)
-                        && let Ok(meta) = serde_json::from_str::<serde_json::Value>(&ev.content)
-                        && let Some(lud16) = meta
-                            .get("lud16")
-                            .and_then(|v| v.as_str())
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                    {
-                        auth.lud16 = Some(lud16.to_string());
-                    }
-                }
-                Kind::Custom(10019) => {
+                Kind::Metadata | Kind::Custom(10019) | Kind::Custom(10022) | Kind::Custom(10133) => {
                     if let Some(auth) = merchant_authorities.get_mut(&author_hex) {
-                        auth.has_cashu_mint = true;
-                    }
-                }
-                Kind::Custom(10022) => {
-                    if let Some(auth) = merchant_authorities.get_mut(&author_hex) {
-                        auth.has_bch_config = true;
-                    }
-                }
-                Kind::Custom(10133) => {
-                    if let Some(auth) = merchant_authorities.get_mut(&author_hex) {
-                        auth.has_scruple_config = true;
+                        apply_merchant_discovery_event(auth, &ev);
                     }
                 }
                 _ => {}
@@ -510,4 +488,94 @@ pub async fn run_checkout_authority_preflight(
         issues,
         verified_at: now,
     })
+}
+
+fn apply_merchant_discovery_event(
+    auth: &mut MerchantCheckoutAuthority,
+    ev: &nostr::event::Event,
+) {
+    match ev.kind {
+        Kind::Metadata => {
+            if let Ok(meta) = serde_json::from_str::<serde_json::Value>(&ev.content)
+                && let Some(lud16) = meta
+                    .get("lud16")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                auth.lud16 = Some(lud16.to_string());
+            }
+        }
+        Kind::Custom(10019) => {
+            auth.has_cashu_mint = true;
+        }
+        Kind::Custom(10022) => {
+            // Kind 10022 is Scruple Tip Configuration (`scruple_tips.rs`).
+            auth.has_scruple_config = true;
+        }
+        Kind::Custom(10133) => {
+            // Kind 10133 is NIP-A3 Payment Targets (`nipa3.rs`), which carries
+            // `bitcoincash` (BCH), `scruple`, `lightning`, `spark`, etc.
+            let targets = crate::utils::nips::nipa3::parse_payto_targets(ev);
+            if targets.iter().any(|t| {
+                t.payto_type == "bitcoincash"
+                    && nostrblue_protocol::nips::bch_tips::is_valid_cashaddr(&t.address)
+            }) {
+                auth.has_bch_config = true;
+            }
+            if targets.iter().any(|t| t.payto_type == "scruple") {
+                auth.has_scruple_config = true;
+            }
+            if auth.lud16.is_none()
+                && let Some(ln) = targets
+                    .iter()
+                    .find(|t| t.payto_type == "lightning" && !t.address.is_empty())
+            {
+                auth.lud16 = Some(ln.address.clone());
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nostr::event::{EventBuilder, FinalizeEvent, Tag};
+    use nostr::key::Keys;
+
+    #[test]
+    fn discovery_maps_10022_to_scruple_and_10133_bitcoincash_to_bch() {
+        let keys = Keys::generate();
+        let mut auth = MerchantCheckoutAuthority {
+            merchant_pubkey: keys.public_key().to_hex(),
+            ..Default::default()
+        };
+
+        let ev_10022 = EventBuilder::new(Kind::Custom(10022), "")
+            .finalize(&keys)
+            .unwrap();
+        apply_merchant_discovery_event(&mut auth, &ev_10022);
+        assert!(auth.has_scruple_config);
+        assert!(!auth.has_bch_config);
+
+        let mut auth_bch = MerchantCheckoutAuthority {
+            merchant_pubkey: keys.public_key().to_hex(),
+            ..Default::default()
+        };
+        let ev_10133 = EventBuilder::new(Kind::Custom(10133), "")
+            .tag(
+                Tag::parse([
+                    "payto",
+                    "bitcoincash",
+                    "bitcoincash:qpm2qsznhks23z7629mms6s4cwef74vcwvy22gdx6a",
+                ])
+                .unwrap(),
+            )
+            .finalize(&keys)
+            .unwrap();
+        apply_merchant_discovery_event(&mut auth_bch, &ev_10133);
+        assert!(auth_bch.has_bch_config);
+        assert!(!auth_bch.has_scruple_config);
+    }
 }

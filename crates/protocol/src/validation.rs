@@ -248,6 +248,55 @@ pub fn validate_public_outbound_url(raw: &str, allow_onion_http: bool) -> Result
     Ok(parsed)
 }
 
+fn is_link_local_or_unspecified(url: &url::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(addr)) => addr.is_link_local() || addr.is_unspecified(),
+        Some(url::Host::Ipv6(addr)) => {
+            if let Some(v4) = addr.to_ipv4_mapped() {
+                v4.is_link_local() || v4.is_unspecified()
+            } else {
+                addr.is_unspecified() || (addr.segments()[0] & 0xffc0) == 0xfe80
+            }
+        }
+        Some(url::Host::Domain(_)) => false,
+        None => true,
+    }
+}
+
+/// Validate an **explicitly user-configured** self-hosted HTTP(S) endpoint
+/// (e.g., a LAN/localhost LibreWXR radar server):
+/// - Must parse cleanly as an absolute URL with a host and no embedded userinfo.
+/// - Rejects cloud metadata / link-local (`169.254.0.0/16`, `fe80::/10`) and
+///   unspecified (`0.0.0.0`, `::`) addresses.
+/// - Public clearnet hosts still MUST use `https://` (or `http://*.onion` when
+///   `allow_onion_http` is `true`).
+/// - User-configured RFC 1918 LAN, IPv6 ULA, loopback, and `.local` hosts may
+///   use `http://` or `https://`.
+pub fn validate_user_configured_http_url(
+    raw: &str,
+    allow_onion_http: bool,
+) -> Result<url::Url, String> {
+    let parsed = url::Url::parse(raw.trim()).map_err(|e| format!("Invalid URL: {e}"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Embedded credentials in URL are not allowed".to_string());
+    }
+    if parsed.host().is_none() {
+        return Err("URL must include a host".to_string());
+    }
+    if is_link_local_or_unspecified(&parsed) {
+        return Err("Link-local and unspecified addresses are not allowed".to_string());
+    }
+    if is_public_host(&parsed) {
+        return validate_public_outbound_url(raw, allow_onion_http);
+    }
+    match parsed.scheme() {
+        "https" | "http" => Ok(parsed),
+        other => Err(format!(
+            "Unsupported URL scheme '{other}': expected http or https"
+        )),
+    }
+}
+
 /// Validate a remote media/feed download URL (podcast RSS feeds, chapters,
 /// transcripts, media enclosures) against SSRF and embedded credentials while
 /// permitting legitimate public clearnet `http://` podcast feeds & enclosures.

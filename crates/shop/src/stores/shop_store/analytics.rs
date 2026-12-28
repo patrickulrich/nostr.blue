@@ -309,7 +309,16 @@ pub fn evaluate_merchant_readiness(
         },
         MerchantReadinessCheck {
             id: "payment_rail",
-            label: "Payment Rail (Lightning / Cashu / BCH / Scruple)",
+            label: if cfg!(any(
+                feature = "cashu",
+                feature = "spark",
+                feature = "bch",
+                feature = "scruple"
+            )) {
+                "Payment Rail (Lightning / Spark / Cashu / BCH / Scruple)"
+            } else {
+                "Payment Rail (Lightning / NWC / NIP-A3)"
+            },
             passed: has_payment_rail,
             detail: if has_payment_rail {
                 "At least one instant settlement rail is active".to_string()

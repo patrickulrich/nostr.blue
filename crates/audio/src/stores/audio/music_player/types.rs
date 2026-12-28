@@ -120,6 +120,23 @@ pub struct ShowPlaybackPrefs {
     pub skip_outro_secs: u32,
 }
 
+/// Runtime DSP availability/status for spoken-word speech enhancement
+/// (Voice Boost & Skip Silence) surfaced honestly in `AudioControlsSheet`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AudioDspStatus {
+    /// Android ExoPlayer / LoudnessEnhancer native DSP (unaffected by browser CORS).
+    Native,
+    /// Web/Desktop Web Audio API DSP graph is attached and actively processing audio.
+    WebAudioActive,
+    /// Current remote stream host lacks CORS headers; Web Audio cannot process it safely.
+    CrossOriginRestricted,
+    /// Current browser/WebView lacks Web Audio API support.
+    Unsupported,
+    /// Neither Voice Boost nor Skip Silence is active on the current track.
+    #[default]
+    Inactive,
+}
+
 /// Nested overlay/sheet active inside the global audio player.
 /// Dismissed by Android hardware Back before collapsing `PlayerExpanded`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

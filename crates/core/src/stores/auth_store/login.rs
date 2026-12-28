@@ -656,6 +656,26 @@ pub async fn login_with_browser_extension() -> Result<(), String> {
         Err("Browser extension login is only available in browser".to_string())
     }
 }
+/// Read the active NIP-07 browser extension public key (hex) without mutating
+/// the current session — used by `Add Account` to reject re-adding the active key.
+pub async fn peek_browser_extension_pubkey() -> Result<String, String> {
+    #[cfg(target_family = "wasm")]
+    {
+        let browser_signer = BrowserSigner::new()
+            .map_err(|e| format!("Failed to initialize browser signer: {}", e))?;
+        let signer = SignerType::BrowserExtension(Arc::new(browser_signer));
+        let pubkey = crate::platform::future::with_timeout_ms(signer.public_key(), 10_000)
+            .await
+            .map_err(|_| "Browser extension did not respond within 10 seconds".to_string())?
+            .map_err(|e| format!("Failed to get public key from extension: {}", e))?;
+        Ok(pubkey.to_hex())
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        Err("Browser extension login is only available in browser".to_string())
+    }
+}
+
 /// Check if browser extension (NIP-07) is available
 #[cfg_attr(not(feature = "web"), allow(dead_code))]
 pub fn is_browser_extension_available() -> bool {

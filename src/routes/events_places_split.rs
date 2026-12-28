@@ -29,6 +29,9 @@ fn ensure_events_places_chunk_initialized() {
             nostrblue_events_places::stores::calendar_store::clear_caches();
             nostrblue_events_places::stores::trip_companion_store::clear_trip_companion_state();
         });
+        lifecycle::register_calendar_reminders_tick_hook(|| {
+            Box::pin(nostrblue_events_places::stores::calendar_store::tick_background_reminders())
+        });
         lifecycle::register_vertical_trim_hook(|level| match level {
             TrimLevel::Moderate => {
                 #[cfg(feature = "places")]
@@ -56,6 +59,7 @@ pub fn ensure_events_places_chunk_initialized_for_test() {
 
 #[derive(Clone, PartialEq)]
 pub enum EventsPlacesChunkArgs {
+    EnsureInit,
     Maps { query: MapQuery },
     Events,
     Calendar,
@@ -94,6 +98,7 @@ pub enum EventsPlacesChunkArgs {
 fn render_events_places_chunk(args: EventsPlacesChunkArgs) -> Element {
     ensure_events_places_chunk_initialized();
     match args {
+        EventsPlacesChunkArgs::EnsureInit => rsx! {},
         EventsPlacesChunkArgs::Maps { query } => {
             rsx! { nostrblue_events_places::routes::maps::Maps { query } }
         }
@@ -173,6 +178,17 @@ crate::define_vertical_loader!(
     module = "events_places",
     entry = render_events_places_chunk
 );
+
+/// Ensure the `events_places` split chunk is loaded and has registered the
+/// background calendar-reminders hook without statically importing
+/// `nostrblue_events_places` into `main.wasm`.
+pub async fn ensure_events_places_loaded() -> bool {
+    if !EVENTS_PLACES_LOADER.load().await {
+        return false;
+    }
+    let _ = EVENTS_PLACES_LOADER.try_call(EventsPlacesChunkArgs::EnsureInit);
+    true
+}
 
 #[component]
 pub fn Maps(query: MapQuery) -> Element {

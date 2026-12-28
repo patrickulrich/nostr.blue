@@ -38,7 +38,23 @@ pub fn RecipeCookMode(naddr: String) -> Element {
     let mut step_index = use_signal(|| 0usize);
     let mut checked_prep = use_signal(Vec::<usize>::new);
     let mut wake_lock_on = use_signal(|| false);
+    let mut wake_lock_supported = use_signal(|| false);
+    let mut wake_lock_error = use_signal(|| Option::<String>::None);
+    let mut tts_supported = use_signal(|| false);
+    let mut tts_speaking = use_signal(|| false);
     let mut active_timers = use_signal(Vec::<ActiveKitchenTimer>::new);
+
+    use_effect(move || {
+        spawn(async move {
+            wake_lock_supported.set(crate::platform::wake_lock::is_supported().await);
+            tts_supported.set(crate::platform::tts::is_supported().await);
+        });
+    });
+
+    use_drop(move || {
+        crate::platform::wake_lock::release_sync();
+        crate::platform::tts::stop();
+    });
 
     let add_timer = use_callback(move |(label, secs): (String, u64)| {
         active_timers.write().push(ActiveKitchenTimer {
@@ -51,17 +67,20 @@ pub fn RecipeCookMode(naddr: String) -> Element {
     });
 
     let toggle_wake_lock = move |_| {
-        let next = !*wake_lock_on.peek();
-        wake_lock_on.set(next);
-        #[cfg(feature = "web")]
-        {
-            let script = if next {
-                "if (navigator.wakeLock) { navigator.wakeLock.request('screen').then(l => { window.__nbWakeLock = l; }).catch(() => {}); }"
-            } else {
-                "if (window.__nbWakeLock) { window.__nbWakeLock.release().catch(() => {}); window.__nbWakeLock = null; }"
-            };
-            let _ = dioxus::document::eval(script);
-        }
+        let want_on = !*wake_lock_on.peek();
+        wake_lock_error.set(None);
+        spawn(async move {
+            match crate::platform::wake_lock::set_keep_screen_on(want_on).await {
+                Ok(active) => {
+                    wake_lock_on.set(active);
+                    wake_lock_error.set(None);
+                }
+                Err(err) => {
+                    wake_lock_on.set(false);
+                    wake_lock_error.set(Some(err));
+                }
+            }
+        });
     };
 
     let state = recipe_res.state();
@@ -93,18 +112,20 @@ pub fn RecipeCookMode(naddr: String) -> Element {
                         {
                             KitchenSoundtrackPill { soundtrack_coord: sc.clone() }
                         }
-                        button {
-                            r#type: "button",
-                            class: if *wake_lock_on.read() {
-                                "inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full text-xs font-semibold bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30 cursor-pointer"
-                            } else {
-                                "inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full text-xs font-medium border border-border text-muted-foreground hover:text-foreground cursor-pointer"
-                            },
-                            title: "Keep screen awake while cooking",
-                            onclick: toggle_wake_lock,
-                            SunIcon { class: "w-3.5 h-3.5".to_string() }
-                            span { class: "hidden sm:inline",
-                                if *wake_lock_on.read() { "Awake On" } else { "Stay Awake" }
+                        if *wake_lock_supported.read() {
+                            button {
+                                r#type: "button",
+                                class: if *wake_lock_on.read() {
+                                    "inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full text-xs font-semibold bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30 cursor-pointer"
+                                } else {
+                                    "inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full text-xs font-medium border border-border text-muted-foreground hover:text-foreground cursor-pointer"
+                                },
+                                title: "Keep screen awake while cooking",
+                                onclick: toggle_wake_lock,
+                                SunIcon { class: "w-3.5 h-3.5".to_string() }
+                                span { class: "hidden sm:inline",
+                                    if *wake_lock_on.read() { "Awake On" } else { "Stay Awake" }
+                                }
                             }
                         }
                     }
@@ -112,6 +133,19 @@ pub fn RecipeCookMode(naddr: String) -> Element {
             }
 
             div { class: "flex-1 max-w-3xl w-full mx-auto px-4 py-6 flex flex-col gap-6",
+                if let Some(err) = wake_lock_error.read().as_ref() {
+                    div {
+                        role: "status",
+                        class: "px-3.5 py-2 rounded-xl border border-amber-500/30 bg-amber-500/10 text-xs text-amber-700 dark:text-amber-300 flex items-center justify-between gap-2",
+                        span { "{err}" }
+                        button {
+                            r#type: "button",
+                            class: "font-semibold hover:underline cursor-pointer",
+                            onclick: move |_| wake_lock_error.set(None),
+                            "Dismiss"
+                        }
+                    }
+                }
                 match &*state.read() {
                     NostrResourceState::Initializing | NostrResourceState::AuthRequired | NostrResourceState::Loading => rsx! {
                         ClientInitializing {}
@@ -130,6 +164,11 @@ pub fn RecipeCookMode(naddr: String) -> Element {
                         let parsed = r.parsed.clone().unwrap_or_else(|| {
                             nostrblue_protocol::recipes::recipe::parse_recipe_lenient(&r.event.content)
                         });
+                        let ingredient_count = parsed
+                            .ingredients
+                            .iter()
+                            .filter(|i| !i.starts_with("### "))
+                            .count();
                         let action_steps: Vec<String> = parsed
                             .directions
                             .iter()
@@ -150,9 +189,13 @@ pub fn RecipeCookMode(naddr: String) -> Element {
                                     } else {
                                         "inline-flex items-center gap-1.5 px-4 py-2 rounded-full text-sm font-medium bg-muted text-muted-foreground hover:text-foreground cursor-pointer"
                                     },
-                                    onclick: move |_| stage.set(CookStage::Prep),
+                                    onclick: move |_| {
+                                        crate::platform::tts::stop();
+                                        tts_speaking.set(false);
+                                        stage.set(CookStage::Prep);
+                                    },
                                     UtensilsIcon { class: "w-4 h-4".to_string() }
-                                    "1. Mise en Place ({parsed.ingredients.len()})"
+                                    "1. Mise en Place ({ingredient_count})"
                                 }
                                 button {
                                     r#type: "button",
@@ -161,7 +204,11 @@ pub fn RecipeCookMode(naddr: String) -> Element {
                                     } else {
                                         "inline-flex items-center gap-1.5 px-4 py-2 rounded-full text-sm font-medium bg-muted text-muted-foreground hover:text-foreground cursor-pointer"
                                     },
-                                    onclick: move |_| stage.set(CookStage::Cook),
+                                    onclick: move |_| {
+                                        crate::platform::tts::stop();
+                                        tts_speaking.set(false);
+                                        stage.set(CookStage::Cook);
+                                    },
                                     ChefHatIcon { class: "w-4 h-4".to_string() }
                                     "2. Cook ({total_steps} steps)"
                                 }
@@ -237,22 +284,33 @@ pub fn RecipeCookMode(naddr: String) -> Element {
                                                             span { class: "px-3 py-1 rounded-full font-bold uppercase tracking-wider bg-primary/15 text-primary",
                                                                 "Step {cur_idx + 1} of {total_steps} · {phase.label()}"
                                                             }
-                                                            button {
-                                                                r#type: "button",
-                                                                class: "inline-flex items-center gap-1 px-3 py-1 rounded-full border border-border hover:bg-accent text-foreground font-medium cursor-pointer",
-                                                                title: "Read step aloud",
-                                                                onclick: move |_| {
-                                                                    #[cfg(feature = "web")]
-                                                                    {
-                                                                        let encoded = serde_json::to_string(&text_for_tts).unwrap_or_default();
-                                                                        let script = format!(
-                                                                            "if (window.speechSynthesis) {{ window.speechSynthesis.cancel(); window.speechSynthesis.speak(new SpeechSynthesisUtterance({encoded})); }}"
-                                                                        );
-                                                                        let _ = dioxus::document::eval(&script);
+                                                            if *tts_supported.read() {
+                                                                div { class: "flex items-center gap-1.5",
+                                                                    button {
+                                                                        r#type: "button",
+                                                                        class: "inline-flex items-center gap-1 px-3 py-1 rounded-full border border-border hover:bg-accent text-foreground font-medium cursor-pointer",
+                                                                        title: "Read step aloud",
+                                                                        onclick: move |_| {
+                                                                            if crate::platform::tts::speak(&text_for_tts).is_ok() {
+                                                                                tts_speaking.set(true);
+                                                                            }
+                                                                        },
+                                                                        VolumeIcon { class: "w-3.5 h-3.5".to_string() }
+                                                                        "Read Aloud"
                                                                     }
-                                                                },
-                                                                VolumeIcon { class: "w-3.5 h-3.5".to_string() }
-                                                                "Read Aloud"
+                                                                    if *tts_speaking.read() {
+                                                                        button {
+                                                                            r#type: "button",
+                                                                            class: "inline-flex items-center px-2.5 py-1 rounded-full border border-border hover:bg-accent text-muted-foreground hover:text-foreground font-medium cursor-pointer",
+                                                                            title: "Stop reading aloud",
+                                                                            onclick: move |_| {
+                                                                                crate::platform::tts::stop();
+                                                                                tts_speaking.set(false);
+                                                                            },
+                                                                            "Stop"
+                                                                        }
+                                                                    }
+                                                                }
                                                             }
                                                         }
                                                         div { class: "w-full h-2 rounded-full bg-muted overflow-hidden",
@@ -293,7 +351,11 @@ pub fn RecipeCookMode(naddr: String) -> Element {
                                                         r#type: "button",
                                                         disabled: cur_idx == 0,
                                                         class: "inline-flex items-center gap-2 px-5 py-3 rounded-full text-sm font-semibold border border-border bg-background hover:bg-accent disabled:opacity-40 cursor-pointer",
-                                                        onclick: move |_| step_index.set(cur_idx.saturating_sub(1)),
+                                                        onclick: move |_| {
+                                                            crate::platform::tts::stop();
+                                                            tts_speaking.set(false);
+                                                            step_index.set(cur_idx.saturating_sub(1));
+                                                        },
                                                         ChevronLeftAlt2Icon { class: "w-4 h-4".to_string() }
                                                         "Previous"
                                                     }
@@ -301,7 +363,11 @@ pub fn RecipeCookMode(naddr: String) -> Element {
                                                         button {
                                                             r#type: "button",
                                                             class: "inline-flex items-center gap-2 px-7 py-3 rounded-full text-sm font-bold bg-primary text-primary-foreground hover:bg-primary/90 cursor-pointer",
-                                                            onclick: move |_| step_index.set(cur_idx + 1),
+                                                            onclick: move |_| {
+                                                                crate::platform::tts::stop();
+                                                                tts_speaking.set(false);
+                                                                step_index.set(cur_idx + 1);
+                                                            },
                                                             "Next Step"
                                                             ChevronRightAlt2Icon { class: "w-4 h-4".to_string() }
                                                         }
@@ -309,13 +375,29 @@ pub fn RecipeCookMode(naddr: String) -> Element {
                                                         button {
                                                             r#type: "button",
                                                             class: "inline-flex items-center gap-2 px-7 py-3 rounded-full text-sm font-bold bg-emerald-600 text-white hover:bg-emerald-700 cursor-pointer",
-                                                            onclick: move |_| stage.set(CookStage::Done),
+                                                            onclick: move |_| {
+                                                                crate::platform::tts::stop();
+                                                                tts_speaking.set(false);
+                                                                stage.set(CookStage::Done);
+                                                            },
                                                             CheckCircleIcon { class: "w-4 h-4".to_string() }
                                                             "Finish Dish"
                                                         }
                                                     }
                                                 }
                                             }
+                                        }
+                                    }
+                                } else {
+                                    div { class: "rounded-3xl border border-border bg-card p-8 text-center space-y-4 my-auto",
+                                        p { class: "text-base font-semibold text-foreground",
+                                            "No cooking steps listed for this recipe."
+                                        }
+                                        button {
+                                            r#type: "button",
+                                            class: "px-5 py-2.5 rounded-full text-sm font-semibold border border-border hover:bg-accent cursor-pointer",
+                                            onclick: move |_| stage.set(CookStage::Prep),
+                                            "Back to Ingredients"
                                         }
                                     }
                                 }

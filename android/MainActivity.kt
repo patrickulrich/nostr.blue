@@ -13,6 +13,7 @@ import android.os.Build
 import android.os.Bundle
 import android.util.Log
 import android.util.Base64InputStream
+import android.view.WindowManager
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.ActivityResult
 import androidx.activity.result.ActivityResultLauncher
@@ -385,6 +386,10 @@ class MainActivity : WryActivity() {
 
     override fun onDestroy() {
         unregisterNetworkCallback()
+        try {
+            window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } catch (_: Exception) {}
+        TextToSpeechBridge.shutdown()
         synchronized(lock) {
             if (instance === this) {
                 instance = null
@@ -1053,12 +1058,20 @@ class MainActivity : WryActivity() {
             if (HealthConnectBridge.isAvailable(context)) "true" else "false"
 
         /**
-         * True when every Health Connect read permission is granted.
+         * True when at least the minimum Health Connect read permission
+         * (`ExerciseSessionRecord`) is granted (supporting partial grants).
          * Returns "false" on OEM service-bind failures (never throws).
          */
         @JvmStatic
         fun hasHealthConnectPermissions(context: Context): String =
-            if (HealthConnectBridge.hasAllPermissions(context)) "true" else "false"
+            if (HealthConnectBridge.hasMinimumPermissions(context)) "true" else "false"
+
+        /**
+         * Detailed Health Connect grant level: `"full"`, `"partial"`, or `"none"`.
+         */
+        @JvmStatic
+        fun getHealthConnectPermissionStatus(context: Context): String =
+            HealthConnectBridge.getPermissionStatus(context)
 
         /**
          * Fire the Health Connect permission activity; the grant result is
@@ -2154,6 +2167,52 @@ class MainActivity : WryActivity() {
         @JvmStatic
         fun stopNativeAudio(context: Context): String {
             return NativeAudioBridge.stop(context)
+        }
+
+        /**
+         * Toggle [WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON] on the active Activity window.
+         * Called from Rust (`platform::wake_lock`) via JNI.
+         */
+        @JvmStatic
+        fun setKeepScreenOn(context: Context, enabled: Boolean): String = try {
+            val activeActivity = synchronized(lock) { instance } ?: (context as? Activity)
+            if (activeActivity == null) {
+                "error:no_activity"
+            } else {
+                activeActivity.runOnUiThread {
+                    try {
+                        if (enabled) {
+                            activeActivity.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                        } else {
+                            activeActivity.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                        }
+                    } catch (e: Throwable) {
+                        Log.w(TAG, "setKeepScreenOn UI update failed", e)
+                    }
+                }
+                "ok"
+            }
+        } catch (e: Throwable) {
+            Log.e(TAG, "setKeepScreenOn failed", e)
+            "error:${e.message ?: "keep screen on failed"}"
+        }
+
+        /**
+         * Speak text via pure AOSP Android TextToSpeech.
+         * Called from Rust (`platform::tts`) via JNI.
+         */
+        @JvmStatic
+        fun speakText(context: Context, text: String): String =
+            TextToSpeechBridge.speak(context, text)
+
+        /**
+         * Stop any active Android TextToSpeech utterance.
+         * Called from Rust (`platform::tts`) via JNI.
+         */
+        @JvmStatic
+        fun stopSpeaking(context: Context): String {
+            val _unused = context
+            return TextToSpeechBridge.stop()
         }
 
         @JvmStatic

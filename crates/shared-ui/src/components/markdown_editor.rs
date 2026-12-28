@@ -2,12 +2,11 @@
 //!
 //! A full-featured markdown editor with preview modes, formatting toolbar,
 //! and keyboard shortcut support.
-use super::markdown_toolbar::apply_markdown_format;
-#[cfg(feature = "web")]
-use super::markdown_toolbar::set_textarea_cursor;
 use super::markdown_toolbar::{
-    get_textarea_cursor, textarea_selection_supported, MarkdownFormat, MarkdownToolbar,
+    apply_markdown_format, get_textarea_selection, set_textarea_cursor_async,
+    textarea_selection_supported, MarkdownFormat, MarkdownToolbar,
 };
+use crate::hooks::use_stale_guard;
 use crate::utils::markdown::render_markdown;
 use dioxus::prelude::*;
 use std::rc::Rc;
@@ -52,36 +51,48 @@ pub fn MarkdownEditor(mut props: MarkdownEditorProps) -> Element {
         )
     });
     let html_content = use_memo(move || render_markdown(&props.content.read()));
+    let mut last_selection = use_signal(|| (0usize, 0usize));
+    let selection_sync_guard = use_stale_guard();
+    let sync_selection = {
+        let content = props.content;
+        move || {
+            let id_str = (*textarea_id.peek()).clone();
+            let current = content.peek().clone();
+            let stamp = selection_sync_guard.bump();
+            spawn(async move {
+                if let Some(range) = get_textarea_selection(&id_str, &current).await
+                    && !selection_sync_guard.is_stale(stamp)
+                {
+                    last_selection.set(range);
+                }
+            });
+        }
+    };
     let handle_format = {
         let mut content = props.content;
         move |format: MarkdownFormat| {
-            let current_content = content.read().clone();
-            let id_str = (*textarea_id.read()).clone();
-            let Some((cursor_start, cursor_end)) = get_textarea_cursor(&id_str, &current_content)
-            else {
-                return;
-            };
-            let (new_content, cursor_after_format) =
-                apply_markdown_format(&current_content, cursor_start, cursor_end, format);
-            content.set(new_content.clone());
-            #[cfg(feature = "web")]
-            {
-                let id_clone = id_str.clone();
-                let new_cursor = cursor_after_format;
-                spawn(async move {
-                    crate::platform::timer::sleep_ms(10).await;
-                    set_textarea_cursor(&id_clone, new_cursor, &new_content);
-                });
-            }
-            #[cfg(not(feature = "web"))]
-            {
-                let _ = cursor_after_format;
-            }
+            let id_str = (*textarea_id.peek()).clone();
+            let fallback = *last_selection.peek();
+            spawn(async move {
+                let current_content = content.peek().clone();
+                let (cursor_start, cursor_end) =
+                    match get_textarea_selection(&id_str, &current_content).await {
+                        Some(range) => range,
+                        None => (
+                            fallback.0.min(current_content.len()),
+                            fallback.1.min(current_content.len()),
+                        ),
+                    };
+                let (new_content, cursor_after_format) =
+                    apply_markdown_format(&current_content, cursor_start, cursor_end, format);
+                content.set(new_content.clone());
+                last_selection.set((cursor_after_format, cursor_after_format));
+                crate::platform::timer::sleep_ms(10).await;
+                set_textarea_cursor_async(&id_str, cursor_after_format, &new_content).await;
+            });
         }
     };
-    let handle_keydown = {
-        let mut handle_format = handle_format;
-        move |evt: Event<KeyboardData>| {
+    let handle_keydown = move |evt: Event<KeyboardData>| {
             let modifiers = evt.modifiers();
             let ctrl_or_cmd = modifiers.ctrl() || modifiers.meta();
             if ctrl_or_cmd {
@@ -102,8 +113,7 @@ pub fn MarkdownEditor(mut props: MarkdownEditorProps) -> Element {
                     handle_format(f);
                 }
             }
-        }
-    };
+        };
     let mode_btn_class = |current: EditorMode, target: EditorMode| -> String {
         format!(
             "px-4 py-2 font-medium transition {}",
@@ -153,7 +163,13 @@ pub fn MarkdownEditor(mut props: MarkdownEditorProps) -> Element {
                             class: textarea_class,
                             placeholder: "{props.placeholder}",
                             value: "{props.content}",
-                            oninput: move |e| props.content.set(e.value()),
+                            oninput: move |e| {
+                                props.content.set(e.value());
+                                sync_selection();
+                            },
+                            onclick: move |_| sync_selection(),
+                            onkeyup: move |_| sync_selection(),
+                            onselect: move |_| sync_selection(),
                             onkeydown: handle_keydown,
                         }
                     },
@@ -186,7 +202,13 @@ pub fn MarkdownEditor(mut props: MarkdownEditorProps) -> Element {
                                     class: textarea_class,
                                     placeholder: "{props.placeholder}",
                                     value: "{props.content}",
-                                    oninput: move |e| props.content.set(e.value()),
+                                    oninput: move |e| {
+                                        props.content.set(e.value());
+                                        sync_selection();
+                                    },
+                                    onclick: move |_| sync_selection(),
+                                    onkeyup: move |_| sync_selection(),
+                                    onselect: move |_| sync_selection(),
                                     onkeydown: handle_keydown,
                                 }
                             }
@@ -217,7 +239,7 @@ pub fn MarkdownEditor(mut props: MarkdownEditorProps) -> Element {
             }
             div { class: "px-4 py-2 text-xs text-muted-foreground bg-muted/30 border-t border-border flex items-center justify-between",
                 span { "Markdown supported" }
-                if cfg!(feature = "web") {
+                if cfg!(any(feature = "web", feature = "desktop")) {
                     div { class: "flex items-center gap-3",
                         span { class: "hidden sm:inline-flex items-center gap-1",
                             kbd { class: "px-1.5 py-0.5 bg-muted rounded text-[10px] font-mono",
@@ -243,33 +265,76 @@ pub fn MarkdownEditor(mut props: MarkdownEditorProps) -> Element {
         }
     }
 }
-/// Insert text at the current cursor position in the editor
+/// Replace a `[start, end)` UTF-8 slice in `content` with `text_to_insert`,
+/// returning `(new_content, new_caret_utf8)`.
+fn replace_selection_range(
+    content: &str,
+    start: usize,
+    end: usize,
+    text_to_insert: &str,
+) -> (String, usize) {
+    let s = nostrblue_protocol::format::floor_char_boundary(content, start.min(content.len()));
+    let e = nostrblue_protocol::format::floor_char_boundary(content, end.min(content.len()));
+    let (s, e) = if s <= e { (s, e) } else { (e, s) };
+    let mut out = String::with_capacity(content.len() - (e - s) + text_to_insert.len());
+    out.push_str(&content[..s]);
+    out.push_str(text_to_insert);
+    out.push_str(&content[e..]);
+    (out, s + text_to_insert.len())
+}
+
+/// Insert text at the current cursor/selection in the editor across Web,
+/// Desktop, and Android (replacing any highlighted selection and restoring caret).
 ///
-/// This is useful for inserting content from external sources (e.g., image upload, mention dialog)
+/// This is useful for inserting content from external sources (e.g., image upload, mention dialog).
 pub fn insert_at_cursor(content: &mut Signal<String>, textarea_id: &str, text_to_insert: &str) {
-    let current_content = content.read().clone();
-    let cursor_start = get_textarea_cursor(textarea_id, &current_content)
-        .map(|(start, _)| start)
-        .unwrap_or_else(|| current_content.len());
-    let cursor_start = if current_content.is_char_boundary(cursor_start) {
-        cursor_start
-    } else {
-        (0..=cursor_start)
-            .rev()
-            .find(|&i| current_content.is_char_boundary(i))
-            .unwrap_or(0)
-    };
-    let before = &current_content[..cursor_start];
-    let after = &current_content[cursor_start..];
-    let new_content = format!("{}{}{}", before, text_to_insert, after);
-    content.set(new_content.clone());
+    let mut content_sig = *content;
+    let id = textarea_id.to_string();
+    let text = text_to_insert.to_string();
     #[cfg(feature = "web")]
     {
-        let id = textarea_id.to_string();
-        let new_cursor = cursor_start + text_to_insert.len();
+        let current_content = content_sig.peek().clone();
+        let (start, end) = super::markdown_toolbar::get_textarea_cursor(&id, &current_content)
+            .unwrap_or((current_content.len(), current_content.len()));
+        let (new_content, new_cursor) =
+            replace_selection_range(&current_content, start, end, &text);
+        content_sig.set(new_content.clone());
         spawn(async move {
             crate::platform::timer::sleep_ms(10).await;
-            set_textarea_cursor(&id, new_cursor, &new_content);
+            set_textarea_cursor_async(&id, new_cursor, &new_content).await;
         });
+    }
+    #[cfg(not(feature = "web"))]
+    {
+        spawn(async move {
+            let current_content = content_sig.peek().clone();
+            let (start, end) = get_textarea_selection(&id, &current_content)
+                .await
+                .unwrap_or((current_content.len(), current_content.len()));
+            let (new_content, new_cursor) =
+                replace_selection_range(&current_content, start, end, &text);
+            content_sig.set(new_content.clone());
+            crate::platform::timer::sleep_ms(10).await;
+            set_textarea_cursor_async(&id, new_cursor, &new_content).await;
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::replace_selection_range;
+
+    #[test]
+    fn insert_replaces_highlighted_selection_and_advances_caret() {
+        let (out, caret) = replace_selection_range("hello world", 6, 11, "nostr");
+        assert_eq!(out, "hello nostr");
+        assert_eq!(caret, 11);
+    }
+
+    #[test]
+    fn insert_clamps_non_char_boundaries_safely() {
+        let (out, caret) = replace_selection_range("a🚀b", 2, 5, "!");
+        assert_eq!(out, "a!b");
+        assert_eq!(caret, 2);
     }
 }

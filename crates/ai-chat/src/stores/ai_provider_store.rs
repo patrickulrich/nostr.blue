@@ -253,11 +253,16 @@ impl AiProviderConfig {
     }
 
     pub fn authentication_label(&self) -> &'static str {
-        match self.auth {
+        match &self.auth {
             ProviderAuth::PpqManaged { .. } => "Managed API Key",
             ProviderAuth::Routstr { .. } => "API Key or Cashu Token",
-            ProviderAuth::BearerToken(_) => "API Key",
-            ProviderAuth::XApiKey(_) => "API Key",
+            ProviderAuth::BearerToken(k) | ProviderAuth::XApiKey(k) => {
+                if k.trim().is_empty() {
+                    "None (Local)"
+                } else {
+                    "API Key"
+                }
+            }
         }
     }
 }

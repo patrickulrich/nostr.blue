@@ -82,7 +82,8 @@ pub use client_initializing::ClientInitializing;
 pub use composer::{
     ComposerAuthCard, ComposerCard, ComposerDraftBadge, ComposerField, ComposerMediaItem,
     ComposerMediaTray, ComposerSegmentedControl, ComposerShell, ComposerTagChips, ComposerWidth,
-    NostrOptionsCaps, NostrOptionsState, NostrPublishOptionsBar, SegmentedOption,
+    NostrOptionsCaps, NostrOptionsState, NostrPublishOptionsBar, SchedulePickerControls,
+    ScheduleTarget, SegmentedOption,
 };
 pub use composer_body::ComposerBody;
 pub use copy_button::CopyButton;

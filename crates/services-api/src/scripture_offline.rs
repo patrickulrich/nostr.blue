@@ -6,8 +6,60 @@
 //! two readers always used, so a translation downloaded before is still
 //! there.
 
-use crate::bible_api::{self, ChapterResponse, TranslationComplete};
-use crate::quran_api::{self, CompleteQuranData, SurahData};
+use crate::bible_api::{self, Book, ChapterResponse, CompleteBook, Translation, TranslationComplete};
+use crate::quran_api::{self, CompleteQuranData, Edition, SurahData, SurahRef};
+
+/// Convert offline `CompleteBook` entries into catalog [`Book`] summaries.
+pub fn complete_books_to_books(translation_id: &str, books: &[CompleteBook]) -> Vec<Book> {
+    books
+        .iter()
+        .map(|b| {
+            let first_ch = b
+                .chapters
+                .iter()
+                .map(|c| c.chapter.number)
+                .min()
+                .unwrap_or(1);
+            let last_ch = b
+                .chapters
+                .iter()
+                .map(|c| c.chapter.number)
+                .max()
+                .unwrap_or(b.number_of_chapters.max(first_ch));
+            Book {
+                id: b.id.clone(),
+                name: b.name.clone(),
+                common_name: b.common_name.clone(),
+                title: b.title.clone(),
+                order: b.order,
+                number_of_chapters: b.number_of_chapters,
+                first_chapter_number: first_ch,
+                first_chapter_api_link: format!("/api/{}/{}/{}.json", translation_id, b.id, first_ch),
+                last_chapter_number: last_ch,
+                last_chapter_api_link: format!("/api/{}/{}/{}.json", translation_id, b.id, last_ch),
+                total_number_of_verses: b.total_number_of_verses,
+                is_apocryphal: b.is_apocryphal,
+            }
+        })
+        .collect()
+}
+
+/// Convert offline [`SurahData`] entries into catalog [`SurahRef`] summaries.
+pub fn surahs_to_refs(surahs: &[SurahData]) -> Vec<SurahRef> {
+    let mut out: Vec<SurahRef> = surahs
+        .iter()
+        .map(|s| SurahRef {
+            number: s.number,
+            name: s.name.clone(),
+            english_name: s.english_name.clone(),
+            english_name_translation: s.english_name_translation.clone(),
+            number_of_ayahs: s.number_of_ayahs,
+            revelation_type: s.revelation_type.clone(),
+        })
+        .collect();
+    out.sort_by_key(|s| s.number);
+    out
+}
 
 /// A store of JSON documents, each under its own id.
 pub struct OfflineBlobs {
@@ -243,6 +295,28 @@ impl BibleOffline {
         self.0.ids().await
     }
 
+    /// Extract [`Translation`] catalog entries from every downloaded offline bundle.
+    pub async fn load_offline_translations(&self) -> Vec<Translation> {
+        let Ok(ids) = self.downloaded().await else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for id in ids {
+            if let Ok(Some(complete)) = self.0.get::<TranslationComplete>(&id).await {
+                out.push(complete.translation);
+            }
+        }
+        out
+    }
+
+    /// Extract catalog [`Book`] entries from a downloaded offline translation bundle.
+    pub async fn load_books_offline(&self, translation_id: &str) -> Option<Vec<Book>> {
+        let complete: TranslationComplete = self.0.get(translation_id).await.ok()??;
+        let mut books = complete_books_to_books(&complete.translation.id, &complete.books);
+        books.sort_by_key(|b| b.order);
+        Some(books)
+    }
+
     /// Full-text search across every offline-downloaded Bible translation.
     pub async fn search_downloaded(
         &self,
@@ -340,6 +414,30 @@ impl QuranOffline {
     /// The ids of the stored editions.
     pub async fn downloaded(&self) -> Result<Vec<String>, String> {
         self.0.ids().await
+    }
+
+    /// Extract `(Vec<SurahRef>, Vec<Edition>)` from all downloaded offline Quran editions.
+    pub async fn load_offline_catalog(&self) -> (Vec<SurahRef>, Vec<Edition>) {
+        let Ok(ids) = self.downloaded().await else {
+            return (Vec::new(), Vec::new());
+        };
+        let mut surahs: Vec<SurahRef> = Vec::new();
+        let mut editions: Vec<Edition> = Vec::new();
+        for id in ids {
+            let Ok(Some(complete)) = self.0.get::<CompleteQuranData>(&id).await else {
+                continue;
+            };
+            if surahs.is_empty() && !complete.surahs.is_empty() {
+                surahs = surahs_to_refs(&complete.surahs);
+            }
+            if !editions
+                .iter()
+                .any(|e| e.identifier == complete.edition.identifier)
+            {
+                editions.push(complete.edition);
+            }
+        }
+        (surahs, editions)
     }
 
     /// Full-text search across every offline-downloaded Quran edition.
@@ -494,5 +592,92 @@ mod tests {
                 .collect()
         };
         assert_eq!(tables, ["documents"], "the earlier schema's table was dropped");
+    }
+}
+
+#[cfg(test)]
+mod catalog_extraction_tests {
+    use super::*;
+    use crate::bible_api::{ChapterData, CompleteChapterData};
+
+    #[test]
+    fn complete_books_to_books_derives_chapter_bounds_and_links() {
+        let books = vec![CompleteBook {
+            id: "JHN".to_string(),
+            name: "John".to_string(),
+            common_name: "John".to_string(),
+            title: Some("Gospel of John".to_string()),
+            order: 43,
+            number_of_chapters: 21,
+            total_number_of_verses: 879,
+            is_apocryphal: Some(false),
+            chapters: vec![
+                CompleteChapterData {
+                    number_of_verses: 51,
+                    this_chapter_audio_links: None,
+                    this_chapter_audio_timings: None,
+                    chapter: ChapterData {
+                        number: 1,
+                        content: vec![],
+                        footnotes: vec![],
+                    },
+                },
+                CompleteChapterData {
+                    number_of_verses: 25,
+                    this_chapter_audio_links: None,
+                    this_chapter_audio_timings: None,
+                    chapter: ChapterData {
+                        number: 21,
+                        content: vec![],
+                        footnotes: vec![],
+                    },
+                },
+            ],
+        }];
+        let converted = complete_books_to_books("BSB", &books);
+        assert_eq!(converted.len(), 1);
+        assert_eq!(converted[0].first_chapter_number, 1);
+        assert_eq!(converted[0].last_chapter_number, 21);
+        assert_eq!(converted[0].first_chapter_api_link, "/api/BSB/JHN/1.json");
+        assert_eq!(converted[0].last_chapter_api_link, "/api/BSB/JHN/21.json");
+    }
+
+    #[test]
+    fn surahs_to_refs_sorts_by_surah_number() {
+        let ed = Edition {
+            identifier: "en.sahih".to_string(),
+            language: "en".to_string(),
+            name: "Saheeh International".to_string(),
+            english_name: "Saheeh International".to_string(),
+            format: "text".to_string(),
+            edition_type: "translation".to_string(),
+            direction: Some("ltr".to_string()),
+        };
+        let surahs = vec![
+            SurahData {
+                number: 114,
+                name: "An-Naas".to_string(),
+                english_name: "An-Naas".to_string(),
+                english_name_translation: "Mankind".to_string(),
+                revelation_type: "Meccan".to_string(),
+                number_of_ayahs: 6,
+                ayahs: vec![],
+                edition: ed.clone(),
+            },
+            SurahData {
+                number: 1,
+                name: "Al-Faatiha".to_string(),
+                english_name: "Al-Faatiha".to_string(),
+                english_name_translation: "The Opening".to_string(),
+                revelation_type: "Meccan".to_string(),
+                number_of_ayahs: 7,
+                ayahs: vec![],
+                edition: ed,
+            },
+        ];
+        let refs = surahs_to_refs(&surahs);
+        assert_eq!(refs.len(), 2);
+        assert_eq!(refs[0].number, 1);
+        assert_eq!(refs[1].number, 114);
     }
 }

@@ -126,7 +126,11 @@ pub async fn fetch_personal_workout_history(force: bool) -> Result<(), String> {
         let hc_since = since_ts;
         tokio::task::spawn_blocking(move || {
             if crate::platform::android_health::is_health_connect_available()
-                && crate::platform::android_health::has_all_health_permissions()
+                && matches!(
+                    crate::platform::android_health::health_permission_status(),
+                    crate::platform::android_health::HealthPermissionStatus::Partial
+                        | crate::platform::android_health::HealthPermissionStatus::Full
+                )
             {
                 crate::platform::android_health::read_health_workouts(hc_since)
                     .iter()

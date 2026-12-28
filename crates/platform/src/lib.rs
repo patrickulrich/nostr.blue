@@ -31,6 +31,8 @@ pub mod storage;
 pub mod timer;
 pub mod timestamp;
 pub mod timezone;
+pub mod tts;
+pub mod wake_lock;
 #[cfg(all(feature = "web", target_arch = "wasm32"))]
 pub mod web_image;
 

@@ -37,6 +37,71 @@ pub fn caret_position_script(textarea_id: &str) -> String {
     )
 }
 
+/// Build the WebView eval script that reads `[selectionStart, selectionEnd]`
+/// from the element with id `textarea_id`, returning `null` when absent.
+pub fn selection_range_script(textarea_id: &str) -> String {
+    format!(
+        "const el = document.getElementById({}); if (!el) return null; return [el.selectionStart ?? 0, el.selectionEnd ?? 0];",
+        js_string_literal(textarea_id)
+    )
+}
+
+/// Read the current selection range `(start, end)` as UTF-8 byte indices into
+/// `text` synchronously on Web.
+#[cfg(feature = "web")]
+pub fn read_selection_range_sync(textarea_id: &str, text: &str) -> Option<(usize, usize)> {
+    let textarea = textarea_element(textarea_id)?;
+    let start_utf16 = textarea.selection_start().ok().flatten()? as usize;
+    let end_utf16 = textarea
+        .selection_end()
+        .ok()
+        .flatten()
+        .map(|v| v as usize)
+        .unwrap_or(start_utf16);
+    let a = nostrblue_protocol::format::floor_char_boundary(
+        text,
+        utf16_to_utf8_index(text, start_utf16),
+    );
+    let b = nostrblue_protocol::format::floor_char_boundary(
+        text,
+        utf16_to_utf8_index(text, end_utf16),
+    );
+    Some(if a <= b { (a, b) } else { (b, a) })
+}
+
+/// Read the current selection range `(start, end)` as UTF-8 byte indices into
+/// `text`, awaiting the WebView IPC round-trip on Desktop/Android.
+pub async fn read_selection_range(textarea_id: &str, text: &str) -> Option<(usize, usize)> {
+    #[cfg(feature = "web")]
+    {
+        read_selection_range_sync(textarea_id, text)
+    }
+    #[cfg(not(feature = "web"))]
+    {
+        let script = selection_range_script(textarea_id);
+        let val = dioxus::prelude::document::eval(&script).await.ok()?;
+        let arr = val.as_array()?;
+        let start_utf16 = arr
+            .first()
+            .and_then(|v| v.as_u64().or_else(|| v.as_f64().filter(|&f| f >= 0.0).map(|f| f as u64)))?
+            as usize;
+        let end_utf16 = arr
+            .get(1)
+            .and_then(|v| v.as_u64().or_else(|| v.as_f64().filter(|&f| f >= 0.0).map(|f| f as u64)))
+            .map(|v| v as usize)
+            .unwrap_or(start_utf16);
+        let a = nostrblue_protocol::format::floor_char_boundary(
+            text,
+            utf16_to_utf8_index(text, start_utf16),
+        );
+        let b = nostrblue_protocol::format::floor_char_boundary(
+            text,
+            utf16_to_utf8_index(text, end_utf16),
+        );
+        Some(if a <= b { (a, b) } else { (b, a) })
+    }
+}
+
 /// Read the current caret (selection start) as a UTF-8 byte index into `text`.
 ///
 /// Returns `None` when the element cannot be found or the platform cannot read
@@ -86,9 +151,31 @@ pub async fn read_caret(textarea_id: &str, text: &str, fallback: usize) -> usize
 #[cfg(feature = "web")]
 pub fn place_caret_sync(textarea_id: &str, content: &str, position: usize) {
     if let Some(textarea) = textarea_element(textarea_id) {
-        let utf16_pos = utf8_to_utf16_index(content, position) as u32;
+        let safe_pos = nostrblue_protocol::format::floor_char_boundary(content, position);
+        let utf16_pos = utf8_to_utf16_index(content, safe_pos) as u32;
         let _ = textarea.set_selection_range(utf16_pos, utf16_pos);
         let _ = textarea.focus();
+    }
+}
+
+/// Place the caret at `position_utf8` (UTF-8 byte index into `content`) and
+/// focus the textarea across Web, Desktop, and Android.
+pub async fn place_caret(textarea_id: &str, content: &str, position_utf8: usize) {
+    #[cfg(feature = "web")]
+    {
+        place_caret_sync(textarea_id, content, position_utf8);
+    }
+    #[cfg(not(feature = "web"))]
+    {
+        let safe_pos = nostrblue_protocol::format::floor_char_boundary(content, position_utf8);
+        let utf16 = utf8_to_utf16_index(content, safe_pos);
+        let script = format!(
+            "const el = document.getElementById({id}); \
+             if (el) {{ el.focus(); el.setSelectionRange({caret}, {caret}); }}",
+            id = js_string_literal(textarea_id),
+            caret = utf16,
+        );
+        let _ = dioxus::prelude::document::eval(&script).await;
     }
 }
 
@@ -165,5 +252,13 @@ mod tests {
     fn js_string_literal_handles_control_chars_and_unicode() {
         assert_eq!(js_string_literal("\u{1}"), "\"\\u0001\"");
         assert_eq!(js_string_literal("\u{1F600}"), "\"😀\"");
+    }
+
+    #[test]
+    fn selection_range_script_escapes_id_and_returns_tuple() {
+        let script = selection_range_script("editor\"1");
+        assert!(script.contains(r#"getElementById("editor\"1")"#));
+        assert!(script.contains("selectionStart"));
+        assert!(script.contains("selectionEnd"));
     }
 }

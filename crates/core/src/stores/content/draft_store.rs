@@ -330,8 +330,12 @@ pub async fn save_draft(draft: &ArticleDraft) -> Result<String, String> {
     let unsigned_json = draft.to_unsigned_event_json(&pubkey.to_hex())?;
     save_generic_draft(KIND_LONG_FORM, &draft.identifier, &unsigned_json).await
 }
-/// Load all drafts for the current user
-pub async fn load_drafts() -> Result<Vec<LoadedDraft>, String> {
+/// Load and decrypt all non-tombstoned NIP-37 drafts (`kind 31234`) matching
+/// `target_kind` (`k` tag) for the current user from their kind-10013 private
+/// relays (falling back to general READ relays when no private relays connect).
+///
+/// Returns `(d_tag_identifier, decrypted_payload, event_created_at_secs)`.
+pub async fn load_generic_drafts(target_kind: u16) -> Result<Vec<(String, String, u64)>, String> {
     let client = nostr_client::get_client().ok_or("Client not initialized")?;
     let signer = crate::stores::signer::get_signer()
         .ok_or("No signer available")?
@@ -355,7 +359,7 @@ pub async fn load_drafts() -> Result<Vec<LoadedDraft>, String> {
         .kind(Kind::from(KIND_DRAFT))
         .custom_tag(
             SingleLetterTag::from_char('k').unwrap(),
-            KIND_LONG_FORM.to_string(),
+            target_kind.to_string(),
         );
     let target = if target_urls.is_empty() {
         nostr_client::FetchTarget::Auto(vec![filter])
@@ -375,22 +379,32 @@ pub async fn load_drafts() -> Result<Vec<LoadedDraft>, String> {
     .await
     .map_err(|e| format!("Failed to fetch drafts: {}", e))?;
     eph.cleanup().await;
-    let mut drafts = Vec::new();
+    let mut results = Vec::new();
     for (identifier, event) in fold_latest_drafts(events) {
         match signer.nip44_decrypt(&event.pubkey, &event.content).await {
-            Ok(decrypted) => match ArticleDraft::from_unsigned_event_json(&decrypted) {
-                Ok(mut draft) => {
-                    if draft.identifier.is_empty() {
-                        draft.identifier = identifier;
-                    }
-                    drafts.push(LoadedDraft { draft });
-                }
-                Err(e) => {
-                    log::warn!("Failed to parse draft {}: {}", event.id.to_hex(), e);
-                }
-            },
+            Ok(decrypted) => results.push((identifier, decrypted, event.created_at.as_secs())),
             Err(e) => {
                 log::warn!("Failed to decrypt draft {}: {}", event.id.to_hex(), e);
+            }
+        }
+    }
+    Ok(results)
+}
+
+/// Load all article drafts (`kind 30023`) for the current user.
+pub async fn load_drafts() -> Result<Vec<LoadedDraft>, String> {
+    let raw = load_generic_drafts(KIND_LONG_FORM).await?;
+    let mut drafts = Vec::new();
+    for (identifier, decrypted, _created_at) in raw {
+        match ArticleDraft::from_unsigned_event_json(&decrypted) {
+            Ok(mut draft) => {
+                if draft.identifier.is_empty() {
+                    draft.identifier = identifier;
+                }
+                drafts.push(LoadedDraft { draft });
+            }
+            Err(e) => {
+                log::warn!("Failed to parse draft {}: {}", identifier, e);
             }
         }
     }

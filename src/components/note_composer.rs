@@ -2,9 +2,10 @@ use crate::components::icons::{
     AlertTriangleIcon, CheckIcon, ClockIcon, CodeBracketIcon, GlobeIcon, XIcon,
 };
 use crate::components::toast::show_queued_toast;
+use crate::components::composer::{format_future_countdown, format_schedule_local_short};
 use crate::components::{
     ComposerBody, ComposerCard, ComposerDraftBadge, ComposerSegmentedControl, ComposerShell,
-    ComposerWidth, DraftDiscardModal, SegmentedOption,
+    ComposerWidth, DraftDiscardModal, ScheduleTarget, SegmentedOption,
 };
 use crate::feeds::cache as feed_cache;
 use crate::hooks::use_composer_editor::{
@@ -39,7 +40,7 @@ pub fn NoteComposer(mode: NoteMode) -> Element {
     let mut show_discard = use_signal(|| false);
     let mut show_post_options = use_signal(|| false);
     let mut zapraiser_sats_input = use_signal(String::new);
-    let mut schedule_delay_mins = use_signal(|| 0u64);
+    let mut schedule_target = use_signal(ScheduleTarget::default);
     let mut zap_splits_state: Signal<Vec<(String, u64)>> = use_signal(Vec::new);
     let mut preview_mode = use_signal(|| false);
     let mut show_relay_drawer = use_signal(|| false);
@@ -48,7 +49,12 @@ pub fn NoteComposer(mode: NoteMode) -> Element {
     let mut scheduled_posts = use_signal(crate::stores::content::scheduled_posts::list_scheduled_posts);
     use_effect(move || {
         let _pk = auth_store::AUTH_STATE.read().pubkey.clone();
-        scheduled_posts.set(crate::stores::content::scheduled_posts::list_scheduled_posts());
+        let _version = *crate::stores::content::scheduled_posts::SCHEDULED_POSTS_VERSION.read();
+        let next = crate::stores::content::scheduled_posts::list_scheduled_posts();
+        if next.is_empty() {
+            show_scheduled_drawer.set(false);
+        }
+        scheduled_posts.set(next);
     });
     let mut cancel_scheduled_action = use_action(move |post_id: String| async move {
         crate::stores::content::scheduled_posts::cancel_scheduled_post(&post_id).await;
@@ -138,16 +144,24 @@ pub fn NoteComposer(mode: NoteMode) -> Element {
         for tag in nostrblue_protocol::zap_splits::build_zap_split_tags(&configured_splits) {
             extra_tags.push(tag.to_vec());
         }
-        let delay_mins = *schedule_delay_mins.read();
+        let target = *schedule_target.peek();
+        let resolved_publish_at = match target.resolve_publish_at(crate::platform::timestamp::now_secs())
+        {
+            Ok(ts) => ts,
+            Err(err) => {
+                publish_feedback.set(Some((false, err.to_string())));
+                is_publishing.set(false);
+                return;
+            }
+        };
 
-        if delay_mins > 0 {
+        if let Some(publish_at) = resolved_publish_at {
             let mut content = editor.content;
             let mut show_media_uploader = editor.show_media_uploader;
             let nav = navigator;
             let is_fullpage = matches!(mode_for_publish, NoteMode::FullPage { .. });
             let toast_api = toast;
-            let publish_at =
-                crate::platform::timestamp::now_secs() + delay_mins.saturating_mul(60);
+            let scheduled_label = format_schedule_local_short(publish_at);
             spawn(async move {
                 match crate::stores::content::scheduled_posts::schedule_post(
                     content_value,
@@ -160,14 +174,14 @@ pub fn NoteComposer(mode: NoteMode) -> Element {
                 {
                     Ok(_) => {
                         toast_api.success(
-                            format!("Scheduled for +{delay_mins}m"),
+                            format!("Scheduled for {scheduled_label}"),
                             nostrblue_ui::toast::ToastOptions::new()
                                 .duration(std::time::Duration::from_secs(3)),
                         );
                         content.set(String::new());
                         zapraiser_sats_input.set(String::new());
                         zap_splits_state.write().clear();
-                        schedule_delay_mins.set(0);
+                        schedule_target.set(ScheduleTarget::Now);
                         show_post_options.set(false);
                         editor.clear_draft();
                         unsaved.reset();
@@ -307,11 +321,11 @@ pub fn NoteComposer(mode: NoteMode) -> Element {
         NoteMode::FullPage { .. } => 8,
     };
 
-    let publish_label = if *schedule_delay_mins.read() > 0 {
-        format!("Schedule (+{}m)", *schedule_delay_mins.read())
-    } else {
-        "Post".to_string()
-    };
+    let current_schedule = *schedule_target.read();
+    let schedule_is_valid = current_schedule
+        .resolve_publish_at(crate::platform::timestamp::now_secs())
+        .is_ok();
+    let publish_label = current_schedule.submit_label("Post");
 
     match &mode {
         NoteMode::Inline => rsx! {
@@ -368,7 +382,7 @@ pub fn NoteComposer(mode: NoteMode) -> Element {
                         thread_participants: None,
                         show_post_options: Some(show_post_options),
                         zapraiser_sats: Some(zapraiser_sats_input),
-                        schedule_delay_mins: Some(schedule_delay_mins),
+                        schedule_target: Some(schedule_target),
                         zap_splits: Some(zap_splits_state),
                     }
                 }
@@ -394,14 +408,18 @@ pub fn NoteComposer(mode: NoteMode) -> Element {
                                         {
                                             let post_id = item.id.clone();
                                             let preview: String = item.content.chars().take(96).collect();
-                                            let when = crate::utils::format_relative_time_or(item.publish_at_secs, "scheduled");
+                                            let exact_local = format_schedule_local_short(item.publish_at_secs);
+                                            let countdown = format_future_countdown(
+                                                item.publish_at_secs,
+                                                crate::platform::timestamp::now_secs(),
+                                            );
                                             rsx! {
                                                 div {
                                                     key: "sched-inline-{item.id}",
                                                     class: "flex items-center justify-between gap-2 text-xs py-1.5 border-b border-border/50 last:border-b-0",
                                                     div { class: "min-w-0",
                                                         p { class: "truncate text-foreground font-medium", "{preview}" }
-                                                        p { class: "text-[11px] text-muted-foreground", "Publishes {when}" }
+                                                        p { class: "text-[11px] text-muted-foreground", "Publishes {exact_local} · {countdown}" }
                                                     }
                                                     button {
                                                         r#type: "button",
@@ -456,11 +474,8 @@ pub fn NoteComposer(mode: NoteMode) -> Element {
             } else {
                 "New Note".to_string()
             };
-            let draft_badge = if *schedule_delay_mins.read() > 0 {
-                Some(ComposerDraftBadge::Scheduled(format!(
-                    "+{}m",
-                    *schedule_delay_mins.read()
-                )))
+            let draft_badge = if let Some(badge) = current_schedule.short_badge_label() {
+                Some(ComposerDraftBadge::Scheduled(badge))
             } else if !quote_present && !editor.content.read().is_empty() {
                 Some(ComposerDraftBadge::Saved("Draft saved".to_string()))
             } else {
@@ -498,12 +513,12 @@ pub fn NoteComposer(mode: NoteMode) -> Element {
                     back_route: Some(Route::Home { list: String::new() }),
                     on_back: move |_| try_close(),
                     submit_label: publish_label.clone(),
-                    submitting_label: if *schedule_delay_mins.read() > 0 {
+                    submitting_label: if current_schedule.is_scheduled() {
                         "Scheduling…".to_string()
                     } else {
                         "Posting…".to_string()
                     },
-                    can_submit: *editor.can_publish.read(),
+                    can_submit: *editor.can_publish.read() && schedule_is_valid,
                     is_submitting: *editor.is_publishing.read(),
                     on_submit: handle_publish,
                     draft_badge,
@@ -544,7 +559,7 @@ pub fn NoteComposer(mode: NoteMode) -> Element {
                                     thread_participants: None,
                                     show_post_options: Some(show_post_options),
                                     zapraiser_sats: Some(zapraiser_sats_input),
-                                    schedule_delay_mins: Some(schedule_delay_mins),
+                                    schedule_target: Some(schedule_target),
                                     zap_splits: Some(zap_splits_state),
                                     preview_mode: Some(preview_mode),
                                     hide_submit_button: true,
@@ -617,14 +632,18 @@ pub fn NoteComposer(mode: NoteMode) -> Element {
                                     {
                                         let post_id = item.id.clone();
                                         let preview: String = item.content.chars().take(120).collect();
-                                        let when = crate::utils::format_relative_time_or(item.publish_at_secs, "scheduled");
+                                        let exact_local = format_schedule_local_short(item.publish_at_secs);
+                                        let countdown = format_future_countdown(
+                                            item.publish_at_secs,
+                                            crate::platform::timestamp::now_secs(),
+                                        );
                                         rsx! {
                                             div {
                                                 key: "sched-full-{item.id}",
                                                 class: "flex items-center justify-between gap-3 py-2 border-t border-border/50 text-xs",
                                                 div { class: "min-w-0",
                                                     p { class: "truncate text-foreground font-medium", "{preview}" }
-                                                    p { class: "text-[11px] text-muted-foreground", "Publishes {when}" }
+                                                    p { class: "text-[11px] text-muted-foreground", "Publishes {exact_local} · {countdown}" }
                                                 }
                                                 button {
                                                     r#type: "button",

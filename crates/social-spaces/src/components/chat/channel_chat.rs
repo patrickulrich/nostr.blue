@@ -19,11 +19,13 @@ use crate::stores::nostr_client::{self, fetch_events_db_merge, HAS_SIGNER};
 use crate::stores::profiles;
 use crate::stores::social::channel_store::{
     cache_channel, cache_channel_metadata, channel_creation_by_id_filter,
-    channel_messages_realtime_filter_since, channel_metadata_filter, decode_channel_id,
-    extract_reply_target, fetch_channel_messages_page, get_cached_channel,
+    channel_messages_realtime_filter_since, channel_metadata_filter,
+    channel_reactions_realtime_filter, decode_channel_id, extract_reply_target,
+    fetch_channel_messages_page, fetch_channel_reactions, get_cached_channel,
     get_channel_effective_info_tracked, get_channel_relay_url, hide_channel_message,
-    mute_channel_user, parse_channel_creation, parse_channel_metadata, send_channel_message,
-    send_channel_reaction, Channel, HIDDEN_CHANNEL_MESSAGES, MUTED_CHANNEL_USERS,
+    mute_channel_user, parse_channel_creation, parse_channel_metadata, parse_channel_reaction,
+    send_channel_message, send_channel_reaction, Channel, HIDDEN_CHANNEL_MESSAGES,
+    MUTED_CHANNEL_USERS,
 };
 use crate::stores::social::wot_store;
 use crate::utils::{profile_prefetch, truncate_pubkey};
@@ -34,6 +36,31 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 const MESSAGES_PAGE_SIZE: usize = 80;
+const REACTION_SUB_CAP: usize = 150;
+
+fn ingest_reaction_event(
+    event: &Event,
+    seen_reaction_ids: &mut Signal<HashSet<EventId>>,
+    local_reactions: &mut Signal<HashMap<String, HashMap<String, Vec<String>>>>,
+) {
+    if !seen_reaction_ids.write().insert(event.id) {
+        return;
+    }
+    let Some((target_id, emoji, author_hex)) = parse_channel_reaction(event) else {
+        return;
+    };
+    let mut map = local_reactions.write();
+    let entry = map.entry(target_id).or_default();
+    let authors = entry.entry(emoji).or_default();
+    if !authors.iter().any(|a| a.eq_ignore_ascii_case(&author_hex)) {
+        authors.push(author_hex);
+    }
+}
+
+fn recent_message_ids_for_reactions(msgs: &[Event]) -> Vec<EventId> {
+    let start = msgs.len().saturating_sub(REACTION_SUB_CAP);
+    msgs[start..].iter().map(|e| e.id).collect()
+}
 
 /// Reusable NIP-28 channel chat stream.
 #[component]
@@ -60,12 +87,15 @@ pub fn ChannelChat(
     let mut sending = use_signal(|| false);
     let mut reply_target = use_signal(|| None::<Event>);
     let mut local_reactions = use_signal(HashMap::<String, HashMap<String, Vec<String>>>::new);
+    let mut seen_reaction_ids = use_signal(HashSet::<EventId>::new);
+    let mut reaction_sub_ids = use_signal(Vec::<EventId>::new);
     let mut channel_info: Signal<Option<Channel>> = use_signal(|| prefetched_channel.clone());
     let mut relay_url_for_send: Signal<Option<RelayUrl>> = use_signal(|| None);
 
     let has_signer = *HAS_SIGNER.read();
     let (_, cached_blocked_users, cached_muted_words) = use_mute_block_cache();
     let load_guard = use_stale_guard();
+    let reaction_debounce_guard = use_stale_guard();
 
     // Sync prefetched channel updates from parent
     use_effect(use_reactive(&prefetched_channel, move |ch| {
@@ -84,8 +114,11 @@ pub fn ChannelChat(
     let has_prefetched = prefetched_channel.is_some();
     use_effect(use_reactive(&cid_for_load, move |cid| {
         let stamp = load_guard.bump();
+        reaction_debounce_guard.bump();
         messages.write().clear();
         local_reactions.write().clear();
+        seen_reaction_ids.write().clear();
+        reaction_sub_ids.write().clear();
         reply_target.set(None);
         oldest_ts.set(None);
         has_more.set(true);
@@ -151,8 +184,20 @@ pub fn ChannelChat(
                     has_more.set(cleaned.len() >= MESSAGES_PAGE_SIZE / 2);
                     oldest_ts.set(cleaned.first().map(|e| e.created_at.as_secs()));
                     let pubkeys: Vec<PublicKey> = cleaned.iter().map(|e| e.pubkey).collect();
+                    let msg_ids: Vec<EventId> = cleaned.iter().map(|e| e.id).collect();
+                    let sub_ids = recent_message_ids_for_reactions(&cleaned);
                     messages.set(cleaned);
+                    reaction_sub_ids.set(sub_ids);
                     loading.set(false);
+                    spawn(async move {
+                        if let Ok(rx_events) = fetch_channel_reactions(&msg_ids).await
+                            && !load_guard.is_stale(stamp)
+                        {
+                            for rx in &rx_events {
+                                ingest_reaction_event(rx, &mut seen_reaction_ids, &mut local_reactions);
+                            }
+                        }
+                    });
                     profile_prefetch::prefetch_pubkeys(pubkeys).await;
                 }
                 Err(e) => {
@@ -183,11 +228,33 @@ pub fn ChannelChat(
                     .position(|m| m.created_at > event.created_at)
                     .unwrap_or(msgs.len());
                 msgs.insert(pos, event.clone());
+                drop(msgs);
                 let pk = event.pubkey;
                 spawn(async move {
                     profile_prefetch::prefetch_pubkeys(vec![pk]).await;
                 });
+                // Debounce updating the kind:7 reaction subscription ID list so
+                // bursty rooms never churn subscriptions on every message.
+                let d_stamp = reaction_debounce_guard.bump();
+                spawn(async move {
+                    crate::platform::timer::sleep_ms(3000).await;
+                    if reaction_debounce_guard.is_stale(d_stamp) {
+                        return;
+                    }
+                    let next_ids = recent_message_ids_for_reactions(&messages.peek());
+                    if *reaction_sub_ids.peek() != next_ids {
+                        reaction_sub_ids.set(next_ids);
+                    }
+                });
             }
+        });
+
+        // Live NIP-25 kind:7 reactions subscription for the newest 150 messages
+        let rx_since = crate::hooks::use_pinned_since(decoded_channel_id);
+        let rx_filter =
+            channel_reactions_realtime_filter(reaction_sub_ids.read().clone(), rx_since);
+        use_relay_subscription(rx_filter, move |event: &Event| {
+            ingest_reaction_event(event, &mut seen_reaction_ids, &mut local_reactions);
         });
     }
 
@@ -239,12 +306,26 @@ pub fn ChannelChat(
                                 oldest_ts.set(Some(first.created_at.as_secs()));
                             }
                             let pubkeys: Vec<PublicKey> = fresh.iter().map(|e| e.pubkey).collect();
+                            let older_ids: Vec<EventId> = fresh.iter().map(|e| e.id).collect();
                             let mut current = messages.write();
                             let mut merged = fresh;
                             merged.append(&mut *current);
                             merged.sort_compact_by_key(|e| (e.created_at, e.id));
                             *current = merged;
                             drop(current);
+                            spawn(async move {
+                                if let Ok(rx_events) = fetch_channel_reactions(&older_ids).await
+                                    && !load_guard.is_stale(stamp)
+                                {
+                                    for rx in &rx_events {
+                                        ingest_reaction_event(
+                                            rx,
+                                            &mut seen_reaction_ids,
+                                            &mut local_reactions,
+                                        );
+                                    }
+                                }
+                            });
                             profile_prefetch::prefetch_pubkeys(pubkeys).await;
                         }
                     }
@@ -301,22 +382,41 @@ pub fn ChannelChat(
         });
     });
 
-    // Quick reaction handler
+    // Quick reaction handler with optimistic rollback on publish failure
     let handle_react = use_callback(move |(msg_ev, emoji): (Event, String)| {
-        let my_pk = auth_store::get_pubkey().unwrap_or_default();
+        let my_pk = auth_store::get_pubkey()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
         let eid = msg_ev.id.to_hex();
         let toast_c = toast;
         // Optimistic update
-        {
+        let added = {
             let mut map = local_reactions.write();
             let entry = map.entry(eid.clone()).or_default();
             let authors = entry.entry(emoji.clone()).or_default();
-            if !authors.contains(&my_pk) {
-                authors.push(my_pk);
+            if !my_pk.is_empty() && !authors.iter().any(|a| a.eq_ignore_ascii_case(&my_pk)) {
+                authors.push(my_pk.clone());
+                true
+            } else {
+                false
             }
-        }
+        };
         spawn(async move {
             if let Err(e) = send_channel_reaction(&msg_ev, &emoji).await {
+                if added {
+                    let mut map = local_reactions.write();
+                    if let Some(entry) = map.get_mut(&eid) {
+                        if let Some(authors) = entry.get_mut(&emoji) {
+                            authors.retain(|a| !a.eq_ignore_ascii_case(&my_pk));
+                            if authors.is_empty() {
+                                entry.remove(&emoji);
+                            }
+                        }
+                        if entry.is_empty() {
+                            map.remove(&eid);
+                        }
+                    }
+                }
                 toast_c.error(e, ToastOptions::new().duration(Duration::from_secs(3)));
             }
         });
@@ -439,14 +539,44 @@ pub fn ChannelChat(
                         let chips: Vec<ChatReactionChip> = rx_map
                             .get(&eid_hex)
                             .map(|m| {
-                                m.iter()
-                                    .map(|(em, authors)| ChatReactionChip {
-                                        emoji: em.clone(),
-                                        count: authors.len(),
-                                        reacted_by_me: !my_pk.is_empty()
-                                            && authors.iter().any(|a| a.eq_ignore_ascii_case(&my_pk)),
+                                let mut list: Vec<ChatReactionChip> = m
+                                    .iter()
+                                    .filter_map(|(em, authors)| {
+                                        let visible_authors: Vec<&String> = authors
+                                            .iter()
+                                            .filter(|pk| {
+                                                let pk_low = pk.to_ascii_lowercase();
+                                                if muted_users.contains(&pk_low) {
+                                                    return false;
+                                                }
+                                                if let Some(ref blocked) = *blocked_set
+                                                    && nostr_client::is_user_blocked_cached(
+                                                        &pk_low, blocked,
+                                                    )
+                                                    .unwrap_or(false)
+                                                {
+                                                    return false;
+                                                }
+                                                true
+                                            })
+                                            .collect();
+                                        if visible_authors.is_empty() {
+                                            return None;
+                                        }
+                                        Some(ChatReactionChip {
+                                            emoji: em.clone(),
+                                            count: visible_authors.len(),
+                                            reacted_by_me: !my_pk.is_empty()
+                                                && visible_authors
+                                                    .iter()
+                                                    .any(|a| a.eq_ignore_ascii_case(&my_pk)),
+                                        })
                                     })
-                                    .collect()
+                                    .collect();
+                                list.sort_compact_by(|a, b| {
+                                    b.count.cmp(&a.count).then_with(|| a.emoji.cmp(&b.emoji))
+                                });
+                                list
                             })
                             .unwrap_or_default();
 

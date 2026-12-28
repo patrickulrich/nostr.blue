@@ -2,8 +2,6 @@
 //!
 //! A toolbar with buttons for common markdown formatting operations.
 //! Uses nostrblue-ui Toolbar for accessibility (keyboard navigation, roving focus).
-#[cfg(feature = "web")]
-use crate::utils::text::utf16_to_utf8_index;
 use dioxus::prelude::*;
 use nostrblue_ui::toolbar::{Toolbar, ToolbarButton, ToolbarSeparator};
 /// Type of markdown formatting to apply
@@ -38,7 +36,6 @@ pub enum MarkdownFormat {
     /// Horizontal rule: ---
     HorizontalRule,
 }
-#[cfg_attr(not(any(feature = "web", test)), allow(dead_code))]
 impl MarkdownFormat {
     /// Get the markdown prefix to insert
     pub fn prefix(&self) -> &'static str {
@@ -134,14 +131,8 @@ pub struct MarkdownToolbarProps {
     pub class: String,
 }
 
-#[cfg(feature = "web")]
 pub const fn textarea_selection_supported() -> bool {
     true
-}
-
-#[cfg(not(feature = "web"))]
-pub const fn textarea_selection_supported() -> bool {
-    false
 }
 
 #[component]
@@ -520,15 +511,16 @@ pub fn MarkdownToolbar(props: MarkdownToolbarProps) -> Element {
 ///
 /// # Returns
 /// Tuple of (new content, new cursor position)
-#[cfg_attr(not(any(feature = "web", test)), allow(dead_code))]
 pub fn apply_markdown_format(
     content: &str,
     cursor_start: usize,
     cursor_end: usize,
     format: MarkdownFormat,
 ) -> (String, usize) {
-    let cursor_start = cursor_start.min(content.len());
-    let cursor_end = cursor_end.min(content.len());
+    let cursor_start =
+        nostrblue_protocol::format::floor_char_boundary(content, cursor_start.min(content.len()));
+    let cursor_end =
+        nostrblue_protocol::format::floor_char_boundary(content, cursor_end.min(content.len()));
     let (start, end) = if cursor_start <= cursor_end {
         (cursor_start, cursor_end)
     } else {
@@ -568,30 +560,31 @@ pub fn apply_markdown_format(
         (new_content, new_cursor)
     }
 }
-/// Set cursor position in a textarea element (WASM only)
+/// Set cursor position in a textarea element synchronously (WASM).
 #[cfg(feature = "web")]
 pub fn set_textarea_cursor(textarea_id: &str, position: usize, content: &str) {
     crate::platform::editor_dom::place_caret_sync(textarea_id, content, position);
 }
-/// Get the current UTF-8 cursor/selection range for a textarea when the platform exposes it.
+
+/// Set cursor position in a textarea element across Web, Desktop, and Android.
+pub async fn set_textarea_cursor_async(textarea_id: &str, position: usize, content: &str) {
+    crate::platform::editor_dom::place_caret(textarea_id, content, position).await;
+}
+
+/// Get the current UTF-8 cursor/selection range synchronously when on Web.
 #[cfg(feature = "web")]
 pub fn get_textarea_cursor(textarea_id: &str, content: &str) -> Option<(usize, usize)> {
-    use wasm_bindgen::JsCast;
-    if let Some(window) = web_sys::window()
-        && let Some(document) = window.document()
-            && let Some(element) = document.get_element_by_id(textarea_id)
-                && let Ok(textarea) = element.dyn_into::<web_sys::HtmlTextAreaElement>() {
-                    let start = textarea.selection_start().ok().flatten()? as usize;
-                    let end = textarea.selection_end().ok().flatten()? as usize;
-                    let start_utf8 = utf16_to_utf8_index(content, start);
-                    let end_utf8 = utf16_to_utf8_index(content, end);
-                    return Some((start_utf8, end_utf8));
-                }
-    None
+    crate::platform::editor_dom::read_selection_range_sync(textarea_id, content)
 }
+
 #[cfg(not(feature = "web"))]
 pub fn get_textarea_cursor(_textarea_id: &str, _content: &str) -> Option<(usize, usize)> {
     None
+}
+
+/// Get the current UTF-8 cursor/selection range across Web, Desktop, and Android.
+pub async fn get_textarea_selection(textarea_id: &str, content: &str) -> Option<(usize, usize)> {
+    crate::platform::editor_dom::read_selection_range(textarea_id, content).await
 }
 #[cfg(test)]
 mod tests {
@@ -637,5 +630,13 @@ mod tests {
         let (result, cursor) = apply_markdown_format(content, 6, 10, MarkdownFormat::Link);
         assert_eq!(result, "check [this](url) out");
         assert_eq!(cursor, 13);
+    }
+    #[test]
+    fn test_utf8_char_boundary_clamping() {
+        let content = "hi 🚀 world";
+        // Byte index 4 lands inside the 4-byte emoji (bytes 3..7); must clamp cleanly without panic.
+        let (result, cursor) = apply_markdown_format(content, 4, 7, MarkdownFormat::Bold);
+        assert_eq!(result, "hi **🚀** world");
+        assert_eq!(cursor, 11);
     }
 }

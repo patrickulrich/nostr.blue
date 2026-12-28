@@ -109,6 +109,9 @@ pub struct MusicPlayerState {
     /// Voice boost / dynamic compression flag (spoken-word audio).
     #[serde(default)]
     pub voice_boost: bool,
+    /// Live runtime status of Web/Desktop Web Audio (or Android native) DSP processing.
+    #[serde(skip)]
+    pub audio_dsp_status: AudioDspStatus,
 }
 fn default_playback_speed() -> f64 {
     1.0
@@ -151,6 +154,11 @@ impl Default for MusicPlayerState {
             clip_stop_at_secs: None,
             skip_silence: false,
             voice_boost: false,
+            audio_dsp_status: if cfg!(feature = "mobile_platform") {
+                AudioDspStatus::Native
+            } else {
+                AudioDspStatus::Inactive
+            },
         }
     }
 }
@@ -1260,6 +1268,23 @@ pub fn set_voice_boost(enabled: bool) {
     std::mem::drop(tokio::task::spawn_blocking(move || {
         let _ = android_media::set_voice_boost(enabled);
     }));
+}
+
+/// Update live Web/Desktop audio DSP status reported by the player surface.
+#[cfg_attr(feature = "mobile_platform", allow(dead_code))]
+pub fn set_audio_dsp_status(status: AudioDspStatus) {
+    let mut sig = MUSIC_PLAYER.resolve().audio_dsp_status();
+    if *sig.peek() != status {
+        sig.set(status);
+    }
+}
+
+/// Queue a pending seek target (used for seamless DSP lane handoff on Web/Desktop).
+#[cfg_attr(feature = "mobile_platform", allow(dead_code))]
+pub fn set_pending_seek(position_secs: f64) {
+    if position_secs.is_finite() && position_secs >= 0.0 {
+        *MUSIC_PLAYER.resolve().pending_seek_secs().write() = Some(position_secs);
+    }
 }
 
 #[cfg_attr(not(feature = "podcasts"), allow(dead_code))]

@@ -1,21 +1,43 @@
 //! Scheduled-post queue persisted per-account locally AND backed up via
-//! NIP-37 encrypted kind-31234 drafts (`draft_store::save_generic_draft`).
+//! NIP-37 encrypted kind-31234 drafts (`draft_store::save_generic_draft` /
+//! `load_generic_drafts` / `delete_generic_draft`).
 //!
-//! A background loop in `LayoutBackgroundWatchers` wakes every 30 seconds
-//! and publishes any scheduled post whose `publish_at_secs <= now_secs()`.
+//! A background loop in `LayoutBackgroundWatchers` hydrates NIP-37 drafts from
+//! private relays (flushing any offline pending tombstones first so cancelled or
+//! already-published posts can never resurrect) and wakes every 30 seconds to
+//! publish any scheduled post whose `publish_at_secs <= now_secs()`.
 
-use nostrblue_protocol::CompactSortExt;
+use crate::feeds::cache as feed_cache;
 use crate::platform::{storage, timestamp};
+use crate::stores::auth_store;
 use crate::stores::content::draft_store;
 use crate::stores::nostr_client::publish_note_tracked;
 use crate::stores::ui::notices::{self, UserNotice};
-use crate::feeds::cache as feed_cache;
-use crate::stores::auth_store;
 use crate::utils::repost::FeedItem;
-use dioxus::prelude::ReadableExt;
+use dioxus::prelude::*;
+use nostrblue_protocol::CompactSortExt;
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
 const KIND_TEXT_NOTE: u16 = 1;
+
+/// Monotonic revision bumped whenever the active account's scheduled-post queue
+/// changes (local schedule/cancel, background publish, or NIP-37 relay hydration).
+pub static SCHEDULED_POSTS_VERSION: GlobalSignal<u64> = Signal::global(|| 0);
+
+pub fn reset_account_state() {
+    if dioxus_core::Runtime::try_current().is_some() {
+        *SCHEDULED_POSTS_VERSION.write() = 0;
+    }
+}
+
+fn bump_version() {
+    if dioxus_core::Runtime::try_current().is_some() {
+        let next = SCHEDULED_POSTS_VERSION.peek().wrapping_add(1);
+        *SCHEDULED_POSTS_VERSION.write() = next;
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScheduledPost {
@@ -27,14 +49,89 @@ pub struct ScheduledPost {
     /// Unix epoch seconds at or after which the post should be published.
     pub publish_at_secs: u64,
     pub created_at: u64,
+    /// `true` once mirrored to relays via NIP-37 `save_generic_draft`.
+    #[serde(default)]
+    pub synced_to_relay: bool,
 }
 
 fn storage_key_for(pubkey_hex: &str) -> String {
     format!("nostr_blue_scheduled_posts_{pubkey_hex}")
 }
 
+fn tombstones_key_for(pubkey_hex: &str) -> String {
+    format!("nostr_blue_scheduled_tombstones_{pubkey_hex}")
+}
+
 fn draft_d_tag(id: &str) -> String {
     format!("scheduled-{id}")
+}
+
+fn load_pending_tombstones(pubkey_hex: &str) -> HashSet<String> {
+    storage::get::<Vec<String>>(&tombstones_key_for(pubkey_hex))
+        .unwrap_or_default()
+        .into_iter()
+        .collect()
+}
+
+fn save_pending_tombstones(pubkey_hex: &str, ids: &HashSet<String>) {
+    let key = tombstones_key_for(pubkey_hex);
+    if ids.is_empty() {
+        let _ = storage::delete(&key);
+    } else {
+        let mut list: Vec<String> = ids.iter().cloned().collect();
+        list.sort();
+        let _ = storage::set(&key, &list);
+    }
+}
+
+fn record_pending_tombstone(pubkey_hex: &str, id: &str) {
+    let mut set = load_pending_tombstones(pubkey_hex);
+    if set.insert(id.to_string()) {
+        save_pending_tombstones(pubkey_hex, &set);
+    }
+}
+
+fn clear_pending_tombstone(pubkey_hex: &str, id: &str) {
+    let mut set = load_pending_tombstones(pubkey_hex);
+    if set.remove(id) {
+        save_pending_tombstones(pubkey_hex, &set);
+    }
+}
+
+/// Pure reconciliation between local scheduled posts, decrypted remote NIP-37
+/// drafts, and locally recorded offline pending tombstones:
+/// - Remote posts not in `pending_tombstones` are kept (`synced_to_relay = true`).
+/// - Local posts with `synced_to_relay == true` that disappeared from remote were
+///   cancelled or published on another device and are removed locally.
+/// - Local posts with `synced_to_relay == false` not in `pending_tombstones` are
+///   preserved locally so offline-created schedules are never lost.
+pub fn reconcile_scheduled_posts(
+    local: Vec<ScheduledPost>,
+    remote: Vec<ScheduledPost>,
+    pending_tombstones: &HashSet<String>,
+) -> Vec<ScheduledPost> {
+    let mut merged: HashMap<String, ScheduledPost> = HashMap::new();
+    for mut r in remote {
+        if pending_tombstones.contains(&r.id) {
+            continue;
+        }
+        r.synced_to_relay = true;
+        merged.insert(r.id.clone(), r);
+    }
+    for l in local {
+        if pending_tombstones.contains(&l.id) {
+            continue;
+        }
+        if merged.contains_key(&l.id) {
+            continue;
+        }
+        if !l.synced_to_relay {
+            merged.insert(l.id.clone(), l);
+        }
+    }
+    let mut out: Vec<ScheduledPost> = merged.into_values().collect();
+    out.sort_compact_by_key(|p| (p.publish_at_secs, p.created_at));
+    out
 }
 
 /// Pure partitioning helper: splits scheduled posts into `(due, remaining)`.
@@ -67,6 +164,7 @@ pub fn list_scheduled_posts() -> Vec<ScheduledPost> {
 
 fn save_scheduled_posts(pubkey_hex: &str, posts: &[ScheduledPost]) {
     let _ = storage::set(&storage_key_for(pubkey_hex), posts);
+    bump_version();
 }
 
 /// Schedule a note for future publishing and mirror it as an encrypted NIP-37 draft.
@@ -83,7 +181,7 @@ pub async fn schedule_post(
         return Err("Scheduled time must be in the future".to_string());
     }
     let id = uuid::Uuid::new_v4().to_string();
-    let item = ScheduledPost {
+    let mut item = ScheduledPost {
         id: id.clone(),
         content,
         tags,
@@ -91,33 +189,172 @@ pub async fn schedule_post(
         is_protected,
         publish_at_secs,
         created_at: now,
+        synced_to_relay: false,
     };
     let mut posts = list_scheduled_posts();
     posts.push(item.clone());
     save_scheduled_posts(&pk, &posts);
 
     // Best-effort encrypted NIP-37 draft backup (kind 31234, d = "scheduled-<id>").
-    if let Ok(payload_json) = serde_json::to_string(&item) {
-        let _ = draft_store::save_generic_draft(KIND_TEXT_NOTE, &draft_d_tag(&id), &payload_json)
-            .await;
+    if let Ok(payload_json) = serde_json::to_string(&item)
+        && draft_store::save_generic_draft(KIND_TEXT_NOTE, &draft_d_tag(&id), &payload_json)
+            .await
+            .is_ok()
+    {
+        item.synced_to_relay = true;
+        let mut latest = storage::get::<Vec<ScheduledPost>>(&storage_key_for(&pk)).unwrap_or_default();
+        if let Some(slot) = latest.iter_mut().find(|p| p.id == id) {
+            slot.synced_to_relay = true;
+            save_scheduled_posts(&pk, &latest);
+        }
     }
     Ok(item)
 }
 
-/// Cancel a scheduled post locally and delete its NIP-37 encrypted draft.
+/// Cancel a scheduled post locally, persist an offline tombstone guard, and
+/// publish its NIP-37 empty-content tombstone to relays.
 pub async fn cancel_scheduled_post(id: &str) {
     let Some(pk) = auth_store::get_pubkey() else {
         return;
     };
+    record_pending_tombstone(&pk, id);
     let mut posts = list_scheduled_posts();
     posts.retain(|p| p.id != id);
     save_scheduled_posts(&pk, &posts);
-    let _ = draft_store::delete_generic_draft(KIND_TEXT_NOTE, &draft_d_tag(id)).await;
+    if draft_store::delete_generic_draft(KIND_TEXT_NOTE, &draft_d_tag(id))
+        .await
+        .is_ok()
+    {
+        clear_pending_tombstone(&pk, id);
+    }
 }
 
 /// Re-entrancy guard preventing overlapping 30s ticker ticks from publishing
 /// the same scheduled post twice while an external signer prompt is open.
 static PUBLISH_DUE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Re-entrancy guard preventing overlapping NIP-37 hydration passes.
+static HYDRATE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Hydrate encrypted NIP-37 scheduled posts (`kind 31234`, `k = "1"`,
+/// `d = "scheduled-<id>"`) from private relays, flushing any offline tombstones
+/// and retrying unsynced local schedules first.
+pub async fn hydrate_scheduled_posts_from_relays() -> Result<usize, String> {
+    let Ok(_lock) = HYDRATE_LOCK.try_lock() else {
+        return Ok(0);
+    };
+    if !auth_store::is_authenticated() || !*crate::stores::nostr_client::HAS_SIGNER.peek() {
+        return Ok(0);
+    }
+    let session_gen = auth_store::session_generation();
+    let Some(pk) = auth_store::get_pubkey() else {
+        return Ok(0);
+    };
+
+    crate::stores::relay::wait_for_user_relays(
+        Duration::from_secs(5),
+        "scheduled_posts::hydrate_scheduled_posts_from_relays",
+    )
+    .await;
+    if !auth_store::session_current(session_gen) {
+        return Ok(0);
+    }
+
+    // 1. Flush any offline pending tombstones so cancelled/published posts
+    //    never resurrect from relays.
+    let pending_tombstones = load_pending_tombstones(&pk);
+    if !pending_tombstones.is_empty() {
+        let mut remaining_tombstones = pending_tombstones.clone();
+        for id in &pending_tombstones {
+            if !auth_store::session_current(session_gen) {
+                return Ok(0);
+            }
+            if draft_store::delete_generic_draft(KIND_TEXT_NOTE, &draft_d_tag(id))
+                .await
+                .is_ok()
+            {
+                remaining_tombstones.remove(id);
+            }
+        }
+        if auth_store::session_current(session_gen) {
+            save_pending_tombstones(&pk, &remaining_tombstones);
+        }
+    }
+
+    // 2. Retry NIP-37 upload for any locally queued post not yet synced to relays.
+    let key = storage_key_for(&pk);
+    let local_before = storage::get::<Vec<ScheduledPost>>(&key).unwrap_or_default();
+    let unsynced: Vec<ScheduledPost> = local_before
+        .iter()
+        .filter(|p| !p.synced_to_relay)
+        .cloned()
+        .collect();
+    if !unsynced.is_empty() {
+        let mut newly_synced: HashSet<String> = HashSet::new();
+        for post in unsynced {
+            if !auth_store::session_current(session_gen) {
+                return Ok(0);
+            }
+            if let Ok(payload) = serde_json::to_string(&post)
+                && draft_store::save_generic_draft(KIND_TEXT_NOTE, &draft_d_tag(&post.id), &payload)
+                    .await
+                    .is_ok()
+            {
+                newly_synced.insert(post.id);
+            }
+        }
+        if !newly_synced.is_empty() && auth_store::session_current(session_gen) {
+            let mut latest = storage::get::<Vec<ScheduledPost>>(&key).unwrap_or_default();
+            for p in &mut latest {
+                if newly_synced.contains(&p.id) {
+                    p.synced_to_relay = true;
+                }
+            }
+            save_scheduled_posts(&pk, &latest);
+        }
+    }
+
+    // 3. Fetch & decrypt surviving NIP-37 drafts for kind 1.
+    let drafts = draft_store::load_generic_drafts(KIND_TEXT_NOTE).await?;
+    if !auth_store::session_current(session_gen)
+        || auth_store::get_pubkey().as_deref() != Some(pk.as_str())
+    {
+        return Ok(0);
+    }
+
+    let current_tombstones = load_pending_tombstones(&pk);
+    let mut remote_posts: Vec<ScheduledPost> = Vec::new();
+    for (d_tag, decrypted_json, _created_at) in drafts {
+        let Some(expected_id) = d_tag.strip_prefix("scheduled-") else {
+            continue;
+        };
+        if current_tombstones.contains(expected_id) {
+            continue;
+        }
+        match serde_json::from_str::<ScheduledPost>(&decrypted_json) {
+            Ok(mut post) if post.id == expected_id => {
+                post.synced_to_relay = true;
+                remote_posts.push(post);
+            }
+            Ok(_) => {
+                log::warn!("Ignoring scheduled draft with mismatched id for d-tag {d_tag}");
+            }
+            Err(e) => {
+                log::warn!("Failed to parse scheduled post draft {d_tag}: {e}");
+            }
+        }
+    }
+
+    // 4. Reconcile against the latest local list (preserving any posts added
+    //    while the relay fetch was in flight) and persist.
+    let local_now = storage::get::<Vec<ScheduledPost>>(&key).unwrap_or_default();
+    let reconciled = reconcile_scheduled_posts(local_now.clone(), remote_posts, &current_tombstones);
+    let count = reconciled.len();
+    if reconciled != local_now {
+        save_scheduled_posts(&pk, &reconciled);
+    }
+    Ok(count)
+}
 
 /// Check for and publish any scheduled posts whose `publish_at_secs <= now`.
 pub async fn publish_due_scheduled_posts() {
@@ -171,8 +408,9 @@ pub async fn publish_due_scheduled_posts() {
         .await
         {
             Ok(result) => {
-                // Immediately remove from storage after each successful publish so a crash
-                // or interruption mid-batch cannot double-publish already-sent posts.
+                // Record offline tombstone guard and remove from local queue BEFORE
+                // awaiting relay deletion so a crash/disconnect cannot double-publish.
+                record_pending_tombstone(&pk, &post.id);
                 let mut latest = storage::get::<Vec<ScheduledPost>>(&key).unwrap_or_default();
                 latest.retain(|p| p.id != post.id);
                 save_scheduled_posts(&pk, &latest);
@@ -181,8 +419,12 @@ pub async fn publish_due_scheduled_posts() {
                     if let Some(ev) = result.event {
                         feed_cache::push_optimistic_feed_item(FeedItem::original(ev));
                     }
-                    let _ = draft_store::delete_generic_draft(KIND_TEXT_NOTE, &draft_d_tag(&post.id))
-                        .await;
+                    if draft_store::delete_generic_draft(KIND_TEXT_NOTE, &draft_d_tag(&post.id))
+                        .await
+                        .is_ok()
+                    {
+                        clear_pending_tombstone(&pk, &post.id);
+                    }
                 }
             }
             Err(e) => {
@@ -201,7 +443,7 @@ pub async fn publish_due_scheduled_posts() {
 mod tests {
     use super::*;
 
-    fn mk(id: &str, publish_at_secs: u64) -> ScheduledPost {
+    fn mk(id: &str, publish_at_secs: u64, synced_to_relay: bool) -> ScheduledPost {
         ScheduledPost {
             id: id.to_string(),
             content: format!("post {id}"),
@@ -210,17 +452,49 @@ mod tests {
             is_protected: false,
             publish_at_secs,
             created_at: 1000,
+            synced_to_relay,
         }
     }
 
     #[test]
     fn partition_due_posts_splits_and_orders_chronologically() {
-        let posts = vec![mk("c", 5000), mk("a", 2000), mk("b", 1500), mk("d", 3000)];
+        let posts = vec![
+            mk("c", 5000, true),
+            mk("a", 2000, true),
+            mk("b", 1500, false),
+            mk("d", 3000, true),
+        ];
         let (due, remaining) = partition_due_posts(posts, 2000);
         assert_eq!(due.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), vec!["b", "a"]);
         assert_eq!(
             remaining.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
             vec!["d", "c"]
         );
+    }
+
+    #[test]
+    fn reconcile_handles_remote_add_tombstone_delete_offline_tombstone_and_unsynced_local() {
+        let local = vec![
+            mk("cancelled_on_other_device", 2000, true),
+            mk("created_offline", 3000, false),
+            mk("still_active", 4000, true),
+        ];
+        let remote = vec![
+            mk("still_active", 4000, true),
+            mk("from_other_device", 2500, true),
+            mk("cancelled_offline_here", 1500, true),
+        ];
+        let mut tombstones = HashSet::new();
+        tombstones.insert("cancelled_offline_here".to_string());
+
+        let merged = reconcile_scheduled_posts(local, remote, &tombstones);
+        let ids: Vec<&str> = merged.iter().map(|p| p.id.as_str()).collect();
+        // Ordered chronologically: from_other_device (2500), created_offline (3000), still_active (4000).
+        // `cancelled_on_other_device` was synced & missing remotely -> deleted locally.
+        // `cancelled_offline_here` is in pending_tombstones -> NOT resurrected.
+        assert_eq!(ids, vec!["from_other_device", "created_offline", "still_active"]);
+        assert!(merged[0].synced_to_relay);
+        assert!(!merged[1].synced_to_relay);
+        assert!(merged[2].synced_to_relay);
     }
 }

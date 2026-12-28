@@ -120,13 +120,65 @@ pub(super) fn LayoutBackgroundWatchers() -> Element {
         });
     }
 
-    // Publish due NIP-37 scheduled posts every 30s while authenticated & online.
+    // Hydrate NIP-37 scheduled posts on sign-in & every ~5 min, and publish due
+    // scheduled posts every 30s while authenticated & online.
     let _scheduled_posts_loop = use_future(move || async move {
+        let mut last_hydrated_gen: Option<u64> = None;
+        let mut last_hydrated_at: u64 = 0;
+        crate::platform::timer::sleep(std::time::Duration::from_secs(5)).await;
         loop {
-            crate::platform::timer::sleep(std::time::Duration::from_secs(30)).await;
             if *crate::stores::ui::online_status::ONLINE_STATUS.peek() {
+                let can_hydrate = crate::stores::auth_store::is_authenticated()
+                    && *crate::stores::nostr_client::HAS_SIGNER.peek()
+                    && *crate::stores::nostr_client::CLIENT_INITIALIZED.peek()
+                    && *crate::stores::relay::USER_RELAYS_APPLIED.peek();
+                if can_hydrate {
+                    let cur_gen = crate::stores::auth_store::session_generation();
+                    let now = crate::platform::timestamp::now_secs();
+                    let needs_hydrate = last_hydrated_gen != Some(cur_gen)
+                        || now.saturating_sub(last_hydrated_at) >= 300;
+                    if needs_hydrate {
+                        match crate::stores::content::scheduled_posts::hydrate_scheduled_posts_from_relays().await {
+                            Ok(_) => {
+                                last_hydrated_gen = Some(cur_gen);
+                                last_hydrated_at = now;
+                            }
+                            Err(e) => {
+                                log::debug!("Scheduled posts NIP-37 hydration skipped: {e}");
+                            }
+                        }
+                    }
+                }
                 crate::stores::content::scheduled_posts::publish_due_scheduled_posts().await;
             }
+            crate::platform::timer::sleep(std::time::Duration::from_secs(30)).await;
+        }
+    });
+
+    // Global 60-second OS calendar reminder watcher (split-safe: strictly gated
+    // BEFORE touching `EVENTS_PLACES_LOADER` so signed-out visitors and users
+    // with reminders disabled never load `chunk:events_places`).
+    let _calendar_reminders_loop = use_future(move || async move {
+        use crate::stores::settings_store::{AppSettingsStoreExt, SETTINGS};
+        crate::platform::timer::sleep(std::time::Duration::from_secs(5)).await;
+        loop {
+            let reminders_enabled = SETTINGS
+                .resolve()
+                .calendar()
+                .peek()
+                .reminder_lead_minutes
+                .unwrap_or(0)
+                > 0;
+            if reminders_enabled
+                && crate::stores::auth_store::is_authenticated()
+                && *crate::stores::nostr_client::CLIENT_INITIALIZED.peek()
+                && *crate::stores::relay::USER_RELAYS_APPLIED.peek()
+                && *crate::stores::ui::online_status::ONLINE_STATUS.peek()
+                && crate::routes::events_places_split::ensure_events_places_loaded().await
+            {
+                nostrblue_core::lifecycle::run_calendar_reminders_tick_hook().await;
+            }
+            crate::platform::timer::sleep(std::time::Duration::from_secs(60)).await;
         }
     });
 

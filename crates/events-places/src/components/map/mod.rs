@@ -301,15 +301,20 @@ pub fn MapPreferences() -> Element {
                         } else {
                             BasemapStyle::Custom(custom_trimmed.clone())
                         };
-                        for (url, forbid_query) in [
-                            (custom_trimmed.as_str(), false),
-                            (d.routing_url.as_str(), true),
-                            (d.btcmap_url.as_str(), true),
-                            (d.deflock_url.as_str(), false),
-                            (d.radar_url.as_str(), true),
+                        for (url, forbid_query, allow_private) in [
+                            (custom_trimmed.as_str(), false, false),
+                            (d.routing_url.as_str(), true, false),
+                            (d.btcmap_url.as_str(), true, false),
+                            (d.deflock_url.as_str(), false, false),
+                            (d.radar_url.as_str(), true, true),
                         ] {
                             if !url.is_empty() {
-                                match crate::platform::http::validate_outbound_url(url, false) {
+                                let validated = if allow_private {
+                                    crate::platform::http::validate_user_configured_url(url, true)
+                                } else {
+                                    crate::platform::http::validate_outbound_url(url, false)
+                                };
+                                match validated {
                                     Ok(parsed)
                                         if forbid_query
                                             && (parsed.query().is_some()

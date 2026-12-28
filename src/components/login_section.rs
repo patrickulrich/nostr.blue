@@ -168,11 +168,12 @@ fn GoogleSignInCard(
     let reveal_guard = crate::hooks::use_stale_guard();
     let state = GOOGLE_BACKUP_STATE.read().clone();
 
-    // Clear unconfirmed recovery keys on unmount so secrets never linger in memory.
+    // Clear stale or unconfirmed Google Sign-In state on unmount so secrets never
+    // linger in memory and reopening the modal always starts clean.
     use_drop(move || {
-        if matches!(
+        if !matches!(
             *GOOGLE_BACKUP_STATE.peek(),
-            GoogleBackupState::ShowRecoveryKey { .. }
+            GoogleBackupState::Idle | GoogleBackupState::Done { .. }
         ) {
             auth_store::reset_google_backup_state();
         }
@@ -666,8 +667,13 @@ fn GoogleSignInCard(
 pub fn AuthSignInCard(
     on_authenticated: EventHandler<AuthCompleted>,
     #[props(default = false)] in_modal: bool,
+    #[props(default = false)] add_account_mode: bool,
     #[props(default)] on_open_welcome: Option<EventHandler<()>>,
+    #[props(default)] on_lock_close: Option<EventHandler<bool>>,
 ) -> Element {
+    let initial_pubkey: Option<String> = use_hook(auth_store::get_pubkey);
+    let initial_has_signer: bool = use_hook(|| *crate::stores::nostr_client::HAS_SIGNER.peek());
+
     let mut terms_checked = use_signal(onboarding::has_accepted_app_terms);
     let mut show_terms_detail = use_signal(|| false);
     let mut show_help_modal = use_signal(|| false);
@@ -692,6 +698,7 @@ pub fn AuthSignInCard(
     let mut nsec_backup_confirmed = use_signal(|| false);
 
     use_drop(move || {
+        qr_connect_guard.bump();
         if let Ok(mut s) = nsec_input.try_write() {
             *s = ZeroizeString::default();
         }
@@ -709,6 +716,22 @@ pub fn AuthSignInCard(
         }
         if let Ok(mut s) = created_nsec_backup.try_write() {
             *s = None;
+        }
+    });
+
+    // Prevent accidental modal dismissal while a newly generated recovery key
+    // is being shown for backup confirmation.
+    use_effect(move || {
+        let has_created_backup = created_nsec_backup.read().is_some();
+        #[cfg(any(target_family = "wasm", feature = "mobile_platform"))]
+        let has_google_recovery = matches!(
+            *auth_store::GOOGLE_BACKUP_STATE.read(),
+            crate::services::cloud_backup::GoogleBackupState::ShowRecoveryKey { .. }
+        );
+        #[cfg(not(any(target_family = "wasm", feature = "mobile_platform")))]
+        let has_google_recovery = false;
+        if let Some(lock_cb) = on_lock_close {
+            lock_cb.call(has_created_backup || has_google_recovery);
         }
     });
 
@@ -775,6 +798,17 @@ pub fn AuthSignInCard(
         {
             onboarding::accept_app_terms_local(Some(&pk));
         }
+        if add_account_mode
+            && let Some(pk) = auth_store::get_pubkey()
+        {
+            let label = crate::stores::profiles::get_profile(&pk)
+                .as_ref()
+                .and_then(crate::stores::profiles::display_name_or_name)
+                .unwrap_or_else(|| crate::utils::format::format_npub_short(&pk));
+            crate::stores::ui::notices::push_notice(
+                crate::stores::ui::notices::UserNotice::AccountSwitched { label },
+            );
+        }
         on_authenticated.call(done);
     };
 
@@ -792,10 +826,18 @@ pub fn AuthSignInCard(
             div { class: "flex items-start justify-between gap-3",
                 div { class: "space-y-1 min-w-0",
                     h2 { class: "text-lg font-bold text-foreground",
-                        "Sign in or create your Nostr identity"
+                        if add_account_mode {
+                            "Sign in or create another Nostr identity"
+                        } else {
+                            "Sign in or create your Nostr identity"
+                        }
                     }
                     p { class: "text-sm text-muted-foreground",
-                        "Own your social graph, encrypted DMs, and self-custodial Cashu / P2P keys across Web, Desktop, and Android."
+                        if add_account_mode {
+                            "Your active account stays saved in the switcher. Close anytime to cancel without signing out."
+                        } else {
+                            "Own your social graph, encrypted DMs, and self-custodial Cashu / P2P keys across Web, Desktop, and Android."
+                        }
                     }
                 }
                 button {
@@ -1113,27 +1155,46 @@ pub fn AuthSignInCard(
                                         r#type: "button",
                                         class: "w-full py-2.5 px-4 rounded-xl bg-primary text-primary-foreground font-semibold text-sm hover:bg-primary/90 disabled:opacity-50 transition",
                                         disabled: *auth_busy.read(),
-                                        onclick: move |_| {
-                                            if !require_terms() {
-                                                return;
-                                            }
-                                            auth_busy.set(true);
-                                            auth_error.set(None);
-                                            spawn(async move {
-                                                match auth_store::login_with_browser_extension().await {
-                                                    Ok(()) => {
-                                                        auth_busy.set(false);
-                                                        finish_authenticated(AuthCompleted {
-                                                            is_new_signup: false,
-                                                            is_read_only: false,
-                                                        });
-                                                    }
-                                                    Err(e) => {
-                                                        auth_error.set(Some(e));
-                                                        auth_busy.set(false);
-                                                    }
+                                        onclick: {
+                                            let initial_pk_nip07 = initial_pubkey.clone();
+                                            move |_| {
+                                                if !require_terms() {
+                                                    return;
                                                 }
-                                            });
+                                                let initial_pk_check = initial_pk_nip07.clone();
+                                                auth_busy.set(true);
+                                                auth_error.set(None);
+                                                spawn(async move {
+                                                    if add_account_mode
+                                                        && initial_has_signer
+                                                        && let Some(ref cur_pk) = initial_pk_check
+                                                        && let Ok(ext_pk_hex) =
+                                                            auth_store::peek_browser_extension_pubkey()
+                                                                .await
+                                                        && ext_pk_hex.eq_ignore_ascii_case(cur_pk)
+                                                    {
+                                                        auth_error.set(Some(
+                                                            "Your browser extension is currently set to your active account — switch accounts in your extension first to add another."
+                                                                .to_string(),
+                                                        ));
+                                                        auth_busy.set(false);
+                                                        return;
+                                                    }
+                                                    match auth_store::login_with_browser_extension().await {
+                                                        Ok(()) => {
+                                                            auth_busy.set(false);
+                                                            finish_authenticated(AuthCompleted {
+                                                                is_new_signup: false,
+                                                                is_read_only: false,
+                                                            });
+                                                        }
+                                                        Err(e) => {
+                                                            auth_error.set(Some(e));
+                                                            auth_busy.set(false);
+                                                        }
+                                                    }
+                                                });
+                                            }
                                         },
                                         "Sign In with Browser Extension (NIP-07)"
                                     }
@@ -1496,46 +1557,61 @@ pub fn AuthSignInCard(
                             "data-testid": "welcome-nsec-signin-btn",
                             class: "w-full py-2.5 px-4 rounded-xl bg-primary text-primary-foreground font-semibold text-sm hover:bg-primary/90 disabled:opacity-50 transition",
                             disabled: *auth_busy.read(),
-                            onclick: move |_| {
-                                if !require_terms() {
-                                    return;
-                                }
-                                let k = ZeroizeString(nsec_input.read().trim().to_string());
-                                let p1 = nsec_pass.read().clone();
-                                let p2 = nsec_pass_confirm.read().clone();
-                                if k.is_empty() {
-                                    auth_error.set(Some("Enter your private key (nsec1...).".to_string()));
-                                    return;
-                                }
-                                if let Some(err) = nip49::validate_password(&p1) {
-                                    auth_error.set(Some(format!("{err}.")));
-                                    return;
-                                }
-                                if *p1 != *p2 {
-                                    auth_error.set(Some("Passwords do not match.".to_string()));
-                                    return;
-                                }
-                                // Clear secret inputs from UI signals immediately before awaiting login (`D7`).
-                                nsec_input.set(ZeroizeString::default());
-                                nsec_pass.set(ZeroizeString::default());
-                                nsec_pass_confirm.set(ZeroizeString::default());
-                                auth_busy.set(true);
-                                auth_error.set(None);
-                                spawn(async move {
-                                    match auth_store::login_with_nsec(&k, &p1).await {
-                                        Ok(()) => {
-                                            auth_busy.set(false);
-                                            finish_authenticated(AuthCompleted {
-                                                is_new_signup: false,
-                                                is_read_only: false,
-                                            });
-                                        }
-                                        Err(e) => {
-                                            auth_error.set(Some(e));
-                                            auth_busy.set(false);
-                                        }
+                            onclick: {
+                                let initial_pk_nsec = initial_pubkey.clone();
+                                move |_| {
+                                    if !require_terms() {
+                                        return;
                                     }
-                                });
+                                    let k = ZeroizeString(nsec_input.read().trim().to_string());
+                                    let p1 = nsec_pass.read().clone();
+                                    let p2 = nsec_pass_confirm.read().clone();
+                                    if k.is_empty() {
+                                        auth_error.set(Some("Enter your private key (nsec1...).".to_string()));
+                                        return;
+                                    }
+                                    if add_account_mode
+                                        && initial_has_signer
+                                        && let Some(ref cur_pk) = initial_pk_nsec
+                                        && let Ok(parsed_keys) = nostr::key::Keys::parse(&k.0)
+                                        && parsed_keys.public_key().to_hex().eq_ignore_ascii_case(cur_pk)
+                                    {
+                                        auth_error.set(Some(
+                                            "This private key belongs to your currently active account."
+                                                .to_string(),
+                                        ));
+                                        return;
+                                    }
+                                    if let Some(err) = nip49::validate_password(&p1) {
+                                        auth_error.set(Some(format!("{err}.")));
+                                        return;
+                                    }
+                                    if *p1 != *p2 {
+                                        auth_error.set(Some("Passwords do not match.".to_string()));
+                                        return;
+                                    }
+                                    // Clear secret inputs from UI signals immediately before awaiting login (`D7`).
+                                    nsec_input.set(ZeroizeString::default());
+                                    nsec_pass.set(ZeroizeString::default());
+                                    nsec_pass_confirm.set(ZeroizeString::default());
+                                    auth_busy.set(true);
+                                    auth_error.set(None);
+                                    spawn(async move {
+                                        match auth_store::login_with_nsec(&k, &p1).await {
+                                            Ok(()) => {
+                                                auth_busy.set(false);
+                                                finish_authenticated(AuthCompleted {
+                                                    is_new_signup: false,
+                                                    is_read_only: false,
+                                                });
+                                            }
+                                            Err(e) => {
+                                                auth_error.set(Some(e));
+                                                auth_busy.set(false);
+                                            }
+                                        }
+                                    });
+                                }
                             },
                             if *auth_busy.read() { "Signing In..." } else { "Sign In with nsec" }
                         }
@@ -1556,28 +1632,43 @@ pub fn AuthSignInCard(
                                 r#type: "button",
                                 class: "shrink-0 px-4 py-2 text-sm font-medium rounded-lg border border-border hover:bg-accent disabled:opacity-50",
                                 disabled: *auth_busy.read() || npub_input.read().trim().is_empty(),
-                                onclick: move |_| {
-                                    if !require_terms() {
-                                        return;
-                                    }
-                                    let pk = npub_input.read().trim().to_string();
-                                    auth_busy.set(true);
-                                    auth_error.set(None);
-                                    spawn(async move {
-                                        match auth_store::login_with_npub(&pk).await {
-                                            Ok(()) => {
-                                                auth_busy.set(false);
-                                                finish_authenticated(AuthCompleted {
-                                                    is_new_signup: false,
-                                                    is_read_only: true,
-                                                });
-                                            }
-                                            Err(e) => {
-                                                auth_error.set(Some(e));
-                                                auth_busy.set(false);
-                                            }
+                                onclick: {
+                                    let initial_pk_npub = initial_pubkey.clone();
+                                    move |_| {
+                                        if !require_terms() {
+                                            return;
                                         }
-                                    });
+                                        let pk = npub_input.read().trim().to_string();
+                                        if add_account_mode
+                                            && let Some(ref cur_pk) = initial_pk_npub
+                                            && let Some(parsed_pk) =
+                                                crate::utils::nips::nip19::parse_pubkey(&pk)
+                                            && parsed_pk.to_hex().eq_ignore_ascii_case(cur_pk)
+                                        {
+                                            auth_error.set(Some(
+                                                "This public key is already your active account."
+                                                    .to_string(),
+                                            ));
+                                            return;
+                                        }
+                                        auth_busy.set(true);
+                                        auth_error.set(None);
+                                        spawn(async move {
+                                            match auth_store::login_with_npub(&pk).await {
+                                                Ok(()) => {
+                                                    auth_busy.set(false);
+                                                    finish_authenticated(AuthCompleted {
+                                                        is_new_signup: false,
+                                                        is_read_only: true,
+                                                    });
+                                                }
+                                                Err(e) => {
+                                                    auth_error.set(Some(e));
+                                                    auth_busy.set(false);
+                                                }
+                                            }
+                                        });
+                                    }
                                 },
                                 "Enter Read-Only"
                             }

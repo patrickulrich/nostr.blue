@@ -2004,6 +2004,18 @@ pub fn validate_provider_base_url(base_url: &str) -> Result<(), String> {
     }
 }
 
+/// Returns `true` when `base_url` is a valid provider endpoint pointing at
+/// localhost or a private/LAN host (e.g. local Ollama), where an API key is
+/// optional.
+pub fn is_local_or_private_base_url(base_url: &str) -> bool {
+    if validate_provider_base_url(base_url).is_err() {
+        return false;
+    }
+    Url::parse(base_url)
+        .ok()
+        .is_some_and(|parsed| !crate::utils::validation::is_public_host(&parsed))
+}
+
 fn is_disallowed_provider_host(url: &Url) -> bool {
     match url.host() {
         Some(url::Host::Ipv4(addr)) => addr.is_link_local() || addr.is_unspecified(),
@@ -2101,10 +2113,16 @@ fn build_provider_headers(
             headers.push(("Authorization".to_string(), format!("Bearer {api_key}")));
         }
         ProviderAuth::BearerToken(api_key) => {
-            headers.push(("Authorization".to_string(), format!("Bearer {api_key}")));
+            let trimmed = api_key.trim();
+            if !trimmed.is_empty() {
+                headers.push(("Authorization".to_string(), format!("Bearer {trimmed}")));
+            }
         }
         ProviderAuth::XApiKey(api_key) => {
-            headers.push(("x-api-key".to_string(), api_key.clone()));
+            let trimmed = api_key.trim();
+            if !trimmed.is_empty() {
+                headers.push(("x-api-key".to_string(), trimmed.to_string()));
+            }
             headers.push(("anthropic-version".to_string(), "2023-06-01".to_string()));
         }
     }
@@ -2627,6 +2645,45 @@ mod tests {
         let headers = build_provider_headers(&provider, true).unwrap();
         assert!(headers.iter().any(|(k, v)| k == "x-api-key" && v == "secret"));
         assert!(headers
+            .iter()
+            .any(|(k, v)| k == "anthropic-version" && v == "2023-06-01"));
+    }
+
+    #[test]
+    fn local_private_url_detection_and_empty_key_omits_auth_headers() {
+        assert!(is_local_or_private_base_url("http://127.0.0.1:11434/v1"));
+        assert!(is_local_or_private_base_url("http://localhost:11434/v1"));
+        assert!(is_local_or_private_base_url("http://192.168.1.5:11434/v1"));
+        assert!(!is_local_or_private_base_url("https://api.openai.com/v1"));
+        assert!(!is_local_or_private_base_url("http://169.254.169.254/v1"));
+
+        let ollama = AiProviderConfig {
+            id: "ollama".to_string(),
+            name: "Ollama (Local)".to_string(),
+            base_url: "http://127.0.0.1:11434/v1".to_string(),
+            provider_kind: AiProviderKind::OpenAiCompatible,
+            auth: ProviderAuth::BearerToken(String::new()),
+            is_builtin: false,
+            default_model: Some("llama3.2".to_string()),
+        };
+        let headers = build_provider_headers(&ollama, true).unwrap();
+        assert!(!headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("authorization")));
+        assert!(headers
+            .iter()
+            .any(|(k, v)| k == "Content-Type" && v == "application/json"));
+
+        let local_anthropic = AiProviderConfig {
+            id: "local-anthropic".to_string(),
+            name: "Local Anthropic Proxy".to_string(),
+            base_url: "http://127.0.0.1:8000/v1".to_string(),
+            provider_kind: AiProviderKind::Anthropic,
+            auth: ProviderAuth::XApiKey("   ".to_string()),
+            is_builtin: false,
+            default_model: None,
+        };
+        let a_headers = build_provider_headers(&local_anthropic, false).unwrap();
+        assert!(!a_headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("x-api-key")));
+        assert!(a_headers
             .iter()
             .any(|(k, v)| k == "anthropic-version" && v == "2023-06-01"));
     }

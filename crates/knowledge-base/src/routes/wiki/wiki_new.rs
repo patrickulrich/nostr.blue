@@ -27,10 +27,6 @@ use crate::utils::parsing::asciidoc::{detect_content_format_for_event, ContentFo
 use dioxus::events::{KeyboardData, MouseData};
 use dioxus::prelude::*;
 use serde::{Deserialize, Serialize};
-#[cfg(feature = "web")]
-use wasm_bindgen::JsCast;
-#[cfg(feature = "web")]
-use web_sys::HtmlTextAreaElement;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct WikiLocalDraft {
@@ -105,7 +101,8 @@ pub fn WikiNew(
 
     let mut show_citation_picker = use_signal(|| false);
     let mut show_book_picker = use_signal(|| false);
-    let mut cursor_position = use_signal(|| None::<usize>);
+    let mut selection_range = use_signal(|| None::<(usize, usize)>);
+    let selection_sync_guard = use_stale_guard();
     let mut inline_trigger_prefix = use_signal(String::new);
     let hydrate_guard = use_stale_guard();
 
@@ -281,9 +278,9 @@ pub fn WikiNew(
         let value = e.value();
         let value_len = value.len();
         content.set(value.clone());
-        // Track end-of-input as fallback cursor on non-web targets when click/keyup hasn't synced yet.
-        if cursor_position.peek().is_none() {
-            cursor_position.set(Some(value_len));
+        // Track end-of-input as fallback selection when click/keyup hasn't synced yet.
+        if selection_range.peek().is_none() {
+            selection_range.set(Some((value_len, value_len)));
         }
         // Fix double-colon triggers (`[[citation::` and `[[book::`) while tolerating single colon.
         if value.ends_with("[[citation::") {
@@ -301,46 +298,18 @@ pub fn WikiNew(
         }
     };
 
-    let utf16_to_utf8_offset = |s: &str, utf16_units: usize| -> usize {
-        let mut units = 0usize;
-        for (byte_idx, ch) in s.char_indices() {
-            if units >= utf16_units {
-                return byte_idx;
-            }
-            units += ch.len_utf16();
-        }
-        s.len()
-    };
-
     let sync_cursor_now = move || {
-        #[cfg(feature = "web")]
-        if let Some(window) = web_sys::window()
-            && let Some(document) = window.document()
-            && let Some(elem) = document.get_element_by_id("wiki-content-editor")
-            && let Some(textarea) = elem.dyn_ref::<HtmlTextAreaElement>()
-        {
-            let utf16_pos = textarea.selection_start().ok().flatten().unwrap_or(0) as usize;
-            let byte_pos = utf16_to_utf8_offset(&content.read(), utf16_pos);
-            let mut cursor_pos = cursor_position;
-            cursor_pos.set(Some(byte_pos));
-        }
-        #[cfg(not(feature = "web"))]
-        {
-            spawn(async move {
-                let mut eval = document::eval(
-                    r#"
-                    const el = document.getElementById('wiki-content-editor');
-                    dioxus.send(el && typeof el.selectionStart === 'number' ? el.selectionStart : -1);
-                    "#,
-                );
-                if let Ok(val) = eval.recv::<i64>().await
-                    && val >= 0
-                {
-                    let byte_pos = utf16_to_utf8_offset(&content.peek(), val as usize);
-                    cursor_position.set(Some(byte_pos));
-                }
-            });
-        }
+        let stamp = selection_sync_guard.bump();
+        spawn(async move {
+            let text = content.peek().clone();
+            if let Some(range) =
+                crate::platform::editor_dom::read_selection_range("wiki-content-editor", &text)
+                    .await
+                && !selection_sync_guard.is_stale(stamp)
+            {
+                selection_range.set(Some(range));
+            }
+        });
     };
 
     let sync_cursor_click = move |_: Event<MouseData>| {
@@ -351,24 +320,56 @@ pub fn WikiNew(
         sync_cursor_now();
     };
 
-    let mut insert_at_cursor = move |text: &str| {
-        let current = content.read().clone();
-        let pos = cursor_position.read().unwrap_or(current.len());
-        let prefix = inline_trigger_prefix.read().clone();
-        let (adjusted_content, adjusted_pos) = if !prefix.is_empty() && current.ends_with(&prefix) {
-            let new_content = current[..current.len() - prefix.len()].to_string();
-            let new_pos = pos.saturating_sub(prefix.len()).min(new_content.len());
-            inline_trigger_prefix.set(String::new());
-            (new_content, new_pos)
-        } else {
-            (current, pos)
-        };
-        let safe_pos =
-            adjusted_content.floor_char_boundary(adjusted_pos.min(adjusted_content.len()));
-        let (before, after) = adjusted_content.split_at(safe_pos);
-        let new_cursor = before.len() + text.len();
-        content.set(format!("{before}{text}{after}"));
-        cursor_position.set(Some(new_cursor));
+    let insert_at_cursor = move |text: &str| {
+        let insert_text = text.to_string();
+        let fallback_range = *selection_range.peek();
+        spawn(async move {
+            let current = content.peek().clone();
+            let (raw_start, raw_end) =
+                match crate::platform::editor_dom::read_selection_range("wiki-content-editor", &current).await {
+                    Some(range) => range,
+                    None => fallback_range.unwrap_or((current.len(), current.len())),
+                };
+            let prefix = inline_trigger_prefix.peek().clone();
+            let (adjusted_content, adjusted_start, adjusted_end) =
+                if !prefix.is_empty() && current.ends_with(&prefix) {
+                    let new_content = current[..current.len() - prefix.len()].to_string();
+                    let new_len = new_content.len();
+                    inline_trigger_prefix.set(String::new());
+                    (
+                        new_content,
+                        raw_start.saturating_sub(prefix.len()).min(new_len),
+                        raw_end.saturating_sub(prefix.len()).min(new_len),
+                    )
+                } else {
+                    (current, raw_start, raw_end)
+                };
+            let safe_start = adjusted_content
+                .floor_char_boundary(adjusted_start.min(adjusted_content.len()));
+            let safe_end =
+                adjusted_content.floor_char_boundary(adjusted_end.min(adjusted_content.len()));
+            let (s, e) = if safe_start <= safe_end {
+                (safe_start, safe_end)
+            } else {
+                (safe_end, safe_start)
+            };
+            let new_content = format!(
+                "{}{}{}",
+                &adjusted_content[..s],
+                insert_text,
+                &adjusted_content[e..]
+            );
+            let new_cursor = s + insert_text.len();
+            content.set(new_content.clone());
+            selection_range.set(Some((new_cursor, new_cursor)));
+            crate::platform::timer::sleep_ms(10).await;
+            crate::platform::editor_dom::write_value_and_caret(
+                "wiki-content-editor",
+                &new_content,
+                new_cursor,
+            )
+            .await;
+        });
     };
 
     let handle_citation_selected = move |selection: CitationSelection| {

@@ -46,6 +46,8 @@ pub fn intent_matches_route(intent: CreateModalIntent, route: &crate::routes::Ro
 pub static MOBILE_SIDEBAR_OPEN: GlobalSignal<bool> = Signal::global(|| false);
 pub static MOBILE_SIDEBAR_PAGE: GlobalSignal<usize> = Signal::global(|| 0);
 pub static ALL_APPS_OPEN: GlobalSignal<bool> = Signal::global(|| false);
+pub static ACCOUNT_SWITCHER_OPEN: GlobalSignal<bool> = Signal::global(|| false);
+pub static ADD_ACCOUNT_MODAL_OPEN: GlobalSignal<bool> = Signal::global(|| false);
 pub static CREATE_LAUNCHER_PHASE: GlobalSignal<CreateLauncherPhase> =
     Signal::global(CreateLauncherPhase::default);
 pub static CREATE_LAUNCHER_ANCHOR: GlobalSignal<CreateLauncherAnchor> =
@@ -83,9 +85,38 @@ pub fn toggle_create_launcher(anchor: CreateLauncherAnchor) {
         *CREATE_LAUNCHER_PHASE.write() = CreateLauncherPhase::Closed;
     } else {
         *ALL_APPS_OPEN.write() = false;
+        *ACCOUNT_SWITCHER_OPEN.write() = false;
         *CREATE_LAUNCHER_ANCHOR.write() = anchor;
         *CREATE_LAUNCHER_PHASE.write() = CreateLauncherPhase::Arc;
     }
+}
+
+/// Close the Desktop/Tablet Quick Account Switcher popover.
+pub fn close_account_switcher() {
+    *ACCOUNT_SWITCHER_OPEN.write() = false;
+}
+
+/// Toggle the Desktop/Tablet Quick Account Switcher popover mutually exclusively
+/// with All Apps and the `+` Create Launcher.
+pub fn toggle_account_switcher() {
+    let is_open = *ACCOUNT_SWITCHER_OPEN.peek();
+    if is_open {
+        *ACCOUNT_SWITCHER_OPEN.write() = false;
+    } else {
+        *ALL_APPS_OPEN.write() = false;
+        *CREATE_LAUNCHER_PHASE.write() = CreateLauncherPhase::Closed;
+        *ACCOUNT_SWITCHER_OPEN.write() = true;
+    }
+}
+
+/// Open the in-place `Add Account` `LoginModal` from any switcher surface while
+/// dismissing transient popovers/drawers cleanly without disturbing the session.
+pub fn open_add_account_modal() {
+    *ACCOUNT_SWITCHER_OPEN.write() = false;
+    *ALL_APPS_OPEN.write() = false;
+    *MOBILE_SIDEBAR_OPEN.write() = false;
+    *CREATE_LAUNCHER_PHASE.write() = CreateLauncherPhase::Closed;
+    *ADD_ACCOUNT_MODAL_OPEN.write() = true;
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -199,6 +230,12 @@ pub fn close_topmost_mobile_overlay() -> bool {
     let sidebar_customizer_open = *SIDEBAR_CUSTOMIZER_OPEN.peek();
     if sidebar_customizer_open {
         *SIDEBAR_CUSTOMIZER_OPEN.write() = false;
+        return true;
+    }
+
+    let account_switcher_open = *ACCOUNT_SWITCHER_OPEN.peek();
+    if account_switcher_open {
+        *ACCOUNT_SWITCHER_OPEN.write() = false;
         return true;
     }
 

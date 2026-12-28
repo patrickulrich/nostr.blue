@@ -233,6 +233,30 @@ pub struct MediaItem {
     pub hls_segments: Vec<String>,
 }
 
+/// Parse an advisory RFC 8594 `Sunset` HTTP header value into Unix epoch seconds.
+///
+/// Supports RFC 9110 IMF-fixdate (`"Sat, 31 Dec 2026 23:59:59 GMT"`), RFC 2822,
+/// RFC 3339 / ISO-8601, and bare Unix epoch seconds.
+pub fn parse_sunset_timestamp(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(trimmed) {
+        return Some(dt.timestamp());
+    }
+    if let Some(prefix) = trimmed.strip_suffix(" GMT") {
+        let normalized = format!("{prefix} +0000");
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(&normalized) {
+            return Some(dt.timestamp());
+        }
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+        return Some(dt.timestamp());
+    }
+    trimmed.parse::<i64>().ok()
+}
+
 impl MediaItem {
     /// True if any server advertised a BUD-01 advisory `Sunset` expiration header.
     pub fn has_sunset(&self) -> bool {
@@ -241,12 +265,35 @@ impl MediaItem {
             .any(|p| matches!(&p.state, BlobPresenceState::Present { sunset: Some(_) }))
     }
 
-    /// Earliest advisory `Sunset` string across servers, if any.
+    /// Earliest parsed advisory `Sunset` Unix timestamp across all servers.
+    pub fn earliest_sunset_timestamp(&self) -> Option<i64> {
+        self.presence
+            .iter()
+            .filter_map(|p| match &p.state {
+                BlobPresenceState::Present { sunset: Some(s) } => parse_sunset_timestamp(s),
+                _ => None,
+            })
+            .min()
+    }
+
+    /// Earliest advisory `Sunset` raw string across servers, ordered by parsed
+    /// timestamp (falling back to the first present header if none parse).
     pub fn earliest_sunset(&self) -> Option<&str> {
-        self.presence.iter().find_map(|p| match &p.state {
-            BlobPresenceState::Present { sunset: Some(s) } => Some(s.as_str()),
-            _ => None,
-        })
+        let mut best_parsed: Option<(i64, &str)> = None;
+        let mut first_raw: Option<&str> = None;
+        for p in &self.presence {
+            if let BlobPresenceState::Present { sunset: Some(s) } = &p.state {
+                if first_raw.is_none() {
+                    first_raw = Some(s.as_str());
+                }
+                if let Some(ts) = parse_sunset_timestamp(s)
+                    && best_parsed.is_none_or(|(best_ts, _)| ts < best_ts)
+                {
+                    best_parsed = Some((ts, s.as_str()));
+                }
+            }
+        }
+        best_parsed.map(|(_, s)| s).or(first_raw)
     }
 
     /// True when this blob is an HLS playlist (`.m3u8` / `mpegurl`).
@@ -516,5 +563,72 @@ mod tests {
         let json = serde_json::to_string(&prefs).unwrap();
         let decoded: BlossomPrefsData = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, prefs);
+    }
+
+    #[test]
+    fn parse_sunset_timestamp_handles_imf_rfc2822_rfc3339_and_epoch() {
+        // RFC 9110 / RFC 8594 IMF-fixdate ("GMT")
+        assert_eq!(
+            parse_sunset_timestamp("Thu, 31 Dec 2026 23:59:59 GMT"),
+            Some(1_798_761_599)
+        );
+        // RFC 2822 numeric offset
+        assert_eq!(
+            parse_sunset_timestamp("Thu, 31 Dec 2026 23:59:59 +0000"),
+            Some(1_798_761_599)
+        );
+        // RFC 3339 / ISO-8601
+        assert_eq!(
+            parse_sunset_timestamp("2026-06-15T12:00:00Z"),
+            Some(1_781_524_800)
+        );
+        // Unix epoch seconds
+        assert_eq!(parse_sunset_timestamp("1750000000"), Some(1_750_000_000));
+        // Invalid / empty
+        assert_eq!(parse_sunset_timestamp(""), None);
+        assert_eq!(parse_sunset_timestamp("soon"), None);
+    }
+
+    #[test]
+    fn earliest_sunset_picks_minimum_timestamp_across_servers() {
+        let item = MediaItem {
+            sha256: "aa".repeat(32),
+            url: "https://a.example/blob.png".to_string(),
+            size: 100,
+            mime_type: "image/png".to_string(),
+            uploaded: 1_700_000_000,
+            mirrors: vec![],
+            presence: vec![
+                ServerPresence {
+                    server: "https://later.example".to_string(),
+                    state: BlobPresenceState::Present {
+                        sunset: Some("Thu, 31 Dec 2026 23:59:59 GMT".to_string()),
+                    },
+                    url: None,
+                },
+                ServerPresence {
+                    server: "https://sooner.example".to_string(),
+                    state: BlobPresenceState::Present {
+                        sunset: Some("2026-06-15T12:00:00Z".to_string()),
+                    },
+                    url: None,
+                },
+                ServerPresence {
+                    server: "https://bogus.example".to_string(),
+                    state: BlobPresenceState::Present {
+                        sunset: Some("not-a-date".to_string()),
+                    },
+                    url: None,
+                },
+            ],
+            nip94: vec![],
+            magnet: None,
+            infohash: None,
+            ipfs: None,
+            is_encrypted: false,
+            hls_segments: vec![],
+        };
+        assert_eq!(item.earliest_sunset_timestamp(), Some(1_781_524_800));
+        assert_eq!(item.earliest_sunset(), Some("2026-06-15T12:00:00Z"));
     }
 }

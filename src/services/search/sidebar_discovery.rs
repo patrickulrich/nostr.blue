@@ -15,8 +15,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::time::Duration;
 
-#[cfg(feature = "web")]
 const NOSTR_ARCHIVES_API: &str = "https://api.nostrarchives.com";
+const MAX_NOSTRARCHIVES_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 pub const DITTO_RELAY_URL: &str = "wss://relay.ditto.pub/";
 const DITTO_STATS_PUBKEY: &str = "5f68e85ee174102ca8978eef302129f081f03456c884185d5ec1c1224ab633ea";
 pub const HOT_POST_SOURCE_KEY: &str = "right_sidebar.hot_posts_source";
@@ -193,49 +193,32 @@ pub async fn get_hot_posts(
     }
 }
 
-#[cfg(feature = "web")]
 pub async fn get_nostrarchives_trending_notes(
     limit: usize,
 ) -> Result<Vec<NostrarchivesNote>, String> {
-    use wasm_bindgen::JsCast;
-    use wasm_bindgen_futures::JsFuture;
-    use web_sys::{Request, RequestInit, RequestMode, Response};
-
     let url = format!("{}/v1/notes/trending?limit={}", NOSTR_ARCHIVES_API, limit);
     log::info!("Fetching trending from Nostrarchives: {}", url);
 
-    let opts = RequestInit::new();
-    opts.set_method("GET");
-    opts.set_mode(RequestMode::Cors);
-    let request = Request::new_with_str_and_init(&url, &opts)
-        .map_err(|e| format!("Failed to create request: {:?}", e))?;
-    request
-        .headers()
-        .set("Accept", "application/json")
-        .map_err(|e| format!("Failed to set header: {:?}", e))?;
-
-    let window = web_sys::window().ok_or("No window object")?;
-    let resp_value = JsFuture::from(window.fetch_with_request(&request))
-        .await
-        .map_err(|e| {
-            log::warn!("Nostrarchives fetch error: {:?}", e);
-            "Network error reaching Nostrarchives".to_string()
-        })?;
-    let resp: Response = resp_value
-        .dyn_into()
-        .map_err(|_| "Failed to cast to Response")?;
-    if !resp.ok() {
-        return Err(format!("Nostrarchives API returned status: {}", resp.status()));
+    let client = crate::platform::http::http_client()?;
+    let request = client
+        .get(&url)
+        .header(reqwest::header::ACCEPT, "application/json");
+    let resp =
+        crate::platform::http::send_with_timeout(request, "fetch trending notes from Nostrarchives")
+            .await?;
+    if !resp.status().is_success() {
+        return Err(format!(
+            "Nostrarchives API returned status: {}",
+            resp.status().as_u16()
+        ));
     }
-    let json = JsFuture::from(
-        resp.json()
-            .map_err(|e| format!("Failed to get JSON: {:?}", e))?,
+    let bytes = crate::platform::http::read_response_bytes_bounded(
+        resp,
+        MAX_NOSTRARCHIVES_RESPONSE_BYTES,
     )
-    .await
-    .map_err(|e| format!("Failed to parse JSON: {:?}", e))?;
-
-    let response: NostrarchivesNotesResponse = serde_wasm_bindgen::from_value(json)
-        .map_err(|e| format!("Failed to deserialize nostrarchives response: {:?}", e))?;
+    .await?;
+    let response: NostrarchivesNotesResponse = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("Failed to deserialize nostrarchives response: {}", e))?;
 
     log::info!(
         "Got {} trending notes from Nostrarchives",
@@ -276,7 +259,6 @@ pub async fn get_nostrarchives_trending_notes(
 /// Reconstruct a Nostr `Event` from a `NostrarchivesNote`'s raw fields and
 /// verify its signature. Returns `None` if the JSON shape is wrong or the
 /// signature is invalid.
-#[cfg(any(feature = "web", test))]
 fn reconstruct_nostrarchives_event(note: &NostrarchivesNote) -> Option<Event> {
     if note.created_at < 0 {
         return None;
@@ -297,7 +279,6 @@ fn reconstruct_nostrarchives_event(note: &NostrarchivesNote) -> Option<Event> {
 
 /// Best-effort save verified Nostrarchives events to the SDK database.
 /// Failures are logged and skipped; they never propagate to the caller.
-#[cfg(feature = "web")]
 async fn persist_nostrarchives_events(events: &[Event]) {
     let Some(client) = nostr_client::get_client() else {
         return;
@@ -316,59 +297,37 @@ async fn persist_nostrarchives_events(events: &[Event]) {
     }
 }
 
-#[cfg(not(feature = "web"))]
-pub async fn get_nostrarchives_trending_notes(
-    _limit: usize,
-) -> Result<Vec<NostrarchivesNote>, String> {
-    Err("Nostrarchives trending not yet supported on native".to_string())
-}
-
-#[cfg(feature = "web")]
 pub async fn get_nostrarchives_trending_tags(
     limit: usize,
 ) -> Result<Vec<NostrarchivesTrendingTag>, String> {
-    use wasm_bindgen::JsCast;
-    use wasm_bindgen_futures::JsFuture;
-    use web_sys::{Request, RequestInit, RequestMode, Response};
-
     let url = format!(
         "{}/v1/hashtags/trending?limit={}",
         NOSTR_ARCHIVES_API, limit
     );
     log::info!("Fetching trending hashtags from Nostrarchives: {}", url);
 
-    let opts = RequestInit::new();
-    opts.set_method("GET");
-    opts.set_mode(RequestMode::Cors);
-    let request = Request::new_with_str_and_init(&url, &opts)
-        .map_err(|e| format!("Failed to create request: {:?}", e))?;
-    request
-        .headers()
-        .set("Accept", "application/json")
-        .map_err(|e| format!("Failed to set header: {:?}", e))?;
-
-    let window = web_sys::window().ok_or("No window object")?;
-    let resp_value = JsFuture::from(window.fetch_with_request(&request))
-        .await
-        .map_err(|e| {
-            log::warn!("Nostrarchives fetch error: {:?}", e);
-            "Network error reaching Nostrarchives".to_string()
-        })?;
-    let resp: Response = resp_value
-        .dyn_into()
-        .map_err(|_| "Failed to cast to Response")?;
-    if !resp.ok() {
-        return Err(format!("Nostrarchives API returned status: {}", resp.status()));
-    }
-    let json = JsFuture::from(
-        resp.json()
-            .map_err(|e| format!("Failed to get JSON: {:?}", e))?,
+    let client = crate::platform::http::http_client()?;
+    let request = client
+        .get(&url)
+        .header(reqwest::header::ACCEPT, "application/json");
+    let resp = crate::platform::http::send_with_timeout(
+        request,
+        "fetch trending hashtags from Nostrarchives",
     )
-    .await
-    .map_err(|e| format!("Failed to parse JSON: {:?}", e))?;
-
-    let response: NostrarchivesHashtagsResponse = serde_wasm_bindgen::from_value(json)
-        .map_err(|e| format!("Failed to deserialize nostrarchives hashtags: {:?}", e))?;
+    .await?;
+    if !resp.status().is_success() {
+        return Err(format!(
+            "Nostrarchives API returned status: {}",
+            resp.status().as_u16()
+        ));
+    }
+    let bytes = crate::platform::http::read_response_bytes_bounded(
+        resp,
+        MAX_NOSTRARCHIVES_RESPONSE_BYTES,
+    )
+    .await?;
+    let response: NostrarchivesHashtagsResponse = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("Failed to deserialize nostrarchives hashtags: {}", e))?;
 
     log::info!(
         "Got {} trending hashtags from Nostrarchives",
@@ -380,16 +339,9 @@ pub async fn get_nostrarchives_trending_tags(
         .into_iter()
         .map(|h| NostrarchivesTrendingTag {
             hashtag: h.hashtag,
-            count: h.count as u64,
+            count: h.count.max(0) as u64,
         })
         .collect())
-}
-
-#[cfg(not(feature = "web"))]
-pub async fn get_nostrarchives_trending_tags(
-    _limit: usize,
-) -> Result<Vec<NostrarchivesTrendingTag>, String> {
-    Err("Nostrarchives trending hashtags not yet supported on native".to_string())
 }
 
 pub async fn get_ditto_trending_tags(limit: usize) -> Result<TrendingTagsResult, String> {
@@ -554,7 +506,6 @@ pub fn profile_avatar(pubkey: &str) -> String {
         .unwrap_or_else(|| nostrblue_protocol::identicon::identicon_data_url(pubkey))
 }
 
-#[cfg(feature = "web")]
 mod nostrarchives_api_types {
     use serde::Deserialize;
 
@@ -591,7 +542,6 @@ mod nostrarchives_api_types {
     }
 }
 
-#[cfg(feature = "web")]
 use nostrarchives_api_types::{NostrarchivesHashtagsResponse, NostrarchivesNotesResponse};
 
 #[cfg(test)]
@@ -734,5 +684,21 @@ mod tests {
         // An incorrect id (doesn't match the payload) should also be rejected.
         note.id = "f".repeat(64);
         assert!(reconstruct_nostrarchives_event(&note).is_none());
+    }
+
+    #[test]
+    fn deserializes_nostrarchives_notes_and_hashtags_payloads() {
+        let notes_json = br#"{"notes":[{"event":{"id":"abc","pubkey":"def","created_at":1700000000,"kind":1,"content":"hi","sig":"sig","tags":[["t","nostr"]]}}]}"#;
+        let parsed_notes: NostrarchivesNotesResponse =
+            serde_json::from_slice(notes_json).expect("valid nostrarchives notes JSON");
+        assert_eq!(parsed_notes.notes.len(), 1);
+        assert_eq!(parsed_notes.notes[0].event.content, "hi");
+
+        let tags_json = br#"{"hashtags":[{"hashtag":"nostr","count":123}]}"#;
+        let parsed_tags: NostrarchivesHashtagsResponse =
+            serde_json::from_slice(tags_json).expect("valid nostrarchives hashtags JSON");
+        assert_eq!(parsed_tags.hashtags.len(), 1);
+        assert_eq!(parsed_tags.hashtags[0].hashtag, "nostr");
+        assert_eq!(parsed_tags.hashtags[0].count, 123);
     }
 }

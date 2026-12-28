@@ -61,6 +61,87 @@ const MAX_RECENT_POSITIONS: usize = 4;
 const FAVORITES_STORAGE_KEY_PREFIX: &str = "nostr_blue_quran_favorite_editions";
 const LAST_POSITION_STORAGE_KEY_PREFIX: &str = "nostr_blue_quran_last_position";
 const RECENT_POSITIONS_STORAGE_KEY_PREFIX: &str = "nostr_blue_quran_recent_positions_v1";
+const QURAN_CATALOG_CACHE_KEY: &str = "nostr_blue_quran_catalog_v1";
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+struct CachedQuranCatalog {
+    surahs: Vec<SurahRef>,
+    editions: Vec<Edition>,
+    #[serde(default)]
+    audio_editions: Vec<Edition>,
+}
+
+static QURAN_CATALOG_REFRESH_IN_FLIGHT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn merge_editions_dedup(primary: Vec<Edition>, secondary: Vec<Edition>) -> Vec<Edition> {
+    let mut out = Vec::with_capacity(primary.len() + secondary.len());
+    let mut seen: HashSet<String> = HashSet::new();
+    for ed in primary.into_iter().chain(secondary) {
+        if seen.insert(ed.identifier.clone()) {
+            out.push(ed);
+        }
+    }
+    out
+}
+
+fn apply_quran_catalog(
+    surahs: Vec<SurahRef>,
+    all: Vec<Edition>,
+    audio: Option<Vec<Edition>>,
+) {
+    *SURAH_LIST.write() = surahs;
+    let translations = filter_translations(&all);
+    let favorites = FAVORITE_EDITIONS.peek().clone();
+    let sorted = sort_editions_by_priority(translations, &favorites);
+    let grouped: Vec<(String, Vec<Edition>)> =
+        group_editions_by_language(&sorted).into_iter().collect();
+    *ALL_EDITIONS.write() = all;
+    *TRANSLATION_EDITIONS.write() = sorted;
+    *GROUPED_EDITIONS.write() = std::sync::Arc::new(grouped);
+    if let Some(audio_list) = audio {
+        *AUDIO_EDITIONS.write() = audio_list;
+    }
+}
+
+fn refresh_quran_catalog_in_background() {
+    if QURAN_CATALOG_REFRESH_IN_FLIGHT.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    crate::platform::spawn::spawn_forever_catch_unwind("quran_catalog_refresh", async move {
+        let (surahs_res, all_res, audio_res) = futures::join!(
+            fetch_surah_list(),
+            fetch_editions(),
+            crate::services::quran_api::fetch_audio_editions(),
+        );
+        if let (Ok(surahs), Ok(all)) = (surahs_res, all_res)
+            && !surahs.is_empty()
+            && !all.is_empty()
+        {
+            let audio_opt = audio_res.ok();
+            let cached_audio = audio_opt
+                .clone()
+                .unwrap_or_else(|| AUDIO_EDITIONS.peek().clone());
+            let _ = crate::platform::storage::set(
+                QURAN_CATALOG_CACHE_KEY,
+                &CachedQuranCatalog {
+                    surahs: surahs.clone(),
+                    editions: all.clone(),
+                    audio_editions: cached_audio,
+                },
+            );
+            if dioxus_core::Runtime::try_current().is_some() {
+                let offline_editions = match QuranOffline::open().await {
+                    Ok(store) => store.load_offline_catalog().await.1,
+                    Err(_) => Vec::new(),
+                };
+                let merged_all = merge_editions_dedup(all, offline_editions);
+                apply_quran_catalog(surahs, merged_all, audio_opt);
+            }
+        }
+        QURAN_CATALOG_REFRESH_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
+    });
+}
 
 fn scoped_quran_key(prefix: &str) -> String {
     let scope = crate::stores::auth_store::get_pubkey()
@@ -181,6 +262,56 @@ pub async fn initialize() -> StdResult<(), String> {
         return Ok(());
     }
     *LOADING_EDITIONS.write() = true;
+
+    // Step 1: Hydrate offline downloaded editions + cached catalog first.
+    let offline_store = match QuranOffline::open().await {
+        Ok(store) => Some(store),
+        Err(e) => {
+            log::warn!("The offline Quran is not available: {e}");
+            None
+        }
+    };
+    let downloaded_ids = match offline_store.as_ref() {
+        Some(store) => store.downloaded().await.unwrap_or_default(),
+        None => Vec::new(),
+    };
+    *DOWNLOADED_EDITIONS.write() = downloaded_ids.clone();
+
+    let (offline_surahs, offline_editions) = match offline_store.as_ref() {
+        Some(store) if !downloaded_ids.is_empty() => store.load_offline_catalog().await,
+        _ => (Vec::new(), Vec::new()),
+    };
+    let cached = crate::platform::storage::get::<CachedQuranCatalog>(QURAN_CATALOG_CACHE_KEY)
+        .unwrap_or_default();
+    let local_surahs = if !offline_surahs.is_empty() {
+        offline_surahs
+    } else {
+        cached.surahs
+    };
+    let local_editions = merge_editions_dedup(offline_editions, cached.editions);
+    let local_audio = (!cached.audio_editions.is_empty()).then_some(cached.audio_editions);
+
+    // If the currently selected translation is not downloaded offline, switch to
+    // the first downloaded non-Arabic edition so offline reading works immediately.
+    let current_tr = CURRENT_TRANSLATION.peek().clone();
+    if !downloaded_ids.iter().any(|id| id == &current_tr)
+        && let Some(offline_tr) = downloaded_ids
+            .iter()
+            .find(|id| id.as_str() != DEFAULT_ARABIC_EDITION)
+    {
+        *CURRENT_TRANSLATION.write() = offline_tr.clone();
+    }
+
+    if !local_surahs.is_empty() && !local_editions.is_empty() {
+        apply_quran_catalog(local_surahs, local_editions, local_audio);
+        *LOADING_EDITIONS.write() = false;
+        *QURAN_STORE_INITIALIZED.write() = true;
+        refresh_quran_catalog_in_background();
+        return Ok(());
+    }
+
+    // Step 2: Cold first run with zero offline/cached data — fetch online inline
+    // (treating audio editions as best-effort so audio outages never block reading).
     let result = async {
         let (surahs_res, all_res, audio_res) = futures::join!(
             fetch_surah_list(),
@@ -189,27 +320,22 @@ pub async fn initialize() -> StdResult<(), String> {
         );
         let surahs = surahs_res?;
         let all = all_res?;
-        let audio = audio_res?;
-
-        *SURAH_LIST.write() = surahs;
-        let translations = filter_translations(&all);
-        let favorites = FAVORITE_EDITIONS.read().clone();
-        let sorted = sort_editions_by_priority(translations.clone(), &favorites);
-        let grouped: Vec<(String, Vec<Edition>)> =
-            group_editions_by_language(&sorted).into_iter().collect();
-        *ALL_EDITIONS.write() = all;
-        *TRANSLATION_EDITIONS.write() = sorted;
-        *GROUPED_EDITIONS.write() = std::sync::Arc::new(grouped);
-        *AUDIO_EDITIONS.write() = audio;
-        // A store that cannot be opened is logged and reads as empty: it
-        // must not keep the reader from starting.
-        *DOWNLOADED_EDITIONS.write() = match QuranOffline::open().await {
-            Ok(store) => store.downloaded().await.unwrap_or_default(),
+        let audio = match audio_res {
+            Ok(list) => list,
             Err(e) => {
-                log::warn!("The offline Quran is not available: {e}");
+                log::warn!("Quran audio editions unavailable (continuing text-only): {e}");
                 Vec::new()
             }
         };
+        let _ = crate::platform::storage::set(
+            QURAN_CATALOG_CACHE_KEY,
+            &CachedQuranCatalog {
+                surahs: surahs.clone(),
+                editions: all.clone(),
+                audio_editions: audio.clone(),
+            },
+        );
+        apply_quran_catalog(surahs, all, Some(audio));
         Ok(())
     }
     .await;

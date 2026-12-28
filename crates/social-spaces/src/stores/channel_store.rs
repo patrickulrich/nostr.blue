@@ -370,6 +370,89 @@ pub fn channel_messages_realtime_filter_since(channel_id: EventId, since: Timest
         .limit(0)
 }
 
+/// Parse a NIP-25 `kind:7` reaction targeting a NIP-28 `kind:42` message.
+///
+/// Per NIP-25, the **last** `e` tag identifies the reacted-to message.
+/// Normalizes `""` and `"+"` to `"❤️"`, skips `"-"` dislikes, and returns
+/// `(target_msg_id_hex_lower, emoji, author_hex_lower)`.
+pub fn parse_channel_reaction(event: &Event) -> Option<(String, String, String)> {
+    if event.kind != Kind::Reaction {
+        return None;
+    }
+    let target_id = event
+        .tags
+        .iter()
+        .rev()
+        .find_map(|tag| {
+            let s = tag.as_slice();
+            if s.first().map(String::as_str) == Some("e") {
+                let raw = s.get(1)?.trim();
+                EventId::from_hex(raw).ok().map(|eid| eid.to_hex())
+            } else {
+                None
+            }
+        })?;
+    let trimmed = event.content.trim();
+    if trimmed == "-" {
+        return None;
+    }
+    let emoji = if trimmed.is_empty() || trimmed == "+" {
+        "❤️".to_string()
+    } else {
+        trimmed.chars().take(64).collect()
+    };
+    Some((target_id, emoji, event.pubkey.to_hex().to_ascii_lowercase()))
+}
+
+/// Chunked historical `kind:7` fetch for a slice of channel message IDs (`<= 100` per filter).
+pub async fn fetch_channel_reactions(
+    message_ids: &[EventId],
+) -> std::result::Result<Vec<Event>, String> {
+    if message_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut unique_ids = Vec::with_capacity(message_ids.len());
+    let mut seen_req = HashSet::new();
+    for id in message_ids {
+        if seen_req.insert(*id) {
+            unique_ids.push(*id);
+        }
+    }
+    let mut combined = Vec::new();
+    let mut seen_ev = HashSet::new();
+    for chunk in unique_ids.chunks(100) {
+        let filter = Filter::new()
+            .kind(Kind::Reaction)
+            .events(chunk.to_vec())
+            .limit(chunk.len().saturating_mul(10).clamp(100, 1000));
+        if let Ok(events) = fetch_events_db_merge(filter, Duration::from_secs(8)).await {
+            for ev in events {
+                if seen_ev.insert(ev.id) {
+                    combined.push(ev);
+                }
+            }
+        }
+    }
+    Ok(combined)
+}
+
+/// Build a live NIP-25 `kind:7` subscription filter for the given channel message IDs.
+pub fn channel_reactions_realtime_filter(
+    message_ids: Vec<EventId>,
+    since: Timestamp,
+) -> Option<Filter> {
+    if message_ids.is_empty() {
+        return None;
+    }
+    Some(
+        Filter::new()
+            .kind(Kind::Reaction)
+            .events(message_ids)
+            .since(since)
+            .limit(0),
+    )
+}
+
 pub fn channel_creation_by_id_filter(event_id: EventId) -> Filter {
     Filter::new()
         .kind(Kind::ChannelCreation)
@@ -1036,6 +1119,58 @@ mod tests {
         assert_eq!(
             extract_reply_target(&ev, &channel_id.to_hex()).as_deref(),
             Some(reply_id.to_hex().as_str())
+        );
+    }
+
+    #[test]
+    fn parses_channel_reaction_using_last_e_tag_and_normalizes_content() {
+        let keys = Keys::generate();
+        let channel_id = EventId::from_byte_array([1u8; 32]);
+        let msg_id = EventId::from_byte_array([2u8; 32]);
+
+        // Empty / "+" normalize to heart and prefer the LAST e tag per NIP-25.
+        let plus = EventBuilder::new(Kind::Reaction, "+")
+            .tag(Tag::event(channel_id))
+            .tag(Tag::event(msg_id))
+            .finalize(&keys)
+            .unwrap();
+        let (target, emoji, author) = parse_channel_reaction(&plus).expect("should parse +");
+        assert_eq!(target, msg_id.to_hex());
+        assert_eq!(emoji, "❤️");
+        assert_eq!(author, keys.public_key().to_hex());
+
+        let empty = EventBuilder::new(Kind::Reaction, "")
+            .tag(Tag::event(msg_id))
+            .finalize(&keys)
+            .unwrap();
+        assert_eq!(
+            parse_channel_reaction(&empty).map(|(_, e, _)| e).as_deref(),
+            Some("❤️")
+        );
+
+        // "-" dislikes are skipped; custom emoji / shortcodes are preserved.
+        let dislike = EventBuilder::new(Kind::Reaction, "-")
+            .tag(Tag::event(msg_id))
+            .finalize(&keys)
+            .unwrap();
+        assert!(parse_channel_reaction(&dislike).is_none());
+
+        let fire = EventBuilder::new(Kind::Reaction, "🔥")
+            .tag(Tag::event(msg_id))
+            .finalize(&keys)
+            .unwrap();
+        assert_eq!(
+            parse_channel_reaction(&fire).map(|(_, e, _)| e).as_deref(),
+            Some("🔥")
+        );
+
+        let custom = EventBuilder::new(Kind::Reaction, ":shaka:")
+            .tag(Tag::event(msg_id))
+            .finalize(&keys)
+            .unwrap();
+        assert_eq!(
+            parse_channel_reaction(&custom).map(|(_, e, _)| e).as_deref(),
+            Some(":shaka:")
         );
     }
 }

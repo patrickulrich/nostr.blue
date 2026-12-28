@@ -98,6 +98,8 @@ pub fn Layout() -> Element {
     let mut sidebar_customizer_open = back_navigation::SIDEBAR_CUSTOMIZER_OPEN.signal();
     let mut create_menu_customizer_open = back_navigation::CREATE_MENU_CUSTOMIZER_OPEN.signal();
     let mut mobile_search_open = back_navigation::MOBILE_SEARCH_OPEN.signal();
+    let mut add_account_modal_open = back_navigation::ADD_ACCOUNT_MODAL_OPEN.signal();
+    let mut drawer_switcher_open = use_signal(|| false);
     #[allow(unused_mut, unused_variables)]
     let mut android_back_nonce = use_signal(|| 0u64);
     #[allow(unused_mut, unused_variables)]
@@ -116,6 +118,9 @@ pub fn Layout() -> Element {
             back_navigation::close_create_launcher();
             if *back_navigation::ALL_APPS_OPEN.peek() {
                 *back_navigation::ALL_APPS_OPEN.write() = false;
+            }
+            if *back_navigation::ACCOUNT_SWITCHER_OPEN.peek() {
+                *back_navigation::ACCOUNT_SWITCHER_OPEN.write() = false;
             }
             if let Some(intent) = *back_navigation::PENDING_CREATE_MODAL.peek()
                 && !back_navigation::intent_matches_route(intent, &active_route)
@@ -322,11 +327,47 @@ pub fn Layout() -> Element {
                                     }
                                 }
                                 div { class: "flex items-center gap-1 shrink-0",
+                                    {
+                                        let has_accounts = auth.pubkey.is_some()
+                                            || !crate::stores::account_roster::load_roster().is_empty();
+                                        let expanded = *drawer_switcher_open.read();
+                                        if has_accounts {
+                                            rsx! {
+                                                button {
+                                                    r#type: "button",
+                                                    aria_label: "Switch account",
+                                                    title: "Switch account",
+                                                    aria_expanded: expanded,
+                                                    class: if expanded {
+                                                        "p-1.5 rounded-lg bg-accent text-foreground transition cursor-pointer"
+                                                    } else {
+                                                        "p-1.5 rounded-lg text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer"
+                                                    },
+                                                    onclick: move |_| {
+                                                        let cur = *drawer_switcher_open.peek();
+                                                        drawer_switcher_open.set(!cur);
+                                                    },
+                                                    crate::components::icons::ChevronDownIcon {
+                                                        class: if expanded {
+                                                            "w-4 h-4 transition-transform rotate-180".to_string()
+                                                        } else {
+                                                            "w-4 h-4 transition-transform".to_string()
+                                                        },
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            rsx! {}
+                                        }
+                                    }
                                     Link {
                                         to: Route::Settings {},
                                         aria_label: "Settings",
                                         title: "Settings",
-                                        onclick: move |_| *sidebar_open.write() = false,
+                                        onclick: move |_| {
+                                            drawer_switcher_open.set(false);
+                                            *sidebar_open.write() = false;
+                                        },
                                         class: "p-1.5 rounded-lg text-muted-foreground hover:text-foreground hover:bg-accent transition",
                                         crate::components::icons::SettingsIcon { class: "w-4 h-4".to_string() }
                                     }
@@ -334,14 +375,29 @@ pub fn Layout() -> Element {
                                         r#type: "button",
                                         aria_label: "Close navigation",
                                         class: "p-1.5 rounded-lg text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer",
-                                        onclick: move |_| *sidebar_open.write() = false,
+                                        onclick: move |_| {
+                                            drawer_switcher_open.set(false);
+                                            *sidebar_open.write() = false;
+                                        },
                                         crate::components::icons::XIcon { class: "w-4 h-4".to_string() }
                                     }
                                 }
                             }
+                            if *drawer_switcher_open.read() {
+                                crate::components::AccountSwitcherPanel {
+                                    compact: true,
+                                    on_close: move |_| {
+                                        drawer_switcher_open.set(false);
+                                        *sidebar_open.write() = false;
+                                    },
+                                }
+                            }
                             AppDirectoryPanel {
                                 is_drawer: true,
-                                on_select: move |_| *sidebar_open.write() = false,
+                                on_select: move |_| {
+                                    drawer_switcher_open.set(false);
+                                    *sidebar_open.write() = false;
+                                },
                             }
                         }
                     }
@@ -505,6 +561,9 @@ pub fn Layout() -> Element {
                 }
             }
 
+            // Desktop & Tablet Quick Account Switcher popover
+            crate::components::AccountSwitcherPopover {}
+
             // Global viewport-level double-arc `+` create launcher
             if auth.is_authenticated {
                 crate::components::CreateLauncherOverlay {}
@@ -578,6 +637,14 @@ pub fn Layout() -> Element {
             if *create_menu_customizer_open.read() {
                 crate::components::PanelErrorBoundary { label: "create menu customizer",
                     crate::components::CreateMenuCustomizerModal { on_close: move |_| *create_menu_customizer_open.write() = false }
+                }
+            }
+            if *add_account_modal_open.read() {
+                crate::components::PanelErrorBoundary { label: "add account",
+                    crate::components::LoginModal {
+                        mode: crate::components::LoginModalMode::AddAccount,
+                        on_close: move |_| *add_account_modal_open.write() = false,
+                    }
                 }
             }
             {

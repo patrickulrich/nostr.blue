@@ -142,6 +142,10 @@ pub struct RasterOverlaySpec {
     pub url: String,
     pub opacity: f64,
     pub max_native_zoom: u8,
+    /// Only `true` for verified user-configured private/LAN radar servers
+    /// (e.g. self-hosted LibreWXR on the same origin as the configured server URL).
+    #[serde(skip)]
+    pub allow_private: bool,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MapHandle(u64);
@@ -254,7 +258,11 @@ impl MapHandle {
         self.send("remove", json!(key))
     }
     pub fn set_raster_overlay(self, key: &str, spec: &RasterOverlaySpec) -> Result<(), String> {
-        crate::http::validate_outbound_url(&spec.url, false)?;
+        if spec.allow_private {
+            crate::http::validate_user_configured_url(&spec.url, true)?;
+        } else {
+            crate::http::validate_outbound_url(&spec.url, false)?;
+        }
         if crate::http::is_full_proxy_active() {
             return Err("Online tiles disabled".into());
         }

@@ -587,7 +587,12 @@ pub fn PublicationViewer(naddr: String) -> Element {
 
                         // Export (.adoc / .md / Print)
                         if let Some(ref pub_tree) = tree_opt {
-                            PublicationDownloadMenu { tree: pub_tree.clone() }
+                            PublicationDownloadMenu {
+                                tree: pub_tree.clone(),
+                                on_tree_updated: move |updated| {
+                                    tree.set(Some(updated));
+                                },
+                            }
                         }
 
                         // NKBIP-04 Bookshelf toggle

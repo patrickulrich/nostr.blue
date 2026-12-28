@@ -177,7 +177,11 @@ pub fn BlossomPage() -> Element {
             filtered_items.sort_compact_by_key(|i| (i.present_server_count(), std::cmp::Reverse(i.uploaded)));
         }
         BlossomSort::ExpiringSoon => {
-            filtered_items.sort_compact_by_key(|i| (!i.has_sunset(), std::cmp::Reverse(i.uploaded)));
+            filtered_items.sort_compact_by_key(|i| match i.earliest_sunset_timestamp() {
+                Some(ts) => (0u8, ts, std::cmp::Reverse(i.uploaded)),
+                None if i.has_sunset() => (1u8, i64::MAX, std::cmp::Reverse(i.uploaded)),
+                None => (2u8, i64::MAX, std::cmp::Reverse(i.uploaded)),
+            });
         }
     }
 

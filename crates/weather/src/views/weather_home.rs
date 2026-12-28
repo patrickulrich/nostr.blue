@@ -444,10 +444,11 @@ fn weather_content(
 
         if let Some(loc) = location_store::get_selected() {
             WeatherRadar {
-                key: "{loc.id}-{radar.dark}",
+                key: "{loc.id}",
                 lat: loc.lat,
                 lon: loc.lon,
                 settings: radar,
+                utc_offset_seconds: Some(data.utc_offset_seconds),
             }
         }
     }

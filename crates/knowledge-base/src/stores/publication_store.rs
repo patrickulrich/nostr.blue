@@ -1612,6 +1612,134 @@ pub async fn fetch_publication_root(naddr: &str) -> StdResult<PublicationTree, S
     Ok(tree)
 }
 
+/// Batch size used when hydrating unloaded chapters before exporting a publication.
+pub const EXPORT_BATCH_SIZE: usize = 20;
+
+/// Outcome report for full-publication export hydration.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExportHydrationReport {
+    pub total_leaves: usize,
+    pub resolved_leaves: usize,
+    pub missing_addresses: Vec<String>,
+}
+
+/// Collect unresolved reading-order references that have not been attempted yet.
+pub fn collect_unresolved_refs(
+    tree: &PublicationTree,
+    attempted: &HashSet<String>,
+) -> Vec<SectionReference> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for addr in tree.ordered_reading_addresses() {
+        if tree.sections.contains_key(&addr)
+            || attempted.contains(&addr)
+            || !seen.insert(addr.clone())
+        {
+            continue;
+        }
+        let section_ref = tree
+            .find_section_ref(&addr)
+            .unwrap_or_else(|| SectionReference {
+                address: addr.clone(),
+                relay_hint: None,
+                event_id: None,
+            });
+        out.push(section_ref);
+    }
+    out
+}
+
+/// Summarize how many reading-order leaves are currently resolved vs. missing.
+pub fn summarize_export_hydration(tree: &PublicationTree) -> ExportHydrationReport {
+    let ordered = tree.ordered_reading_addresses();
+    let total_leaves = ordered.len();
+    let mut resolved_leaves = 0usize;
+    let mut missing_addresses = Vec::new();
+    for addr in ordered {
+        if tree.sections.contains_key(&addr) {
+            resolved_leaves += 1;
+        } else {
+            missing_addresses.push(addr);
+        }
+    }
+    ExportHydrationReport {
+        total_leaves,
+        resolved_leaves,
+        missing_addresses,
+    }
+}
+
+/// Iteratively hydrate every unresolved chapter/section (including nested `kind:30040`
+/// sub-indexes and their children) into `tree` in bounded batches before exporting.
+///
+/// Invokes `on_progress(resolved_count, total_known_count)` initially and after each batch.
+/// Stops promptly between batches when `should_cancel()` returns `true`.
+pub async fn hydrate_tree_for_export<F, C>(
+    tree: &mut PublicationTree,
+    mut on_progress: F,
+    mut should_cancel: C,
+) -> ExportHydrationReport
+where
+    F: FnMut(usize, usize),
+    C: FnMut() -> bool,
+{
+    // Seed any sections already cached locally (zero network round-trips).
+    for _pass in 0..=MAX_TREE_DEPTH {
+        let mut seeded_any = false;
+        let ordered = tree.ordered_reading_addresses();
+        for addr in ordered {
+            if tree.sections.contains_key(&addr) {
+                continue;
+            }
+            let section_ref = tree
+                .find_section_ref(&addr)
+                .unwrap_or_else(|| SectionReference {
+                    address: addr.clone(),
+                    relay_hint: None,
+                    event_id: None,
+                });
+            if let Some(sec) = get_cached_section_for_ref(&section_ref, tree.root.auto_update) {
+                tree.resolve_section(sec);
+                seeded_any = true;
+            }
+        }
+        if !seeded_any {
+            break;
+        }
+    }
+
+    let initial = summarize_export_hydration(tree);
+    on_progress(initial.resolved_leaves, initial.total_leaves);
+
+    let mut attempted: HashSet<String> = HashSet::new();
+    for _pass in 0..=MAX_TREE_DEPTH {
+        if should_cancel() {
+            break;
+        }
+        let pending_refs = collect_unresolved_refs(tree, &attempted);
+        if pending_refs.is_empty() {
+            break;
+        }
+        for chunk in pending_refs.chunks(EXPORT_BATCH_SIZE) {
+            if should_cancel() {
+                break;
+            }
+            for r in chunk {
+                attempted.insert(r.address.clone());
+            }
+            if let Ok(fetched) = fetch_sections_batch(chunk, tree.root.auto_update).await {
+                for sec in fetched {
+                    tree.resolve_section(sec);
+                }
+            }
+            let snap = summarize_export_hydration(tree);
+            on_progress(snap.resolved_leaves, snap.total_leaves);
+        }
+    }
+
+    summarize_export_hydration(tree)
+}
+
 /// Fetch root + batched first-level sections (eliminates the old N+1 sequential loop).
 pub async fn fetch_publication_tree(naddr: &str) -> StdResult<PublicationTree, String> {
     let mut tree = fetch_publication_root(naddr).await?;
@@ -2126,5 +2254,75 @@ mod tests {
         assert_eq!(parsed.external_ids.len(), 2);
         assert_eq!(parsed.published_on_str.as_deref(), Some("2017-11-07"));
         assert_eq!(parsed.auto_update, AutoUpdate::Ask);
+    }
+
+    #[test]
+    fn test_export_hydration_collects_nested_30040_and_tracks_missing() {
+        let keys = Keys::generate();
+        let pk = keys.public_key().to_hex();
+        let sub_idx = format!("30040:{pk}:part-1");
+        let ch1 = format!("30041:{pk}:ch-1");
+        let ch2 = format!("30041:{pk}:ch-2");
+        let ch3 = format!("30041:{pk}:ch-3");
+
+        let root_ev = EventBuilder::new(Kind::Custom(KIND_INDEX), "")
+            .tags([
+                Tag::identifier("full-book"),
+                Tag::custom("title", vec!["Full Book"]),
+                Tag::custom("a", vec![sub_idx.clone(), "wss://kb.example".to_string()]),
+                Tag::custom("a", vec![ch3.clone()]),
+            ])
+            .finalize(&keys)
+            .unwrap();
+        let mut tree = PublicationTree::new(parse_publication_index(&root_ev).unwrap());
+
+        // Pass 1: sub_idx and ch3 are unresolved; relay hint is preserved.
+        let mut attempted = HashSet::new();
+        let pass1 = collect_unresolved_refs(&tree, &attempted);
+        assert_eq!(pass1.len(), 2);
+        assert_eq!(pass1[0].address, sub_idx);
+        assert_eq!(pass1[0].relay_hint.as_deref(), Some("wss://kb.example"));
+        assert_eq!(pass1[1].address, ch3);
+        for r in &pass1 {
+            attempted.insert(r.address.clone());
+        }
+
+        // Resolve nested sub_idx (discovering ch1 and ch2) and ch1; leave ch2 & ch3 missing.
+        let part_ev = EventBuilder::new(Kind::Custom(KIND_INDEX), "")
+            .tags([
+                Tag::identifier("part-1"),
+                Tag::custom("title", vec!["Part 1"]),
+                Tag::custom("a", vec![ch1.clone()]),
+                Tag::custom("a", vec![ch2.clone()]),
+            ])
+            .finalize(&keys)
+            .unwrap();
+        tree.resolve_section(parse_publication_section(&part_ev).unwrap());
+
+        let pass2 = collect_unresolved_refs(&tree, &attempted);
+        assert_eq!(
+            pass2.iter().map(|r| r.address.as_str()).collect::<Vec<_>>(),
+            vec![ch1.as_str(), ch2.as_str()]
+        );
+        for r in &pass2 {
+            attempted.insert(r.address.clone());
+        }
+
+        let ch1_ev = EventBuilder::new(Kind::Custom(KIND_CONTENT), "Chapter 1 body")
+            .tags([
+                Tag::identifier("ch-1"),
+                Tag::custom("title", vec!["Chapter 1"]),
+            ])
+            .finalize(&keys)
+            .unwrap();
+        tree.resolve_section(parse_publication_section(&ch1_ev).unwrap());
+
+        // Already-attempted missing chapters do not loop infinitely.
+        assert!(collect_unresolved_refs(&tree, &attempted).is_empty());
+
+        let report = summarize_export_hydration(&tree);
+        assert_eq!(report.total_leaves, 3);
+        assert_eq!(report.resolved_leaves, 1);
+        assert_eq!(report.missing_addresses, vec![ch2, ch3]);
     }
 }

@@ -5,7 +5,8 @@
 use crate::components::icons;
 use crate::components::sheet::{Sheet, SheetContent, SheetSide};
 use crate::stores::music_player::{
-    self, ActivePlayerSheet, MusicPlayerStateStoreExt, MusicTrack, ShowPlaybackPrefs, MUSIC_PLAYER,
+    self, ActivePlayerSheet, AudioDspStatus, MusicPlayerStateStoreExt, MusicTrack, PlayerProfile,
+    ShowPlaybackPrefs, MUSIC_PLAYER,
 };
 use dioxus::prelude::*;
 
@@ -38,8 +39,14 @@ pub fn AudioControlsSheet() -> Element {
     let global_speed = *store.playback_speed().read();
     let skip_silence = *store.skip_silence().read();
     let voice_boost = *store.voice_boost().read();
+    let dsp_status = *store.audio_dsp_status().read();
 
     let mut show_prefs = use_signal(|| music_player::get_show_prefs(&track));
+    let track_id_for_prefs = track.id.clone();
+    let track_for_prefs_sync = track.clone();
+    use_effect(use_reactive((&track_id_for_prefs,), move |_| {
+        show_prefs.set(music_player::get_show_prefs(&track_for_prefs_sync));
+    }));
     let effective_speed = if caps.supports_per_show_prefs {
         show_prefs.read().speed.unwrap_or(global_speed)
     } else {
@@ -230,39 +237,120 @@ pub fn AudioControlsSheet() -> Element {
 
                     // Audio DSP enhancements
                     if caps.supports_skip_silence || caps.supports_voice_boost {
-                        div { class: "space-y-3 pt-2 border-t border-border/60",
-                            p { class: "text-xs font-medium uppercase tracking-wider text-muted-foreground",
-                                "Speech Enhancement"
-                            }
-                            if caps.supports_voice_boost {
-                                label { class: "flex items-center justify-between gap-3 cursor-pointer p-3 rounded-xl border border-border bg-card",
-                                    div {
-                                        p { class: "text-sm font-medium", "Voice Boost" }
-                                        p { class: "text-xs text-muted-foreground",
-                                            "Levels quiet speech with dynamic loudness compression."
-                                        }
-                                    }
-                                    input {
-                                        r#type: "checkbox",
-                                        class: "h-4 w-4 rounded border-border accent-primary shrink-0",
-                                        checked: voice_boost,
-                                        onchange: move |evt| music_player::set_voice_boost(evt.checked()),
+                        {
+                            let dsp_requested = (voice_boost && caps.supports_voice_boost)
+                                || (skip_silence && caps.supports_skip_silence);
+                            let dsp_unsupported = matches!(dsp_status, AudioDspStatus::Unsupported);
+                            let dsp_cors_restricted =
+                                dsp_requested && matches!(dsp_status, AudioDspStatus::CrossOriginRestricted);
+                            let can_download_offline = matches!(
+                                caps.profile,
+                                PlayerProfile::Podcast
+                                    | PlayerProfile::ScriptureBible
+                                    | PlayerProfile::ScriptureQuran
+                            );
+                            let status_badge = |enabled: bool| -> Option<(&'static str, &'static str)> {
+                                if dsp_unsupported {
+                                    Some((
+                                        "Unsupported",
+                                        "bg-muted text-muted-foreground border-border",
+                                    ))
+                                } else if !enabled {
+                                    None
+                                } else {
+                                    match dsp_status {
+                                        AudioDspStatus::Native | AudioDspStatus::WebAudioActive => Some((
+                                            "Active",
+                                            "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30",
+                                        )),
+                                        AudioDspStatus::CrossOriginRestricted => Some((
+                                            "Unavailable on this stream",
+                                            "bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30",
+                                        )),
+                                        AudioDspStatus::Unsupported => Some((
+                                            "Unsupported",
+                                            "bg-muted text-muted-foreground border-border",
+                                        )),
+                                        AudioDspStatus::Inactive => None,
                                     }
                                 }
-                            }
-                            if caps.supports_skip_silence {
-                                label { class: "flex items-center justify-between gap-3 cursor-pointer p-3 rounded-xl border border-border bg-card",
-                                    div {
-                                        p { class: "text-sm font-medium", "Skip Silence" }
-                                        p { class: "text-xs text-muted-foreground",
-                                            "Automatically trims long pauses between spoken phrases."
+                            };
+                            rsx! {
+                                div { class: "space-y-3 pt-2 border-t border-border/60",
+                                    p { class: "text-xs font-medium uppercase tracking-wider text-muted-foreground",
+                                        "Speech Enhancement"
+                                    }
+                                    if caps.supports_voice_boost {
+                                        label { class: "flex items-center justify-between gap-3 cursor-pointer p-3 rounded-xl border border-border bg-card",
+                                            div { class: "space-y-1 min-w-0",
+                                                div { class: "flex items-center flex-wrap gap-2",
+                                                    p { class: "text-sm font-medium", "Voice Boost" }
+                                                    if let Some((badge_text, badge_cls)) = status_badge(voice_boost) {
+                                                        span { class: "text-[10px] font-semibold px-2 py-0.5 rounded-full border {badge_cls}",
+                                                            "{badge_text}"
+                                                        }
+                                                    }
+                                                }
+                                                p { class: "text-xs text-muted-foreground",
+                                                    "Levels quiet speech with dynamic loudness compression."
+                                                }
+                                            }
+                                            input {
+                                                r#type: "checkbox",
+                                                class: "h-4 w-4 rounded border-border accent-primary shrink-0 disabled:opacity-50",
+                                                disabled: dsp_unsupported,
+                                                checked: voice_boost && !dsp_unsupported,
+                                                onchange: move |evt| music_player::set_voice_boost(evt.checked()),
+                                            }
                                         }
                                     }
-                                    input {
-                                        r#type: "checkbox",
-                                        class: "h-4 w-4 rounded border-border accent-primary shrink-0",
-                                        checked: skip_silence,
-                                        onchange: move |evt| music_player::set_skip_silence(evt.checked()),
+                                    if caps.supports_skip_silence {
+                                        label { class: "flex items-center justify-between gap-3 cursor-pointer p-3 rounded-xl border border-border bg-card",
+                                            div { class: "space-y-1 min-w-0",
+                                                div { class: "flex items-center flex-wrap gap-2",
+                                                    p { class: "text-sm font-medium", "Skip Silence" }
+                                                    if let Some((badge_text, badge_cls)) = status_badge(skip_silence) {
+                                                        span { class: "text-[10px] font-semibold px-2 py-0.5 rounded-full border {badge_cls}",
+                                                            "{badge_text}"
+                                                        }
+                                                    }
+                                                }
+                                                p { class: "text-xs text-muted-foreground",
+                                                    "Automatically speeds past long pauses between spoken phrases."
+                                                }
+                                            }
+                                            input {
+                                                r#type: "checkbox",
+                                                class: "h-4 w-4 rounded border-border accent-primary shrink-0 disabled:opacity-50",
+                                                disabled: dsp_unsupported,
+                                                checked: skip_silence && !dsp_unsupported,
+                                                onchange: move |evt| music_player::set_skip_silence(evt.checked()),
+                                            }
+                                        }
+                                    }
+                                    if dsp_cors_restricted {
+                                        div {
+                                            role: "status",
+                                            class: "flex items-start gap-2.5 p-3 rounded-xl border border-amber-500/30 bg-amber-500/10 text-xs text-amber-700 dark:text-amber-300",
+                                            icons::InfoIcon { class: "w-4 h-4 shrink-0 mt-0.5".to_string() }
+                                            p {
+                                                if can_download_offline {
+                                                    "This remote stream's host restricts browser audio processing (CORS), so Voice Boost and Skip Silence cannot process it while streaming. Download the episode for offline playback to enable them."
+                                                } else {
+                                                    "This remote stream's host restricts browser audio processing (CORS), so Voice Boost and Skip Silence cannot process it."
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if dsp_unsupported {
+                                        div {
+                                            role: "status",
+                                            class: "flex items-start gap-2.5 p-3 rounded-xl border border-border bg-muted/50 text-xs text-muted-foreground",
+                                            icons::InfoIcon { class: "w-4 h-4 shrink-0 mt-0.5".to_string() }
+                                            p {
+                                                "Web Audio processing is not available in this browser environment, so Voice Boost and Skip Silence are disabled."
+                                            }
+                                        }
                                     }
                                 }
                             }

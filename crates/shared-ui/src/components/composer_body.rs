@@ -1,3 +1,4 @@
+use crate::components::composer::{SchedulePickerControls, ScheduleTarget};
 use crate::components::icons::{
     AlertTriangleIcon, BarChartIcon, CameraIcon, ClockIcon, EyeIcon, EyeOffIcon, LockIcon,
     MoreHorizontalIcon, SpinnerIcon, XIcon, ZapIcon,
@@ -34,7 +35,7 @@ pub struct ComposerBodyProps {
     #[props(default)]
     pub zapraiser_sats: Option<Signal<String>>,
     #[props(default)]
-    pub schedule_delay_mins: Option<Signal<u64>>,
+    pub schedule_target: Option<Signal<ScheduleTarget>>,
     #[props(default)]
     pub zap_splits: Option<Signal<Vec<(String, u64)>>>,
     /// Optional external preview toggle (used when `ComposerShell` hosts a
@@ -84,12 +85,18 @@ pub fn ComposerBody(props: ComposerBodyProps) -> Element {
     let on_publish_prop = props.on_publish;
     let show_post_options_opt = props.show_post_options;
     let zapraiser_sats_opt = props.zapraiser_sats;
-    let schedule_delay_mins_opt = props.schedule_delay_mins;
+    let schedule_target_opt = props.schedule_target;
     let zap_splits_opt = props.zap_splits;
     let post_options_active = show_post_options_opt.is_some_and(|s| *s.read())
-        || schedule_delay_mins_opt.is_some_and(|s| *s.read() > 0)
+        || schedule_target_opt.is_some_and(|s| s.read().is_scheduled())
         || zapraiser_sats_opt.is_some_and(|s| !s.read().trim().is_empty())
         || zap_splits_opt.is_some_and(|s| !s.read().is_empty());
+    let schedule_valid = schedule_target_opt.is_none_or(|s| {
+        s.read()
+            .resolve_publish_at(crate::platform::timestamp::now_secs())
+            .is_ok()
+    });
+    let effective_can_publish = *can_publish.read() && schedule_valid;
 
     // Detect uploaded media URLs present in the note body so users can attach
     // NIP-92 `imeta` alt-text directly from any note or reply composer.
@@ -128,7 +135,13 @@ pub fn ComposerBody(props: ComposerBodyProps) -> Element {
         };
 
     let handle_keydown = move |e: KeyboardEvent| {
+        let sched_ok = schedule_target_opt.is_none_or(|s| {
+            s.peek()
+                .resolve_publish_at(crate::platform::timestamp::now_secs())
+                .is_ok()
+        });
         if *can_publish.read()
+            && sched_ok
             && !*is_publishing.read()
             && e.key() == Key::Enter
             && (e.modifiers().ctrl() || e.modifiers().meta())
@@ -307,7 +320,7 @@ pub fn ComposerBody(props: ComposerBodyProps) -> Element {
                             }
                         }
 
-                        if let Some(mut schedule_delay_mins) = schedule_delay_mins_opt {
+                        if let Some(mut schedule_target) = schedule_target_opt {
                             div { class: "space-y-1.5",
                                 div { class: "flex items-center justify-between gap-2 text-muted-foreground",
                                     span { class: "inline-flex items-center gap-1.5 font-medium text-foreground",
@@ -316,26 +329,11 @@ pub fn ComposerBody(props: ComposerBodyProps) -> Element {
                                     }
                                     span { class: "text-[11px]", "Encrypted NIP-37 backup" }
                                 }
-                                div { class: "flex flex-wrap gap-1.5",
-                                    for (mins, label) in [
-                                        (0u64, "Now"),
-                                        (15, "+15m"),
-                                        (60, "+1h"),
-                                        (360, "+6h"),
-                                        (1440, "+24h"),
-                                    ] {
-                                        button {
-                                            key: "note-sched-{mins}",
-                                            r#type: "button",
-                                            class: if *schedule_delay_mins.read() == mins {
-                                                "px-2.5 py-1 rounded-lg font-semibold bg-blue-500 text-white transition cursor-pointer"
-                                            } else {
-                                                "px-2.5 py-1 rounded-lg font-medium bg-card hover:bg-accent border border-border text-foreground transition cursor-pointer"
-                                            },
-                                            onclick: move |_| schedule_delay_mins.set(mins),
-                                            "{label}"
-                                        }
-                                    }
+                                SchedulePickerControls {
+                                    target: *schedule_target.read(),
+                                    disabled: *is_publishing.read(),
+                                    compact: true,
+                                    on_change: move |next: ScheduleTarget| schedule_target.set(next),
                                 }
                             }
                         }
@@ -775,12 +773,12 @@ pub fn ComposerBody(props: ComposerBodyProps) -> Element {
                         }
                         button {
                             r#type: "button",
-                            class: if *can_publish.read() && !*is_publishing.read() {
+                            class: if effective_can_publish && !*is_publishing.read() {
                                 "px-5 py-2 text-sm font-semibold text-white bg-gradient-to-br from-blue-500 to-blue-600 hover:from-blue-600 hover:to-blue-700 shadow-sm shadow-blue-500/25 active:scale-[0.98] rounded-full transition flex items-center gap-1.5 cursor-pointer"
                             } else {
                                 "px-5 py-2 text-sm font-semibold bg-muted text-muted-foreground cursor-not-allowed rounded-full transition flex items-center gap-1.5"
                             },
-                            disabled: !*can_publish.read(),
+                            disabled: !effective_can_publish,
                             onclick: move |_| on_publish_prop.call(()),
                             if *is_publishing.read() {
                                 SpinnerIcon { class: "w-4 h-4 animate-spin".to_string() }

@@ -8,12 +8,40 @@
 
 use super::{EventSource, UnifiedEvent};
 use crate::platform::storage;
+use crate::stores::auth_store;
+use crate::stores::entity_store::EntityStoreExt;
+use crate::stores::nostr_client;
+use crate::stores::relay;
 use crate::stores::settings_store::{AppSettingsStoreExt, SETTINGS};
 use dioxus::signals::ReadableExt;
 use std::collections::HashSet;
+use std::sync::{LazyLock, Mutex};
+use std::time::Duration;
 
 const FIRED_REMINDERS_KEY: &str = "calendar_reminders_fired_v1";
 const MAX_STORED_REMINDER_KEYS: usize = 500;
+const PERSONAL_SNAPSHOT_TTL_SECS: u64 = 10 * 60;
+
+#[derive(Default)]
+struct PersonalReminderSnapshot {
+    events: Vec<UnifiedEvent>,
+    fetched_at: u64,
+    session_gen: u64,
+}
+
+static PERSONAL_REMINDER_SNAPSHOT: LazyLock<Mutex<PersonalReminderSnapshot>> =
+    LazyLock::new(|| Mutex::new(PersonalReminderSnapshot::default()));
+
+/// Update the in-memory personal-events snapshot used by the global background
+/// calendar reminder watcher (called by `/calendar` after fetching or mutating events).
+pub fn cache_personal_events_for_reminders(events: Vec<UnifiedEvent>) {
+    let mut snap = PERSONAL_REMINDER_SNAPSHOT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    snap.events = events;
+    snap.fetched_at = crate::platform::timestamp::now_secs();
+    snap.session_gen = auth_store::session_generation();
+}
 
 /// A due reminder ready to be sent to the OS notification system.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -101,9 +129,95 @@ pub fn plan_due_reminders(
     due
 }
 
-/// Clear persisted fired reminder keys (called on account reset).
+/// Clear persisted fired reminder keys and cached personal reminder snapshot
+/// (called on account reset).
 pub fn clear_fired_reminders() {
     let _ = storage::delete(FIRED_REMINDERS_KEY);
+    let mut snap = PERSONAL_REMINDER_SNAPSHOT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *snap = PersonalReminderSnapshot::default();
+}
+
+/// Global background reminder tick invoked every 60 seconds by `watchers.rs`
+/// via `lifecycle::CalendarRemindersTickHook`.
+///
+/// Refreshes personal calendar events at most once every 10 minutes (or on
+/// session change), merges Marmot MLS encrypted group events + cached external
+/// `.ics` feed events, and fires due OS reminders across every route.
+pub async fn tick_background_reminders() {
+    if !auth_store::is_authenticated() || !*nostr_client::CLIENT_INITIALIZED.peek() {
+        return;
+    }
+    let cal_settings = SETTINGS.resolve().calendar().peek().clone();
+    if cal_settings.reminder_lead_minutes.unwrap_or(0) == 0 {
+        return;
+    }
+
+    let now = crate::platform::timestamp::now_secs();
+    let session_gen = auth_store::session_generation();
+    let (mut check_list, needs_refresh) = {
+        let snap = PERSONAL_REMINDER_SNAPSHOT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let fresh = snap.session_gen == session_gen
+            && snap.fetched_at > 0
+            && now.saturating_sub(snap.fetched_at) < PERSONAL_SNAPSHOT_TTL_SECS;
+        if fresh {
+            (snap.events.clone(), false)
+        } else {
+            (Vec::new(), true)
+        }
+    };
+
+    if needs_refresh {
+        relay::wait_for_user_relays(
+            Duration::from_secs(5),
+            "calendar_store::tick_background_reminders",
+        )
+        .await;
+        if !auth_store::session_current(session_gen) {
+            return;
+        }
+        match super::fetch_personal_calendar_events().await {
+            Ok(fetched) => {
+                if !auth_store::session_current(session_gen) {
+                    return;
+                }
+                cache_personal_events_for_reminders(fetched.clone());
+                check_list = fetched;
+            }
+            Err(e) => {
+                log::debug!("Background calendar reminder refresh skipped: {e}");
+                let snap = PERSONAL_REMINDER_SNAPSHOT
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if snap.session_gen == session_gen {
+                    check_list = snap.events.clone();
+                }
+            }
+        }
+    }
+
+    if cal_settings.layer_visibility.marmot_groups {
+        check_list.extend(super::collect_marmot_group_events().0);
+    }
+    if cal_settings.external_ics_feeds.iter().any(|f| f.enabled) {
+        let ics_map = super::EXTERNAL_ICS_EVENTS_REGISTRY
+            .resolve()
+            .snapshot_entries();
+        for feed in cal_settings.external_ics_feeds.iter().filter(|f| f.enabled) {
+            if let Some(feed_events) = ics_map.get(&feed.id) {
+                for ev in feed_events {
+                    check_list.push(UnifiedEvent::Calendar(ev.clone()));
+                }
+            }
+        }
+    }
+
+    if !check_list.is_empty() {
+        check_and_fire_due_reminders(&check_list);
+    }
 }
 
 /// Inspect `events` against `CalendarSettings.reminder_lead_minutes`, fire OS

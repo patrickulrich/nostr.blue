@@ -78,6 +78,380 @@ impl NostrOptionsCaps {
     };
 }
 
+/// Minimum lead time in seconds when selecting a custom scheduled timestamp.
+pub const MIN_CUSTOM_SCHEDULE_LEAD_SECS: u64 = 60;
+
+/// Target publish schedule for a composer note or post.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ScheduleTarget {
+    #[default]
+    Now,
+    RelativeMins(u64),
+    /// Unix epoch seconds (`0` represents an incomplete/invalid custom picker value
+    /// while custom mode remains active).
+    AtTimestamp(u64),
+}
+
+impl ScheduleTarget {
+    pub fn is_scheduled(&self) -> bool {
+        match self {
+            Self::Now => false,
+            Self::RelativeMins(mins) => *mins > 0,
+            Self::AtTimestamp(_) => true,
+        }
+    }
+
+    pub fn resolve_publish_at(&self, now_secs: u64) -> Result<Option<u64>, &'static str> {
+        match self {
+            Self::Now | Self::RelativeMins(0) => Ok(None),
+            Self::RelativeMins(mins) => Ok(Some(now_secs.saturating_add(mins.saturating_mul(60)))),
+            Self::AtTimestamp(0) => Err("Choose a valid date and time."),
+            Self::AtTimestamp(ts) => {
+                if *ts > now_secs.saturating_add(MIN_CUSTOM_SCHEDULE_LEAD_SECS) {
+                    Ok(Some(*ts))
+                } else {
+                    Err("Scheduled time must be more than 1 minute in the future.")
+                }
+            }
+        }
+    }
+
+    pub fn short_badge_label(&self) -> Option<String> {
+        match self {
+            Self::Now | Self::RelativeMins(0) => None,
+            Self::RelativeMins(mins) => Some(format_relative_delay_short(*mins)),
+            Self::AtTimestamp(0) => Some("Custom".to_string()),
+            Self::AtTimestamp(ts) => Some(format_schedule_local_short(*ts)),
+        }
+    }
+
+    pub fn submit_label(&self, default_label: &str) -> String {
+        match self.short_badge_label() {
+            Some(badge) => format!("Schedule ({badge})"),
+            None => default_label.to_string(),
+        }
+    }
+}
+
+pub fn local_schedule_tz() -> &'static str {
+    crate::platform::timezone::local_iana_timezone().unwrap_or("UTC")
+}
+
+pub fn format_relative_delay_short(mins: u64) -> String {
+    if mins >= 60 && mins.is_multiple_of(60) {
+        format!("+{}h", mins / 60)
+    } else {
+        format!("+{mins}m")
+    }
+}
+
+const SHORT_MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+pub fn format_schedule_local_in_tz(ts_secs: u64, tz: &str) -> String {
+    if let Ok(ts_i64) = i64::try_from(ts_secs)
+        && let Some(parts) = crate::platform::timezone::zoned_parts_from_utc(ts_i64, tz)
+    {
+        let month = SHORT_MONTHS
+            .get(parts.month.saturating_sub(1) as usize)
+            .copied()
+            .unwrap_or("???");
+        if parts.tz_abbr.is_empty() {
+            return format!("{month} {}, {:02}:{:02}", parts.day, parts.hour, parts.minute);
+        }
+        return format!(
+            "{month} {}, {:02}:{:02} {}",
+            parts.day, parts.hour, parts.minute, parts.tz_abbr
+        );
+    }
+    format!("ts:{ts_secs}")
+}
+
+pub fn format_schedule_local_short(ts_secs: u64) -> String {
+    format_schedule_local_in_tz(ts_secs, local_schedule_tz())
+}
+
+pub fn format_schedule_min_date(now_secs: u64, tz: &str) -> String {
+    if let Ok(ts_i64) = i64::try_from(now_secs)
+        && let Some(parts) = crate::platform::timezone::zoned_parts_from_utc(ts_i64, tz)
+    {
+        return format!("{:04}-{:02}-{:02}", parts.year, parts.month, parts.day);
+    }
+    String::new()
+}
+
+pub fn default_custom_schedule_inputs(now_secs: u64, tz: &str) -> (String, String, u64) {
+    // Default custom schedule to +1 hour, rounded up to the next 5-minute mark.
+    let target = now_secs.saturating_add(3600);
+    let rounded = target.div_ceil(300).saturating_mul(300);
+    if let Ok(ts_i64) = i64::try_from(rounded)
+        && let Some(parts) = crate::platform::timezone::zoned_parts_from_utc(ts_i64, tz)
+    {
+        return (
+            format!("{:04}-{:02}-{:02}", parts.year, parts.month, parts.day),
+            format!("{:02}:{:02}", parts.hour, parts.minute),
+            rounded,
+        );
+    }
+    (String::new(), String::new(), rounded)
+}
+
+pub fn parse_custom_schedule_inputs(
+    date_str: &str,
+    time_str: &str,
+    tz: &str,
+    now_secs: u64,
+) -> Result<u64, &'static str> {
+    let mut date_parts = date_str.trim().split('-');
+    let year: i32 = date_parts
+        .next()
+        .and_then(|s| s.parse().ok())
+        .ok_or("Choose a valid date and time.")?;
+    let month: u32 = date_parts
+        .next()
+        .and_then(|s| s.parse().ok())
+        .ok_or("Choose a valid date and time.")?;
+    let day: u32 = date_parts
+        .next()
+        .and_then(|s| s.parse().ok())
+        .ok_or("Choose a valid date and time.")?;
+    if date_parts.next().is_some() {
+        return Err("Choose a valid date and time.");
+    }
+
+    let mut time_parts = time_str.trim().split(':');
+    let hour: u32 = time_parts
+        .next()
+        .and_then(|s| s.parse().ok())
+        .ok_or("Choose a valid date and time.")?;
+    let minute: u32 = time_parts
+        .next()
+        .and_then(|s| s.parse().ok())
+        .ok_or("Choose a valid date and time.")?;
+    let second: u32 = match time_parts.next() {
+        Some(s) => s.parse().map_err(|_| "Choose a valid date and time.")?,
+        None => 0,
+    };
+    if time_parts.next().is_some() {
+        return Err("Choose a valid date and time.");
+    }
+
+    let ts_i64 = crate::platform::timezone::wall_clock_to_utc_secs(
+        year, month, day, hour, minute, second, tz,
+    )
+    .ok_or("Choose a valid date and time.")?;
+    let ts = u64::try_from(ts_i64).map_err(|_| "Choose a valid date and time.")?;
+    if ts <= now_secs.saturating_add(MIN_CUSTOM_SCHEDULE_LEAD_SECS) {
+        return Err("Scheduled time must be more than 1 minute in the future.");
+    }
+    Ok(ts)
+}
+
+/// Human-friendly relative countdown for a scheduled publish timestamp.
+pub fn format_future_countdown(publish_at_secs: u64, now_secs: u64) -> String {
+    if publish_at_secs <= now_secs {
+        return "due now".to_string();
+    }
+    let delta = publish_at_secs - now_secs;
+    if delta < 60 {
+        return "in <1m".to_string();
+    }
+    let total_mins = delta / 60;
+    let days = total_mins / (60 * 24);
+    let hours = (total_mins % (60 * 24)) / 60;
+    let mins = total_mins % 60;
+    if days > 0 {
+        if hours > 0 {
+            format!("in {days}d {hours}h")
+        } else {
+            format!("in {days}d")
+        }
+    } else if hours > 0 {
+        if mins > 0 {
+            format!("in {hours}h {mins}m")
+        } else {
+            format!("in {hours}h")
+        }
+    } else {
+        format!("in {mins}m")
+    }
+}
+
+/// Reusable schedule preset pills + split date/time custom picker.
+///
+/// Uses separate `<input type="date">` and `<input type="time">` controls so
+/// WebKitGTK, Android WebView, and desktop browsers all present a consistent picker.
+#[component]
+pub fn SchedulePickerControls(
+    target: ScheduleTarget,
+    on_change: EventHandler<ScheduleTarget>,
+    #[props(default = false)] disabled: bool,
+    #[props(default = false)] compact: bool,
+) -> Element {
+    let tz = local_schedule_tz();
+    let mut date_input = use_signal(String::new);
+    let mut time_input = use_signal(String::new);
+    let mut validation_error = use_signal(|| None::<String>);
+
+    let is_custom = matches!(target, ScheduleTarget::AtTimestamp(_));
+    let min_date = format_schedule_min_date(crate::platform::timestamp::now_secs(), tz);
+
+    // Sync local date/time input fields when switching into a valid AtTimestamp externally.
+    use_effect(use_reactive!(|target| {
+        if let ScheduleTarget::AtTimestamp(ts) = target {
+            if ts > 0
+                && date_input.peek().is_empty()
+                && time_input.peek().is_empty()
+                && let Ok(ts_i64) = i64::try_from(ts)
+                && let Some(parts) = crate::platform::timezone::zoned_parts_from_utc(ts_i64, tz)
+            {
+                date_input.set(format!(
+                    "{:04}-{:02}-{:02}",
+                    parts.year, parts.month, parts.day
+                ));
+                time_input.set(format!("{:02}:{:02}", parts.hour, parts.minute));
+            }
+        } else {
+            validation_error.set(None);
+        }
+    }));
+
+    let mut apply_custom = move |date_val: String, time_val: String| {
+        let now = crate::platform::timestamp::now_secs();
+        match parse_custom_schedule_inputs(&date_val, &time_val, tz, now) {
+            Ok(ts) => {
+                validation_error.set(None);
+                on_change.call(ScheduleTarget::AtTimestamp(ts));
+            }
+            Err(msg) => {
+                validation_error.set(Some(msg.to_string()));
+                on_change.call(ScheduleTarget::AtTimestamp(0));
+            }
+        }
+    };
+
+    let pill_pad = if compact {
+        "px-2.5 py-1 rounded-lg text-xs"
+    } else {
+        "px-3 py-1.5 rounded-xl text-xs"
+    };
+
+    let presets: [(ScheduleTarget, &str); 5] = if compact {
+        [
+            (ScheduleTarget::Now, "Now"),
+            (ScheduleTarget::RelativeMins(15), "+15m"),
+            (ScheduleTarget::RelativeMins(60), "+1h"),
+            (ScheduleTarget::RelativeMins(360), "+6h"),
+            (ScheduleTarget::RelativeMins(1440), "+24h"),
+        ]
+    } else {
+        [
+            (ScheduleTarget::Now, "Publish now"),
+            (ScheduleTarget::RelativeMins(15), "In 15m"),
+            (ScheduleTarget::RelativeMins(60), "In 1h"),
+            (ScheduleTarget::RelativeMins(360), "In 6h"),
+            (ScheduleTarget::RelativeMins(1440), "In 24h"),
+        ]
+    };
+
+    rsx! {
+        div { class: "space-y-2",
+            div { class: "flex flex-wrap gap-1.5",
+                for (idx, (preset, label)) in presets.into_iter().enumerate() {
+                    button {
+                        key: "sched-preset-{idx}",
+                        r#type: "button",
+                        disabled,
+                        class: if target == preset {
+                            format!("{pill_pad} font-semibold bg-blue-500 text-white transition cursor-pointer")
+                        } else {
+                            format!("{pill_pad} font-medium bg-card hover:bg-accent border border-border text-foreground transition cursor-pointer")
+                        },
+                        onclick: move |_| {
+                            validation_error.set(None);
+                            on_change.call(preset);
+                        },
+                        "{label}"
+                    }
+                }
+                button {
+                    key: "sched-custom",
+                    r#type: "button",
+                    disabled,
+                    class: if is_custom {
+                        format!("{pill_pad} font-semibold bg-blue-500 text-white transition cursor-pointer")
+                    } else {
+                        format!("{pill_pad} font-medium bg-card hover:bg-accent border border-border text-foreground transition cursor-pointer")
+                    },
+                    onclick: move |_| {
+                        if !is_custom {
+                            let (d, t, ts) = default_custom_schedule_inputs(
+                                crate::platform::timestamp::now_secs(),
+                                tz,
+                            );
+                            date_input.set(d);
+                            time_input.set(t);
+                            validation_error.set(None);
+                            on_change.call(ScheduleTarget::AtTimestamp(ts));
+                        }
+                    },
+                    "Custom…"
+                }
+            }
+            if is_custom {
+                div { class: "space-y-1.5 pt-1",
+                    div { class: "flex flex-wrap items-center gap-2",
+                        input {
+                            r#type: "date",
+                            aria_label: "Scheduled publish date",
+                            disabled,
+                            min: "{min_date}",
+                            value: "{date_input}",
+                            class: "px-2.5 py-1.5 text-xs rounded-xl bg-background border border-border text-foreground focus:outline-hidden focus:ring-2 focus:ring-blue-500/50",
+                            oninput: move |e| {
+                                let next_date = e.value();
+                                date_input.set(next_date.clone());
+                                let cur_time = time_input.peek().clone();
+                                apply_custom(next_date, cur_time);
+                            },
+                        }
+                        input {
+                            r#type: "time",
+                            aria_label: "Scheduled publish time",
+                            disabled,
+                            value: "{time_input}",
+                            class: "px-2.5 py-1.5 text-xs rounded-xl bg-background border border-border text-foreground focus:outline-hidden focus:ring-2 focus:ring-blue-500/50",
+                            oninput: move |e| {
+                                let next_time = e.value();
+                                time_input.set(next_time.clone());
+                                let cur_date = date_input.peek().clone();
+                                apply_custom(cur_date, next_time);
+                            },
+                        }
+                        span { class: "text-[11px] text-muted-foreground",
+                            "Local time ({tz})"
+                        }
+                    }
+                    if let Some(ref err) = *validation_error.read() {
+                        p {
+                            role: "alert",
+                            class: "text-[11px] text-destructive font-medium",
+                            "{err}"
+                        }
+                    } else if let ScheduleTarget::AtTimestamp(ts) = target {
+                        if ts > 0 {
+                            p { class: "text-[11px] text-muted-foreground",
+                                "Will publish on {format_schedule_local_in_tz(ts, tz)} ({format_future_countdown(ts, crate::platform::timestamp::now_secs())})"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Reactive state bundle owned by a composer and passed to [`NostrPublishOptionsBar`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NostrOptionsState {
@@ -86,7 +460,7 @@ pub struct NostrOptionsState {
     pub is_protected: bool,
     pub zap_splits: Vec<(String, u64)>,
     pub zapraiser_sats: String,
-    pub schedule_delay_mins: u64,
+    pub schedule_target: ScheduleTarget,
     pub promote_to_feed: bool,
 }
 
@@ -297,7 +671,7 @@ pub fn NostrPublishOptionsBar(
                     button {
                         r#type: "button",
                         disabled,
-                        class: if snap.schedule_delay_mins > 0 {
+                        class: if snap.schedule_target.is_scheduled() {
                             "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-blue-500/15 text-blue-600 dark:text-blue-400 border border-blue-500/30 transition cursor-pointer"
                         } else if active_panel == ActivePanel::Schedule {
                             "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium bg-accent text-foreground border border-border transition cursor-pointer"
@@ -306,8 +680,8 @@ pub fn NostrPublishOptionsBar(
                         },
                         onclick: move |_| toggle_panel(ActivePanel::Schedule),
                         ClockIcon { class: "w-3.5 h-3.5".to_string() }
-                        if snap.schedule_delay_mins > 0 {
-                            "In +{snap.schedule_delay_mins}m"
+                        if let Some(badge) = snap.schedule_target.short_badge_label() {
+                            "{badge}"
                         } else {
                             "Schedule"
                         }
@@ -582,27 +956,12 @@ pub fn NostrPublishOptionsBar(
                             span { class: "text-xs font-semibold text-foreground", "Schedule Publish" }
                             span { class: "text-[11px] text-muted-foreground", "Backed up as encrypted NIP-37 draft" }
                         }
-                        div { class: "flex flex-wrap gap-1.5",
-                            for (mins, label) in [
-                                (0u64, "Publish now"),
-                                (15, "In 15m"),
-                                (60, "In 1h"),
-                                (360, "In 6h"),
-                                (1440, "In 24h"),
-                            ] {
-                                button {
-                                    key: "sched-{mins}",
-                                    r#type: "button",
-                                    disabled,
-                                    class: if snap.schedule_delay_mins == mins {
-                                        "px-3 py-1.5 rounded-xl text-xs font-semibold bg-blue-500 text-white transition cursor-pointer"
-                                    } else {
-                                        "px-3 py-1.5 rounded-xl text-xs font-medium bg-card hover:bg-accent border border-border text-foreground transition cursor-pointer"
-                                    },
-                                    onclick: move |_| state.write().schedule_delay_mins = mins,
-                                    "{label}"
-                                }
-                            }
+                        SchedulePickerControls {
+                            target: snap.schedule_target,
+                            disabled,
+                            on_change: move |next: ScheduleTarget| {
+                                state.write().schedule_target = next;
+                            },
                         }
                     }
                 },
@@ -675,5 +1034,69 @@ pub fn NostrPublishOptionsBar(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn schedule_target_resolves_presets_and_validates_custom_timestamps() {
+        let now = 1_780_000_000u64;
+        assert_eq!(ScheduleTarget::Now.resolve_publish_at(now), Ok(None));
+        assert_eq!(
+            ScheduleTarget::RelativeMins(15).resolve_publish_at(now),
+            Ok(Some(now + 900))
+        );
+        assert!(ScheduleTarget::AtTimestamp(0).resolve_publish_at(now).is_err());
+        assert!(ScheduleTarget::AtTimestamp(now + 60)
+            .resolve_publish_at(now)
+            .is_err());
+        assert_eq!(
+            ScheduleTarget::AtTimestamp(now + 61).resolve_publish_at(now),
+            Ok(Some(now + 61))
+        );
+    }
+
+    #[test]
+    fn parse_custom_schedule_inputs_handles_timezone_and_past_rejection() {
+        // 2026-06-15 12:00 America/New_York == 2026-06-15 16:00 UTC (1781539200)
+        let now = 1_781_535_000u64;
+        let ts = parse_custom_schedule_inputs("2026-06-15", "12:00", "America/New_York", now)
+            .expect("future local datetime should parse");
+        assert_eq!(ts, 1_781_539_200);
+
+        // Past or <= 60s lead time rejected
+        assert!(
+            parse_custom_schedule_inputs("2026-06-15", "12:00", "America/New_York", ts).is_err()
+        );
+        assert!(
+            parse_custom_schedule_inputs("2026-06-15", "12:00", "America/New_York", ts - 60)
+                .is_err()
+        );
+        assert!(parse_custom_schedule_inputs("bad-date", "12:00", "UTC", now).is_err());
+        assert!(parse_custom_schedule_inputs("2026-06-15", "", "UTC", now).is_err());
+    }
+
+    #[test]
+    fn default_custom_schedule_rounds_up_to_five_minute_boundary() {
+        let now = 1_781_539_201u64; // 16:00:01 UTC
+        let (date, time, ts) = default_custom_schedule_inputs(now, "UTC");
+        assert_eq!(date, "2026-06-15");
+        assert_eq!(time, "17:05");
+        assert_eq!(ts % 300, 0);
+        assert!(ts > now + MIN_CUSTOM_SCHEDULE_LEAD_SECS);
+    }
+
+    #[test]
+    fn format_future_countdown_and_local_label() {
+        assert_eq!(format_future_countdown(100, 100), "due now");
+        assert_eq!(format_future_countdown(145, 100), "in <1m");
+        assert_eq!(format_future_countdown(100 + 900, 100), "in 15m");
+        assert_eq!(format_future_countdown(100 + 3600 + 900, 100), "in 1h 15m");
+        assert_eq!(format_future_countdown(100 + 86400 * 2 + 7200, 100), "in 2d 2h");
+        let label = format_schedule_local_in_tz(1_781_539_200, "UTC");
+        assert!(label.contains("Jun 15, 16:00"), "unexpected label: {label}");
     }
 }

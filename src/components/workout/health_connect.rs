@@ -35,21 +35,32 @@ mod imp {
         Checking,
         Unavailable,
         NeedsPermission,
-        Ready(Vec<DetectedWorkout>),
+        Ready {
+            workouts: Vec<DetectedWorkout>,
+            is_partial: bool,
+        },
     }
 
     fn reload() -> CarouselState {
         if !android_health::is_health_connect_available() {
             return CarouselState::Unavailable;
         }
-        if !android_health::has_all_health_permissions() {
-            return CarouselState::NeedsPermission;
-        }
+        let status = android_health::health_permission_status();
+        let is_partial = match status {
+            android_health::HealthPermissionStatus::None => {
+                return CarouselState::NeedsPermission;
+            }
+            android_health::HealthPermissionStatus::Partial => true,
+            android_health::HealthPermissionStatus::Full => false,
+        };
         let since = crate::platform::timestamp::now_secs()
             .saturating_sub(android_health::LOOKBACK_DAYS * 24 * 60 * 60);
         let mut workouts = android_health::read_health_workouts(since);
         workouts.sort_by_key(|w| std::cmp::Reverse(w.start_time_epoch_seconds));
-        CarouselState::Ready(workouts)
+        CarouselState::Ready {
+            workouts,
+            is_partial,
+        }
     }
 
     fn to_prefill(w: &DetectedWorkout) -> DetectedWorkoutPrefill {
@@ -109,7 +120,7 @@ mod imp {
                 state.set(next);
             });
         });
-        let handle_connect = move |_| {
+        let request_and_poll = move |wait_for_full: bool| {
             spawn(async move {
                 let _ = tokio::task::spawn_blocking(|| {
                     crate::platform::android_health::request_health_permissions()
@@ -119,12 +130,21 @@ mod imp {
                 // the app, so there is no callback into Rust.
                 for _ in 0..30 {
                     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                    let granted = tokio::task::spawn_blocking(|| {
-                        crate::platform::android_health::has_all_health_permissions()
-                    })
+                    let status = tokio::task::spawn_blocking(
+                        crate::platform::android_health::health_permission_status,
+                    )
                     .await
-                    .unwrap_or(false);
-                    if granted {
+                    .unwrap_or(android_health::HealthPermissionStatus::None);
+                    let satisfied = if wait_for_full {
+                        status == android_health::HealthPermissionStatus::Full
+                    } else {
+                        matches!(
+                            status,
+                            android_health::HealthPermissionStatus::Partial
+                                | android_health::HealthPermissionStatus::Full
+                        )
+                    };
+                    if satisfied {
                         let next = tokio::task::spawn_blocking(reload)
                             .await
                             .unwrap_or(CarouselState::Unavailable);
@@ -134,6 +154,8 @@ mod imp {
                 }
             });
         };
+        let handle_connect = move |_| request_and_poll(false);
+        let handle_grant_more = move |_| request_and_poll(true);
         let current = state.read().clone();
         match &current {
             CarouselState::Checking | CarouselState::Unavailable => rsx! {},
@@ -161,13 +183,26 @@ mod imp {
                     }
                 }
             }
-            CarouselState::Ready(workouts) => {
+            CarouselState::Ready {
+                workouts,
+                is_partial,
+            } => {
                 if workouts.is_empty() {
                     return rsx! {};
                 }
                 rsx! {
                     div { class: "space-y-2",
-                        p { class: "text-sm font-semibold", "From Health Connect" }
+                        div { class: "flex items-center justify-between gap-2",
+                            p { class: "text-sm font-semibold", "From Health Connect" }
+                            if *is_partial {
+                                button {
+                                    r#type: "button",
+                                    class: "text-xs font-medium text-primary hover:underline cursor-pointer",
+                                    onclick: handle_grant_more,
+                                    "Grant additional metrics"
+                                }
+                            }
+                        }
                         div { class: "flex gap-2 overflow-x-auto scrollbar-hide pb-1",
                             for w in workouts.iter() {
                                 {

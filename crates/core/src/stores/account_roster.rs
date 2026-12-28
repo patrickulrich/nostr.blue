@@ -315,6 +315,8 @@ pub fn remove_account(pubkey_hex: &str) {
     ));
     let _ = storage::delete(&format!("nostr_blue_redeemed_nutzaps_{pk}"));
     let _ = storage::delete(&format!("nostr_blue_unsent_nutzaps_{pk}"));
+    let _ = storage::delete(&format!("nostr_blue_scheduled_posts_{pk}"));
+    let _ = storage::delete(&format!("nostr_blue_scheduled_tombstones_{pk}"));
     let _ = storage::delete(&format!("scruple_terms_accepted/{pk}"));
     let _ = storage::delete(&format!("bch_terms_accepted/{pk}"));
     let _ = storage::delete(&format!("spark_terms_accepted/{pk}"));

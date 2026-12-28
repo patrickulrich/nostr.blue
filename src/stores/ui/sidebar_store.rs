@@ -225,7 +225,7 @@ impl SidebarItem {
         match self {
             Self::Home | Self::Explore | Self::AIChat | Self::Chats => "text-blue-500",
             Self::Photos | Self::Shop => "text-pink-500",
-            Self::Verts | Self::Topics | Self::SparkWallet => "text-orange-500",
+            Self::Verts | Self::Topics | Self::SparkWallet | Self::Trending => "text-orange-500",
             Self::Videos => "text-red-500",
             Self::Live => "text-rose-500",
             Self::Nests => "text-violet-500",
@@ -236,7 +236,7 @@ impl SidebarItem {
             Self::Articles | Self::Communities | Self::Groups | Self::Maps | Self::Weather => "text-sky-500",
             Self::Polls | Self::Cashu | Self::BchWallet => "text-emerald-500",
             Self::Recipes => "text-lime-600 dark:text-lime-400",
-            Self::Calendar | Self::Events | Self::Places | Self::Sites => "text-cyan-500",
+            Self::Calendar | Self::Events | Self::Places | Self::Sites | Self::WebBookmarks => "text-cyan-500",
             Self::Wiki | Self::Publications | Self::Attestations | Self::Faith => "text-indigo-500",
             Self::Badges | Self::Bookmarks | Self::Lists => "text-yellow-500",
             Self::Code | Self::Games => "text-slate-600 dark:text-slate-300",
@@ -273,10 +273,12 @@ impl SidebarItem {
             | Self::Lists
             | Self::Packs
             | Self::Bookmarks
+            | Self::WebBookmarks
             | Self::Highlights
             | Self::Badges
             | Self::Attestations => Some(AppDirectoryGroup::CommunityAndReading),
             Self::Explore
+            | Self::Trending
             | Self::Cashu
             | Self::ScrupleWallet
             | Self::BchWallet
@@ -298,8 +300,6 @@ impl SidebarItem {
             | Self::Messages
             | Self::Profile
             | Self::Settings
-            | Self::WebBookmarks
-            | Self::Trending
             | Self::Nips
             | Self::Citations
             | Self::Dvm => None,
@@ -383,7 +383,6 @@ impl SidebarItem {
                 | SidebarItem::VoiceMessages
             | SidebarItem::Polls
             | SidebarItem::Workouts
-            | SidebarItem::WebBookmarks
                 | SidebarItem::Lists
                 | SidebarItem::Badges
                 | SidebarItem::Citations
@@ -427,11 +426,7 @@ impl SidebarItem {
         !self.is_feature_enabled()
             || matches!(
                 self,
-                SidebarItem::Citations
-                    | SidebarItem::WebBookmarks
-                    | SidebarItem::Trending
-                    | SidebarItem::Nips
-                    | SidebarItem::Dvm
+                SidebarItem::Citations | SidebarItem::Nips | SidebarItem::Dvm
             )
     }
     /// Localized display label (reactively tracks `ACTIVE_LOCALE`).
@@ -948,7 +943,9 @@ pub fn default_sidebar_items() -> Vec<SidebarItem> {
         SidebarItem::Faith,
         SidebarItem::Publications,
         SidebarItem::Bookmarks,
+        SidebarItem::WebBookmarks,
         SidebarItem::Highlights,
+        SidebarItem::Trending,
         SidebarItem::Lists,
         SidebarItem::Packs,
         SidebarItem::Badges,
@@ -1468,5 +1465,32 @@ mod tests {
         }
         assert_eq!(seen.len(), SidebarItem::ALL.len());
         assert_eq!(SidebarItem::ALL.len(), 54);
+    }
+
+    #[test]
+    fn trending_and_web_bookmarks_are_discoverable_and_migrated() {
+        assert!(!SidebarItem::Trending.is_hidden());
+        assert!(!SidebarItem::WebBookmarks.is_hidden());
+        assert!(!SidebarItem::Trending.requires_auth());
+        assert!(!SidebarItem::WebBookmarks.requires_auth());
+        assert_eq!(
+            SidebarItem::Trending.directory_group(),
+            Some(AppDirectoryGroup::ToolsMoneyAndLife)
+        );
+        assert_eq!(
+            SidebarItem::WebBookmarks.directory_group(),
+            Some(AppDirectoryGroup::CommunityAndReading)
+        );
+
+        let legacy: SidebarPreferencesData = serde_json::from_str(
+            r#"{"items_order": ["home", "explore", "bookmarks"], "items_per_page": 8, "version": 2}"#,
+        )
+        .unwrap();
+        let migrated = legacy.migrate_to_latest();
+        assert!(migrated.items_order.contains(&SidebarItem::Trending));
+        assert!(migrated.items_order.contains(&SidebarItem::WebBookmarks));
+        // Preserves pinned slots at the front without disturbing user order.
+        assert_eq!(migrated.items_order[0], SidebarItem::Home);
+        assert_eq!(migrated.items_order[1], SidebarItem::Explore);
     }
 }

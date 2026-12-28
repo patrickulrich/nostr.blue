@@ -7,6 +7,8 @@ pub mod player_floating;
 pub mod queue_drawer;
 pub mod sleep_timer_sheet;
 
+#[cfg(not(feature = "mobile_platform"))]
+use crate::stores::music_player::AudioDspStatus;
 use crate::stores::music_player::{
     self, ActivePlayerSheet, MusicPlayerStateStoreExt, PlayerViewMode, MUSIC_PLAYER,
 };
@@ -102,6 +104,10 @@ pub fn PersistentMusicPlayer() -> Element {
     #[cfg(not(feature = "mobile_platform"))]
     #[allow(unused_mut)]
     let native_bind_token = use_stale_guard();
+    #[cfg(not(feature = "mobile_platform"))]
+    let mut dsp_lane = use_signal(|| false);
+    #[cfg(not(feature = "mobile_platform"))]
+    let dsp_sync_guard = use_stale_guard();
     #[cfg(not(feature = "mobile_platform"))]
     let mut last_synced_time = use_signal(|| 0.0f64);
     let audio_id: &'static str = "global-music-player-audio";
@@ -357,7 +363,9 @@ pub fn PersistentMusicPlayer() -> Element {
         }));
     }
 
-    // Web/Desktop CORS-safe Voice Boost (`DynamicsCompressorNode` on local/same-origin/blob audio).
+    // Unified Web/Desktop Web Audio DSP graph (Voice Boost + Skip Silence) with
+    // two-lane `<audio key="audio-{dsp_lane}">` isolation so opaque cross-origin
+    // streams NEVER get permanently muted by a prior `createMediaElementSource`.
     #[cfg(not(feature = "mobile_platform"))]
     {
         let voice_boost_active = use_memo(move || {
@@ -369,54 +377,401 @@ pub fn PersistentMusicPlayer() -> Element {
                 .is_some_and(|t| t.capabilities().supports_voice_boost);
             enabled && supports
         });
+        let skip_silence_active = use_memo(move || {
+            let store = MUSIC_PLAYER.resolve();
+            let enabled = *store.skip_silence().read();
+            let supports = store.current_track().cloned().is_some_and(|t| {
+                t.capabilities().supports_skip_silence && !t.is_live_stream
+            });
+            enabled && supports
+        });
+        let track_url_for_dsp = use_memo(move || {
+            MUSIC_PLAYER
+                .resolve()
+                .current_track()
+                .cloned()
+                .map(|t| (t.id, t.media_url, t.is_live_stream))
+        });
+        let is_playing_for_dsp = use_memo(move || *MUSIC_PLAYER.resolve().is_playing().read());
+
         use_effect(move || {
-            let active = *voice_boost_active.read();
+            let vb = *voice_boost_active.read();
+            let ss = *skip_silence_active.read();
+            let track_info = track_url_for_dsp.read().clone();
+            let playing = *is_playing_for_dsp.read();
+            let lane_is_dsp = *dsp_lane.read();
+            let source_bound = *native_source_bound.read();
+
+            let Some((_tid, _media_url, is_live_stream)) = track_info else {
+                music_player::set_audio_dsp_status(AudioDspStatus::Inactive);
+                if lane_is_dsp {
+                    dsp_lane.set(false);
+                }
+                return;
+            };
+            if !source_bound {
+                return;
+            }
+
+            let stamp = dsp_sync_guard.bump();
             let audio_id_json = serde_json::to_string(&audio_id)
                 .unwrap_or_else(|_| "\"global-music-player-audio\"".to_string());
-            let active_lit = if active { "true" } else { "false" };
+            let vb_lit = if vb { "true" } else { "false" };
+            let ss_lit = if ss { "true" } else { "false" };
+            let playing_lit = if playing { "true" } else { "false" };
+            let lane_lit = if lane_is_dsp { "true" } else { "false" };
+            let base_speed = music_player::effective_playback_speed(
+                MUSIC_PLAYER.peek().current_track.as_ref(),
+                *MUSIC_PLAYER.resolve().playback_speed().peek(),
+            );
+
             spawn(async move {
                 let script = format!(
                     r#"
-                    (function() {{
+                    return (async function() {{
                         const audio = document.getElementById({audio_id});
-                        if (!audio) return;
-                        const src = audio.currentSrc || audio.src || '';
-                        const isSafeOrigin = src.startsWith('blob:') || src.startsWith('http://127.0.0.1') || src.startsWith(window.location.origin);
-                        if (!isSafeOrigin) return;
-                        try {{
-                            if (!audio._nbVoiceBoost && {active}) {{
-                                const Ctx = window.AudioContext || window.webkitAudioContext;
-                                if (!Ctx) return;
-                                const ctx = new Ctx();
-                                const source = ctx.createMediaElementSource(audio);
-                                const comp = ctx.createDynamicsCompressor();
-                                source.connect(comp);
-                                comp.connect(ctx.destination);
-                                audio._nbVoiceBoost = {{ ctx, comp }};
+                        if (!audio) return "inactive";
+                        const src = audio.currentSrc || audio.src || audio.dataset.currentUrl || '';
+                        if (!src) return "inactive";
+                        audio._nbBasePlaybackRate = {base_speed};
+
+                        function stopSkipLoop(dsp) {{
+                            if (dsp && dsp.skipTimer) {{
+                                clearInterval(dsp.skipTimer);
+                                dsp.skipTimer = null;
                             }}
-                            if (audio._nbVoiceBoost) {{
-                                const {{ ctx, comp }} = audio._nbVoiceBoost;
-                                if (ctx.state === 'suspended') ctx.resume().catch(() => {{}});
-                                if ({active}) {{
-                                    comp.threshold.value = -24;
-                                    comp.knee.value = 18;
-                                    comp.ratio.value = 4;
-                                    comp.attack.value = 0.005;
-                                    comp.release.value = 0.15;
-                                }} else {{
-                                    comp.threshold.value = 0;
-                                    comp.knee.value = 0;
-                                    comp.ratio.value = 1;
+                            if (dsp && dsp.inSilence) {{
+                                dsp.inSilence = false;
+                                dsp.silentFrames = 0;
+                                try {{ audio.playbackRate = audio._nbBasePlaybackRate || {base_speed}; }} catch (_) {{}}
+                            }}
+                        }}
+
+                        function teardownDsp() {{
+                            const dsp = audio._nbDsp;
+                            if (!dsp) return;
+                            stopSkipLoop(dsp);
+                            try {{ dsp.ctx && dsp.ctx.close && dsp.ctx.close().catch(() => {{}}); }} catch (_) {{}}
+                            audio._nbDsp = null;
+                        }}
+
+                        function cacheKeyFor(u) {{
+                            try {{
+                                const parsed = new URL(u, window.location.href);
+                                return parsed.origin + parsed.pathname;
+                            }} catch (_) {{
+                                return u;
+                            }}
+                        }}
+
+                        function isAlwaysSafeOrigin(u) {{
+                            if (!u) return false;
+                            if (u.startsWith('blob:') || u.startsWith('http://127.0.0.1') || u.startsWith('http://localhost')) {{
+                                return true;
+                            }}
+                            try {{
+                                return new URL(u, window.location.href).origin === window.location.origin;
+                            }} catch (_) {{
+                                return false;
+                            }}
+                        }}
+
+                        const alwaysSafe = isAlwaysSafeOrigin(src);
+                        const wantDsp = {vb} || {ss};
+
+                        // If we are on the DSP lane (which may already have captured `<audio>`
+                        // via `createMediaElementSource`), NEVER allow an unverified remote
+                        // source to stay on it — switch back to the plain lane immediately.
+                        if (!wantDsp) {{
+                            if (audio._nbDsp) {{
+                                const dsp = audio._nbDsp;
+                                stopSkipLoop(dsp);
+                                dsp.presence.gain.value = 0;
+                                dsp.comp.threshold.value = 0;
+                                dsp.comp.knee.value = 0;
+                                dsp.comp.ratio.value = 1;
+                                dsp.makeup.gain.value = 1.0;
+                            }}
+                            if ({lane} && !alwaysSafe) {{
+                                const cache = window.__nbAudioCorsCache;
+                                const key = cacheKeyFor(src);
+                                if (!cache || cache.get(key) !== true) {{
+                                    teardownDsp();
+                                    return "need_plain_lane";
                                 }}
                             }}
-                        }} catch (_) {{}}
+                            return "inactive";
+                        }}
+
+                        const Ctx = window.AudioContext || window.webkitAudioContext;
+                        if (!Ctx) {{
+                            return "unsupported";
+                        }}
+
+                        let corsOk = alwaysSafe;
+                        if (!corsOk) {{
+                            window.__nbAudioCorsCache = window.__nbAudioCorsCache || new Map();
+                            const cache = window.__nbAudioCorsCache;
+                            const key = cacheKeyFor(src);
+                            if (cache.has(key)) {{
+                                corsOk = cache.get(key) === true;
+                            }} else {{
+                                const ctrl = new AbortController();
+                                const tid = setTimeout(() => ctrl.abort(), 2000);
+                                try {{
+                                    const resp = await fetch(src, {{
+                                        method: 'GET',
+                                        mode: 'cors',
+                                        credentials: 'omit',
+                                        signal: ctrl.signal,
+                                    }});
+                                    corsOk = Boolean(resp && resp.ok && resp.type === 'cors');
+                                }} catch (_) {{
+                                    corsOk = false;
+                                }} finally {{
+                                    clearTimeout(tid);
+                                    try {{ ctrl.abort(); }} catch (_) {{}}
+                                }}
+                                if (cache.size >= 128) {{
+                                    const oldest = cache.keys().next().value;
+                                    if (oldest !== undefined) cache.delete(oldest);
+                                }}
+                                cache.set(key, corsOk);
+                            }}
+                        }}
+
+                        if (!corsOk) {{
+                            if ({lane}) {{
+                                teardownDsp();
+                                return "cors_need_plain_lane";
+                            }}
+                            return "cors_restricted";
+                        }}
+
+                        // CORS is confirmed (or Class A local/blob). Ensure we are mounted on
+                        // the dedicated DSP `<audio crossorigin="anonymous">` lane before
+                        // attaching `createMediaElementSource`.
+                        if (!{lane}) {{
+                            return "need_dsp_lane";
+                        }}
+
+                        try {{
+                            if (!audio._nbDsp) {{
+                                const ctx = new Ctx();
+                                const source = ctx.createMediaElementSource(audio);
+
+                                // Voice Boost chain: 80Hz high-pass -> +2.5dB 2.5kHz presence ->
+                                // dynamic compressor -> makeup gain -> brickwall limiter.
+                                const hp = ctx.createBiquadFilter();
+                                hp.type = 'highpass';
+                                hp.frequency.value = 80;
+
+                                const presence = ctx.createBiquadFilter();
+                                presence.type = 'peaking';
+                                presence.frequency.value = 2500;
+                                presence.Q.value = 0.8;
+                                presence.gain.value = 0;
+
+                                const comp = ctx.createDynamicsCompressor();
+                                comp.threshold.value = 0;
+                                comp.knee.value = 0;
+                                comp.ratio.value = 1;
+                                comp.attack.value = 0.005;
+                                comp.release.value = 0.15;
+
+                                const makeup = ctx.createGain();
+                                makeup.gain.value = 1.0;
+
+                                const limiter = ctx.createDynamicsCompressor();
+                                limiter.threshold.value = -1.5;
+                                limiter.knee.value = 0;
+                                limiter.ratio.value = 20;
+                                limiter.attack.value = 0.001;
+                                limiter.release.value = 0.05;
+
+                                // Parallel pre-compressor AnalyserNode so Voice Boost makeup gain
+                                // never skews Skip Silence loudness measurements.
+                                const analyser = ctx.createAnalyser();
+                                analyser.fftSize = 2048;
+                                analyser.smoothingTimeConstant = 0.0;
+
+                                source.connect(hp);
+                                hp.connect(presence);
+                                presence.connect(comp);
+                                comp.connect(makeup);
+                                makeup.connect(limiter);
+                                limiter.connect(ctx.destination);
+                                source.connect(analyser);
+
+                                audio._nbDsp = {{
+                                    ctx,
+                                    source,
+                                    hp,
+                                    presence,
+                                    comp,
+                                    makeup,
+                                    limiter,
+                                    analyser,
+                                    buf: new Float32Array(analyser.fftSize),
+                                    byteBuf: new Uint8Array(analyser.fftSize),
+                                    skipTimer: null,
+                                    silentFrames: 0,
+                                    inSilence: false,
+                                }};
+                            }}
+
+                            const dsp = audio._nbDsp;
+                            if (dsp.ctx.state === 'suspended') {{
+                                dsp.ctx.resume().catch(() => {{}});
+                            }}
+
+                            if ({vb}) {{
+                                dsp.presence.gain.value = 2.5;
+                                dsp.comp.threshold.value = -24;
+                                dsp.comp.knee.value = 18;
+                                dsp.comp.ratio.value = 4;
+                                dsp.makeup.gain.value = 1.45;
+                            }} else {{
+                                dsp.presence.gain.value = 0;
+                                dsp.comp.threshold.value = 0;
+                                dsp.comp.knee.value = 0;
+                                dsp.comp.ratio.value = 1;
+                                dsp.makeup.gain.value = 1.0;
+                            }}
+
+                            if ({ss} && {playing}) {{
+                                try {{
+                                    if ('preservesPitch' in audio) audio.preservesPitch = true;
+                                    if ('webkitPreservesPitch' in audio) audio.webkitPreservesPitch = true;
+                                }} catch (_) {{}}
+                                if (!dsp.skipTimer) {{
+                                    dsp.skipTimer = setInterval(function() {{
+                                        if (!audio.isConnected || audio.paused || audio.ended || audio.readyState < 2) {{
+                                            if (dsp.inSilence) {{
+                                                dsp.inSilence = false;
+                                                dsp.silentFrames = 0;
+                                                try {{ audio.playbackRate = audio._nbBasePlaybackRate || 1.0; }} catch (_) {{}}
+                                            }}
+                                            return;
+                                        }}
+                                        let sumSq = 0;
+                                        const n = dsp.analyser.fftSize;
+                                        if (typeof dsp.analyser.getFloatTimeDomainData === 'function') {{
+                                            dsp.analyser.getFloatTimeDomainData(dsp.buf);
+                                            for (let i = 0; i < n; i++) {{
+                                                const v = dsp.buf[i];
+                                                sumSq += v * v;
+                                            }}
+                                        }} else {{
+                                            dsp.analyser.getByteTimeDomainData(dsp.byteBuf);
+                                            for (let i = 0; i < n; i++) {{
+                                                const v = (dsp.byteBuf[i] - 128) / 128.0;
+                                                sumSq += v * v;
+                                            }}
+                                        }}
+                                        const rms = Math.sqrt(sumSq / n);
+                                        const baseRate = audio._nbBasePlaybackRate || 1.0;
+                                        // Hysteresis: enter after 5 consecutive 50ms frames (250ms) < -38 dBFS (~0.0125);
+                                        // exit immediately on first frame > -34 dBFS (~0.02).
+                                        if (rms < 0.0125) {{
+                                            dsp.silentFrames++;
+                                            if (!dsp.inSilence && dsp.silentFrames >= 5) {{
+                                                dsp.inSilence = true;
+                                                const fastRate = Math.min(Math.max(baseRate * 2.2, 2.5), 3.5);
+                                                try {{ audio.playbackRate = fastRate; }} catch (_) {{}}
+                                            }}
+                                        }} else if (rms > 0.02) {{
+                                            dsp.silentFrames = 0;
+                                            if (dsp.inSilence) {{
+                                                dsp.inSilence = false;
+                                                try {{ audio.playbackRate = baseRate; }} catch (_) {{}}
+                                            }}
+                                        }}
+                                    }}, 50);
+                                }}
+                            }} else {{
+                                stopSkipLoop(dsp);
+                            }}
+
+                            return "active";
+                        }} catch (e) {{
+                            console.warn('[Audio DSP] Web Audio setup failed:', e);
+                            return "unsupported";
+                        }}
                     }})();
                     "#,
                     audio_id = audio_id_json,
-                    active = active_lit,
+                    vb = vb_lit,
+                    ss = ss_lit,
+                    playing = playing_lit,
+                    lane = lane_lit,
+                    base_speed = base_speed,
                 );
-                let _ = document::eval(&script).await;
+                let result = document::eval(&script)
+                    .await
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_string))
+                    .unwrap_or_else(|| "inactive".to_string());
+                if dsp_sync_guard.is_stale(stamp) {
+                    return;
+                }
+                match result.as_str() {
+                    "active" => music_player::set_audio_dsp_status(AudioDspStatus::WebAudioActive),
+                    "cors_restricted" => {
+                        music_player::set_audio_dsp_status(AudioDspStatus::CrossOriginRestricted);
+                    }
+                    "unsupported" => {
+                        music_player::set_audio_dsp_status(AudioDspStatus::Unsupported);
+                    }
+                    "need_dsp_lane" => {
+                        if !is_live_stream {
+                            let cur = *MUSIC_PLAYER.resolve().current_time().peek();
+                            if cur > 0.5 {
+                                music_player::set_pending_seek(cur);
+                            }
+                        }
+                        dsp_lane.set(true);
+                    }
+                    "need_plain_lane" => {
+                        if !is_live_stream {
+                            let cur = *MUSIC_PLAYER.resolve().current_time().peek();
+                            if cur > 0.5 {
+                                music_player::set_pending_seek(cur);
+                            }
+                        }
+                        music_player::set_audio_dsp_status(AudioDspStatus::Inactive);
+                        dsp_lane.set(false);
+                    }
+                    "cors_need_plain_lane" => {
+                        if !is_live_stream {
+                            let cur = *MUSIC_PLAYER.resolve().current_time().peek();
+                            if cur > 0.5 {
+                                music_player::set_pending_seek(cur);
+                            }
+                        }
+                        music_player::set_audio_dsp_status(AudioDspStatus::CrossOriginRestricted);
+                        dsp_lane.set(false);
+                    }
+                    _ => {
+                        music_player::set_audio_dsp_status(AudioDspStatus::Inactive);
+                    }
+                }
             });
+        });
+
+        use_drop(move || {
+            let _ = document::eval(
+                r#"
+                (function() {
+                    const audio = document.getElementById("global-music-player-audio");
+                    if (audio && audio._nbDsp) {
+                        if (audio._nbDsp.skipTimer) clearInterval(audio._nbDsp.skipTimer);
+                        try { audio._nbDsp.ctx && audio._nbDsp.ctx.close && audio._nbDsp.ctx.close().catch(() => {}); } catch (_) {}
+                        audio._nbDsp = null;
+                    }
+                })();
+                "#,
+            );
         });
     }
 
@@ -639,6 +994,7 @@ pub fn PersistentMusicPlayer() -> Element {
         let is_playing_for_bind = store.is_playing().cloned();
         let is_visible_for_bind = store.is_visible().cloned();
         let replay_seq_for_bind = store.replay_seq().cloned();
+        let dsp_lane_for_bind = *dsp_lane.read();
         let mut last_replay_seq = use_signal(|| replay_seq_for_bind);
         use_effect(use_reactive(
             (
@@ -646,8 +1002,9 @@ pub fn PersistentMusicPlayer() -> Element {
                 &is_playing_for_bind,
                 &is_visible_for_bind,
                 &replay_seq_for_bind,
+                &dsp_lane_for_bind,
             ),
-            move |(current_track, is_playing, is_visible, replay_seq)| {
+            move |(current_track, is_playing, is_visible, replay_seq, _lane)| {
             let force_replay = replay_seq != *last_replay_seq.peek();
             if force_replay {
                 last_replay_seq.set(replay_seq);
@@ -1112,7 +1469,12 @@ pub fn PersistentMusicPlayer() -> Element {
                     r#"
                     (function() {{
                         let audio = document.getElementById({audio_id});
-                        if (audio) audio.playbackRate = {speed};
+                        if (audio) {{
+                            audio._nbBasePlaybackRate = {speed};
+                            if (!audio._nbDsp || !audio._nbDsp.inSilence) {{
+                                audio.playbackRate = {speed};
+                            }}
+                        }}
                     }})();
                     "#,
                     audio_id = audio_id_json,
@@ -1227,6 +1589,55 @@ pub fn PersistentMusicPlayer() -> Element {
         #[cfg(not(feature = "mobile_platform"))]
         {
             move |_| {
+                // Automatic safety net: if the dedicated CORS DSP `<audio crossorigin="anonymous">`
+                // lane fails on a remote stream (e.g. CDN dropped ACAO on a byte-range hop),
+                // mark it CORS-incompatible and seamlessly retry on the plain uncaptured `<audio>`
+                // lane before falling through to `try_next_stream()` / playback error.
+                if *dsp_lane.peek() {
+                    let cur_track = MUSIC_PLAYER.peek().current_track.clone();
+                    let cur_url = cur_track
+                        .as_ref()
+                        .map(|t| t.media_url.clone())
+                        .unwrap_or_default();
+                    let is_remote =
+                        cur_url.starts_with("http://") || cur_url.starts_with("https://");
+                    let is_loopback = cur_url.starts_with("http://127.0.0.1")
+                        || cur_url.starts_with("http://localhost");
+                    if is_remote && !is_loopback {
+                        let url_json = serde_json::to_string(&cur_url)
+                            .unwrap_or_else(|_| "\"\"".to_string());
+                        let _ = document::eval(&format!(
+                            r#"
+                            (function() {{
+                                window.__nbAudioCorsCache = window.__nbAudioCorsCache || new Map();
+                                try {{
+                                    const parsed = new URL({u}, window.location.href);
+                                    window.__nbAudioCorsCache.set(parsed.origin + parsed.pathname, false);
+                                }} catch (_) {{
+                                    window.__nbAudioCorsCache.set({u}, false);
+                                }}
+                                const audio = document.getElementById("global-music-player-audio");
+                                if (audio && audio._nbDsp) {{
+                                    if (audio._nbDsp.skipTimer) clearInterval(audio._nbDsp.skipTimer);
+                                    try {{ audio._nbDsp.ctx && audio._nbDsp.ctx.close && audio._nbDsp.ctx.close().catch(() => {{}}); }} catch (_) {{}}
+                                    audio._nbDsp = null;
+                                }}
+                            }})();
+                            "#,
+                            u = url_json,
+                        ));
+                        let is_live = cur_track.as_ref().is_some_and(|t| t.is_live_stream);
+                        if !is_live {
+                            let cur = *MUSIC_PLAYER.resolve().current_time().peek();
+                            if cur > 0.5 {
+                                music_player::set_pending_seek(cur);
+                            }
+                        }
+                        music_player::set_audio_dsp_status(AudioDspStatus::CrossOriginRestricted);
+                        dsp_lane.set(false);
+                        return;
+                    }
+                }
                 if !music_player::try_next_stream() {
                     music_player::set_playback_error(Some(
                         "Playback error on this platform. Please retry.".to_string(),
@@ -1295,10 +1706,23 @@ pub fn PersistentMusicPlayer() -> Element {
 
     rsx! {
         if cfg!(not(feature = "mobile_platform")) {
-            audio {
-                id: "{audio_id}",
-                preload: if track.is_live_stream { "none" } else { "metadata" },
-                style: "display: none;",
+            {
+                #[cfg(not(feature = "mobile_platform"))]
+                let lane_key = if *dsp_lane.read() { "audio-dsp" } else { "audio-plain" };
+                #[cfg(feature = "mobile_platform")]
+                let lane_key = "audio-plain";
+                #[cfg(not(feature = "mobile_platform"))]
+                let cors_attr = if *dsp_lane.read() { Some("anonymous") } else { None };
+                #[cfg(feature = "mobile_platform")]
+                let cors_attr: Option<&str> = None;
+                rsx! {
+                    for lane in [lane_key] {
+                        audio {
+                            key: "{lane}",
+                            id: "{audio_id}",
+                            crossorigin: cors_attr,
+                            preload: if track.is_live_stream { "none" } else { "metadata" },
+                            style: "display: none;",
                 ontimeupdate: move |_evt| {
                     if !*is_seeking.read() {
                         #[cfg(feature = "web")]
@@ -1345,9 +1769,12 @@ pub fn PersistentMusicPlayer() -> Element {
                     music_player::set_buffering(false);
                     music_player::set_playback_error(None);
                 },
-                onpause: move |_| {
-                    music_player::pause_if_playing();
-                },
+                        onpause: move |_| {
+                            music_player::pause_if_playing();
+                        },
+                        }
+                    }
+                }
             }
         }
         if matches!(view_mode, PlayerViewMode::Bar) {
