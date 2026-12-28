@@ -20,6 +20,7 @@ mod scruplepay_modal;
 mod settings_tab;
 mod setup_card;
 mod spending_tab;
+mod workspace;
 
 pub use activity_tab::ScrupleActivityTab;
 pub use balance_hero::ScrupleBalanceHero;
@@ -32,6 +33,7 @@ pub use scruplepay_modal::ScruplePayCheckoutModal;
 pub use settings_tab::ScrupleSettingsTab;
 pub use setup_card::ScrupleSetupCard;
 pub use spending_tab::ScrupleSpendingTab;
+pub use workspace::{ScrupleWalletTab, ScrupleWalletWorkspace};
 
 use nostrblue_protocol::nip99_commerce::format_int_commas;
 use nostrblue_protocol::scruple_tips::{format_xsl_number, parse_xsl_to_grains};
@@ -96,7 +98,7 @@ pub fn parse_scruple_input_to_grains(raw: &str, in_xsl: bool) -> Result<u64, Str
 /// Format an amount in the user's selected display unit (`XSL` or `grains`).
 pub fn format_scruple_unit(grains: u64, unit: ScrupleDisplayUnit) -> String {
     match unit {
-        ScrupleDisplayUnit::Xsl => format!("℈{} XSL", format_xsl_number(grains)),
+        ScrupleDisplayUnit::Xsl => format!("{} XSL", format_xsl_number(grains)),
         ScrupleDisplayUnit::Grains => format!("{} gr", format_int_commas(grains)),
     }
 }
@@ -105,7 +107,7 @@ pub fn format_scruple_unit(grains: u64, unit: ScrupleDisplayUnit) -> String {
 pub fn format_scruple_alt(grains: u64, unit: ScrupleDisplayUnit) -> String {
     match unit {
         ScrupleDisplayUnit::Xsl => format!("{} grains", format_int_commas(grains)),
-        ScrupleDisplayUnit::Grains => format!("℈{} XSL", format_xsl_number(grains)),
+        ScrupleDisplayUnit::Grains => format!("{} XSL", format_xsl_number(grains)),
     }
 }
 

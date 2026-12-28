@@ -85,6 +85,7 @@ pub fn RichContent(
                             | ContentToken::EventMention(_)
                             | ContentToken::CashuToken(_)
                             | ContentToken::ScrupleToken(_)
+                            | ContentToken::ClinkOffer(_)
                             | ContentToken::NostrBlueLiveStream(_)
                             | ContentToken::NostrBlueVideo(_)
                             | ContentToken::NostrBluePhoto(_)
@@ -476,6 +477,7 @@ fn token_key(token: &ContentToken, idx: usize) -> String {
         #[cfg(not(feature = "cashu"))]
         ContentToken::CashuToken(token) => format!("token-{}-{:x}", idx, hash_str(token)),
         ContentToken::ScrupleToken(token) => format!("scruple-{}-{:x}", idx, hash_str(token)),
+        ContentToken::ClinkOffer(offer) => format!("clink-offer-{}-{:x}", idx, hash_str(offer)),
         ContentToken::Isbn(isbn) => format!("isbn-{}-{}", idx, isbn),
         ContentToken::Doi(doi) => format!("doi-{}-{:x}", idx, hash_str(doi)),
         ContentToken::Isan(isan) => format!("isan-{}-{}", idx, isan),
@@ -590,6 +592,117 @@ fn render_cashu_token(token: &str) -> Element {
         return el;
     }
     rsx! { span { class: "text-xs text-muted-foreground font-mono break-all", "{token}" } }
+}
+
+#[component]
+fn ClinkOfferFallbackChip(offer: String) -> Element {
+    #[cfg(any(
+        feature = "cashu",
+        feature = "scruple",
+        feature = "bch",
+        feature = "spark"
+    ))]
+    let mut sheet_open = use_signal(|| false);
+
+    let summary = match nostrblue_protocol::clink::ClinkPointerParser::parse_offer(&offer) {
+        Some(parsed) => match (parsed.price_type, parsed.price_sats) {
+            (nostrblue_protocol::clink::OfferPriceType::Fixed, Some(sats)) => {
+                format!("CLINK Offer · {sats} sats")
+            }
+            (nostrblue_protocol::clink::OfferPriceType::Variable, _) => {
+                "CLINK Offer · Variable amount".to_string()
+            }
+            _ => "CLINK Offer · Lightning tip".to_string(),
+        },
+        None => "CLINK Offer".to_string(),
+    };
+    let short_offer: String = if offer.len() > 28 {
+        format!("{}…{}", &offer[..14], &offer[offer.len() - 8..])
+    } else {
+        offer.clone()
+    };
+
+    rsx! {
+        div {
+            class: "my-2 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-orange-500/25 bg-card/70 px-3.5 py-2.5",
+            onclick: move |evt| evt.stop_propagation(),
+            div { class: "min-w-0",
+                div { class: "text-sm font-semibold text-foreground", "{summary}" }
+                div { class: "text-xs font-mono text-muted-foreground truncate", "{short_offer}" }
+            }
+            div { class: "flex items-center gap-1.5 shrink-0",
+                crate::components::CopyButton {
+                    value: offer.clone(),
+                    label: Some("Copy".to_string()),
+                    class: "px-2.5 py-1 text-xs rounded-lg border border-border bg-background hover:bg-accent transition".to_string(),
+                }
+                {
+                    #[cfg(any(
+                        feature = "cashu",
+                        feature = "scruple",
+                        feature = "bch",
+                        feature = "spark"
+                    ))]
+                    {
+                        rsx! {
+                            button {
+                                r#type: "button",
+                                class: "px-3 py-1 text-xs font-semibold rounded-lg bg-orange-600 hover:bg-orange-500 text-white transition cursor-pointer",
+                                onclick: move |_| sheet_open.set(true),
+                                "Pay Offer"
+                            }
+                        }
+                    }
+                    #[cfg(not(any(
+                        feature = "cashu",
+                        feature = "scruple",
+                        feature = "bch",
+                        feature = "spark"
+                    )))]
+                    {
+                        rsx! {}
+                    }
+                }
+            }
+            {
+                #[cfg(any(
+                    feature = "cashu",
+                    feature = "scruple",
+                    feature = "bch",
+                    feature = "spark"
+                ))]
+                {
+                    if *sheet_open.read() {
+                        rsx! {
+                            crate::routes::wallets_split::ClinkOfferPaySheetLazy {
+                                open: sheet_open,
+                                offer_bech32: offer.clone(),
+                                on_close: move |_| sheet_open.set(false),
+                            }
+                        }
+                    } else {
+                        rsx! {}
+                    }
+                }
+                #[cfg(not(any(
+                    feature = "cashu",
+                    feature = "scruple",
+                    feature = "bch",
+                    feature = "spark"
+                )))]
+                {
+                    rsx! {}
+                }
+            }
+        }
+    }
+}
+
+fn render_clink_offer(offer: &str) -> Element {
+    if let Some(el) = nostrblue_shared_ui::render_clink_offer_card(offer.to_string()) {
+        return el;
+    }
+    rsx! { ClinkOfferFallbackChip { offer: offer.to_string() } }
 }
 
 #[component]
@@ -932,6 +1045,7 @@ fn render_token(token: &ContentToken, ctx: &TokenRenderCtx<'_>) -> Element {
                 rsx! { ScrupleTokenCard { token: token.clone() } }
             }
         }
+        ContentToken::ClinkOffer(offer) => render_clink_offer(offer),
         ContentToken::Isbn(isbn) => {
             rsx! {
                 IsbnRenderer { isbn: isbn.clone() }

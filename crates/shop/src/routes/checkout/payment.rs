@@ -329,7 +329,7 @@ async fn process_merchant_payments(
                     }
                     CoordinatorPayOutcome::Ambiguous { reason, .. } => {
                         let msg = format!(
-                            "Bitcoin Cash payment status for {} is uncertain ({reason}). Check /bchwallet before retrying.",
+                            "Bitcoin Cash payment status for {} is uncertain ({reason}). Check Wallet → Bitcoin Cash before retrying.",
                             current.name
                         );
                         ambiguous_payment.set(Some(msg.clone()));
@@ -812,7 +812,7 @@ pub fn PaymentStep(
                         match effective_asset {
                             PaymentAsset::BtcSats => format!("{} sats", format_sats_with_separator(total_sats)),
                             PaymentAsset::BchSats => format_bch_auto(total_bch),
-                            PaymentAsset::ScrupleGrains => format!("℈ {}", format_scruple_auto(total_grains)),
+                            PaymentAsset::ScrupleGrains => format_scruple_auto(total_grains),
                         }
                     }
                 }
@@ -835,7 +835,7 @@ pub fn PaymentStep(
                             match p.asset {
                                 PaymentAsset::BtcSats => format!("{} sats", format_sats_with_separator(p.amount_sats)),
                                 PaymentAsset::BchSats => format_bch_auto(p.amount_bch_sats),
-                                PaymentAsset::ScrupleGrains => format!("℈ {}", format_scruple_auto(p.amount_grains)),
+                                PaymentAsset::ScrupleGrains => format_scruple_auto(p.amount_grains),
                             }
                         }
                     }
@@ -1092,7 +1092,7 @@ pub fn PaymentStep(
                     rsx! {
                         div { class: "rounded-2xl border border-teal-500/40 bg-teal-500/5 p-4 space-y-3 text-xs",
                             p { class: "font-bold text-foreground",
-                                "Send ℈ {format_scruple_auto(merch.amount_grains)} to {merch.name}"
+                                "Send {format_scruple_auto(merch.amount_grains)} to {merch.name}"
                             }
                             div { class: "flex justify-center",
                                 div { class: "bg-white p-3 rounded-xl",

@@ -52,8 +52,10 @@ pub use signals::{
 pub use storage::purge_account_blobs;
 pub use tips::{
     clear_tip_session_caches, dismiss_unsent_tip, fetch_and_claim_incoming_tips, fetch_tip_config,
-    get_unsent_tip_token, publish_my_tip_config, queue_tip_config_request,
-    reclaim_unsent_tip_refund, retry_publish_unsent_tip, send_scruple_tip, SendScrupleTipRequest,
+    get_own_nipa3_scruple_address_tracked, get_unsent_tip_token, publish_my_l1_payto_address,
+    publish_my_scruple_profile, publish_my_tip_config, queue_tip_config_request,
+    reclaim_unsent_tip_refund, refresh_own_scruple_profile_status, retry_publish_unsent_tip,
+    send_scruple_tip, ScrupleProfilePublishResult, SendScrupleTipRequest,
 };
 pub use verifier::{enqueue_mode2_tip_verification, VERIFIED_TIP_COMMITMENTS_VERSION};
 

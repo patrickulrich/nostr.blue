@@ -15,10 +15,32 @@ pub fn ProtocolOpen(uri: Option<String>) -> Element {
     let nav = use_navigator();
     let parsed = uri.as_deref().map(parse_nostr_uri);
 
-    let redirect_target: Option<String> = match &parsed {
+    // On FOSS builds, forward `nostr:noffer1…` / `nostr:ndebit1…` / bare CLINK
+    // pointers straight into the unified `/wallet?uri=…` handler.
+    #[cfg(any(
+        feature = "cashu",
+        feature = "scruple",
+        feature = "bch",
+        feature = "spark"
+    ))]
+    let clink_redirect: Option<String> = uri.as_deref().and_then(|raw| {
+        let stripped = nostrblue_protocol::deep_links::without_any_nostr_scheme(raw);
+        nostrblue_protocol::clink::ClinkPointerParser::parse(stripped).map(|_| {
+            nostrblue_core::route_paths::wallet_hub(None, None, None, Some(stripped)).0
+        })
+    });
+    #[cfg(not(any(
+        feature = "cashu",
+        feature = "scruple",
+        feature = "bch",
+        feature = "spark"
+    )))]
+    let clink_redirect: Option<String> = None;
+
+    let redirect_target: Option<String> = clink_redirect.or_else(|| match &parsed {
         Some(Ok(deep)) => deep.to_internal_path(),
         _ => None,
-    };
+    });
 
     let target_for_effect = redirect_target.clone();
     use_effect(use_reactive(&target_for_effect, move |target| {

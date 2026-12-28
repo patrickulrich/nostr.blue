@@ -100,44 +100,24 @@ pub(super) fn render_sidebar_icon(item: &SidebarItem, class: &str) -> Element {
                 crate::components::icons::RadioIcon { class: class.to_string() }
             }
         }
-        #[cfg(feature = "cashu")]
-        SidebarItem::Cashu => {
+        #[cfg(any(
+            feature = "cashu",
+            feature = "scruple",
+            feature = "bch",
+            feature = "spark"
+        ))]
+        SidebarItem::WalletHub => {
             rsx! {
                 crate::components::icons::WalletIcon { class: class.to_string() }
             }
         }
-        #[cfg(not(feature = "cashu"))]
-        SidebarItem::Cashu => {
-            rsx! { div {} }
-        }
-        #[cfg(feature = "scruple")]
-        SidebarItem::ScrupleWallet => {
-            rsx! {
-                crate::components::icons::ScrupleIcon { class: class.to_string() }
-            }
-        }
-        #[cfg(not(feature = "scruple"))]
-        SidebarItem::ScrupleWallet => {
-            rsx! { div {} }
-        }
-        #[cfg(feature = "bch")]
-        SidebarItem::BchWallet => {
-            rsx! {
-                crate::components::icons::BchIcon { class: class.to_string() }
-            }
-        }
-        #[cfg(not(feature = "bch"))]
-        SidebarItem::BchWallet => {
-            rsx! { div {} }
-        }
-        #[cfg(feature = "spark")]
-        SidebarItem::SparkWallet => {
-            rsx! {
-                crate::components::icons::BoltIcon { class: class.to_string() }
-            }
-        }
-        #[cfg(not(feature = "spark"))]
-        SidebarItem::SparkWallet => {
+        #[cfg(not(any(
+            feature = "cashu",
+            feature = "scruple",
+            feature = "bch",
+            feature = "spark"
+        )))]
+        SidebarItem::WalletHub => {
             rsx! { div {} }
         }
         SidebarItem::Mostro => {

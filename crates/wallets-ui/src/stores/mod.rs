@@ -6,8 +6,10 @@ pub use nostrblue_core::stores::{
     online_status, payto_targets_cache, pinned_notes, profiles, publish_queue, reactions_store,
     relay, replaceable_publish, settings_store, signer, social, sub_assembler,
     subscription_coordinator, subscription_manager, sync_store, theme_store, ui, user_prefs,
-    wot_store,
+    wallet_balance_cache, wot_store,
 };
+#[cfg(any(feature = "cashu", feature = "scruple", feature = "bch", feature = "spark"))]
+pub use nostrblue_core::stores::clink_store;
 #[cfg(feature = "native")]
 pub use nostrblue_core::stores::ndb;
 

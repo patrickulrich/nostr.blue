@@ -11,7 +11,10 @@ use crate::stores::scruple::{self, ScrupleWalletStatus, ScrupleWalletStoreStoreE
 use crate::stores::{auth_store, onboarding};
 
 #[component]
-pub fn ScrupleSetupCard() -> Element {
+pub fn ScrupleSetupCard(
+    #[props(default)]
+    on_activated: Option<EventHandler<()>>,
+) -> Element {
     let auth = auth_store::AUTH_STATE.read();
     let status = SCRUPLE_WALLET.resolve().status().read().clone();
     let terms = *SCRUPLE_WALLET.resolve().terms_accepted().read();
@@ -48,6 +51,9 @@ pub fn ScrupleSetupCard() -> Element {
             TermsAcceptanceModal {
                 terms: Terms::Scruple,
                 on_accept: move |_| {
+                    if let Some(cb) = on_activated {
+                        cb.call(());
+                    }
                     crate::platform::spawn::spawn_forever_catch_unwind(
                         "scruple_terms_init",
                         async move {
@@ -199,6 +205,9 @@ pub fn ScrupleSetupCard() -> Element {
                                     spawn(async move {
                                         match onboarding::store_standalone_scruple_mnemonic(&words) {
                                             Ok(()) => {
+                                                if let Some(cb) = on_activated {
+                                                    cb.call(());
+                                                }
                                                 let _ = scruple::init_wallet().await;
                                             }
                                             Err(e) => {
@@ -255,6 +264,9 @@ pub fn ScrupleSetupCard() -> Element {
                         r#type: "button",
                         class: "inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl bg-primary text-primary-foreground text-sm font-semibold hover:bg-primary/90 transition cursor-pointer",
                         onclick: move |_| {
+                            if let Some(cb) = on_activated {
+                                cb.call(());
+                            }
                             spawn(async move {
                                 let _ = scruple::init_wallet().await;
                             });

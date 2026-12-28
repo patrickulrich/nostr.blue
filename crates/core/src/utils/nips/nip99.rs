@@ -1089,10 +1089,7 @@ impl ShopOrder {
     pub fn display_total(&self) -> String {
         if self.is_scruple() {
             let grains = self.amount_grains.unwrap_or(0);
-            format!(
-                "℈ {}",
-                nostrblue_protocol::scruple_tips::format_scruple_auto(grains)
-            )
+            nostrblue_protocol::scruple_tips::format_scruple_auto(grains)
         } else if self.is_bch() {
             let bch_sats = self.amount_bch_sats.unwrap_or(0);
             nostrblue_protocol::bch_tips::format_bch_auto(bch_sats)

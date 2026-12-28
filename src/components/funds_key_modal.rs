@@ -2,13 +2,14 @@
 //! 24-word post-quantum BIP-39 Funds Recovery Phrase (triggered when an account
 //! accesses built-in wallets or upgrades from a legacy 12-word phrase).
 
-use crate::components::icons::{AlertTriangleIcon, RefreshIcon, SpinnerIcon};
+use crate::components::icons::{AlertTriangleIcon, EyeIcon, EyeOffIcon, RefreshIcon, SpinnerIcon};
 use crate::components::modal::{DialogDescription, DialogTitle, Modal};
 use crate::stores::onboarding::{self, FUNDS_KEY_MODAL_OPEN};
 use crate::stores::ui::sidebar_store::Nip78LoadState;
 use crate::utils::zeroize_string::ZeroizeString;
 use dioxus::prelude::*;
 use nostrblue_ui::toast::{consume_toast, ToastOptions};
+use nostrblue_ui::use_stale_guard;
 use zeroize::Zeroize;
 
 #[component]
@@ -27,12 +28,25 @@ fn FundsKeyModalInner() -> Element {
     let toast = consume_toast();
     let existing_word_count = onboarding::funds_mnemonic_word_count();
     let is_legacy_12_upgrade = existing_word_count == Some(12);
-    let initial_prefs_unverified = !is_legacy_12_upgrade
+    let has_existing_key = existing_word_count.is_some() || *onboarding::FUNDS_KEY_READY.peek();
+    let opened_without_key = !has_existing_key;
+    let initial_prefs_unverified = opened_without_key
         && !matches!(
             *crate::stores::user_prefs::USER_PREFS_STATE.peek(),
             Nip78LoadState::Loaded | Nip78LoadState::LoadedDefaults
         );
-    let mut mode = use_signal(move || if initial_prefs_unverified { "import" } else { "generate" }); // "generate" | "import"
+    let mut mode = use_signal(move || {
+        if has_existing_key && !is_legacy_12_upgrade {
+            "current"
+        } else if initial_prefs_unverified {
+            "import"
+        } else {
+            "generate"
+        }
+    }); // "current" | "generate" | "import"
+    let mut revealed_current_phrase = use_signal(|| Option::<String>::None);
+    let reveal_guard = use_stale_guard();
+    let mut current_copied = use_signal(|| false);
     let mut generated_phrase = use_signal(|| {
         onboarding::generate_funds_mnemonic()
             .map(|m| m.0.clone())
@@ -52,7 +66,13 @@ fn FundsKeyModalInner() -> Element {
     // while a first-time setup modal is open (never overwrite an existing synced key).
     use_effect(move || {
         let ready = *onboarding::FUNDS_KEY_READY.read();
-        if !is_legacy_12_upgrade && ready {
+        if opened_without_key && ready {
+            if let Ok(mut cur) = revealed_current_phrase.try_write() {
+                if let Some(ref mut s) = *cur {
+                    s.zeroize();
+                }
+                *cur = None;
+            }
             if let Ok(mut g) = generated_phrase.try_write() {
                 g.zeroize();
             }
@@ -69,6 +89,12 @@ fn FundsKeyModalInner() -> Element {
 
     // Zeroize mnemonic strings held in modal signals on unmount (`D12`).
     use_drop(move || {
+        if let Ok(mut cur) = revealed_current_phrase.try_write() {
+            if let Some(ref mut s) = *cur {
+                s.zeroize();
+            }
+            *cur = None;
+        }
         if let Ok(mut g) = generated_phrase.try_write() {
             g.zeroize();
         }
@@ -78,9 +104,9 @@ fn FundsKeyModalInner() -> Element {
     });
 
     let prefs_state = crate::stores::user_prefs::USER_PREFS_STATE.read().clone();
-    let prefs_checking = !is_legacy_12_upgrade
+    let prefs_checking = opened_without_key
         && matches!(prefs_state, Nip78LoadState::Pending | Nip78LoadState::Loading);
-    let prefs_failed = !is_legacy_12_upgrade && matches!(prefs_state, Nip78LoadState::Failed(_));
+    let prefs_failed = opened_without_key && matches!(prefs_state, Nip78LoadState::Failed(_));
 
     #[cfg(feature = "mostro")]
     let has_mostro_blockers = *nostrblue_core::lifecycle::MOSTRO_HAS_BLOCKERS.read();
@@ -93,7 +119,18 @@ fn FundsKeyModalInner() -> Element {
         .map(str::to_string)
         .collect();
 
+    let hide_revealed_current = Callback::new(move |()| {
+        reveal_guard.bump();
+        if let Ok(mut cur) = revealed_current_phrase.try_write() {
+            if let Some(ref mut s) = *cur {
+                s.zeroize();
+            }
+            *cur = None;
+        }
+    });
+
     let close = move |_| {
+        hide_revealed_current.call(());
         generated_phrase.write().zeroize();
         import_input.write().zeroize();
         *FUNDS_KEY_MODAL_OPEN.write() = false;
@@ -101,12 +138,12 @@ fn FundsKeyModalInner() -> Element {
     };
 
     let save_phrase = move |_| {
-        if *busy.read() {
+        if *busy.read() || *mode.peek() == "current" {
             return;
         }
         let phrase = ZeroizeString(if *mode.read() == "generate" {
             let cur_prefs = crate::stores::user_prefs::USER_PREFS_STATE.peek().clone();
-            if !is_legacy_12_upgrade
+            if opened_without_key
                 && !matches!(cur_prefs, Nip78LoadState::Loaded | Nip78LoadState::LoadedDefaults)
                 && !*unverified_generate_override.read()
             {
@@ -134,7 +171,7 @@ fn FundsKeyModalInner() -> Element {
         spawn(async move {
             // Re-check secure storage in case `UserPrefsBlob` restored an existing
             // Funding Key in the same tick for a first-time setup modal.
-            if !is_legacy_12_upgrade
+            if opened_without_key
                 && matches!(onboarding::try_load_funds_mnemonic(), Ok(Some(_)))
             {
                 if let Ok(mut g) = generated_phrase.try_write() {
@@ -194,6 +231,8 @@ fn FundsKeyModalInner() -> Element {
             DialogTitle { class: "text-xl font-bold text-foreground",
                 if is_legacy_12_upgrade {
                     "Upgrade to a 24-Word Post-Quantum Funding Key"
+                } else if has_existing_key {
+                    "Manage Your Funds Recovery Phrase"
                 } else {
                     "Set Up Your 24-Word Funds Recovery Phrase"
                 }
@@ -201,6 +240,8 @@ fn FundsKeyModalInner() -> Element {
             DialogDescription { class: "text-sm text-muted-foreground",
                 if is_legacy_12_upgrade {
                     "Upgrading from 12 to 24 words unlocks post-quantum Scruple wallets while preserving your Cashu legacy keys, automatically archiving your prior 12-word Spark & Bitcoin Cash phrases for 1-click sweep, and keeping your existing Mostro P2P identity untouched by default."
+                } else if has_existing_key {
+                    "Reveal and back up your active recovery phrase, or replace it with a newly generated or imported BIP-39 phrase (prior wallet keys are archived automatically)."
                 } else {
                     "Create or import a single 24-word post-quantum BIP-39 phrase that deterministically recovers your Spark Bitcoin Lightning wallet, Cashu ecash wallet, Bitcoin Cash wallet, Mostro P2P trades, and Scruple wallets (imported 12-word phrases remain supported for Spark, Cashu, Bitcoin Cash & Mostro)."
                 }
@@ -239,14 +280,30 @@ fn FundsKeyModalInner() -> Element {
             }
 
             div { class: "flex gap-2 p-1 bg-muted rounded-lg",
+                if has_existing_key {
+                    button {
+                        r#type: "button",
+                        class: if *mode.read() == "current" {
+                            "flex-1 py-2 text-sm font-medium rounded-md bg-background text-foreground shadow-sm cursor-pointer"
+                        } else {
+                            "flex-1 py-2 text-sm font-medium rounded-md text-muted-foreground hover:text-foreground cursor-pointer"
+                        },
+                        onclick: move |_| {
+                            mode.set("current");
+                            error.set(None);
+                        },
+                        "Current Phrase"
+                    }
+                }
                 button {
                     r#type: "button",
                     class: if *mode.read() == "generate" {
-                        "flex-1 py-2 text-sm font-medium rounded-md bg-background text-foreground shadow-sm"
+                        "flex-1 py-2 text-sm font-medium rounded-md bg-background text-foreground shadow-sm cursor-pointer"
                     } else {
-                        "flex-1 py-2 text-sm font-medium rounded-md text-muted-foreground hover:text-foreground"
+                        "flex-1 py-2 text-sm font-medium rounded-md text-muted-foreground hover:text-foreground cursor-pointer"
                     },
                     onclick: move |_| {
+                        hide_revealed_current.call(());
                         mode.set("generate");
                         error.set(None);
                     },
@@ -255,11 +312,12 @@ fn FundsKeyModalInner() -> Element {
                 button {
                     r#type: "button",
                     class: if *mode.read() == "import" {
-                        "flex-1 py-2 text-sm font-medium rounded-md bg-background text-foreground shadow-sm"
+                        "flex-1 py-2 text-sm font-medium rounded-md bg-background text-foreground shadow-sm cursor-pointer"
                     } else {
-                        "flex-1 py-2 text-sm font-medium rounded-md text-muted-foreground hover:text-foreground"
+                        "flex-1 py-2 text-sm font-medium rounded-md text-muted-foreground hover:text-foreground cursor-pointer"
                     },
                     onclick: move |_| {
+                        hide_revealed_current.call(());
                         mode.set("import");
                         error.set(None);
                     },
@@ -267,7 +325,102 @@ fn FundsKeyModalInner() -> Element {
                 }
             }
 
-            if *mode.read() == "generate" {
+            if *mode.read() == "current" {
+                div { class: "space-y-3",
+                    div { class: "p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs text-amber-800 dark:text-amber-200 flex items-start gap-2",
+                        AlertTriangleIcon { class: "w-4 h-4 shrink-0 mt-0.5".to_string() }
+                        span {
+                            "Never share these words. Anyone with your recovery phrase can spend funds from your built-in wallets. Revealed words auto-hide after 30 seconds."
+                        }
+                    }
+
+                    if let Some(ref phrase_str) = *revealed_current_phrase.read() {
+                        {
+                            let cur_words: Vec<String> = phrase_str
+                                .split_whitespace()
+                                .map(str::to_string)
+                                .collect();
+                            rsx! {
+                                div { class: "grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2 p-3 rounded-lg bg-accent/40 border border-border font-mono text-xs",
+                                    for (idx, word) in cur_words.iter().enumerate() {
+                                        div {
+                                            key: "cur-{idx}",
+                                            class: "flex items-center gap-1.5 px-2 py-1.5 rounded bg-background border border-border/60",
+                                            span { class: "text-muted-foreground select-none w-5 text-end", "{idx + 1}." }
+                                            span { class: "text-foreground font-medium", "{word}" }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        div { class: "flex flex-wrap items-center gap-2",
+                            button {
+                                r#type: "button",
+                                class: "inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-border hover:bg-accent transition cursor-pointer",
+                                onclick: move |_| hide_revealed_current.call(()),
+                                EyeOffIcon { class: "w-3.5 h-3.5".to_string() }
+                                "Hide Phrase"
+                            }
+                            button {
+                                r#type: "button",
+                                class: "px-3 py-1.5 text-xs font-medium rounded-lg border border-border hover:bg-accent transition cursor-pointer",
+                                onclick: move |_| {
+                                    if let Some(mut phrase) = revealed_current_phrase.peek().clone() {
+                                        spawn(async move {
+                                            let res = crate::platform::clipboard::copy_to_clipboard(&phrase).await;
+                                            phrase.zeroize();
+                                            if res.is_ok() {
+                                                current_copied.set(true);
+                                                crate::platform::timer::sleep_ms(2000).await;
+                                                current_copied.set(false);
+                                            }
+                                        });
+                                    }
+                                },
+                                if *current_copied.read() { "Copied!" } else { "Copy Recovery Phrase" }
+                            }
+                        }
+                    } else {
+                        div { class: "p-5 rounded-xl border border-dashed border-border bg-muted/25 flex flex-col items-center justify-center gap-3 text-center",
+                            p { class: "text-xs text-muted-foreground",
+                                "Your active {existing_word_count.unwrap_or(24)}-word BIP-39 Funds Recovery Phrase is stored securely on this device."
+                            }
+                            button {
+                                r#type: "button",
+                                class: "inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-primary text-primary-foreground hover:bg-primary/90 text-xs font-semibold transition cursor-pointer",
+                                onclick: move |_| {
+                                    error.set(None);
+                                    match onboarding::try_load_funds_mnemonic() {
+                                        Ok(Some(secret)) => {
+                                            let stamp = reveal_guard.bump();
+                                            revealed_current_phrase.set(Some(secret.0.clone()));
+                                            spawn(async move {
+                                                crate::platform::timer::sleep_ms(30_000).await;
+                                                if !reveal_guard.is_stale(stamp)
+                                                    && let Ok(mut cur) = revealed_current_phrase.try_write()
+                                                {
+                                                    if let Some(ref mut s) = *cur {
+                                                        s.zeroize();
+                                                    }
+                                                    *cur = None;
+                                                }
+                                            });
+                                        }
+                                        Ok(None) => {
+                                            error.set(Some("No recovery phrase is stored on this device yet.".to_string()));
+                                        }
+                                        Err(e) => {
+                                            error.set(Some(e));
+                                        }
+                                    }
+                                },
+                                EyeIcon { class: "w-3.5 h-3.5".to_string() }
+                                "Reveal Recovery Phrase"
+                            }
+                        }
+                    }
+                }
+            } else if *mode.read() == "generate" {
                 if (prefs_checking || prefs_failed) && !*unverified_generate_override.read() {
                     label { class: "flex items-start gap-2 p-3 rounded-lg bg-muted/40 border border-border text-xs text-foreground cursor-pointer",
                         input {
@@ -401,7 +554,7 @@ fn FundsKeyModalInner() -> Element {
                 }
             }
 
-            if is_legacy_12_upgrade && cfg!(feature = "mostro") {
+            if *mode.read() != "current" && is_legacy_12_upgrade && cfg!(feature = "mostro") {
                 div { class: "p-3 rounded-xl bg-muted/40 border border-border space-y-2",
                     p { class: "text-xs text-muted-foreground",
                         "By default, your existing Mostro P2P identity, active trades, bonds, and reputation remain preserved on your prior phrase."
@@ -434,22 +587,24 @@ fn FundsKeyModalInner() -> Element {
             div { class: "flex justify-end gap-2 pt-2",
                 button {
                     r#type: "button",
-                    class: "px-4 py-2 text-sm rounded-lg border border-border hover:bg-accent transition",
+                    class: "px-4 py-2 text-sm rounded-lg border border-border hover:bg-accent transition cursor-pointer",
                     disabled: *busy.read(),
                     onclick: close,
-                    "Cancel"
+                    if *mode.read() == "current" { "Done" } else { "Cancel" }
                 }
-                button {
-                    r#type: "button",
-                    class: "px-4 py-2 text-sm font-semibold rounded-lg bg-primary text-primary-foreground hover:bg-primary/90 disabled:opacity-50 transition",
-                    disabled: *busy.read(),
-                    onclick: save_phrase,
-                    if *busy.read() {
-                        "Saving..."
-                    } else if is_legacy_12_upgrade {
-                        "Save Upgraded Phrase"
-                    } else {
-                        "Save Recovery Phrase"
+                if *mode.read() != "current" {
+                    button {
+                        r#type: "button",
+                        class: "px-4 py-2 text-sm font-semibold rounded-lg bg-primary text-primary-foreground hover:bg-primary/90 disabled:opacity-50 transition cursor-pointer",
+                        disabled: *busy.read(),
+                        onclick: save_phrase,
+                        if *busy.read() {
+                            "Saving..."
+                        } else if is_legacy_12_upgrade {
+                            "Save Upgraded Phrase"
+                        } else {
+                            "Save Recovery Phrase"
+                        }
                     }
                 }
             }

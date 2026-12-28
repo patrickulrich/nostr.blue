@@ -991,7 +991,7 @@ pub fn ShopCartSheet() -> Element {
                                 }
                                 if total_grains > 0 {
                                     div { class: "text-teal-500",
-                                        "℈ {nostrblue_protocol::scruple_tips::format_scruple_auto(total_grains)}"
+                                        "{nostrblue_protocol::scruple_tips::format_scruple_auto(total_grains)}"
                                     }
                                 }
                                 if total_bch_sats > 0 {

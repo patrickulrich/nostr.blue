@@ -6,13 +6,16 @@ use nostrblue_protocol::bch_uri::explorer_tx_url;
 use super::{format_bch_fiat, format_bch_unit, truncate_mid};
 use crate::components::copy_button::CopyButton;
 use crate::components::icons::{
-    AlertTriangleIcon, BchIcon, CheckCircleIcon, ExternalLinkIcon, RefreshIcon,
+    AlertTriangleIcon, BchIcon, CheckCircleIcon, ExternalLinkIcon, QrCodeIcon, RefreshIcon,
 };
+use crate::components::qr_code::QrCodeSvg;
 use crate::stores::auth_store;
 use crate::stores::bch::{self, BchWalletStoreStoreExt, BCH_WALLET};
 
 #[component]
 pub fn BchHomeTab(
+    #[props(default)]
+    just_activated: bool,
     on_open_activity: EventHandler<()>,
     on_open_settings: EventHandler<()>,
 ) -> Element {
@@ -43,6 +46,8 @@ pub fn BchHomeTab(
     };
 
     let mut publishing = use_signal(|| false);
+    let mut checking_relays = use_signal(|| false);
+    let mut show_qr = use_signal(|| false);
     let mut consolidating = use_signal(|| false);
     let mut action_msg = use_signal(|| Option::<Result<String, String>>::None);
 
@@ -58,9 +63,22 @@ pub fn BchHomeTab(
     let candidate_addr = published_tip_addr
         .clone()
         .or_else(|| current_recv.clone());
+    let display_addr = published_on_nostr.clone().or_else(|| candidate_addr.clone());
+    let remote_conflict = published_on_nostr
+        .as_ref()
+        .zip(candidate_addr.as_ref())
+        .is_some_and(|(remote, local)| !remote.eq_ignore_ascii_case(local));
+    let is_synced_to_nostr = has_10133 && !remote_conflict;
+    let show_fresh_banner = just_activated && !has_10133 && action_msg.read().is_none();
 
     rsx! {
         div { class: "space-y-4",
+            if show_fresh_banner {
+                div { class: "rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-700 dark:text-emerald-300",
+                    "Bitcoin Cash wallet ready! Click \"Publish to Nostr Profile\" below so others can tip and pay you in BCH."
+                }
+            }
+
             if let Some(ref msg) = *action_msg.read() {
                 match msg {
                     Ok(ok) => rsx! {
@@ -76,28 +94,82 @@ pub fn BchHomeTab(
                 }
             }
 
-            // ── Profile BCH Tip Readiness Card ──
+            // ── Receive BCH Tips on Nostr (Spark-parity inline card) ──
             section { class: "rounded-2xl border border-border bg-card p-4 sm:p-5 space-y-3.5",
                 div { class: "flex flex-wrap items-center justify-between gap-2",
                     div { class: "flex items-center gap-2",
                         BchIcon { class: "w-4 h-4 text-emerald-500".to_string() }
                         h2 { class: "text-sm font-semibold text-foreground",
-                            "Profile BCH Tip Readiness"
+                            "Receive BCH Tips on Nostr"
                         }
                     }
                     button {
                         r#type: "button",
                         class: "text-xs font-medium text-emerald-600 dark:text-emerald-400 hover:underline cursor-pointer",
                         onclick: move |_| on_open_settings.call(()),
-                        "Tip & Interop Settings"
+                        "Manage in Settings"
                     }
                 }
 
                 p { class: "text-xs text-muted-foreground leading-relaxed",
-                    "Publish your Bitcoin Cash receiving address to Nostr so people can send you instant sub-cent BCH tips from nostr.blue and across the Nostr BCH ecosystem."
+                    "Publish your Bitcoin Cash receiving address via NIP-A3 (kind:10133) so anyone on Nostr can send you instant sub-cent BCH tips and payments."
                 }
 
-                // 3-layer status pills
+                if let Some(ref addr) = display_addr {
+                    div { class: "flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border/80 bg-muted/25 px-3 py-2.5",
+                        span { class: "text-xs sm:text-sm font-mono font-semibold text-foreground break-all",
+                            "{addr}"
+                        }
+                        div { class: "flex items-center gap-1.5 shrink-0",
+                            CopyButton {
+                                value: addr.clone(),
+                                label: Some("Copy".to_string()),
+                                icon: true,
+                            }
+                            button {
+                                r#type: "button",
+                                class: "inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-border bg-background hover:bg-accent text-xs font-medium text-foreground transition cursor-pointer",
+                                onclick: move |_| {
+                                    let next = !*show_qr.peek();
+                                    show_qr.set(next);
+                                },
+                                QrCodeIcon { class: "w-3.5 h-3.5".to_string() }
+                                if *show_qr.read() { "Hide QR" } else { "QR" }
+                            }
+                        }
+                    }
+
+                    if *show_qr.read() {
+                        div { class: "flex justify-center pt-1",
+                            div { class: "p-3 bg-white rounded-2xl border border-border shadow-xs",
+                                QrCodeSvg {
+                                    value: addr.clone(),
+                                    label: Some(format!("Bitcoin Cash address QR for {addr}")),
+                                    class: Some("w-44 h-44".to_string()),
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if remote_conflict
+                    && let (Some(ref remote), Some(ref local)) = (published_on_nostr.as_ref(), candidate_addr.as_ref())
+                {
+                    div { class: "rounded-xl border border-amber-500/35 bg-amber-500/10 p-3 space-y-1 text-xs",
+                        div { class: "flex items-center gap-1.5 font-semibold text-amber-800 dark:text-amber-200",
+                            AlertTriangleIcon { class: "w-3.5 h-3.5 shrink-0".to_string() }
+                            span { "A different BCH address is currently published on Nostr" }
+                        }
+                        p { class: "text-[11px] font-mono text-muted-foreground break-all",
+                            "Published: {remote}"
+                        }
+                        p { class: "text-[11px] font-mono text-foreground break-all",
+                            "This wallet: {local}"
+                        }
+                    }
+                }
+
+                // Live relay status pills
                 div { class: "flex flex-wrap items-center gap-2 text-[11px]",
                     span {
                         class: if has_10133 {
@@ -110,44 +182,51 @@ pub fn BchHomeTab(
                         }
                         "NIP-A3 (kind:10133)"
                     }
-                    span {
-                        class: if has_30078 {
-                            "inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 border border-emerald-500/25 font-medium"
-                        } else {
-                            "inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-muted text-muted-foreground border border-border font-medium"
-                        },
-                        if has_30078 {
-                            CheckCircleIcon { class: "w-3 h-3".to_string() }
+                    if prefs.legacy_interop_writes || has_30078 {
+                        span {
+                            class: if has_30078 {
+                                "inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 border border-emerald-500/25 font-medium"
+                            } else {
+                                "inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-muted text-muted-foreground border border-border font-medium"
+                            },
+                            if has_30078 {
+                                CheckCircleIcon { class: "w-3 h-3".to_string() }
+                            }
+                            "Legacy App Data (kind:30078)"
                         }
-                        "Legacy App Data (kind:30078)"
                     }
-                    span {
-                        class: if has_kind0 {
-                            "inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 border border-emerald-500/25 font-medium"
-                        } else {
-                            "inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-muted text-muted-foreground border border-border font-medium"
-                        },
-                        if has_kind0 {
-                            CheckCircleIcon { class: "w-3 h-3".to_string() }
-                        }
-                        "Profile Metadata (kind:0)"
-                    }
-                }
-
-                if let Some(ref addr) = published_on_nostr {
-                    div { class: "flex items-center justify-between gap-2 rounded-xl border border-border/80 bg-muted/25 px-3 py-2",
-                        span { class: "text-xs font-mono text-foreground truncate",
-                            "{addr}"
-                        }
-                        CopyButton {
-                            value: addr.clone(),
-                            label: Some("Copy".to_string()),
-                            icon: true,
+                    if prefs.legacy_interop_writes || has_kind0 {
+                        span {
+                            class: if has_kind0 {
+                                "inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 border border-emerald-500/25 font-medium"
+                            } else {
+                                "inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-muted text-muted-foreground border border-border font-medium"
+                            },
+                            if has_kind0 {
+                                CheckCircleIcon { class: "w-3 h-3".to_string() }
+                            }
+                            "Legacy Profile (kind:0)"
                         }
                     }
                 }
 
-                div { class: "flex flex-wrap items-center gap-2",
+                // Inline optional legacy BCH ecosystem compatibility toggle
+                label { class: "flex items-start gap-2 text-xs text-muted-foreground cursor-pointer",
+                    input {
+                        r#type: "checkbox",
+                        class: "mt-0.5 rounded border-border text-emerald-600 focus:ring-emerald-500",
+                        checked: prefs.legacy_interop_writes,
+                        onchange: move |evt| {
+                            let next = evt.checked();
+                            bch::update_bch_prefs(move |p| p.legacy_interop_writes = next);
+                        },
+                    }
+                    span {
+                        "Also publish legacy BCH Nostr compatibility (kind:30078 + safe kind:0 bch_address) for external BCH Nostr apps"
+                    }
+                }
+
+                div { class: "flex flex-wrap items-center gap-2 pt-0.5",
                     {
                         let addr_to_pub = candidate_addr.clone();
                         let sync_legacy = prefs.legacy_interop_writes;
@@ -164,10 +243,17 @@ pub fn BchHomeTab(
                                     action_msg.set(None);
                                     spawn(async move {
                                         match bch::publish_my_bch_address(&addr, Some(sync_legacy)).await {
-                                            Ok(published) => action_msg.set(Some(Ok(format!(
-                                                "Profile ready for BCH tips: {}",
-                                                truncate_mid(&published, 20, 10)
-                                            )))),
+                                            Ok(published) => {
+                                                let suffix = if sync_legacy {
+                                                    "NIP-A3 (kind:10133) + legacy BCH interop"
+                                                } else {
+                                                    "NIP-A3 (kind:10133)"
+                                                };
+                                                action_msg.set(Some(Ok(format!(
+                                                    "Published {} to Nostr profile ({suffix}).",
+                                                    truncate_mid(&published, 20, 10)
+                                                ))));
+                                            }
                                             Err(e) => action_msg.set(Some(Err(e))),
                                         }
                                         publishing.set(false);
@@ -175,10 +261,12 @@ pub fn BchHomeTab(
                                 },
                                 if *publishing.read() {
                                     "Publishing…"
-                                } else if published_on_nostr.is_some() {
-                                    "Re-Sync Published Tip Address"
+                                } else if remote_conflict {
+                                    "Replace Published BCH Address"
+                                } else if is_synced_to_nostr {
+                                    "Re-Sync Nostr Profile"
                                 } else {
-                                    "Make Profile Ready for BCH Tips"
+                                    "Publish to Nostr Profile"
                                 }
                             }
                         }
@@ -188,14 +276,23 @@ pub fn BchHomeTab(
                         rsx! {
                             button {
                                 r#type: "button",
-                                class: "inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-border bg-background hover:bg-accent text-foreground text-xs font-medium transition cursor-pointer",
+                                disabled: *checking_relays.read(),
+                                class: "inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-border bg-background hover:bg-accent text-foreground text-xs font-medium transition cursor-pointer disabled:opacity-50",
                                 onclick: move |_| {
                                     let pk = pk_check.clone();
+                                    checking_relays.set(true);
                                     spawn(async move {
                                         let _ = bch::fetch_recipient_bch_info(&pk, true).await;
+                                        checking_relays.set(false);
                                     });
                                 },
-                                RefreshIcon { class: "w-3.5 h-3.5".to_string() }
+                                RefreshIcon {
+                                    class: if *checking_relays.read() {
+                                        "w-3.5 h-3.5 animate-spin".to_string()
+                                    } else {
+                                        "w-3.5 h-3.5".to_string()
+                                    },
+                                }
                                 "Check Relay Status"
                             }
                         }

@@ -74,6 +74,7 @@ pub fn LightningInvoicePanel(
                         opt.rail_id.as_str(),
                         rail_ids::SPARK
                             | rail_ids::NWC
+                            | rail_ids::CLINK_DEBIT
                             | rail_ids::CASHU_LIGHTNING
                             | rail_ids::WEBLN
                     )

@@ -162,6 +162,18 @@ pub fn init() {
             });
         }
 
+        #[cfg(any(
+            feature = "cashu",
+            feature = "scruple",
+            feature = "bch",
+            feature = "spark"
+        ))]
+        nostrblue_shared_ui::register_clink_offer_renderer(|offer_bech32| {
+            rsx! {
+                components::clink::ClinkOfferCard { offer_bech32 }
+            }
+        });
+
         #[cfg(feature = "scruple")]
         nostrblue_shared_ui::register_scruplepay_checkout_modal_renderer(|props| {
             rsx! {

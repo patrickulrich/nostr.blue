@@ -27,7 +27,7 @@ use super::signals::{
 };
 use crate::stores::nostr_client::{self, FetchProfile, FetchTarget};
 use crate::stores::{auth_store, onboarding, relay};
-use crate::utils::nips::nipa3::{self, PayToTarget, KIND_PAYMENT_TARGETS};
+use crate::utils::nips::nipa3;
 use crate::utils::zeroize_string::ZeroizeString;
 
 const KEY_SPARK_API_KEY_OVERRIDE: &str = "spark_api_key_override";
@@ -930,32 +930,9 @@ pub async fn publish_lightning_address_to_nostr(address: &str) -> Result<String,
     metadata.lud16 = Some(clean.clone());
     nostr_client::publish_metadata(metadata).await?;
 
-    // 2. Canonical NIP-A3 `kind:10133` read-modify-write (preserves all other payment targets).
-    let filter_10133 = Filter::new()
-        .author(my_pk)
-        .kind(Kind::Custom(KIND_PAYMENT_TARGETS))
-        .limit(1);
-    let existing_10133 = nostr_client::fetch(
-        FetchTarget::Auto(vec![filter_10133]),
-        FetchProfile::Discovery,
-    )
-    .await
-    .ok()
-    .and_then(|evs| evs.into_iter().max_by_key(|e| e.created_at));
-
-    let mut targets: Vec<PayToTarget> = existing_10133
-        .as_ref()
-        .map(nipa3::parse_payto_targets)
-        .unwrap_or_default();
-    targets.retain(|t| t.payto_type != "lightning");
-    targets.push(PayToTarget {
-        payto_type: "lightning".to_string(),
-        address: clean.clone(),
-    });
-    if let Err(e) = nipa3::publish_payment_targets(targets.clone()).await {
+    // 2. Canonical NIP-A3 `kind:10133` safe read-modify-write + indexer broadcast.
+    if let Err(e) = nipa3::upsert_payment_target("lightning", &clean).await {
         log::warn!("NIP-A3 kind:10133 lightning publish warning (kind:0 lud16 succeeded): {e}");
-    } else {
-        crate::stores::payto_targets_cache::store_targets(pk_hex, targets).await;
     }
 
     update_spark_prefs(|p| p.last_published_lud16 = Some(clean.clone()));

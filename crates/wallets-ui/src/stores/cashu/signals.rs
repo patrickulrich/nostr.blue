@@ -234,6 +234,12 @@ where
             available,
             pending,
         };
+    if matches!(
+        *WALLET_STATUS.peek(),
+        WalletStatus::Ready | WalletStatus::Recovering
+    ) {
+        nostrblue_core::stores::wallet_balance_cache::update_cashu_sats(available);
+    }
     Ok(available)
 }
 /// Crash-safe token replacement: add new tokens BEFORE deleting old ones
@@ -271,6 +277,12 @@ pub fn update_wallet_balances() {
             available,
             pending,
         };
+    if matches!(
+        *WALLET_STATUS.peek(),
+        WalletStatus::Ready | WalletStatus::Recovering
+    ) {
+        nostrblue_core::stores::wallet_balance_cache::update_cashu_sats(available);
+    }
 }
 /// Load in-flight melt requests from IndexedDB (call on startup)
 ///

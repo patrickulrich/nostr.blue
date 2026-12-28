@@ -331,7 +331,12 @@ pub fn AttestationViewer(naddr: String) -> Element {
                                                 {
                                                     rsx! {
                                                         Link {
-                                                            to: Route::CashuWallet {},
+                                                            to: Route::WalletHub {
+                                                                asset: Some("btc".to_string()),
+                                                                wallet: Some("cashu".to_string()),
+                                                                tab: None,
+                                                                uri: None,
+                                                            },
                                                             class: "px-2.5 py-1 rounded-md bg-primary text-primary-foreground hover:bg-primary/90 transition",
                                                             "Open Cashu Wallet"
                                                         }

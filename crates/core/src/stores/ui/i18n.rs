@@ -365,6 +365,7 @@ fn build_english_strings() -> HashMap<&'static str, &'static str> {
     m.insert("nav.web_bookmarks", "Web Bookmarks");
     m.insert("nav.podcasts", "Podcasts");
     m.insert("nav.radio", "Radio");
+    m.insert("nav.wallet_hub", "Wallet");
     m.insert("nav.cashu", "Cashu");
     m.insert("nav.scruple_wallet", "Scruple Wallet");
     m.insert("nav.bch_wallet", "Bitcoin Cash");

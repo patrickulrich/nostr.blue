@@ -55,7 +55,7 @@ pub fn CartSummary(props: CartSummaryProps) -> Element {
                         }
                     }
                     span { class: "text-teal-500 font-medium",
-                        "℈ {format_scruple_auto(props.total_grains)}"
+                        "{format_scruple_auto(props.total_grains)}"
                     }
                 }
             }
@@ -87,7 +87,7 @@ pub fn CartSummary(props: CartSummaryProps) -> Element {
                         div { class: "text-amber-500", "⚡{grand_total_formatted} sats" }
                     }
                     if show_scruple {
-                        div { class: "text-teal-500", "℈ {format_scruple_auto(props.total_grains)}" }
+                        div { class: "text-teal-500", "{format_scruple_auto(props.total_grains)}" }
                     }
                     if show_bch {
                         div { class: "text-emerald-600 dark:text-emerald-400", "{format_bch_auto(props.total_bch_sats)}" }

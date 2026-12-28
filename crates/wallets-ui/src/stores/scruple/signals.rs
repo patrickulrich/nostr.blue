@@ -84,6 +84,9 @@ pub struct ScruplePrefsData {
     pub display_unit: ScrupleDisplayUnit,
     /// Digest of the last published `kind:10022` configuration to avoid redundant republishes.
     pub last_published_tip_config_sig: Option<String>,
+    /// Last Scruple L1 address (`xsl1p…`) published via NIP-A3 (`kind:10133`).
+    #[serde(default)]
+    pub last_published_l1_payto_address: Option<String>,
     /// Monotonic cross-device HD note counter high-water marks keyed by `"{fed_id_hex}:{tree_id}"`.
     #[serde(default)]
     pub ecash_counter_hwm: BTreeMap<String, u32>,
@@ -114,6 +117,7 @@ impl Default for ScruplePrefsData {
             default_mint_dismissed: false,
             display_unit: ScrupleDisplayUnit::Xsl,
             last_published_tip_config_sig: None,
+            last_published_l1_payto_address: None,
             ecash_counter_hwm: BTreeMap::new(),
             mint_claim_counter_hwm: BTreeMap::new(),
             l1_next_receive_hwm: 0,
@@ -513,4 +517,26 @@ pub fn peek_tip_config(pubkey_hex: &str) -> Option<ScrupleTipConfig> {
 pub fn cache_tip_config(config: ScrupleTipConfig) {
     let key = config.nostr_pubkey.trim().to_ascii_lowercase();
     SCRUPLE_TIP_CONFIG_CACHE.resolve().insert_entry(key, config);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scruple_prefs_deserializes_without_new_l1_payto_field() {
+        let legacy_json = r#"{
+            "auto_load": true,
+            "tips_enabled": true,
+            "tips_auto_claim": false,
+            "display_unit": "grains"
+        }"#;
+        let parsed: ScruplePrefsData =
+            serde_json::from_str(legacy_json).expect("legacy ScruplePrefsData deserializes");
+        assert!(parsed.auto_load);
+        assert!(parsed.tips_enabled);
+        assert!(!parsed.tips_auto_claim);
+        assert_eq!(parsed.display_unit, ScrupleDisplayUnit::Grains);
+        assert!(parsed.last_published_l1_payto_address.is_none());
+    }
 }

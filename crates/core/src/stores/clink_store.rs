@@ -1,0 +1,1046 @@
+//! CLINK (*Common Lightning Interface for Nostr Keys*) client store & RPC engine.
+//!
+//! Supports:
+//! - **CLINK Offers (`noffer1…`, kind `21001`)**: request a BOLT11 invoice over
+//!   ephemeral NIP-44 encrypted RPC (follows `code: 3` moved-offer redirects
+//!   at most once, validates invoice signature/network/expiry/amount via
+//!   [`validate_offer_invoice`]).
+//! - **CLINK Debits (`ndebit1…`, kind `21002`)**: persisted per-pubkey spend-only
+//!   debit connections (`CLINK_DEBITS`), one-shot `k1` replay protection,
+//!   budget authorization requests (`day` / `week` / `month`), and `Ambiguous`-safe
+//!   invoice payment (`pay_invoice_via_clink_debit`).
+//! - **Profile discovery**: kind-0 `clink_offer` (JSON or tag) + NIP-05
+//!   `.well-known/nostr.json` fallback cached in [`NIP05_CLINK_OFFER_CACHE`].
+//!
+//! Strictly gated to FOSS builds (`cashu | scruple | bch | spark`) — compiled
+//! out completely on `playstore`.
+
+use std::time::Duration;
+
+use dioxus::prelude::*;
+use dioxus_stores::{GlobalStore, Store};
+use nostr::event::{Event, EventBuilder, FinalizeEvent, FinalizeUnsignedEvent, Kind, Tag};
+use nostr::filter::Filter;
+use nostr::key::{Keys, PublicKey};
+use nostr::nips::nip44::{self, Version as Nip44Version};
+use nostr::types::Timestamp;
+use nostrblue_protocol::clink::{
+    offer_error_code, ClinkPointerParser, DebitFrequency, DebitRequest, DebitResponse, NDebit,
+    NOffer, OfferPriceType, OfferRequest, OfferResponse, SatRange, CLINK_KIND_DEBIT,
+    CLINK_KIND_OFFER, CLINK_VERSION_CURRENT, CLINK_VERSION_TAG,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::stores::entity_store::{EntityMap, EntityStoreExt, GlobalEntityStore};
+use crate::stores::nostr_client::ephemeral::{ephemeral_request_response, EphemeralRpcError};
+use crate::stores::{auth_store, nostr_client, profiles, signer};
+use crate::utils::bolt11::{validate_invoice, InvoiceExpectation};
+
+const STORAGE_DEBITS_PREFIX: &str = "clink_debits_v1/";
+const STORAGE_OFFER_PAYEES_PREFIX: &str = "clink_offer_payees_v1/";
+const MAX_CONSUMED_K1S: usize = 256;
+const MAX_OFFER_PAYEES: usize = 128;
+const MAX_NIP05_RESPONSE_BYTES: usize = 256 * 1024;
+const OFFER_RPC_TIMEOUT: Duration = Duration::from_secs(20);
+const DEBIT_PAY_RPC_TIMEOUT: Duration = Duration::from_secs(60);
+const DEBIT_BUDGET_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// One saved CLINK Debit (`ndebit1…`) connection for the active account.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClinkDebitEntry {
+    pub id: String,
+    pub alias: String,
+    pub pointer_bech32: String,
+    pub service_pubkey: String,
+    pub relays: Vec<String>,
+    pub pointer_id: Option<String>,
+    pub created_at: u64,
+}
+
+impl ClinkDebitEntry {
+    /// Decode the stored `ndebit1…` pointer back into an [`NDebit`].
+    pub fn parse_pointer(&self) -> Result<NDebit, String> {
+        ClinkPointerParser::parse_debit(&self.pointer_bech32)
+            .ok_or_else(|| "Invalid saved CLINK Debit pointer".to_string())
+    }
+}
+
+/// Persisted reactive store for CLINK Debit connections (`ndebit1…`).
+///
+/// Every field is strictly `pub` for Dioxus 0.8 `#[derive(Store)]` compliance.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Store)]
+pub struct ClinkDebitsStore {
+    pub entries: Vec<ClinkDebitEntry>,
+    pub active_id: Option<String>,
+    pub loaded_pubkey: Option<String>,
+    pub consumed_k1s: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct PersistedClinkDebits {
+    entries: Vec<ClinkDebitEntry>,
+    active_id: Option<String>,
+    #[serde(default)]
+    consumed_k1s: Vec<String>,
+}
+
+/// Correlation record mapping a Lightning payment hash from a CLINK Offer
+/// invoice to the recipient's Nostr pubkey for activity & receipt display.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClinkOfferPayeeRecord {
+    pub payment_hash: String,
+    pub recipient_pubkey: String,
+    pub offer_bech32: String,
+    pub recorded_at: u64,
+}
+
+/// Global store of connected CLINK Debit wallets for the current account.
+pub static CLINK_DEBITS: GlobalStore<ClinkDebitsStore> = Global::new(ClinkDebitsStore::default);
+
+/// Bounded O(1) reactive cache of NIP-05 `clink_offer` lookups keyed by
+/// `"{pubkey_lower}:{nip05_lower}"`.
+pub static NIP05_CLINK_OFFER_CACHE: GlobalEntityStore<String, Option<String>> =
+    Global::new(|| EntityMap::new(256));
+
+fn current_pubkey_lower() -> Option<String> {
+    auth_store::get_pubkey()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+}
+
+fn debits_storage_key(pk_lower: &str) -> String {
+    format!("{STORAGE_DEBITS_PREFIX}{pk_lower}")
+}
+
+fn payees_storage_key(pk_lower: &str) -> String {
+    format!("{STORAGE_OFFER_PAYEES_PREFIX}{pk_lower}")
+}
+
+fn persist_store(pk_lower: &str, state: &ClinkDebitsStore) {
+    let persisted = PersistedClinkDebits {
+        entries: state.entries.clone(),
+        active_id: state.active_id.clone(),
+        consumed_k1s: state.consumed_k1s.clone(),
+    };
+    let _ = crate::platform::storage::set(&debits_storage_key(pk_lower), &persisted);
+}
+
+/// Hydrate [`CLINK_DEBITS`] from per-pubkey storage for the current account.
+pub fn load_for_current_account() {
+    if dioxus::core::Runtime::try_current().is_none() {
+        return;
+    }
+    let Some(pk_lower) = current_pubkey_lower() else {
+        return;
+    };
+    let mut store = CLINK_DEBITS.resolve();
+    if store.loaded_pubkey().peek().as_deref() == Some(pk_lower.as_str()) {
+        return;
+    }
+    let persisted: PersistedClinkDebits =
+        crate::platform::storage::get(&debits_storage_key(&pk_lower)).unwrap_or_default();
+    store.set(ClinkDebitsStore {
+        entries: persisted.entries,
+        active_id: persisted.active_id,
+        loaded_pubkey: Some(pk_lower),
+        consumed_k1s: persisted.consumed_k1s,
+    });
+}
+
+/// Pure-memory logout reset called by `src/stores/account_reset.rs`.
+/// Performs zero storage or network I/O.
+pub fn reset_clink_memory() {
+    if dioxus::core::Runtime::try_current().is_some() {
+        CLINK_DEBITS.resolve().set(ClinkDebitsStore::default());
+        NIP05_CLINK_OFFER_CACHE.resolve().clear_entries();
+    }
+}
+
+/// Trim [`NIP05_CLINK_OFFER_CACHE`] to at most `max_entries` under memory pressure.
+pub fn trim_nip05_offer_cache(max_entries: usize) {
+    if dioxus::core::Runtime::try_current().is_some() {
+        let _ = NIP05_CLINK_OFFER_CACHE.resolve().trim_lru(max_entries);
+    }
+}
+
+/// Whether the active account has a connected CLINK Debit wallet.
+pub fn has_active_debit() -> bool {
+    active_debit_entry().is_some()
+}
+
+/// Untracked snapshot of the currently active [`ClinkDebitEntry`].
+pub fn active_debit_entry() -> Option<ClinkDebitEntry> {
+    dioxus::core::Runtime::try_current()?;
+    load_for_current_account();
+    let state = CLINK_DEBITS.resolve().peek().clone();
+    if let Some(ref id) = state.active_id
+        && let Some(found) = state.entries.iter().find(|e| &e.id == id)
+    {
+        return Some(found.clone());
+    }
+    state.entries.first().cloned()
+}
+
+/// Reactive snapshot of the currently active [`ClinkDebitEntry`] for UI components.
+pub fn active_debit_entry_tracked() -> Option<ClinkDebitEntry> {
+    load_for_current_account();
+    let store = CLINK_DEBITS.resolve();
+    let active_id = store.active_id().read().clone();
+    let entries = store.entries().read().clone();
+    if let Some(ref id) = active_id
+        && let Some(found) = entries.iter().find(|e| &e.id == id)
+    {
+        return Some(found.clone());
+    }
+    entries.first().cloned()
+}
+
+/// Add and persist a new CLINK Debit (`ndebit1…`) connection.
+pub fn add_debit_connection(
+    raw_pointer: &str,
+    alias: Option<&str>,
+) -> Result<ClinkDebitEntry, String> {
+    let parsed = ClinkPointerParser::parse_debit(raw_pointer)
+        .ok_or_else(|| "Invalid CLINK Debit pointer (expected ndebit1…)".to_string())?;
+    let pk_lower = current_pubkey_lower().ok_or("Sign in before adding a CLINK Debit wallet")?;
+    load_for_current_account();
+
+    let canonical_bech32 = parsed.encode()?;
+    let mut store = CLINK_DEBITS.resolve();
+    let mut state = store.peek().clone();
+
+    if let Some(existing) = state
+        .entries
+        .iter()
+        .find(|e| e.pointer_bech32 == canonical_bech32)
+        .cloned()
+    {
+        state.active_id = Some(existing.id.clone());
+        state.loaded_pubkey = Some(pk_lower.clone());
+        store.set(state.clone());
+        persist_store(&pk_lower, &state);
+        return Ok(existing);
+    }
+
+    let now = crate::platform::timestamp::now_secs();
+    let short_pk = parsed.pubkey.get(..8).unwrap_or(&parsed.pubkey);
+    let clean_alias = alias
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("CLINK Debit ({short_pk}…)"));
+    let id = format!(
+        "clink_{}_{}",
+        short_pk,
+        parsed
+            .pointer
+            .as_deref()
+            .map(|p| p.chars().take(8).collect::<String>())
+            .unwrap_or_else(|| now.to_string())
+    );
+    let entry = ClinkDebitEntry {
+        id: id.clone(),
+        alias: clean_alias,
+        pointer_bech32: canonical_bech32,
+        service_pubkey: parsed.pubkey,
+        relays: parsed.relays,
+        pointer_id: parsed.pointer,
+        created_at: now,
+    };
+    state.entries.push(entry.clone());
+    state.active_id = Some(id);
+    state.loaded_pubkey = Some(pk_lower.clone());
+    store.set(state.clone());
+    persist_store(&pk_lower, &state);
+    Ok(entry)
+}
+
+/// Remove a saved CLINK Debit connection by ID.
+pub fn remove_debit_connection(id: &str) {
+    let Some(pk_lower) = current_pubkey_lower() else {
+        return;
+    };
+    load_for_current_account();
+    let mut store = CLINK_DEBITS.resolve();
+    let mut state = store.peek().clone();
+    state.entries.retain(|e| e.id != id);
+    if state.active_id.as_deref() == Some(id) {
+        state.active_id = state.entries.first().map(|e| e.id.clone());
+    }
+    state.loaded_pubkey = Some(pk_lower.clone());
+    store.set(state.clone());
+    persist_store(&pk_lower, &state);
+}
+
+/// Rename a saved CLINK Debit connection by ID.
+pub fn rename_debit_connection(id: &str, new_alias: &str) {
+    let trimmed = new_alias.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let Some(pk_lower) = current_pubkey_lower() else {
+        return;
+    };
+    load_for_current_account();
+    let mut store = CLINK_DEBITS.resolve();
+    let mut state = store.peek().clone();
+    if let Some(entry) = state.entries.iter_mut().find(|e| e.id == id) {
+        entry.alias = trimmed.to_string();
+        state.loaded_pubkey = Some(pk_lower.clone());
+        store.set(state.clone());
+        persist_store(&pk_lower, &state);
+    }
+}
+
+/// Switch the active CLINK Debit connection used by the payment coordinator and `/wallet`.
+pub fn set_active_debit_id(id: &str) {
+    let Some(pk_lower) = current_pubkey_lower() else {
+        return;
+    };
+    load_for_current_account();
+    let mut store = CLINK_DEBITS.resolve();
+    let mut state = store.peek().clone();
+    if state.entries.iter().any(|e| e.id == id) {
+        state.active_id = Some(id.to_string());
+        state.loaded_pubkey = Some(pk_lower.clone());
+        store.set(state.clone());
+        persist_store(&pk_lower, &state);
+    }
+}
+
+fn is_k1_consumed(k1: &str) -> bool {
+    if dioxus::core::Runtime::try_current().is_none() {
+        return false;
+    }
+    load_for_current_account();
+    CLINK_DEBITS
+        .resolve()
+        .consumed_k1s()
+        .peek()
+        .iter()
+        .any(|seen| seen == k1)
+}
+
+fn mark_k1_consumed(k1: &str) {
+    if dioxus::core::Runtime::try_current().is_none() {
+        return;
+    }
+    let Some(pk_lower) = current_pubkey_lower() else {
+        return;
+    };
+    load_for_current_account();
+    let mut store = CLINK_DEBITS.resolve();
+    let mut state = store.peek().clone();
+    if !state.consumed_k1s.iter().any(|seen| seen == k1) {
+        state.consumed_k1s.push(k1.to_string());
+        if state.consumed_k1s.len() > MAX_CONSUMED_K1S {
+            let excess = state.consumed_k1s.len() - MAX_CONSUMED_K1S;
+            state.consumed_k1s.drain(0..excess);
+        }
+        state.loaded_pubkey = Some(pk_lower.clone());
+        store.set(state.clone());
+        persist_store(&pk_lower, &state);
+    }
+}
+
+/// Record a `payment_hash -> recipient_pubkey` correlation for a CLINK Offer
+/// invoice so unified activity and receipts can display the payee's Nostr profile.
+pub fn record_clink_offer_payee(payment_hash: &str, recipient_pubkey: &str, offer_bech32: &str) {
+    let Some(pk_lower) = current_pubkey_lower() else {
+        return;
+    };
+    let hash_clean = payment_hash.trim().to_ascii_lowercase();
+    if hash_clean.is_empty() || recipient_pubkey.trim().is_empty() {
+        return;
+    }
+    let key = payees_storage_key(&pk_lower);
+    let mut records: Vec<ClinkOfferPayeeRecord> =
+        crate::platform::storage::get(&key).unwrap_or_default();
+    records.retain(|r| r.payment_hash != hash_clean);
+    records.push(ClinkOfferPayeeRecord {
+        payment_hash: hash_clean,
+        recipient_pubkey: recipient_pubkey.trim().to_string(),
+        offer_bech32: offer_bech32.trim().to_string(),
+        recorded_at: crate::platform::timestamp::now_secs(),
+    });
+    if records.len() > MAX_OFFER_PAYEES {
+        let excess = records.len() - MAX_OFFER_PAYEES;
+        records.drain(0..excess);
+    }
+    let _ = crate::platform::storage::set(&key, &records);
+}
+
+/// Look up a recorded CLINK Offer payee by Lightning payment hash.
+pub fn lookup_clink_offer_payee(payment_hash: &str) -> Option<ClinkOfferPayeeRecord> {
+    let pk_lower = current_pubkey_lower()?;
+    let hash_clean = payment_hash.trim().to_ascii_lowercase();
+    if hash_clean.is_empty() {
+        return None;
+    }
+    let records: Vec<ClinkOfferPayeeRecord> =
+        crate::platform::storage::get(&payees_storage_key(&pk_lower)).unwrap_or_default();
+    records.into_iter().find(|r| r.payment_hash == hash_clean)
+}
+
+// ---------------------------------------------------------------------------
+// Offer invoice validation (pure, unit-tested)
+// ---------------------------------------------------------------------------
+
+/// Result of checking a CLINK Offer's returned BOLT11 invoice against the
+/// offer's price policy and the amount the user requested.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OfferInvoiceCheck {
+    /// Invoice amount matches the offer's fixed price or the user's requested sats.
+    Matches { sats: u64 },
+    /// Invoice is cryptographically valid and whole-sat, but its final amount
+    /// came from a dynamic (`Variable`) or unpriced offer and requires explicit
+    /// user approval in the pre-send review step before paying.
+    NeedsApproval { sats: u64 },
+    /// Invoice failed signature, network, expiry, whole-sat, or amount checks.
+    Rejected(String),
+}
+
+/// Validate a BOLT11 invoice returned by a CLINK Offer service.
+///
+/// Always checks:
+/// 1. Valid BOLT11 recovery signature, mainnet Bitcoin, and non-expired (60s margin).
+/// 2. Explicit positive whole-satoshi amount (`msats > 0 && msats % 1000 == 0`).
+/// 3. Consistency with [`NOffer::price_type`] and `requested_sats`.
+pub fn validate_offer_invoice(
+    bolt11: &str,
+    offer: &NOffer,
+    requested_sats: Option<u64>,
+) -> OfferInvoiceCheck {
+    let parsed = match validate_invoice(bolt11, InvoiceExpectation::default()) {
+        Ok(inv) => inv,
+        Err(reason) => return OfferInvoiceCheck::Rejected(reason),
+    };
+    let Some(msats) = parsed.amount_milli_satoshis() else {
+        return OfferInvoiceCheck::Rejected(
+            "CLINK offer returned an amountless Lightning invoice".to_string(),
+        );
+    };
+    if msats == 0 || msats % 1000 != 0 {
+        return OfferInvoiceCheck::Rejected(
+            "CLINK offer invoice must specify a positive whole-satoshi amount".to_string(),
+        );
+    }
+    let sats = msats / 1000;
+    match offer.price_type {
+        OfferPriceType::Fixed => match offer.price_sats {
+            Some(expected) if expected == sats => OfferInvoiceCheck::Matches { sats },
+            Some(expected) => OfferInvoiceCheck::Rejected(format!(
+                "Invoice amount ({sats} sats) does not match fixed offer price ({expected} sats)"
+            )),
+            None => OfferInvoiceCheck::NeedsApproval { sats },
+        },
+        OfferPriceType::Spontaneous => match requested_sats {
+            Some(expected) if expected == sats => OfferInvoiceCheck::Matches { sats },
+            Some(expected) => OfferInvoiceCheck::Rejected(format!(
+                "Invoice amount ({sats} sats) does not match requested amount ({expected} sats)"
+            )),
+            None => OfferInvoiceCheck::NeedsApproval { sats },
+        },
+        OfferPriceType::Variable => match requested_sats {
+            Some(expected) if expected == sats => OfferInvoiceCheck::Matches { sats },
+            _ => OfferInvoiceCheck::NeedsApproval { sats },
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CLINK Offer RPC (`kind:21001`)
+// ---------------------------------------------------------------------------
+
+/// Outcome of requesting a Lightning invoice from a CLINK Offer (`noffer1…`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OfferRequestOutcome {
+    Invoice {
+        bolt11: String,
+        active_offer: NOffer,
+        amount_check: OfferInvoiceCheck,
+    },
+    InvalidAmount {
+        message: String,
+        range: Option<SatRange>,
+    },
+    Error(String),
+}
+
+async fn resolve_target_relays(pointer_relays: &[String]) -> Vec<String> {
+    if !pointer_relays.is_empty() {
+        return pointer_relays.to_vec();
+    }
+    let Some(client) = nostr_client::get_client() else {
+        return Vec::new();
+    };
+    nostr_client::connected_read_relay_urls(&client, "clink_rpc")
+        .await
+        .into_iter()
+        .map(|u| u.to_string())
+        .collect()
+}
+
+fn event_matches_reply(
+    ev: &Event,
+    expected_kind: u16,
+    expected_author: &PublicKey,
+    expected_recipient: &PublicKey,
+    expected_req_id: &nostr::event::EventId,
+) -> bool {
+    if ev.kind != Kind::Custom(expected_kind) || &ev.pubkey != expected_author {
+        return false;
+    }
+    let expected_p = expected_recipient.to_hex();
+    let expected_e = expected_req_id.to_hex();
+    let has_p = ev.tags.iter().any(|t| {
+        let s = t.as_slice();
+        s.first().map(String::as_str) == Some("p")
+            && s.get(1).is_some_and(|v| v.eq_ignore_ascii_case(&expected_p))
+    });
+    let has_e = ev.tags.iter().any(|t| {
+        let s = t.as_slice();
+        s.first().map(String::as_str) == Some("e")
+            && s.get(1).is_some_and(|v| v.eq_ignore_ascii_case(&expected_e))
+    });
+    has_p && has_e && ev.verify().is_ok()
+}
+
+/// Request a BOLT11 Lightning invoice from a CLINK Offer (`noffer1…`).
+///
+/// Uses a throwaway ephemeral Nostr keypair for privacy (no user signer prompt)
+/// and follows `code: 3` (`EXPIRED_OR_MOVED`) `latest` redirects at most once.
+pub async fn request_offer_invoice(
+    offer: &NOffer,
+    amount_sats: Option<u64>,
+    description: Option<&str>,
+) -> OfferRequestOutcome {
+    let mut current_offer = offer.clone();
+
+    for attempt in 0..2u8 {
+        let service_pk = match PublicKey::from_hex(&current_offer.pubkey) {
+            Ok(pk) => pk,
+            Err(e) => {
+                return OfferRequestOutcome::Error(format!(
+                    "Invalid CLINK offer service pubkey: {e}"
+                ));
+            }
+        };
+        let relays = resolve_target_relays(&current_offer.relays).await;
+        if relays.is_empty() {
+            return OfferRequestOutcome::Error(
+                "No relays available to contact this CLINK offer service.".to_string(),
+            );
+        }
+
+        let payload = OfferRequest::for_offer(&current_offer, amount_sats, description);
+        let json = match serde_json::to_string(&payload) {
+            Ok(j) => j,
+            Err(e) => {
+                return OfferRequestOutcome::Error(format!(
+                    "Failed to serialize CLINK offer request: {e}"
+                ));
+            }
+        };
+
+        let ephemeral = Keys::generate();
+        let encrypted = match nip44::encrypt(
+            ephemeral.secret_key(),
+            &service_pk,
+            &json,
+            Nip44Version::V2,
+        ) {
+            Ok(ct) => ct,
+            Err(e) => {
+                return OfferRequestOutcome::Error(format!(
+                    "Failed to encrypt CLINK offer request: {e}"
+                ));
+            }
+        };
+
+        let req_event = match EventBuilder::new(Kind::Custom(CLINK_KIND_OFFER), encrypted)
+            .tag(Tag::public_key(service_pk))
+            .custom_created_at(Timestamp::from(crate::platform::timestamp::now_secs()))
+            .finalize(&ephemeral)
+        {
+            Ok(ev) => ev,
+            Err(e) => {
+                return OfferRequestOutcome::Error(format!(
+                    "Failed to sign CLINK offer request: {e}"
+                ));
+            }
+        };
+
+        let response_filter = Filter::new()
+            .kind(Kind::Custom(CLINK_KIND_OFFER))
+            .author(service_pk)
+            .pubkey(ephemeral.public_key())
+            .event(req_event.id);
+
+        let eph_for_cb = ephemeral.clone();
+        let req_id = req_event.id;
+        let rpc_res = ephemeral_request_response(
+            &relays,
+            &req_event,
+            response_filter,
+            OFFER_RPC_TIMEOUT,
+            "clink_offer_request",
+            move |ev| {
+                let eph = eph_for_cb.clone();
+                async move {
+                    if !event_matches_reply(
+                        &ev,
+                        CLINK_KIND_OFFER,
+                        &service_pk,
+                        &eph.public_key(),
+                        &req_id,
+                    ) {
+                        return None;
+                    }
+                    let plaintext =
+                        nip44::decrypt(eph.secret_key(), &service_pk, &ev.content).ok()?;
+                    let resp = serde_json::from_str::<OfferResponse>(&plaintext).ok()?;
+                    if resp.is_success() || resp.error.is_some() || resp.code.is_some() {
+                        Some(resp)
+                    } else {
+                        None
+                    }
+                }
+            },
+        )
+        .await;
+
+        let resp = match rpc_res {
+            Ok(r) => r,
+            Err(err) => return OfferRequestOutcome::Error(err.to_string()),
+        };
+
+        if let Some(bolt11) = resp.bolt11.filter(|s| !s.trim().is_empty()) {
+            let amount_check = validate_offer_invoice(&bolt11, &current_offer, amount_sats);
+            return OfferRequestOutcome::Invoice {
+                bolt11,
+                active_offer: current_offer,
+                amount_check,
+            };
+        }
+
+        if resp.code == Some(offer_error_code::EXPIRED_OR_MOVED)
+            && attempt == 0
+            && let Some(next_bech32) = resp.latest.as_deref()
+        {
+            match ClinkPointerParser::parse_offer(next_bech32) {
+                Some(next_offer) => {
+                    current_offer = next_offer;
+                    continue;
+                }
+                None => {
+                    return OfferRequestOutcome::Error(
+                        "CLINK offer moved to an invalid pointer".to_string(),
+                    );
+                }
+            }
+        }
+
+        if resp.code == Some(offer_error_code::INVALID_AMOUNT) {
+            let message = resp
+                .error
+                .unwrap_or_else(|| "Amount outside allowed range".to_string());
+            return OfferRequestOutcome::InvalidAmount {
+                message,
+                range: resp.range,
+            };
+        }
+
+        let msg = match (resp.error, resp.code) {
+            (Some(m), Some(c)) => format!("{m} (code {c})"),
+            (Some(m), None) => m,
+            (None, Some(c)) => format!("CLINK offer error (code {c})"),
+            (None, None) => "CLINK offer service returned an error".to_string(),
+        };
+        return OfferRequestOutcome::Error(msg);
+    }
+
+    OfferRequestOutcome::Error("CLINK offer redirected more than once".to_string())
+}
+
+// ---------------------------------------------------------------------------
+// CLINK Debit RPC (`kind:21002`)
+// ---------------------------------------------------------------------------
+
+/// Outcome of paying a Lightning invoice via a connected CLINK Debit (`ndebit1…`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClinkDebitPayOutcome {
+    Paid { preimage: Option<String> },
+    Failed { before_publish: bool, reason: String },
+    Ambiguous(String),
+}
+
+async fn execute_debit_rpc(
+    debit: &NDebit,
+    request: &DebitRequest,
+    timeout: Duration,
+    context: &str,
+) -> Result<DebitResponse, EphemeralRpcError> {
+    if !*nostr_client::HAS_SIGNER.peek() {
+        return Err(EphemeralRpcError::PublishFailed(
+            "Sign in with a Nostr signer to use CLINK Debits.".to_string(),
+        ));
+    }
+    let Some(active_signer) = signer::get_signer() else {
+        return Err(EphemeralRpcError::PublishFailed(
+            "No active Nostr signer available.".to_string(),
+        ));
+    };
+    let blue_signer = active_signer.as_nostr_signer();
+    let user_pk = blue_signer
+        .get_public_key()
+        .await
+        .map_err(|e| EphemeralRpcError::PublishFailed(format!("Signer pubkey error: {e}")))?;
+
+    let service_pk = PublicKey::from_hex(&debit.pubkey)
+        .map_err(|e| EphemeralRpcError::PublishFailed(format!("Invalid debit pubkey: {e}")))?;
+    let relays = resolve_target_relays(&debit.relays).await;
+    if relays.is_empty() {
+        return Err(EphemeralRpcError::NoRelays);
+    }
+
+    let json = serde_json::to_string(request)
+        .map_err(|e| EphemeralRpcError::PublishFailed(format!("Serialize debit request: {e}")))?;
+    let encrypted = blue_signer
+        .nip44_encrypt(&service_pk, &json)
+        .await
+        .map_err(|e| EphemeralRpcError::PublishFailed(format!("NIP-44 encrypt failed: {e}")))?;
+
+    let unsigned = EventBuilder::new(Kind::Custom(CLINK_KIND_DEBIT), encrypted)
+        .tag(Tag::public_key(service_pk))
+        .tag(Tag::custom(
+            CLINK_VERSION_TAG,
+            vec![CLINK_VERSION_CURRENT.to_string()],
+        ))
+        .custom_created_at(Timestamp::from(crate::platform::timestamp::now_secs()))
+        .finalize_unsigned(user_pk);
+    let req_event = blue_signer
+        .sign_event(unsigned)
+        .await
+        .map_err(|e| EphemeralRpcError::PublishFailed(format!("Sign debit event failed: {e}")))?;
+
+    let response_filter = Filter::new()
+        .kind(Kind::Custom(CLINK_KIND_DEBIT))
+        .author(service_pk)
+        .pubkey(user_pk)
+        .event(req_event.id);
+
+    let req_id = req_event.id;
+    let signer_for_cb = blue_signer.clone();
+    ephemeral_request_response(
+        &relays,
+        &req_event,
+        response_filter,
+        timeout,
+        context,
+        move |ev| {
+            let s = signer_for_cb.clone();
+            async move {
+                if !event_matches_reply(&ev, CLINK_KIND_DEBIT, &service_pk, &user_pk, &req_id) {
+                    return None;
+                }
+                let plaintext = s.nip44_decrypt(&service_pk, &ev.content).await.ok()?;
+                serde_json::from_str::<DebitResponse>(&plaintext).ok()
+            }
+        },
+    )
+    .await
+}
+
+/// Pay a BOLT11 Lightning invoice through a CLINK Debit (`ndebit1…`) connection.
+///
+/// Enforces single-use `k1` pointer replay protection (marking `k1` consumed
+/// before broadcast) and maps post-publish timeouts strictly to
+/// [`ClinkDebitPayOutcome::Ambiguous`] so callers never double-pay.
+pub async fn pay_invoice_via_clink_debit(
+    debit: &NDebit,
+    bolt11: &str,
+    amount_sats: Option<u64>,
+    description: Option<String>,
+) -> ClinkDebitPayOutcome {
+    if let Some(ref k1) = debit.k1 {
+        if is_k1_consumed(k1) {
+            return ClinkDebitPayOutcome::Failed {
+                before_publish: true,
+                reason: "This single-use CLINK debit pointer (k1) has already been used."
+                    .to_string(),
+            };
+        }
+        mark_k1_consumed(k1);
+    }
+
+    let request = DebitRequest::pay_invoice(debit, bolt11.to_string(), amount_sats, description);
+
+    match execute_debit_rpc(debit, &request, DEBIT_PAY_RPC_TIMEOUT, "clink_debit_pay").await {
+        Ok(resp) => {
+            if resp.is_ok() {
+                ClinkDebitPayOutcome::Paid {
+                    preimage: resp
+                        .preimage
+                        .map(|p| p.trim().to_string())
+                        .filter(|p| !p.is_empty()),
+                }
+            } else {
+                ClinkDebitPayOutcome::Failed {
+                    before_publish: false,
+                    reason: resp
+                        .failure_detail()
+                        .unwrap_or_else(|| "CLINK debit service declined the payment.".to_string()),
+                }
+            }
+        }
+        Err(
+            EphemeralRpcError::NoRelays
+            | EphemeralRpcError::Connect(_)
+            | EphemeralRpcError::Subscribe(_)
+            | EphemeralRpcError::PublishFailed(_),
+        ) => ClinkDebitPayOutcome::Failed {
+            before_publish: true,
+            reason: "Could not deliver CLINK debit request to wallet relays.".to_string(),
+        },
+        Err(EphemeralRpcError::TimedOut | EphemeralRpcError::StreamClosed) => {
+            ClinkDebitPayOutcome::Ambiguous(
+                "CLINK debit payment timed out waiting for confirmation. Check your CLINK wallet before retrying to avoid paying twice."
+                    .to_string(),
+            )
+        }
+    }
+}
+
+/// Request a spending budget authorization (`day` / `week` / `month` or one-time)
+/// from a CLINK Debit (`ndebit1…`) wallet.
+pub async fn request_clink_budget(
+    debit: &NDebit,
+    amount_sats: u64,
+    frequency: Option<DebitFrequency>,
+    description: Option<String>,
+) -> Result<(), String> {
+    if amount_sats == 0 {
+        return Err("Budget amount must be greater than 0 sats.".to_string());
+    }
+    let request = DebitRequest::request_budget(debit, amount_sats, frequency, description);
+    match execute_debit_rpc(
+        debit,
+        &request,
+        DEBIT_BUDGET_RPC_TIMEOUT,
+        "clink_debit_budget",
+    )
+    .await
+    {
+        Ok(resp) if resp.is_ok() => Ok(()),
+        Ok(resp) => Err(resp
+            .failure_detail()
+            .unwrap_or_else(|| "CLINK debit budget request declined.".to_string())),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Profile CLINK Offer discovery (`kind:0` + NIP-05 fallback)
+// ---------------------------------------------------------------------------
+
+fn nip05_cache_key(pubkey_hex: &str, nip05: &str) -> String {
+    format!(
+        "{}:{}",
+        pubkey_hex.trim().to_ascii_lowercase(),
+        nip05.trim().to_ascii_lowercase()
+    )
+}
+
+/// Resolve a user's CLINK Offer (`noffer1…`) from cached `kind:0` metadata,
+/// falling back to NIP-05 `.well-known/nostr.json` (cached in
+/// [`NIP05_CLINK_OFFER_CACHE`]).
+///
+/// Set `user_initiated = false` for silent background probes so full SOCKS5/Tor
+/// privacy mode suppresses automatic third-party domain fetches.
+pub async fn resolve_profile_clink_offer(
+    pubkey_hex: &str,
+    nip05: Option<&str>,
+    user_initiated: bool,
+) -> Option<NOffer> {
+    if let Some(profile) = profiles::get_cached_profile(pubkey_hex)
+        && let Some(raw) = profile.clink_offer.as_deref()
+        && let Some(offer) = ClinkPointerParser::parse_offer(raw)
+    {
+        return Some(offer);
+    }
+
+    let nip05_trimmed = nip05?.trim();
+    if nip05_trimmed.is_empty() {
+        return None;
+    }
+
+    let cache_key = nip05_cache_key(pubkey_hex, nip05_trimmed);
+    if dioxus::core::Runtime::try_current().is_some()
+        && let Some(cached) = NIP05_CLINK_OFFER_CACHE.resolve().peek_entry(&cache_key)
+    {
+        return cached.and_then(|raw| ClinkPointerParser::parse_offer(&raw));
+    }
+
+    if !user_initiated && crate::platform::http::is_full_proxy_active() {
+        return None;
+    }
+
+    let (name, raw_domain) = nip05_trimmed.split_once('@')?;
+    let name = name.trim();
+    let raw_domain = raw_domain.trim();
+    if name.is_empty() || raw_domain.is_empty() {
+        return None;
+    }
+
+    let domain = crate::utils::validation::validate_public_domain(raw_domain).ok()?;
+    let url = format!(
+        "https://{domain}/.well-known/nostr.json?name={}",
+        urlencoding::encode(name)
+    );
+    if crate::platform::http::validate_outbound_url(&url, false).is_err() {
+        return None;
+    }
+    let client = crate::platform::http::http_client().ok()?;
+    let resp = crate::platform::http::send_with_timeout(
+        client.get(&url).header("Accept", "application/json"),
+        &format!("resolve NIP-05 CLINK offer for {nip05_trimmed}"),
+    )
+    .await
+    .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body: serde_json::Value =
+        crate::platform::http::read_response_json_bounded(resp, MAX_NIP05_RESPONSE_BYTES)
+            .await
+            .ok()?;
+
+    // Verify NIP-05 ownership (`names[name] == pubkey_hex`) before trusting `clink_offer`.
+    let names_matches = body
+        .get("names")
+        .and_then(|v| v.as_object())
+        .and_then(|map| {
+            let lower = name.to_ascii_lowercase();
+            map.get(&lower)
+                .or_else(|| {
+                    map.iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                        .map(|(_, v)| v)
+                })
+                .and_then(|v| v.as_str())
+        })
+        .is_some_and(|pk| pk.eq_ignore_ascii_case(pubkey_hex));
+
+    let found_raw = if names_matches {
+        nostrblue_protocol::clink::parse_nip05_clink_offer(&body, name)
+    } else {
+        None
+    };
+    if dioxus::core::Runtime::try_current().is_some() {
+        NIP05_CLINK_OFFER_CACHE
+            .resolve()
+            .insert_entry(cache_key, found_raw.clone());
+    }
+    found_raw.and_then(|raw| ClinkPointerParser::parse_offer(&raw))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bitcoin::hashes::{sha256, Hash};
+    use bitcoin::secp256k1::{Secp256k1, SecretKey};
+    use lightning_invoice::{Currency, InvoiceBuilder};
+
+    fn signed_mainnet_invoice(msats: Option<u64>, expiry_secs: u64) -> String {
+        let secp = Secp256k1::new();
+        let sk = SecretKey::from_slice(&[0x11; 32]).unwrap();
+        let hash = sha256::Hash::hash(b"clink-test-invoice");
+        let now = std::time::Duration::from_secs(crate::platform::timestamp::now_secs());
+        let mut builder = InvoiceBuilder::new(Currency::Bitcoin)
+            .description("CLINK test".to_string())
+            .payment_hash(hash)
+            .payment_secret(lightning_invoice::PaymentSecret([0x22; 32]))
+            .duration_since_epoch(now)
+            .expiry_time(std::time::Duration::from_secs(expiry_secs));
+        if let Some(m) = msats {
+            builder = builder.amount_milli_satoshis(m);
+        }
+        builder
+            .min_final_cltv_expiry_delta(40)
+            .build_signed(|msg_hash| secp.sign_ecdsa_recoverable(msg_hash, &sk))
+            .unwrap()
+            .to_string()
+    }
+
+    fn sample_offer(price_type: OfferPriceType, price_sats: Option<u64>) -> NOffer {
+        NOffer {
+            relays: vec!["wss://relay.example.com".to_string()],
+            pubkey: "aa".repeat(32),
+            pointer: Some("coffee".to_string()),
+            price_type,
+            price_sats,
+            currency: None,
+        }
+    }
+
+    #[test]
+    fn validate_offer_invoice_accepts_matching_fixed_price() {
+        let inv = signed_mainnet_invoice(Some(1_000_000), 3600);
+        let offer = sample_offer(OfferPriceType::Fixed, Some(1000));
+        assert_eq!(
+            validate_offer_invoice(&inv, &offer, None),
+            OfferInvoiceCheck::Matches { sats: 1000 }
+        );
+    }
+
+    #[test]
+    fn validate_offer_invoice_rejects_mismatched_fixed_price() {
+        let inv = signed_mainnet_invoice(Some(2_000_000), 3600);
+        let offer = sample_offer(OfferPriceType::Fixed, Some(1000));
+        assert!(matches!(
+            validate_offer_invoice(&inv, &offer, None),
+            OfferInvoiceCheck::Rejected(_)
+        ));
+    }
+
+    #[test]
+    fn validate_offer_invoice_rejects_amountless_and_subsat_invoices() {
+        let amountless = signed_mainnet_invoice(None, 3600);
+        let offer = sample_offer(OfferPriceType::Spontaneous, None);
+        assert!(matches!(
+            validate_offer_invoice(&amountless, &offer, Some(100)),
+            OfferInvoiceCheck::Rejected(_)
+        ));
+
+        let subsat = signed_mainnet_invoice(Some(1_500), 3600);
+        assert!(matches!(
+            validate_offer_invoice(&subsat, &offer, Some(1)),
+            OfferInvoiceCheck::Rejected(_)
+        ));
+    }
+
+    #[test]
+    fn validate_offer_invoice_handles_spontaneous_and_variable() {
+        let inv = signed_mainnet_invoice(Some(500_000), 3600);
+        let spont = sample_offer(OfferPriceType::Spontaneous, None);
+        assert_eq!(
+            validate_offer_invoice(&inv, &spont, Some(500)),
+            OfferInvoiceCheck::Matches { sats: 500 }
+        );
+        assert!(matches!(
+            validate_offer_invoice(&inv, &spont, Some(400)),
+            OfferInvoiceCheck::Rejected(_)
+        ));
+
+        let var = sample_offer(OfferPriceType::Variable, None);
+        assert_eq!(
+            validate_offer_invoice(&inv, &var, None),
+            OfferInvoiceCheck::NeedsApproval { sats: 500 }
+        );
+        assert_eq!(
+            validate_offer_invoice(&inv, &var, Some(500)),
+            OfferInvoiceCheck::Matches { sats: 500 }
+        );
+    }
+}

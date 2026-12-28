@@ -28,6 +28,7 @@ pub fn SparkBalanceHero(
     let private_mode = *store.private_mode_enabled().read();
     let last_synced = *store.last_synced_at().read();
 
+    let hide_balances = crate::components::wallet_shared::is_balance_hidden();
     let fiat_str = format_btc_fiat(balance_sats);
     let key_label = match key_source {
         SparkKeySource::UnifiedFundingKey => "24-Word Funding Key",
@@ -45,17 +46,21 @@ pub fn SparkBalanceHero(
                         }
                     }
                     div { class: "text-2xl sm:text-3xl font-bold tracking-tight text-foreground font-mono tabular-nums break-all",
-                        "{format_sats_exact(balance_sats)}"
+                        if hide_balances { "••••" } else { "{format_sats_exact(balance_sats)}" }
                     }
                     div { class: "flex flex-wrap items-center gap-2 text-xs text-muted-foreground",
-                        if let Some(ref fiat) = fiat_str {
-                            span { class: "font-semibold text-orange-600 dark:text-orange-400 tabular-nums",
-                                "≈ {fiat}"
+                        if hide_balances {
+                            span { class: "font-mono", "Balance hidden" }
+                        } else {
+                            if let Some(ref fiat) = fiat_str {
+                                span { class: "font-semibold text-orange-600 dark:text-orange-400 tabular-nums",
+                                    "≈ {fiat}"
+                                }
+                                span { "·" }
                             }
-                            span { "·" }
-                        }
-                        span { class: "font-mono tabular-nums",
-                            {format!("{:.8} BTC", balance_sats as f64 / 100_000_000.0)}
+                            span { class: "font-mono tabular-nums",
+                                {format!("{:.8} BTC", balance_sats as f64 / 100_000_000.0)}
+                            }
                         }
                     }
                 }

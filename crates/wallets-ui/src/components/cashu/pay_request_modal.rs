@@ -33,9 +33,13 @@ impl PartialEq for PayState {
     }
 }
 #[component]
-pub fn CashuPayRequestModal(on_close: EventHandler<()>) -> Element {
+pub fn CashuPayRequestModal(
+    #[props(default)]
+    initial_request: Option<String>,
+    on_close: EventHandler<()>,
+) -> Element {
     let open = use_signal(|| true);
-    let mut request_input = use_signal(String::new);
+    let mut request_input = use_signal(move || initial_request.unwrap_or_default());
     let mut custom_amount = use_signal(String::new);
     let mut pay_state = use_signal(|| PayState::Input);
     let balance = use_memo(move || WALLET_BALANCES.read().available);

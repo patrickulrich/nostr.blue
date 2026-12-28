@@ -24,6 +24,8 @@ pub mod animated_qr;
 pub mod bch;
 #[cfg(feature = "cashu")]
 pub mod cashu;
+pub mod clink;
+pub mod nwc;
 #[cfg(feature = "scruple")]
 pub mod scruple;
 #[cfg(feature = "spark")]
@@ -32,8 +34,7 @@ pub mod spark;
 pub mod token_list;
 #[cfg(feature = "cashu")]
 pub mod transaction_history;
-#[cfg(feature = "cashu")]
-pub mod wallet_balance_card;
+pub mod wallet_shared;
 
 #[cfg(feature = "cashu")]
 pub use cashu::{
@@ -45,5 +46,3 @@ pub use cashu::{
 pub use token_list::TokenList;
 #[cfg(feature = "cashu")]
 pub use transaction_history::TransactionHistory;
-#[cfg(feature = "cashu")]
-pub use wallet_balance_card::WalletBalanceCard;

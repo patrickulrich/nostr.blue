@@ -277,6 +277,10 @@ fn default_display_currency() -> String {
     "USD".to_string()
 }
 
+fn default_wallet_hub_default_view() -> String {
+    "portfolio".to_string()
+}
+
 fn default_enabled_payment_rails() -> Vec<String> {
     use nostrblue_protocol::wallet_keys::rail_ids;
     vec![
@@ -318,6 +322,15 @@ pub struct PaymentPreferences {
     /// Preferred fiat currency for secondary price conversion (e.g., `"USD"`, `"EUR"`).
     #[serde(default = "default_display_currency")]
     pub display_currency: String,
+    /// When true, mask wallet balances across `/wallet` and embedded workspaces (`••••`).
+    #[serde(default)]
+    pub hide_wallet_balances: bool,
+    /// Landing view preference for `/wallet`: `"portfolio"` (Overview) or `"last"` (remember last asset).
+    #[serde(default = "default_wallet_hub_default_view")]
+    pub wallet_hub_default_view: String,
+    /// Hide zero-balance wallets in `/wallet` Portfolio Overview.
+    #[serde(default)]
+    pub wallet_hub_hide_empty: bool,
 }
 
 impl Default for PaymentPreferences {
@@ -330,6 +343,9 @@ impl Default for PaymentPreferences {
             enabled_rails: rails,
             ask_before_paying: true,
             display_currency: default_display_currency(),
+            hide_wallet_balances: false,
+            wallet_hub_default_view: default_wallet_hub_default_view(),
+            wallet_hub_hide_empty: false,
         }
     }
 }
@@ -341,6 +357,12 @@ impl PaymentPreferences {
         match rail_id {
             rail_ids::CASHU_DIRECT | rail_ids::CASHU_LIGHTNING => cfg!(feature = "cashu"),
             rail_ids::SPARK => cfg!(feature = "spark"),
+            rail_ids::CLINK_DEBIT => cfg!(any(
+                feature = "cashu",
+                feature = "scruple",
+                feature = "bch",
+                feature = "spark"
+            )),
             rail_ids::SCRUPLE_ECASH | rail_ids::SCRUPLE_ONCHAIN => cfg!(feature = "scruple"),
             rail_ids::BCH_ONCHAIN => cfg!(feature = "bch"),
             rail_ids::WEBLN => cfg!(feature = "web"),
@@ -1798,6 +1820,31 @@ pub async fn set_payments_display_currency(currency: String) {
     update_payment_preferences(prefs).await;
 }
 
+/// Toggle global wallet balance privacy masking (`••••`) synced in NIP-78 preferences.
+pub async fn set_hide_wallet_balances(hide: bool) {
+    let mut prefs = SETTINGS.peek().payments.clone();
+    prefs.hide_wallet_balances = hide;
+    update_payment_preferences(prefs).await;
+}
+
+/// Update `/wallet` default landing view (`"portfolio"` or `"last"`).
+pub async fn set_wallet_hub_default_view(view: String) {
+    let normalized = match view.trim() {
+        "last" => "last".to_string(),
+        _ => "portfolio".to_string(),
+    };
+    let mut prefs = SETTINGS.peek().payments.clone();
+    prefs.wallet_hub_default_view = normalized;
+    update_payment_preferences(prefs).await;
+}
+
+/// Toggle hiding zero-balance assets on `/wallet` Portfolio Overview.
+pub async fn set_wallet_hub_hide_empty(hide_empty: bool) {
+    let mut prefs = SETTINGS.peek().payments.clone();
+    prefs.wallet_hub_hide_empty = hide_empty;
+    update_payment_preferences(prefs).await;
+}
+
 /// Update client tag publishing setting and save to Nostr
 pub async fn update_publish_client_tag(enabled: bool) {
     SETTINGS.resolve().publish_client_tag().set(enabled);
@@ -2259,6 +2306,7 @@ mod tests {
                 ],
                 ask_before_paying: false,
                 display_currency: "USD".to_string(),
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -2309,6 +2357,7 @@ mod tests {
             ],
             ask_before_paying: false,
             display_currency: "USD".to_string(),
+            ..Default::default()
         };
 
         // Single move-up on EXTERNAL_QR must immediately jump ahead of NWC in BTC order,
@@ -2353,6 +2402,7 @@ mod tests {
             ],
             ask_before_paying: false,
             display_currency: "USD".to_string(),
+            ..Default::default()
         };
 
         prefs.apply_asset_toggle(PaymentAssetKind::BtcSats, false, None);
@@ -2404,6 +2454,7 @@ mod tests {
             ],
             ask_before_paying: false,
             display_currency: "USD".to_string(),
+            ..Default::default()
         };
         assert_eq!(prefs.derive_legacy_payment_method_preference(), "cashu_first");
     }

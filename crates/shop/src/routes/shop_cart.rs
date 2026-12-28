@@ -215,7 +215,7 @@ fn MerchantCartGroup(
                             }
                             if subtotal_grains > 0 {
                                 p { class: "font-semibold text-teal-500 text-sm",
-                                    "℈ {nostrblue_protocol::scruple_tips::format_scruple_auto(subtotal_grains)}"
+                                    "{nostrblue_protocol::scruple_tips::format_scruple_auto(subtotal_grains)}"
                                 }
                             }
                             if subtotal_bch_sats > 0 {

@@ -17,6 +17,7 @@ mod qr_scan_modal;
 mod settings_tab;
 mod setup_card;
 mod transfer_tab;
+mod workspace;
 
 pub use activity_tab::BchActivityTab;
 pub use balance_hero::BchBalanceHero;
@@ -26,6 +27,7 @@ pub use qr_scan_modal::BchQrScanModal;
 pub use settings_tab::BchSettingsTab;
 pub use setup_card::BchSetupCard;
 pub use transfer_tab::BchTransferTab;
+pub use workspace::{BchWalletTab, BchWalletWorkspace};
 
 use dioxus::prelude::ReadableExt;
 use nostrblue_protocol::bch_tips::{format_bch_number, parse_bch_to_sats};

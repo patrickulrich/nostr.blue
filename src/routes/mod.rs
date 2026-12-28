@@ -89,14 +89,13 @@ use knowledge_base_split::{
 #[cfg(feature = "scripture")]
 use faith_split::{FaithBibleChapter, FaithBibleSearch, FaithHome, FaithQuranSearch, FaithQuranSurah};
 use bookmarks::Bookmarks;
-#[cfg(feature = "cashu")]
-use wallets_split::CashuWallet;
-#[cfg(feature = "scruple")]
-use wallets_split::ScrupleWallet;
-#[cfg(feature = "bch")]
-use wallets_split::BchWallet;
-#[cfg(feature = "spark")]
-use wallets_split::SparkWallet;
+#[cfg(any(
+    feature = "cashu",
+    feature = "scruple",
+    feature = "bch",
+    feature = "spark"
+))]
+use wallets_split::WalletHub;
 use social_spaces_split::{
     ChatDetail, ChatNew, Chats, Communities, CommunityNew, CommunityPostDetail, GroupDetail,
     GroupNew, Groups, TopicCreate, TopicDiscover, TopicFeed, TopicNewPost, TopicPostDetail,

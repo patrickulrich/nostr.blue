@@ -336,46 +336,158 @@ pub fn build_payto_event(targets: &[PayToTarget], previous: Option<&Event>) -> E
     EventBuilder::new(Kind::Custom(KIND_PAYMENT_TARGETS), content).tags(tags)
 }
 
+/// Merge a single `(payto_type, address)` target into an existing target list,
+/// normalizing ticker aliases (`xsl` -> `scruple`, `bch` -> `bitcoincash`),
+/// replacing any prior entry of the same canonical type, and preserving every
+/// other payment target untouched.
+pub fn merge_payment_target(
+    mut targets: Vec<PayToTarget>,
+    payto_type: &str,
+    address: &str,
+) -> Vec<PayToTarget> {
+    let canonical_type = normalize_type(payto_type);
+    let clean_addr = address.trim().to_string();
+    if canonical_type.is_empty() || clean_addr.is_empty() {
+        return targets;
+    }
+    targets.retain(|t| normalize_type(&t.payto_type) != canonical_type);
+    targets.push(PayToTarget {
+        payto_type: canonical_type,
+        address: clean_addr,
+    });
+    targets
+}
+
 /// Publish the signed-in user's payment targets (kind 10133) through the
-/// publish queue. The replaceable kind coalesces with any queued version.
-/// Returns the event id.
+/// publish queue and advertise to DISCOVERY indexers. The replaceable kind
+/// coalesces with any queued version. Returns the event id.
 pub async fn publish_payment_targets(targets: Vec<PayToTarget>) -> Result<String, String> {
-    nostr_client::get_client().ok_or("Client not initialized")?;
+    let (prev, _) = fetch_own_payment_targets_event_with_status().await;
+    publish_payment_targets_with_prev(targets, prev.as_ref()).await
+}
+
+async fn publish_payment_targets_with_prev(
+    targets: Vec<PayToTarget>,
+    prev: Option<&Event>,
+) -> Result<String, String> {
+    let client = nostr_client::get_client().ok_or("Client not initialized")?;
     if !nostr_client::has_signer() {
         return Err("No signer available".to_string());
     }
 
-    // Read-modify-write: preserve content and unrelated tags of the current
-    // version, if any.
-    let prev = fetch_own_payment_targets_event().await;
-    let builder = build_payto_event(&targets, prev.as_ref());
+    let builder = build_payto_event(&targets, prev);
 
     let event = crate::stores::publish_queue::enqueue_builder(
         builder,
         crate::stores::publish_queue::types::QueueEventType::Other(
-        "payment_targets".to_string(),
+            "payment_targets".to_string(),
         ),
     )
     .await
     .map_err(|e| format!("Failed to sign payment targets: {e}"))?;
     let event_id = event.id.to_hex();
 
+    // Best-effort advertisement to DISCOVERY indexers so cross-relay senders
+    // find updated NIP-A3 targets immediately.
+    if let Err(e) = crate::stores::relay::nip65::publish_event_to_indexers(&client, &event).await {
+        log::debug!("NIP-A3 kind:10133 indexer advertise warning: {e}");
+    }
+
     Ok(event_id)
 }
 
-/// Fetch the signed-in user's current kind 10133 event (unsigned fetch of
-/// the latest replaceable version, gossip-routed to the author's relays).
-async fn fetch_own_payment_targets_event() -> Option<Event> {
-    let pubkey_hex = crate::stores::auth_store::get_pubkey()?;
-    let pubkey = PublicKey::parse(&pubkey_hex).ok()?;
+/// Safe read-modify-write upsert of a single NIP-A3 `payto` target (`kind:10133`)
+/// for the signed-in user.
+///
+/// Queries local DB, DISCOVERY indexers, outbox relays, and the in-memory target
+/// cache before modifying; aborts safely when relays are unreachable and no
+/// baseline exists so unrelated payment targets can never be wiped.
+pub async fn upsert_payment_target(
+    payto_type: &str,
+    address: &str,
+) -> Result<Vec<PayToTarget>, String> {
+    nostr_client::get_client().ok_or("Client not initialized")?;
+    if !nostr_client::has_signer() {
+        return Err("Sign in with a signer to publish payment targets".to_string());
+    }
+    let pk_hex = crate::stores::auth_store::get_pubkey()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .ok_or("Not authenticated")?;
+
+    let canonical_type = normalize_type(payto_type);
+    let clean_addr = address.trim().to_string();
+    if canonical_type.is_empty() || clean_addr.is_empty() {
+        return Err("Payment target type and address must not be empty".to_string());
+    }
+
+    let (existing_ev, remote_ok) = fetch_own_payment_targets_event_with_status().await;
+    let cached_targets = crate::stores::payto_targets_cache::peek_targets(&pk_hex);
+    if existing_ev.is_none() && cached_targets.is_none() && !remote_ok {
+        return Err(
+            "Unable to fetch existing NIP-A3 payment targets from relays; aborting to avoid overwriting other payment addresses."
+                .to_string(),
+        );
+    }
+
+    let base_targets: Vec<PayToTarget> = existing_ev
+        .as_ref()
+        .map(parse_payto_targets)
+        .or(cached_targets)
+        .unwrap_or_default();
+    let merged = merge_payment_target(base_targets, &canonical_type, &clean_addr);
+    publish_payment_targets_with_prev(merged.clone(), existing_ev.as_ref()).await?;
+    crate::stores::payto_targets_cache::store_targets(pk_hex, merged.clone()).await;
+    Ok(merged)
+}
+
+/// Fetch the signed-in user's newest verified kind 10133 event across local DB,
+/// DISCOVERY indexers, and connected outbox relays, alongside whether at least
+/// one remote query succeeded.
+async fn fetch_own_payment_targets_event_with_status() -> (Option<Event>, bool) {
+    let Some(pubkey_hex) = crate::stores::auth_store::get_pubkey() else {
+        return (None, false);
+    };
+    let Ok(pubkey) = PublicKey::parse(&pubkey_hex) else {
+        return (None, false);
+    };
     let filter = Filter::new()
         .kind(Kind::Custom(KIND_PAYMENT_TARGETS))
         .author(pubkey)
         .limit(1);
-    nostr_client::fetch_events_aggregated_outbox(filter, Duration::from_secs(3))
+
+    let mut candidates = Vec::new();
+    let mut remote_ok = false;
+
+    if let Some(client) = nostr_client::get_client() {
+        if let Ok(local) = client.database().query(filter.clone()).await {
+            candidates.extend(local);
+        }
+        if let Ok(idx) = crate::stores::relay::nip65::fetch_events_from_indexers(
+            &client,
+            filter.clone(),
+            Duration::from_secs(4),
+        )
         .await
-        .ok()
-        .and_then(|events| events.into_iter().max_by_key(|e| e.created_at))
+        {
+            remote_ok = true;
+            candidates.extend(idx);
+        }
+    }
+    if let Ok(remote) = nostr_client::fetch(
+        nostr_client::FetchTarget::Auto(vec![filter]),
+        nostr_client::FetchProfile::Discovery,
+    )
+    .await
+    {
+        remote_ok = true;
+        candidates.extend(remote);
+    }
+
+    let newest = candidates
+        .into_iter()
+        .filter(|e| e.verify().is_ok())
+        .max_by_key(|e| e.created_at);
+    (newest, remote_ok)
 }
 
 // ---------------------------------------------------------------------------
@@ -805,5 +917,63 @@ mod tests {
         };
         assert_eq!(uri_for(&t_full).as_deref(), Some(full));
         assert_eq!(uri_for(&t_bare).as_deref(), Some(full));
+    }
+
+    #[test]
+    fn merge_payment_target_preserves_other_types_and_replaces_same_type() {
+        let initial = vec![
+            PayToTarget {
+                payto_type: "lightning".into(),
+                address: "alice@breez.tips".into(),
+            },
+            PayToTarget {
+                payto_type: "bitcoin".into(),
+                address: "bc1qxq66e0t8d7ugdecwnmv58e90tpry23nc84pg9k".into(),
+            },
+        ];
+
+        // Adding Scruple via ticker alias normalizes to canonical "scruple" and preserves BTC/LN.
+        let with_xsl = merge_payment_target(
+            initial,
+            "XSL",
+            "  xsl1pqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq9p4g93  ",
+        );
+        assert_eq!(with_xsl.len(), 3);
+        assert!(with_xsl
+            .iter()
+            .any(|t| t.payto_type == "lightning" && t.address == "alice@breez.tips"));
+        assert!(with_xsl
+            .iter()
+            .any(|t| t.payto_type == "bitcoin" && t.address == "bc1qxq66e0t8d7ugdecwnmv58e90tpry23nc84pg9k"));
+        assert!(with_xsl.iter().any(|t| {
+            t.payto_type == "scruple"
+                && t.address == "xsl1pqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq9p4g93"
+        }));
+
+        // Updating Scruple replaces the existing Scruple target without duplicating.
+        let updated = merge_payment_target(with_xsl, "scruple", "xsl1pnewaddress");
+        assert_eq!(updated.len(), 3);
+        assert_eq!(
+            updated
+                .iter()
+                .filter(|t| t.payto_type == "scruple")
+                .count(),
+            1
+        );
+        assert!(updated
+            .iter()
+            .any(|t| t.payto_type == "scruple" && t.address == "xsl1pnewaddress"));
+
+        // Adding BCH via ticker alias normalizes to "bitcoincash" and keeps all others.
+        let with_bch = merge_payment_target(
+            updated,
+            "bch",
+            "bitcoincash:qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqfnhks603",
+        );
+        assert_eq!(with_bch.len(), 4);
+        assert!(with_bch.iter().any(|t| {
+            t.payto_type == "bitcoincash"
+                && t.address == "bitcoincash:qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqfnhks603"
+        }));
     }
 }

@@ -75,6 +75,10 @@ pub fn SettingsPayments() -> Element {
     let mut bch_publish_busy = use_signal(|| false);
     #[cfg(feature = "bch")]
     let mut bch_publish_status = use_signal(|| Option::<Result<String, String>>::None);
+    #[cfg(feature = "scruple")]
+    let mut scruple_publish_busy = use_signal(|| false);
+    #[cfg(feature = "scruple")]
+    let mut scruple_publish_status = use_signal(|| Option::<Result<String, String>>::None);
     #[cfg(feature = "spark")]
     let mut spark_publish_busy = use_signal(|| false);
     #[cfg(feature = "spark")]
@@ -125,11 +129,19 @@ pub fn SettingsPayments() -> Element {
         )
     });
     #[cfg(feature = "scruple")]
-    let (scruple_total_grains, scruple_fed_count) = {
+    let (scruple_total_grains, scruple_fed_count, scruple_l1_addr, scruple_has_10022, scruple_published_l1) = {
         use crate::stores::scruple::SCRUPLE_WALLET;
         let store = SCRUPLE_WALLET.resolve();
         let snapshot = store.read();
-        (snapshot.total_balance_grains(), snapshot.federations.len())
+        let pub_l1 = crate::stores::scruple::get_own_nipa3_scruple_address_tracked()
+            .or_else(|| snapshot.prefs.last_published_l1_payto_address.clone());
+        (
+            snapshot.total_balance_grains(),
+            snapshot.federations.len(),
+            snapshot.current_l1_address.clone(),
+            snapshot.my_tip_config.is_some(),
+            pub_l1,
+        )
     };
     #[cfg(feature = "bch")]
     let (bch_spendable_sats, bch_utxo_count, bch_receive_addr, bch_published_addr) = {
@@ -497,7 +509,12 @@ pub fn SettingsPayments() -> Element {
                                                 }
 
                                                 Link {
-                                                    to: Route::SparkWallet { tab: None },
+                                                    to: Route::WalletHub {
+                                                        asset: Some("btc".to_string()),
+                                                        wallet: Some("spark".to_string()),
+                                                        tab: None,
+                                                        uri: None,
+                                                    },
                                                     class: "shrink-0 inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-medium border border-border bg-background hover:bg-accent transition",
                                                     "Open Spark"
                                                     ExternalLinkIcon { class: "w-3.5 h-3.5" }
@@ -553,7 +570,12 @@ pub fn SettingsPayments() -> Element {
                                                     }
                                                 }
                                                 Link {
-                                                    to: Route::CashuWallet {},
+                                                    to: Route::WalletHub {
+                                                        asset: Some("btc".to_string()),
+                                                        wallet: Some("cashu".to_string()),
+                                                        tab: None,
+                                                        uri: None,
+                                                    },
                                                     class: "shrink-0 inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-medium border border-border bg-background hover:bg-accent transition",
                                                     "Open Cashu"
                                                     ExternalLinkIcon { class: "w-3.5 h-3.5" }
@@ -740,6 +762,83 @@ pub fn SettingsPayments() -> Element {
                                 }
                             }
 
+                            // 2b. CLINK Debits (`ndebit1…`, FOSS builds only)
+                            {
+                                #[cfg(any(
+                                    feature = "cashu",
+                                    feature = "scruple",
+                                    feature = "bch",
+                                    feature = "spark"
+                                ))]
+                                {
+                                    let clink_on = is_effective_rail(rail_ids::CLINK_DEBIT);
+                                    let active_clink = crate::stores::clink_store::active_debit_entry_tracked();
+                                    rsx! {
+                                        div { class: "rounded-xl border border-border/75 bg-card/90 p-3.5 space-y-3",
+                                            div { class: "flex flex-wrap items-center justify-between gap-3",
+                                                div { class: "flex items-center gap-2.5 min-w-0",
+                                                    div { class: "w-8 h-8 rounded-lg bg-orange-500/12 border border-orange-500/25 flex items-center justify-center shrink-0",
+                                                        BoltIcon { class: "w-4 h-4 text-orange-500" }
+                                                    }
+                                                    div { class: "min-w-0",
+                                                        div { class: "flex flex-wrap items-center gap-2",
+                                                            span { class: "text-sm font-semibold text-foreground",
+                                                                "CLINK Debits (ndebit1…)"
+                                                            }
+                                                            if let Some(ref entry) = active_clink {
+                                                                span { class: "text-[11px] font-medium px-2 py-0.5 rounded-full bg-orange-500/12 text-orange-700 dark:text-orange-300",
+                                                                    "{entry.alias} · Spend-only"
+                                                                }
+                                                            } else {
+                                                                span { class: "text-[11px] font-medium px-2 py-0.5 rounded-full bg-muted text-muted-foreground",
+                                                                    "Not connected"
+                                                                }
+                                                            }
+                                                        }
+                                                        p { class: "text-xs text-muted-foreground",
+                                                            "Spend-only remote Lightning debit wallet with recurring budgets & CLINK Offers."
+                                                        }
+                                                    }
+                                                }
+                                                div { class: "flex items-center gap-2 shrink-0",
+                                                    Link {
+                                                        to: Route::WalletHub {
+                                                            asset: Some("btc".to_string()),
+                                                            wallet: Some("clink".to_string()),
+                                                            tab: None,
+                                                            uri: None,
+                                                        },
+                                                        class: "inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-medium border border-border bg-background hover:bg-accent transition",
+                                                        "Manage in Wallet"
+                                                        ExternalLinkIcon { class: "w-3.5 h-3.5" }
+                                                    }
+                                                }
+                                            }
+                                            RailToggleTile {
+                                                title: "Use CLINK Debit for Zaps & Checkout",
+                                                subtitle: "Allow your active ndebit1… connection as an instant Bitcoin Lightning rail.",
+                                                enabled: clink_on,
+                                                disabled: !payments.enabled,
+                                                on_toggle: move |on| {
+                                                    spawn(async move {
+                                                        settings_store::toggle_payment_rail(rail_ids::CLINK_DEBIT, on).await;
+                                                    });
+                                                },
+                                            }
+                                        }
+                                    }
+                                }
+                                #[cfg(not(any(
+                                    feature = "cashu",
+                                    feature = "scruple",
+                                    feature = "bch",
+                                    feature = "spark"
+                                )))]
+                                {
+                                    rsx! {}
+                                }
+                            }
+
                             // 3. WebLN (web builds only) + External Wallet (QR / Copy)
                             div {
                                 class: if cfg!(feature = "web") {
@@ -833,7 +932,12 @@ pub fn SettingsPayments() -> Element {
                                         }
                                         div { class: "flex items-center gap-2.5 shrink-0",
                                             Link {
-                                                to: Route::ScrupleWallet { tab: None, uri: None },
+                                                to: Route::WalletHub {
+                                                    asset: Some("xsl".to_string()),
+                                                    wallet: None,
+                                                    tab: None,
+                                                    uri: None,
+                                                },
                                                 class: "inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-medium border border-border bg-background hover:bg-accent transition",
                                                 "Open Scruple"
                                                 ExternalLinkIcon { class: "w-3.5 h-3.5" }
@@ -911,6 +1015,103 @@ pub fn SettingsPayments() -> Element {
                                             rails: scruple_rails.clone(),
                                         }
                                     }
+
+                                    // Profile Scruple Tip Readiness Bar (NIP-A3 kind:10133 + kind:10022)
+                                    {
+                                        let has_signer = *crate::stores::nostr_client::HAS_SIGNER.read();
+                                        let scruple_synced = scruple_published_l1.is_some()
+                                            && (scruple_has_10022 || scruple_fed_count == 0);
+                                        let l1_for_pub = scruple_l1_addr.clone();
+                                        let has_feds = scruple_fed_count > 0;
+                                        rsx! {
+                                            div { class: "rounded-xl border border-border/70 bg-background/70 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5",
+                                                div { class: "min-w-0 space-y-0.5",
+                                                    div { class: "flex items-center gap-1.5",
+                                                        span { class: "text-xs font-semibold text-foreground",
+                                                            "Profile Scruple Tip Readiness"
+                                                        }
+                                                        if scruple_synced {
+                                                            span { class: "text-[10px] font-semibold px-1.5 py-0.5 rounded-full bg-emerald-500/12 text-emerald-700 dark:text-emerald-300",
+                                                                "Synced"
+                                                            }
+                                                        } else {
+                                                            span { class: "text-[10px] font-semibold px-1.5 py-0.5 rounded-full bg-amber-500/12 text-amber-700 dark:text-amber-300",
+                                                                "Not published"
+                                                            }
+                                                        }
+                                                    }
+                                                    if let Some(ref pub_l1) = scruple_published_l1 {
+                                                        p { class: "text-[11px] font-mono text-muted-foreground truncate",
+                                                            "{pub_l1}"
+                                                        }
+                                                    } else {
+                                                        p { class: "text-[11px] text-muted-foreground",
+                                                            "Publish your Scruple L1 address via NIP-A3 (kind:10133) and instant eCash tip config (kind:10022)."
+                                                        }
+                                                    }
+                                                }
+                                                if has_signer {
+                                                    button {
+                                                        r#type: "button",
+                                                        disabled: *scruple_publish_busy.read() || (l1_for_pub.is_none() && !has_feds),
+                                                        class: "px-3 py-1.5 rounded-lg text-xs font-semibold border border-teal-500/35 bg-teal-500/10 text-teal-700 dark:text-teal-300 hover:bg-teal-500/20 disabled:opacity-50 transition cursor-pointer shrink-0",
+                                                        onclick: move |_| {
+                                                            let pub_l1 = l1_for_pub.is_some();
+                                                            let pub_ecash = has_feds;
+                                                            if !pub_l1 && !pub_ecash {
+                                                                scruple_publish_status.set(Some(Err(
+                                                                    "Open Wallet → Scruple first to initialize your wallet.".to_string(),
+                                                                )));
+                                                                return;
+                                                            }
+                                                            scruple_publish_busy.set(true);
+                                                            scruple_publish_status.set(None);
+                                                            spawn(async move {
+                                                                match crate::stores::scruple::publish_my_scruple_profile(pub_l1, pub_ecash, None).await {
+                                                                    Ok(res) => {
+                                                                        let mut parts = Vec::new();
+                                                                        if res.l1_nipa3_address.is_some() {
+                                                                            parts.push("NIP-A3 L1 (kind:10133)");
+                                                                        }
+                                                                        if res.ecash_10022_mints.is_some() {
+                                                                            parts.push("eCash Tips (kind:10022)");
+                                                                        }
+                                                                        scruple_publish_status.set(Some(Ok(format!(
+                                                                            "Published {} to Nostr profile.",
+                                                                            parts.join(" + ")
+                                                                        ))));
+                                                                    }
+                                                                    Err(e) => scruple_publish_status.set(Some(Err(e))),
+                                                                }
+                                                                scruple_publish_busy.set(false);
+                                                            });
+                                                        },
+                                                        if *scruple_publish_busy.read() {
+                                                            "Publishing..."
+                                                        } else if scruple_synced {
+                                                            "Re-sync Profile"
+                                                        } else {
+                                                            "Publish Scruple Profile"
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            if let Some(ref res) = *scruple_publish_status.read() {
+                                                match res {
+                                                    Ok(msg) => rsx! {
+                                                        p { class: "text-[11px] text-emerald-600 dark:text-emerald-400",
+                                                            "{msg}"
+                                                        }
+                                                    },
+                                                    Err(err) => rsx! {
+                                                        p { class: "text-[11px] text-destructive",
+                                                            "{err}"
+                                                        }
+                                                    },
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -968,7 +1169,12 @@ pub fn SettingsPayments() -> Element {
                                         }
                                         div { class: "flex items-center gap-2.5 shrink-0",
                                             Link {
-                                                to: Route::BchWallet { tab: None },
+                                                to: Route::WalletHub {
+                                                    asset: Some("bch".to_string()),
+                                                    wallet: None,
+                                                    tab: None,
+                                                    uri: None,
+                                                },
                                                 class: "inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-medium border border-border bg-background hover:bg-accent transition",
                                                 "Open BCH Wallet"
                                                 ExternalLinkIcon { class: "w-3.5 h-3.5" }
@@ -1072,7 +1278,7 @@ pub fn SettingsPayments() -> Element {
                                                     });
                                                     let Some(addr) = addr_opt else {
                                                         bch_publish_status.set(Some(Err(
-                                                            "Set up your Funding Key or open /bchwallet first to derive a receive address.".to_string(),
+                                                            "Set up your Funding Key or open Wallet → Bitcoin Cash first to derive a receive address.".to_string(),
                                                         )));
                                                         return;
                                                     };
@@ -1414,7 +1620,7 @@ pub fn SettingsPayments() -> Element {
                             }
                             span { class: "text-xs text-muted-foreground",
                                 if cfg!(feature = "spark") {
-                                    "Claim and publish a hosted Spark Lightning Address in /sparkwallet, set a custom `lud16` in Profile Edit, or publish multi-currency NIP-A3 `payto` targets on your profile."
+                                    "Claim and publish a hosted Spark Lightning Address in /wallet, set a custom `lud16` in Profile Edit, or publish multi-currency NIP-A3 `payto` targets on your profile."
                                 } else {
                                     "Configure your Lightning address (`lud16`) in Profile Edit, or publish multi-currency NIP-A3 `payto` targets on your profile."
                                 }

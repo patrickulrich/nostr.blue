@@ -13,8 +13,9 @@ Authoritative guide for building, extending, and auditing the two distinct Andro
 | **Cargo features** | `--no-default-features --features mobile` | `--no-default-features --features playstore` |
 | **Package format** | Signed/debug `.apk` (`nostrblue-release.apk`) | Signed/debug `.aab` (`nostrblue-android-play-store-release.aab`) |
 | **Google Play Services (GMS)** | **ZERO** (no `com.google.android.gms`, no `credentials-play-services-auth`, no `googleid`) | Included (`play-services-auth`, `credentials-play-services-auth`, `googleid`) |
+| **Unified `/wallet` Hub & CLINK (`clink_store`, `CLINK_DEBIT`)** | Enabled (`nostrblue-wallets-ui`, `/wallet`, CLINK Offers `21001` + Debits `21002` + budgets) | **Compiled out** (zero `/wallet`, `nostrblue-wallets-ui`, `clink_store`, or `CLINK_DEBIT`; read-only `noffer1…` copy chip only) |
 | **Cashu (`cashu` / `cashu_native`)** | Enabled (`cdk 0.18.8` + `cdk-redb`, `nostrblue-wallets-ui`) | **Compiled out** (zero `nostrblue-wallets-ui` / `cdk`) |
-| **Spark Lightning (`spark` / `spark_native`)** | Enabled opt-in (`nostrblue-spark`, `/sparkwallet`) | **Compiled out** (zero `nostrblue-spark`) |
+| **Spark Lightning (`spark` / `spark_native`)** | Enabled opt-in (`nostrblue-spark`, `/wallet?asset=btc&wallet=spark`) | **Compiled out** (zero `nostrblue-spark`) |
 | **Bitcoin Cash (`bch` / `bch_native`)** | Enabled opt-in (`nostrblue-bch`, BIP-44 P2PKH + Fulcrum WSS) | **Compiled out** (zero `nostrblue-bch`) |
 | **Scruple (`scruple` / `scruple_native`)** | Enabled opt-in (`nostrblue-scruple`, SIP-0002 eCash + L1 SQIsign) | **Compiled out** (zero `nostrblue-scruple`, `scruple-cash-*`, `winterfell`, `sqisign`, `fips204`) |
 | **Mostro P2P (`mostro`)** | Enabled (`mostro-core 0.18.0`, `nostrblue-mostro`, `nostrblue-mostro-ui`) | **Compiled out** (zero `mostro-core` / `nostrblue-mostro` / `nostrblue-mostro-ui`) |

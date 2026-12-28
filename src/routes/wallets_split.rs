@@ -50,6 +50,7 @@ fn ensure_wallets_chunk_initialized() {
                 nostrblue_wallets_ui::stores::scruple::trim_tip_config_cache(500);
                 #[cfg(feature = "bch")]
                 nostrblue_wallets_ui::stores::bch::trim_address_cache(500);
+                nostrblue_core::stores::clink_store::trim_nip05_offer_cache(128);
             }
             TrimLevel::Critical => {
                 #[cfg(feature = "cashu")]
@@ -58,6 +59,7 @@ fn ensure_wallets_chunk_initialized() {
                 nostrblue_wallets_ui::stores::scruple::trim_tip_config_cache(0);
                 #[cfg(feature = "bch")]
                 nostrblue_wallets_ui::stores::bch::trim_address_cache(0);
+                nostrblue_core::stores::clink_store::trim_nip05_offer_cache(0);
             }
         });
     });
@@ -71,17 +73,18 @@ pub fn ensure_wallets_chunk_initialized_for_test() {
 #[derive(Clone, PartialEq)]
 pub enum WalletsChunkArgs {
     EnsureInit,
-    #[cfg(feature = "cashu")]
-    CashuWallet,
-    #[cfg(feature = "scruple")]
-    ScrupleWallet {
+    WalletHub {
+        asset: Option<String>,
+        wallet: Option<String>,
         tab: Option<String>,
         uri: Option<String>,
     },
-    #[cfg(feature = "bch")]
-    BchWallet { tab: Option<String> },
-    #[cfg(feature = "spark")]
-    SparkWallet { tab: Option<String> },
+    ClinkOfferPaySheet {
+        open: Signal<bool>,
+        offer_bech32: String,
+        recipient_pubkey: Option<String>,
+        on_close: EventHandler<()>,
+    },
     SettingsPayments,
     ZapModal(Box<ZapModalProps>),
     #[cfg(feature = "cashu")]
@@ -105,21 +108,35 @@ fn render_wallets_chunk(args: WalletsChunkArgs) -> Element {
     ensure_wallets_chunk_initialized();
     match args {
         WalletsChunkArgs::EnsureInit => rsx! {},
-        #[cfg(feature = "cashu")]
-        WalletsChunkArgs::CashuWallet => {
-            rsx! { nostrblue_wallets_ui::routes::cashu_wallet::CashuWallet {} }
+        WalletsChunkArgs::WalletHub {
+            asset,
+            wallet,
+            tab,
+            uri,
+        } => {
+            rsx! {
+                nostrblue_wallets_ui::routes::wallet_hub::WalletHub {
+                    asset,
+                    wallet,
+                    tab,
+                    uri,
+                }
+            }
         }
-        #[cfg(feature = "scruple")]
-        WalletsChunkArgs::ScrupleWallet { tab, uri } => {
-            rsx! { nostrblue_wallets_ui::routes::scruple_wallet::ScrupleWallet { tab, uri } }
-        }
-        #[cfg(feature = "bch")]
-        WalletsChunkArgs::BchWallet { tab } => {
-            rsx! { nostrblue_wallets_ui::routes::bch_wallet::BchWallet { tab } }
-        }
-        #[cfg(feature = "spark")]
-        WalletsChunkArgs::SparkWallet { tab } => {
-            rsx! { nostrblue_wallets_ui::routes::spark_wallet::SparkWallet { tab } }
+        WalletsChunkArgs::ClinkOfferPaySheet {
+            open,
+            offer_bech32,
+            recipient_pubkey,
+            on_close,
+        } => {
+            rsx! {
+                nostrblue_wallets_ui::components::clink::ClinkOfferPaySheet {
+                    open,
+                    offer_bech32,
+                    recipient_pubkey,
+                    on_close,
+                }
+            }
         }
         WalletsChunkArgs::SettingsPayments => {
             rsx! { crate::routes::settings::settings_payments::SettingsPayments {} }
@@ -179,28 +196,48 @@ pub async fn ensure_wallets_loaded() -> bool {
     true
 }
 
-#[cfg(feature = "cashu")]
 #[component]
-pub fn CashuWallet() -> Element {
-    rsx! { LazyVerticalBoundary { loader: WALLETS_LOADER, args: WalletsChunkArgs::CashuWallet, label: "Cashu Wallet".to_string() } }
+pub fn WalletHub(
+    asset: Option<String>,
+    wallet: Option<String>,
+    tab: Option<String>,
+    uri: Option<String>,
+) -> Element {
+    rsx! {
+        LazyVerticalBoundary {
+            loader: WALLETS_LOADER,
+            args: WalletsChunkArgs::WalletHub {
+                asset,
+                wallet,
+                tab,
+                uri,
+            },
+            label: "Wallet".to_string(),
+        }
+    }
 }
 
-#[cfg(feature = "scruple")]
 #[component]
-pub fn ScrupleWallet(tab: Option<String>, uri: Option<String>) -> Element {
-    rsx! { LazyVerticalBoundary { loader: WALLETS_LOADER, args: WalletsChunkArgs::ScrupleWallet { tab, uri }, label: "Scruple Wallet".to_string() } }
-}
-
-#[cfg(feature = "bch")]
-#[component]
-pub fn BchWallet(tab: Option<String>) -> Element {
-    rsx! { LazyVerticalBoundary { loader: WALLETS_LOADER, args: WalletsChunkArgs::BchWallet { tab }, label: "Bitcoin Cash Wallet".to_string() } }
-}
-
-#[cfg(feature = "spark")]
-#[component]
-pub fn SparkWallet(tab: Option<String>) -> Element {
-    rsx! { LazyVerticalBoundary { loader: WALLETS_LOADER, args: WalletsChunkArgs::SparkWallet { tab }, label: "Spark Wallet".to_string() } }
+pub fn ClinkOfferPaySheetLazy(
+    open: Signal<bool>,
+    offer_bech32: String,
+    #[props(default)]
+    recipient_pubkey: Option<String>,
+    on_close: EventHandler<()>,
+) -> Element {
+    rsx! {
+        LazyVerticalBoundary {
+            loader: WALLETS_LOADER,
+            args: WalletsChunkArgs::ClinkOfferPaySheet {
+                open,
+                offer_bech32,
+                recipient_pubkey,
+                on_close,
+            },
+            label: "CLINK Offer".to_string(),
+            compact: true,
+        }
+    }
 }
 
 #[component]

@@ -50,7 +50,7 @@ pub fn evaluate(
                 short_label: spec.short_label.to_string(),
                 readiness: RailReadiness::NeedsSetup {
                     action_label: "Open BCH Wallet".to_string(),
-                    subtitle: "Initialize your Bitcoin Cash wallet at /bchwallet first."
+                    subtitle: "Initialize your Bitcoin Cash wallet in /wallet first."
                         .to_string(),
                 },
                 selected_mint: None,

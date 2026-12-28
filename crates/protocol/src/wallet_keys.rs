@@ -161,6 +161,7 @@ pub mod rail_ids {
     pub const SCRUPLE_ONCHAIN: &str = "scruple_onchain";
     pub const BCH_ONCHAIN: &str = "bch_onchain";
     pub const NWC: &str = "nwc";
+    pub const CLINK_DEBIT: &str = "clink_debit";
     pub const WEBLN: &str = "webln";
     pub const EXTERNAL_QR: &str = "external_qr";
     pub const NIP_A3_PAYTO: &str = "nip_a3_payto";
@@ -342,6 +343,18 @@ pub const PAYMENT_RAIL_CATALOG: &[PaymentRailSpec] = &[
         supports_receive: true,
     },
     PaymentRailSpec {
+        id: rail_ids::CLINK_DEBIT,
+        label: "CLINK Debits (Nostr Key Authorized)",
+        short_label: "CLINK Debit",
+        description: "Connect a remote Lightning service via a CLINK ndebit pointer authorized by your Nostr key (spend-only, no shared secrets).",
+        category: PaymentRailCategory::ExternalWallet,
+        asset: PaymentAssetKind::BtcSats,
+        uses_funding_key: false,
+        derivation_path: None,
+        supports_send: true,
+        supports_receive: false,
+    },
+    PaymentRailSpec {
         id: rail_ids::WEBLN,
         label: "WebLN Browser Extension",
         short_label: "WebLN",
@@ -481,6 +494,7 @@ mod tests {
         assert!(btc_ids.contains(rail_ids::CASHU_LIGHTNING));
         assert!(btc_ids.contains(rail_ids::SPARK));
         assert!(btc_ids.contains(rail_ids::NWC));
+        assert!(btc_ids.contains(rail_ids::CLINK_DEBIT));
         assert!(btc_ids.contains(rail_ids::WEBLN));
         assert!(btc_ids.contains(rail_ids::EXTERNAL_QR));
 

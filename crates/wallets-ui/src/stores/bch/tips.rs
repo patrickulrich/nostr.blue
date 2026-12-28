@@ -29,7 +29,7 @@ use crate::stores::nostr_client::{self, FetchProfile, FetchTarget};
 use crate::stores::publish_queue::{self, types::QueueEventType};
 use crate::stores::subscription_manager::{self, SpawnedSubscription, SubTarget};
 use crate::stores::{auth_store, relay};
-use crate::utils::nips::nipa3::{self, PayToTarget, KIND_PAYMENT_TARGETS};
+use crate::utils::nips::nipa3::{self, KIND_PAYMENT_TARGETS};
 
 const ADDRESS_NEGATIVE_COOLDOWN_SECS: u64 = 120;
 const ADDRESS_BATCH_DEBOUNCE_MS: u32 = 200;
@@ -421,52 +421,9 @@ pub async fn publish_my_bch_address(
         }
     });
 
-    // 1. Canonical NIP-A3 kind:10133 read-modify-write (checks local DB, cache, AND remote
-    // relays so a transient fetch failure never clobbers non-BCH payment targets!).
+    // 1. Canonical NIP-A3 kind:10133 safe read-modify-write + indexer broadcast.
     let my_pk = PublicKey::parse(&pk_hex).map_err(|e| e.to_string())?;
-    let filter_10133 = Filter::new()
-        .author(my_pk)
-        .kind(Kind::Custom(KIND_PAYMENT_TARGETS))
-        .limit(1);
-    let mut candidates_10133 = Vec::new();
-    if let Some(client) = nostr_client::get_client()
-        && let Ok(local) = client.database().query(filter_10133.clone()).await
-    {
-        candidates_10133.extend(local);
-    }
-    let remote_res = nostr_client::fetch(
-        FetchTarget::Auto(vec![filter_10133]),
-        FetchProfile::Discovery,
-    )
-    .await;
-    let remote_ok = remote_res.is_ok();
-    if let Ok(remote_evs) = remote_res {
-        candidates_10133.extend(remote_evs);
-    }
-    let existing_10133 = candidates_10133
-        .into_iter()
-        .filter(|e| e.verify().is_ok())
-        .max_by_key(|e| e.created_at);
-
-    let cached_targets = crate::stores::payto_targets_cache::peek_targets(&pk_hex);
-    if existing_10133.is_none() && cached_targets.is_none() && !remote_ok {
-        return Err(
-            "Unable to fetch existing NIP-A3 payment targets from relays; aborting to avoid overwriting other payment addresses."
-                .to_string(),
-        );
-    }
-
-    let mut targets: Vec<PayToTarget> = existing_10133
-        .as_ref()
-        .map(nipa3::parse_payto_targets)
-        .or(cached_targets)
-        .unwrap_or_default();
-    targets.retain(|t| t.payto_type != "bitcoincash");
-    targets.push(PayToTarget {
-        payto_type: "bitcoincash".to_string(),
-        address: canonical.clone(),
-    });
-    nipa3::publish_payment_targets(targets.clone()).await?;
+    nipa3::upsert_payment_target("bitcoincash", &canonical).await?;
 
     // 2. Legacy ecosystem writes (default ON, toggleable).
     let mut updated_kind0 = false;
@@ -496,7 +453,6 @@ pub async fn publish_my_bch_address(
         updated_at: now,
     });
     update_bch_prefs(|p| p.last_published_address = Some(canonical.clone()));
-    crate::stores::payto_targets_cache::store_targets(pk_hex, targets).await;
 
     Ok(canonical)
 }

@@ -1,23 +1,11 @@
 pub use nostrblue_shared_ui::ports::MobileMenuAvatarTrigger;
 
-#[cfg(feature = "bch")]
-pub mod bch_wallet;
-#[cfg(feature = "cashu")]
-pub mod cashu_wallet;
-#[cfg(feature = "scruple")]
-pub mod scruple_wallet;
-#[cfg(feature = "spark")]
-pub mod spark_wallet;
+#[cfg(any(feature = "cashu", feature = "scruple", feature = "bch", feature = "spark"))]
+pub mod wallet_hub;
 
 pub mod sidebar {
     pub use nostrblue_shared_ui::ports::MobileMenuAvatarTrigger;
 }
 
-#[cfg(feature = "bch")]
-pub use bch_wallet::BchWallet;
-#[cfg(feature = "cashu")]
-pub use cashu_wallet::CashuWallet;
-#[cfg(feature = "scruple")]
-pub use scruple_wallet::ScrupleWallet;
-#[cfg(feature = "spark")]
-pub use spark_wallet::SparkWallet;
+#[cfg(any(feature = "cashu", feature = "scruple", feature = "bch", feature = "spark"))]
+pub use wallet_hub::WalletHub;

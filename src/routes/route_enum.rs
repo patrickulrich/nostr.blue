@@ -515,6 +515,19 @@ mod route_def {
     WorkoutNew {},
     #[route("/workouts/:note_id")]
     WorkoutDetail { note_id: String },
+    #[cfg(any(
+        feature = "cashu",
+        feature = "scruple",
+        feature = "bch",
+        feature = "spark"
+    ))]
+    #[route("/wallet?:asset&:wallet&:tab&:uri")]
+    WalletHub {
+        asset: Option<String>,
+        wallet: Option<String>,
+        tab: Option<String>,
+        uri: Option<String>,
+    },
     #[cfg(feature = "cashu")]
     #[route("/cashuwallet")]
     CashuWallet {},
@@ -883,18 +896,17 @@ pub enum Section {
     VoiceMessages,
     Polls,
     Workouts,
-    /// The Cashu wallet. Without the wallet feature no route is in it.
-    #[cfg_attr(not(feature = "cashu"), allow(dead_code))]
-    Wallet,
-    /// The Scruple dual-layer wallet (SIP-0002 eCash + L1 on-chain).
-    #[cfg_attr(not(feature = "scruple"), allow(dead_code))]
-    ScrupleWallet,
-    /// The Bitcoin Cash self-custodial L1 wallet.
-    #[cfg_attr(not(feature = "bch"), allow(dead_code))]
-    BchWallet,
-    /// The Spark self-custodial Bitcoin Lightning wallet.
-    #[cfg_attr(not(feature = "spark"), allow(dead_code))]
-    SparkWallet,
+    /// Unified multi-currency `/wallet` hub (FOSS builds only).
+    #[cfg_attr(
+        not(any(
+            feature = "cashu",
+            feature = "scruple",
+            feature = "bch",
+            feature = "spark"
+        )),
+        allow(dead_code)
+    )]
+    WalletHub,
     Lists,
     Blossom,
     Sites,
@@ -926,10 +938,7 @@ impl Section {
                 | Self::DMs
                 | Self::Videos
                 | Self::VideosLive
-                | Self::Wallet
-                | Self::ScrupleWallet
-                | Self::BchWallet
-                | Self::SparkWallet
+                | Self::WalletHub
                 | Self::Music
                 | Self::Podcast
                 | Self::Radio
@@ -1085,14 +1094,21 @@ impl Route {
             | Route::VoiceMessageDetail { .. } => Section::VoiceMessages,
         Route::Polls { .. } | Route::PollNew { .. } | Route::PollView { .. } => Section::Polls,
         Route::Workouts { .. } | Route::WorkoutNew { .. } | Route::WorkoutDetail { .. } => Section::Workouts,
+        #[cfg(any(
+            feature = "cashu",
+            feature = "scruple",
+            feature = "bch",
+            feature = "spark"
+        ))]
+        Route::WalletHub { .. } => Section::WalletHub,
         #[cfg(feature = "cashu")]
-        Route::CashuWallet { .. } => Section::Wallet,
+        Route::CashuWallet { .. } => Section::WalletHub,
         #[cfg(feature = "scruple")]
-        Route::ScrupleWallet { .. } => Section::ScrupleWallet,
+        Route::ScrupleWallet { .. } => Section::WalletHub,
         #[cfg(feature = "bch")]
-        Route::BchWallet { .. } => Section::BchWallet,
+        Route::BchWallet { .. } => Section::WalletHub,
         #[cfg(feature = "spark")]
-        Route::SparkWallet { .. } => Section::SparkWallet,
+        Route::SparkWallet { .. } => Section::WalletHub,
         Route::Lists { .. }
         | Route::ListsQuietFollows { .. }
         | Route::ListDetail { .. } => Section::Lists,
@@ -1341,10 +1357,7 @@ impl Route {
             | Section::Dvm
             | Section::AIChat
             | Section::DMs
-            | Section::Wallet
-            | Section::ScrupleWallet
-            | Section::BchWallet
-            | Section::SparkWallet
+            | Section::WalletHub
             | Section::Blossom => return None,
         };
         (root != *self).then_some(root)
@@ -1476,6 +1489,15 @@ impl Route {
                 | Route::MostroAdminSolvers {}
                 | Route::SettingsMostro {}
         ) {
+            return true;
+        }
+        #[cfg(any(
+            feature = "cashu",
+            feature = "scruple",
+            feature = "bch",
+            feature = "spark"
+        ))]
+        if matches!(self, Route::WalletHub { .. }) {
             return true;
         }
         #[cfg(feature = "cashu")]

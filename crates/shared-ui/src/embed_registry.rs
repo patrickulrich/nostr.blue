@@ -67,6 +67,8 @@ static CASHU_TOKEN_RENDERER: LazyLock<Mutex<Option<TokenEmbedRenderer>>> =
     LazyLock::new(|| Mutex::new(None));
 static SCRUPLE_TOKEN_RENDERER: LazyLock<Mutex<Option<TokenEmbedRenderer>>> =
     LazyLock::new(|| Mutex::new(None));
+static CLINK_OFFER_RENDERER: LazyLock<Mutex<Option<TokenEmbedRenderer>>> =
+    LazyLock::new(|| Mutex::new(None));
 static NOSTR_BLUE_URL_RENDERERS: LazyLock<Mutex<Vec<(&'static str, NostrBlueUrlRenderer)>>> =
     LazyLock::new(|| Mutex::new(Vec::new()));
 static RICH_CONTENT_RENDERER: LazyLock<Mutex<Option<RichContentRenderer>>> =
@@ -150,6 +152,20 @@ pub fn render_scruple_token_card(token: String) -> Option<Element> {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     f.map(|cb| cb(token))
+}
+
+/// Register the inline CLINK Offer (`noffer1…`) card renderer (registered by `wallets-ui`).
+pub fn register_clink_offer_renderer(renderer: TokenEmbedRenderer) {
+    *CLINK_OFFER_RENDERER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(renderer);
+}
+
+pub fn render_clink_offer_card(offer_bech32: String) -> Option<Element> {
+    let f = *CLINK_OFFER_RENDERER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    f.map(|cb| cb(offer_bech32))
 }
 
 /// Register an internal `nostr.blue/<prefix>` URL preview renderer.

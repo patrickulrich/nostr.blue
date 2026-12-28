@@ -221,7 +221,7 @@ pub fn ReviewStep(
                     match effective_asset {
                         PaymentAsset::BtcSats => format!("{} sats", format_sats_with_separator(active_total_sats)),
                         PaymentAsset::BchSats => format_bch_auto(active_total_bch_sats),
-                        PaymentAsset::ScrupleGrains => format!("℈ {}", format_scruple_auto(active_total_grains)),
+                        PaymentAsset::ScrupleGrains => format_scruple_auto(active_total_grains),
                     }
                 }
             }

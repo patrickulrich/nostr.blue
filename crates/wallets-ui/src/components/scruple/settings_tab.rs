@@ -30,6 +30,9 @@ pub fn ScrupleSettingsTab(prefill: Signal<Option<ScruplePrefillAction>>) -> Elem
     let prefs = store.prefs().read().clone();
     let my_cfg = store.my_tip_config().read().clone();
     let tip_pk = store.tip_sqisign_pk().read().clone();
+    let current_l1_addr = store.current_l1_address().read().clone();
+    let published_nipa3_l1 = scruple::get_own_nipa3_scruple_address_tracked()
+        .or_else(|| prefs.last_published_l1_payto_address.clone());
     let pending_tips = store.pending_tips().read().clone();
     let unsent_tips = store.unsent_tips().read().clone();
     let transport_mode = *store.electrum_transport_mode().read();
@@ -568,6 +571,62 @@ pub fn ScrupleSettingsTab(prefill: Signal<Option<ScruplePrefillAction>>) -> Elem
                             value: pk.clone(),
                             label: Some("Copy Key".to_string()),
                             icon: true,
+                        }
+                    }
+                }
+
+                // NIP-A3 Scruple L1 Payment Target (kind:10133)
+                if let Some(addr) = published_nipa3_l1.as_ref().or(current_l1_addr.as_ref()) {
+                    {
+                        let addr_owned = addr.clone();
+                        let l1_for_pub = current_l1_addr.clone();
+                        let is_nipa3_published = published_nipa3_l1.is_some();
+                        rsx! {
+                            div { class: "rounded-xl border border-border/80 bg-muted/20 p-3 flex flex-wrap items-center justify-between gap-2 text-xs",
+                                div { class: "min-w-0",
+                                    div { class: "flex items-center gap-1.5",
+                                        span { class: "text-[11px] text-muted-foreground",
+                                            "NIP-A3 Scruple L1 Target (kind:10133)"
+                                        }
+                                        if is_nipa3_published {
+                                            span { class: "px-1.5 py-0.5 rounded-full bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 text-[10px] font-medium",
+                                                "Published"
+                                            }
+                                        }
+                                    }
+                                    span { class: "font-mono text-foreground", "{truncate_mid(&addr_owned, 16, 10)}" }
+                                }
+                                div { class: "flex items-center gap-1.5 shrink-0",
+                                    CopyButton {
+                                        value: addr_owned,
+                                        label: Some("Copy".to_string()),
+                                        icon: true,
+                                    }
+                                    if let Some(target_l1) = l1_for_pub {
+                                        button {
+                                            r#type: "button",
+                                            disabled: *tips_publishing.read(),
+                                            class: "px-2.5 py-1 rounded-lg border border-teal-500/35 bg-teal-500/10 hover:bg-teal-500/20 text-teal-700 dark:text-teal-300 text-[11px] font-semibold cursor-pointer disabled:opacity-50",
+                                            onclick: move |_| {
+                                                let a = target_l1.clone();
+                                                tips_publishing.set(true);
+                                                tips_feedback.set(None);
+                                                spawn(async move {
+                                                    match scruple::publish_my_l1_payto_address(&a).await {
+                                                        Ok(canonical) => tips_feedback.set(Some(Ok(format!(
+                                                            "Published NIP-A3 Scruple L1 address ({}) to relays & indexers!",
+                                                            truncate_mid(&canonical, 14, 8)
+                                                        )))),
+                                                        Err(e) => tips_feedback.set(Some(Err(e))),
+                                                    }
+                                                    tips_publishing.set(false);
+                                                });
+                                            },
+                                            if is_nipa3_published { "Re-Sync NIP-A3" } else { "Publish NIP-A3" }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }

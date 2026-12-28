@@ -59,11 +59,13 @@ pub mod topics;
 pub mod validation;
 pub mod video_kinds;
 pub mod wallet_keys;
+pub mod wallet_uri;
 pub mod workout_merger;
 pub mod zap_splits;
 pub mod zeroize_string;
 
 pub use nips::chess;
+pub use nips::clink;
 pub use nips::{
     bch_tips, bch_uri, nip101e, nip15, nip17_media, nip19, nip36, nip48, nip49, nip52,
     nip53, nip54, nip57_private, nip66, nip73, nip99_commerce, scruple_tips, scruple_uri,

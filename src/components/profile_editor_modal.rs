@@ -43,6 +43,8 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
     let mut website = use_signal(String::new);
     let mut nip05 = use_signal(String::new);
     let mut lud16 = use_signal(String::new);
+    let mut clink_offer_input = use_signal(String::new);
+    let mut original_clink_offer = use_signal(String::new);
     let mut bch_address_input = use_signal(String::new);
     let mut original_bch_address = use_signal(String::new);
     let mut sync_legacy_bch = use_signal(|| true);
@@ -87,6 +89,7 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
             &website.read(),
             &nip05.read(),
             &lud16.read(),
+            &clink_offer_input.read(),
             &bch_address_input.read(),
             bot,
             &bday,
@@ -117,6 +120,13 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
                             website.set(profile.website.unwrap_or_default());
                             nip05.set(profile.nip05.unwrap_or_default());
                             lud16.set(profile.lud16.unwrap_or_default());
+                            if let Some(ref offer) = profile.clink_offer {
+                                clink_offer_input.set(offer.clone());
+                                original_clink_offer.set(offer.clone());
+                            } else {
+                                clink_offer_input.set(String::new());
+                                original_clink_offer.set(String::new());
+                            }
                             if let Some(ref raw_json) = profile.raw_metadata_json
                                 && let Ok(parsed_meta) = Metadata::from_json(raw_json)
                             {
@@ -250,6 +260,24 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
         error.set(None);
         success.set(false);
         spawn(async move {
+            let clink_raw = clink_offer_input.read().trim().to_string();
+            let normalized_clink = if clink_raw.is_empty() {
+                None
+            } else {
+                match nostrblue_protocol::clink::ClinkPointerParser::parse_offer(&clink_raw)
+                    .and_then(|o| o.encode().ok())
+                {
+                    Some(canon) => Some(canon),
+                    None => {
+                        error.set(Some("Invalid CLINK Offer pointer (expected noffer1…).".to_string()));
+                        saving.set(false);
+                        return;
+                    }
+                }
+            };
+            let prev_clink = original_clink_offer.read().trim().to_string();
+            let clink_changed = normalized_clink.as_deref().unwrap_or("") != prev_clink.as_str();
+
             let bch_raw = bch_address_input.read().trim().to_string();
             let normalized_bch = if bch_raw.is_empty() {
                 None
@@ -312,6 +340,19 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
             } else {
                 metadata.custom.remove("birthday");
             }
+            let mut extra_tags: Vec<nostr::event::Tag> = Vec::new();
+            if let Some(ref clink_canon) = normalized_clink {
+                metadata.custom.insert(
+                    "clink_offer".to_string(),
+                    serde_json::Value::String(clink_canon.clone()),
+                );
+                extra_tags.push(nostr::event::Tag::custom(
+                    "clink_offer",
+                    vec![clink_canon.clone()],
+                ));
+            } else if clink_changed {
+                metadata.custom.remove("clink_offer");
+            }
             if let Some(ref bch_canon) = normalized_bch {
                 if sync_legacy
                     && let Ok(bare) = strip_cashaddr_prefix(bch_canon)
@@ -324,7 +365,7 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
             } else if bch_changed {
                 metadata.custom.remove("bch_address");
             }
-            match nostr_client::publish_metadata(metadata).await {
+            match nostr_client::publish_metadata_with_extra_tags(metadata, extra_tags).await {
                 Ok(_) => {
                     log::info!("Profile updated successfully");
                     let mut identity_errors: Vec<String> = Vec::new();
@@ -706,6 +747,21 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
                         oninput: move |evt| lud16.set(evt.value()),
                     }
                 }
+                div {
+                    label { class: "block text-sm font-medium text-foreground mb-2",
+                        "CLINK Payment Offer (noffer1…)"
+                    }
+                    input {
+                        class: "w-full px-4 py-2 border border-border rounded-lg bg-background text-foreground font-mono text-xs placeholder:text-muted-foreground focus:outline-hidden focus:ring-2 focus:ring-orange-500 focus:border-transparent",
+                        r#type: "text",
+                        placeholder: "noffer1…",
+                        value: "{clink_offer_input}",
+                        oninput: move |evt| clink_offer_input.set(evt.value()),
+                    }
+                    p { class: "text-[11px] text-muted-foreground mt-1",
+                        "Optional static CLINK Offer advertised in your Nostr profile (kind:0 JSON + clink_offer tag)."
+                    }
+                }
                 {
                     let bch_val = bch_address_input.read().clone();
                     let bch_trimmed = bch_val.trim();
@@ -750,11 +806,11 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
                                                         error.set(None);
                                                     } else {
                                                         error.set(Some(
-                                                            "Set up your Funding Key or open /bchwallet first to derive a receive address.".to_string(),
+                                                            "Set up your Funding Key or open Wallet → Bitcoin Cash first to derive a receive address.".to_string(),
                                                         ));
                                                     }
                                                 },
-                                                "Fill from /bchwallet"
+                                                "Fill from Wallet"
                                             }
                                         }
                                     }

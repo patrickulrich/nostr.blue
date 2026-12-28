@@ -85,11 +85,12 @@ test('/settings/payments exposes multi-rail wallet controls and unified BIP-39 f
     return route.fulfill({ status: 404, contentType: 'application/json', json: {} });
   });
 
-  // Open Cashu Wallet in-app, create wallet with mocked mint, reload & refresh to
-  // verify zero WASM executor panics on both fresh-add and DB-reloaded CDK wallets.
-  await page.locator('a[href="/cashuwallet"]').click();
-  await expect(page).toHaveURL(/\/cashuwallet/, { timeout: 15_000 });
-  await expect(page.getByRole('heading', { name: /Cashu Wallet/i }).first()).toBeVisible({
+  // Open Cashu in unified /wallet, create wallet with mocked mint, reload via legacy
+  // /cashuwallet redirect & refresh to verify zero WASM executor panics on both
+  // fresh-add and DB-reloaded CDK wallets.
+  await page.getByRole('link', { name: 'Open Cashu', exact: true }).click();
+  await expect(page).toHaveURL(/\/wallet\?asset=btc&wallet=cashu/, { timeout: 15_000 });
+  await expect(page.getByRole('heading', { name: 'Wallet', exact: true })).toBeVisible({
     timeout: 20_000,
   });
   await page.getByRole('button', { name: 'Create Wallet with Default Mint', exact: true }).click();
@@ -97,8 +98,9 @@ test('/settings/payments exposes multi-rail wallet controls and unified BIP-39 f
     timeout: 25_000,
   });
 
-  // Full page reload triggers WalletRepositoryBuilder::build() -> load_wallets() -> WASM connector rebind
+  // Full page reload via retired /cashuwallet redirect -> /wallet?asset=btc&wallet=cashu
   await gotoAndUnlock(page, '/cashuwallet');
+  await expect(page).toHaveURL(/\/wallet\?asset=btc&wallet=cashu/, { timeout: 15_000 });
   await expect(page.getByRole('heading', { name: 'Tokens by Mint', exact: true })).toBeVisible({
     timeout: 25_000,
   });
@@ -198,7 +200,7 @@ test('/marketplace renders seeded NIP-99 listings with native primary currency a
   expect(fatalErrors).toEqual([]);
 });
 
-test('/scruplewallet boots dual-pocket wallet, toggles units, opens QR scanner, switches tabs, and honors legacy aliases', async ({
+test('/scruplewallet redirects to /wallet?asset=xsl, boots dual-pocket wallet, toggles units, opens QR scanner, switches tabs, and honors legacy aliases', async ({
   page,
   relay,
   fatalErrors,
@@ -261,7 +263,8 @@ test('/scruplewallet boots dual-pocket wallet, toggles units, opens QR scanner, 
   await signInWithNsec(page, accounts.alice.nsec);
 
   await gotoAndUnlock(page, '/scruplewallet');
-  await expect(page.getByRole('heading', { name: 'Scruple Wallet', exact: true })).toBeVisible({
+  await expect(page).toHaveURL(/\/wallet\?asset=xsl/, { timeout: 15_000 });
+  await expect(page.getByRole('heading', { name: 'Wallet', exact: true })).toBeVisible({
     timeout: 20_000,
   });
 
@@ -273,23 +276,23 @@ test('/scruplewallet boots dual-pocket wallet, toggles units, opens QR scanner, 
   await expect(acceptBtn).toBeVisible({ timeout: 20_000 });
   await acceptBtn.click();
 
-  // Redesigned 5-tab underline bar should render once wallet initializes
-  const tablist = page.getByRole('tablist');
+  // Scruple 6-tab underline bar should render once wallet initializes
+  const tablist = page.getByRole('tablist', { name: 'Scruple wallet tabs' });
   await expect(tablist).toBeVisible({ timeout: 30_000 });
-  for (const label of ['Home', 'Spending', 'Saving', 'Move', 'Activity']) {
+  for (const label of ['Home', 'Spending', 'Saving', 'Move', 'Activity', 'Settings']) {
     await expect(tablist.getByRole('tab', { name: label, exact: true })).toBeVisible();
   }
 
-  // 1-tap unit toggle (℈ XSL <-> grains)
-  const unitBtn = page.getByRole('button', { name: '℈ XSL', exact: true });
+  // 1-tap unit toggle (XSL <-> grains)
+  const unitBtn = page.getByRole('button', { name: 'XSL', exact: true });
   await expect(unitBtn).toBeVisible();
   await unitBtn.click();
   await expect(page.getByRole('button', { name: 'grains', exact: true })).toBeVisible();
   await page.getByRole('button', { name: 'grains', exact: true }).click();
-  await expect(page.getByRole('button', { name: '℈ XSL', exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'XSL', exact: true })).toBeVisible();
 
-  // Universal QR scanner modal opens and closes cleanly
-  await page.getByRole('button', { name: 'Scan Scruple QR code', exact: true }).click();
+  // Scruple QR scanner modal opens and closes cleanly
+  await page.getByRole('button', { name: 'Scan QR', exact: true }).click();
   await expect(page.getByRole('dialog')).toBeVisible({ timeout: 10_000 });
   await page.keyboard.press('Escape');
   await expect(page.getByRole('dialog')).toBeHidden({ timeout: 10_000 });
@@ -304,19 +307,21 @@ test('/scruplewallet boots dual-pocket wallet, toggles units, opens QR scanner, 
   await tablist.getByRole('tab', { name: 'Activity', exact: true }).click();
   await expect(page).toHaveURL(/tab=activity/);
 
-  // Header settings toggle opens Settings view (`Mints · Tips · Network · Restore`)
-  await page.getByRole('button', { name: /Mints/i }).click();
+  // Mints shortcut pill opens Settings view (`Mints · Tips · Network · Restore`)
+  await page.getByRole('button', { name: 'Scruple mints and settings', exact: true }).click();
   await expect(page).toHaveURL(/tab=settings/);
 
-  // Backward-compatible legacy query aliases (`?tab=bridge` -> Move, `?tab=onchain` -> Saving)
+  // Backward-compatible legacy redirect + query aliases (`?tab=bridge` -> Move, `?tab=onchain` -> Saving)
   await gotoAndUnlock(page, '/scruplewallet?tab=bridge');
+  await expect(page).toHaveURL(/\/wallet\?asset=xsl&tab=bridge/, { timeout: 15_000 });
   await expect(
-    page.getByRole('tablist').getByRole('tab', { name: 'Move', exact: true }),
+    page.getByRole('tablist', { name: 'Scruple wallet tabs' }).getByRole('tab', { name: 'Move', exact: true }),
   ).toHaveAttribute('aria-selected', 'true', { timeout: 25_000 });
 
   await gotoAndUnlock(page, '/scruplewallet?tab=onchain');
+  await expect(page).toHaveURL(/\/wallet\?asset=xsl&tab=onchain/, { timeout: 15_000 });
   await expect(
-    page.getByRole('tablist').getByRole('tab', { name: 'Saving', exact: true }),
+    page.getByRole('tablist', { name: 'Scruple wallet tabs' }).getByRole('tab', { name: 'Saving', exact: true }),
   ).toHaveAttribute('aria-selected', 'true', { timeout: 25_000 });
 
   expect(fatalErrors).toEqual([]);

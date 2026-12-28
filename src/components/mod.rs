@@ -245,9 +245,6 @@ pub use nostrblue_video_live::components::video_card;
 pub use nostrblue_shared_ui::components::wallet_selector;
 #[allow(unused_imports)]
 pub use wallet_selector::WalletRailPicker;
-#[cfg(feature = "cashu")]
-#[allow(unused_imports)]
-pub use nostrblue_wallets_ui::components::wallet_balance_card;
 pub mod webbookmark_card;
 pub mod webbookmark_modal;
 pub mod relay_discovery_card;
@@ -407,9 +404,6 @@ pub use token_list::TokenList;
 #[cfg(feature = "cashu")]
 #[allow(unused_imports)]
 pub use transaction_history::TransactionHistory;
-#[cfg(feature = "cashu")]
-#[allow(unused_imports)]
-pub use wallet_balance_card::WalletBalanceCard;
 pub use nostrblue_ui::modal;
 pub use nostrblue_ui::overlay;
 #[allow(unused_imports)]

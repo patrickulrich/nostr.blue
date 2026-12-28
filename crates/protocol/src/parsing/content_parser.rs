@@ -36,6 +36,10 @@ static CASHU_PATTERN: LazyLock<Regex> =
 static SCRUPLE_TOKEN_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\bscashA[A-Za-z0-9_-]{24,}\b").expect("Failed to compile scruple token regex")
 });
+static CLINK_OFFER_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\bnoffer1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{20,}\b")
+        .expect("Failed to compile CLINK offer regex")
+});
 static ISBN_PATTERN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"isbn:[\dXx-]{10,17}").expect("Failed to compile ISBN regex"));
 static DOI_PATTERN: LazyLock<Regex> =
@@ -99,6 +103,7 @@ pub enum ContentToken {
     ZapCookingRecipe(String),
     CashuToken(String),
     ScrupleToken(String),
+    ClinkOffer(String),
     Isbn(String),
     Doi(String),
     Isan(String),
@@ -306,6 +311,16 @@ pub fn parse_content(content: &str, tags: &[Tag]) -> Vec<ContentToken> {
     for mat in SCRUPLE_TOKEN_PATTERN.find_iter(content) {
         let token_str = mat.as_str().to_string();
         matches.push((mat.start(), mat.end(), ContentToken::ScrupleToken(token_str)));
+    }
+    for mat in CLINK_OFFER_PATTERN.find_iter(content) {
+        let raw_offer = mat.as_str();
+        if crate::nips::clink::ClinkPointerParser::parse_offer(raw_offer).is_some() {
+            matches.push((
+                mat.start(),
+                mat.end(),
+                ContentToken::ClinkOffer(raw_offer.to_string()),
+            ));
+        }
     }
     for mat in ISBN_PATTERN.find_iter(content) {
         let isbn = mat

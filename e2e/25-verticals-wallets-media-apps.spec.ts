@@ -1,6 +1,6 @@
 import { test, expect, e2ePath, gotoAndUnlock, signInWithNsec } from './fixtures';
 
-test('wallets vertical routes (/sparkwallet, /bchwallet, /zapgoals) boot cleanly without fatal errors', async ({
+test('wallets vertical hub (/wallet) and legacy redirects (/sparkwallet, /bchwallet, /zapgoals) boot cleanly without fatal errors', async ({
   page,
   relay,
   fatalErrors,
@@ -12,8 +12,14 @@ test('wallets vertical routes (/sparkwallet, /bchwallet, /zapgoals) boot cleanly
   await page.goto(e2ePath('/welcome'));
   await signInWithNsec(page, accounts.alice.nsec);
 
-  for (const routePath of ['/sparkwallet', '/bchwallet', '/zapgoals']) {
+  for (const [routePath, expectedUrl] of [
+    ['/wallet', /\/wallet/],
+    ['/sparkwallet', /\/wallet\?asset=btc&wallet=spark/],
+    ['/bchwallet', /\/wallet\?asset=bch/],
+    ['/zapgoals', /\/zapgoals/],
+  ] as const) {
     await gotoAndUnlock(page, routePath);
+    await expect(page).toHaveURL(expectedUrl, { timeout: 15_000 });
     await expect(page.locator('main#main-content')).toBeVisible({ timeout: 20_000 });
     await expect(page.locator('main#main-content')).not.toBeEmpty();
   }

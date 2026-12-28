@@ -527,63 +527,6 @@ fn render_sidebar_icon(item: &SidebarItem, class: &str) -> Element {
                 icons::RadioIcon { class: "w-5 h-5 {class}" }
             }
         }
-        SidebarItem::Cashu => {
-            {
-                #[cfg(feature = "cashu")]
-                {
-                    rsx! {
-                        svg {
-                            "aria-hidden": "true",
-                            class: "{class}",
-                            xmlns: "http://www.w3.org/2000/svg",
-                            width: "24",
-                            height: "24",
-                            view_box: "0 0 24 24",
-                            fill: "none",
-                            stroke: "currentColor",
-                            stroke_width: "2",
-                            stroke_linecap: "round",
-                            stroke_linejoin: "round",
-                            path { d: "M21 12V7H5a2 2 0 0 1 0-4h14v4" }
-                            path { d: "M3 5v14a2 2 0 0 0 2 2h16v-5" }
-                            path { d: "M18 12a2 2 0 0 0 0 4h4v-4Z" }
-                        }
-                    }
-                }
-                #[cfg(not(feature = "cashu"))]
-                {
-                    rsx! { div {} }
-                }
-            }
-        }
-        SidebarItem::ScrupleWallet => {
-            {
-                #[cfg(feature = "scruple")]
-                {
-                    rsx! {
-                        icons::ScrupleIcon { class: "w-5 h-5 {class}" }
-                    }
-                }
-                #[cfg(not(feature = "scruple"))]
-                {
-                    rsx! { div {} }
-                }
-            }
-        }
-        SidebarItem::BchWallet => {
-            {
-                #[cfg(feature = "bch")]
-                {
-                    rsx! {
-                        icons::BchIcon { class: "w-5 h-5 {class}" }
-                    }
-                }
-                #[cfg(not(feature = "bch"))]
-                {
-                    rsx! { div {} }
-                }
-            }
-        }
         SidebarItem::Mostro => {
             rsx! {
                 svg {
@@ -1085,9 +1028,26 @@ fn render_sidebar_icon(item: &SidebarItem, class: &str) -> Element {
                 crate::components::icons::GlobeIcon { class: class.to_string() }
             }
         }
-        SidebarItem::SparkWallet => {
-            rsx! {
-                crate::components::icons::BoltIcon { class: class.to_string() }
+        SidebarItem::WalletHub => {
+            #[cfg(any(
+                feature = "cashu",
+                feature = "scruple",
+                feature = "bch",
+                feature = "spark"
+            ))]
+            {
+                rsx! {
+                    crate::components::icons::WalletIcon { class: class.to_string() }
+                }
+            }
+            #[cfg(not(any(
+                feature = "cashu",
+                feature = "scruple",
+                feature = "bch",
+                feature = "spark"
+            )))]
+            {
+                rsx! { div {} }
             }
         }
     }

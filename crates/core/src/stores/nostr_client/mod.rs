@@ -139,7 +139,7 @@ pub use polls::{
     publish_zap_poll, publish_zap_poll_with_options,
 };
 pub use publish_options::{promote_event_to_feed, PublishOptions};
-pub use profile::publish_metadata;
+pub use profile::{publish_metadata, publish_metadata_tracked, publish_metadata_with_extra_tags};
 pub use reactions::{
     delete_reaction_for_target_tracked, publish_reaction, publish_reaction_for_event_tracked,
     publish_reaction_tracked, publish_reaction_with_target_tracked,

@@ -156,6 +156,7 @@ pub fn project_snapshot_granular(
     }
 
     set_if_changed!(balance_sats, snapshot.balance_sats);
+    nostrblue_core::stores::wallet_balance_cache::update_spark_sats(snapshot.balance_sats);
     set_if_changed!(recoverable_funds_sats, snapshot.recoverable_funds_sats);
     set_if_changed!(identity_pubkey, Some(snapshot.identity_pubkey.clone()));
     set_if_changed!(spark_address, snapshot.spark_address.clone());

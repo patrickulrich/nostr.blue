@@ -16,6 +16,7 @@ mod qr_scan_modal;
 mod settings_tab;
 mod setup_card;
 mod transfer_tab;
+mod workspace;
 
 pub use activity_tab::SparkActivityTab;
 pub use balance_hero::SparkBalanceHero;
@@ -25,6 +26,7 @@ pub use qr_scan_modal::SparkQrScanModal;
 pub use settings_tab::SparkSettingsTab;
 pub use setup_card::SparkSetupCard;
 pub use transfer_tab::SparkTransferTab;
+pub use workspace::{SparkWalletTab, SparkWalletWorkspace};
 
 use dioxus::prelude::ReadableExt;
 use nostrblue_protocol::nip99_commerce::format_market_price_compact;

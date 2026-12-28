@@ -85,6 +85,8 @@ pub use nostrblue_faith::stores::faith_store;
 #[cfg(all(test, feature = "scripture"))]
 pub use nostrblue_faith::stores::quran_store;
 pub use nostrblue_core::stores::bookmarks;
+#[cfg(any(feature = "cashu", feature = "scruple", feature = "bch", feature = "spark"))]
+pub use nostrblue_core::stores::clink_store;
 pub use nostrblue_events_places::stores::calendar_store;
 pub mod close_friends_store;
 #[cfg(feature = "cashu")]
@@ -116,6 +118,7 @@ pub use nostrblue_core::stores::nostr_client;
 pub use nostrblue_core::stores::ndb;
 pub mod nsite;
 pub use nostrblue_core::stores::nwc_store;
+pub use nostrblue_core::stores::wallet_balance_cache;
 pub mod onboarding;
 pub use nostrblue_core::stores::profiles;
 pub use nostrblue_core::stores::relay;

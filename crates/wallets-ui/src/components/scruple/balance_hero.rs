@@ -42,6 +42,7 @@ pub fn ScrupleBalanceHero(
     let restore_report = store.restore_report().read().clone();
     let utxos = store.l1_utxos().read().clone();
 
+    let hide_balances = crate::components::wallet_shared::is_balance_hidden();
     let in_flight = store.read().in_flight_funded_grains();
     let total_grains = store.read().total_balance_grains();
 
@@ -93,10 +94,10 @@ pub fn ScrupleBalanceHero(
                             class: "text-left group cursor-pointer focus:outline-hidden",
                             onclick: toggle_unit,
                             div { class: "text-3xl sm:text-4xl font-bold tracking-tight text-foreground font-mono tabular-nums group-hover:text-teal-600 dark:group-hover:text-teal-400 transition-colors",
-                                "{format_scruple_unit(total_grains, unit)}"
+                                if hide_balances { "••••" } else { "{format_scruple_unit(total_grains, unit)}" }
                             }
                             p { class: "text-xs font-mono text-muted-foreground tabular-nums",
-                                "{format_scruple_alt(total_grains, unit)}"
+                                if hide_balances { "Balance hidden" } else { "{format_scruple_alt(total_grains, unit)}" }
                             }
                         }
                     }
@@ -146,7 +147,7 @@ pub fn ScrupleBalanceHero(
                             }
                         }
                         div { class: "text-xl font-bold font-mono text-foreground tabular-nums",
-                            "{format_scruple_unit(ecash_unspent, unit)}"
+                            if hide_balances { "••••" } else { "{format_scruple_unit(ecash_unspent, unit)}" }
                         }
                         p { class: "text-[11px] text-muted-foreground",
                             "Private tips, bearer tokens & instant checkout"
@@ -166,7 +167,7 @@ pub fn ScrupleBalanceHero(
                             }
                         }
                         div { class: "text-xl font-bold font-mono text-foreground tabular-nums",
-                            "{format_scruple_unit(l1_spendable, unit)}"
+                            if hide_balances { "••••" } else { "{format_scruple_unit(l1_spendable, unit)}" }
                         }
                         p { class: "text-[11px] text-muted-foreground",
                             "SQIsign post-quantum HD coins · FSS-RBF"

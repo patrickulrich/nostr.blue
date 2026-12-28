@@ -5,6 +5,7 @@ pub mod cashu_req;
 #[cfg(feature = "cashu")]
 pub mod cashu_ur;
 pub mod chess;
+pub mod clink;
 pub mod nip101e;
 pub mod nip15;
 pub mod nip17_media;

@@ -96,13 +96,18 @@ const FEATURE_HUB_PRESETS: &[FeatureHubPreset] = &[
         default_on: true,
         items: &[SidebarItem::Games, SidebarItem::Sites, SidebarItem::Blossom],
     },
-    #[cfg(feature = "cashu")]
+    #[cfg(any(
+        feature = "cashu",
+        feature = "scruple",
+        feature = "bch",
+        feature = "spark"
+    ))]
     FeatureHubPreset {
-        id: "cashu",
-        title: "Cashu Ecash Wallet",
-        description: "Self-custodial ecash mints, Lightning zaps, and NIP-61 nutzaps",
+        id: "wallet",
+        title: "Multi-Currency Wallet",
+        description: "Unified /wallet hub for Bitcoin (Spark, Cashu, NWC, CLINK), Bitcoin Cash, and Scruple",
         default_on: true,
-        items: &[SidebarItem::Cashu],
+        items: &[SidebarItem::WalletHub],
     },
     #[cfg(feature = "mostro")]
     FeatureHubPreset {
@@ -111,30 +116,6 @@ const FEATURE_HUB_PRESETS: &[FeatureHubPreset] = &[
         description: "Peer-to-peer Bitcoin trading over Nostr with hold-invoice escrow",
         default_on: false,
         items: &[SidebarItem::Mostro],
-    },
-    #[cfg(feature = "scruple")]
-    FeatureHubPreset {
-        id: "scruple",
-        title: "Scruple Wallet (℈ / XSL)",
-        description: "Opt-in post-quantum SIP-0002 eCash + L1 on-chain wallet and Nostr Scruple Tips",
-        default_on: false,
-        items: &[SidebarItem::ScrupleWallet],
-    },
-    #[cfg(feature = "bch")]
-    FeatureHubPreset {
-        id: "bch",
-        title: "Bitcoin Cash Wallet (BCH)",
-        description: "Opt-in self-custodial L1 Bitcoin Cash wallet, sub-cent Nostr tips & marketplace",
-        default_on: false,
-        items: &[SidebarItem::BchWallet],
-    },
-    #[cfg(feature = "spark")]
-    FeatureHubPreset {
-        id: "spark",
-        title: "Spark Lightning Wallet (BTC)",
-        description: "Self-custodial Bitcoin Lightning wallet, hosted Lightning Address & on-chain deposits/exits",
-        default_on: false,
-        items: &[SidebarItem::SparkWallet],
     },
     FeatureHubPreset {
         id: "media",
@@ -384,7 +365,7 @@ pub fn Welcome() -> Element {
                     if !list.iter().any(|r| r == bch_id) {
                         list.push(bch_id.to_string());
                     }
-                    enabled_hubs.write().insert("bch".to_string());
+                    enabled_hubs.write().insert("wallet".to_string());
                 }
             }
             if info.is_fully_set_up() {
@@ -672,7 +653,7 @@ pub fn Welcome() -> Element {
                                     div { class: "p-3.5 rounded-xl border border-emerald-500/30 bg-emerald-500/10 flex items-start gap-2 text-xs text-emerald-700 dark:text-emerald-300",
                                         SparklesIcon { class: "w-4 h-4 shrink-0 mt-0.5".to_string() }
                                         span {
-                                            "An encrypted legacy BCH tip-wallet backup was spotted on your Nostr relays. You can inspect or sweep it anytime inside /bchwallet."
+                                            "An encrypted legacy BCH tip-wallet backup was spotted on your Nostr relays. You can inspect or sweep it anytime inside Wallet → Bitcoin Cash."
                                         }
                                     }
                                 }
@@ -987,7 +968,7 @@ pub fn Welcome() -> Element {
                                                                             if spark_on { "24-word key" } else { "Off" }
                                                                         }
                                                                     }
-                                                                    p { class: "text-[11px] text-muted-foreground", "Self-custodial Lightning, hosted address & BTC L1 (import your own key anytime in /sparkwallet)" }
+                                                                    p { class: "text-[11px] text-muted-foreground", "Self-custodial Lightning, hosted address & BTC L1 (import your own key anytime in Wallet → Bitcoin → Spark)" }
                                                                 }
                                                             }
                                                         }
@@ -1257,7 +1238,7 @@ pub fn Welcome() -> Element {
                                                                         }
                                                                     }
                                                                     p { class: "text-[11px] text-muted-foreground mt-0.5",
-                                                                        "Opt-in peer-to-peer L1 electronic cash. Enable for self-custodial /bchwallet & sub-cent Nostr tips:"
+                                                                        "Opt-in peer-to-peer L1 electronic cash. Enable for self-custodial Bitcoin Cash in /wallet & sub-cent Nostr tips:"
                                                                     }
                                                                 }
                                                             }
@@ -1304,7 +1285,7 @@ pub fn Welcome() -> Element {
                                                                                 checked: publish_bch_checked,
                                                                                 onchange: move |evt| welcome_publish_bch_address.set(evt.checked()),
                                                                             }
-                                                                            span { "Replace with my new /bchwallet address on Step 5" }
+                                                                            span { "Replace with my new BCH wallet address on Step 5" }
                                                                         }
                                                                     }
                                                                 } else {
@@ -1601,43 +1582,21 @@ pub fn Welcome() -> Element {
                                                 // Sync Step 5 Feature Hubs to match Step 3 provider selections.
                                                 {
                                                     #[cfg(any(feature = "cashu", feature = "scruple", feature = "bch", feature = "spark"))]
-                                                    let mut hubs = enabled_hubs.write();
-                                                    #[cfg(feature = "spark")]
                                                     {
-                                                        let has_spark = pay_on
-                                                            && rails_to_save
-                                                                .iter()
-                                                                .any(|r| r == rail_ids::SPARK);
-                                                        if has_spark {
-                                                            hubs.insert("spark".to_string());
-                                                        } else {
-                                                            hubs.remove("spark");
-                                                        }
-                                                    }
-                                                    #[cfg(feature = "cashu")]
-                                                    {
-                                                        let has_cashu = pay_on
+                                                        let mut hubs = enabled_hubs.write();
+                                                        let has_any_wallet_rail = pay_on
                                                             && rails_to_save.iter().any(|r| {
-                                                                r == rail_ids::CASHU_DIRECT
+                                                                r == rail_ids::SPARK
+                                                                    || r == rail_ids::CASHU_DIRECT
                                                                     || r == rail_ids::CASHU_LIGHTNING
-                                                            });
-                                                        if has_cashu {
-                                                            hubs.insert("cashu".to_string());
-                                                        } else {
-                                                            hubs.remove("cashu");
-                                                        }
-                                                    }
-                                                    #[cfg(feature = "scruple")]
-                                                    {
-                                                        let has_scruple = pay_on
-                                                            && rails_to_save.iter().any(|r| {
-                                                                r == rail_ids::SCRUPLE_ECASH
+                                                                    || r == rail_ids::SCRUPLE_ECASH
                                                                     || r == rail_ids::SCRUPLE_ONCHAIN
+                                                                    || r == rail_ids::BCH_ONCHAIN
                                                             });
-                                                        if has_scruple {
-                                                            hubs.insert("scruple".to_string());
+                                                        if has_any_wallet_rail {
+                                                            hubs.insert("wallet".to_string());
                                                         } else {
-                                                            hubs.remove("scruple");
+                                                            hubs.remove("wallet");
                                                         }
                                                     }
                                                     #[cfg(feature = "bch")]
@@ -1646,20 +1605,16 @@ pub fn Welcome() -> Element {
                                                             && rails_to_save
                                                                 .iter()
                                                                 .any(|r| r == rail_ids::BCH_ONCHAIN);
-                                                        if has_bch {
-                                                            hubs.insert("bch".to_string());
-                                                            if *welcome_publish_bch_address.peek()
-                                                                && quick_profile_bch_address.peek().trim().is_empty()
-                                                                && let Some(active_phrase) = onboarding::load_funds_mnemonic()
-                                                                && let Ok(first_addr) = nostrblue_protocol::bch_types::derive_first_receive_address(
-                                                                    &active_phrase,
-                                                                    nostrblue_protocol::bch_types::BchNetwork::Mainnet,
-                                                                )
-                                                            {
-                                                                quick_profile_bch_address.set(first_addr);
-                                                            }
-                                                        } else {
-                                                            hubs.remove("bch");
+                                                        if has_bch
+                                                            && *welcome_publish_bch_address.peek()
+                                                            && quick_profile_bch_address.peek().trim().is_empty()
+                                                            && let Some(active_phrase) = onboarding::load_funds_mnemonic()
+                                                            && let Ok(first_addr) = nostrblue_protocol::bch_types::derive_first_receive_address(
+                                                                &active_phrase,
+                                                                nostrblue_protocol::bch_types::BchNetwork::Mainnet,
+                                                            )
+                                                        {
+                                                            quick_profile_bch_address.set(first_addr);
                                                         }
                                                     }
                                                 }
@@ -2216,7 +2171,11 @@ pub fn Welcome() -> Element {
                                                 } else {
                                                     Some(nostrblue_protocol::bch_tips::normalize_cashaddr(bch_trimmed))
                                                 };
-                                                if enabled_hubs.read().contains("bch") || !bch_trimmed.is_empty() {
+                                                let bch_selected = welcome_selected_rails
+                                                    .read()
+                                                    .iter()
+                                                    .any(|r| r == nostrblue_protocol::wallet_keys::rail_ids::BCH_ONCHAIN);
+                                                if bch_selected || !bch_trimmed.is_empty() {
                                                     rsx! {
                                                         div { class: "space-y-1.5 pt-1",
                                                             label { class: "inline-flex items-center gap-1.5 text-[11px] font-semibold text-foreground",
@@ -2263,9 +2222,13 @@ pub fn Welcome() -> Element {
                                 {
                                     #[cfg(feature = "bch")]
                                     {
+                                        let bch_selected = welcome_selected_rails
+                                            .read()
+                                            .iter()
+                                            .any(|r| r == nostrblue_protocol::wallet_keys::rail_ids::BCH_ONCHAIN);
                                         if d.has_profile
                                             && *welcome_publish_bch_address.read()
-                                            && enabled_hubs.read().contains("bch")
+                                            && bch_selected
                                         {
                                             let bch_raw = quick_profile_bch_address.read().clone();
                                             let bch_trimmed = bch_raw.trim();
@@ -2366,8 +2329,13 @@ pub fn Welcome() -> Element {
                                             #[cfg(feature = "bch")]
                                             let prof_bch_raw = quick_profile_bch_address.read().trim().to_string();
                                             #[cfg(feature = "bch")]
+                                            let bch_hub_enabled = welcome_selected_rails
+                                                .read()
+                                                .iter()
+                                                .any(|r| r == nostrblue_protocol::wallet_keys::rail_ids::BCH_ONCHAIN);
+                                            #[cfg(feature = "bch")]
                                             let want_publish_bch = *welcome_publish_bch_address.read()
-                                                && chosen.contains("bch");
+                                                && bch_hub_enabled;
                                             #[cfg(feature = "bch")]
                                             let prof_bch_valid = if want_publish_bch && !prof_bch_raw.is_empty() {
                                                 match nostrblue_protocol::bch_tips::normalize_cashaddr(&prof_bch_raw) {
@@ -2383,8 +2351,6 @@ pub fn Welcome() -> Element {
                                             } else {
                                                 None
                                             };
-                                            #[cfg(feature = "bch")]
-                                            let bch_hub_enabled = chosen.contains("bch");
                                             spawn(async move {
                                                 // Persist Faith & Scripture preference from Step 5.
                                                 #[cfg(feature = "scripture")]

@@ -98,12 +98,12 @@ pub fn format_xsl_number(grains: u64) -> String {
 }
 
 /// Format grains ergonomically: amounts `< 100,000` grains display in `grains`,
-/// larger amounts display as `℈<xsl>` (`XSL`).
+/// larger amounts display as `<xsl> XSL`.
 pub fn format_scruple_auto(grains: u64) -> String {
     if grains < 100_000 {
         format_grains_exact(grains)
     } else {
-        format!("℈{} XSL", format_xsl_number(grains))
+        format!("{} XSL", format_xsl_number(grains))
     }
 }
 

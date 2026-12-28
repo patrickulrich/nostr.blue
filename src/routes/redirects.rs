@@ -197,4 +197,42 @@ redirect! {
     fn QuranSurah(surah: u32) -> Route {
         Route::FaithQuranSurah { surah, ayah: None }
     }
+
+    // Legacy standalone wallet paths — now unified under `/wallet`.
+    #[cfg(feature = "cashu")]
+    fn CashuWallet() -> Route {
+        Route::WalletHub {
+            asset: Some("btc".to_string()),
+            wallet: Some("cashu".to_string()),
+            tab: None,
+            uri: None,
+        }
+    }
+    #[cfg(feature = "scruple")]
+    fn ScrupleWallet(tab: Option<String>, uri: Option<String>) -> Route {
+        Route::WalletHub {
+            asset: Some("xsl".to_string()),
+            wallet: None,
+            tab,
+            uri,
+        }
+    }
+    #[cfg(feature = "bch")]
+    fn BchWallet(tab: Option<String>) -> Route {
+        Route::WalletHub {
+            asset: Some("bch".to_string()),
+            wallet: None,
+            tab,
+            uri: None,
+        }
+    }
+    #[cfg(feature = "spark")]
+    fn SparkWallet(tab: Option<String>) -> Route {
+        Route::WalletHub {
+            asset: Some("btc".to_string()),
+            wallet: Some("spark".to_string()),
+            tab,
+            uri: None,
+        }
+    }
 }

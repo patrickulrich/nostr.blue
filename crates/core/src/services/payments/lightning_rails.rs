@@ -53,6 +53,34 @@ pub fn evaluate_nwc(spec: &PaymentRailSpec, target: &PaymentTarget) -> Option<Av
     })
 }
 
+#[cfg(any(feature = "cashu", feature = "scruple", feature = "bch", feature = "spark"))]
+pub fn evaluate_clink_debit(
+    spec: &PaymentRailSpec,
+    target: &PaymentTarget,
+) -> Option<AvailableRailOption> {
+    if !has_lightning_route(target) {
+        return None;
+    }
+    let active = crate::stores::clink_store::active_debit_entry_tracked();
+    let readiness = match active {
+        Some(entry) => RailReadiness::Ready {
+            balance: None,
+            subtitle: format!("CLINK Debit ({}) · Remote balance", entry.alias),
+        },
+        None => RailReadiness::NeedsSetup {
+            action_label: "Connect CLINK Debit".to_string(),
+            subtitle: "Connect an ndebit1… spend-only Lightning wallet in /wallet".to_string(),
+        },
+    };
+    Some(AvailableRailOption {
+        rail_id: spec.id.to_string(),
+        label: spec.label.to_string(),
+        short_label: spec.short_label.to_string(),
+        readiness,
+        selected_mint: None,
+    })
+}
+
 pub fn evaluate_webln(
     spec: &PaymentRailSpec,
     target: &PaymentTarget,
@@ -139,6 +167,69 @@ pub async fn pay_nwc(target: &PaymentTarget) -> CoordinatorPayOutcome {
         nwc_store::NwcPayOutcome::Failed(reason) => CoordinatorPayOutcome::Failed {
             rail_id: rail_id.to_string(),
             before_publish: false,
+            reason,
+        },
+    }
+}
+
+#[cfg(any(feature = "cashu", feature = "scruple", feature = "bch", feature = "spark"))]
+pub async fn pay_clink_debit(target: &PaymentTarget) -> CoordinatorPayOutcome {
+    use crate::stores::clink_store::{self, ClinkDebitPayOutcome};
+
+    let rail_id = rail_ids::CLINK_DEBIT;
+    let Some(invoice) = target.bolt11.as_deref() else {
+        return CoordinatorPayOutcome::Failed {
+            rail_id: rail_id.to_string(),
+            before_publish: true,
+            reason: "No Lightning invoice available for CLINK Debit payment.".to_string(),
+        };
+    };
+    if let Err(err) = validate_bolt11_for_target(invoice, target) {
+        return CoordinatorPayOutcome::Failed {
+            rail_id: rail_id.to_string(),
+            before_publish: true,
+            reason: err,
+        };
+    }
+    let Some(entry) = clink_store::active_debit_entry() else {
+        return CoordinatorPayOutcome::Failed {
+            rail_id: rail_id.to_string(),
+            before_publish: true,
+            reason: "No CLINK Debit wallet connected.".to_string(),
+        };
+    };
+    let debit = match entry.parse_pointer() {
+        Ok(d) => d,
+        Err(e) => {
+            return CoordinatorPayOutcome::Failed {
+                rail_id: rail_id.to_string(),
+                before_publish: true,
+                reason: format!("Invalid saved CLINK Debit pointer: {e}"),
+            };
+        }
+    };
+    match clink_store::pay_invoice_via_clink_debit(&debit, invoice, Some(target.amount_sats), None)
+        .await
+    {
+        ClinkDebitPayOutcome::Paid { preimage } => CoordinatorPayOutcome::Paid {
+            rail_id: rail_id.to_string(),
+            proof_medium: "lightning".to_string(),
+            proof: preimage
+                .filter(|p| p.len() == 64 && p.chars().all(|c| c.is_ascii_hexdigit()))
+                .unwrap_or_else(|| "manual_payment".to_string()),
+            reference: Some(entry.alias),
+            fee: None,
+        },
+        ClinkDebitPayOutcome::Ambiguous(reason) => CoordinatorPayOutcome::Ambiguous {
+            rail_id: rail_id.to_string(),
+            reason,
+        },
+        ClinkDebitPayOutcome::Failed {
+            before_publish,
+            reason,
+        } => CoordinatorPayOutcome::Failed {
+            rail_id: rail_id.to_string(),
+            before_publish,
             reason,
         },
     }

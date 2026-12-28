@@ -218,6 +218,15 @@ fn reset_account_signals() {
     crate::stores::blossom_store::clear_in_memory_state();
     crate::stores::media::blossom_uri::clear_caches();
     crate::stores::media::blossom_payment::reset();
+    crate::stores::nwc_store::reset_nwc_info_memory();
+    crate::stores::wallet_balance_cache::reset_wallet_balance_cache_memory();
+    #[cfg(any(
+        feature = "cashu",
+        feature = "scruple",
+        feature = "bch",
+        feature = "spark"
+    ))]
+    crate::stores::clink_store::reset_clink_memory();
     // NIP-5A / NIP-5D sites & napplets: manifest cache, pinned apps, permissions, and consent broker.
     crate::stores::nsite::clear_in_memory_state();
     crate::services::nsite::broker::reset_broker_state();
@@ -454,6 +463,9 @@ fn delete_per_pubkey_cache_keys(pubkey: &str) {
             format!("nostr_blue_scruple_claimed_cms_{pk_lower}"),
             format!("nostr_blue_scruple_pending_tips_{pk_lower}"),
             format!("nostr_blue_scruple_restore_commit_{pk_lower}"),
+            format!("wallet_balances_v1/{pk_lower}"),
+            format!("clink_debits_v1/{pk_lower}"),
+            format!("clink_offer_payees_v1/{pk_lower}"),
         ] {
             let _ = crate::platform::storage::delete(&key);
         }
@@ -680,7 +692,11 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("stores/nsite/prefetch.rs", "SITE_ICON_CACHE", "stores/nsite/mod.rs"),
     ("crates/core/src/stores/nwc_store.rs", "NWC_BALANCE", "crates/core/src/stores/nwc_store.rs"),
     ("crates/core/src/stores/nwc_store.rs", "NWC_CLIENT", "crates/core/src/stores/nwc_store.rs"),
+    ("crates/core/src/stores/nwc_store.rs", "NWC_INFO", "crates/core/src/stores/nwc_store.rs"),
     ("crates/core/src/stores/nwc_store.rs", "NWC_STATUS", "crates/core/src/stores/nwc_store.rs"),
+    ("crates/core/src/stores/wallet_balance_cache.rs", "CACHED_WALLET_BALANCES", "crates/core/src/stores/wallet_balance_cache.rs"),
+    ("crates/core/src/stores/clink_store.rs", "CLINK_DEBITS", "crates/core/src/stores/clink_store.rs"),
+    ("crates/core/src/stores/clink_store.rs", "NIP05_CLINK_OFFER_CACHE", "crates/core/src/stores/clink_store.rs"),
     ("crates/core/src/stores/profiles.rs", "PROFILE_REGISTRY", "crates/core/src/stores/profiles.rs"),
     ("crates/faith/src/stores/quran_store.rs", "ALL_EDITIONS", "crates/faith/src/stores/quran_store.rs"),
     ("crates/faith/src/stores/quran_store.rs", "AUDIO_EDITIONS", "crates/faith/src/stores/quran_store.rs"),

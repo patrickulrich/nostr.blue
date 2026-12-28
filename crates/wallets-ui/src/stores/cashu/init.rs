@@ -144,6 +144,11 @@ async fn initialize_wallet_from_event(
     super::offline_receive::start_offline_redemption_watcher();
     publish_queue::start_processor();
     *WALLET_STATUS.write() = WalletStatus::Recovering;
+    // Persist the decrypted NIP-60 balance immediately so `/wallet` Portfolio
+    // renders the verified balance right away and caches it for frame-0 loads.
+    nostrblue_core::stores::wallet_balance_cache::update_cashu_sats(
+        cashu_cdk_bridge::WALLET_BALANCES.peek().available,
+    );
     let recovery_session_gen = session_gen;
     crate::platform::spawn::spawn_forever_catch_unwind("cashu_wallet_recovery", async move {
         crate::platform::timer::sleep_ms(500).await;
@@ -275,6 +280,9 @@ async fn initialize_wallet_from_event(
         log::debug!("Final balance recalculation complete");
         log::info!("Wallet recovery complete");
         *WALLET_STATUS.write() = WalletStatus::Ready;
+        nostrblue_core::stores::wallet_balance_cache::update_cashu_sats(
+            cashu_cdk_bridge::WALLET_BALANCES.peek().available,
+        );
     });
     // Rehydrate nutzap receiving state from the user's published kind:10019.
     // Without this, MY_NUTZAP_INFO/NUTZAP_ENABLED stay unset after any reload

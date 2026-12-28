@@ -830,7 +830,7 @@ pub fn ShopMerchantOrders() -> Element {
                                                                                                         let _ = shop_store::mark_seller_payment_verified(&oid_inner).await;
                                                                                                         reload_cb.call(());
                                                                                                         scruple_verify_status.set(Some(Ok(format!(
-                                                                                                            "Claimed ℈ {} into Scruple wallet and marked order paid.",
+                                                                                                            "Claimed {} into Scruple wallet and marked order paid.",
                                                                                                             nostrblue_protocol::scruple_tips::format_scruple_auto(claimed_grains)
                                                                                                         ))));
                                                                                                     }

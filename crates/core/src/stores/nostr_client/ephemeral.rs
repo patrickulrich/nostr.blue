@@ -58,3 +58,331 @@ pub async fn ephemeral_client(
     client.connect().await;
     Ok(client)
 }
+
+/// Typed outcome failure for an ephemeral one-shot Nostr request/response RPC
+/// (e.g., CLINK `kind:21001` offer requests and `kind:21002` debit requests).
+///
+/// Crucially distinguishes pre-publish failures (`NoRelays`, `Connect`,
+/// `Subscribe`, `PublishFailed`) — where the remote service never received the
+/// request and retries are safe — from post-publish uncertainty (`TimedOut`,
+/// `StreamClosed`), where payment callers MUST treat the outcome as ambiguous
+/// and never auto-retry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EphemeralRpcError {
+    NoRelays,
+    Connect(String),
+    Subscribe(String),
+    PublishFailed(String),
+    TimedOut,
+    StreamClosed,
+}
+
+impl std::fmt::Display for EphemeralRpcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoRelays => f.write_str("No relays available for ephemeral RPC"),
+            Self::Connect(e) => write!(f, "Failed to connect to ephemeral RPC relays: {e}"),
+            Self::Subscribe(e) => write!(f, "Failed to subscribe for RPC response: {e}"),
+            Self::PublishFailed(e) => write!(f, "Failed to publish RPC request: {e}"),
+            Self::TimedOut => f.write_str("Timed out waiting for RPC response"),
+            Self::StreamClosed => f.write_str("Relay stream closed before RPC response arrived"),
+        }
+    }
+}
+
+impl std::error::Error for EphemeralRpcError {}
+
+/// Execute a listen-first ephemeral request/response round-trip over an already
+/// configured [`Client`], always closing the watcher and shutting down `client`.
+async fn ephemeral_request_response_with_client<F, Fut, T>(
+    client: Client,
+    request_event: &nostr::event::Event,
+    response_filter: nostr::filter::Filter,
+    timeout: std::time::Duration,
+    context: &str,
+    on_event: F,
+) -> Result<T, EphemeralRpcError>
+where
+    F: FnMut(nostr::event::Event) -> Fut,
+    Fut: std::future::Future<Output = Option<T>>,
+{
+    use crate::stores::subscription_manager::{ReqWatcher, SubTarget, WatchEnd};
+
+    client
+        .connect()
+        .and_wait(std::time::Duration::from_secs(4))
+        .await;
+
+    let mut watcher = match ReqWatcher::open(
+        client.clone(),
+        SubTarget::Auto(response_filter),
+        None,
+        context,
+    )
+    .await
+    {
+        Ok(w) => w,
+        Err(e) => {
+            client.shutdown().await;
+            return Err(EphemeralRpcError::Subscribe(e));
+        }
+    };
+
+    match client
+        .send_event(request_event)
+        .save_into_database(false)
+        .broadcast()
+        .await
+    {
+        Ok(output) if !output.success.is_empty() => {}
+        Ok(output) => {
+            let detail = output
+                .failed
+                .into_iter()
+                .map(|(url, reason)| format!("{url}: {reason}"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            watcher.close().await;
+            client.shutdown().await;
+            return Err(EphemeralRpcError::PublishFailed(if detail.is_empty() {
+                "No relay accepted the request event".to_string()
+            } else {
+                detail
+            }));
+        }
+        Err(e) => {
+            watcher.close().await;
+            client.shutdown().await;
+            return Err(EphemeralRpcError::PublishFailed(e.to_string()));
+        }
+    }
+
+    let (answer, end) = watcher.wait(timeout, on_event).await;
+    watcher.close().await;
+    client.shutdown().await;
+
+    match (answer, end) {
+        (Some(val), _) => Ok(val),
+        (None, WatchEnd::TimedOut) => Err(EphemeralRpcError::TimedOut),
+        (None, _) => Err(EphemeralRpcError::StreamClosed),
+    }
+}
+
+/// Execute a listen-first ephemeral request/response round-trip over `relay_urls`.
+///
+/// 1. Builds an isolated ephemeral client with `READ | WRITE` capabilities
+///    (subject to [`crate::services::admission_policy::EphemeralAdmissionPolicy`])
+///    and awaits relay handshake completion up to 4 seconds (`connect().and_wait`).
+/// 2. Opens a [`crate::stores::subscription_manager::ReqWatcher`] BEFORE
+///    publishing `request_event` so fast relays cannot deliver a reply before
+///    the subscription is active.
+/// 3. Broadcasts `request_event` with `.save_into_database(false)` so ephemeral
+///    RPC events never pollute the local Nostr database.
+/// 4. Waits up to `timeout` for `on_event` to return `Some(T)`.
+/// 5. Always closes the watcher and shuts down the ephemeral client.
+pub async fn ephemeral_request_response<F, Fut, T>(
+    relay_urls: &[String],
+    request_event: &nostr::event::Event,
+    response_filter: nostr::filter::Filter,
+    timeout: std::time::Duration,
+    context: &str,
+    on_event: F,
+) -> Result<T, EphemeralRpcError>
+where
+    F: FnMut(nostr::event::Event) -> Fut,
+    Fut: std::future::Future<Output = Option<T>>,
+{
+    if relay_urls.is_empty() {
+        return Err(EphemeralRpcError::NoRelays);
+    }
+
+    let client = ephemeral_client(
+        None,
+        relay_urls,
+        RelayCapabilities::READ | RelayCapabilities::WRITE,
+    )
+    .await
+    .map_err(|e| EphemeralRpcError::Connect(e.to_string()))?;
+
+    ephemeral_request_response_with_client(
+        client,
+        request_event,
+        response_filter,
+        timeout,
+        context,
+        on_event,
+    )
+    .await
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use nostr::event::{EventBuilder, FinalizeEvent, Kind, Tag};
+    use nostr::filter::Filter;
+    use nostr_sdk::client::ClientNotification;
+    use nostr_sdk::local_relay::MockRelay;
+    use std::time::Duration;
+
+    async fn mock_rpc_client(relay_url: &str) -> Client {
+        let client = Client::default();
+        client
+            .add_relay(relay_url)
+            .capabilities(RelayCapabilities::READ | RelayCapabilities::WRITE)
+            .await
+            .unwrap();
+        client
+    }
+
+    #[tokio::test]
+    async fn ephemeral_request_response_delivers_listen_first_and_filters_spoofed_authors() {
+        let relay = MockRelay::run().await.expect("mock relay");
+        let relay_url = relay.url().await.to_string();
+
+        let requester = Keys::generate();
+        let service = Keys::generate();
+        let spoofer = Keys::generate();
+
+        // Set up a mock service listener on the same relay before firing the RPC.
+        let responder_client = Client::default();
+        responder_client.add_relay(&relay_url).await.unwrap();
+        responder_client
+            .connect()
+            .and_wait(Duration::from_secs(2))
+            .await;
+        let mut notifs = responder_client.notifications();
+        let req_filter = Filter::new()
+            .kind(Kind::Custom(21001))
+            .pubkey(service.public_key());
+        let sub_id = responder_client
+            .subscribe(req_filter)
+            .await
+            .unwrap()
+            .value;
+
+        let service_keys = service.clone();
+        let spoofer_keys = spoofer.clone();
+        let responder_for_task = responder_client.clone();
+        let responder_task = tokio::spawn(async move {
+            use futures::StreamExt;
+            while let Some(notif) = notifs.next().await {
+                if let ClientNotification::Event {
+                    subscription_id,
+                    event,
+                    ..
+                } = notif
+                    && subscription_id == sub_id
+                    && event.kind == Kind::Custom(21001)
+                {
+                    // First send a spoofed reply from a different pubkey.
+                    let spoofed = EventBuilder::new(Kind::Custom(21001), "spoofed")
+                        .tag(Tag::public_key(event.pubkey))
+                        .tag(Tag::event(event.id))
+                        .finalize(&spoofer_keys)
+                        .unwrap();
+                    let _ = responder_for_task.send_event(&spoofed).broadcast().await;
+
+                    // Then send the authentic service reply.
+                    let valid = EventBuilder::new(Kind::Custom(21001), "authentic-reply")
+                        .tag(Tag::public_key(event.pubkey))
+                        .tag(Tag::event(event.id))
+                        .finalize(&service_keys)
+                        .unwrap();
+                    let _ = responder_for_task.send_event(&valid).broadcast().await;
+                    break;
+                }
+            }
+        });
+
+        let req_event = EventBuilder::new(Kind::Custom(21001), "offer-req")
+            .tag(Tag::public_key(service.public_key()))
+            .finalize(&requester)
+            .unwrap();
+        let resp_filter = Filter::new()
+            .kind(Kind::Custom(21001))
+            .pubkey(requester.public_key())
+            .event(req_event.id);
+
+        let rpc_client = mock_rpc_client(&relay_url).await;
+        let expected_service = service.public_key();
+        let result = ephemeral_request_response_with_client(
+            rpc_client,
+            &req_event,
+            resp_filter,
+            Duration::from_secs(5),
+            "test_clink_rpc",
+            move |ev| async move {
+                if ev.pubkey == expected_service && ev.verify().is_ok() {
+                    Some(ev.content)
+                } else {
+                    None
+                }
+            },
+        )
+        .await;
+
+        assert_eq!(result, Ok("authentic-reply".to_string()));
+        let _ = responder_task.await;
+        responder_client.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn ephemeral_request_response_times_out_cleanly() {
+        let relay = MockRelay::run().await.expect("mock relay");
+        let relay_url = relay.url().await.to_string();
+
+        let requester = Keys::generate();
+        let service = Keys::generate();
+        let req_event = EventBuilder::new(Kind::Custom(21001), "unanswered")
+            .tag(Tag::public_key(service.public_key()))
+            .finalize(&requester)
+            .unwrap();
+        let resp_filter = Filter::new()
+            .kind(Kind::Custom(21001))
+            .author(service.public_key())
+            .pubkey(requester.public_key())
+            .event(req_event.id);
+
+        let rpc_client = mock_rpc_client(&relay_url).await;
+        let result: Result<String, EphemeralRpcError> = ephemeral_request_response_with_client(
+            rpc_client,
+            &req_event,
+            resp_filter,
+            Duration::from_millis(200),
+            "test_clink_timeout",
+            |_ev| async { Some("unexpected".to_string()) },
+        )
+        .await;
+
+        assert_eq!(result, Err(EphemeralRpcError::TimedOut));
+    }
+
+    #[tokio::test]
+    async fn ephemeral_request_response_rejects_empty_and_ssrf_loopback_relays() {
+        let requester = Keys::generate();
+        let req_event = EventBuilder::new(Kind::Custom(21001), "none")
+            .finalize(&requester)
+            .unwrap();
+        let empty_res: Result<String, EphemeralRpcError> = ephemeral_request_response(
+            &[],
+            &req_event,
+            Filter::new(),
+            Duration::from_millis(100),
+            "test_clink_empty",
+            |_ev| async { Some("unexpected".to_string()) },
+        )
+        .await;
+        assert_eq!(empty_res, Err(EphemeralRpcError::NoRelays));
+
+        let loopback_res: Result<String, EphemeralRpcError> = ephemeral_request_response(
+            &["ws://127.0.0.1:8080".to_string()],
+            &req_event,
+            Filter::new(),
+            Duration::from_millis(100),
+            "test_clink_ssrf",
+            |_ev| async { Some("unexpected".to_string()) },
+        )
+        .await;
+        assert!(matches!(loopback_res, Err(EphemeralRpcError::Connect(_))));
+    }
+}

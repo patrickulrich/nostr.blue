@@ -1534,9 +1534,14 @@ fn NutzapNotification(event: NostrEvent) -> Element {
             }
             div { class: "pl-11 mt-2",
                 Link {
-                    to: Route::CashuWallet {},
+                    to: Route::WalletHub {
+                        asset: Some("btc".to_string()),
+                        wallet: Some("cashu".to_string()),
+                        tab: None,
+                        uri: None,
+                    },
                     class: "inline-flex items-center gap-1.5 text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline",
-                    "View in Cashu Wallet"
+                    "View in Wallet"
                 }
             }
         }
@@ -1708,9 +1713,14 @@ fn ScrupleTipNotification(event: NostrEvent) -> Element {
                                 }
                             }
                             Link {
-                                to: Route::ScrupleWallet { tab: None, uri: None },
+                                to: Route::WalletHub {
+                                    asset: Some("xsl".to_string()),
+                                    wallet: None,
+                                    tab: None,
+                                    uri: None,
+                                },
                                 class: "inline-flex items-center gap-1.5 text-xs font-medium text-teal-600 dark:text-teal-400 hover:underline",
-                                "View in Scruple Wallet"
+                                "View in Wallet"
                             }
                         }
                     }
@@ -1847,9 +1857,14 @@ fn BchTipNotification(event: NostrEvent) -> Element {
             }
             div { class: "pl-11 mt-2 flex flex-wrap items-center gap-3 text-xs",
                 Link {
-                    to: Route::BchWallet { tab: None },
+                    to: Route::WalletHub {
+                        asset: Some("bch".to_string()),
+                        wallet: None,
+                        tab: None,
+                        uri: None,
+                    },
                     class: "inline-flex items-center gap-1 font-medium text-emerald-600 dark:text-emerald-400 hover:underline",
-                    "View in BCH Wallet"
+                    "View in Wallet"
                 }
                 if let Some(ref txid) = txid_opt {
                     a {

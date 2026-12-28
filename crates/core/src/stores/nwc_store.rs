@@ -20,6 +20,16 @@ pub static NWC_STATUS: GlobalSignal<ConnectionStatus> =
     Signal::global(|| ConnectionStatus::Disconnected);
 /// Cached wallet balance in millisatoshis
 pub static NWC_BALANCE: GlobalSignal<Option<u64>> = Signal::global(|| None);
+/// Metadata reported by the connected NWC service (`get_info`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NwcWalletInfo {
+    pub alias: Option<String>,
+    pub methods: Vec<String>,
+    pub network: Option<String>,
+    pub pubkey: Option<String>,
+}
+/// Cached wallet metadata from NIP-47 `get_info`.
+pub static NWC_INFO: GlobalSignal<Option<NwcWalletInfo>> = Signal::global(|| None);
 static NWC_STORAGE_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
     std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
 static NWC_STORAGE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -168,12 +178,19 @@ pub async fn connect_nwc(
                 nwc.shutdown().await;
                 return Err("Session changed while saving NWC wallet".to_string());
             }
+            let wallet_info = NwcWalletInfo {
+                alias: info.alias.clone(),
+                methods: info.methods.iter().map(ToString::to_string).collect(),
+                network: info.network.clone(),
+                pubkey: info.pubkey.clone(),
+            };
             let prev = NWC_CLIENT.write().replace(Arc::new(nwc));
             if let Some(old) = prev {
                 crate::platform::spawn::spawn_forever_catch_unwind("nwc_shutdown", async move {
                     old.shutdown().await;
                 });
             }
+            *NWC_INFO.write() = Some(wallet_info);
             *NWC_STATUS.write() = ConnectionStatus::Connected;
             crate::platform::spawn::spawn_forever_catch_unwind("nwc_refresh_balance", async {
                 let _ = refresh_balance().await;
@@ -212,7 +229,9 @@ pub async fn disconnect_nwc_async(preserve_storage: bool) {
     }
     *NWC_STATUS.write() = ConnectionStatus::Disconnected;
     *NWC_BALANCE.write() = None;
+    *NWC_INFO.write() = None;
     if !preserve_storage {
+        crate::stores::wallet_balance_cache::clear_nwc_sats();
         NWC_STORAGE_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         delete_nwc_uri_secure_async().await;
     }
@@ -230,7 +249,9 @@ pub fn disconnect_nwc(preserve_storage: bool) {
     }
     *NWC_STATUS.write() = ConnectionStatus::Disconnected;
     *NWC_BALANCE.write() = None;
+    *NWC_INFO.write() = None;
     if !preserve_storage {
+        crate::stores::wallet_balance_cache::clear_nwc_sats();
         let gen_stamp = NWC_STORAGE_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         delete_nwc_uri();
         crate::platform::spawn::spawn_forever_catch_unwind("nwc_delete_secret", async move {
@@ -238,6 +259,14 @@ pub fn disconnect_nwc(preserve_storage: bool) {
         });
     }
     log::info!("Disconnected from NWC wallet");
+}
+
+/// Pure-memory reset for `NWC_INFO` during logout (`account_reset.rs`).
+/// Performs zero storage or network I/O.
+pub fn reset_nwc_info_memory() {
+    if dioxus::core::Runtime::try_current().is_some() {
+        *NWC_INFO.write() = None;
+    }
 }
 /// Restore NWC connection from persistent storage
 pub async fn restore_connection() {
@@ -292,6 +321,7 @@ pub async fn refresh_balance() -> std::result::Result<(), String> {
     match get_balance().await {
         Ok(balance) => {
             *NWC_BALANCE.write() = Some(balance);
+            crate::stores::wallet_balance_cache::update_nwc_sats(balance / 1000);
             Ok(())
         }
         Err(e) => {

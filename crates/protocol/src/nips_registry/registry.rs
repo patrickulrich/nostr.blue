@@ -951,7 +951,7 @@ pub const SUPPORTED_SPECS: &[SupportedSpec] = &[
         event: None,
         status: SpecStatus::Active,
         impl_notes: Some(
-            "Powers /bchwallet self-custodial BIP-44 Bitcoin Cash tips, CashAddr discovery (NIP-A3 kind 10133 + legacy kind 30078/kind 0), NBT1 OP_RETURN context binding, Fulcrum raw-tx/DSProof/SPV verification, and legacy kind 9735 #bch-tip interop.",
+            "Powers /wallet (Bitcoin Cash) self-custodial BIP-44 tips, CashAddr discovery (NIP-A3 kind 10133 + optional legacy kind 30078/kind 0), NBT1 OP_RETURN context binding, Fulcrum raw-tx/DSProof/SPV verification, and legacy kind 9735 #bch-tip interop.",
         ),
     },
     // --- External Community Specs ---
@@ -1102,7 +1102,7 @@ pub const SUPPORTED_SPECS: &[SupportedSpec] = &[
             note: "Community NIP PR #2579 (SIP-0002 post-quantum Scruple eCash tips); local archive bundled in nostr.blue.",
         },
         impl_notes: Some(
-            "Powers opt-in /scruplewallet post-quantum Scruple (XSL) tipping with replaceable kind:10022 tip configuration (SQIsign pubkey + accepted SIP-0002 federations), kind:9322 context-bound P2PK tips, offline scashA token validation & cm-deduplicated tallies, and automatic recipient swap-on-receipt.",
+            "Powers opt-in /wallet (Scruple) post-quantum XSL tipping with replaceable kind:10022 tip configuration (SQIsign pubkey + accepted SIP-0002 federations), NIP-A3 kind:10133 L1 receiving, kind:9322 context-bound P2PK tips, offline scashA token validation & cm-deduplicated tallies, and automatic recipient swap-on-receipt.",
         ),
     },
     // --- NUTs (Cashu) ---

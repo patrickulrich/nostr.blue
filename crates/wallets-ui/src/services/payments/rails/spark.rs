@@ -36,17 +36,17 @@ pub fn evaluate_spark(
     let readiness = if !spark::has_effective_api_key() {
         RailReadiness::NeedsSetup {
             action_label: "API Key".to_string(),
-            subtitle: "Add a Breez API key in /sparkwallet Settings".to_string(),
+            subtitle: "Add a Breez API key in /wallet → Bitcoin → Spark Settings".to_string(),
         }
     } else if !spark::has_active_spark_key() {
         RailReadiness::NeedsSetup {
             action_label: "Set Up Spark".to_string(),
-            subtitle: "Create a 24-word Funding Key or import a key in /sparkwallet".to_string(),
+            subtitle: "Create a 24-word Funding Key or import a key in /wallet".to_string(),
         }
     } else if !spark::check_terms_accepted() {
         RailReadiness::NeedsSetup {
             action_label: "Open Spark".to_string(),
-            subtitle: "Accept wallet terms in /sparkwallet to activate".to_string(),
+            subtitle: "Accept wallet terms in /wallet to activate".to_string(),
         }
     } else {
         match status {
@@ -74,11 +74,11 @@ pub fn evaluate_spark(
             },
             SparkWalletStatus::NeedsKey => RailReadiness::NeedsSetup {
                 action_label: "Set Up Spark".to_string(),
-                subtitle: "Configure your recovery phrase in /sparkwallet".to_string(),
+                subtitle: "Configure your recovery phrase in /wallet".to_string(),
             },
             SparkWalletStatus::NeedsApiKey => RailReadiness::NeedsSetup {
                 action_label: "API Key".to_string(),
-                subtitle: "Configure a Breez API key in /sparkwallet Settings".to_string(),
+                subtitle: "Configure a Breez API key in /wallet → Bitcoin → Spark Settings".to_string(),
             },
             SparkWalletStatus::Uninitialized => RailReadiness::Ready {
                 balance: None,
@@ -129,14 +129,14 @@ pub async fn pay_spark(target: &PaymentTarget) -> CoordinatorPayOutcome {
             return CoordinatorPayOutcome::Failed {
                 rail_id: rail_id.to_string(),
                 before_publish: true,
-                reason: "Spark wallet key is not configured. Open /sparkwallet first.".to_string(),
+                reason: "Spark wallet key is not configured. Open /wallet first.".to_string(),
             };
         }
         if !spark::check_terms_accepted() {
             return CoordinatorPayOutcome::Failed {
                 rail_id: rail_id.to_string(),
                 before_publish: true,
-                reason: "Accept Spark wallet terms in /sparkwallet first.".to_string(),
+                reason: "Accept Spark wallet terms in /wallet first.".to_string(),
             };
         }
         if let Err(e) = spark::init_wallet().await {

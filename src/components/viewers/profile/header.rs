@@ -833,6 +833,40 @@ pub(crate) fn ProfileHeader(
                         show_zap_modal.set(true);
                     },
                 }
+                {
+                    #[cfg(any(
+                        feature = "cashu",
+                        feature = "scruple",
+                        feature = "bch",
+                        feature = "spark"
+                    ))]
+                    {
+                        rsx! {
+                            ProfileClinkOfferChip {
+                                pubkey_hex: pubkey_hex.clone(),
+                                kind0_offer: metadata
+                                    .custom
+                                    .get("clink_offer")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::to_string)
+                                    .or_else(|| {
+                                        profiles::get_cached_profile(&pubkey_hex)
+                                            .and_then(|p| p.clink_offer)
+                                    }),
+                                nip05: metadata.nip05.clone(),
+                            }
+                        }
+                    }
+                    #[cfg(not(any(
+                        feature = "cashu",
+                        feature = "scruple",
+                        feature = "bch",
+                        feature = "spark"
+                    )))]
+                    {
+                        rsx! {}
+                    }
+                }
             }
 
             // Following & Followers counters
@@ -1138,6 +1172,74 @@ fn ProfileActionsMenu(
                 crate::components::attestations::RecommendAttestorModal {
                     target_pubkey_hex: pubkey_hex.clone(),
                     on_close: move |_| show_recommend.set(false),
+                }
+            }
+        }
+    }
+}
+
+#[cfg(any(
+    feature = "cashu",
+    feature = "scruple",
+    feature = "bch",
+    feature = "spark"
+))]
+#[component]
+fn ProfileClinkOfferChip(
+    pubkey_hex: String,
+    kind0_offer: Option<String>,
+    nip05: Option<String>,
+) -> Element {
+    let mut resolved_offer = use_signal(|| kind0_offer.clone());
+    let mut sheet_open = use_signal(|| false);
+    let guard = crate::hooks::use_stale_guard::use_stale_guard();
+
+    let key = (pubkey_hex.clone(), kind0_offer.clone(), nip05.clone());
+    use_effect(use_reactive(&key, move |(pk, k0, n05)| {
+        let stamp = guard.bump();
+        if let Some(raw) = k0
+            && nostrblue_protocol::clink::ClinkPointerParser::parse_offer(&raw).is_some()
+        {
+            resolved_offer.set(Some(raw));
+            return;
+        }
+        resolved_offer.set(None);
+        if n05.as_deref().is_none_or(|s| s.trim().is_empty()) {
+            return;
+        }
+        spawn(async move {
+            let found = crate::stores::clink_store::resolve_profile_clink_offer(
+                &pk,
+                n05.as_deref(),
+                false,
+            )
+            .await
+            .and_then(|o| o.encode().ok());
+            if !guard.is_stale(stamp) {
+                resolved_offer.set(found);
+            }
+        });
+    }));
+
+    let Some(offer_bech32) = resolved_offer.read().clone() else {
+        return rsx! {};
+    };
+
+    rsx! {
+        div { class: "mt-2 flex items-center gap-2",
+            button {
+                r#type: "button",
+                class: "inline-flex items-center gap-1.5 px-3 py-1 rounded-full border border-orange-500/35 bg-orange-500/10 hover:bg-orange-500/20 text-xs font-semibold text-orange-700 dark:text-orange-300 transition cursor-pointer",
+                onclick: move |_| sheet_open.set(true),
+                crate::components::icons::BoltIcon { class: "w-3.5 h-3.5".to_string() }
+                "Pay CLINK Offer"
+            }
+            if *sheet_open.read() {
+                crate::routes::wallets_split::ClinkOfferPaySheetLazy {
+                    open: sheet_open,
+                    offer_bech32,
+                    recipient_pubkey: Some(pubkey_hex),
+                    on_close: move |_| sheet_open.set(false),
                 }
             }
         }

@@ -528,12 +528,12 @@ fn App() -> Element {
         hooks::GlobalInteractionProcessor {}
         ToastProvider {
             Router::<routes::Route> {}
+            components::password_modal::PasswordModal {}
+            components::web_vault_modal::WebVaultUnlockModal {}
+            components::FundsKeyModal {}
+            components::nip46_overlay::Nip46Overlay {}
+            components::MediaLightbox {}
+            components::GlobalToastDrainer {}
         }
-        components::password_modal::PasswordModal {}
-        components::web_vault_modal::WebVaultUnlockModal {}
-        components::FundsKeyModal {}
-        components::nip46_overlay::Nip46Overlay {}
-        components::MediaLightbox {}
-        components::GlobalToastDrainer {}
     }
 }

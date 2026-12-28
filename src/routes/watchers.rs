@@ -771,6 +771,15 @@ fn path_matches_prefix(path: &str, prefix: &str) -> bool {
 fn is_feature_disabled_app_link_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     let base = lower.split(['?', '#']).next().unwrap_or(&lower);
+    #[cfg(not(any(
+        feature = "cashu",
+        feature = "scruple",
+        feature = "bch",
+        feature = "spark"
+    )))]
+    if path_matches_prefix(base, "/wallet") {
+        return true;
+    }
     #[cfg(not(feature = "cashu"))]
     if path_matches_prefix(base, "/cashuwallet") {
         return true;

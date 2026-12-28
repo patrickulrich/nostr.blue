@@ -385,7 +385,12 @@ pub fn ScrupleTokenCard(token: String) -> Element {
                                         }
                                     } else {
                                         Link {
-                                            to: Route::ScrupleWallet { tab: None, uri: None },
+                                            to: Route::WalletHub {
+                                                asset: Some("xsl".to_string()),
+                                                wallet: None,
+                                                tab: None,
+                                                uri: None,
+                                            },
                                             class: "px-3 py-1.5 rounded-lg bg-teal-600 text-white text-xs font-semibold hover:bg-teal-700 transition",
                                             "Set up Scruple Wallet"
                                         }

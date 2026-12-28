@@ -46,7 +46,7 @@ pub fn evaluate(
                 short_label: spec.short_label.to_string(),
                 readiness: RailReadiness::NeedsSetup {
                     action_label: "Open Scruple".to_string(),
-                    subtitle: "Initialize your Scruple wallet at /scruplewallet first.".to_string(),
+                    subtitle: "Initialize your Scruple wallet in /wallet first.".to_string(),
                 },
                 selected_mint: None,
             });

@@ -218,6 +218,7 @@ pub fn project_snapshot_granular(snapshot: &BchProjectedSnapshot, legacy_mnemoni
     set_if_changed!(confirmed_spendable_sats, bal.confirmed_spendable_sats);
     set_if_changed!(unconfirmed_spendable_sats, bal.unconfirmed_spendable_sats);
     set_if_changed!(spendable_sats, bal.spendable_sats);
+    nostrblue_core::stores::wallet_balance_cache::update_bch_sats(bal.spendable_sats);
     set_if_changed!(frozen_sats, bal.frozen_sats);
     set_if_changed!(cashtokens_quarantined_sats, bal.cashtokens_quarantined_sats);
     set_if_changed!(cashtokens_utxo_count, bal.cashtokens_utxo_count);

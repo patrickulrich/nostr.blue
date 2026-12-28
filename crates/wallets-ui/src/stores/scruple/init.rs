@@ -565,6 +565,10 @@ pub(crate) fn apply_snapshot_to_signals(snap: ScrupleProjectedSnapshot) {
     store
         .onchain_spendable_grains()
         .set(snap.l1_balance.spendable_grains);
+    nostrblue_core::stores::wallet_balance_cache::update_scruple_ecash_grains(ecash_unspent);
+    nostrblue_core::stores::wallet_balance_cache::update_scruple_l1_grains(
+        snap.l1_balance.spendable_grains,
+    );
     store
         .onchain_immature_grains()
         .set(snap.l1_balance.confirmed_immature_grains);

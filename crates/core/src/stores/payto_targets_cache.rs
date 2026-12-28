@@ -142,12 +142,22 @@ pub fn peek_targets(pubkey_hex: &str) -> Option<Vec<PayToTarget>> {
     cache.peek(pubkey_hex).map(|entry| entry.targets.clone())
 }
 
-/// Fetch a user's kind-10133 payment targets (gossip-routed to the author's
-/// write relays) and cache them. A user with no declared targets is cached
-/// as an empty set; network errors leave the entry uncached so a later
-/// mount can retry.
+/// Fetch a user's kind-10133 payment targets (across DISCOVERY indexers and
+/// gossip-routed outbox relays) and cache them. A user with no declared targets
+/// is cached as an empty set; network errors leave the entry uncached so a
+/// later mount can retry.
 pub async fn fetch_targets(pubkey_hex: String) {
-    if cached_targets(&pubkey_hex).is_some() {
+    fetch_targets_inner(pubkey_hex, false).await;
+}
+
+/// Force-refresh a user's kind-10133 payment targets from relays & DISCOVERY
+/// indexers, bypassing the in-memory TTL cache.
+pub async fn refresh_targets(pubkey_hex: String) {
+    fetch_targets_inner(pubkey_hex, true).await;
+}
+
+async fn fetch_targets_inner(pubkey_hex: String, force_refresh: bool) {
+    if !force_refresh && cached_targets(&pubkey_hex).is_some() {
         return;
     }
     // Held for the rest of the function: the in-flight marker goes away
@@ -156,32 +166,53 @@ pub async fn fetch_targets(pubkey_hex: String) {
     let Some(_in_flight) = InFlightGuard::acquire(&pubkey_hex) else {
         return;
     };
-    let result = match PublicKey::parse(&pubkey_hex) {
-        Ok(pubkey) => {
-            let filter = Filter::new()
-                .kind(Kind::Custom(nipa3::KIND_PAYMENT_TARGETS))
-                .author(pubkey)
-                .limit(1);
-            crate::stores::nostr_client::fetch_events_aggregated_outbox(
-                filter,
-                Duration::from_secs(10),
-            )
-            .await
-        }
-        Err(_) => Ok(Vec::new()),
+    let Ok(pubkey) = PublicKey::parse(&pubkey_hex) else {
+        insert(pubkey_hex, Vec::new()).await;
+        return;
     };
-    match result {
-        Ok(events) => {
-            let targets = events
-                .iter()
-                .max_by_key(|e| e.created_at)
-                .map(nipa3::parse_payto_targets)
-                .unwrap_or_default();
-            insert(pubkey_hex, targets).await;
+    let filter = Filter::new()
+        .kind(Kind::Custom(nipa3::KIND_PAYMENT_TARGETS))
+        .author(pubkey)
+        .limit(1);
+
+    let mut events = Vec::new();
+    let mut any_ok = false;
+
+    if let Some(client) = crate::stores::nostr_client::get_client()
+        && let Ok(idx) = crate::stores::relay::nip65::fetch_events_from_indexers(
+            &client,
+            filter.clone(),
+            Duration::from_secs(4),
+        )
+        .await
+    {
+        any_ok = true;
+        events.extend(idx);
+    }
+
+    match crate::stores::nostr_client::fetch_events_aggregated_outbox(
+        filter,
+        Duration::from_secs(10),
+    )
+    .await
+    {
+        Ok(outbox) => {
+            any_ok = true;
+            events.extend(outbox);
         }
         Err(e) => {
-            log::debug!("Payment targets fetch failed (will retry later): {}", e);
+            log::debug!("Payment targets outbox fetch failed: {}", e);
         }
+    }
+
+    if any_ok {
+        let targets = events
+            .iter()
+            .filter(|e| e.verify().is_ok())
+            .max_by_key(|e| e.created_at)
+            .map(nipa3::parse_payto_targets)
+            .unwrap_or_default();
+        insert(pubkey_hex, targets).await;
     }
 }
 

@@ -900,7 +900,12 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
             let is_forced = chosen_override.is_some();
 
             {
-                #[cfg(feature = "spark")]
+                #[cfg(any(
+                    feature = "cashu",
+                    feature = "scruple",
+                    feature = "bch",
+                    feature = "spark"
+                ))]
                 use crate::services::payments::coordinator::{
                     self, CoordinatorPayOutcome, PaymentTarget,
                 };
@@ -1110,6 +1115,54 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                                     error_msg.set(Some(format!("Refusing to pay: {e}")));
                                     loading.set(false);
                                     return;
+                                }
+                            }
+                        }
+                        #[cfg(any(
+                            feature = "cashu",
+                            feature = "scruple",
+                            feature = "bch",
+                            feature = "spark"
+                        ))]
+                        rail_ids::CLINK_DEBIT => {
+                            let clink_ready = crate::stores::clink_store::has_active_debit();
+                            if !clink_ready && !is_forced {
+                                continue;
+                            }
+                            if let Err(e) =
+                                check_zap_invoice(&inv_clone, amount_msats, &zap_request_json)
+                            {
+                                error_msg.set(Some(format!("Refusing to pay: {e}")));
+                                loading.set(false);
+                                return;
+                            }
+                            let target = PaymentTarget {
+                                amount_sats: amount,
+                                bolt11: Some(inv_clone.clone()),
+                                ..Default::default()
+                            };
+                            match coordinator::pay_via_rail(rail_ids::CLINK_DEBIT, &target, None)
+                                .await
+                            {
+                                CoordinatorPayOutcome::Paid { .. } => {
+                                    loading.set(false);
+                                    zap_sent(&toast_api, "CLINK Debit");
+                                    notify_success();
+                                    return;
+                                }
+                                CoordinatorPayOutcome::Ambiguous { reason, .. } => {
+                                    error_msg.set(Some(reason));
+                                    loading.set(false);
+                                    return;
+                                }
+                                CoordinatorPayOutcome::Failed { reason, .. } => {
+                                    log::warn!("CLINK Debit zap failed: {reason}");
+                                    if is_forced {
+                                        error_msg.set(Some(reason));
+                                        invoice.set(Some(inv));
+                                        loading.set(false);
+                                        return;
+                                    }
                                 }
                             }
                         }
@@ -1593,7 +1646,7 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
 
                                     if is_self_tip {
                                         div { class: "rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-300",
-                                            "You cannot send a BCH tip to your own account from this modal. Use /bchwallet to manage your own UTXOs."
+                                            "You cannot send a BCH tip to your own account from this modal. Use Wallet → Bitcoin Cash to manage your own UTXOs."
                                         }
                                     }
 
@@ -1779,10 +1832,15 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                                                             "Want 1-click BCH tipping?"
                                                         }
                                                         p { class: "text-muted-foreground",
-                                                            "Activate your self-custodial Bitcoin Cash wallet at /bchwallet, or scan the BIP-21 QR below with any external BCH wallet."
+                                                            "Activate your self-custodial Bitcoin Cash wallet in /wallet, or scan the BIP-21 QR below with any external BCH wallet."
                                                         }
                                                         Link {
-                                                            to: crate::routes::Route::BchWallet { tab: None },
+                                                            to: crate::routes::Route::WalletHub {
+                                                                asset: Some("bch".to_string()),
+                                                                wallet: None,
+                                                                tab: None,
+                                                                uri: None,
+                                                            },
                                                             class: "inline-flex items-center px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-semibold transition",
                                                             "Open BCH Wallet →"
                                                         }
@@ -2027,7 +2085,12 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                                                     "Accept the Scruple wallet terms and initialize your 24-word Funding Key before sending Scruple tips."
                                                 }
                                                 Link {
-                                                    to: crate::routes::Route::ScrupleWallet { tab: None, uri: None },
+                                                    to: crate::routes::Route::WalletHub {
+                                                        asset: Some("xsl".to_string()),
+                                                        wallet: None,
+                                                        tab: None,
+                                                        uri: None,
+                                                    },
                                                     class: "inline-flex items-center px-3 py-1.5 rounded-lg bg-teal-600 hover:bg-teal-700 text-white font-semibold transition",
                                                     "Open Scruple Wallet →"
                                                 }
@@ -2250,7 +2313,7 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                                                 scruple_error.set(None);
                                                 spawn(async move {
                                                     if !scruple::check_terms_accepted() {
-                                                        scruple_error.set(Some("Accept Scruple Wallet terms at /scruplewallet first.".to_string()));
+                                                        scruple_error.set(Some("Accept Scruple Wallet terms in /wallet first.".to_string()));
                                                         scruple_sending.set(false);
                                                         return;
                                                     }
@@ -2307,9 +2370,9 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                                                     "Signing & Broadcasting L1…"
                                                 }
                                             } else if use_ecash_rail {
-                                                "℈ Send {format_scruple_auto(*scruple_amount_grains.read())} Tip"
+                                                "Send {format_scruple_auto(*scruple_amount_grains.read())} Tip"
                                             } else {
-                                                "℈ Send {format_scruple_auto(*scruple_amount_grains.read())} On-Chain"
+                                                "Send {format_scruple_auto(*scruple_amount_grains.read())} On-Chain"
                                             }
                                         }
 

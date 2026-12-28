@@ -32,6 +32,7 @@ pub fn BchBalanceHero(
     let last_error = store.last_error().read().clone();
     let published_addr = store.prefs().read().last_published_address.clone();
 
+    let hide_balances = crate::components::wallet_shared::is_balance_hidden();
     let fiat_str = format_bch_fiat(spendable);
     let (status_badge_cls, status_text) = match transport_mode {
         BchTransportMode::LiveWebSocket => (
@@ -66,18 +67,22 @@ pub fn BchBalanceHero(
                         }
                     }
                     div { class: "text-2xl sm:text-3xl font-bold tracking-tight text-foreground font-mono tabular-nums break-all",
-                        "{format_bch_unit(spendable, unit)}"
+                        if hide_balances { "••••" } else { "{format_bch_unit(spendable, unit)}" }
                     }
                     div { class: "flex flex-wrap items-center gap-2 text-xs text-muted-foreground",
-                        if let Some(ref fiat) = fiat_str {
-                            span { class: "font-semibold text-emerald-600 dark:text-emerald-400 tabular-nums",
-                                "≈ {fiat}"
+                        if hide_balances {
+                            span { class: "font-mono", "Balance hidden" }
+                        } else {
+                            if let Some(ref fiat) = fiat_str {
+                                span { class: "font-semibold text-emerald-600 dark:text-emerald-400 tabular-nums",
+                                    "≈ {fiat}"
+                                }
+                                span { "·" }
                             }
+                            span { class: "font-mono tabular-nums", "{format_bch_alt(spendable, unit)}" }
                             span { "·" }
+                            span { class: "tabular-nums", "~{fee_rate} sat/B" }
                         }
-                        span { class: "font-mono tabular-nums", "{format_bch_alt(spendable, unit)}" }
-                        span { "·" }
-                        span { class: "tabular-nums", "~{fee_rate} sat/B" }
                     }
                 }
 

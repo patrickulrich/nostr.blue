@@ -912,20 +912,32 @@ pub fn deflock_home() -> RoutePath {
 
 // ─── Wallets ────────────────────────────────────────────────────────────
 
+pub fn wallet_hub(
+    asset: Option<&str>,
+    wallet: Option<&str>,
+    tab: Option<&str>,
+    uri: Option<&str>,
+) -> RoutePath {
+    with_optional_query(
+        "/wallet",
+        &[("asset", asset), ("wallet", wallet), ("tab", tab), ("uri", uri)],
+    )
+}
+
 pub fn cashu_wallet() -> RoutePath {
-    RoutePath("/cashuwallet".to_string())
+    wallet_hub(Some("btc"), Some("cashu"), None, None)
 }
 
 pub fn scruple_wallet(tab: Option<&str>, uri: Option<&str>) -> RoutePath {
-    with_optional_query("/scruplewallet", &[("tab", tab), ("uri", uri)])
+    wallet_hub(Some("xsl"), None, tab, uri)
 }
 
 pub fn bch_wallet(tab: Option<&str>) -> RoutePath {
-    with_optional_query("/bchwallet", &[("tab", tab)])
+    wallet_hub(Some("bch"), None, tab, None)
 }
 
 pub fn spark_wallet(tab: Option<&str>) -> RoutePath {
-    with_optional_query("/sparkwallet", &[("tab", tab)])
+    wallet_hub(Some("btc"), Some("spark"), tab, None)
 }
 
 // ─── Other Verticals (Recipes, Pinboards, Badges, Packs, Polls, etc.) ───

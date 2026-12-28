@@ -5,18 +5,21 @@ use super::types::PublishResult;
 use super::{get_client, HAS_SIGNER};
 use dioxus::prelude::ReadableExt;
 use nostr_sdk::prelude::*;
-/// Publish profile metadata (Kind 0) with relay feedback
-///
-/// Updates the user's Nostr profile with the provided metadata
-pub async fn publish_metadata_tracked(
+/// Publish profile metadata (Kind 0) with optional extra event tags (e.g.
+/// `["clink_offer", "noffer1..."]`) and relay feedback.
+pub async fn publish_metadata_with_extra_tags(
     metadata: Metadata,
+    extra_tags: Vec<Tag>,
 ) -> std::result::Result<PublishResult, String> {
     let client = get_client().ok_or("Client not initialized")?;
     if !*HAS_SIGNER.read() {
         return Err("No signer available".to_string());
     }
     log::info!("Publishing profile metadata");
-    let builder = metadata.into_event_builder();
+    let mut builder = metadata.into_event_builder();
+    if !extra_tags.is_empty() {
+        builder = builder.tags(extra_tags);
+    }
     let (queue_id, event) = crate::stores::publish_queue::enqueue_builder_tracked(
         builder,
         crate::stores::publish_queue::types::QueueEventType::Profile,
@@ -33,6 +36,15 @@ pub async fn publish_metadata_tracked(
     let result = PublishResult::queued(queue_id, event_id);
     log::info!("Metadata queued: {}", result.event_id);
     Ok(result)
+}
+
+/// Publish profile metadata (Kind 0) with relay feedback
+///
+/// Updates the user's Nostr profile with the provided metadata
+pub async fn publish_metadata_tracked(
+    metadata: Metadata,
+) -> std::result::Result<PublishResult, String> {
+    publish_metadata_with_extra_tags(metadata, Vec::new()).await
 }
 /// Publish profile metadata (Kind 0)
 /// For relay feedback, use publish_metadata_tracked instead

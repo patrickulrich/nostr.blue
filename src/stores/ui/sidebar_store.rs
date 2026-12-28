@@ -35,11 +35,14 @@ pub enum SidebarItem {
     WebBookmarks,
     Podcasts,
     Radio,
-    #[serde(alias = "wallet")]
-    Cashu,
-    ScrupleWallet,
-    BchWallet,
-    SparkWallet,
+    #[serde(
+        alias = "wallet",
+        alias = "cashu",
+        alias = "scruple_wallet",
+        alias = "bch_wallet",
+        alias = "spark_wallet"
+    )]
+    WalletHub,
     Mostro,
     Communities,
     Topics,
@@ -121,10 +124,7 @@ impl SidebarItem {
             Self::WebBookmarks => "web_bookmarks",
             Self::Podcasts => "podcasts",
             Self::Radio => "radio",
-            Self::Cashu => "cashu",
-            Self::ScrupleWallet => "scruple_wallet",
-            Self::BchWallet => "bch_wallet",
-            Self::SparkWallet => "spark_wallet",
+            Self::WalletHub => "wallet_hub",
             Self::Mostro => "mostro",
             Self::Communities => "communities",
             Self::Topics => "topics",
@@ -181,10 +181,16 @@ impl SidebarItem {
             "web_bookmarks" => Some(Self::WebBookmarks),
             "podcasts" => Some(Self::Podcasts),
             "radio" => Some(Self::Radio),
-            "cashu" | "wallet" => Some(Self::Cashu),
-            "scruple_wallet" | "scruple" => Some(Self::ScrupleWallet),
-            "bch_wallet" | "bch" | "bitcoincash" => Some(Self::BchWallet),
-            "spark_wallet" | "spark" => Some(Self::SparkWallet),
+            "wallet_hub"
+            | "wallet"
+            | "cashu"
+            | "scruple_wallet"
+            | "scruple"
+            | "bch_wallet"
+            | "bch"
+            | "bitcoincash"
+            | "spark_wallet"
+            | "spark" => Some(Self::WalletHub),
             "mostro" => Some(Self::Mostro),
             "communities" => Some(Self::Communities),
             "topics" => Some(Self::Topics),
@@ -225,16 +231,16 @@ impl SidebarItem {
         match self {
             Self::Home | Self::Explore | Self::AIChat | Self::Chats => "text-blue-500",
             Self::Photos | Self::Shop => "text-pink-500",
-            Self::Verts | Self::Topics | Self::SparkWallet | Self::Trending => "text-orange-500",
+            Self::Verts | Self::Topics | Self::WalletHub | Self::Trending => "text-orange-500",
             Self::Videos => "text-red-500",
             Self::Live => "text-rose-500",
             Self::Nests => "text-violet-500",
             Self::Music => "text-fuchsia-500",
             Self::Podcasts | Self::Packs | Self::Highlights => "text-purple-500",
             Self::VoiceMessages | Self::PinBoards | Self::Mostro | Self::Blossom => "text-amber-500",
-            Self::Radio | Self::Workouts | Self::ScrupleWallet => "text-teal-500",
+            Self::Radio | Self::Workouts => "text-teal-500",
             Self::Articles | Self::Communities | Self::Groups | Self::Maps | Self::Weather => "text-sky-500",
-            Self::Polls | Self::Cashu | Self::BchWallet => "text-emerald-500",
+            Self::Polls => "text-emerald-500",
             Self::Recipes => "text-lime-600 dark:text-lime-400",
             Self::Calendar | Self::Events | Self::Places | Self::Sites | Self::WebBookmarks => "text-cyan-500",
             Self::Wiki | Self::Publications | Self::Attestations | Self::Faith => "text-indigo-500",
@@ -279,10 +285,7 @@ impl SidebarItem {
             | Self::Attestations => Some(AppDirectoryGroup::CommunityAndReading),
             Self::Explore
             | Self::Trending
-            | Self::Cashu
-            | Self::ScrupleWallet
-            | Self::BchWallet
-            | Self::SparkWallet
+            | Self::WalletHub
             | Self::Mostro
             | Self::Shop
             | Self::Code
@@ -327,10 +330,7 @@ impl SidebarItem {
         Self::WebBookmarks,
         Self::Podcasts,
         Self::Radio,
-        Self::Cashu,
-        Self::ScrupleWallet,
-        Self::BchWallet,
-        Self::SparkWallet,
+        Self::WalletHub,
         Self::Mostro,
         Self::Communities,
         Self::Topics,
@@ -390,24 +390,25 @@ impl SidebarItem {
              | SidebarItem::AIChat
              | SidebarItem::Groups
              | SidebarItem::Nests => true,
-            #[cfg(feature = "cashu")]
-            SidebarItem::Cashu => true,
-            #[cfg(feature = "scruple")]
-            SidebarItem::ScrupleWallet => true,
-            #[cfg(feature = "bch")]
-            SidebarItem::BchWallet => true,
-            #[cfg(feature = "spark")]
-            SidebarItem::SparkWallet => true,
+            #[cfg(any(
+                feature = "cashu",
+                feature = "scruple",
+                feature = "bch",
+                feature = "spark"
+            ))]
+            SidebarItem::WalletHub => true,
             _ => false,
         }
     }
     /// Whether this item's vertical is enabled at compile time via Cargo features.
     pub fn is_feature_enabled(&self) -> bool {
         match self {
-            SidebarItem::Cashu => cfg!(feature = "cashu"),
-            SidebarItem::ScrupleWallet => cfg!(feature = "scruple"),
-            SidebarItem::BchWallet => cfg!(feature = "bch"),
-            SidebarItem::SparkWallet => cfg!(feature = "spark"),
+            SidebarItem::WalletHub => cfg!(any(
+                feature = "cashu",
+                feature = "scruple",
+                feature = "bch",
+                feature = "spark"
+            )),
             SidebarItem::Mostro => cfg!(feature = "mostro"),
             SidebarItem::Code => cfg!(feature = "code_hosting"),
             SidebarItem::Shop => cfg!(feature = "marketplace"),
@@ -452,22 +453,20 @@ impl SidebarItem {
             SidebarItem::WebBookmarks => tr("nav.web_bookmarks"),
             SidebarItem::Podcasts => tr("nav.podcasts"),
             SidebarItem::Radio => tr("nav.radio"),
-            #[cfg(feature = "cashu")]
-            SidebarItem::Cashu => tr("nav.cashu"),
-            #[cfg(not(feature = "cashu"))]
-            SidebarItem::Cashu => String::new(),
-            #[cfg(feature = "scruple")]
-            SidebarItem::ScrupleWallet => tr("nav.scruple_wallet"),
-            #[cfg(not(feature = "scruple"))]
-            SidebarItem::ScrupleWallet => String::new(),
-            #[cfg(feature = "bch")]
-            SidebarItem::BchWallet => tr("nav.bch_wallet"),
-            #[cfg(not(feature = "bch"))]
-            SidebarItem::BchWallet => String::new(),
-            #[cfg(feature = "spark")]
-            SidebarItem::SparkWallet => tr("nav.spark_wallet"),
-            #[cfg(not(feature = "spark"))]
-            SidebarItem::SparkWallet => String::new(),
+            #[cfg(any(
+                feature = "cashu",
+                feature = "scruple",
+                feature = "bch",
+                feature = "spark"
+            ))]
+            SidebarItem::WalletHub => tr("nav.wallet_hub"),
+            #[cfg(not(any(
+                feature = "cashu",
+                feature = "scruple",
+                feature = "bch",
+                feature = "spark"
+            )))]
+            SidebarItem::WalletHub => String::new(),
             SidebarItem::Mostro => tr("nav.mostro"),
             SidebarItem::Communities => tr("nav.communities"),
             SidebarItem::Topics => tr("nav.topics"),
@@ -545,22 +544,25 @@ impl SidebarItem {
             #[cfg(not(feature = "podcasts"))]
             SidebarItem::Podcasts => None,
             SidebarItem::Radio => Some(Route::RadioHome {}),
-            #[cfg(feature = "cashu")]
-            SidebarItem::Cashu => Some(Route::CashuWallet {}),
-            #[cfg(not(feature = "cashu"))]
-            SidebarItem::Cashu => None,
-            #[cfg(feature = "scruple")]
-            SidebarItem::ScrupleWallet => Some(Route::ScrupleWallet { tab: None, uri: None }),
-            #[cfg(not(feature = "scruple"))]
-            SidebarItem::ScrupleWallet => None,
-            #[cfg(feature = "bch")]
-            SidebarItem::BchWallet => Some(Route::BchWallet { tab: None }),
-            #[cfg(not(feature = "bch"))]
-            SidebarItem::BchWallet => None,
-            #[cfg(feature = "spark")]
-            SidebarItem::SparkWallet => Some(Route::SparkWallet { tab: None }),
-            #[cfg(not(feature = "spark"))]
-            SidebarItem::SparkWallet => None,
+            #[cfg(any(
+                feature = "cashu",
+                feature = "scruple",
+                feature = "bch",
+                feature = "spark"
+            ))]
+            SidebarItem::WalletHub => Some(Route::WalletHub {
+                asset: None,
+                wallet: None,
+                tab: None,
+                uri: None,
+            }),
+            #[cfg(not(any(
+                feature = "cashu",
+                feature = "scruple",
+                feature = "bch",
+                feature = "spark"
+            )))]
+            SidebarItem::WalletHub => None,
             #[cfg(feature = "mostro")]
             SidebarItem::Mostro => Some(Route::MostroHome {}),
             #[cfg(not(feature = "mostro"))]
@@ -706,7 +708,7 @@ pub fn default_fast_pass_ids() -> Vec<String> {
         SidebarItem::Verts.id().to_string(),
         SidebarItem::Articles.id().to_string(),
         SidebarItem::Music.id().to_string(),
-        SidebarItem::Cashu.id().to_string(),
+        SidebarItem::WalletHub.id().to_string(),
         SidebarItem::Nests.id().to_string(),
         SidebarItem::Recipes.id().to_string(),
         SidebarItem::AIChat.id().to_string(),
@@ -763,17 +765,25 @@ impl FastPassEntry {
 }
 
 impl FastPassPreferencesData {
-    /// Migrate legacy Fast Pass wire IDs in place (`"wallet"` → `"cashu"`) and
-    /// deduplicate preserving first occurrence, even on builds where `cashu` is
-    /// compiled out (e.g. Play Store).
+    /// Migrate legacy Fast Pass wire IDs in place (`"wallet"`, `"cashu"`,
+    /// `"scruple_wallet"`, `"bch_wallet"`, `"spark_wallet"` → `"wallet_hub"`)
+    /// and deduplicate preserving first occurrence, even on builds where wallet
+    /// features are compiled out (e.g. Play Store).
     pub fn migrate_legacy_ids(mut self) -> Self {
         let mut out = Vec::with_capacity(self.items.len());
         let mut seen = std::collections::HashSet::new();
         for raw in self.items {
-            let canonical = if raw == "wallet" {
-                SidebarItem::Cashu.id().to_string()
-            } else {
-                raw
+            let canonical = match raw.as_str() {
+                "wallet"
+                | "cashu"
+                | "scruple_wallet"
+                | "scruple"
+                | "bch_wallet"
+                | "bch"
+                | "bitcoincash"
+                | "spark_wallet"
+                | "spark" => SidebarItem::WalletHub.id().to_string(),
+                _ => raw,
             };
             if seen.insert(canonical.clone()) {
                 out.push(canonical);
@@ -909,8 +919,13 @@ pub fn default_sidebar_items() -> Vec<SidebarItem> {
         SidebarItem::Verts,
         SidebarItem::Articles,
         SidebarItem::Music,
-        #[cfg(feature = "cashu")]
-        SidebarItem::Cashu,
+        #[cfg(any(
+            feature = "cashu",
+            feature = "scruple",
+            feature = "bch",
+            feature = "spark"
+        ))]
+        SidebarItem::WalletHub,
         SidebarItem::Videos,
         SidebarItem::Live,
         SidebarItem::Nests,
@@ -930,12 +945,6 @@ pub fn default_sidebar_items() -> Vec<SidebarItem> {
         SidebarItem::AIChat,
         SidebarItem::Shop,
         SidebarItem::Mostro,
-        #[cfg(feature = "scruple")]
-        SidebarItem::ScrupleWallet,
-        #[cfg(feature = "bch")]
-        SidebarItem::BchWallet,
-        #[cfg(feature = "spark")]
-        SidebarItem::SparkWallet,
         SidebarItem::Code,
         SidebarItem::Workouts,
         SidebarItem::Games,
@@ -1315,8 +1324,15 @@ mod tests {
     }
 
     #[test]
-    fn legacy_wallet_migrates_to_cashu_across_sidebar_and_fast_pass() {
-        // Case 1: Only "wallet" present -> migrates in-place to "cashu" and never re-emits "wallet".
+    fn legacy_wallet_ids_migrate_to_wallet_hub_across_sidebar_and_fast_pass() {
+        let has_wallet_hub = cfg!(any(
+            feature = "cashu",
+            feature = "scruple",
+            feature = "bch",
+            feature = "spark"
+        ));
+
+        // Case 1: Only "wallet" present -> migrates in-place to "wallet_hub" and never re-emits legacy IDs.
         let wallet_only: SidebarPreferencesData = serde_json::from_str(
             r#"{"items_order": ["home", "wallet", "explore"], "items_per_page": 8, "version": 2}"#,
         )
@@ -1325,38 +1341,33 @@ mod tests {
         assert_eq!(migrated.version, crate::stores::user_prefs::SIDEBAR_SCHEMA_VERSION);
         let serialized = serde_json::to_string(&migrated).expect("serialize migrated sidebar");
         assert!(!serialized.contains("\"wallet\""));
-        #[cfg(feature = "cashu")]
-        {
-            assert_eq!(migrated.items_order[1], SidebarItem::Cashu);
-            assert!(serialized.contains("\"cashu\""));
-        }
-        #[cfg(not(feature = "cashu"))]
-        {
-            assert!(!migrated.items_order.contains(&SidebarItem::Cashu));
+        assert!(!serialized.contains("\"cashu\""));
+        if has_wallet_hub {
+            assert_eq!(migrated.items_order[1], SidebarItem::WalletHub);
+            assert!(serialized.contains("\"wallet_hub\""));
+        } else {
+            assert!(!migrated.items_order.contains(&SidebarItem::WalletHub));
         }
 
-        // Case 2: Both "wallet" and "cashu" present -> deduplicates to a single "cashu" at first occurrence.
-        let both: SidebarPreferencesData = serde_json::from_str(
-            r#"{"items_order": ["home", "wallet", "explore", "cashu"], "items_per_page": 8, "version": 2}"#,
+        // Case 2: Multiple legacy standalone wallet items present -> collapse to a single WalletHub at first occurrence.
+        let multi: SidebarPreferencesData = serde_json::from_str(
+            r#"{"items_order": ["home", "spark_wallet", "explore", "cashu", "bch_wallet", "scruple_wallet"], "items_per_page": 8, "version": 2}"#,
         )
-        .expect("both wallet+cashu sidebar deserializes");
-        let migrated_both = both.migrate_to_latest();
-        let cashu_count = migrated_both
+        .expect("multi legacy wallet sidebar deserializes");
+        let migrated_multi = multi.migrate_to_latest();
+        let hub_count = migrated_multi
             .items_order
             .iter()
-            .filter(|i| **i == SidebarItem::Cashu)
+            .filter(|i| **i == SidebarItem::WalletHub)
             .count();
-        #[cfg(feature = "cashu")]
-        {
-            assert_eq!(cashu_count, 1);
-            assert_eq!(migrated_both.items_order[1], SidebarItem::Cashu);
-        }
-        #[cfg(not(feature = "cashu"))]
-        {
-            assert_eq!(cashu_count, 0);
+        if has_wallet_hub {
+            assert_eq!(hub_count, 1);
+            assert_eq!(migrated_multi.items_order[1], SidebarItem::WalletHub);
+        } else {
+            assert_eq!(hub_count, 0);
         }
 
-        // Case 3: Neither present -> appends Cashu only when feature enabled; defaults emit only "cashu".
+        // Case 3: None present -> appends WalletHub only when wallet feature enabled.
         let neither: SidebarPreferencesData = serde_json::from_str(
             r#"{"items_order": ["home", "explore"], "items_per_page": 8, "version": 2}"#,
         )
@@ -1364,25 +1375,32 @@ mod tests {
         let migrated_neither = neither.migrate_to_latest();
         let serialized_neither = serde_json::to_string(&migrated_neither).unwrap();
         assert!(!serialized_neither.contains("\"wallet\""));
-        #[cfg(feature = "cashu")]
-        assert!(migrated_neither.items_order.contains(&SidebarItem::Cashu));
-        #[cfg(not(feature = "cashu"))]
-        assert!(!migrated_neither.items_order.contains(&SidebarItem::Cashu));
+        assert_eq!(
+            migrated_neither.items_order.contains(&SidebarItem::WalletHub),
+            has_wallet_hub
+        );
 
-        // Fast Pass: all three cases (even on playstore where cashu is disabled, "wallet" -> "cashu").
+        // Fast Pass: all legacy wallet wire IDs normalize to "wallet_hub" and deduplicate even on playstore.
         let fp_wallet_only = FastPassPreferencesData {
             items: vec!["photos".into(), "wallet".into(), "music".into()],
             max_slots: 8,
         }
         .migrate_legacy_ids();
-        assert_eq!(fp_wallet_only.items, vec!["photos", "cashu", "music"]);
+        assert_eq!(fp_wallet_only.items, vec!["photos", "wallet_hub", "music"]);
 
-        let fp_both = FastPassPreferencesData {
-            items: vec!["photos".into(), "wallet".into(), "music".into(), "cashu".into()],
+        let fp_multi = FastPassPreferencesData {
+            items: vec![
+                "photos".into(),
+                "cashu".into(),
+                "music".into(),
+                "spark_wallet".into(),
+                "bch_wallet".into(),
+                "scruple_wallet".into(),
+            ],
             max_slots: 8,
         }
         .migrate_legacy_ids();
-        assert_eq!(fp_both.items, vec!["photos", "cashu", "music"]);
+        assert_eq!(fp_multi.items, vec!["photos", "wallet_hub", "music"]);
 
         let fp_neither = FastPassPreferencesData {
             items: vec!["photos".into(), "music".into()],
@@ -1392,11 +1410,15 @@ mod tests {
         assert_eq!(fp_neither.items, vec!["photos", "music"]);
 
         let fp_defaults = default_fast_pass_ids();
-        assert!(fp_defaults.contains(&"cashu".to_string()));
+        assert!(fp_defaults.contains(&"wallet_hub".to_string()));
         assert!(!fp_defaults.contains(&"wallet".to_string()));
-        assert_eq!(SidebarItem::from_id("wallet"), Some(SidebarItem::Cashu));
-        assert_eq!(SidebarItem::from_id("cashu"), Some(SidebarItem::Cashu));
-        assert_eq!(SidebarItem::Cashu.id(), "cashu");
+        assert!(!fp_defaults.contains(&"cashu".to_string()));
+        assert_eq!(SidebarItem::from_id("wallet"), Some(SidebarItem::WalletHub));
+        assert_eq!(SidebarItem::from_id("cashu"), Some(SidebarItem::WalletHub));
+        assert_eq!(SidebarItem::from_id("spark_wallet"), Some(SidebarItem::WalletHub));
+        assert_eq!(SidebarItem::from_id("bch_wallet"), Some(SidebarItem::WalletHub));
+        assert_eq!(SidebarItem::from_id("scruple_wallet"), Some(SidebarItem::WalletHub));
+        assert_eq!(SidebarItem::WalletHub.id(), "wallet_hub");
     }
 
     #[test]
@@ -1426,10 +1448,7 @@ mod tests {
                 | SidebarItem::WebBookmarks
                 | SidebarItem::Podcasts
                 | SidebarItem::Radio
-                | SidebarItem::Cashu
-                | SidebarItem::ScrupleWallet
-                | SidebarItem::BchWallet
-                | SidebarItem::SparkWallet
+                | SidebarItem::WalletHub
                 | SidebarItem::Mostro
                 | SidebarItem::Communities
                 | SidebarItem::Topics
@@ -1464,7 +1483,7 @@ mod tests {
             }
         }
         assert_eq!(seen.len(), SidebarItem::ALL.len());
-        assert_eq!(SidebarItem::ALL.len(), 54);
+        assert_eq!(SidebarItem::ALL.len(), 51);
     }
 
     #[test]

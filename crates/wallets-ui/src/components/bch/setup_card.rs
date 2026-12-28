@@ -10,7 +10,10 @@ use crate::stores::bch::{self, BchWalletStatus, BchWalletStoreStoreExt, BCH_WALL
 use crate::stores::{auth_store, onboarding};
 
 #[component]
-pub fn BchSetupCard() -> Element {
+pub fn BchSetupCard(
+    #[props(default)]
+    on_activated: Option<EventHandler<()>>,
+) -> Element {
     let auth = auth_store::AUTH_STATE.read();
     let status = BCH_WALLET.resolve().status().read().clone();
     let terms = *BCH_WALLET.resolve().terms_accepted().read();
@@ -42,6 +45,9 @@ pub fn BchSetupCard() -> Element {
             TermsAcceptanceModal {
                 terms: Terms::Bch,
                 on_accept: move |_| {
+                    if let Some(cb) = on_activated {
+                        cb.call(());
+                    }
                     crate::platform::spawn::spawn_forever_catch_unwind(
                         "bch_terms_init",
                         async move {
@@ -125,6 +131,9 @@ pub fn BchSetupCard() -> Element {
                     r#type: "button",
                     class: "inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold transition cursor-pointer",
                     onclick: move |_| {
+                        if let Some(cb) = on_activated {
+                            cb.call(());
+                        }
                         spawn(async move {
                             let _ = bch::init_wallet().await;
                         });
@@ -149,6 +158,9 @@ pub fn BchSetupCard() -> Element {
                     r#type: "button",
                     class: "inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold transition cursor-pointer",
                     onclick: move |_| {
+                        if let Some(cb) = on_activated {
+                            cb.call(());
+                        }
                         spawn(async move {
                             let _ = bch::init_wallet().await;
                         });

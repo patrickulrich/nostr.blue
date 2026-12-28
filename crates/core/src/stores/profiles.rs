@@ -44,6 +44,8 @@ pub struct Profile {
     pub lud06: Option<String>,
     /// Optional Bitcoin Cash CashAddr from custom `kind:0` `bch_address` (bare or prefixed).
     pub bch_address: Option<String>,
+    /// Optional CLINK payment offer (`noffer1…`) from `kind:0` JSON `clink_offer` or `["clink_offer", ...]` tag.
+    pub clink_offer: Option<String>,
     pub website: Option<String>,
     /// Whether this account is a bot (NIP-24)
     pub bot: Option<bool>,
@@ -78,6 +80,7 @@ impl PartialEq for Profile {
             && self.lud16 == other.lud16
             && self.lud06 == other.lud06
             && self.bch_address == other.bch_address
+            && self.clink_offer == other.clink_offer
             && self.website == other.website
             && self.bot == other.bot
             && self.birthday == other.birthday
@@ -549,6 +552,14 @@ pub fn profile_to_metadata(profile: &Profile) -> nostr::nips::nip01::Metadata {
             .custom
             .insert("bch_address".to_string(), serde_json::Value::String(bare));
     }
+    if let Some(offer) = &profile.clink_offer
+        && !offer.trim().is_empty()
+    {
+        metadata.custom.insert(
+            "clink_offer".to_string(),
+            serde_json::Value::String(offer.trim().to_string()),
+        );
+    }
     metadata
 }
 
@@ -731,6 +742,7 @@ fn empty_profile(pubkey: &str) -> Profile {
         lud16: None,
         lud06: None,
         bch_address: None,
+        clink_offer: None,
         website: None,
         bot: None,
         birthday: None,
@@ -861,6 +873,10 @@ pub fn parse_profile_event(event: &Event) -> Result<Profile, String> {
             .filter(|s| !s.is_empty())
             .map(String::from),
         bch_address: nostrblue_protocol::bch_tips::parse_kind0_bch_address(content),
+        clink_offer: nostrblue_protocol::clink::parse_kind0_clink_offer(
+            content,
+            event.tags.as_slice(),
+        ),
         website: metadata
             .get("website")
             .and_then(|v| v.as_str())
@@ -1256,6 +1272,14 @@ pub fn metadata_to_profile(pubkey: String, metadata: &Metadata) -> Profile {
             .iter()
             .find_map(|k| metadata.custom.get(*k).and_then(|v| v.as_str()))
             .and_then(|raw| nostrblue_protocol::bch_tips::normalize_cashaddr(raw).ok()),
+        clink_offer: metadata
+            .custom
+            .get("clink_offer")
+            .and_then(|v| v.as_str())
+            .and_then(|raw| {
+                nostrblue_protocol::clink::ClinkPointerParser::parse_offer(raw)
+                    .map(|_| raw.trim().to_string())
+            }),
         website: metadata
             .website
             .as_ref()

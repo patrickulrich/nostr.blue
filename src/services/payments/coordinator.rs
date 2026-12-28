@@ -155,6 +155,15 @@ pub fn evaluate_available_rails(target: &PaymentTarget) -> Vec<AvailableRailOpti
             #[cfg(feature = "spark")]
             (PaymentAsset::BtcSats, rail_ids::SPARK) => rails::spark::evaluate_spark(spec, target),
             (PaymentAsset::BtcSats, rail_ids::NWC) => rails::lightning::evaluate_nwc(spec, target),
+            #[cfg(any(
+                feature = "cashu",
+                feature = "scruple",
+                feature = "bch",
+                feature = "spark"
+            ))]
+            (PaymentAsset::BtcSats, rail_ids::CLINK_DEBIT) => {
+                rails::lightning::evaluate_clink_debit(spec, target)
+            }
             (PaymentAsset::BtcSats, rail_ids::WEBLN) => {
                 rails::lightning::evaluate_webln(spec, target)
             }
@@ -250,6 +259,13 @@ pub async fn pay_via_rail(
         #[cfg(feature = "spark")]
         rail_ids::SPARK => rails::spark::pay_spark(target).await,
         rail_ids::NWC => rails::lightning::pay_nwc(target).await,
+        #[cfg(any(
+            feature = "cashu",
+            feature = "scruple",
+            feature = "bch",
+            feature = "spark"
+        ))]
+        rail_ids::CLINK_DEBIT => rails::lightning::pay_clink_debit(target).await,
         rail_ids::WEBLN => rails::lightning::pay_webln(target).await,
         #[cfg(feature = "cashu")]
         rail_ids::CASHU_DIRECT => rails::cashu::pay_direct(target, selected_mint).await,

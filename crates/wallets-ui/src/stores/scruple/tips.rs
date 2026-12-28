@@ -746,6 +746,117 @@ pub async fn publish_my_tip_config(
     Ok(cfg)
 }
 
+/// Structured outcome of publishing Scruple receiving targets to Nostr
+/// (NIP-A3 `kind:10133` L1 address and/or `kind:10022` instant eCash tip config).
+/// Never modifies `kind:0` profile metadata.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScrupleProfilePublishResult {
+    pub l1_nipa3_address: Option<String>,
+    pub ecash_10022_mints: Option<usize>,
+    pub warnings: Vec<String>,
+}
+
+/// Publish the signed-in user's Scruple L1 receiving address (`xsl1p…`) via
+/// canonical NIP-A3 `kind:10133` (`["payto", "scruple", "xsl1p..."]`) using safe
+/// read-modify-write across local DB, DISCOVERY indexers, and outbox relays.
+///
+/// Strictly adheres to `/home/patrick/nips/A3.md` and never writes non-standard
+/// fields to `kind:0`.
+pub async fn publish_my_l1_payto_address(address: &str) -> Result<String, String> {
+    if !*nostr_client::HAS_SIGNER.peek() {
+        return Err("Sign in with a signer to publish your Scruple address".to_string());
+    }
+    let trimmed = address.trim();
+    let stripped = trimmed
+        .strip_prefix("scruple:")
+        .or_else(|| trimmed.strip_prefix("SCRUPLE:"))
+        .unwrap_or(trimmed)
+        .trim();
+    if !nostrblue_protocol::scruple_tips::is_valid_scruple_l1_address(stripped) {
+        return Err("Invalid Scruple L1 address format (expected xsl1p… / xsl1z…)".to_string());
+    }
+    let canonical = stripped.to_ascii_lowercase();
+    crate::utils::nips::nipa3::upsert_payment_target("scruple", &canonical).await?;
+    update_scruple_prefs(|p| p.last_published_l1_payto_address = Some(canonical.clone()));
+    Ok(canonical)
+}
+
+/// Publish selected Scruple Nostr receiving standards in one action:
+/// - `publish_nipa3_l1`: NIP-A3 `kind:10133` (`["payto", "scruple", "xsl1p..."]`)
+/// - `publish_ecash_10022`: Replaceable `kind:10022` Scruple Tips config
+///
+/// Succeeds if at least one selected target publishes, returning any secondary
+/// error in `warnings`.
+pub async fn publish_my_scruple_profile(
+    publish_nipa3_l1: bool,
+    publish_ecash_10022: bool,
+    l1_address_override: Option<&str>,
+) -> Result<ScrupleProfilePublishResult, String> {
+    if !publish_nipa3_l1 && !publish_ecash_10022 {
+        return Err("Select at least one Scruple receiving option to publish".to_string());
+    }
+
+    let mut out = ScrupleProfilePublishResult::default();
+    let mut hard_errors: Vec<String> = Vec::new();
+
+    if publish_nipa3_l1 {
+        let addr_opt = l1_address_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| SCRUPLE_WALLET.resolve().current_l1_address().peek().clone());
+        match addr_opt {
+            Some(addr) => match publish_my_l1_payto_address(&addr).await {
+                Ok(canonical) => out.l1_nipa3_address = Some(canonical),
+                Err(e) => hard_errors.push(format!("NIP-A3 L1: {e}")),
+            },
+            None => hard_errors.push(
+                "NIP-A3 L1: initialize Scruple wallet first to derive an L1 address".to_string(),
+            ),
+        }
+    }
+
+    if publish_ecash_10022 {
+        match publish_my_tip_config(None).await {
+            Ok(cfg) => out.ecash_10022_mints = Some(cfg.mints.len()),
+            Err(e) => hard_errors.push(format!("eCash Tips (kind:10022): {e}")),
+        }
+    }
+
+    if out.l1_nipa3_address.is_none() && out.ecash_10022_mints.is_none() {
+        return Err(hard_errors.join(" · "));
+    }
+    out.warnings = hard_errors;
+    Ok(out)
+}
+
+/// Reactive read of the signed-in user's currently cached NIP-A3 `kind:10133`
+/// `"scruple"` L1 receiving address (tracks `PAYTO_TARGETS_VERSION`).
+pub fn get_own_nipa3_scruple_address_tracked() -> Option<String> {
+    let _ver = *crate::stores::payto_targets_cache::PAYTO_TARGETS_VERSION.read();
+    let my_pk = auth_store::get_pubkey()?.trim().to_ascii_lowercase();
+    crate::stores::payto_targets_cache::peek_targets(&my_pk)?
+        .into_iter()
+        .find(|t| t.payto_type == "scruple")
+        .map(|t| t.address)
+}
+
+/// Force-refresh both the signed-in user's NIP-A3 `kind:10133` payment targets
+/// and replaceable `kind:10022` Scruple Tip config from relays & indexers.
+pub async fn refresh_own_scruple_profile_status() {
+    let Some(my_pk) = auth_store::get_pubkey().map(|s| s.trim().to_ascii_lowercase()) else {
+        return;
+    };
+    let (_, tip_cfg_res) = futures::future::join(
+        crate::stores::payto_targets_cache::refresh_targets(my_pk.clone()),
+        fetch_tip_config(&my_pk, true),
+    )
+    .await;
+    if let Ok(Some(cfg)) = tip_cfg_res {
+        SCRUPLE_WALLET.resolve().my_tip_config().set(Some(cfg));
+    }
+}
+
 /// Parameters for sending a `kind:9322` Scruple Tip.
 #[derive(Clone, Debug)]
 pub struct SendScrupleTipRequest {

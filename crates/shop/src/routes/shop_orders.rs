@@ -827,7 +827,7 @@ fn BuyerPendingPaymentBox(
                                 }
                             }
                             p { class: "text-center font-bold text-teal-600 dark:text-teal-400",
-                                "℈ {format_scruple_auto(order.amount_grains.unwrap_or(0))}"
+                                "{format_scruple_auto(order.amount_grains.unwrap_or(0))}"
                             }
                             div { class: "flex items-center gap-2",
                                 code { class: "text-[11px] font-mono break-all flex-1 bg-background p-2 rounded border border-border", "{l1_addr}" }

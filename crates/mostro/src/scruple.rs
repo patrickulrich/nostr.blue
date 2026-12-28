@@ -42,13 +42,13 @@ pub fn is_scruple_currency(code: &str) -> bool {
     code.trim().eq_ignore_ascii_case(SCRUPLE_CODE)
 }
 
-/// Format an XSL amount with the `℈` symbol (`"℈ 10 XSL"`).
+/// Format an XSL amount with its ticker (`"10 XSL"`).
 pub fn format_xsl_display(amount_display: &str) -> String {
     let trimmed = amount_display.trim();
     if trimmed.is_empty() {
-        format!("{SCRUPLE_SYMBOL} {SCRUPLE_CODE}")
+        SCRUPLE_CODE.to_string()
     } else {
-        format!("{SCRUPLE_SYMBOL} {trimmed} {SCRUPLE_CODE}")
+        format!("{trimmed} {SCRUPLE_CODE}")
     }
 }
 

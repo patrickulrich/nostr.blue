@@ -733,6 +733,7 @@ async fn resolve_pubkeys(pubkeys: Vec<String>) -> Vec<UserEntry> {
                                 lud16: None,
                                 lud06: None,
                                 bch_address: None,
+                                clink_offer: None,
                                 website: None,
                                 bot: None,
                                 birthday: None,

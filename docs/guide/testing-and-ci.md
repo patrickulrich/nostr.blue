@@ -15,7 +15,7 @@ Standard maintainer workflow:
   3. `native-checks`: `dx check --platform linux`, per-crate + root `desktop --all-targets` clippy (including `nostrblue-cashu-engine --no-default-features --features native`), `wasm32` clippy, `mobile` clippy, `playstore` clippy, workspace/desktop/host-web/`playstore` test suites (including `tests/sdk45_semantics.rs` and `tests/source_hygiene.rs`). Post-Phase-1B single-process `rustc --test` peak RSS dropped from **15.11 GiB → 7.35 GiB (-51.4%)**, enabling `CARGO_BUILD_JOBS=2` on test-binary compilation.
   4. `android-build`: Builds **both** the FOSS `mobile` debug APK (`com.nostr.blue.foss`) and Play Store dry-run debug AAB (`com.nostr.blue`), auditing both via `./scripts/verify-android-variants.sh`.
   5. `web-e2e`: Builds `examples/e2e_relay.rs` (`MockRelay`) + `web,e2e` bundle and runs the Playwright E2E suite (`e2e/`).
-  6. `wasm-size`: Builds all 6 lazy WASM worker sidecars + split release WASM (`RUSTFLAGS="-C link-arg=-O0 --remap-path-prefix=..." dx build --release --wasm-split --features wasm_split --debug-symbols=false`) and runs `WASM_REQUIRE_SPLIT=1 ./scripts/check-wasm-size.sh`, enforcing BOTH the shared first-visit gzip budget from `scripts/wasm-budget.env` (`8,600,000 B` / `8.20 MiB` after Phase 3 vs `7.72 MiB` measured = **-60.3%** vs the `19.45 MiB` baseline, with `11.35 MiB` gzip deferred across 14 coarse `wasm-split` chunks + `8.38 MiB` gzip across 6 lazy Web Worker sidecars) AND the 14-chunk vertical isolation & leakage gate (emitting `twiggy top`/`monos`/`dominators` summaries; **also enforced identically in `.github/workflows/deploy.yml`** so production deploys cannot drift above budget or leak verticals into `main.wasm`).
+  6. `wasm-size`: Builds all 6 lazy WASM worker sidecars + split release WASM (`RUSTFLAGS="-C link-arg=-O0 --remap-path-prefix=..." dx build --release --wasm-split --features wasm_split --debug-symbols=false`) and runs `WASM_REQUIRE_SPLIT=1 ./scripts/check-wasm-size.sh`, enforcing BOTH the shared first-visit gzip budget from `scripts/wasm-budget.env` AND the 17-chunk vertical isolation & leakage gate (including the `wallets` chunk backing `/wallet`; **also enforced identically in `.github/workflows/deploy.yml`** so production deploys cannot drift above budget or leak verticals into `main.wasm`).
 
 ---
 
@@ -103,7 +103,7 @@ cargo test --no-default-features --features playstore
   - Refresh local upstream snapshots with `./scripts/sync-specs.sh` (supports `--local-root <dir>` for offline/local-clone sync).
   - `cargo test -p nostrblue-protocol -- nips_registry` verifies `canonical_upstream_url()` non-404 / uppercase hex URLs, `NKBIP_CATALOG` 8-entry big-endian `naddr` decoding, NBIP/Community routing, and `spec_links` rewriting (`#fragment` preservation, `[[NIP-XX]]`/`[[NBIP-XX]]`/`[[NKBIP-XX]]`).
   - `test_all_notes_files_exist_and_are_synced_on_disk` enforces a strict 1:1 match between `SUPPORTED_SPECS` and `.md` files under `assets/docs/nips/`.
-- **`tests/source_hygiene.rs`** (26 tests covering source-level invariants + fixture verification):
+- **`tests/source_hygiene.rs`** (29 tests covering source-level invariants + fixture verification, including Rule 18 Dioxus 0.8-readiness: `no_direct_dioxus_core_references_or_deps`, `no_private_fields_in_pub_store_derives`, `no_removed_dioxus_08_apis`):
   1. `no_use_drop_call_spawns_a_scope_bound_task`
   2. `the_platform_layer_does_not_import_upward`
   3. `zap_receipts_are_matched_only_by_the_verifier`

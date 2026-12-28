@@ -1,6 +1,8 @@
 pub mod account_roster;
 pub mod auth_store;
 pub mod bookmarks;
+#[cfg(any(feature = "cashu", feature = "scruple", feature = "bch", feature = "spark"))]
+pub mod clink_store;
 pub mod content;
 pub mod edit_cache;
 pub mod entity_store;
@@ -30,6 +32,7 @@ pub mod subscription_coordinator;
 #[allow(clippy::disallowed_methods)] // DRY wrapper: sanctioned raw SDK access lives here (see clippy.toml)
 pub mod subscription_manager;
 pub mod ui;
+pub mod wallet_balance_cache;
 
 pub use content::draft_store;
 pub use content::local_draft_store;

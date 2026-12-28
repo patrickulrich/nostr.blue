@@ -181,7 +181,7 @@ pub fn format_market_price(amount: f64, currency: &str) -> String {
     if code == "XSL" {
         let formatted = format!("{amount:.8}");
         let trimmed = formatted.trim_end_matches('0').trim_end_matches('.');
-        return format!("℈{trimmed} XSL");
+        return format!("{trimmed} XSL");
     }
     if is_zero_decimal_currency(&code) {
         let whole = format_int_commas(amount.round() as u64);
@@ -240,7 +240,7 @@ pub fn format_market_price_compact(amount: f64, currency: &str) -> String {
     if code == "XSL" {
         let formatted = format!("{amount:.8}");
         let trimmed = formatted.trim_end_matches('0').trim_end_matches('.');
-        return format!("℈{trimmed}");
+        return format!("{trimmed} XSL");
     }
     if is_zero_decimal_currency(&code) {
         let whole = format_int_commas(amount.round() as u64);
@@ -410,8 +410,8 @@ mod tests {
     #[test]
     fn test_scruple_and_bch_formatting() {
         assert_eq!(currency_symbol("XSL"), Some("℈"));
-        assert_eq!(format_market_price(1.25, "XSL"), "℈1.25 XSL");
-        assert_eq!(format_market_price_compact(1.25, "XSL"), "℈1.25");
+        assert_eq!(format_market_price(1.25, "XSL"), "1.25 XSL");
+        assert_eq!(format_market_price_compact(1.25, "XSL"), "1.25 XSL");
         assert_eq!(format_market_price(50_000.0, "grains"), "50,000 grains");
         assert_eq!(format_market_price(0.001, "BCH"), "0.001 BCH");
         assert_eq!(format_market_price(50_000.0, "bch-sat"), "50,000 BCH sats");
