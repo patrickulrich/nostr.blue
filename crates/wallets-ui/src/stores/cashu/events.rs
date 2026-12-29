@@ -610,19 +610,67 @@ pub async fn fetch_tokens() -> Result<(), String> {
         }
     }
 }
-/// Create a history event (kind 7376)
+/// Create a history event (kind 7376) with default `"sat"` unit.
 pub async fn create_history_event(
     direction: &str,
     amount: u64,
     created_tokens: Vec<String>,
     destroyed_tokens: Vec<String>,
 ) -> Result<(), String> {
-    create_history_event_full(direction, amount, created_tokens, destroyed_tokens, vec![]).await
+    create_history_event_full_with_unit(
+        direction,
+        amount,
+        "sat",
+        created_tokens,
+        destroyed_tokens,
+        vec![],
+    )
+    .await
 }
-/// Create a history event with full control over all fields
+
+/// Create a history event (kind 7376) with explicit currency unit.
+pub async fn create_history_event_with_unit(
+    direction: &str,
+    amount: u64,
+    unit: &str,
+    created_tokens: Vec<String>,
+    destroyed_tokens: Vec<String>,
+) -> Result<(), String> {
+    create_history_event_full_with_unit(
+        direction,
+        amount,
+        unit,
+        created_tokens,
+        destroyed_tokens,
+        vec![],
+    )
+    .await
+}
+
+/// Create a history event with full control over all fields (defaults to `"sat"` unit).
 pub async fn create_history_event_full(
     direction: &str,
     amount: u64,
+    created_tokens: Vec<String>,
+    destroyed_tokens: Vec<String>,
+    redeemed_tokens: Vec<String>,
+) -> Result<(), String> {
+    create_history_event_full_with_unit(
+        direction,
+        amount,
+        "sat",
+        created_tokens,
+        destroyed_tokens,
+        redeemed_tokens,
+    )
+    .await
+}
+
+/// Create a history event with full control over all fields and explicit currency unit.
+pub async fn create_history_event_full_with_unit(
+    direction: &str,
+    amount: u64,
+    unit: &str,
     created_tokens: Vec<String>,
     destroyed_tokens: Vec<String>,
     redeemed_tokens: Vec<String>,
@@ -658,13 +706,18 @@ pub async fn create_history_event_full(
             log::warn!("Skipping invalid redeemed token ID: {}", token_id);
         }
     }
+    let normalized_unit = if unit.trim().is_empty() {
+        "sat".to_string()
+    } else {
+        unit.trim().to_ascii_lowercase()
+    };
     let mut content_data: Vec<Vec<String>> = vec![
         vec![
             "direction".to_string(),
             spending_history.direction.to_string(),
         ],
         vec!["amount".to_string(), spending_history.amount.to_string()],
-        vec!["unit".to_string(), "sat".to_string()],
+        vec!["unit".to_string(), normalized_unit],
     ];
     for event_id in &spending_history.created {
         content_data.push(vec![

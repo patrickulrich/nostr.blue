@@ -80,12 +80,20 @@ pub enum UniversalWalletInput {
     NostrRecipient { pubkey_hex: String, raw: String },
 }
 
+/// Byte-safe ASCII case-insensitive prefix stripper.
+///
+/// Never panics on multi-byte UTF-8 inputs where `prefix.len()` falls inside a
+/// character boundary: `prefix` must be ASCII, so matching `prefix.len()` ASCII
+/// bytes guarantees `s[prefix.len()..]` starts on a valid UTF-8 boundary.
+pub fn strip_ascii_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    debug_assert!(prefix.is_ascii());
+    let head = s.as_bytes().get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix.as_bytes())
+        .then(|| &s[prefix.len()..])
+}
+
 fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() < prefix.len() {
-        return None;
-    }
-    let (head, tail) = s.split_at(prefix.len());
-    head.eq_ignore_ascii_case(prefix).then_some(tail)
+    strip_ascii_prefix_ci(s, prefix)
 }
 
 /// Lossless decimal BTC string to integer satoshis (`1 BTC = 100_000_000 sats`).
@@ -475,5 +483,25 @@ mod tests {
         assert_eq!(parse_btc_decimal_to_sats("0.00021"), Some(21_000));
         assert_eq!(parse_btc_decimal_to_sats("0.000000001"), None);
         assert_eq!(parse_btc_decimal_to_sats("-0.1"), None);
+    }
+
+    #[test]
+    fn utf8_multibyte_inputs_never_panic_prefix_strippers() {
+        let hostile = [
+            "⚡⚡⚡⚡",
+            "日本語:test",
+            "🚀bitcoin:foo",
+            "💎scruple:bar",
+            "🔥lightning://baz",
+            "üüüüüüüü",
+        ];
+        for s in hostile {
+            assert!(strip_ascii_prefix_ci(s, "lightning:").is_none());
+            assert!(strip_ascii_prefix_ci(s, "bitcoin:").is_none());
+            assert!(classify_universal_input(s).is_err());
+            assert!(crate::clink::ClinkPointerParser::parse(s).is_none());
+            assert!(crate::scruple_uri::parse_scruple_input(s).is_err());
+            assert!(crate::spark_uri::classify_spark_input(s).is_err());
+        }
     }
 }

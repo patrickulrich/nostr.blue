@@ -647,7 +647,7 @@ pub async fn melt_tokens(
         non_unspent: non_unspent_proofs,
         protected_secrets,
     } = MintNonSpentProofs::from_partition(outcome.non_spent);
-    let event_secrets = snapshot_mint_event_secrets(&mint_url);
+    let event_secrets = snapshot_mint_event_secrets(&mint_url, "sat");
     let pending_event_id = format!("pending_{}", uuid::Uuid::new_v4());
     update_local_state_after_melt(
         &mint_url,
@@ -740,7 +740,7 @@ fn get_proofs_and_events_for_mint(
     let tokens = data.read();
     let mint_tokens: Vec<_> = tokens
         .iter()
-        .filter(|t| mint_matches(&t.mint, mint_url))
+        .filter(|t| mint_matches(&t.mint, mint_url) && t.unit.eq_ignore_ascii_case("sat"))
         .collect();
     let mut all_proofs = Vec::new();
     let mut event_ids_to_delete = Vec::new();

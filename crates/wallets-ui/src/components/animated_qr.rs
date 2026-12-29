@@ -87,8 +87,9 @@ pub fn AnimatedQr(token: String) -> Element {
             div {
                 class: "bg-white rounded-lg p-3 border border-border",
                 QrCodeSvg {
-                    // The frame changes about seven times a second; the code is redrawn each time.
-                    value: current_frame(),
+                    // The frame changes about seven times a second; passing the signal directly
+                    // lets `QrCodeSvg`'s `use_memo` redraw reactively without re-boxing.
+                    value: current_frame,
                     label: "A QR code with the token, one frame at a time".to_string(),
                     class: "block w-[220px] h-[220px]".to_string(),
                 }

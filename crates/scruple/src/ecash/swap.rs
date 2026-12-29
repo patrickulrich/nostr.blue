@@ -639,17 +639,50 @@ where
         if let Ok(tok) = TokenV1::decode_string(stripped) {
             let distinct_trees: BTreeSet<u32> = tok.notes.iter().map(|n| n.tree_id).collect();
             if tok.notes.len() > MAX_SWAP_INPUTS || distinct_trees.len() > 1 {
-                // Multi-note (>4) or multi-tree token (`P1-5`): partition by `tree_id` and claim
-                // sequentially in `<= MAX_SWAP_INPUTS` chunks instead of failing outright.
+                // Multi-note (>4) or multi-tree token: validate & deduplicate nullifiers across
+                // the ENTIRE token BEFORE chunking so duplicate/replayed notes spanning chunks
+                // can never slip past per-chunk checks or inflate settlement totals.
+                let mut full_seen_nfs: BTreeSet<Hash32> = BTreeSet::new();
+                let mut all_already_claimed = !tok.notes.is_empty();
+                for cn in &tok.notes {
+                    let lock_hash = match &cn.lock_desc {
+                        Some(raw) => LockDescriptor::from_bytes(raw)?.lock_hash(),
+                        None => BEARER_LOCK_HASH,
+                    };
+                    let note_id = compute_note_id(&cn.secret);
+                    let cm = compute_commitment(
+                        &tok.fed_id,
+                        cn.tree_id,
+                        cn.amount,
+                        &lock_hash,
+                        &note_id,
+                    )?;
+                    let nf = compute_nullifier(&tok.fed_id, cn.tree_id, &cm, &cn.secret);
+                    if !full_seen_nfs.insert(nf) {
+                        return Err(ScrupleError::InvalidArgument(
+                            "duplicate note nullifier detected across multi-chunk incoming token"
+                                .into(),
+                        ));
+                    }
+                    if !self.state.claimed_nullifiers.contains(&hex::encode(nf)) {
+                        all_already_claimed = false;
+                    }
+                }
+                if all_already_claimed {
+                    return Err(ScrupleError::InvalidArgument(
+                        "token has already been claimed by this wallet".into(),
+                    ));
+                }
+
                 let mut by_tree: BTreeMap<u32, Vec<CompactNote>> = BTreeMap::new();
                 for n in tok.notes {
                     by_tree.entry(n.tree_id).or_default().push(n);
                 }
                 let mut last_outcome: Option<ReceiveOutcome> = None;
                 let mut last_swap: Option<SwapResponse> = None;
-                let mut total_claimed = 0u64;
+                let mut fresh_claimed_total = 0u64;
                 let mut any_fresh = false;
-                let mut chunk_idx = 0usize;
+                let mut any_already_claimed = false;
                 for (_tid, tree_notes) in by_tree {
                     for chunk in tree_notes.chunks(MAX_SWAP_INPUTS) {
                         let sub_tok = TokenV1 {
@@ -661,10 +694,7 @@ where
                             notes: chunk.to_vec(),
                         }
                         .encode_string()?;
-                        let ctx_slice = (chunk_idx == 0)
-                            .then_some(tip_ctx.as_ref())
-                            .flatten()
-                            .map(std::slice::from_ref);
+                        let ctx_slice = tip_ctx.as_ref().map(std::slice::from_ref);
                         let (outcome, swap_opt) = self
                             .receive_tokens_internal(
                                 &[sub_tok.as_str()],
@@ -674,20 +704,24 @@ where
                                 ctx_slice,
                             )
                             .await?;
-                        total_claimed = total_claimed.saturating_add(outcome.note.amount);
-                        if !outcome.already_claimed_previously {
+                        if outcome.already_claimed_previously {
+                            any_already_claimed = true;
+                        } else {
                             any_fresh = true;
+                            fresh_claimed_total =
+                                fresh_claimed_total.saturating_add(outcome.total_received_grains);
                         }
                         last_outcome = Some(outcome);
                         if swap_opt.is_some() {
                             last_swap = swap_opt;
                         }
-                        chunk_idx += 1;
                     }
                 }
                 if let Some(mut outcome) = last_outcome {
-                    outcome.note.amount = total_claimed;
+                    // Never mutate `outcome.note.amount` (would corrupt amount vs commitment).
                     outcome.already_claimed_previously = !any_fresh;
+                    outcome.total_received_grains = fresh_claimed_total;
+                    outcome.partial_replay_detected = any_already_claimed && any_fresh;
                     return Ok((outcome, last_swap));
                 }
             }
@@ -1119,6 +1153,8 @@ where
                     ReceiveOutcome {
                         note: existing_note,
                         already_claimed_previously: true,
+                        total_received_grains: 0,
+                        partial_replay_detected: false,
                     },
                     None,
                 ));
@@ -1446,8 +1482,10 @@ where
                         self.save().await?;
                         return Ok((
                             ReceiveOutcome {
+                                total_received_grains: note.amount,
                                 note,
                                 already_claimed_previously: false,
+                                partial_replay_detected: false,
                             },
                             None,
                         ));
@@ -1607,8 +1645,10 @@ where
         self.save().await?;
         Ok((
             ReceiveOutcome {
+                total_received_grains: note.amount,
                 note,
                 already_claimed_previously: false,
+                partial_replay_detected: false,
             },
             Some(swap_resp),
         ))

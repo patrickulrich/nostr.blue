@@ -11,8 +11,8 @@ use super::cashu_req::{cbor_decode, cbor_encode, CborValue};
 pub const DEFAULT_MAX_FRAGMENT_LENGTH: usize = 100;
 /// Expected UR type for NUT-16 animated Cashu tokens.
 pub const TOKEN_UR_TYPE: &str = "bytes";
-/// Maximum length of a single scanned UR string.
-pub const MAX_UR_PART_LENGTH: usize = 8 * 1024;
+/// Maximum length of a single scanned UR string (aligned with CDK NUT-16).
+pub const MAX_UR_PART_LENGTH: usize = 4_296;
 /// Maximum number of source fragments accepted by the decoder.
 pub const MAX_UR_FRAGMENT_COUNT: usize = 4 * 1024;
 /// Maximum reconstructed message length (1 MiB).
@@ -59,22 +59,32 @@ fn validate_multi_part_metadata(payload: &[u8]) -> Result<(), String> {
     if arr.len() < 3 {
         return Err("Multipart UR header missing fields".into());
     }
-    let seq_len = arr[1]
+    let seq_len_u64 = arr[1]
         .as_u64()
-        .ok_or_else(|| "Invalid multipart UR fragment count".to_string())? as usize;
-    if seq_len == 0 || seq_len > MAX_UR_FRAGMENT_COUNT {
-        return Err(format!(
-            "Too many UR fragments: {seq_len} (max {MAX_UR_FRAGMENT_COUNT})"
-        ));
-    }
-    let msg_len = arr[2]
+        .ok_or_else(|| "Invalid multipart UR fragment count".to_string())?;
+    let seq_len = u32::try_from(seq_len_u64)
+        .ok()
+        .and_then(|v| usize::try_from(v).ok())
+        .filter(|&v| v > 0 && v <= MAX_UR_FRAGMENT_COUNT)
+        .ok_or_else(|| {
+            format!(
+                "Invalid or excessive UR fragment count: {seq_len_u64} (max {MAX_UR_FRAGMENT_COUNT})"
+            )
+        })?;
+    let _ = seq_len;
+    let msg_len_u64 = arr[2]
         .as_u64()
-        .ok_or_else(|| "Invalid multipart UR message length".to_string())? as usize;
-    if msg_len > MAX_UR_MESSAGE_LENGTH {
-        return Err(format!(
-            "UR message too large: {msg_len} bytes (max {MAX_UR_MESSAGE_LENGTH})"
-        ));
-    }
+        .ok_or_else(|| "Invalid multipart UR message length".to_string())?;
+    let msg_len = u32::try_from(msg_len_u64)
+        .ok()
+        .and_then(|v| usize::try_from(v).ok())
+        .filter(|&v| v <= MAX_UR_MESSAGE_LENGTH)
+        .ok_or_else(|| {
+            format!(
+                "UR message too large: {msg_len_u64} bytes (max {MAX_UR_MESSAGE_LENGTH})"
+            )
+        })?;
+    let _ = msg_len;
     Ok(())
 }
 
@@ -203,6 +213,12 @@ impl CashuTokenUrDecoder {
         } else {
             return Ok(None);
         };
+        if payload.len() > MAX_UR_MESSAGE_LENGTH {
+            return Err(format!(
+                "Reassembled UR message too large: {} bytes (max {MAX_UR_MESSAGE_LENGTH})",
+                payload.len()
+            ));
+        }
         let token = cbor_to_token_str(&payload)?;
         let trimmed = token.trim();
         if !trimmed.starts_with("cashuA") && !trimmed.starts_with("cashuB") {
@@ -249,5 +265,35 @@ mod tests {
         let wrong = ur::encode(b"not-a-token", &ur::Type::Custom("crypto-psbt"));
         let mut dec2 = CashuTokenUrDecoder::default();
         assert!(dec2.receive(&wrong).is_err());
+    }
+
+    #[test]
+    fn multipart_metadata_rejects_u64_truncation_attack() {
+        // On 32-bit WASM, `(0x1_0000_0001u64 as usize)` would wrap to `1`.
+        let mut payload = Vec::new();
+        cbor_encode(
+            &CborValue::Array(vec![
+                CborValue::Unsigned(1),
+                CborValue::Unsigned(0x1_0000_0001),
+                CborValue::Unsigned(10),
+                CborValue::Unsigned(0),
+                CborValue::Bytes(vec![1, 2, 3]),
+            ]),
+            &mut payload,
+        );
+        assert!(validate_multi_part_metadata(&payload).is_err());
+
+        let mut payload2 = Vec::new();
+        cbor_encode(
+            &CborValue::Array(vec![
+                CborValue::Unsigned(1),
+                CborValue::Unsigned(2),
+                CborValue::Unsigned(0x1_0000_0001),
+                CborValue::Unsigned(0),
+                CborValue::Bytes(vec![1, 2, 3]),
+            ]),
+            &mut payload2,
+        );
+        assert!(validate_multi_part_metadata(&payload2).is_err());
     }
 }

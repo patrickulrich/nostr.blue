@@ -185,7 +185,18 @@ pub struct ScrupleTransaction {
     #[serde(default)]
     pub timestamp: Option<i64>,
     #[serde(default)]
+    pub hex: Option<String>,
+    #[serde(default)]
     pub outputs: Vec<ScrupleTxOutput>,
+}
+
+/// Server identity & chain parameters returned by `server.features`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScrupleServerFeatures {
+    #[serde(default)]
+    pub network: String,
+    #[serde(default)]
+    pub genesis_hash: Option<String>,
 }
 
 /// History item returned by `blockchain.address.get_history`.
@@ -333,8 +344,8 @@ pub fn evaluate_tx_for_payment_with_constraints(
 
     for out in &tx.outputs {
         let ver_ok = match constraints.expected_addr_version {
-            Some(ver) if out.addr_version > 0 => out.addr_version == ver,
-            _ => true,
+            Some(ver) => out.addr_version == ver,
+            None => true,
         };
         if ver_ok && out.addr_hash.trim().eq_ignore_ascii_case(&target_hash) {
             matched_any = true;
@@ -395,6 +406,89 @@ pub async fn get_health(base_url: &str) -> Result<ScrupleHealth, String> {
         return Err(format!("Scruple Electrum /health failed (HTTP {status})."));
     }
     serde_json::from_slice(&bytes).map_err(|e| format!("Invalid /health JSON: {e}"))
+}
+
+/// Call `server.features` to inspect server network & genesis_hash.
+pub async fn get_server_features(base_url: &str) -> Result<ScrupleServerFeatures, String> {
+    let val = rpc_call(base_url, "server.features", json!([])).await?;
+    serde_json::from_value(val).map_err(|e| format!("Invalid server.features JSON: {e}"))
+}
+
+/// Call `blockchain.transaction.get [txid, false]` to fetch canonical raw tx hex.
+pub async fn get_raw_transaction(base_url: &str, txid: &str) -> Result<Option<String>, String> {
+    let clean_txid = txid.trim().to_ascii_lowercase();
+    match rpc_call(
+        base_url,
+        "blockchain.transaction.get",
+        json!([clean_txid, false]),
+    )
+    .await
+    {
+        Ok(Value::Null) => Ok(None),
+        Ok(Value::String(s)) if !s.trim().is_empty() => Ok(Some(s)),
+        Ok(_) => Err("Unexpected non-string raw transaction response".to_string()),
+        Err(e) if e.to_ascii_lowercase().contains("not found") => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn bytes_to_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn bind_raw_tx_hex_outputs(
+    expected_txid: &str,
+    mut tx: ScrupleTransaction,
+    raw_hex: &str,
+) -> Result<ScrupleTransaction, String> {
+    let (computed_txid, decoded_outputs) =
+        nostrblue_protocol::scruple_types::decode_scruple_l1_tx_body_and_txid(raw_hex)?;
+    let computed_hex = bytes_to_hex(&computed_txid);
+    if !computed_hex.eq_ignore_ascii_case(expected_txid.trim()) {
+        return Err(format!(
+            "Raw Scruple transaction txid mismatch: expected {}, decoded {computed_hex}",
+            expected_txid.trim()
+        ));
+    }
+    tx.txid = computed_hex;
+    tx.outputs = decoded_outputs
+        .into_iter()
+        .enumerate()
+        .map(|(idx, o)| ScrupleTxOutput {
+            index: idx as u32,
+            amount: o.amount,
+            address: String::new(),
+            addr_hash: bytes_to_hex(&o.addr_hash),
+            addr_version: o.addr_version,
+        })
+        .collect();
+    Ok(tx)
+}
+
+/// Verify raw canonical Scruple tx hex (binding `txid` to actual decoded outputs) and
+/// replace untrusted verbose JSON `outputs` with the cryptographically bound outputs.
+async fn verify_and_bind_raw_tx_outputs(
+    base_url: &str,
+    expected_txid: &str,
+    tx: ScrupleTransaction,
+) -> Result<ScrupleTransaction, String> {
+    let raw_hex = match tx.hex.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(h) => h.to_string(),
+        None => get_raw_transaction(base_url, expected_txid)
+            .await?
+            .ok_or_else(|| {
+                format!(
+                    "Scruple Electrum omitted raw hex for tx {expected_txid} (refusing untrusted JSON outputs)"
+                )
+            })?,
+    };
+    bind_raw_tx_hex_outputs(expected_txid, tx, &raw_hex)
 }
 
 /// Call `blockchain.transaction.get [txid, true]`.
@@ -530,22 +624,50 @@ pub async fn verify_xsl_payment_strict(
         return Err("Expected Scruple payment amount must be greater than 0 grains.".to_string());
     }
     if let Some(expected_net) = constraints.expected_network.filter(|s| !s.trim().is_empty()) {
-        let health = get_health(base_url).await?;
-        if !health.network.is_empty() && !health.network.eq_ignore_ascii_case(expected_net) {
+        let features = get_server_features(base_url).await?;
+        let reported_net = features.network.trim();
+        if reported_net.is_empty() || !reported_net.eq_ignore_ascii_case(expected_net) {
             return Err(format!(
                 "Scruple Electrum network mismatch: server reports '{}', expected '{}'",
-                health.network, expected_net
+                reported_net, expected_net
             ));
+        }
+        let pinned_net = match expected_net.trim().to_ascii_lowercase().as_str() {
+            "mainnet" | "main" => Some(nostrblue_protocol::scruple_types::Network::Mainnet),
+            "testnet" | "test" => Some(nostrblue_protocol::scruple_types::Network::Testnet),
+            "devnet" | "dev" => Some(nostrblue_protocol::scruple_types::Network::Devnet),
+            _ => None,
+        };
+        if let Some(net_enum) = pinned_net {
+            let expected_genesis = bytes_to_hex(
+                &nostrblue_protocol::scruple_types::expected_genesis_hash(net_enum),
+            );
+            match features.genesis_hash.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(actual_genesis) if actual_genesis.eq_ignore_ascii_case(&expected_genesis) => {}
+                Some(actual_genesis) => {
+                    return Err(format!(
+                        "Scruple Electrum genesis_hash mismatch: server reports '{actual_genesis}', expected '{expected_genesis}'"
+                    ));
+                }
+                None => {
+                    return Err(
+                        "Scruple Electrum server.features omitted required genesis_hash".to_string()
+                    );
+                }
+            }
         }
     }
     if let Some(txid) = txid_opt.map(str::trim).filter(|s| !s.is_empty()) {
         return match get_transaction(base_url, txid).await? {
-            Some(tx) => Ok(evaluate_tx_for_payment_with_constraints(
-                &tx,
-                expected_addr_hash_hex,
-                expected_grains,
-                constraints,
-            )),
+            Some(tx) => {
+                let bound = verify_and_bind_raw_tx_outputs(base_url, txid, tx).await?;
+                Ok(evaluate_tx_for_payment_with_constraints(
+                    &bound,
+                    expected_addr_hash_hex,
+                    expected_grains,
+                    constraints,
+                ))
+            }
             None => Ok(ScruplePaymentVerification::NotFound),
         };
     }
@@ -573,8 +695,9 @@ pub async fn verify_xsl_payment_strict(
     let mut best = ScruplePaymentVerification::NotFound;
     for txid in candidate_txids.into_iter().take(MAX_ADDRESS_DISCOVERY_TXS) {
         if let Some(tx) = get_transaction(base_url, &txid).await? {
+            let bound = verify_and_bind_raw_tx_outputs(base_url, &txid, tx).await?;
             let eval = evaluate_tx_for_payment_with_constraints(
-                &tx,
+                &bound,
                 expected_addr_hash_hex,
                 expected_grains,
                 constraints,
@@ -813,5 +936,70 @@ mod tests {
         assert_eq!(hist.items.len(), 1);
         assert_eq!(hist.items[0].fee, None);
         assert!(hist.items[0].is_coinbase);
+    }
+
+    #[test]
+    fn raw_tx_binding_replaces_forged_verbose_json_outputs_and_rejects_txid_mismatch() {
+        // Real canonical Scruple L1 transaction wire format (`tx.rs`):
+        // flag=0 (normal tx), 1 input outpoint (height=5, tx_idx=1, out_idx=0),
+        // 1 output (addr_version=1, addr_hash=0xaa*32, amount=500 grains LEB128 varint).
+        let mut raw = Vec::new();
+        raw.push(0u8); // normal tx flag
+        raw.push(1u8); // 1 input
+        raw.push(5u8); // outpoint.height = 5
+        raw.push(1u8); // outpoint.tx_index = 1
+        raw.push(0u8); // outpoint.out_index = 0
+        raw.push(1u8); // 1 output
+        raw.push(1u8); // addr_version = 1 (SQIsign L1 single-sig)
+        raw.extend_from_slice(&[0xaau8; 32]); // addr_hash
+        raw.extend_from_slice(&[0xf4u8, 0x03u8]); // amount = 500 (LEB128)
+        let raw_hex = bytes_to_hex(&raw);
+        let (true_txid_bytes, _) =
+            nostrblue_protocol::scruple_types::decode_scruple_l1_tx_body_and_txid(&raw_hex)
+                .expect("raw tx must decode");
+        let true_txid = bytes_to_hex(&true_txid_bytes);
+
+        // Malicious Electrum server lies in JSON `outputs` claiming 1_000_000 grains to merchant (0xbb*32)
+        // and addr_version=0!
+        let forged_tx = ScrupleTransaction {
+            txid: true_txid.clone(),
+            block_hash: Some("22".repeat(32)),
+            block_height: Some(10),
+            confirmations: 6,
+            double_spend_detected: false,
+            fee: Some(10),
+            status: "confirmed".to_string(),
+            timestamp: Some(1_700_000_000),
+            hex: Some(raw_hex.clone()),
+            outputs: vec![ScrupleTxOutput {
+                index: 0,
+                amount: 1_000_000,
+                address: "xsl1pforged".to_string(),
+                addr_hash: "bb".repeat(32),
+                addr_version: 0,
+            }],
+        };
+
+        let bound = bind_raw_tx_hex_outputs(&true_txid, forged_tx.clone(), &raw_hex)
+            .expect("matching txid binds decoded outputs");
+        assert_eq!(bound.outputs.len(), 1);
+        assert_eq!(bound.outputs[0].amount, 500);
+        assert_eq!(bound.outputs[0].addr_hash, "aa".repeat(32));
+        assert_eq!(bound.outputs[0].addr_version, 1);
+
+        // Forged merchant target 0xbb*32 now fails evaluation!
+        let verdict = evaluate_tx_for_payment_with_constraints(
+            &bound,
+            &"bb".repeat(32),
+            1_000_000,
+            &ScrupleVerifyConstraints::default(),
+        );
+        assert!(matches!(
+            verdict,
+            ScruplePaymentVerification::WrongAddress { .. }
+        ));
+
+        // Mismatched txid must fail closed
+        assert!(bind_raw_tx_hex_outputs(&"99".repeat(32), forged_tx, &raw_hex).is_err());
     }
 }

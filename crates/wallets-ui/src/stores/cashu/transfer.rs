@@ -200,14 +200,17 @@ pub async fn transfer_between_mints(
     });
     log::info!("Preparing proofs for melt");
     *TRANSFER_PROGRESS.write() = Some(TransferProgress::Melting);
-    let event_secrets_before = snapshot_mint_event_secrets(&source_mint);
+    let event_secrets_before = snapshot_mint_event_secrets(&source_mint, "sat");
     let (all_proofs, event_ids_to_delete) = {
         let store = WALLET_TOKENS.resolve();
         let data = store.data();
         let tokens = data.read();
         let mint_tokens: Vec<_> = tokens
             .iter()
-            .filter(|t| super::utils::mint_matches(&t.mint, &source_mint))
+            .filter(|t| {
+                super::utils::mint_matches(&t.mint, &source_mint)
+                    && t.unit.eq_ignore_ascii_case("sat")
+            })
             .collect();
         let mut all_proofs = Vec::new();
         let mut event_ids = Vec::new();

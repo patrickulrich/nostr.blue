@@ -417,7 +417,7 @@ pub async fn send_nutzap(
         .into_iter()
         .filter(|p| !send_secrets.contains(&p.secret))
         .collect();
-    let event_secrets = snapshot_mint_event_secrets(&mint_url);
+    let event_secrets = snapshot_mint_event_secrets(&mint_url, &compatible_mint.unit);
     let deleted_event_ids = update_local_state_after_nutzap_send(
         &mint_url,
         &compatible_mint.unit,
@@ -484,8 +484,14 @@ pub async fn send_nutzap(
         .await;
     }
     log::info!("Queued nutzap event: {}", event_id);
-    if let Err(e) =
-        super::events::create_history_event("out", amount, vec![], deleted_event_ids).await
+    if let Err(e) = super::events::create_history_event_with_unit(
+        "out",
+        amount,
+        &compatible_mint.unit,
+        vec![],
+        deleted_event_ids,
+    )
+    .await
     {
         log::error!("Failed to create history event: {}", e);
     }
@@ -962,9 +968,10 @@ async fn redeem_nutzap_inner(
     super::proofs::register_proofs_in_event_map(&new_event_id, &proof_data);
     super::signals::update_wallet_balances();
     if !new_event_id.starts_with("pending_")
-        && let Err(e) = super::events::create_history_event_full(
+        && let Err(e) = super::events::create_history_event_full_with_unit(
             "in",
             amount,
+            &pending.unit,
             vec![new_event_id.clone()],
             vec![],
             vec![event_id.to_string()],

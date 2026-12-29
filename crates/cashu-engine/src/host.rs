@@ -396,7 +396,22 @@ impl CashuEngineHost {
             } => {
                 let op_id = uuid::Uuid::parse_str(&operation_id)
                     .map_err(|e| CashuEngineError::generic(format!("Invalid operation_id: {e}")))?;
-                let wallet = self.get_wallet_sat(&mint_url).await?;
+                let unit_str = self
+                    .require_localstore()
+                    .ok()
+                    .map(|ls| ls.erased());
+                let saga_unit = if let Some(db) = unit_str {
+                    db.get_saga(&op_id)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|s| s.unit.to_string())
+                } else {
+                    None
+                };
+                let wallet = self
+                    .get_or_create_wallet(&mint_url, saga_unit.as_deref().unwrap_or("sat"))
+                    .await?;
                 let claimed = wallet
                     .check_send_status(op_id)
                     .await
@@ -689,13 +704,17 @@ impl CashuEngineHost {
                     .await
             }
             CashuWorkerRequest::CheckAllPendingProofs { mint_url } => {
-                let wallet = self.get_wallet_sat(&mint_url).await?;
-                let still_pending = wallet
-                    .check_all_pending_proofs()
-                    .await
-                    .map_err(|e| cdk_err_to_engine("Failed to check pending proofs", e))?;
+                let wallets = self.get_wallets_for_mint_or_sat(&mint_url).await?;
+                let mut total_pending = 0u64;
+                for wallet in wallets {
+                    let still_pending = wallet
+                        .check_all_pending_proofs()
+                        .await
+                        .map_err(|e| cdk_err_to_engine("Failed to check pending proofs", e))?;
+                    total_pending = total_pending.saturating_add(u64::from(still_pending));
+                }
                 Ok(CashuWorkerResponse::U64 {
-                    value: u64::from(still_pending),
+                    value: total_pending,
                 })
             }
             CashuWorkerRequest::RecoverIncompleteSagas { mint_urls } => {
@@ -710,22 +729,23 @@ impl CashuEngineHost {
                     .await
             }
             CashuWorkerRequest::FinalizePendingMelts { mint_url } => {
-                let wallet = self.get_wallet_sat(&mint_url).await?;
-                let finalized = wallet
-                    .finalize_pending_melts()
-                    .await
-                    .map_err(|e| cdk_err_to_engine("Failed to finalize pending melts", e))?;
-                let unspent = wallet
-                    .get_unspent_proofs()
-                    .await
-                    .unwrap_or_default()
-                    .iter()
-                    .map(cdk_proof_to_dto)
-                    .collect();
+                let wallets = self.get_wallets_for_mint_or_sat(&mint_url).await?;
+                let mut quotes_finalized = 0usize;
+                let mut change_proofs = Vec::new();
+                for wallet in wallets {
+                    let finalized = wallet
+                        .finalize_pending_melts()
+                        .await
+                        .map_err(|e| cdk_err_to_engine("Failed to finalize pending melts", e))?;
+                    quotes_finalized += finalized.len();
+                    if let Ok(unspent) = wallet.get_unspent_proofs().await {
+                        change_proofs.extend(unspent.iter().map(cdk_proof_to_dto));
+                    }
+                }
                 Ok(CashuWorkerResponse::FinalizeMelts {
                     result: CashuFinalizeMeltsDto {
-                        quotes_finalized: finalized.len(),
-                        change_proofs: unspent,
+                        quotes_finalized,
+                        change_proofs,
                     },
                 })
             }
@@ -1112,23 +1132,39 @@ impl CashuEngineHost {
         &self,
         mint_url: &str,
     ) -> Result<CashuWorkerResponse, CashuEngineError> {
-        let Ok(wallet) = self.get_wallet_sat(mint_url).await else {
+        let Ok(repo) = self.require_repo() else {
             return Ok(CashuWorkerResponse::Counters {
                 counters: Vec::new(),
             });
         };
-        let Ok(keysets) = wallet.keysets(KeysetLoadPolicy::CacheThenNetwork).await else {
+        let norm = normalize_mint_url(mint_url);
+        let wallets: Vec<Wallet> = repo
+            .get_wallets()
+            .await
+            .into_iter()
+            .filter(|w| mint_matches(&w.mint_url.to_string(), &norm))
+            .collect();
+        if wallets.is_empty() {
             return Ok(CashuWorkerResponse::Counters {
                 counters: Vec::new(),
             });
-        };
+        }
         let db = self.require_localstore()?.erased();
+        let mut seen = HashSet::new();
         let mut counters = Vec::new();
-        for ks in &keysets {
-            if let Ok(counter) = db.increment_keyset_counter(&ks.id, 0).await
-                && counter > 0
-            {
-                counters.push((ks.id.to_string(), counter as u64));
+        for wallet in wallets {
+            let Ok(keysets) = wallet.keysets(KeysetLoadPolicy::CacheThenNetwork).await else {
+                continue;
+            };
+            for ks in &keysets {
+                if !seen.insert(ks.id) {
+                    continue;
+                }
+                if let Ok(counter) = db.increment_keyset_counter(&ks.id, 0).await
+                    && counter > 0
+                {
+                    counters.push((ks.id.to_string(), counter as u64));
+                }
             }
         }
         Ok(CashuWorkerResponse::Counters { counters })
@@ -1181,7 +1217,22 @@ impl CashuEngineHost {
         if amount == 0 {
             return Ok(CashuWorkerResponse::U64 { value: 0 });
         }
-        let wallet = self.get_wallet_sat(mint_url).await?;
+        let wallet = {
+            let mut inferred_unit: Option<String> = None;
+            if let (Ok(db), Ok(parsed_url), Some(first_proof)) = (
+                self.require_localstore().map(|ls| ls.erased()),
+                MintUrl::from_str(mint_url),
+                all_proofs.first(),
+            ) && let Ok(Some(keysets)) = db.get_mint_keysets(parsed_url).await
+                && let Some(ks) = keysets.iter().find(|k| k.id == first_proof.keyset_id)
+            {
+                inferred_unit = Some(ks.unit.to_string());
+            }
+            match inferred_unit {
+                Some(unit) => self.get_or_create_wallet(mint_url, &unit).await?,
+                None => self.get_any_wallet_for_mint_or_sat(mint_url).await?,
+            }
+        };
         let keysets = wallet
             .keysets(KeysetLoadPolicy::CacheThenNetwork)
             .await
@@ -1265,7 +1316,7 @@ impl CashuEngineHost {
             self.inject_proofs_inner(&norm_mint, unit_str, proofs, true)
                 .await?;
         }
-        let wallet = self.get_or_add_wallet_sat(&norm_mint).await?;
+        let wallet = self.get_or_create_wallet(&norm_mint, unit_str).await?;
         let spending_conditions = conditions_spec
             .map(spec_to_spending_conditions)
             .transpose()?;
@@ -1376,7 +1427,8 @@ impl CashuEngineHost {
                 "P2PK/locked sends cannot be revoked automatically; check claim status instead.",
             ));
         }
-        let wallet = self.get_wallet_sat(mint_url).await?;
+        let saga_unit = saga.unit.to_string();
+        let wallet = self.get_or_create_wallet(mint_url, &saga_unit).await?;
         let reclaimed = wallet
             .revoke_send(op_id)
             .await
@@ -1404,7 +1456,7 @@ impl CashuEngineHost {
             self.inject_proofs_inner(&norm_mint, unit_str, proofs, true)
                 .await?;
         }
-        let wallet = self.get_or_add_wallet_sat(&norm_mint).await?;
+        let wallet = self.get_or_create_wallet(&norm_mint, unit_str).await?;
         let cdk_proofs = if proofs.is_empty() {
             let part = self.non_spent_partition(&norm_mint, unit_str).await?;
             dtos_to_cdk_proofs(&part.unspent)?
@@ -1583,14 +1635,35 @@ impl CashuEngineHost {
             .unit()
             .map(|u| u.to_string())
             .unwrap_or_else(|| "sat".to_string());
-        let wallet = self.get_or_add_wallet_sat(&mint_url).await?;
+        let wallet = self.get_or_create_wallet(&mint_url, &unit).await?;
+        // If signing keys are provided, decode proofs and pre-sign P2PK SigInputs
+        // proofs with deduplicated pubkeys so tokens whose `pubkeys` and `refund_keys`
+        // overlap (e.g. NUT-11 2-of-3 escrows) never fail CDK's duplicate-sig check.
+        let parsed_keys = parse_signing_keys(signing_keys_hex);
+        if !parsed_keys.is_empty()
+            && let Ok(keysets) = wallet_keyset_infos(&wallet).await
+            && let Ok(mut proofs) = token.proofs(&keysets)
+            && !proofs.is_empty()
+            && presign_p2pk_proofs_dedup(&mut proofs, &parsed_keys)?
+        {
+            return self
+                .handle_receive_proofs_inner(
+                    &mint_url,
+                    &unit,
+                    proofs,
+                    &[],
+                    preimages,
+                    token.memo().clone(),
+                )
+                .await;
+        }
         let pre_receive_secrets: HashSet<String> = wallet
             .get_unspent_proofs()
             .await
             .map(|ps| ps.into_iter().map(|p| p.secret.to_string()).collect())
             .unwrap_or_default();
         let receive_opts = ReceiveOptions {
-            p2pk_signing_keys: parse_signing_keys(signing_keys_hex),
+            p2pk_signing_keys: parsed_keys,
             preimages: preimages.to_vec(),
             ..Default::default()
         };
@@ -1621,21 +1694,29 @@ impl CashuEngineHost {
         &mut self,
         mint_url: &str,
         unit: &str,
-        cdk_proofs: Vec<Proof>,
+        mut cdk_proofs: Vec<Proof>,
         signing_keys_hex: &[String],
         preimages: &[String],
         memo: Option<String>,
     ) -> Result<CashuWorkerResponse, CashuEngineError> {
         let norm_mint = normalize_mint_url(mint_url);
         let unit_str = if unit.is_empty() { "sat" } else { unit };
-        let wallet = self.get_or_add_wallet_sat(&norm_mint).await?;
+        let wallet = self.get_or_create_wallet(&norm_mint, unit_str).await?;
         let pre_receive_secrets: HashSet<String> = wallet
             .get_unspent_proofs()
             .await
             .map(|ps| ps.into_iter().map(|p| p.secret.to_string()).collect())
             .unwrap_or_default();
+        let parsed_keys = parse_signing_keys(signing_keys_hex);
+        let remaining_keys = if !parsed_keys.is_empty()
+            && presign_p2pk_proofs_dedup(&mut cdk_proofs, &parsed_keys)?
+        {
+            Vec::new()
+        } else {
+            parsed_keys
+        };
         let receive_opts = ReceiveOptions {
-            p2pk_signing_keys: parse_signing_keys(signing_keys_hex),
+            p2pk_signing_keys: remaining_keys,
             preimages: preimages.to_vec(),
             ..Default::default()
         };
@@ -1680,8 +1761,12 @@ impl CashuEngineHost {
             .ok_or_else(|| {
                 CashuEngineError::generic("Could not determine Cashu mint URL from token.")
             })?;
+        let unit = token
+            .unit()
+            .map(|u| u.to_string())
+            .unwrap_or_else(|| "sat".to_string());
         let norm_mint = normalize_mint_url(&mint_url);
-        let wallet = self.get_or_add_wallet_sat(&norm_mint).await?;
+        let wallet = self.get_or_create_wallet(&norm_mint, &unit).await?;
         let keysets = wallet_keyset_infos(&wallet)
             .await
             .map_err(|e| cdk_err_to_engine("Failed to fetch mint keysets", e))?;
@@ -1693,34 +1778,27 @@ impl CashuEngineHost {
                 "Cashu token contains no proofs.",
             ));
         }
-        for proof in proofs.iter_mut() {
-            let secret_str = proof.secret.to_string();
-            let matching: Vec<String> = external_sigs
-                .iter()
-                .filter(|(sec, sig)| *sec == secret_str && !sig.trim().is_empty())
-                .map(|(_, sig)| sig.trim().to_string())
-                .collect();
-            if !matching.is_empty() {
-                match proof.witness.as_mut() {
-                    Some(w) => w.add_signatures(matching),
-                    None => {
-                        proof.witness = Some(Witness::P2PKWitness(P2PKWitness {
-                            signatures: matching,
-                        }));
-                    }
-                }
-            }
-        }
-        // Validate trade secret key before invoking receive_proofs.
-        let _ = CdkSecretKey::from_hex(trade_secret_hex)
+        attach_dedup_external_sigs(&mut proofs, external_sigs);
+        // Validate trade secret key and pre-sign each `SigInputs` proof at most once
+        // per unique pubkey so keys listed in BOTH `pubkeys` and `refund_keys`
+        // (required by Mostro 2-of-3 escrow) never trigger CDK `DuplicateSignature`.
+        let trade_sk = CdkSecretKey::from_hex(trade_secret_hex)
             .map_err(|e| CashuEngineError::generic(format!("Invalid trade secret key: {e}")))?;
-        let mut all_keys = signing_keys_hex.to_vec();
-        all_keys.push(trade_secret_hex.to_string());
+        let mut all_sks = parse_signing_keys(signing_keys_hex);
+        all_sks.push(trade_sk);
+        let presigned = presign_p2pk_proofs_dedup(&mut proofs, &all_sks)?;
+        let pass_keys: Vec<String> = if presigned {
+            Vec::new()
+        } else {
+            let mut k = signing_keys_hex.to_vec();
+            k.push(trade_secret_hex.to_string());
+            k
+        };
         self.handle_receive_proofs_inner(
             &norm_mint,
-            "sat",
+            &unit,
             proofs,
-            &all_keys,
+            &pass_keys,
             &[],
             Some("Mostro Cashu 2-of-3 Escrow".to_string()),
         )
@@ -1765,7 +1843,6 @@ impl CashuEngineHost {
             return Err(CashuEngineError::generic("No tokens found for this mint"));
         }
         let all_proofs = dtos_to_cdk_proofs(proofs)?;
-        let wallet = self.get_wallet_sat(mint_url).await?;
         let db = self.require_localstore()?.erased();
         let quote = db
             .get_melt_quote(quote_id)
@@ -1777,6 +1854,8 @@ impl CashuEngineHost {
                 )
             })?
             .ok_or_else(|| CashuEngineError::new(CashuErrorKind::UnknownQuote, "Melt quote not found"))?;
+        let quote_unit = quote.unit.to_string();
+        let wallet = self.get_or_create_wallet(mint_url, &quote_unit).await?;
         let quote_amount_u64 = u64::from(quote.amount);
         let fee_reserve_u64 = u64::from(quote.fee_reserve);
         let quote_amount = Amount::from(quote_amount_u64);
@@ -2066,7 +2145,7 @@ impl CashuEngineHost {
         if proofs.is_empty() {
             return Ok(CashuWorkerResponse::ProofStates { states: Vec::new() });
         }
-        let wallet = self.get_or_add_wallet_sat(mint_url).await?;
+        let wallet = self.get_any_wallet_for_mint_or_sat(mint_url).await?;
         let cdk_proofs = dtos_to_cdk_proofs(proofs)?;
         let states: Vec<ProofState> = match wallet.check_proofs_spent(cdk_proofs.clone()).await {
             Ok(s) if fallback_individual && s.len() != cdk_proofs.len() => {
@@ -2124,8 +2203,10 @@ impl CashuEngineHost {
         let mut checked_ys: HashSet<CdkPublicKey> = HashSet::new();
         let norm_mint = normalize_mint_url(mint_url);
 
-        if let (Some(ls), Ok(wallet)) = (&self.localstore, self.get_wallet_sat(&norm_mint).await)
-            && let Ok(stored_infos) = ls.erased().get_proofs_by_ys(parsed_ys.clone()).await
+        if let (Some(ls), Ok(wallet)) = (
+            &self.localstore,
+            self.get_any_existing_wallet_for_mint(&norm_mint).await,
+        ) && let Ok(stored_infos) = ls.erased().get_proofs_by_ys(parsed_ys.clone()).await
         {
             let stored_proofs: Vec<Proof> = stored_infos
                 .into_iter()
@@ -2580,20 +2661,79 @@ impl CashuEngineHost {
         Ok(())
     }
 
-    async fn get_wallet_sat(&self, mint_url: &str) -> Result<Wallet, CashuEngineError> {
+    async fn get_wallet(&self, mint_url: &str, unit: &str) -> Result<Wallet, CashuEngineError> {
         let repo = self.require_repo()?;
         let parsed = parse_mint_url(&normalize_mint_url(mint_url))?;
-        repo.get_wallet(&parsed, &CurrencyUnit::Sat)
+        let currency = parse_currency_unit(unit);
+        repo.get_wallet(&parsed, &currency)
             .await
-            .map_err(|e| cdk_err_to_engine(&format!("Mint not found {mint_url}"), e))
+            .map_err(|e| cdk_err_to_engine(&format!("Mint not found {mint_url} ({unit})"), e))
+    }
+
+    async fn get_or_create_wallet(
+        &self,
+        mint_url: &str,
+        unit: &str,
+    ) -> Result<Wallet, CashuEngineError> {
+        let repo = self.require_repo()?;
+        let parsed = parse_mint_url(&normalize_mint_url(mint_url))?;
+        let currency = parse_currency_unit(unit);
+        let cfg = wallet_config_for_mint(&parsed);
+        repo.get_or_create_wallet(parsed, currency, Some(cfg))
+            .await
+            .map_err(|e| cdk_err_to_engine(&format!("Failed to open wallet for {mint_url} ({unit})"), e))
+    }
+
+    async fn get_wallets_for_mint_or_sat(
+        &self,
+        mint_url: &str,
+    ) -> Result<Vec<Wallet>, CashuEngineError> {
+        let repo = self.require_repo()?;
+        let norm = normalize_mint_url(mint_url);
+        let wallets: Vec<Wallet> = repo
+            .get_wallets()
+            .await
+            .into_iter()
+            .filter(|w| mint_matches(&w.mint_url.to_string(), &norm))
+            .collect();
+        if !wallets.is_empty() {
+            return Ok(wallets);
+        }
+        Ok(vec![self.get_or_create_wallet(&norm, "sat").await?])
+    }
+
+    async fn get_any_existing_wallet_for_mint(
+        &self,
+        mint_url: &str,
+    ) -> Result<Wallet, CashuEngineError> {
+        let repo = self.require_repo()?;
+        let norm = normalize_mint_url(mint_url);
+        if let Ok(w) = self.get_wallet(&norm, "sat").await {
+            return Ok(w);
+        }
+        repo.get_wallets()
+            .await
+            .into_iter()
+            .find(|w| mint_matches(&w.mint_url.to_string(), &norm))
+            .ok_or_else(|| CashuEngineError::generic(format!("Mint not found {mint_url}")))
+    }
+
+    async fn get_any_wallet_for_mint_or_sat(
+        &self,
+        mint_url: &str,
+    ) -> Result<Wallet, CashuEngineError> {
+        if let Ok(w) = self.get_any_existing_wallet_for_mint(mint_url).await {
+            return Ok(w);
+        }
+        self.get_or_create_wallet(mint_url, "sat").await
+    }
+
+    async fn get_wallet_sat(&self, mint_url: &str) -> Result<Wallet, CashuEngineError> {
+        self.get_wallet(mint_url, "sat").await
     }
 
     async fn get_or_add_wallet_sat(&self, mint_url: &str) -> Result<Wallet, CashuEngineError> {
-        if let Ok(w) = self.get_wallet_sat(mint_url).await {
-            return Ok(w);
-        }
-        self.ensure_mint_added(mint_url).await?;
-        self.get_wallet_sat(mint_url).await
+        self.get_or_create_wallet(mint_url, "sat").await
     }
 
     async fn non_spent_partition(
@@ -3286,6 +3426,179 @@ pub fn fresh_quote_matches_fee_option(
             .is_none_or(|blocks| selected.estimated_blocks == 0 || blocks == selected.estimated_blocks)
 }
 
+fn collect_p2pk_allowed_pubkeys(proof: &Proof) -> Vec<CdkPublicKey> {
+    let Ok(nut10) = cdk::nuts::nut10::Secret::try_from(proof.secret.clone()) else {
+        return Vec::new();
+    };
+    if nut10.kind() != cdk::nuts::nut10::Kind::P2PK {
+        return Vec::new();
+    }
+    let mut allowed = Vec::new();
+    let mut seen = HashSet::new();
+    if let Ok(data_pk) = CdkPublicKey::from_str(nut10.secret_data().data())
+        && seen.insert(data_pk.x_only_public_key())
+    {
+        allowed.push(data_pk);
+    }
+    if let Ok(cond) =
+        Conditions::try_from(nut10.secret_data().tags().cloned().unwrap_or_default())
+    {
+        if let Some(pks) = cond.pubkeys {
+            for pk in pks {
+                if seen.insert(pk.x_only_public_key()) {
+                    allowed.push(pk);
+                }
+            }
+        }
+        if let Some(rpks) = cond.refund_keys {
+            for pk in rpks {
+                if seen.insert(pk.x_only_public_key()) {
+                    allowed.push(pk);
+                }
+            }
+        }
+    }
+    allowed
+}
+
+/// Attach externally collected Schnorr signatures (matched by exact proof secret)
+/// while deduplicating identical signature strings and duplicate signatures from the
+/// same x-only signer pubkey already present in `proof.witness`.
+fn attach_dedup_external_sigs(proofs: &mut [Proof], external_sigs: &[(String, String)]) {
+    for proof in proofs.iter_mut() {
+        let secret_str = proof.secret.to_string();
+        let allowed_pubkeys = collect_p2pk_allowed_pubkeys(proof);
+        let msg = proof.secret.as_bytes();
+        let mut seen_strings: HashSet<String> = HashSet::new();
+        let mut signed_xonly = HashSet::new();
+        if let Some(existing_sigs) = proof.witness.as_ref().and_then(|w| w.signatures()) {
+            for sig_str in existing_sigs {
+                if let Ok(sig) = cdk::secp256k1::schnorr::Signature::from_str(&sig_str) {
+                    for pk in &allowed_pubkeys {
+                        if pk.verify(msg, &sig).is_ok() {
+                            signed_xonly.insert(pk.x_only_public_key());
+                        }
+                    }
+                }
+                seen_strings.insert(sig_str);
+            }
+        }
+        let mut to_add = Vec::new();
+        for (sec, sig) in external_sigs {
+            let trimmed = sig.trim();
+            if sec != &secret_str || trimmed.is_empty() || !seen_strings.insert(trimmed.to_string())
+            {
+                continue;
+            }
+            let mut duplicate_signer = false;
+            if let Ok(parsed_sig) = cdk::secp256k1::schnorr::Signature::from_str(trimmed) {
+                for pk in &allowed_pubkeys {
+                    if pk.verify(msg, &parsed_sig).is_ok()
+                        && !signed_xonly.insert(pk.x_only_public_key())
+                    {
+                        duplicate_signer = true;
+                        break;
+                    }
+                }
+            }
+            if !duplicate_signer {
+                to_add.push(trimmed.to_string());
+            }
+        }
+        if !to_add.is_empty() {
+            match proof.witness.as_mut() {
+                Some(w) => w.add_signatures(to_add),
+                None => {
+                    proof.witness = Some(Witness::P2PKWitness(P2PKWitness {
+                        signatures: to_add,
+                    }));
+                }
+            }
+        }
+    }
+}
+
+/// Pre-sign each NUT-11 `SigInputs` P2PK proof at most ONCE per unique x-only public key
+/// across the deduplicated union `data_pubkey ∪ pubkeys ∪ refund_keys`.
+///
+/// Works around CDK 0.18.8's `ReceiveSaga::prepare`, which concatenates
+/// `data + pubkeys + refund_keys` without deduplicating (causing `DuplicateSignature`
+/// on Mostro 2-of-3 escrows where `seller_pk` is required in both `pubkeys` and
+/// `refund_keys`).
+///
+/// Returns `Ok(true)` when all P2PK proofs are `SigInputs` and pre-signed (caller
+/// must pass `&[]` for `p2pk_signing_keys` to `ReceiveOptions`), or `Ok(false)`
+/// when any proof requires `SigFlag::SigAll` (caller falls back to CDK signing).
+fn presign_p2pk_proofs_dedup(
+    proofs: &mut [Proof],
+    signing_keys: &[CdkSecretKey],
+) -> Result<bool, CashuEngineError> {
+    if signing_keys.is_empty() {
+        return Ok(false);
+    }
+    // Check up front whether any proof uses SigAll before mutating witnesses.
+    for proof in proofs.iter() {
+        let Ok(nut10) = cdk::nuts::nut10::Secret::try_from(proof.secret.clone()) else {
+            continue;
+        };
+        if nut10.kind() != cdk::nuts::nut10::Kind::P2PK {
+            continue;
+        }
+        if let Ok(cond) =
+            Conditions::try_from(nut10.secret_data().tags().cloned().unwrap_or_default())
+            && cond.sig_flag == SigFlag::SigAll
+        {
+            return Ok(false);
+        }
+    }
+
+    // Deduplicate caller signing keys by x-only public key (matching NUT-11 verification).
+    let mut unique_keys = Vec::with_capacity(signing_keys.len());
+    let mut seen_sk_xonly = HashSet::with_capacity(signing_keys.len());
+    for sk in signing_keys {
+        let xonly = sk.public_key().x_only_public_key();
+        if seen_sk_xonly.insert(xonly) {
+            unique_keys.push((xonly, sk));
+        }
+    }
+
+    for proof in proofs.iter_mut() {
+        let allowed_pubkeys = collect_p2pk_allowed_pubkeys(proof);
+        if allowed_pubkeys.is_empty() {
+            continue;
+        }
+        let allowed_xonly: HashSet<_> = allowed_pubkeys
+            .iter()
+            .map(CdkPublicKey::x_only_public_key)
+            .collect();
+
+        // Identify x-only pubkeys that ALREADY have a valid Schnorr signature in `proof.witness`.
+        let msg = proof.secret.as_bytes();
+        let mut already_signed = HashSet::new();
+        if let Some(sigs) = proof.witness.as_ref().and_then(|w| w.signatures()) {
+            for sig_str in sigs {
+                if let Ok(sig) = cdk::secp256k1::schnorr::Signature::from_str(&sig_str) {
+                    for pk in &allowed_pubkeys {
+                        if pk.verify(msg, &sig).is_ok() {
+                            already_signed.insert(pk.x_only_public_key());
+                        }
+                    }
+                }
+            }
+        }
+
+        for &(xonly, sk) in &unique_keys {
+            if allowed_xonly.contains(&xonly) && already_signed.insert(xonly) {
+                proof.sign_p2pk(sk.clone()).map_err(|e| {
+                    CashuEngineError::generic(format!("Failed to sign P2PK proof: {e}"))
+                })?;
+            }
+        }
+    }
+
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3377,5 +3690,109 @@ mod tests {
         let bearer_opts = build_send_options(None, true, false, false, Vec::new());
         assert!(bearer_opts.include_fee);
         assert!(matches!(bearer_opts.send_kind, SendKind::OnlineTolerance(_)));
+    }
+
+    #[test]
+    fn presign_2of3_mostro_escrow_deduplicates_seller_key_across_all_three_paths() {
+        let buyer_sk = CdkSecretKey::generate();
+        let seller_sk = CdkSecretKey::generate();
+        let daemon_sk = CdkSecretKey::generate();
+        let ks = Id::from_str("009a1f293253e41e").unwrap();
+
+        let make_escrow_proof = |locktime: u64| -> Proof {
+            // Exact Mostro 2-of-3 condition: data=buyer, pubkeys=[seller, daemon],
+            // refund_keys=[seller], num_sigs=2, num_sigs_refund=1, SigInputs.
+            let cond = SpendingConditions::new_p2pk(
+                buyer_sk.public_key(),
+                Some(Conditions {
+                    locktime: Some(locktime),
+                    pubkeys: Some(vec![seller_sk.public_key(), daemon_sk.public_key()]),
+                    refund_keys: Some(vec![seller_sk.public_key()]),
+                    num_sigs: Some(2),
+                    sig_flag: SigFlag::SigInputs,
+                    num_sigs_refund: Some(1),
+                }),
+            );
+            Proof::new(
+                Amount::from(1000),
+                ks,
+                Secret::try_from(cond).expect("nut10 secret"),
+                CdkSecretKey::generate().public_key(),
+            )
+        };
+
+        let future_locktime = 4_102_444_800u64; // year 2100
+        let past_locktime = 1_700_000_000u64; // elapsed
+
+        // 1. Cooperative release (buyer + seller) before locktime
+        let mut coop = make_escrow_proof(future_locktime);
+        let buyer_sig = buyer_sk.sign(coop.secret.as_bytes()).unwrap().to_string();
+        let mut proofs = vec![coop.clone()];
+        attach_dedup_external_sigs(&mut proofs, &[(coop.secret.to_string(), buyer_sig)]);
+        assert!(presign_p2pk_proofs_dedup(&mut proofs, &[seller_sk.clone()]).unwrap());
+        assert_eq!(proofs[0].witness.as_ref().unwrap().signatures().unwrap().len(), 2);
+        proofs[0]
+            .verify_p2pk()
+            .expect("cooperative 2-of-3 buyer+seller sweep must verify");
+
+        // 2. Dispute resolution (daemon + seller) before locktime
+        let dispute = make_escrow_proof(future_locktime);
+        let daemon_sig = daemon_sk.sign(dispute.secret.as_bytes()).unwrap().to_string();
+        let mut proofs = vec![dispute.clone()];
+        attach_dedup_external_sigs(&mut proofs, &[(dispute.secret.to_string(), daemon_sig)]);
+        assert!(presign_p2pk_proofs_dedup(&mut proofs, &[seller_sk.clone()]).unwrap());
+        assert_eq!(proofs[0].witness.as_ref().unwrap().signatures().unwrap().len(), 2);
+        proofs[0]
+            .verify_p2pk()
+            .expect("dispute 2-of-3 daemon+seller sweep must verify");
+
+        // 3. Post-locktime seller refund (seller alone — key is in BOTH pubkeys AND refund_keys!)
+        let refund = make_escrow_proof(past_locktime);
+        let mut proofs = vec![refund];
+        assert!(presign_p2pk_proofs_dedup(&mut proofs, &[seller_sk.clone()]).unwrap());
+        assert_eq!(
+            proofs[0].witness.as_ref().unwrap().signatures().unwrap().len(),
+            1,
+            "seller key listed in both pubkeys and refund_keys must be signed strictly once"
+        );
+        proofs[0]
+            .verify_p2pk()
+            .expect("post-locktime seller refund must verify without DuplicateSignature");
+
+        // 4. Pre-existing seller sig in external_sigs must NOT produce a duplicate signature
+        coop.sign_p2pk(seller_sk.clone()).unwrap();
+        let seller_sig = coop
+            .witness
+            .as_ref()
+            .unwrap()
+            .signatures()
+            .unwrap()[0]
+            .clone();
+        let mut proofs = vec![make_escrow_proof(past_locktime)];
+        let refund_secret = proofs[0].secret.to_string();
+        let sig_for_refund = seller_sk
+            .sign(proofs[0].secret.as_bytes())
+            .unwrap()
+            .to_string();
+        let sig_for_refund_alt = seller_sk
+            .sign(proofs[0].secret.as_bytes())
+            .unwrap()
+            .to_string();
+        attach_dedup_external_sigs(
+            &mut proofs,
+            &[
+                (refund_secret.clone(), sig_for_refund.clone()),
+                (refund_secret.clone(), sig_for_refund),
+                (refund_secret, sig_for_refund_alt),
+            ],
+        );
+        let _ = seller_sig;
+        assert!(presign_p2pk_proofs_dedup(&mut proofs, &[seller_sk.clone()]).unwrap());
+        assert_eq!(
+            proofs[0].witness.as_ref().unwrap().signatures().unwrap().len(),
+            1,
+            "pre-existing valid seller signature must not be duplicated"
+        );
+        proofs[0].verify_p2pk().expect("deduped pre-existing sig verifies");
     }
 }

@@ -45,11 +45,7 @@ pub enum ParsedSparkInput {
 }
 
 fn strip_prefix_ascii_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() < prefix.len() {
-        return None;
-    }
-    let (head, tail) = s.split_at(prefix.len());
-    head.eq_ignore_ascii_case(prefix).then_some(tail)
+    crate::wallet_uri::strip_ascii_prefix_ci(s, prefix)
 }
 
 /// Strip an optional `spark:` (or `spark://`) URI scheme prefix.

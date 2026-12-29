@@ -1829,6 +1829,12 @@ where
                 detail.txid
             )));
         }
+        if detail.confirmed && !detail.spv_merkle_verified {
+            return Err(ScrupleError::InvalidResponse(format!(
+                "Confirmed transaction {} failed SPV Merkle verification",
+                detail.txid
+            )));
+        }
         Ok(Some((detail.paid_grains, detail.confirmed)))
     }
 
@@ -1865,7 +1871,6 @@ where
     ) -> ScrupleResult<Option<L1PaymentVerification>> {
         let (expected_ver, expected_hash) =
             parse_bech32m_for_network(expected_address, self.state.network)?;
-        let expected_hash_hex = hex::encode(expected_hash);
         let client = self.electrum();
         let trimmed_txid = txid.trim().to_ascii_lowercase();
 
@@ -1885,15 +1890,36 @@ where
         let verbose_opt = client.get_transaction_verbose(&trimmed_txid).await?;
         let (paid_grains, confirmations, double_spend_detected, block_height, block_hash, tx_ts) =
             if let Some(vtx) = verbose_opt {
-                let paid: u64 = vtx
+                // NEVER trust verbose JSON `outputs` directly: always decode canonical raw tx
+                // bytes (`vtx.hex` or `get_raw_transaction`) and verify `tx.txid() == requested_txid`
+                // so SPV Merkle proofs cryptographically bind the outputs.
+                let raw_hex = match vtx.hex.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(h) => h.to_string(),
+                    None => client
+                        .get_raw_transaction(&trimmed_txid)
+                        .await?
+                        .ok_or_else(|| {
+                            ScrupleError::InvalidResponse(format!(
+                                "Electrum verbose response for {trimmed_txid} omitted raw tx hex and raw fetch returned None"
+                            ))
+                        })?,
+                };
+                let raw_bytes = hex::decode(raw_hex.trim())
+                    .map_err(|e| ScrupleError::InvalidResponse(format!("invalid tx hex: {e}")))?;
+                let tx = Transaction::from_bytes(&raw_bytes).map_err(ScrupleError::InvalidResponse)?;
+                let actual_txid = hex::encode(tx.txid());
+                if !actual_txid.eq_ignore_ascii_case(&trimmed_txid) {
+                    return Err(ScrupleError::InvalidResponse(
+                        "fetched raw transaction txid does not match requested txid".into(),
+                    ));
+                }
+                let paid: u64 = tx
                     .outputs
                     .iter()
-                    .filter(|o| {
-                        (o.addr_version == 0 || o.addr_version == expected_ver)
-                            && o.addr_hash.trim().eq_ignore_ascii_case(&expected_hash_hex)
-                    })
+                    .filter(|o| o.addr_version == expected_ver && o.addr_hash == expected_hash)
                     .map(|o| o.amount)
-                    .sum();
+                    .try_fold(0u64, u64::checked_add)
+                    .ok_or_else(|| ScrupleError::InvalidResponse("output amount overflow".into()))?;
                 (
                     paid,
                     vtx.confirmations,
@@ -1921,7 +1947,8 @@ where
                     .iter()
                     .filter(|o| o.addr_version == expected_ver && o.addr_hash == expected_hash)
                     .map(|o| o.amount)
-                    .sum();
+                    .try_fold(0u64, u64::checked_add)
+                    .ok_or_else(|| ScrupleError::InvalidResponse("output amount overflow".into()))?;
                 // Fail CLOSED if 0-conf DSProof lookup fails in raw fallback!
                 let dsps = client.get_double_spend_proofs().await?;
                 let ds = dsps.iter().any(|d| {
@@ -1948,10 +1975,12 @@ where
         }
         let confirmed = confirmations > 0;
         let mut spv_merkle_verified = false;
-        if verify_spv_merkle
-            && confirmed
-            && let Some(height) = block_height
-        {
+        if verify_spv_merkle && confirmed {
+            let height = block_height.ok_or_else(|| {
+                ScrupleError::InvalidResponse(format!(
+                    "confirmed transaction {trimmed_txid} missing block_height for SPV Merkle verification"
+                ))
+            })?;
             let proof = client.get_transaction_merkle(&trimmed_txid, height).await?;
             let header = client.get_block_header(height).await?;
             header

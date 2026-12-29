@@ -145,6 +145,12 @@ pub struct TipActivityContext {
 pub struct ReceiveOutcome {
     pub note: EcashNote,
     pub already_claimed_previously: bool,
+    /// Aggregate freshly claimed grains across all chunks (0 when `already_claimed_previously`).
+    #[serde(default)]
+    pub total_received_grains: u64,
+    /// True if a multi-chunk token mixed already-claimed notes with fresh notes.
+    #[serde(default)]
+    pub partial_replay_detected: bool,
 }
 
 /// Optional filtering controls for [`ScrupleEcashEngine::recover_pending_with_options`].

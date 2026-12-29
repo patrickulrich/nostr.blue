@@ -40,14 +40,14 @@ pub fn is_encodable(value: &str) -> bool {
 /// string pushed into the page as HTML.
 #[component]
 pub fn QrCodeSvg(
-    value: String,
+    value: ReadSignal<String>,
     /// What the code holds, for assistive technology.
     #[props(default)]
     label: Option<String>,
     #[props(default)]
     class: Option<String>,
 ) -> Element {
-    let drawing = use_memo(move || drawing(value.as_bytes()));
+    let drawing = use_memo(move || drawing(value.read().as_bytes()));
     let (side, path) = &*drawing.read();
 
     rsx! {

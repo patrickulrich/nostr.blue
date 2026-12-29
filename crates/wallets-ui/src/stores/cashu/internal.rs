@@ -481,14 +481,17 @@ pub(crate) fn build_preserved_non_unspent_tokens(
 }
 
 /// Snapshot `(event_id, proof_secrets)` for all token events currently held in
-/// `WALLET_TOKENS` for `mint_url`.
-pub(crate) fn snapshot_mint_event_secrets(mint_url: &str) -> Vec<(String, Vec<String>)> {
+/// `WALLET_TOKENS` for `(mint_url, unit)` (case-insensitive unit match).
+pub(crate) fn snapshot_mint_event_secrets(
+    mint_url: &str,
+    unit: &str,
+) -> Vec<(String, Vec<String>)> {
     let store = WALLET_TOKENS.resolve();
     let data = store.data();
     let tokens = data.read();
     tokens
         .iter()
-        .filter(|t| mint_matches(&t.mint, mint_url))
+        .filter(|t| mint_matches(&t.mint, mint_url) && t.unit.eq_ignore_ascii_case(unit))
         .map(|t| {
             (
                 t.event_id.clone(),
@@ -552,188 +555,204 @@ pub(crate) async fn cleanup_spent_proofs_internal(mint_url: &str) -> Result<(usi
         );
     }
     log::info!("Checking for spent proofs on {}", mint_url);
-    let (event_secrets, all_mint_proofs, unit) = {
+    // Partition token events by normalized unit so a multi-unit mint never
+    // mixes foreign-unit proofs into a single replacement event or NIP-09
+    // deletes unspent events of another unit.
+    type UnitEventSecrets = Vec<(String, Vec<String>)>;
+    let unit_groups: Vec<(String, UnitEventSecrets, Vec<ProofData>)> = {
         let store = WALLET_TOKENS.resolve();
         let data = store.data();
         let tokens = data.read();
-        let mint_tokens: Vec<_> = tokens
-            .iter()
-            .filter(|t| mint_matches(&t.mint, mint_url))
-            .collect();
-        if mint_tokens.is_empty() {
-            log::info!("No proofs to check");
-            return Ok((0, 0));
+        let mut by_unit: std::collections::BTreeMap<String, (UnitEventSecrets, Vec<ProofData>)> =
+            std::collections::BTreeMap::new();
+        for t in tokens.iter().filter(|t| mint_matches(&t.mint, mint_url)) {
+            let unit_key = if t.unit.trim().is_empty() {
+                "sat".to_string()
+            } else {
+                t.unit.trim().to_ascii_lowercase()
+            };
+            let entry = by_unit.entry(unit_key).or_default();
+            entry.0.push((
+                t.event_id.clone(),
+                t.proofs.iter().map(|p| p.secret.clone()).collect(),
+            ));
+            entry.1.extend(t.proofs.iter().cloned());
         }
-        let event_secrets: Vec<(String, Vec<String>)> = mint_tokens
-            .iter()
-            .map(|t| {
-                (
-                    t.event_id.clone(),
-                    t.proofs.iter().map(|p| p.secret.clone()).collect(),
-                )
-            })
-            .collect();
-        let all_proofs: Vec<ProofData> = mint_tokens
-            .iter()
-            .flat_map(|t| &t.proofs)
-            .cloned()
-            .collect();
-        let unit = mint_tokens.first().map(|t| t.unit.clone());
-        (event_secrets, all_proofs, unit)
+        by_unit
+            .into_iter()
+            .map(|(u, (ev, ps))| (u, ev, ps))
+            .collect()
     };
-    let all_event_ids: Vec<String> = event_secrets.iter().map(|(id, _)| id.clone()).collect();
-    let token_unit: String = unit.unwrap_or_else(|| "sat".to_string());
-    let proof_dtos: Vec<CashuProofDto> = all_mint_proofs.iter().map(proof_data_to_dto).collect();
+    if unit_groups.is_empty() {
+        log::info!("No proofs to check");
+        return Ok((0, 0));
+    }
     ensure_mint_in_engine(mint_url).await?;
-    let states = match engine_client::call_cashu_engine_str(CashuWorkerRequest::CheckProofsSpent {
-        mint_url: normalize_mint_url(mint_url),
-        proofs: proof_dtos,
-        fallback_individual: false,
-    })
-    .await?
-    {
-        CashuWorkerResponse::ProofStates { states } => states,
-        other => return Err(format!("Unexpected response checking proof states: {other:?}")),
-    };
-    let mut unavailable_secrets = HashSet::new();
-    let mut unavailable_amount = 0u64;
-    let mut spent_secrets = HashSet::new();
-    let aligned = super::utils::align_proof_states_by_y(
-        &all_mint_proofs,
-        |p| p.secret.as_str(),
-        &states,
-    );
-    for (local_proof, state_opt) in aligned {
-        let Some(state) = state_opt else {
-            continue;
+    let mut total_unavailable_count = 0usize;
+    let mut total_unavailable_amount = 0u64;
+    for (token_unit, event_secrets, all_mint_proofs) in unit_groups {
+        let all_event_ids: Vec<String> = event_secrets.iter().map(|(id, _)| id.clone()).collect();
+        let proof_dtos: Vec<CashuProofDto> = all_mint_proofs.iter().map(proof_data_to_dto).collect();
+        let states = match engine_client::call_cashu_engine_str(CashuWorkerRequest::CheckProofsSpent {
+            mint_url: normalize_mint_url(mint_url),
+            proofs: proof_dtos,
+            fallback_individual: false,
+        })
+        .await?
+        {
+            CashuWorkerResponse::ProofStates { states } => states,
+            other => return Err(format!("Unexpected response checking proof states: {other:?}")),
         };
-        match state {
-            CashuProofState::Spent => {
-                spent_secrets.insert(local_proof.secret.clone());
-                unavailable_secrets.insert(local_proof.secret.clone());
-                unavailable_amount = unavailable_amount.saturating_add(local_proof.amount);
-            }
-            CashuProofState::Pending => {
-                if !super::proofs::is_proof_pending_at_mint(&local_proof.secret) {
-                    super::proofs::register_proofs_pending_at_mint(std::slice::from_ref(
-                        &local_proof.secret,
-                    ));
-                    log::debug!(
-                        "Proof {} pending at mint, kept and registered",
-                        safe_slice(&local_proof.secret, 8)
-                    );
-                }
-            }
-            CashuProofState::Reserved => {
-                if local_proof.transaction_id.is_none() {
-                    log::debug!(
-                        "Removing orphaned reserved proof (no transaction_id): {} sats",
-                        local_proof.amount
-                    );
+        let mut unavailable_secrets = HashSet::new();
+        let mut unavailable_amount = 0u64;
+        let mut spent_secrets = HashSet::new();
+        let aligned = super::utils::align_proof_states_by_y(
+            &all_mint_proofs,
+            |p| p.secret.as_str(),
+            &states,
+        );
+        for (local_proof, state_opt) in aligned {
+            let Some(state) = state_opt else {
+                continue;
+            };
+            match state {
+                CashuProofState::Spent => {
+                    spent_secrets.insert(local_proof.secret.clone());
                     unavailable_secrets.insert(local_proof.secret.clone());
                     unavailable_amount = unavailable_amount.saturating_add(local_proof.amount);
-                } else {
-                    log::debug!(
-                        "Preserving reserved proof with active transaction: {} sats",
-                        local_proof.amount
-                    );
                 }
+                CashuProofState::Pending => {
+                    if !super::proofs::is_proof_pending_at_mint(&local_proof.secret) {
+                        super::proofs::register_proofs_pending_at_mint(std::slice::from_ref(
+                            &local_proof.secret,
+                        ));
+                        log::debug!(
+                            "Proof {} pending at mint, kept and registered",
+                            safe_slice(&local_proof.secret, 8)
+                        );
+                    }
+                }
+                CashuProofState::Reserved => {
+                    if local_proof.transaction_id.is_none() {
+                        log::debug!(
+                            "Removing orphaned reserved proof (no transaction_id): {} {}",
+                            local_proof.amount,
+                            token_unit
+                        );
+                        unavailable_secrets.insert(local_proof.secret.clone());
+                        unavailable_amount = unavailable_amount.saturating_add(local_proof.amount);
+                    } else {
+                        log::debug!(
+                            "Preserving reserved proof with active transaction: {} {}",
+                            local_proof.amount,
+                            token_unit
+                        );
+                    }
+                }
+                CashuProofState::Unspent | CashuProofState::PendingSpent => {}
             }
-            CashuProofState::Unspent | CashuProofState::PendingSpent => {}
         }
+        if unavailable_secrets.is_empty() {
+            continue;
+        }
+        let unavailable_count = unavailable_secrets.len();
+        log::info!(
+            "Found {} unavailable proofs worth {} {} on {}, cleaning up",
+            unavailable_count,
+            unavailable_amount,
+            token_unit,
+            mint_url
+        );
+        let available_proofs: Vec<ProofData> = all_mint_proofs
+            .into_iter()
+            .filter(|p| !unavailable_secrets.contains(&p.secret))
+            .collect();
+        super::events::wallet_signer().await?;
+        let _client = crate::stores::nostr_client::NOSTR_CLIENT
+            .read()
+            .as_ref()
+            .ok_or("Client not initialized")?
+            .clone();
+        let mut new_event_id: Option<String> = None;
+        let synthetic_pending_id = (!available_proofs.is_empty())
+            .then(|| format!("local_pending_{}", uuid::Uuid::new_v4()));
+        if !available_proofs.is_empty() {
+            let real_id = super::events::publish_token_event(
+                mint_url,
+                &token_unit,
+                &available_proofs,
+                all_event_ids.clone(),
+                synthetic_pending_id.clone(),
+            )
+            .await?;
+            new_event_id = Some(real_id.clone());
+            log::info!("Queued cleanup token event: {}", real_id);
+        }
+        let event_ids_to_delete = fully_spent_event_ids(&event_secrets, &spent_secrets);
+        let allow_deletion = available_proofs.is_empty() || new_event_id.is_some();
+        let mut deletion_recorded = !allow_deletion || event_ids_to_delete.is_empty();
+        if allow_deletion && !event_ids_to_delete.is_empty() {
+            super::events::publish_token_deletion(&event_ids_to_delete, "Spent proofs cleanup")
+                .await
+                .map_err(|queue_err| {
+                    format!(
+                        "Failed to queue cleanup deletion event for retry: {}",
+                        queue_err
+                    )
+                })?;
+            deletion_recorded = true;
+        }
+        let available_proofs_is_empty = available_proofs.is_empty();
+        let tokens_to_add = if let Some(ref event_id) = new_event_id {
+            vec![super::types::TokenData {
+                event_id: event_id.clone(),
+                mint: mint_url.to_string(),
+                unit: token_unit.clone(),
+                proofs: available_proofs,
+                created_at: crate::platform::timestamp::now_secs(),
+            }]
+        } else if !available_proofs.is_empty() {
+            let synthetic_id = synthetic_pending_id
+                .clone()
+                .ok_or_else(|| "Cleanup token event was not published or queued".to_string())?;
+            log::warn!(
+                "Publish failed, using queued pending event_id: {}",
+                synthetic_id
+            );
+            vec![super::types::TokenData {
+                event_id: synthetic_id,
+                mint: mint_url.to_string(),
+                unit: token_unit.clone(),
+                proofs: available_proofs,
+                created_at: crate::platform::timestamp::now_secs(),
+            }]
+        } else {
+            vec![]
+        };
+        let can_replace_locally = new_event_id.is_some()
+            || !tokens_to_add.is_empty()
+            || (available_proofs_is_empty && deletion_recorded);
+        if can_replace_locally {
+            if let Err(e) = super::signals::atomic_token_replace(tokens_to_add, &all_event_ids) {
+                log::error!("Failed atomic token replacement during cleanup: {}", e);
+            } else {
+                super::proofs::rebuild_proof_event_map();
+            }
+        }
+        total_unavailable_count += unavailable_count;
+        total_unavailable_amount = total_unavailable_amount.saturating_add(unavailable_amount);
     }
-    if unavailable_secrets.is_empty() {
+    if total_unavailable_count == 0 {
         log::info!("No spent/reserved/pending proofs found");
         return Ok((0, 0));
     }
-    let unavailable_count = unavailable_secrets.len();
     log::info!(
-        "Found {} unavailable proofs worth {} sats, cleaning up",
-        unavailable_count,
-        unavailable_amount
+        "Cleanup complete: removed {} proofs worth {} units across mint {}",
+        total_unavailable_count,
+        total_unavailable_amount,
+        mint_url
     );
-    let available_proofs: Vec<ProofData> = all_mint_proofs
-        .into_iter()
-        .filter(|p| !unavailable_secrets.contains(&p.secret))
-        .collect();
-    super::events::wallet_signer().await?;
-    let _client = crate::stores::nostr_client::NOSTR_CLIENT
-        .read()
-        .as_ref()
-        .ok_or("Client not initialized")?
-        .clone();
-    let mut new_event_id: Option<String> = None;
-    let synthetic_pending_id =
-        (!available_proofs.is_empty()).then(|| format!("local_pending_{}", uuid::Uuid::new_v4()));
-    if !available_proofs.is_empty() {
-        let real_id = super::events::publish_token_event(
-            mint_url,
-            &token_unit,
-            &available_proofs,
-            all_event_ids.clone(),
-            synthetic_pending_id.clone(),
-        )
-        .await?;
-        new_event_id = Some(real_id.clone());
-        log::info!("Queued cleanup token event: {}", real_id);
-    }
-    let event_ids_to_delete = fully_spent_event_ids(&event_secrets, &spent_secrets);
-    let allow_deletion = available_proofs.is_empty() || new_event_id.is_some();
-    let mut deletion_recorded = !allow_deletion || event_ids_to_delete.is_empty();
-    if allow_deletion && !event_ids_to_delete.is_empty() {
-        super::events::publish_token_deletion(&event_ids_to_delete, "Spent proofs cleanup")
-            .await
-            .map_err(|queue_err| {
-                format!(
-                    "Failed to queue cleanup deletion event for retry: {}",
-                    queue_err
-                )
-            })?;
-        deletion_recorded = true;
-    }
-    let available_proofs_is_empty = available_proofs.is_empty();
-    let tokens_to_add = if let Some(ref event_id) = new_event_id {
-        vec![super::types::TokenData {
-            event_id: event_id.clone(),
-            mint: mint_url.to_string(),
-            unit: token_unit.clone(),
-            proofs: available_proofs,
-            created_at: crate::platform::timestamp::now_secs(),
-        }]
-    } else if !available_proofs.is_empty() {
-        let synthetic_id = synthetic_pending_id
-            .clone()
-            .ok_or_else(|| "Cleanup token event was not published or queued".to_string())?;
-        log::warn!(
-            "Publish failed, using queued pending event_id: {}",
-            synthetic_id
-        );
-        vec![super::types::TokenData {
-            event_id: synthetic_id,
-            mint: mint_url.to_string(),
-            unit: token_unit.clone(),
-            proofs: available_proofs,
-            created_at: crate::platform::timestamp::now_secs(),
-        }]
-    } else {
-        vec![]
-    };
-    let can_replace_locally = new_event_id.is_some()
-        || !tokens_to_add.is_empty()
-        || (available_proofs_is_empty && deletion_recorded);
-    if can_replace_locally {
-        if let Err(e) = super::signals::atomic_token_replace(tokens_to_add, &all_event_ids) {
-            log::error!("Failed atomic token replacement during cleanup: {}", e);
-        } else {
-            super::proofs::rebuild_proof_event_map();
-        }
-    }
-    log::info!(
-        "Cleanup complete: removed {} proofs worth {} sats",
-        unavailable_count,
-        unavailable_amount
-    );
-    Ok((unavailable_count, unavailable_amount))
+    Ok((total_unavailable_count, total_unavailable_amount))
 }
 
 /// Collect all P2PK signing keys (as lowercase 64-char hex strings) that can be

@@ -81,7 +81,7 @@ pub async fn execute_swap_with_nip60(
                 .to_string(),
         );
     }
-    let event_secrets_before = snapshot_mint_event_secrets(&mint_url);
+    let event_secrets_before = snapshot_mint_event_secrets(&mint_url, "sat");
     let event_ids_to_replace: Vec<String> = event_secrets_before
         .iter()
         .map(|(id, _)| id.clone())
@@ -384,7 +384,7 @@ fn get_proofs_for_mint(mint_url: &str) -> Result<Vec<ProofData>, String> {
     let normalized_url = normalize_mint_url(mint_url);
     let proofs: Vec<ProofData> = tokens
         .iter()
-        .filter(|t| mint_matches(&t.mint, &normalized_url))
+        .filter(|t| mint_matches(&t.mint, &normalized_url) && t.unit.eq_ignore_ascii_case("sat"))
         .flat_map(|t| t.proofs.clone())
         .filter(|p| p.state.is_spendable())
         .collect();

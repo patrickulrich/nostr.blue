@@ -322,10 +322,8 @@ impl ClinkPointerParser {
     pub fn parse(raw: &str) -> Option<ClinkPointer> {
         let mut cleaned = raw.trim();
         for prefix in ["nostr://", "nostr:", "lightning://", "lightning:"] {
-            if cleaned.len() >= prefix.len()
-                && cleaned[..prefix.len()].eq_ignore_ascii_case(prefix)
-            {
-                cleaned = cleaned[prefix.len()..].trim();
+            if let Some(rest) = crate::wallet_uri::strip_ascii_prefix_ci(cleaned, prefix) {
+                cleaned = rest.trim();
                 break;
             }
         }

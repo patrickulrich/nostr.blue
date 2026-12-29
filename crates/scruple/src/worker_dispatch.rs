@@ -266,6 +266,8 @@ fn to_proto_receive_outcome(o: ReceiveOutcome, swap_fee_grains: u64) -> proto::R
         note: to_proto_note(o.note),
         already_claimed_previously: o.already_claimed_previously,
         swap_fee_grains,
+        total_received_grains: o.total_received_grains,
+        partial_replay_detected: o.partial_replay_detected,
     }
 }
 
@@ -2693,17 +2695,37 @@ async fn verify_l1_stateless<T: ScrupleTransport>(
         tx_ts,
         double_spend_detected,
     ) = if let Some(vtx) = verbose_opt {
-        let paid: u64 = vtx
+        let raw_hex = match vtx.hex.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(h) => h.to_string(),
+            None => client
+                .get_raw_transaction(&trimmed_txid)
+                .await
+                .map_err(to_proto_error)?
+                .ok_or_else(|| {
+                    proto::ScrupleError::InvalidResponse(format!(
+                        "Electrum verbose response for {trimmed_txid} omitted raw tx hex and raw fetch returned None"
+                    ))
+                })?,
+        };
+        let raw_bytes = hex::decode(raw_hex.trim())
+            .map_err(|e| proto::ScrupleError::InvalidResponse(format!("invalid tx hex: {e}")))?;
+        let tx = Transaction::from_bytes(&raw_bytes)
+            .map_err(proto::ScrupleError::InvalidResponse)?;
+        let actual_txid = hex::encode(tx.txid());
+        if !actual_txid.eq_ignore_ascii_case(&trimmed_txid) {
+            return Err(proto::ScrupleError::InvalidResponse(
+                "fetched raw transaction txid does not match requested txid".into(),
+            ));
+        }
+        let paid: u64 = tx
             .outputs
             .iter()
-            .filter(|o| {
-                (o.addr_version == 0 || o.addr_version == expected_ver)
-                    && o.addr_hash.trim().eq_ignore_ascii_case(&expected_hash_hex)
-            })
+            .filter(|o| o.addr_version == expected_ver && o.addr_hash == expected_hash)
             .map(|o| o.amount)
-            .sum();
+            .try_fold(0u64, u64::checked_add)
+            .ok_or_else(|| proto::ScrupleError::InvalidResponse("output amount overflow".into()))?;
         (
-            trimmed_txid.clone(),
+            actual_txid,
             paid,
             vtx.confirmations > 0,
             vtx.confirmations,
@@ -2797,7 +2819,12 @@ async fn verify_l1_stateless<T: ScrupleTransport>(
     }
 
     let mut spv_merkle_verified = false;
-    if confirmed && let Some(bh) = block_height {
+    if confirmed {
+        let bh = block_height.ok_or_else(|| {
+            proto::ScrupleError::InvalidResponse(format!(
+                "Confirmed transaction {actual_txid} missing block_height for SPV Merkle verification"
+            ))
+        })?;
         let proof = client
             .get_transaction_merkle(&actual_txid, bh)
             .await

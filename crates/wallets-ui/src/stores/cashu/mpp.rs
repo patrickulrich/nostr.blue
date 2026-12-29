@@ -278,7 +278,7 @@ pub async fn execute_mpp_melt(
     }
     let event_secrets_by_mint: HashMap<String, Vec<(String, Vec<String>)>> = affected_mints
         .iter()
-        .map(|mint_url| (mint_url.clone(), snapshot_mint_event_secrets(mint_url)))
+        .map(|mint_url| (mint_url.clone(), snapshot_mint_event_secrets(mint_url, "sat")))
         .collect();
 
     // Persist crash-recovery InFlightMeltRequests per leg BEFORE running the concurrent melt.

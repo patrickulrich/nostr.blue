@@ -129,11 +129,7 @@ fn parse_scruplepay_checkout_url(parsed: &url::Url, raw: &str) -> Option<ParsedS
 }
 
 fn strip_prefix_ascii_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() < prefix.len() {
-        return None;
-    }
-    let (head, tail) = s.split_at(prefix.len());
-    head.eq_ignore_ascii_case(prefix).then_some(tail)
+    crate::wallet_uri::strip_ascii_prefix_ci(s, prefix)
 }
 
 fn parse_ecash_payment_uri(body: &str) -> Result<ParsedScrupleInput, String> {
@@ -170,6 +166,9 @@ fn parse_ecash_payment_uri(body: &str) -> Result<ParsedScrupleInput, String> {
                 "mint" => {
                     let parsed = url::Url::parse(val)
                         .map_err(|_| "Invalid mint URL in scruple-ecash URI".to_string())?;
+                    if !parsed.username().is_empty() || parsed.password().is_some() {
+                        return Err("scruple-ecash mint URL must not contain embedded credentials".to_string());
+                    }
                     let host = parsed.host_str().unwrap_or("");
                     if parsed.scheme() != "https"
                         && !(parsed.scheme() == "http" && host.ends_with(".onion"))
@@ -450,5 +449,12 @@ mod tests {
 
         // Embedded credentials MUST be rejected.
         assert!(parse_scruple_input("https://user:pass@pay.example.com/i/inv_123").is_err());
+        assert!(
+            parse_scruple_input(&format!(
+                "scruple-ecash:{}?mint=https://user:pass@mint.example.com",
+                "ab".repeat(32)
+            ))
+            .is_err()
+        );
     }
 }

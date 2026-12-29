@@ -132,6 +132,8 @@ pub struct VerboseTransaction {
     #[serde(default)]
     pub timestamp: Option<i64>,
     #[serde(default)]
+    pub hex: Option<String>,
+    #[serde(default)]
     pub outputs: Vec<VerboseTxOutput>,
 }
 

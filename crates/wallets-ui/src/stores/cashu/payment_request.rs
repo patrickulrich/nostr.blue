@@ -347,7 +347,7 @@ pub async fn pay_payment_request(
     }
     let _lock = try_acquire_mint_lock(&mint_url)
         .ok_or_else(|| format!("Another operation is in progress for mint: {}", mint_url))?;
-    let event_secrets_before = snapshot_mint_event_secrets(&mint_url);
+    let event_secrets_before = snapshot_mint_event_secrets(&mint_url, "sat");
     let event_ids_to_delete: Vec<String> = event_secrets_before
         .iter()
         .map(|(id, _)| id.clone())

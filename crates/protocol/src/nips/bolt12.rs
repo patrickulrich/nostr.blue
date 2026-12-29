@@ -221,11 +221,12 @@ pub fn decode_bolt12_offer(input: &str) -> Result<Bolt12OfferSummary, &'static s
 
         let len = read_bigsize(&bytes, &mut pos)?;
         let len_usize = usize::try_from(len).map_err(|_| "TLV length overflow")?;
-        if pos + len_usize > bytes.len() {
-            return Err("truncated BOLT12 TLV value");
-        }
-        let val = &bytes[pos..pos + len_usize];
-        pos += len_usize;
+        let end = pos
+            .checked_add(len_usize)
+            .filter(|&e| e <= bytes.len())
+            .ok_or("truncated BOLT12 TLV value")?;
+        let val = &bytes[pos..end];
+        pos = end;
 
         match tlv_type {
             2 => {
@@ -377,5 +378,29 @@ mod tests {
             Bolt12Amount::Undecodable
         );
         assert_eq!(classify_bolt12_amount("lnbcrt100u1p…"), Bolt12Amount::Undecodable);
+    }
+
+    #[test]
+    fn bolt12_tlv_length_overflow_does_not_panic() {
+        // TLV type 4 (offer_metadata), BigSize 0xff + u64::MAX length -> must return Err, never panic.
+        let mut payload = vec![0x04, 0xff];
+        payload.extend_from_slice(&u64::MAX.to_be_bytes());
+        // Encode as no-checksum bech32 (`lno1...`) using 5-bit groups.
+        let mut bits = 0u32;
+        let mut acc = 0u32;
+        let mut encoded = String::from("lno1");
+        const CHARSET: &[u8] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+        for &b in &payload {
+            acc = (acc << 8) | u32::from(b);
+            bits += 8;
+            while bits >= 5 {
+                bits -= 5;
+                encoded.push(CHARSET[((acc >> bits) & 31) as usize] as char);
+            }
+        }
+        if bits > 0 {
+            encoded.push(CHARSET[((acc << (5 - bits)) & 31) as usize] as char);
+        }
+        assert!(decode_bolt12_offer(&encoded).is_err());
     }
 }

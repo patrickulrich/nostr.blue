@@ -8,7 +8,9 @@
 
 use dioxus::prelude::*;
 use nostrblue_protocol::nip99_commerce::format_sats_exact;
-use nostrblue_protocol::spark_uri::{btc_explorer_tx_url, format_spark_uri};
+use nostrblue_protocol::spark_uri::btc_explorer_tx_url;
+#[cfg(feature = "external_payment_uris")]
+use nostrblue_protocol::spark_uri::format_spark_uri;
 use nostrblue_spark::{
     SparkOnchainSpeed, SparkParsedInput, SparkSendPreview, SparkWithdrawOutcome, SparkWithdrawQuote,
 };

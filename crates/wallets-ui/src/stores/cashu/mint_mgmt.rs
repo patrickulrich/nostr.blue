@@ -784,7 +784,6 @@ pub async fn consolidate_proofs(mint_url: String) -> Result<ConsolidationResult,
     if !cashu_cdk_bridge::is_wallet_engine_ready() {
         return Err("Localstore not initialized - cannot safely persist proofs".to_string());
     }
-    let event_secrets_before = snapshot_mint_event_secrets(&mint_url);
     let (ui_unspent_dtos, unit_str) = {
         let store = WALLET_TOKENS.resolve();
         let data = store.data();
@@ -824,6 +823,7 @@ pub async fn consolidate_proofs(mint_url: String) -> Result<ConsolidationResult,
         let unit = detected_unit.ok_or("No spendable proofs found to consolidate")?;
         (unspent_dtos, unit)
     };
+    let event_secrets_before = snapshot_mint_event_secrets(&mint_url, &unit_str);
     let currency_unit = CashuCurrencyUnit::from_unit_str(&unit_str);
     inject_proofs_to_engine(&mint_url, &unit_str, ui_unspent_dtos, true).await?;
     let before_non_spent = get_non_spent_proofs_for_mint(&mint_url, currency_unit.clone()).await?;

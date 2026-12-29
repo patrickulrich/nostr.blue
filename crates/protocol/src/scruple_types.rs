@@ -721,6 +721,114 @@ pub fn expected_genesis_hash(network: Network) -> Hash32 {
     blake3_domain(b"scruple-header-v1", &header)
 }
 
+/// Decoded output extracted directly from raw canonical Scruple L1 transaction bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedScrupleL1Output {
+    pub addr_version: u8,
+    pub addr_hash: Hash32,
+    pub amount: u64,
+}
+
+fn read_varint_slice(bytes: &[u8], pos: &mut usize) -> Result<u64, String> {
+    let mut result = 0u64;
+    let mut shift = 0u32;
+    for _ in 0..10 {
+        let b = *bytes
+            .get(*pos)
+            .ok_or_else(|| "unexpected EOF reading Scruple varint".to_string())?;
+        *pos += 1;
+        if shift == 63 && b > 1 {
+            return Err("Scruple varint overflow".to_string());
+        }
+        result |= u64::from(b & 0x7f) << shift;
+        if (b & 0x80) == 0 {
+            // Reject non-canonical (overlong) varint encodings so body bytes match canonical txid.
+            if shift > 0 && b == 0 {
+                return Err("non-canonical Scruple varint".to_string());
+            }
+            return Ok(result);
+        }
+        shift += 7;
+    }
+    Err("Scruple varint exceeds 10 bytes".to_string())
+}
+
+/// Decode a raw hex-encoded Scruple L1 transaction body and compute its canonical
+/// non-malleable `txid = BLAKE3("scruple-txid-v1", body_bytes)` alongside all outputs.
+///
+/// Used by stateless Electrum verification (`services-api`) so JSON `outputs` can never
+/// be forged independently of `txid`.
+pub fn decode_scruple_l1_tx_body_and_txid(
+    raw_hex: &str,
+) -> Result<(Hash32, Vec<DecodedScrupleL1Output>), String> {
+    const MAX_TX_IO: usize = 1_024;
+    const MAX_TX_SIZE: usize = 100_000;
+
+    let raw = hex::decode(raw_hex.trim())
+        .map_err(|e| format!("invalid raw Scruple transaction hex: {e}"))?;
+    if raw.is_empty() || raw.len() > MAX_TX_SIZE {
+        return Err(format!("raw Scruple transaction size {} out of bounds", raw.len()));
+    }
+    let mut pos = 0usize;
+    let flag = *raw.get(pos).ok_or("empty raw Scruple transaction")?;
+    pos += 1;
+    let is_coinbase = match flag {
+        1 => {
+            let _height = read_varint_slice(&raw, &mut pos)?;
+            true
+        }
+        0 => {
+            let in_len = usize::try_from(read_varint_slice(&raw, &mut pos)?)
+                .map_err(|_| "Scruple tx input count overflow".to_string())?;
+            if in_len > MAX_TX_IO {
+                return Err(format!("Scruple tx input count {in_len} exceeds {MAX_TX_IO}"));
+            }
+            for _ in 0..in_len {
+                let _height = read_varint_slice(&raw, &mut pos)?;
+                let tx_idx = read_varint_slice(&raw, &mut pos)?;
+                let out_idx = read_varint_slice(&raw, &mut pos)?;
+                if tx_idx > u64::from(u32::MAX) || out_idx > u64::from(u32::MAX) {
+                    return Err("Scruple tx outpoint index exceeds u32".to_string());
+                }
+            }
+            false
+        }
+        _ => return Err(format!("invalid Scruple tx type flag {flag}")),
+    };
+
+    let out_len = usize::try_from(read_varint_slice(&raw, &mut pos)?)
+        .map_err(|_| "Scruple tx output count overflow".to_string())?;
+    if out_len > MAX_TX_IO {
+        return Err(format!("Scruple tx output count {out_len} exceeds {MAX_TX_IO}"));
+    }
+    let mut outputs = Vec::with_capacity(out_len.min(64));
+    for _ in 0..out_len {
+        let addr_version = *raw
+            .get(pos)
+            .ok_or_else(|| "unexpected EOF reading output addr_version".to_string())?;
+        pos += 1;
+        let hash_end = pos
+            .checked_add(32)
+            .filter(|&e| e <= raw.len())
+            .ok_or_else(|| "unexpected EOF reading output addr_hash".to_string())?;
+        let mut addr_hash = [0u8; 32];
+        addr_hash.copy_from_slice(&raw[pos..hash_end]);
+        pos = hash_end;
+        let amount = read_varint_slice(&raw, &mut pos)?;
+        outputs.push(DecodedScrupleL1Output {
+            addr_version,
+            addr_hash,
+            amount,
+        });
+    }
+    let body_end = pos;
+    if is_coinbase && body_end != raw.len() {
+        return Err("trailing bytes in coinbase Scruple transaction".to_string());
+    }
+    let txid = blake3_domain(b"scruple-txid-v1", &raw[..body_end]);
+    Ok((txid, outputs))
+}
+
 /// Parsed lock descriptor on a `CompactNote` (Bearer, P2PK, or HTLC).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DecodedLock {
@@ -1334,6 +1442,12 @@ pub struct ReceiveOutcome {
     pub already_claimed_previously: bool,
     #[serde(default)]
     pub swap_fee_grains: u64,
+    /// Aggregate freshly claimed grains across all chunks (never counts already-claimed notes).
+    #[serde(default)]
+    pub total_received_grains: u64,
+    /// True if a multi-chunk token contained at least one already-claimed chunk alongside fresh chunks.
+    #[serde(default)]
+    pub partial_replay_detected: bool,
 }
 
 /// Optional Nostr tip metadata threaded into `receive_token*` so claiming a `kind:9322`

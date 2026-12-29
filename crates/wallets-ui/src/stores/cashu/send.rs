@@ -110,7 +110,7 @@ pub async fn send_tokens(mint_url: String, amount: u64) -> Result<String, String
             return Err(e);
         }
     };
-    let event_secrets = snapshot_mint_event_secrets(&mint_url);
+    let event_secrets = snapshot_mint_event_secrets(&mint_url, "sat");
     let pending_event_id = format!("pending_{}", uuid::Uuid::new_v4());
     if let Err(e) = update_local_state_after_send(
         &mint_url,
@@ -316,7 +316,7 @@ async fn send_tokens_with_conditions_inner(
             return Err(e);
         }
     };
-    let event_secrets = snapshot_mint_event_secrets(&mint_url);
+    let event_secrets = snapshot_mint_event_secrets(&mint_url, "sat");
     let pending_event_id = format!("pending_{}", uuid::Uuid::new_v4());
     if let Err(e) = update_local_state_after_send(
         &mint_url,

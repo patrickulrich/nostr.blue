@@ -179,11 +179,12 @@ fn cbor_decode_value(bytes: &[u8], pos: &mut usize, depth: usize) -> Result<Cbor
             } else {
                 let len = usize::try_from(read_cbor_arg(bytes, pos, ai)?)
                     .map_err(|_| "CBOR: byte string length overflow")?;
-                if *pos + len > bytes.len() {
-                    return Err("CBOR: truncated byte string".into());
-                }
-                let out = bytes[*pos..*pos + len].to_vec();
-                *pos += len;
+                let end = pos
+                    .checked_add(len)
+                    .filter(|&e| e <= bytes.len())
+                    .ok_or_else(|| "CBOR: truncated byte string".to_string())?;
+                let out = bytes[*pos..end].to_vec();
+                *pos = end;
                 Ok(CborValue::Bytes(out))
             }
         }
@@ -204,13 +205,14 @@ fn cbor_decode_value(bytes: &[u8], pos: &mut usize, depth: usize) -> Result<Cbor
             } else {
                 let len = usize::try_from(read_cbor_arg(bytes, pos, ai)?)
                     .map_err(|_| "CBOR: text string length overflow")?;
-                if *pos + len > bytes.len() {
-                    return Err("CBOR: truncated text string".into());
-                }
-                let s = std::str::from_utf8(&bytes[*pos..*pos + len])
+                let end = pos
+                    .checked_add(len)
+                    .filter(|&e| e <= bytes.len())
+                    .ok_or_else(|| "CBOR: truncated text string".to_string())?;
+                let s = std::str::from_utf8(&bytes[*pos..end])
                     .map_err(|_| "CBOR: invalid UTF-8")?
                     .to_string();
-                *pos += len;
+                *pos = end;
                 Ok(CborValue::Text(s))
             }
         }
@@ -243,12 +245,15 @@ fn cbor_decode_value(bytes: &[u8], pos: &mut usize, depth: usize) -> Result<Cbor
         }
         5 => {
             if ai == 31 {
-                let mut pairs = Vec::new();
+                let mut pairs: Vec<(CborValue, CborValue)> = Vec::new();
                 while *pos < bytes.len() && bytes[*pos] != 0xff {
                     if pairs.len() >= MAX_CBOR_ITEMS {
                         return Err("CBOR: map exceeds item limit".into());
                     }
                     let k = cbor_decode_value(bytes, pos, depth + 1)?;
+                    if pairs.iter().any(|(existing, _)| existing == &k) {
+                        return Err("CBOR: duplicate map key".into());
+                    }
                     let v = cbor_decode_value(bytes, pos, depth + 1)?;
                     pairs.push((k, v));
                 }
@@ -263,9 +268,12 @@ fn cbor_decode_value(bytes: &[u8], pos: &mut usize, depth: usize) -> Result<Cbor
                 if len > MAX_CBOR_ITEMS {
                     return Err("CBOR: map exceeds item limit".into());
                 }
-                let mut pairs = Vec::with_capacity(len.min(64));
+                let mut pairs: Vec<(CborValue, CborValue)> = Vec::with_capacity(len.min(64));
                 for _ in 0..len {
                     let k = cbor_decode_value(bytes, pos, depth + 1)?;
+                    if pairs.iter().any(|(existing, _)| existing == &k) {
+                        return Err("CBOR: duplicate map key".into());
+                    }
                     let v = cbor_decode_value(bytes, pos, depth + 1)?;
                     pairs.push((k, v));
                 }
@@ -754,12 +762,14 @@ impl CashuPaymentRequest {
                     }
                 }
                 0x04 => {
-                    if req.single_use.is_some() {
-                        return Err("Duplicate creqb single_use".into());
+                    if req.single_use.is_some() || value.len() != 1 {
+                        return Err("Invalid creqb single_use".into());
                     }
-                    if !value.is_empty() {
-                        req.single_use = Some(value[0] != 0);
-                    }
+                    req.single_use = match value[0] {
+                        0 => Some(false),
+                        1 => Some(true),
+                        _ => return Err("Invalid creqb single_use value".into()),
+                    };
                 }
                 0x05 => {
                     let s = String::from_utf8(value).map_err(|_| "Invalid UTF-8 in creqb mint")?;
@@ -830,17 +840,22 @@ impl FromStr for CashuPaymentRequest {
 }
 
 fn read_tlv(data: &[u8], pos: &mut usize) -> Result<Option<(u8, Vec<u8>)>, String> {
-    if *pos + 3 > data.len() {
+    if *pos == data.len() {
         return Ok(None);
     }
+    let header_end = pos
+        .checked_add(3)
+        .filter(|&e| e <= data.len())
+        .ok_or_else(|| "Truncated NUT-26 TLV header".to_string())?;
     let tag = data[*pos];
     let len = u16::from_be_bytes([data[*pos + 1], data[*pos + 2]]) as usize;
-    *pos += 3;
-    if *pos + len > data.len() {
-        return Err("Truncated NUT-26 TLV value".into());
-    }
-    let val = data[*pos..*pos + len].to_vec();
-    *pos += len;
+    *pos = header_end;
+    let end = pos
+        .checked_add(len)
+        .filter(|&e| e <= data.len())
+        .ok_or_else(|| "Truncated NUT-26 TLV value".to_string())?;
+    let val = data[*pos..end].to_vec();
+    *pos = end;
     Ok(Some((tag, val)))
 }
 
@@ -857,24 +872,26 @@ fn decode_tag_tuple(bytes: &[u8]) -> Result<(String, Vec<String>), String> {
         return Err("Empty NUT-26 tag tuple".into());
     }
     let key_len = bytes[0] as usize;
-    if bytes.len() < 1 + key_len {
-        return Err("Truncated NUT-26 tag key".into());
-    }
-    let key = String::from_utf8(bytes[1..1 + key_len].to_vec())
+    let key_end = 1usize
+        .checked_add(key_len)
+        .filter(|&e| e <= bytes.len())
+        .ok_or_else(|| "Truncated NUT-26 tag key".to_string())?;
+    let key = String::from_utf8(bytes[1..key_end].to_vec())
         .map_err(|_| "Invalid UTF-8 in tag key")?;
     let mut values = Vec::new();
-    let mut pos = 1 + key_len;
+    let mut pos = key_end;
     while pos < bytes.len() {
         let vlen = bytes[pos] as usize;
         pos += 1;
-        if pos + vlen > bytes.len() {
-            return Err("Truncated NUT-26 tag value".into());
-        }
+        let end = pos
+            .checked_add(vlen)
+            .filter(|&e| e <= bytes.len())
+            .ok_or_else(|| "Truncated NUT-26 tag value".to_string())?;
         values.push(
-            String::from_utf8(bytes[pos..pos + vlen].to_vec())
+            String::from_utf8(bytes[pos..end].to_vec())
                 .map_err(|_| "Invalid UTF-8 in tag value")?,
         );
-        pos += vlen;
+        pos = end;
     }
     Ok((key, values))
 }
@@ -1149,5 +1166,33 @@ mod tests {
         let reencoded = parsed.to_creqb_string().expect("encode creqB");
         let reparsed = CashuPaymentRequest::from_str(&reencoded).expect("reparse creqB");
         assert_eq!(parsed, reparsed);
+    }
+
+    #[test]
+    fn cbor_and_tlv_reject_length_overflow_duplicates_and_trailing_bytes() {
+        // Major type 2 (bytes), ai=27 (8-byte len = u64::MAX) -> must return Err, never panic.
+        let mut bad_bytes = vec![(2 << 5) | 27];
+        bad_bytes.extend_from_slice(&u64::MAX.to_be_bytes());
+        assert!(cbor_decode(&bad_bytes).is_err());
+
+        // Major type 3 (text), ai=27 (8-byte len = u64::MAX) -> must return Err, never panic.
+        let mut bad_text = vec![(3 << 5) | 27];
+        bad_text.extend_from_slice(&u64::MAX.to_be_bytes());
+        assert!(cbor_decode(&bad_text).is_err());
+
+        // Duplicate CBOR map keys must be rejected.
+        // Map(2): "a" => 1, "a" => 2
+        let dup_map = vec![0xa2, 0x61, b'a', 0x01, 0x61, b'a', 0x02];
+        assert!(cbor_decode(&dup_map).is_err());
+
+        // Trailing 1-2 byte truncated TLV header must error instead of silently returning None.
+        let mut pos = 0usize;
+        assert!(read_tlv(&[0x01, 0x00], &mut pos).is_err());
+
+        // Malformed single_use (0x04) with non-0/1 byte or wrong length must be rejected.
+        let bad_single_use = [0x04, 0x00, 0x01, 0x02];
+        let hrp = bech32::Hrp::parse(CREQ_B_HRP).unwrap();
+        let encoded = bech32::encode::<bech32::Bech32m>(hrp, &bad_single_use).unwrap();
+        assert!(CashuPaymentRequest::from_str(&encoded).is_err());
     }
 }

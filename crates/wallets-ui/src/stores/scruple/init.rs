@@ -1715,6 +1715,19 @@ pub fn validate_settlement_token_preswap(
     if decoded.notes.is_empty() {
         return Err("Scruple eCash token contains zero notes".into());
     }
+    if decoded.notes.len() > 4 {
+        return Err(format!(
+            "Settlement token has {} notes (maximum 4 per atomic swap; consolidate before paying)",
+            decoded.notes.len()
+        ));
+    }
+    let first_tree = decoded.notes[0].tree_id;
+    if decoded.notes.iter().any(|n| n.tree_id != first_tree) {
+        return Err(
+            "Settlement token mixes multiple Merkle trees (single-tree atomic swap required)"
+                .into(),
+        );
+    }
     let fed_hex = decoded.fed_id_hex();
     if !accepted_feds.is_empty()
         && !accepted_feds
@@ -1876,17 +1889,22 @@ pub async fn receive_ecash_token_for_settlement(
         if auth_store::session_current(session_gen) {
             apply_snapshot_to_signals(*snapshot);
         }
-        if outcome.already_claimed_previously {
+        if outcome.already_claimed_previously || outcome.partial_replay_detected {
             return Err(
-                "Token was already claimed previously and cannot be replayed to settle another order"
+                "Token (or a chunk of it) was already claimed previously and cannot be replayed to settle another order"
                     .to_string(),
             );
         }
-        if !settlement_net_amount_sufficient(outcome.note.amount, expected_grains, swap_fee_grains)
+        let settled_grains = if outcome.total_received_grains > 0 {
+            outcome.total_received_grains
+        } else {
+            outcome.note.amount
+        };
+        if !settlement_net_amount_sufficient(settled_grains, expected_grains, swap_fee_grains)
         {
             return Err(format!(
-                "Settled net amount ({} grains) below expected {} grains minus {} swap fee",
-                outcome.note.amount, expected_grains, swap_fee_grains
+                "Settled net amount ({settled_grains} grains) below expected {} grains minus {} swap fee",
+                expected_grains, swap_fee_grains
             ));
         }
         Ok(outcome.note)

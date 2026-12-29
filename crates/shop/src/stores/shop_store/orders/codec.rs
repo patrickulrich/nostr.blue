@@ -924,6 +924,22 @@ pub(super) async fn verify_incoming_seller_payment(
             // Cross-order anti-replay against durable verified proofs AND verified SELLER_ORDERS
             // (never unverified buyer claims, preventing attacker tx/token DoS pollution).
             let candidate_nfs = port.extract_scruple_token_nullifiers_offline(trimmed);
+            if candidate_nfs.is_empty() {
+                log::warn!(
+                    "Rejected malformed Scruple eCash token (no extractable nullifiers) on seller order {}",
+                    order.order_id
+                );
+                return false;
+            }
+            let unique_nfs: std::collections::HashSet<&str> =
+                candidate_nfs.iter().map(String::as_str).collect();
+            if unique_nfs.len() != candidate_nfs.len() {
+                log::warn!(
+                    "Rejected Scruple eCash token with duplicate internal nullifiers on seller order {}",
+                    order.order_id
+                );
+                return false;
+            }
             for nf in &candidate_nfs {
                 if is_proof_consumed_by_other_order(&format!("xsl_nf:{nf}"), &order.order_id).await
                 {

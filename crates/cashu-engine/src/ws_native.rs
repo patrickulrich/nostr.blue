@@ -45,6 +45,21 @@ fn map_proof_state(s: State) -> CashuProofState {
     }
 }
 
+async fn find_wallet_for_mint(
+    repo: &WalletRepository,
+    mint_parsed: &cdk::mint_url::MintUrl,
+    mint_url: &str,
+) -> Result<cdk::wallet::Wallet, String> {
+    if let Ok(w) = repo.get_wallet(mint_parsed, &cdk::nuts::CurrencyUnit::Sat).await {
+        return Ok(w);
+    }
+    repo.get_wallets()
+        .await
+        .into_iter()
+        .find(|w| w.mint_url == *mint_parsed)
+        .ok_or_else(|| format!("Mint not found {mint_url}"))
+}
+
 /// Subscribe to a BOLT11 mint or melt quote via CDK's native WebSocket / HTTP fallback.
 pub async fn subscribe_quote_native(
     repo: Arc<WalletRepository>,
@@ -55,10 +70,7 @@ pub async fn subscribe_quote_native(
     let mint_parsed: cdk::mint_url::MintUrl = mint_url
         .parse()
         .map_err(|e| format!("Invalid mint URL '{mint_url}': {e}"))?;
-    let wallet = repo
-        .get_wallet(&mint_parsed, &cdk::nuts::CurrencyUnit::Sat)
-        .await
-        .map_err(|e| format!("Mint not found {mint_url}: {e}"))?;
+    let wallet = find_wallet_for_mint(&repo, &mint_parsed, mint_url).await?;
     let params = if is_mint_quote {
         WalletSubscription::Bolt11MintQuoteState(vec![quote_id])
     } else {
@@ -115,10 +127,7 @@ pub async fn subscribe_proof_states_native(
     let mint_parsed: cdk::mint_url::MintUrl = mint_url
         .parse()
         .map_err(|e| format!("Invalid mint URL '{mint_url}': {e}"))?;
-    let wallet = repo
-        .get_wallet(&mint_parsed, &cdk::nuts::CurrencyUnit::Sat)
-        .await
-        .map_err(|e| format!("Mint not found {mint_url}: {e}"))?;
+    let wallet = find_wallet_for_mint(&repo, &mint_parsed, mint_url).await?;
     let mut active_sub = wallet
         .subscribe(WalletSubscription::ProofState(y_values))
         .await

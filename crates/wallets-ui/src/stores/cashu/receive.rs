@@ -272,6 +272,11 @@ pub async fn receive_tokens_with_options(
             e
         );
     }
+    let unit = if receive_result.unit.trim().is_empty() {
+        "sat".to_string()
+    } else {
+        receive_result.unit.trim().to_ascii_lowercase()
+    };
     let proof_data: Vec<ProofData> = receive_result
         .new_proofs
         .iter()
@@ -279,7 +284,7 @@ pub async fn receive_tokens_with_options(
         .collect();
     let event_id = match super::events::publish_token_event(
         &mint_url,
-        "sat",
+        &unit,
         &proof_data,
         vec![],
         None,
@@ -292,8 +297,9 @@ pub async fn receive_tokens_with_options(
         }
         Err(e) => {
             log::warn!(
-                "Received {} sats at {} but NIP-60 token publish failed ({}); recording local pending placeholder for orphan sync",
+                "Received {} {} at {} but NIP-60 token publish failed ({}); recording local pending placeholder for orphan sync",
                 amount,
+                unit,
                 mint_url,
                 e
             );
@@ -307,7 +313,7 @@ pub async fn receive_tokens_with_options(
         tokens.push(TokenData {
             event_id: event_id.clone(),
             mint: mint_url.clone(),
-            unit: "sat".to_string(),
+            unit: unit.clone(),
             proofs: proof_data.clone(),
             created_at: crate::platform::timestamp::now_secs(),
         });
@@ -316,8 +322,14 @@ pub async fn receive_tokens_with_options(
         log::info!("Updated balance after receive");
     }
     if !event_id.starts_with("pending_")
-        && let Err(e) =
-            super::events::create_history_event("in", amount, vec![event_id.clone()], vec![]).await
+        && let Err(e) = super::events::create_history_event_with_unit(
+            "in",
+            amount,
+            &unit,
+            vec![event_id.clone()],
+            vec![],
+        )
+        .await
     {
         log::error!("Failed to create history event: {}", e);
     }
@@ -364,6 +376,11 @@ pub async fn sweep_escrow_token(
         other => return Err(format!("Unexpected response sweeping escrow token: {other:?}")),
     };
     let amount = res.amount;
+    let unit = if res.unit.trim().is_empty() {
+        "sat".to_string()
+    } else {
+        res.unit.trim().to_ascii_lowercase()
+    };
     let new_proofs: Vec<ProofData> = res.new_proofs.iter().map(dto_to_proof_data).collect();
     if was_new_mint
         && let Err(e) = super::mint_mgmt::register_received_mint_in_wallet_state(&mint_url).await
@@ -377,7 +394,7 @@ pub async fn sweep_escrow_token(
     if !new_proofs.is_empty() {
         let event_id = match super::events::publish_token_event(
             &mint_url,
-            "sat",
+            &unit,
             &new_proofs,
             vec![],
             None,
@@ -386,7 +403,7 @@ pub async fn sweep_escrow_token(
         {
             Ok(id) => id,
             Err(e) => {
-                log::warn!("Cashu escrow sweep NIP-60 publish failed ({amount} sats): {e}");
+                log::warn!("Cashu escrow sweep NIP-60 publish failed ({amount} {unit}): {e}");
                 format!("pending_{}", uuid::Uuid::new_v4())
             }
         };
@@ -397,7 +414,7 @@ pub async fn sweep_escrow_token(
             tokens.push(TokenData {
                 event_id: event_id.clone(),
                 mint: mint_url.clone(),
-                unit: "sat".to_string(),
+                unit: unit.clone(),
                 proofs: new_proofs.clone(),
                 created_at: crate::platform::timestamp::now_secs(),
             });
@@ -405,8 +422,14 @@ pub async fn sweep_escrow_token(
             super::signals::update_wallet_balances();
         }
         if !event_id.starts_with("pending_") {
-            let _ =
-                super::events::create_history_event("in", amount, vec![event_id], vec![]).await;
+            let _ = super::events::create_history_event_with_unit(
+                "in",
+                amount,
+                &unit,
+                vec![event_id],
+                vec![],
+            )
+            .await;
         }
     }
     let _ = cashu_cdk_bridge::sync_wallet_state_for_mint(&mint_url).await;

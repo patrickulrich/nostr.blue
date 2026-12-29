@@ -273,7 +273,7 @@ pub async fn reclaim_bearer_send(mint_url: &str, operation_id: uuid::Uuid) -> Re
     if !cashu_cdk_bridge::is_wallet_engine_ready() {
         return Err("Cashu localstore not initialized".to_string());
     }
-    let event_secrets_before = snapshot_mint_event_secrets(&norm_mint);
+    let event_secrets_before = snapshot_mint_event_secrets(&norm_mint, "sat");
     let reclaimed_sats = match engine_client::call_cashu_engine_str(CashuWorkerRequest::RevokeSend {
         mint_url: norm_mint.clone(),
         operation_id: operation_id.to_string(),
