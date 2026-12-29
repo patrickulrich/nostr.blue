@@ -341,7 +341,7 @@ pub(super) fn MessageBubble(
                                         CopyIcon { class: "w-3.5 h-3.5".to_string() }
                                     }
                                 }
-                                if let Some(zap_handler) = on_zap {
+                                if !is_mine && let Some(zap_handler) = on_zap {
                                     button {
                                         r#type: "button",
                                         aria_label: "Zap sender",
@@ -351,7 +351,7 @@ pub(super) fn MessageBubble(
                                         ZapOutlineIcon { class: "w-3.5 h-3.5".to_string() }
                                     }
                                 }
-                                if let Some(report_handler) = on_report {
+                                if !is_mine && let Some(report_handler) = on_report {
                                     button {
                                         r#type: "button",
                                         aria_label: "Report message",

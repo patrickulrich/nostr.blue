@@ -264,7 +264,7 @@ pub(super) fn spawn_home_realtime_session(
             let filter = Filter::new()
                 .kinds(feed_kinds())
                 .since(Timestamp::from(since_secs))
-                .limit(0);
+                .limit(50);
             let pending = pending_posts;
             let fstate = feed_state;
             let stale_guard = rt_stale;

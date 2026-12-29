@@ -172,7 +172,26 @@ impl Drop for LoadingGuard {
 /// the next call retries). Not-yet-signed-in callers also return `Err`
 /// while leaving the status at `Idle` — the UI distinguishes that case via
 /// `HAS_SIGNER` before calling.
+static RADIO_FAVORITES_RESET_HOOK_REGISTERED: std::sync::Once = std::sync::Once::new();
+
+/// Ensure audio vertical logout resets are registered whenever `radio_favorites`
+/// loads or mutates outside `audio_split` (`P1-14`).
+fn ensure_radio_favorites_reset_hook_registered() {
+    RADIO_FAVORITES_RESET_HOOK_REGISTERED.call_once(|| {
+        nostrblue_core::lifecycle::register_vertical_signal_reset_hook(|| {
+            #[cfg(feature = "podcasts")]
+            crate::stores::audio::podcast_subscription::reset();
+            crate::stores::audio::podcast_favorites::reset();
+            crate::stores::audio::music_library::reset();
+            crate::stores::audio::nostr_music::clear_caches();
+            reset();
+            crate::stores::audio::v4v_stream::reset();
+        });
+    });
+}
+
 pub async fn load() -> Result<(), String> {
+    ensure_radio_favorites_reset_hook_registered();
     if RADIO_FAVORITES.read().status.is_loaded() {
         return Ok(());
     }

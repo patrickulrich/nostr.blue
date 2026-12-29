@@ -3015,3 +3015,334 @@ fn no_private_fields_in_pub_store_derives() {
         "all fields in `pub` `#[derive(Store)]` structs must be `pub` for Dioxus 0.8 witness-type compatibility"
     );
 }
+
+// ─── rule 23: no `.limit(0)` on relay subscription filters (P1-20) ──────
+//
+// `nostr-sdk 0.45.8` with `.verify_subscriptions(true)` treats `.limit(0)` on
+// single-filter subscriptions as a zero-event quota, dropping catch-up replay
+// and pre-EOSE events. Rely on `.since(...)` (plus an optional non-zero cap).
+
+fn limit_zero_filters(root: &Path) -> Vec<Violation> {
+    const REASON: &str = "avoid `.limit(0)` on Nostr filters (drops pre-EOSE/catch-up events under `verify_subscriptions(true)`); rely on `.since(...)` and an optional non-zero cap";
+    let mut found = Vec::new();
+    for (path, text) in &source(root) {
+        let raw_lines: Vec<&str> = text.lines().collect();
+        let in_test = test_module_lines(&raw_lines);
+        for (i, line) in raw_lines.iter().enumerate() {
+            if in_test[i] {
+                continue;
+            }
+            let code = strip_string_literals(without_comment(line));
+            if code.contains(".limit(0)") {
+                // Local nostrdb (`ndb_filter`) subscriptions intentionally pass
+                // `.limit(0)` to mean "future local events only" (not sent to relays).
+                let ctx_start = i.saturating_sub(6);
+                let is_local_ndb = raw_lines[ctx_start..=i].iter().any(|l| {
+                    let c = without_comment(l);
+                    c.contains("ndb_filter") || c.contains("sdk_filters_to_ndb_jsons")
+                });
+                if !is_local_ndb {
+                    found.push(Violation::new(path, i + 1, REASON));
+                }
+            }
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
+}
+
+#[test]
+fn no_limit_zero_relay_subscription_filters() {
+    assert_eq!(
+        shown(&limit_zero_filters(&src_root())),
+        BTreeSet::new(),
+        "single-filter `.limit(0)` subscriptions drop pre-EOSE events under nostr-sdk 0.45 verify_subscriptions(true)"
+    );
+}
+
+// ─── rule 24: no `EventHandler::new` / `Callback::new` in render bodies (P1-18) ──
+//
+// Calling `EventHandler::new(...)` or `Callback::new(...)` directly inside a
+// component render body or `for` loop allocates a generational closure slot in
+// the component's `Owner` on EVERY re-render and leaks it until unmount. Pass
+// bare closures directly to `EventHandler<T>` / `Option<EventHandler<T>>` props
+// or memoize with `use_callback(...)`.
+
+fn render_body_callback_new_leaks(root: &Path) -> Vec<Violation> {
+    const REASON: &str = "calling `EventHandler::new` / `Callback::new` in render bodies leaks scope-lifetime closures on every re-render: pass a bare closure directly to props or use `use_callback(...)`";
+    let mut found = Vec::new();
+    for (path, text) in &source(root) {
+        let raw_lines: Vec<&str> = text.lines().collect();
+        let in_test = test_module_lines(&raw_lines);
+        for (i, line) in raw_lines.iter().enumerate() {
+            if in_test[i] {
+                continue;
+            }
+            let code = strip_string_literals(without_comment(line));
+            if code.contains("EventHandler::new(") || code.contains("Callback::new(") {
+                found.push(Violation::new(path, i + 1, REASON));
+            }
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
+}
+
+#[test]
+fn no_render_body_event_handler_or_callback_new() {
+    assert_eq!(
+        shown(&render_body_callback_new_leaks(&src_root())),
+        BTreeSet::new(),
+        "replace `EventHandler::new` / `Callback::new` in render bodies with bare closures or `use_callback(...)`"
+    );
+}
+
+// ─── rule 25: no ignored Dioxus `key:` outside iterator loops (P1-02) ───
+//
+// In Dioxus 0.7/0.8, `key:` attributes are ONLY honored on nodes rendered as
+// direct children of a `for ... in ... { ... }` loop (or an iterator `.map(...)`
+// returning `rsx! { ... }`). `key:` on a direct `rsx!` root, nested element, or
+// `if`/`match` arm is silently ignored (and triggers unused-variable warnings
+// in `--release`). Wrap keyed remounts in `for _ in std::iter::once(()) { ... }`
+// or convert props to `ReadSignal<T>`.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RsxFrame {
+    RsxRoot { in_iter_context: bool },
+    ForBody,
+    ControlFlow { in_iter_context: bool },
+    Node { parent_is_iter: bool },
+    RustBlock { in_iter_context: bool },
+}
+
+fn rsx_brace_header(masked: &str, open_brace: usize) -> &str {
+    let bytes = masked.as_bytes();
+    let mut i = open_brace;
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    while i > 0 {
+        i -= 1;
+        match bytes[i] {
+            b')' => paren += 1,
+            b'(' => paren = (paren - 1).max(0),
+            b']' => bracket += 1,
+            b'[' => bracket = (bracket - 1).max(0),
+            b'{' | b'}' | b';' if paren == 0 && bracket == 0 => {
+                return masked[i + 1..open_brace].trim();
+            }
+            b',' if paren == 0 && bracket == 0 => {
+                return masked[i + 1..open_brace].trim();
+            }
+            _ => {}
+        }
+    }
+    masked[..open_brace].trim()
+}
+
+/// Returns true if the enclosing Rust function containing `pos` is annotated
+/// with `#[component]` (so a root `key:` on its returned `rsx!` is ignored by
+/// Dioxus, whereas a non-component helper `fn render_row(...) -> Element` may
+/// legitimately return a keyed root `VNode` to a caller's `for` loop).
+fn inside_dioxus_component_fn(raw_lines: &[&str], pos_line_1based: usize) -> bool {
+    let mut idx = pos_line_1based.saturating_sub(1);
+    while idx > 0 {
+        let trimmed = without_comment(raw_lines[idx]).trim();
+        if trimmed.starts_with("pub fn ")
+            || trimmed.starts_with("pub(crate) fn ")
+            || trimmed.starts_with("pub(super) fn ")
+            || trimmed.starts_with("fn ")
+        {
+            // Look up to 8 lines above `fn` for `#[component]` (skipping docs/attrs).
+            let start = idx.saturating_sub(8);
+            for line in &raw_lines[start..idx] {
+                let t = without_comment(line).trim();
+                if t == "#[component]" || t.starts_with("#[component(") {
+                    return true;
+                }
+            }
+            return false;
+        }
+        idx -= 1;
+    }
+    false
+}
+
+fn non_loop_rsx_key_attributes(root: &Path) -> Vec<Violation> {
+    const REASON: &str = "Dioxus ignores `key:` on nested children or non-iterator `if`/`match`/component roots: wrap in `for _ in std::iter::once(()) { ... }`, move `key:` to the loop's direct child, or use `ReadSignal<T>` props";
+    let mut found = Vec::new();
+    for (path, text) in &source(root) {
+        let masked = mask_strings_and_comments(text);
+        let raw_lines: Vec<&str> = text.lines().collect();
+        let in_test = test_module_lines(&raw_lines);
+        let bytes = masked.as_bytes();
+
+        // Find every top-level `rsx!` macro invocation and inspect its brace-delimited body.
+        let mut search_from = 0usize;
+        while let Some(rel) = masked[search_from..].find("rsx!") {
+            let rsx_pos = search_from + rel;
+            search_from = rsx_pos + 4;
+            if rsx_pos > 0 && is_ident_char(bytes[rsx_pos - 1]) {
+                continue;
+            }
+            let rsx_line = line_of(&masked, rsx_pos);
+            if rsx_line >= 1 && rsx_line <= in_test.len() && in_test[rsx_line - 1] {
+                continue;
+            }
+            // Locate opening `{` after `rsx!`
+            let mut open = rsx_pos + 4;
+            while open < bytes.len() && bytes[open].is_ascii_whitespace() {
+                open += 1;
+            }
+            if open >= bytes.len() || bytes[open] != b'{' {
+                continue;
+            }
+            // Check whether this `rsx!` is returned directly from an iterator
+            // `.map(`/`.filter_map(`/`.flat_map(` closure or a non-component
+            // helper function (which callers may invoke inside a `for` loop).
+            let prefix_start = rsx_pos.saturating_sub(240);
+            let before = &masked[prefix_start..rsx_pos];
+            let is_iter_closure = before.contains(".map(")
+                || before.contains(".filter_map(")
+                || before.contains(".flat_map(");
+            let is_component = inside_dioxus_component_fn(&raw_lines, rsx_line);
+            let root_in_iter = is_iter_closure || !is_component;
+
+            let mut stack: Vec<RsxFrame> = vec![RsxFrame::RsxRoot {
+                in_iter_context: root_in_iter,
+            }];
+            let mut i = open + 1;
+            // Track whether we are inside an attribute/prop expression (after `name:` in an RsxFrame::Node).
+            let mut in_prop_expr_at_depth: Option<usize> = None;
+            let mut paren_depth: i32 = 0;
+
+            while i < bytes.len() && !stack.is_empty() {
+                let top = *stack.last().unwrap();
+                let b = bytes[i];
+                if b == b'(' {
+                    paren_depth += 1;
+                    i += 1;
+                    continue;
+                }
+                if b == b')' {
+                    paren_depth = (paren_depth - 1).max(0);
+                    i += 1;
+                    continue;
+                }
+                if b == b',' && paren_depth == 0 && in_prop_expr_at_depth == Some(stack.len()) {
+                    in_prop_expr_at_depth = None;
+                    i += 1;
+                    continue;
+                }
+                if b == b'}' {
+                    if in_prop_expr_at_depth == Some(stack.len()) {
+                        in_prop_expr_at_depth = None;
+                    }
+                    stack.pop();
+                    i += 1;
+                    continue;
+                }
+                if b == b'{' {
+                    let top_iter_ctx = match top {
+                        RsxFrame::ForBody => true,
+                        RsxFrame::RsxRoot { in_iter_context }
+                        | RsxFrame::ControlFlow { in_iter_context }
+                        | RsxFrame::RustBlock { in_iter_context } => in_iter_context,
+                        RsxFrame::Node { .. } => false,
+                    };
+                    let back = masked[..i].trim_end();
+                    let frame = if back.ends_with("rsx!") {
+                        let nest_start = back.len().saturating_sub(240);
+                        let nest_before = &back[nest_start..back.len() - 4];
+                        let is_iter_map = nest_before.contains(".map(")
+                            || nest_before.contains(".filter_map(")
+                            || nest_before.contains(".flat_map(");
+                        let inherited = in_prop_expr_at_depth.is_none() && top_iter_ctx;
+                        RsxFrame::RsxRoot {
+                            in_iter_context: inherited || is_iter_map,
+                        }
+                    } else if matches!(top, RsxFrame::RustBlock { .. })
+                        || in_prop_expr_at_depth.is_some()
+                    {
+                        RsxFrame::RustBlock {
+                            in_iter_context: in_prop_expr_at_depth.is_none() && top_iter_ctx,
+                        }
+                    } else {
+                        let header = rsx_brace_header(&masked, i);
+                        if header.is_empty() {
+                            RsxFrame::RustBlock {
+                                in_iter_context: top_iter_ctx,
+                            }
+                        } else if header.starts_with("for ") || header.starts_with("for(") {
+                            RsxFrame::ForBody
+                        } else if header.starts_with("if ")
+                            || header.starts_with("else")
+                            || header.starts_with("match ")
+                            || header.contains("=>")
+                        {
+                            RsxFrame::ControlFlow {
+                                in_iter_context: top_iter_ctx,
+                            }
+                        } else {
+                            RsxFrame::Node {
+                                parent_is_iter: top_iter_ctx,
+                            }
+                        }
+                    };
+                    stack.push(frame);
+                    i += 1;
+                    continue;
+                }
+
+                // Inside an RSX Node at top-level (not inside a prop value expression),
+                // detect `key:` vs other `prop:` attributes.
+                if let RsxFrame::Node { parent_is_iter } = top
+                    && in_prop_expr_at_depth.is_none()
+                    && paren_depth == 0
+                    && is_ident_char(b)
+                {
+                    let start = i;
+                    while i < bytes.len() && is_ident_char(bytes[i]) {
+                        i += 1;
+                    }
+                    let word = &masked[start..i];
+                    let mut j = i;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < bytes.len()
+                        && bytes[j] == b':'
+                        && bytes.get(j + 1) != Some(&b':')
+                    {
+                        if word == "key" && !parent_is_iter {
+                            let lno = line_of(&masked, start);
+                            if !(lno >= 1 && lno <= in_test.len() && in_test[lno - 1]) {
+                                found.push(Violation::new(path, lno, REASON));
+                            }
+                        }
+                        in_prop_expr_at_depth = Some(stack.len());
+                        i = j + 1;
+                        continue;
+                    }
+                    continue;
+                }
+
+                i += 1;
+            }
+            search_from = i.max(search_from);
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
+}
+
+#[test]
+fn no_non_loop_rsx_key_attributes() {
+    assert_eq!(
+        shown(&non_loop_rsx_key_attributes(&src_root())),
+        BTreeSet::new(),
+        "Dioxus ignores `key:` on nodes that are not direct iterator children (`for ... in ...` or `.map(...)`)"
+    );
+}

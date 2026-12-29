@@ -194,9 +194,7 @@ pub fn AddToListModal(props: AddToListModalProps) -> Element {
             open: open,
             size: ModalSize::Md,
             class: "bg-background p-6 mx-4".to_string(),
-            on_close: Some(EventHandler::new(move |_| {
-                props.on_close.call(());
-            })),
+            on_close: Some(props.on_close),
             div { class: "flex justify-between items-center mb-4",
                 DialogTitle { class: "text-xl font-bold",
                     match *add_mode.read() {

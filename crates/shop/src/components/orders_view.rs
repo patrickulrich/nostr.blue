@@ -362,17 +362,9 @@ pub fn OrderInlineChatPanel(
 ) -> Element {
     let mut draft = use_signal(String::new);
     let mut chat_error = use_signal(|| Option::<String>::None);
+    let mut is_submitting = use_signal(|| false);
     let my_pk = auth_store::get_pubkey().unwrap_or_default();
-    let order_id_for_action = order.order_id.clone();
-
-    let mut send_action = use_action(move |(body, refund_req): (String, bool)| {
-        let oid = order_id_for_action.clone();
-        async move {
-            shop_store::send_order_chat_message(&oid, &body, is_seller_side, refund_req)
-                .await
-                .map_err(std::io::Error::other)
-        }
-    });
+    let order_id_for_send = order.order_id.clone();
 
     let messages = &order.chat_messages;
 
@@ -428,28 +420,47 @@ pub fn OrderInlineChatPanel(
                     r#type: "text",
                     class: "flex-1 px-3 py-2 rounded-xl border border-border bg-background text-xs text-foreground placeholder:text-muted-foreground",
                     placeholder: "Send an encrypted message on this order...",
+                    disabled: *is_submitting.read(),
                     value: "{draft}",
                     oninput: move |e| draft.set(e.value()),
                 }
                 button {
                     r#type: "button",
-                    disabled: send_action.pending() || draft.read().trim().is_empty(),
+                    disabled: *is_submitting.read() || draft.read().trim().is_empty(),
                     class: "inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold bg-primary text-primary-foreground hover:bg-primary/90 disabled:opacity-50 transition cursor-pointer shrink-0",
                     onclick: move |_| {
-                        let body = draft.read().trim().to_string();
+                        if *is_submitting.peek() {
+                            return;
+                        }
+                        let body = draft.peek().trim().to_string();
                         if body.is_empty() {
                             return;
                         }
+                        is_submitting.set(true);
                         chat_error.set(None);
-                        draft.set(String::new());
+                        let oid = order_id_for_send.clone();
                         spawn(async move {
-                            send_action.call((body, false));
-                            crate::platform::timer::sleep_ms(300).await;
-                            on_updated.call(());
+                            match shop_store::send_order_chat_message(
+                                &oid,
+                                &body,
+                                is_seller_side,
+                                false,
+                            )
+                            .await
+                            {
+                                Ok(_) => {
+                                    draft.set(String::new());
+                                    on_updated.call(());
+                                }
+                                Err(e) => {
+                                    chat_error.set(Some(format!("Failed to send message: {e}")));
+                                }
+                            }
+                            is_submitting.set(false);
                         });
                     },
                     SendIcon { class: "w-3.5 h-3.5" }
-                    if send_action.pending() { "Sending..." } else { "Send" }
+                    if *is_submitting.read() { "Sending..." } else { "Send" }
                 }
             }
         }

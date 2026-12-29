@@ -337,7 +337,7 @@ pub fn BookPickerModal(mut props: BookPickerModalProps) -> Element {
         Modal {
             open: props.show,
             class: "bg-background rounded-xl w-full max-w-3xl max-h-[85vh] overflow-hidden flex flex-col".to_string(),
-            on_close: Some(EventHandler::new(move |_| {
+            on_close: move |_| {
                 if *is_searching.read() {
                 #[cfg(feature = "web")]
                 {
@@ -353,7 +353,7 @@ pub fn BookPickerModal(mut props: BookPickerModalProps) -> Element {
                 }
                 }
                 props.show.set(false);
-            })),
+            },
             div { class: "flex items-center justify-between px-6 py-4 border-b border-border",
                 div { class: "flex items-center gap-2",
                     BookOpenIcon { class: "w-5 h-5 text-primary".to_string() }

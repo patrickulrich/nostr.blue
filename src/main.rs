@@ -24,6 +24,14 @@ fn main() {
         install_web_panic_hook();
         crate::platform::logging::init();
         crate::stores::relay::e2e_override::init_from_location();
+        // Capture raw cold-boot pathname + query string BEFORE `Router::<Route>`
+        // mounts so `?invite=<code>` on `/:address` and percent-encoded `%26`/`%3D`
+        // query parameters survive `dioxus-router` 0.7's query parsing.
+        if let Some(loc) = web_sys::window().map(|w| w.location()) {
+            let pathname = loc.pathname().unwrap_or_default();
+            let search = loc.search().unwrap_or_default();
+            nostrblue_core::stores::ui::capture_initial_location_query(&pathname, &search);
+        }
     }
     #[cfg(feature = "native")]
     {

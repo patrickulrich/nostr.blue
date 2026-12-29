@@ -250,6 +250,56 @@ fn MomentCardInner(
         }
     }));
 
+    // Inline comment submit (NIP-22 Kind 1111 for public, encrypted Kind 1111 for Close Friends)
+    let post_for_comment = post.clone();
+    let eid_for_comment = event_id.clone();
+    let submit_inline_comment = use_callback(move |_: ()| {
+        let text = comment_text.read().trim().to_string();
+        if text.is_empty() || *is_posting_comment.peek() || !has_signer {
+            return;
+        }
+        is_posting_comment.set(true);
+        let p = post_for_comment.clone();
+        let eid = eid_for_comment.clone();
+        spawn(async move {
+            let outcome = if p.is_private {
+                send_private_comment(&p, &text).await.map(|_| ())
+            } else if let Some(ref root_ev) = p.event {
+                publish_nip22_comment_tracked(root_ev, text, None)
+                    .await
+                    .map(|_| {
+                        let delta = InteractionCounts {
+                            replies: 1,
+                            ..Default::default()
+                        };
+                        apply_global_interaction_delta(
+                            &eid,
+                            &delta,
+                            nostr::event::Kind::Comment,
+                            None,
+                            true,
+                            None,
+                            false,
+                            None,
+                        );
+                        reply_count.with_mut(|c| *c = c.saturating_add(1));
+                    })
+            } else {
+                Err("Cannot comment on this photo".to_string())
+            };
+            match outcome {
+                Ok(()) => {
+                    comment_text.set(String::new());
+                }
+                Err(err) => {
+                    // Draft preserved on error!
+                    toast.error(format!("Comment failed: {err}"), ToastOptions::new());
+                }
+            }
+            is_posting_comment.set(false);
+        });
+    });
+
     if crate::stores::social::content_policy::is_hidden(&visibility.read()) {
         return rsx! {};
     }
@@ -330,56 +380,6 @@ fn MomentCardInner(
             reaction_for_dbl.toggle_like.call(());
         }
     };
-
-    // Inline comment submit (NIP-22 Kind 1111 for public, encrypted Kind 1111 for Close Friends)
-    let post_for_comment = post.clone();
-    let eid_for_comment = event_id.clone();
-    let submit_inline_comment = Callback::new(move |_: ()| {
-        let text = comment_text.read().trim().to_string();
-        if text.is_empty() || *is_posting_comment.peek() || !has_signer {
-            return;
-        }
-        is_posting_comment.set(true);
-        let p = post_for_comment.clone();
-        let eid = eid_for_comment.clone();
-        spawn(async move {
-            let outcome = if p.is_private {
-                send_private_comment(&p, &text).await.map(|_| ())
-            } else if let Some(ref root_ev) = p.event {
-                publish_nip22_comment_tracked(root_ev, text, None)
-                    .await
-                    .map(|_| {
-                        let delta = InteractionCounts {
-                            replies: 1,
-                            ..Default::default()
-                        };
-                        apply_global_interaction_delta(
-                            &eid,
-                            &delta,
-                            nostr::event::Kind::Comment,
-                            None,
-                            true,
-                            None,
-                            false,
-                            None,
-                        );
-                        reply_count.with_mut(|c| *c = c.saturating_add(1));
-                    })
-            } else {
-                Err("Cannot comment on this photo".to_string())
-            };
-            match outcome {
-                Ok(()) => {
-                    comment_text.set(String::new());
-                }
-                Err(err) => {
-                    // Draft preserved on error!
-                    toast.error(format!("Comment failed: {err}"), ToastOptions::new());
-                }
-            }
-            is_posting_comment.set(false);
-        });
-    });
 
     // Show title only when non-empty and not redundant with the beginning of caption
     let visible_title = post.title.as_ref().filter(|t| {
@@ -621,52 +621,58 @@ fn MomentCardInner(
                         ondoubleclick: handle_double_tap,
 
                         if let Some(enc) = current_img.encryption.clone() {
-                            EncryptedMediaImage {
-                                key: "{post.id}-{current_idx}",
-                                url: current_img.url.clone(),
-                                mime: current_img.mime.clone(),
-                                encryption: enc,
-                                sha256: current_img.sha256.clone(),
-                                plain_sha256: current_img.plain_sha256.clone(),
-                                alt: current_img.alt.clone().unwrap_or_else(|| "Private photo".to_string()),
-                                dim: current_img.dim,
-                                blurhash: current_img.blurhash.clone(),
-                                thumbhash: current_img.thumbhash.clone(),
-                                container_class: "w-full h-full".to_string(),
-                                class: "w-full h-full object-cover".to_string(),
-                                reserve_aspect: false,
-                                on_resolved: move |uri: String| {
-                                    resolved_private_uris.write().insert(current_idx, uri);
-                                },
+                            for enc in std::iter::once(enc) {
+                                EncryptedMediaImage {
+                                    key: "{post.id}-{current_idx}",
+                                    url: current_img.url.clone(),
+                                    mime: current_img.mime.clone(),
+                                    encryption: enc,
+                                    sha256: current_img.sha256.clone(),
+                                    plain_sha256: current_img.plain_sha256.clone(),
+                                    alt: current_img.alt.clone().unwrap_or_else(|| "Private photo".to_string()),
+                                    dim: current_img.dim,
+                                    blurhash: current_img.blurhash.clone(),
+                                    thumbhash: current_img.thumbhash.clone(),
+                                    container_class: "w-full h-full".to_string(),
+                                    class: "w-full h-full object-cover".to_string(),
+                                    reserve_aspect: false,
+                                    on_resolved: move |uri: String| {
+                                        resolved_private_uris.write().insert(current_idx, uri);
+                                    },
+                                }
                             }
                         } else {
-                            ResilientImage {
-                                key: "{post.id}-{current_idx}",
-                                url: current_img.url.clone(),
-                                alt: current_img.alt.clone().unwrap_or_else(|| {
-                                    post.title.clone().unwrap_or_else(|| "Photo".to_string())
-                                }),
-                                dim: current_img.dim,
-                                blurhash: current_img.blurhash.clone(),
-                                thumbhash: current_img.thumbhash.clone(),
-                                fallbacks: current_img.fallbacks.clone(),
-                                sha256: current_img.sha256.clone(),
-                                author_pubkey: Some(author_pubkey.clone()),
-                                container_class: "w-full h-full".to_string(),
-                                class: "w-full h-full object-cover".to_string(),
-                                reserve_aspect: false,
+                            for _ in std::iter::once(()) {
+                                ResilientImage {
+                                    key: "{post.id}-{current_idx}",
+                                    url: current_img.url.clone(),
+                                    alt: current_img.alt.clone().unwrap_or_else(|| {
+                                        post.title.clone().unwrap_or_else(|| "Photo".to_string())
+                                    }),
+                                    dim: current_img.dim,
+                                    blurhash: current_img.blurhash.clone(),
+                                    thumbhash: current_img.thumbhash.clone(),
+                                    fallbacks: current_img.fallbacks.clone(),
+                                    sha256: current_img.sha256.clone(),
+                                    author_pubkey: Some(author_pubkey.clone()),
+                                    container_class: "w-full h-full".to_string(),
+                                    class: "w-full h-full object-cover".to_string(),
+                                    reserve_aspect: false,
+                                }
                             }
                         }
 
                         // Double-tap heart bloom animation
                         if *heart_bloom_tick.read() > 0 {
-                            div {
-                                key: "bloom-{heart_bloom_tick}",
-                                class: "absolute inset-0 flex items-center justify-center pointer-events-none z-20",
-                                div { class: "nb-heart-bloom drop-shadow-lg text-white",
-                                    HeartIcon {
-                                        class: "w-20 h-20 text-rose-500 drop-shadow-[0_6px_18px_rgba(0,0,0,0.45)]".to_string(),
-                                        filled: true,
+                            for tick in std::iter::once(*heart_bloom_tick.read()) {
+                                div {
+                                    key: "bloom-{tick}",
+                                    class: "absolute inset-0 flex items-center justify-center pointer-events-none z-20",
+                                    div { class: "nb-heart-bloom drop-shadow-lg text-white",
+                                        HeartIcon {
+                                            class: "w-20 h-20 text-rose-500 drop-shadow-[0_6px_18px_rgba(0,0,0,0.45)]".to_string(),
+                                            filled: true,
+                                        }
                                     }
                                 }
                             }

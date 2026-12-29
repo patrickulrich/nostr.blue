@@ -158,10 +158,10 @@ pub fn KitchenToolsModal(
 
     rsx! {
         Modal {
-            open: use_signal(|| true),
+            open: true,
             size: ModalSize::Md,
             class: "bg-background p-5 mx-4 max-h-[88vh] overflow-y-auto scrollbar-styled".to_string(),
-            on_close: Some(EventHandler::new(move |_| on_close.call(()))),
+            on_close: Some(on_close),
             div { class: "space-y-4",
                 div { class: "flex items-center justify-between gap-2",
                     DialogTitle { class: "text-base font-bold flex items-center gap-2",

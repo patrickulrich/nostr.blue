@@ -159,7 +159,7 @@ fn DaemonSwitchModal(
 
     use_mostro_back_dismiss(
         true,
-        EventHandler::new(move |_| {
+        use_callback(move |()| {
             if !*switching.peek() {
                 on_cancel.call(());
             }
@@ -173,11 +173,11 @@ fn DaemonSwitchModal(
         Modal {
             open,
             dismissible: !*switching.read(),
-            on_close: Some(EventHandler::new(move |_| {
+            on_close: move |_| {
                 if !*switching.read() {
                     on_cancel.call(());
                 }
-            })),
+            },
             class: "p-6 w-full max-w-md space-y-4".to_string(),
             DialogTitle { class: "text-base font-bold", "Switch Mostro Daemon?" }
             p { class: "text-xs text-muted-foreground leading-relaxed",
@@ -309,7 +309,7 @@ fn PreTakeReviewModal(
 
     use_mostro_back_dismiss(
         true,
-        EventHandler::new(move |_| {
+        use_callback(move |()| {
             if !*taking.peek() {
                 on_close.call(());
             }
@@ -508,11 +508,11 @@ fn PreTakeReviewModal(
         Modal {
             open,
             dismissible: !is_busy,
-            on_close: Some(EventHandler::new(move |_| {
+            on_close: move |_| {
                 if !*taking.read() {
                     on_close.call(());
                 }
-            })),
+            },
             class: "p-0 w-full max-w-md max-h-[85vh] flex flex-col overflow-hidden".to_string(),
             // Sticky Modal Header
             div { class: "px-5 py-4 border-b border-border shrink-0 space-y-0.5",

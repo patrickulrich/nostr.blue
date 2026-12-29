@@ -105,48 +105,45 @@ pub fn CodeRepoTree(naddr: String, git_ref: String, path: Vec<String>) -> Elemen
     });
 
     // Fetch all file paths lazily when the fuzzy finder opens
-    {
-        let ref_for_finder = decoded_ref.clone();
-        use_effect(move || {
-            let is_open = *show_fuzzy_finder.read();
-            let paths_empty = all_file_paths.read().is_empty();
-            if is_open
-                && paths_empty
-                && let Some(repo) = repo_signal.read().clone()
-            {
-                let ref_str = ref_for_finder.clone();
-                let cache_key = finder_cache_key.read().clone();
-                spawn(async move {
-                    if let Ok(paths) =
-                        file_fetcher::fetch_all_file_paths(&repo, Some(&ref_str)).await
+    use_effect(use_reactive(&decoded_ref, move |ref_str| {
+        let is_open = *show_fuzzy_finder.read();
+        let paths_empty = all_file_paths.read().is_empty();
+        if is_open
+            && paths_empty
+            && let Some(repo) = repo_signal.read().clone()
+        {
+            let cache_key = finder_cache_key.read().clone();
+            spawn(async move {
+                if let Ok(paths) =
+                    file_fetcher::fetch_all_file_paths(&repo, Some(&ref_str)).await
+                {
+                    if *finder_cache_key.peek() == cache_key {
+                        all_file_paths.set(paths);
+                    }
+                    return;
+                }
+                if git_service::GitService::is_initialized()
+                    || git_service::GitService::init().await.is_ok()
+                {
+                    if let Ok(paths) = git_service::git_service()
+                        .list_all_files(&repo, Some(&ref_str))
+                        .await
                     {
                         if *finder_cache_key.peek() == cache_key {
                             all_file_paths.set(paths);
                         }
-                        return;
+                    } else {
+                        log::warn!("Failed to load file paths for fuzzy finder");
                     }
-                    if git_service::GitService::is_initialized()
-                        || git_service::GitService::init().await.is_ok()
-                    {
-                        if let Ok(paths) = git_service::git_service()
-                            .list_all_files(&repo, Some(&ref_str))
-                            .await
-                        {
-                            if *finder_cache_key.peek() == cache_key {
-                                all_file_paths.set(paths);
-                            }
-                        } else {
-                            log::warn!("Failed to load file paths for fuzzy finder");
-                        }
-                    }
-                });
-            }
-        });
-    }
+                }
+            });
+        }
+    }));
 
     let stale_gen = use_stale_guard();
+    let tick = *reload_tick.read();
     use_effect(use_reactive(
-        (&naddr, &decoded_ref, &path, &reload_tick),
+        (&naddr, &decoded_ref, &path, &tick),
         move |(naddr, git_ref, path, _tick)| {
             let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
             if !client_initialized {

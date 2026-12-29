@@ -86,24 +86,54 @@ pub fn HighlightCard(props: HighlightCardProps) -> Element {
         crate::stores::social::content_policy::use_event_visibility(props.event.clone());
     // Trusted parse (event already verified by nostr-sdk at ingress) — avoids running
     // Schnorr signature verification on every reactive re-render.
-    let highlight = match nip84::parse_highlight_trusted(&props.event) {
-        Some(h) => h,
-        None => return rsx! {},
+    let parsed_highlight = nip84::parse_highlight_trusted(&props.event);
+    let is_hidden = crate::stores::social::content_policy::is_hidden(&visibility.read());
+
+    let event_id_hex = props.event.id.to_hex();
+    let author_pubkey = parsed_highlight
+        .as_ref()
+        .map(|h| h.pubkey.clone())
+        .unwrap_or_else(|| props.event.pubkey.to_hex());
+    let author_metadata = use_author_metadata(if parsed_highlight.is_some() && !is_hidden {
+        author_pubkey.clone()
+    } else {
+        String::new()
+    });
+    let toast = consume_toast();
+    let nav = use_navigator();
+
+    let counts = get_global_interaction(&event_id_hex);
+    let reaction = use_reaction(
+        event_id_hex.clone(),
+        author_pubkey.clone(),
+        counts.as_ref(),
+    );
+
+    let mut local_reply_delta = use_signal(|| 0usize);
+    let mut show_reply_composer = use_signal(|| false);
+    let mut show_zap_modal = use_signal(|| false);
+    let mut show_share_modal = use_signal(|| false);
+    let mut show_action_menu = use_signal(|| false);
+    let mut show_report_modal = use_signal(|| false);
+    let mut show_delete_confirm = use_signal(|| false);
+    let mut is_deleting = use_signal(|| false);
+    #[cfg(feature = "scripture")]
+    let mut show_verse_card = use_signal(|| false);
+    let mut is_bookmarking = use_signal(|| false);
+
+    let Some(highlight) = parsed_highlight else {
+        return rsx! {};
     };
-    if crate::stores::social::content_policy::is_hidden(&visibility.read()) {
+    if is_hidden {
         return rsx! {};
     }
 
-    let event_id_hex = props.event.id.to_hex();
-    let author_pubkey = highlight.pubkey.clone();
     let created_at = highlight.created_at;
-    let author_metadata = use_author_metadata(author_pubkey.clone());
     let timestamp = format_relative_time_or(created_at, "Unknown");
     let has_signer = *HAS_SIGNER.read();
     let is_own = crate::stores::auth_store::get_pubkey()
         .as_deref()
         .is_some_and(|me| me.eq_ignore_ascii_case(&author_pubkey));
-    let toast = consume_toast();
 
     let display_name = author_metadata
         .read()
@@ -117,26 +147,7 @@ pub fn HighlightCard(props: HighlightCardProps) -> Element {
         .filter(|url| is_valid_http_url(url));
     let lud16 = author_metadata.read().as_ref().and_then(|m| m.lud16.clone());
     let lud06 = author_metadata.read().as_ref().and_then(|m| m.lud06.clone());
-
-    let counts = get_global_interaction(&event_id_hex);
-    let reaction = use_reaction(
-        event_id_hex.clone(),
-        author_pubkey.clone(),
-        counts.as_ref(),
-    );
     let is_bookmarked = bookmarks::is_bookmarked(&event_id_hex);
-
-    let mut local_reply_delta = use_signal(|| 0usize);
-    let mut show_reply_composer = use_signal(|| false);
-    let mut show_zap_modal = use_signal(|| false);
-    let mut show_share_modal = use_signal(|| false);
-    let mut show_action_menu = use_signal(|| false);
-    let mut show_report_modal = use_signal(|| false);
-    let mut show_delete_confirm = use_signal(|| false);
-    let mut is_deleting = use_signal(|| false);
-    #[cfg(feature = "scripture")]
-    let mut show_verse_card = use_signal(|| false);
-    let mut is_bookmarking = use_signal(|| false);
 
     let effective_replies = props.replies_count.unwrap_or_else(|| {
         counts.as_ref().map(|c| c.replies).unwrap_or(0) + *local_reply_delta.read()
@@ -181,7 +192,6 @@ pub fn HighlightCard(props: HighlightCardProps) -> Element {
         ),
     };
     let viewer_route_click = viewer_route.clone();
-    let nav = use_navigator();
 
     let event_id_bookmark = event_id_hex.clone();
     let event_id_delete = event_id_hex.clone();

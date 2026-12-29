@@ -309,6 +309,9 @@ pub fn CalendarEventViewer(naddr: String, from: Option<String>) -> Element {
     let sub_coord = event.read().as_ref().map(|e| e.coordinate().to_string());
     let sub_coord_for_comments_filter = sub_coord.clone();
     let sub_coord_for_presence = sub_coord.clone();
+    let pinned_sub_now = crate::hooks::use_pinned_since(sub_coord.clone()).as_secs();
+    let live_sub_since = Timestamp::from(pinned_sub_now.saturating_sub(15));
+    let presence_since = Timestamp::from(pinned_sub_now.saturating_sub(300));
     {
         let mut rsvp_status = rsvp_status;
         let mut rsvp_by_pubkey = rsvp_by_pubkey;
@@ -319,7 +322,7 @@ pub fn CalendarEventViewer(naddr: String, from: Option<String>) -> Element {
                 Filter::new()
                     .kind(Kind::Custom(KIND_CALENDAR_RSVP))
                     .custom_tag(nostr::filter::SingleLetterTag::LOWERCASE_A, coord)
-                    .limit(0)
+                    .since(live_sub_since)
             }),
             None,
             move |ev: &NostrEvent| {
@@ -357,7 +360,7 @@ pub fn CalendarEventViewer(naddr: String, from: Option<String>) -> Element {
                 Filter::new()
                     .kind(Kind::Custom(1111))
                     .custom_tag(nostr::filter::SingleLetterTag::UPPERCASE_A, coord)
-                    .limit(0)
+                    .since(live_sub_since)
             }),
             None,
             move |ev: &NostrEvent| {
@@ -405,18 +408,12 @@ pub fn CalendarEventViewer(naddr: String, from: Option<String>) -> Element {
     {
         let mut room_presence = room_presence;
         let mut seen_presence_ids = seen_presence_ids;
-        let presence_since = Timestamp::from(
-            crate::hooks::use_pinned_since(sub_coord_for_presence.clone())
-                .as_secs()
-                .saturating_sub(300),
-        );
         use_relay_subscription_opts(
             sub_coord_for_presence.map(|coord| {
                 Filter::new()
                     .kind(Kind::Custom(KIND_ROOM_PRESENCE))
                     .custom_tag(nostr::filter::SingleLetterTag::LOWERCASE_A, coord)
                     .since(presence_since)
-                    .limit(0)
             }),
             None,
             move |ev: &NostrEvent| {

@@ -212,10 +212,10 @@ pub fn EditPostView(
             anchor: ModalAnchor::Top,
             size: ModalSize::Xl,
             class: "max-h-[90vh] overflow-y-auto scrollbar-styled".to_string(),
-            on_close: Some(EventHandler::new(move |_| {
+            on_close: move |_| {
                 unsaved.reset();
                 on_close.call(());
-            })),
+            },
             div { class: "flex items-center justify-between p-4 border-b border-border",
                 DialogTitle { class: "text-lg font-bold text-foreground", "{title}" }
                 button {

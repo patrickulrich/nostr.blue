@@ -85,9 +85,9 @@ pub fn QuranEditionPickerModal(show: Signal<bool>, on_select: EventHandler<Strin
             anchor: ModalAnchor::Top,
             size: ModalSize::Xl,
             class: "bg-background rounded-xl flex flex-col max-h-[85vh]".to_string(),
-            on_close: Some(EventHandler::new(move |_| {
+            on_close: move |_| {
                 show.set(false);
-            })),
+            },
             div { class: "flex items-center gap-3 p-4 border-b border-border",
                 button {
                     r#type: "button",

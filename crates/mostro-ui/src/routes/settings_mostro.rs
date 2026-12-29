@@ -235,23 +235,23 @@ pub fn SettingsMostro() -> Element {
     // Register modal back/Escape dismissal.
     use_mostro_back_dismiss(
         *import_confirm_modal.read(),
-        EventHandler::new(move |_| import_confirm_modal.set(false)),
+        use_callback(move |()| import_confirm_modal.set(false)),
     );
     use_mostro_back_dismiss(
         *clear_confirm.read(),
-        EventHandler::new(move |_| clear_confirm.set(false)),
+        use_callback(move |()| clear_confirm.set(false)),
     );
     use_mostro_back_dismiss(
         *show_discover_modal.read(),
-        EventHandler::new(move |_| show_discover_modal.set(false)),
+        use_callback(move |()| show_discover_modal.set(false)),
     );
     use_mostro_back_dismiss(
         *reset_confirm.read(),
-        EventHandler::new(move |_| reset_confirm.set(false)),
+        use_callback(move |()| reset_confirm.set(false)),
     );
     use_mostro_back_dismiss(
         epoch_confirm_target.read().is_some(),
-        EventHandler::new(move |_| epoch_confirm_target.set(None)),
+        use_callback(move |()| epoch_confirm_target.set(None)),
     );
 
     use_effect(move || {

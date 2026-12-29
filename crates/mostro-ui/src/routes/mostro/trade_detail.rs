@@ -306,7 +306,7 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
 
     use_mostro_back_dismiss(
         *show_share_chat_confirm.read(),
-        EventHandler::new(move |_| show_share_chat_confirm.set(false)),
+        use_callback(move |()| show_share_chat_confirm.set(false)),
     );
 
     // Track which trade is actively open so background session/chat listeners
@@ -1541,10 +1541,12 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
                                 // Order expiration countdown (isolated ticking leaf, keyed by order_id + expires_at, `M15`)
                                 if let Some(expires) = t.expires_at {
                                     if !t.status.is_terminal() {
-                                        OrderExpirationBanner {
-                                            key: "{t.order_id}-{expires}",
-                                            expires_at: expires,
-                                            created_at: t.created_at,
+                                        for _ in std::iter::once(()) {
+                                            OrderExpirationBanner {
+                                                key: "{t.order_id}-{expires}",
+                                                expires_at: expires,
+                                                created_at: t.created_at,
+                                            }
                                         }
                                     }
                                 }
@@ -1691,8 +1693,8 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
                                         trade: t.clone(),
                                         peer_messages: chat.messages.read().clone(),
                                         on_share_in_chat: chat.send,
-                                        on_mark_fiat_sent: EventHandler::new(move |_| on_action.call(TradeAction::FiatSent)),
-                                        on_guard_change: Some(EventHandler::new(move |g| scruple_guard.set(g))),
+                                        on_mark_fiat_sent: move |_| on_action.call(TradeAction::FiatSent),
+                                        on_guard_change: move |g| scruple_guard.set(g),
                                         busy: *action_busy.read(),
                                     }
                                 }

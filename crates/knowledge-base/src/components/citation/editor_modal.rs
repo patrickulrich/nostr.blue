@@ -291,10 +291,10 @@ pub fn CitationEditorModal(mut props: CitationEditorModalProps) -> Element {
             open,
             size: ModalSize::Lg,
             class: "bg-background rounded-2xl max-h-[85vh] overflow-hidden flex flex-col".to_string(),
-            on_close: Some(EventHandler::new(move |_| {
+            on_close: move |_| {
                 unsaved.mark_saved(*content_hash.peek());
                 props.show.set(false);
-            })),
+            },
             div { class: "flex items-center justify-between px-6 py-4 border-b border-border",
                 DialogTitle { class: "text-lg font-semibold",
                     if is_cloning { "Publish Revised Citation" } else { "New Citation" }

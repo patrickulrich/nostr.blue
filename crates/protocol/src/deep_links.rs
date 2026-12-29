@@ -4,8 +4,143 @@
 //! Zero Dioxus or platform dependencies so Android, Web PWA, and Desktop share
 //! one audited implementation.
 
+use base64::Engine as _;
 use nostr::nips::nip19::{FromBech32, Nip19};
+use std::collections::HashMap;
 use std::fmt;
+
+/// Prefix marking a URL-safe base64 (no-padding) query parameter payload that
+/// bypasses `dioxus-router`'s premature `%26`/`%3D` decoding and unescaped
+/// `Route::Display` formatting.
+pub const ROUTER_QUERY_B64U_PREFIX: &str = "b64u:";
+
+/// Encode a query parameter value so it survives `dioxus-router` 0.7's
+/// pre-split percent-decoding and unescaped `Display` round-trips without
+/// truncation.
+///
+/// Plain safe values (alphanumeric, `-`, `_`, `.`, `:`, `/`, `@`, etc.) stay
+/// human-readable and use standard percent-encoding; values containing `&`,
+/// `=`, `%`, `#`, `+`, `?`, or control/whitespace characters — or already
+/// beginning with `b64u:` — are encoded as `b64u:<base64url-no-pad>`.
+pub fn encode_router_query_param(raw: &str) -> String {
+    let needs_b64u = raw.starts_with(ROUTER_QUERY_B64U_PREFIX)
+        || raw.bytes().any(|b| {
+            matches!(b, b'&' | b'=' | b'%' | b'#' | b'+' | b'?' | b'\r' | b'\n')
+                || b.is_ascii_control()
+        });
+    if needs_b64u {
+        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw.as_bytes());
+        format!("{ROUTER_QUERY_B64U_PREFIX}{encoded}")
+    } else {
+        urlencoding::encode(raw).into_owned()
+    }
+}
+
+/// Encode a query parameter value for placing directly into a typed `Route`
+/// struct field (where `dioxus-router`'s `Display` emits the string verbatim
+/// without percent-encoding).
+pub fn encode_route_field_param(raw: &str) -> String {
+    let needs_b64u = raw.starts_with(ROUTER_QUERY_B64U_PREFIX)
+        || raw.bytes().any(|b| {
+            matches!(
+                b,
+                b'&' | b'=' | b'%' | b'#' | b'+' | b'?' | b' ' | b'\r' | b'\n'
+            ) || b.is_ascii_control()
+        });
+    if needs_b64u {
+        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw.as_bytes());
+        format!("{ROUTER_QUERY_B64U_PREFIX}{encoded}")
+    } else {
+        raw.to_string()
+    }
+}
+
+/// Decode a query parameter previously encoded with [`encode_router_query_param`]
+/// or [`encode_route_field_param`], returning non-`b64u:` inputs unchanged.
+pub fn decode_router_query_param(raw: &str) -> String {
+    if let Some(payload) = raw.strip_prefix(ROUTER_QUERY_B64U_PREFIX)
+        && let Ok(bytes) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload)
+        && let Ok(decoded) = String::from_utf8(bytes)
+    {
+        return decoded;
+    }
+    raw.to_string()
+}
+
+/// Parse a raw HTTP query string (`?a=1&b=2` or `a=1&b=2`) by splitting on `&`
+/// FIRST and percent-decoding each key and value independently (treating `+` as
+/// space per `application/x-www-form-urlencoded` when decoding query fields, or
+/// keeping literal decoded bytes).
+pub fn parse_raw_query_string(raw_search: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let trimmed = raw_search.trim().trim_start_matches('?');
+    if trimmed.is_empty() {
+        return map;
+    }
+    for pair in trimmed.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (raw_k, raw_v) = pair.split_once('=').unwrap_or((pair, ""));
+        let key = urlencoding::decode(&raw_k.replace('+', " "))
+            .map(|c| c.into_owned())
+            .unwrap_or_else(|_| raw_k.to_string());
+        let val = urlencoding::decode(&raw_v.replace('+', " "))
+            .map(|c| c.into_owned())
+            .unwrap_or_else(|_| raw_v.to_string());
+        if !key.is_empty() {
+            map.insert(key, val);
+        }
+    }
+    map
+}
+
+/// Split an internal deep-link path like `/naddr1...?invite=code` into
+/// `(clean_path_without_invite, Some((address_segment, invite_code)))`.
+///
+/// Only extracts `invite` when the base path is a single-segment root address
+/// (matching `Route::AddressViewer { address }`), leaving multi-segment routes
+/// untouched.
+pub fn split_address_invite_from_path(path: &str) -> (String, Option<(String, String)>) {
+    let before_frag = path.split('#').next().unwrap_or(path);
+    let Some((base, query)) = before_frag.split_once('?') else {
+        return (path.to_string(), None);
+    };
+    let trimmed_base = base.trim_end_matches('/');
+    let seg = trimmed_base.strip_prefix('/').unwrap_or(trimmed_base);
+    if seg.is_empty() || seg.contains('/') {
+        return (path.to_string(), None);
+    }
+    let mut invite: Option<String> = None;
+    let mut remaining_pairs: Vec<&str> = Vec::new();
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = pair.split_once('=')
+            && k.eq_ignore_ascii_case("invite")
+        {
+            let decoded = urlencoding::decode(v)
+                .map(|c| c.into_owned())
+                .unwrap_or_else(|_| v.to_string());
+            let clean_code = decoded.trim();
+            if invite.is_none() && is_valid_invite_code(clean_code) {
+                invite = Some(clean_code.to_string());
+                continue;
+            }
+        }
+        remaining_pairs.push(pair);
+    }
+    let Some(code) = invite else {
+        return (path.to_string(), None);
+    };
+    let clean_path = if remaining_pairs.is_empty() {
+        format!("/{seg}")
+    } else {
+        format!("/{seg}?{}", remaining_pairs.join("&"))
+    };
+    (clean_path, Some((seg.to_string(), code)))
+}
 
 /// Maximum accepted length for a raw incoming URI or URL.
 pub const MAX_DEEP_LINK_LEN: usize = 4096;
@@ -795,5 +930,65 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn router_query_param_codec_round_trips_multi_param_uris_without_ampersand_truncation() {
+        let scruple_uri = "scruple:xs1abc123?amount=5000&memo=coffee%20%26%20tea&mint=https://m.ex";
+        let encoded_query = encode_router_query_param(scruple_uri);
+        assert!(encoded_query.starts_with(ROUTER_QUERY_B64U_PREFIX));
+        assert!(
+            !encoded_query.contains('&')
+                && !encoded_query.contains('=')
+                && !encoded_query.contains('%')
+                && !encoded_query.contains('?'),
+            "b64u payload must contain no router-breaking delimiters: {encoded_query}"
+        );
+        assert_eq!(decode_router_query_param(&encoded_query), scruple_uri);
+
+        let highlight_url = "https://example.com/article?a=1&b=two%20words#frag";
+        let encoded_field = encode_route_field_param(highlight_url);
+        assert!(encoded_field.starts_with(ROUTER_QUERY_B64U_PREFIX));
+        assert_eq!(decode_router_query_param(&encoded_field), highlight_url);
+
+        // Plain human-readable parameters stay readable and unchanged.
+        assert_eq!(encode_router_query_param("coffee"), "coffee");
+        assert_eq!(encode_route_field_param("my-list"), "my-list");
+        assert_eq!(decode_router_query_param("my-list"), "my-list");
+
+        // Literal values beginning with `b64u:` are wrapped so decoding is unambiguous.
+        let tricky = "b64u:not-actually-encoded";
+        let wrapped = encode_router_query_param(tricky);
+        assert_eq!(decode_router_query_param(&wrapped), tricky);
+    }
+
+    #[test]
+    fn parse_raw_query_string_splits_before_percent_decoding() {
+        let raw = "?uri=scruple%3Axs1abc%3Famount%3D10%26memo%3Dhi%2Bthere&tab=send";
+        let params = parse_raw_query_string(raw);
+        assert_eq!(
+            params.get("uri").map(String::as_str),
+            Some("scruple:xs1abc?amount=10&memo=hi+there")
+        );
+        assert_eq!(params.get("tab").map(String::as_str), Some("send"));
+    }
+
+    #[test]
+    fn split_address_invite_from_path_extracts_invite_on_root_address_only() {
+        let (clean, invite) = split_address_invite_from_path("/naddr1abc?invite=secret_123");
+        assert_eq!(clean, "/naddr1abc");
+        assert_eq!(
+            invite,
+            Some(("naddr1abc".to_string(), "secret_123".to_string()))
+        );
+
+        let (multi, multi_invite) =
+            split_address_invite_from_path("/groups/relay/id?invite=secret_123");
+        assert_eq!(multi, "/groups/relay/id?invite=secret_123");
+        assert!(multi_invite.is_none());
+
+        let (plain, plain_invite) = split_address_invite_from_path("/npub1xyz");
+        assert_eq!(plain, "/npub1xyz");
+        assert!(plain_invite.is_none());
     }
 }

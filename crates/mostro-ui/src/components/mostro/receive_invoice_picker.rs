@@ -326,9 +326,9 @@ pub fn ReceiveInvoicePicker(
                             .to_string();
                         apply_value(cleaned);
                     },
-                    on_error: Some(EventHandler::new(move |err: String| {
+                    on_error: move |err: String| {
                         local_err.set(Some(err));
-                    })),
+                    },
                 }
             }
 

@@ -142,7 +142,7 @@ pub fn SparkWalletWorkspace(
         }
     };
 
-    let route_prefill = Callback::new(move |action: SparkPrefillAction| {
+    let route_prefill = use_callback(move |action: SparkPrefillAction| {
         prefill_action.set(Some(action));
         switch_tab(SparkWalletTab::Transfer);
     });

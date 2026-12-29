@@ -148,7 +148,7 @@ pub fn PinDetailModal(props: PinDetailModalProps) -> Element {
             open,
             size: ModalSize::Lg,
             class: "bg-background p-0 mx-4 max-h-[88vh] overflow-hidden flex flex-col".to_string(),
-            on_close: Some(EventHandler::new(move |_| props.on_close.call(()))),
+            on_close: Some(props.on_close),
             // Top bar
             div { class: "flex items-center justify-between gap-3 px-5 py-3.5 border-b border-border/70 shrink-0",
                 div { class: "flex items-center gap-2 min-w-0",

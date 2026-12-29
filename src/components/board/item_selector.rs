@@ -235,9 +235,7 @@ pub fn PinToBoardModal(props: PinToBoardModalProps) -> Element {
             open,
             size: ModalSize::Md,
             class: "bg-background p-5 sm:p-6 mx-4 max-h-[85vh] overflow-hidden flex flex-col".to_string(),
-            on_close: Some(EventHandler::new(move |_| {
-                props.on_close.call(());
-            })),
+            on_close: Some(props.on_close),
             // Header
             div { class: "flex justify-between items-start gap-3 mb-4 shrink-0",
                 div { class: "min-w-0",

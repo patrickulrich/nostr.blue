@@ -15,12 +15,17 @@ use crate::services::nsite::broker::{
 #[component]
 pub fn NsiteConsentModal() -> Element {
     let pending = PENDING_NSITE_CONSENT.read().clone();
+    let pending_id = pending.as_ref().map(|r| r.request_id.clone());
+    let mut show_raw = use_signal(|| false);
+    use_effect(use_reactive(&pending_id, move |_| {
+        if *show_raw.peek() {
+            show_raw.set(false);
+        }
+    }));
+
     let Some(req) = pending else {
         return rsx! {};
     };
-
-    let open = use_signal(|| true);
-    let mut show_raw = use_signal(|| false);
 
     let req_id_close = req.request_id.clone();
     let req_id_deny = req.request_id.clone();
@@ -39,7 +44,7 @@ pub fn NsiteConsentModal() -> Element {
 
     rsx! {
         Modal {
-            open,
+            open: true,
             title: Some(title),
             size: Some(ModalSize::Md),
             class: Some("rounded-2xl".to_string()),

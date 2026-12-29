@@ -623,10 +623,11 @@ fn pre_clear_auth() -> lifecycle::LocalBoxFuture<'static, ()> {
 }
 
 fn post_logout_async(
-    _outgoing_pubkey: Option<String>,
+    outgoing_pubkey: Option<String>,
 ) -> lifecycle::LocalBoxFuture<'static, Result<(), String>> {
     Box::pin(async move {
-        crate::stores::account_reset::reset_all_account_state_async().await;
+        crate::stores::account_reset::reset_all_account_state_async(outgoing_pubkey.as_deref())
+            .await;
         Ok(())
     })
 }

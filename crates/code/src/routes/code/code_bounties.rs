@@ -107,7 +107,8 @@ pub fn CodeBounties() -> Element {
     let (_, cached_blocked_users, _) = use_mute_block_cache();
 
     let stale_gen = use_stale_guard();
-    use_effect(use_reactive(&reload_tick, move |_tick| {
+    use_effect(move || {
+        let _tick = *reload_tick.read();
         let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
         if !client_initialized {
             return;
@@ -132,7 +133,7 @@ pub fn CodeBounties() -> Element {
                 loading.set(false);
             }
         });
-    }));
+    });
 
     let query = search_query.read().trim().to_lowercase();
     let current_sort = *sort.read();
@@ -208,10 +209,10 @@ pub fn CodeBounties() -> Element {
         CodeHubShell {
             active_tab: CodeHubTab::Bounties,
             wot_only: Some(wot_active),
-            on_toggle_wot: Some(EventHandler::new(move |_| {
+            on_toggle_wot: move |_| {
                 wot_only.with_mut(|v| *v = !*v);
-            })),
-            on_search_change: Some(EventHandler::new(move |val: String| search_query.set(val))),
+            },
+            on_search_change: move |val: String| search_query.set(val),
             max_width: "max-w-5xl".to_string(),
             div { class: "space-y-5",
                 // Stats strip

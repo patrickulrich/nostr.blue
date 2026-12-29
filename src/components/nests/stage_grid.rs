@@ -181,7 +181,7 @@ fn StageTile(
     let pk_ctx = pubkey.clone();
     let pk_lp = pubkey.clone();
     let (on_touch_start, on_touch_move, on_touch_end, on_touch_cancel) = use_long_press(
-        Callback::new(move |_| on_action.call(pk_lp.clone())),
+        use_callback(move |_: ()| on_action.call(pk_lp.clone())),
         DEFAULT_LONG_PRESS_MS,
     );
 

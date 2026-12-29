@@ -180,11 +180,11 @@ pub fn CashuTransferModal(on_close: EventHandler<()>) -> Element {
         Modal {
             open: open,
             size: ModalSize::Md,
-            on_close: Some(EventHandler::new(move |_| {
+            on_close: move |_| {
                 if !*is_transferring.read() {
                 on_close.call(());
                 }
-            })),
+            },
             div { class: "px-6 py-4 border-b border-border flex items-center justify-between",
                 DialogTitle { class: "text-xl font-bold", "Transfer Between Mints" }
                 if !*is_transferring.read() {

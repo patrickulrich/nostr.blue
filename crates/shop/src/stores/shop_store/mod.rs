@@ -401,8 +401,23 @@ pub fn get_product_reviews_tracked(product_coordinate: &str) -> Option<ReviewSum
     PRODUCT_REVIEWS_STORE.resolve().get_tracked(&key)
 }
 
+static SHOP_RESET_HOOK_REGISTERED: std::sync::Once = std::sync::Once::new();
+
+/// Ensure `shop_store`'s logout reset hook is registered whenever any shop
+/// state is hydrated or mutated — even if the lazy `/marketplace` split chunk
+/// has not rendered yet (`P1-14`).
+pub(crate) fn ensure_shop_reset_hook_registered() {
+    SHOP_RESET_HOOK_REGISTERED.call_once(|| {
+        nostrblue_core::lifecycle::register_vertical_signal_reset_hook(|| {
+            clear_caches();
+            reset_orders_loaded_flag();
+        });
+    });
+}
+
 /// Cache a product into both O(1) `PRODUCTS_STORE` and `PRODUCTS_CACHE` (newest-wins).
 pub fn cache_product(product: Product) {
+    ensure_shop_reset_hook_registered();
     let coord_key = normalize_shop_coord(&product.coordinate);
     if dioxus::core::Runtime::try_current().is_some() {
         let store = PRODUCTS_STORE.resolve();
@@ -475,6 +490,7 @@ pub fn get_cached_shipping(naddr_or_coord: &str) -> Option<ShippingOption> {
 
 /// Cache a shipping option into both `SHIPPING_STORE` and `SHIPPING_CACHE`.
 pub fn cache_shipping(shipping: ShippingOption) {
+    ensure_shop_reset_hook_registered();
     let coord_key = normalize_shop_coord(&shipping.coordinate);
     if dioxus::core::Runtime::try_current().is_some() {
         let store = SHIPPING_STORE.resolve();
@@ -492,6 +508,7 @@ pub fn cache_shipping(shipping: ShippingOption) {
 
 /// Cache an Event Market bundle into `EVENT_MARKETS_STORE`.
 pub fn cache_event_market_bundle(bundle: EventMarketBundle) {
+    ensure_shop_reset_hook_registered();
     if dioxus::core::Runtime::try_current().is_some() {
         let key = normalize_shop_coord(&bundle.roster.coordinate);
         EVENT_MARKETS_STORE.resolve().insert_entry(key, bundle);

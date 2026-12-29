@@ -176,7 +176,7 @@ fn PublicCommentsBody(
 
     let ev_for_send = event.clone();
     let eid_for_send = event_id_hex.clone();
-    let do_submit = Callback::new(move |_: ()| {
+    let do_submit = use_callback(move |_: ()| {
         let text = draft.read().trim().to_string();
         if text.is_empty() || *submitting.peek() {
             return;
@@ -396,7 +396,7 @@ fn PrivateCommentsBody(post: PhotoPost, on_close: EventHandler<()>) -> Element {
         .unwrap_or_default();
 
     let post_for_send = post.clone();
-    let do_submit = Callback::new(move |_: ()| {
+    let do_submit = use_callback(move |_: ()| {
         let text = draft.read().trim().to_string();
         if text.is_empty() || *submitting.peek() {
             return;

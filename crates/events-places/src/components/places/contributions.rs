@@ -143,9 +143,13 @@ fn MerchantActions(id: u64) -> Element {
                 p { class: "text-destructive", "{error}" }
             }
             if matches!(tab(), "Boost" | "Comment") {
-                PaidAction { key: "{tab}", id, boost: tab() == "Boost" }
+                for _ in std::iter::once(()) {
+                    PaidAction { key: "{tab}", id, boost: tab() == "Boost" }
+                }
             } else {
-                Report { key: "{tab}", id, mode: tab() }
+                for _ in std::iter::once(()) {
+                    Report { key: "{tab}", id, mode: tab() }
+                }
             }
         }
     }

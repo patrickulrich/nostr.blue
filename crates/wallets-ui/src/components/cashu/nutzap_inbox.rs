@@ -181,9 +181,9 @@ pub fn NutzapInbox(on_close: EventHandler<()>) -> Element {
             open: open,
             size: ModalSize::Lg,
             class: "max-h-[80vh] overflow-hidden flex flex-col".to_string(),
-            on_close: Some(EventHandler::new(move |_| {
+            on_close: move |_| {
                 on_close.call(());
-            })),
+            },
             div { class: "px-6 py-4 border-b border-border flex items-center justify-between",
                 div {
                     DialogTitle { class: "text-xl font-bold", "Nutzap Inbox" }

@@ -333,7 +333,7 @@ pub fn Photos() -> Element {
     let now_secs = crate::platform::timestamp::now_secs();
     let tz_offset = use_hook(local_tz_offset_secs);
 
-    let on_refresh_all = Callback::new(move |_: ()| {
+    let on_refresh_all = use_callback(move |_: ()| {
         refresh.call(());
         spawn(crate::stores::stories_store::loader::refresh_stories());
     });

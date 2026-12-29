@@ -94,7 +94,7 @@ pub fn MostroMyTrades() -> Element {
 
     use_mostro_back_dismiss(
         *clean_confirm_open.read(),
-        EventHandler::new(move |_| clean_confirm_open.set(false)),
+        use_callback(move |()| clean_confirm_open.set(false)),
     );
 
     let daemon_trades = use_memo(move || Rc::new(trade_store::all_trades_for_daemon()));

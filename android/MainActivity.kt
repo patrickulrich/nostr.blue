@@ -12,6 +12,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.util.Log
+import android.util.Base64
 import android.util.Base64InputStream
 import android.view.WindowManager
 import androidx.activity.OnBackPressedCallback
@@ -343,7 +344,11 @@ class MainActivity : WryActivity() {
         if (scheme != "scruple" && scheme != "scash" && scheme != "scruple-ecash") return
         val rawUri = data.toString().trim()
         val route = if (rawUri.isNotEmpty() && rawUri.length <= 4096) {
-            "/scruplewallet?uri=${Uri.encode(rawUri)}"
+            val b64u = Base64.encodeToString(
+                rawUri.toByteArray(Charsets.UTF_8),
+                Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP,
+            )
+            "/scruplewallet?uri=b64u:$b64u"
         } else {
             "/scruplewallet"
         }

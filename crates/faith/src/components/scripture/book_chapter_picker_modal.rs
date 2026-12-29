@@ -58,7 +58,7 @@ pub fn BibleJumpModal(
             open,
             size: ModalSize::Lg,
             class: "max-h-[82vh] overflow-hidden flex flex-col".to_string(),
-            on_close: Some(EventHandler::new(move |_| on_close.call(()))),
+            on_close: move |_| on_close.call(()),
             div { class: "flex items-center justify-between p-4 border-b border-border shrink-0",
                 DialogTitle { class: "text-lg font-bold", "Go to Passage" }
                 button {
@@ -213,7 +213,7 @@ pub fn QuranJumpModal(
             open,
             size: ModalSize::Md,
             class: "max-h-[82vh] overflow-hidden flex flex-col".to_string(),
-            on_close: Some(EventHandler::new(move |_| on_close.call(()))),
+            on_close: move |_| on_close.call(()),
             div { class: "flex items-center justify-between p-4 border-b border-border shrink-0",
                 DialogTitle { class: "text-lg font-bold", "Go to Surah or Ayah" }
                 button {

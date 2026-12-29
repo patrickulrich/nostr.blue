@@ -63,8 +63,8 @@ pub fn EncryptedMediaImage(props: EncryptedMediaImageProps) -> Element {
         media_placeholder_data_url(th_prop.as_deref(), bh_prop.as_deref(), 24, 24)
     }));
 
-    use_effect(use_reactive!(|(url_prop, mime_prop, enc_prop, sha_prop, ox_prop, retry_tick)| {
-        let _tick = retry_tick;
+    use_effect(use_reactive!(|(url_prop, mime_prop, enc_prop, sha_prop, ox_prop)| {
+        let _tick = *retry_tick.read();
         if let Some(hit) = get_cached_uri(&url_prop, &enc_prop) {
             resolved_uri.set(Some(hit.clone()));
             loading.set(false);
@@ -249,13 +249,14 @@ pub fn EncryptedMediaVideo(props: EncryptedMediaVideoProps) -> Element {
     let mut retry_tick = use_signal(|| 0u32);
     let stale = use_stale_guard();
 
-    use_effect(use_reactive!(|(url_prop, mime_prop, enc_prop, sha_prop, ox_prop, retry_tick)| {
-        let _tick = retry_tick;
+    let preview_props = (prev_url_prop, prev_enc_prop, prev_sha_prop, prev_ox_prop);
+    use_effect(use_reactive!(|(url_prop, mime_prop, enc_prop, sha_prop, ox_prop, preview_props)| {
+        let _tick = *retry_tick.read();
         let generation = stale.bump();
 
-        if let (Some(pu), Some(pe)) = (prev_url_prop.clone(), prev_enc_prop.clone()) {
-            let psha = prev_sha_prop.clone();
-            let pox = prev_ox_prop.clone();
+        if let (Some(pu), Some(pe)) = (preview_props.0.clone(), preview_props.1.clone()) {
+            let psha = preview_props.2.clone();
+            let pox = preview_props.3.clone();
             if get_cached_uri(&pu, &pe).is_none() {
                 spawn(async move {
                     if let Ok(uri) =

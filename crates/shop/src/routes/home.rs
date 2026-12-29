@@ -445,7 +445,7 @@ pub fn ShopHome(query: ShopBrowseQuery) -> Element {
     let q_for_sheet_reviewed = query.clone();
     let q_for_sheet_reset = query.clone();
 
-    let on_card_visible = EventHandler::new(move |(coord, pk): (String, String)| {
+    let on_card_visible = use_callback(move |(coord, pk): (String, String)| {
         let lc_coord = coord.to_ascii_lowercase();
         if !hydrated_review_coords.peek().contains(&lc_coord) {
             hydrated_review_coords.write().insert(lc_coord.clone());
@@ -463,7 +463,7 @@ pub fn ShopHome(query: ShopBrowseQuery) -> Element {
             ShopHeader {
                 active_tab: ShopHubTab::Discover,
                 wot_only: Some(active_source == ShopCatalogSource::Wot),
-                on_toggle_wot: Some(EventHandler::new(move |_| {
+                on_toggle_wot: move |_| {
                     let mut next = q_for_wot.clone();
                     next.source = if active_source == ShopCatalogSource::Wot {
                         Some(ShopCatalogSource::All)
@@ -471,9 +471,9 @@ pub fn ShopHome(query: ShopBrowseQuery) -> Element {
                         Some(ShopCatalogSource::Wot)
                     };
                     navigator.replace(crate::route_paths::shop_home_with_query(&(next).to_string()));
-                })),
+                },
                 around_me_label: geo_badge_label.clone(),
-                on_select_geohash: Some(EventHandler::new(move |val: Option<(String, String)>| {
+                on_select_geohash: move |val: Option<(String, String)>| {
                     let mut next = q_for_geo.clone();
                     match val {
                         Some((g, lbl)) => {
@@ -486,14 +486,14 @@ pub fn ShopHome(query: ShopBrowseQuery) -> Element {
                         }
                     }
                     navigator.replace(crate::route_paths::shop_home_with_query(&(next).to_string()));
-                })),
+                },
                 initial_search: query.q.clone().unwrap_or_default(),
-                on_search_change: Some(EventHandler::new(move |val: String| {
+                on_search_change: move |val: String| {
                     let mut next = q_for_search.clone();
                     let trimmed = val.trim().to_string();
                     next.q = (!trimmed.is_empty()).then_some(trimmed);
                     navigator.replace(crate::route_paths::shop_home_with_query(&(next).to_string()));
-                })),
+                },
             }
 
             div { class: "max-w-6xl mx-auto px-4 py-5 space-y-6",

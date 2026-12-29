@@ -822,20 +822,20 @@ pub fn WebBookmarks() -> Element {
                                     compact_list: is_compact,
                                     show_wot_cue: cur_scope == WebBookmarksScope::Global,
                                     show_report_banner: cur_scope == WebBookmarksScope::Global,
-                                    on_edit: Some(EventHandler::new(move |e: Event| {
+                                    on_edit: move |e: Event| {
                                         editing_event.set(Some(e));
-                                    })),
-                                    on_deleted: Some(EventHandler::new(move |deleted_id: String| {
+                                    },
+                                    on_deleted: move |deleted_id: String| {
                                         let mut next = items.peek().clone();
                                         next.retain(|x| x.id.to_hex() != deleted_id);
                                         items.set(next);
-                                    })),
-                                    on_changed: Some(EventHandler::new(move |_| {
+                                    },
+                                    on_changed: move |_| {
                                         let _ = refresh_trigger.bump();
-                                    })),
-                                    on_tag_click: Some(EventHandler::new(move |tag: String| {
+                                    },
+                                    on_tag_click: move |tag: String| {
                                         active_tag.set(Some(tag.to_lowercase()));
-                                    })),
+                                    },
                                 }
                             }
                         }

@@ -118,7 +118,7 @@ pub fn BadgeDetailModal(
             open,
             size: ModalSize::Md,
             class: "rounded-2xl overflow-hidden".to_string(),
-            on_close: Some(EventHandler::new(move |_| on_close.call(()))),
+            on_close: Some(on_close),
             div { class: "relative bg-gradient-to-br from-blue-500/15 via-card to-amber-500/12 p-8 flex items-center justify-center border-b border-border/60",
                 button {
                     r#type: "button",

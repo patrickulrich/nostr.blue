@@ -509,12 +509,14 @@ pub fn Groups() -> Element {
                     // Right desktop split-pane (xl: only)
                     div { class: "hidden xl:flex flex-1 min-w-0 min-h-0 flex-col bg-background",
                         if let Some((ref r_url, ref gid)) = active_split {
-                            GroupWorkspace {
-                                key: "split-{r_url}-{gid}",
-                                relay_url: r_url.clone(),
-                                group_id: gid.clone(),
-                                invite: None,
-                                embedded: true,
+                            for _ in std::iter::once(()) {
+                                GroupWorkspace {
+                                    key: "split-{r_url}-{gid}",
+                                    relay_url: r_url.clone(),
+                                    group_id: gid.clone(),
+                                    invite: None,
+                                    embedded: true,
+                                }
                             }
                         } else {
                             div { class: "flex-1 flex flex-col items-center justify-center text-center p-8 text-muted-foreground",

@@ -188,11 +188,11 @@ pub fn AddToPeopleListModal(props: AddToPeopleListModalProps) -> Element {
             open: modal_shown,
             size: ModalSize::Md,
             class: "bg-background p-6 mx-4 max-h-[90vh] overflow-y-auto scrollbar-styled".to_string(),
-            on_close: Some(EventHandler::new(move |_| {
+            on_close: move |_| {
                 if !*loading.read() {
-                props.on_close.call(());
+                    props.on_close.call(());
                 }
-            })),
+            },
             div { class: "flex justify-between items-center mb-4",
                 DialogTitle { class: "text-xl font-bold", "Add to List" }
                 button {

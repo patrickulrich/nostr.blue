@@ -30,15 +30,15 @@ pub fn WebBookmarkViewer(
             div { class: "p-4 max-w-2xl mx-auto pb-mobile-shell sm:pb-safe-player",
                 WebBookmarkCard {
                     event: ev,
-                    on_edit: Some(EventHandler::new(move |e: NostrEvent| {
+                    on_edit: move |e: NostrEvent| {
                         editing_event.set(Some(e));
-                    })),
-                    on_deleted: Some(EventHandler::new(move |_| {
+                    },
+                    on_deleted: move |_| {
                         nav.push(Route::WebBookmarks {});
-                    })),
-                    on_changed: Some(EventHandler::new(move |_| {
+                    },
+                    on_changed: move |_| {
                         bm.refresh.call(());
-                    })),
+                    },
                     show_wot_cue: true,
                     show_report_banner: true,
                 }

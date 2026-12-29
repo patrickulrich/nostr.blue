@@ -208,9 +208,7 @@ pub fn CommentThreadSection(props: CommentThreadSectionProps) -> Element {
                                     cached_muted_posts: props.cached_muted_posts.clone(),
                                     cached_blocked_users: props.cached_blocked_users.clone(),
                                     cached_muted_words: props.cached_muted_words.clone(),
-                                    on_reply: Some(EventHandler::new(move |reply_event: NostrEvent| {
-                                        thread.add.call(reply_event)
-                                    })),
+                                    on_reply: Some(thread.add),
                                 }
                             },
                             TrustGroupedSegment::CollapsedOutside(hidden_nodes) => {

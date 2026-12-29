@@ -62,8 +62,9 @@ pub fn CodePullViewer(note_id: String) -> Element {
     let mut pr_result = use_signal(|| None::<Result<PullRequest, String>>);
     let mut refresh_trigger = use_signal(|| 0u32);
     let pr_gen = use_stale_guard();
+    let trigger = *refresh_trigger.read();
     use_effect(use_reactive(
-        (&note_id, &refresh_trigger),
+        (&note_id, &trigger),
         move |(note_id, _trigger)| {
             let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
             if !client_initialized {
@@ -144,37 +145,7 @@ fn PRContent(
     let mut editing_labels = use_signal(|| false);
     let mut draft_labels = use_signal(|| pr.labels.clone());
     let mut label_error = use_signal(|| None::<String>);
-
-    let pr_id_for_labels = pr_id.clone();
-    let repo_naddr_for_labels = pr.repository_naddr.clone();
-    let mut save_labels_action = use_action(move |next_labels: Vec<String>| {
-        let id = pr_id_for_labels.clone();
-        let naddr = repo_naddr_for_labels.clone();
-        async move {
-            let target_eid = nostr::event::EventId::from_hex(&id)
-                .map_err(|e| dioxus::CapturedError::from_display(format!("Invalid PR ID: {e}")))?;
-            let repo_coord = crate::utils::nip34::decode_naddr(&naddr).ok();
-            let refs: Vec<&str> = next_labels.iter().map(String::as_str).collect();
-            publish_label_overlay(target_eid, repo_coord.as_ref(), &refs)
-                .await
-                .map_err(dioxus::CapturedError::from_display)?;
-            Ok::<Vec<String>, dioxus::CapturedError>(next_labels)
-        }
-    });
-    use_effect(move || {
-        if let Some(res) = save_labels_action.value() {
-            match res {
-                Ok(saved_sig) => {
-                    display_labels.set(saved_sig.read().clone());
-                    editing_labels.set(false);
-                    label_error.set(None);
-                }
-                Err(e) => {
-                    label_error.set(Some(format!("Failed to save labels: {e}")));
-                }
-            }
-        }
-    });
+    let mut is_saving_labels = use_signal(|| false);
 
     // Queue author profile fetch & read reactively
     let pr_pubkey_for_profile = pr.pubkey.clone();
@@ -702,19 +673,54 @@ fn PRContent(
                                     button {
                                         r#type: "button",
                                         class: "px-3 py-1.5 text-xs rounded-lg border border-border hover:bg-accent transition cursor-pointer",
-                                        disabled: save_labels_action.pending(),
+                                        disabled: *is_saving_labels.read(),
                                         onclick: move |_| editing_labels.set(false),
                                         "Cancel"
                                     }
                                     button {
                                         r#type: "button",
                                         class: "px-3 py-1.5 text-xs font-medium rounded-lg bg-primary text-primary-foreground hover:bg-primary/90 disabled:opacity-50 transition cursor-pointer",
-                                        disabled: save_labels_action.pending() || draft_labels.read().is_empty(),
-                                        onclick: move |_| {
-                                            label_error.set(None);
-                                            save_labels_action.call(draft_labels.peek().clone());
+                                        disabled: *is_saving_labels.read() || draft_labels.read().is_empty(),
+                                        onclick: {
+                                            let id = pr_id.clone();
+                                            let naddr = pr.repository_naddr.clone();
+                                            move |_| {
+                                                if *is_saving_labels.peek() {
+                                                    return;
+                                                }
+                                                let next_labels = draft_labels.peek().clone();
+                                                if next_labels.is_empty() {
+                                                    return;
+                                                }
+                                                is_saving_labels.set(true);
+                                                label_error.set(None);
+                                                let id = id.clone();
+                                                let naddr = naddr.clone();
+                                                spawn(async move {
+                                                    let res: Result<(), String> = async {
+                                                        let target_eid = nostr::event::EventId::from_hex(&id)
+                                                            .map_err(|e| format!("Invalid PR ID: {e}"))?;
+                                                        let repo_coord = crate::utils::nip34::decode_naddr(&naddr).ok();
+                                                        let refs: Vec<&str> = next_labels.iter().map(String::as_str).collect();
+                                                        publish_label_overlay(target_eid, repo_coord.as_ref(), &refs).await?;
+                                                        Ok(())
+                                                    }
+                                                    .await;
+                                                    match res {
+                                                        Ok(()) => {
+                                                            display_labels.set(next_labels);
+                                                            editing_labels.set(false);
+                                                            label_error.set(None);
+                                                        }
+                                                        Err(e) => {
+                                                            label_error.set(Some(format!("Failed to save labels: {e}")));
+                                                        }
+                                                    }
+                                                    is_saving_labels.set(false);
+                                                });
+                                            }
                                         },
-                                        if save_labels_action.pending() { "Saving..." } else { "Save Labels" }
+                                        if *is_saving_labels.read() { "Saving..." } else { "Save Labels" }
                                     }
                                 }
                             }
@@ -879,11 +885,11 @@ fn PRContent(
                 Modal {
                     open: open,
                     class: "bg-background rounded-xl p-6 max-w-md mx-4 shadow-lg".to_string(),
-                    on_close: Some(EventHandler::new(move |_| {
+                    on_close: move |_| {
                         if !*is_updating_status.peek() {
                             show_merge_confirm.set(false);
                         }
-                    })),
+                    },
                     DialogTitle { class: "text-lg font-semibold mb-2", "Merge Pull Request" }
                     p { class: "text-sm text-muted-foreground mb-4",
                         "This will mark the pull request as merged (Applied). This action publishes a status event to Nostr relays."

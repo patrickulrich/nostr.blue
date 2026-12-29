@@ -50,7 +50,6 @@ fn MintRow(
 
     rsx! {
         div {
-            key: "{mint_url}",
             class: "bg-card border border-border/70 rounded-2xl overflow-hidden shadow-xs",
             button {
                 r#type: "button",

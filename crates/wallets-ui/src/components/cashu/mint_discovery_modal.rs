@@ -68,11 +68,11 @@ pub fn CashuMintDiscoveryModal(
             open: open,
             size: ModalSize::Lg,
             class: "max-h-[80vh] flex flex-col".to_string(),
-            on_close: Some(EventHandler::new(move |_| {
+            on_close: move |_| {
                 if !*is_loading.read() && !*is_adding.read() {
                 on_close.call(());
                 }
-            })),
+            },
             div { class: "px-6 py-4 border-b border-border flex items-center justify-between shrink-0",
                 DialogTitle { class: "text-lg font-bold flex items-center gap-2",
                     CompassIcon { class: "w-5 h-5 text-violet-500".to_string() }

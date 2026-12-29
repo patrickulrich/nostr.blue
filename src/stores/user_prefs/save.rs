@@ -365,16 +365,42 @@ pub async fn publish_now<B: PrefsBlob>(blob: B) -> Result<(), String> {
 ///
 /// Drains until the queue is empty so a snapshot enqueued while an earlier
 /// one is publishing is not left behind with no debounce task owning it.
-/// Publish failures are logged, not propagated: a flush has no caller to
-/// report them to.
+/// Refuses to pop or publish while the slot's initial NIP-78 load has not
+/// settled, and re-snapshots fail-closed from live GlobalSignals before each
+/// publish so a pre-load queued snapshot can never clobber freshly loaded
+/// remote preferences. Publish failures are logged, not propagated: a flush
+/// has no caller to report them to.
 pub async fn flush_slot<B: PrefsBlob>() {
     let session_gen = crate::stores::auth_store::session_generation();
     let _drain = B::queue().lock_drain().await;
-    while let Some(blob) = pop_latest(B::queue()) {
+    let load_state = B::SLOT.load_state.peek().clone();
+    if !matches!(
+        load_state,
+        crate::stores::ui::sidebar_store::Nip78LoadState::Loaded
+            | crate::stores::ui::sidebar_store::Nip78LoadState::LoadedDefaults
+    ) {
+        log::debug!(
+            "flush ({}): skipping while initial NIP-78 load is unsettled ({:?})",
+            B::SLOT.name,
+            load_state
+        );
+        return;
+    }
+    while pop_latest(B::queue()).is_some() {
         if !crate::stores::auth_store::session_current(session_gen) {
             break;
         }
-        if let Err(e) = publish(&blob).await {
+        let fresh_blob = match B::try_snapshot() {
+            Ok(b) => b,
+            Err(e) => {
+                log::warn!(
+                    "flush ({}): fail-closed re-snapshot aborted: {e}",
+                    B::SLOT.name
+                );
+                break;
+            }
+        };
+        if let Err(e) = publish(&fresh_blob).await {
             log::warn!("flush ({}): publish failed: {e}", B::SLOT.name);
         }
     }

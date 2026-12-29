@@ -61,24 +61,8 @@ pub fn VideoCard(event: Event) -> Element {
     let toast = consume_toast();
     let parsed = parse_video_event(&event, PlaybackPreference::Adaptive);
     let visibility = crate::stores::social::content_policy::use_event_visibility(event.clone());
-
-    if parsed.playback_candidates.is_empty() {
-        return rsx! { div { class: "hidden" } };
-    }
-
-    let is_vertical = is_vertical_video(event.kind.as_u16());
-    let title = parsed.title.clone();
-    let description = parsed
-        .summary
-        .clone()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| parsed.description.clone());
     let author_pubkey = event.pubkey.to_hex();
-    let created_at = event.created_at;
     let event_id = event.id.to_hex();
-    let identity_key = video_identity_key(&event);
-    let watch_addr = video_route_id(&event, &[]);
-    let content_warning = nip36::get_content_warning(&event.tags);
 
     let mut is_playing_inline = use_signal(|| false);
     let mut is_zapped = use_signal(|| false);
@@ -86,9 +70,6 @@ pub fn VideoCard(event: Event) -> Element {
     let mut is_reposting = use_signal(|| false);
     let mut repost_count = use_signal(|| 0usize);
     let mut is_bookmarking = use_signal(|| false);
-    let is_bookmarked =
-        bookmarks::is_bookmarked(&identity_key) || bookmarks::is_bookmarked(&event_id);
-    let has_signer = *HAS_SIGNER.read();
     let mut reply_count = use_signal(|| 0usize);
     let mut zap_amount_sats = use_signal(|| 0u64);
     let author_metadata = use_author_metadata(author_pubkey.clone());
@@ -108,6 +89,26 @@ pub fn VideoCard(event: Event) -> Element {
             }
         }
     }));
+
+    if parsed.playback_candidates.is_empty() {
+        return rsx! { div { class: "hidden" } };
+    }
+
+    let is_vertical = is_vertical_video(event.kind.as_u16());
+    let title = parsed.title.clone();
+    let description = parsed
+        .summary
+        .clone()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| parsed.description.clone());
+    let created_at = event.created_at;
+    let identity_key = video_identity_key(&event);
+    let watch_addr = video_route_id(&event, &[]);
+    let content_warning = nip36::get_content_warning(&event.tags);
+
+    let is_bookmarked =
+        bookmarks::is_bookmarked(&identity_key) || bookmarks::is_bookmarked(&event_id);
+    let has_signer = *HAS_SIGNER.read();
 
     if crate::stores::social::content_policy::is_hidden(&visibility.read()) {
         return rsx! {};

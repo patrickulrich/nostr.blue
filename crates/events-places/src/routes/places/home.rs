@@ -164,10 +164,12 @@ pub fn PlacesHome() -> Element {
             } else if let Some(loc) = location()
                 && let Some(point) = Point::new(loc.lat, loc.lon)
             {
-                Directory {
-                    key: "{loc.lat}/{loc.lon}",
-                    start: point,
-                    city_hint: loc.city.clone(),
+                for _ in std::iter::once(()) {
+                    Directory {
+                        key: "{loc.lat}/{loc.lon}",
+                        start: point,
+                        city_hint: loc.city.clone(),
+                    }
                 }
             } else {
                 div { class: "m-auto text-center p-6 max-w-md space-y-4",

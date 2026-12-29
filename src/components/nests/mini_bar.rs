@@ -19,6 +19,9 @@ use dioxus::prelude::*;
 
 #[component]
 pub fn NestMiniBar() -> Element {
+    let current_route = use_route::<Route>();
+    let mut show_host_confirm = use_signal(|| false);
+
     let is_joined = *NEST_ROOM.resolve().is_joined().read();
     if !is_joined {
         return rsx! {};
@@ -29,7 +32,6 @@ pub fn NestMiniBar() -> Element {
     }
 
     // Hide while viewing the active Nest itself.
-    let current_route = use_route::<Route>();
     let viewing_this_nest = match &current_route {
         Route::AddressViewer { address } => {
             address.trim_start_matches("nostr:") == active_naddr.trim_start_matches("nostr:")
@@ -49,7 +51,6 @@ pub fn NestMiniBar() -> Element {
     let invite_pending = *NEST_ROOM.resolve().speaker_invite_pending().read();
     let participants = NEST_ROOM.resolve().participants().read().clone();
     let speaking_now = NEST_ROOM.resolve().speaking_now().read().clone();
-    let mut show_host_confirm = use_signal(|| false);
 
     let my_pk = auth_store::AUTH_STATE
         .read()

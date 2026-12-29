@@ -80,7 +80,22 @@ pub static AVAILABILITY_TEMPLATE_REGISTRY: GlobalEntityStore<String, Availabilit
 pub static AVAILABILITY_BLOCK_REGISTRY: GlobalEntityStore<String, AvailabilityBlock> =
     Global::new(|| EntityMap::new(256));
 
+static CALENDAR_RESET_HOOK_REGISTERED: std::sync::Once = std::sync::Once::new();
+
+/// Ensure `calendar_store`'s logout reset hook is registered whenever any
+/// calendar state is cached (including from `main.wasm` notifications before
+/// `events_places` split chunk mounts — `P1-14`).
+fn ensure_calendar_reset_hook_registered() {
+    CALENDAR_RESET_HOOK_REGISTERED.call_once(|| {
+        nostrblue_core::lifecycle::register_vertical_signal_reset_hook(|| {
+            clear_caches();
+            crate::stores::trip_companion_store::clear_trip_companion_state();
+        });
+    });
+}
+
 fn bump_data_version() {
+    ensure_calendar_reset_hook_registered();
     if dioxus::core::Runtime::try_current().is_some() {
         let next = CALENDAR_DATA_VERSION.peek().wrapping_add(1);
         *CALENDAR_DATA_VERSION.write() = next;
@@ -607,6 +622,7 @@ pub fn get_rsvp_count(event_coordinate: &str) -> usize {
 
 /// Cache signed-in user's own RSVP (newest-wins, O(1) reactive).
 pub fn cache_my_rsvp(rsvp: CalendarRsvp) {
+    ensure_calendar_reset_hook_registered();
     if dioxus::core::Runtime::try_current().is_none() {
         return;
     }

@@ -119,7 +119,7 @@ pub fn CashuEscrowPanel(props: CashuEscrowPanelProps) -> Element {
     let toast = consume_toast();
     use_mostro_back_dismiss(
         *confirm_release_sig_open.read(),
-        EventHandler::new(move |_| confirm_release_sig_open.set(false)),
+        use_callback(move |()| confirm_release_sig_open.set(false)),
     );
     {
         let oid = props.trade.order_id.clone();
@@ -678,12 +678,14 @@ pub fn CashuEscrowPanel(props: CashuEscrowPanelProps) -> Element {
 
             // Track D Locktime countdown badge (ticks live in isolated leaf component, keyed on deadline, `M15`)
             if is_seller && local_token.is_some() && props.trade.status != TradeStatus::Success {
-                LocktimeCountdownBadge {
-                    key: "{locktime_deadline}-{locktime_from_token}",
-                    locktime_deadline,
-                    locktime_days,
-                    from_token: locktime_from_token,
-                    on_unlocked: move |_| locktime_unlocked_live.set(true),
+                for _ in std::iter::once(()) {
+                    LocktimeCountdownBadge {
+                        key: "{locktime_deadline}-{locktime_from_token}",
+                        locktime_deadline,
+                        locktime_days,
+                        from_token: locktime_from_token,
+                        on_unlocked: move |_| locktime_unlocked_live.set(true),
+                    }
                 }
             }
 

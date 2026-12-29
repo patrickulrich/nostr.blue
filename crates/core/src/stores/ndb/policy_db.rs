@@ -782,8 +782,10 @@ impl<D: NostrDatabase> PolicyNdbDatabase<D> {
                         if let Some(coord) =
                             tag.content().and_then(|s| Coordinate::from_kpi_format(s).ok())
                         {
-                            // NIP-09: an author may only delete their own addressable coordinates.
-                            if coord.public_key == event.pubkey {
+                            // NIP-09: an author may only delete their own replaceable/addressable coordinates.
+                            if coord.public_key == event.pubkey
+                                && (coord.kind.is_replaceable() || coord.kind.is_addressable())
+                            {
                                 new_coords.push((
                                     coord.kind.as_u16(),
                                     coord.public_key,
@@ -821,16 +823,26 @@ impl<D: NostrDatabase> PolicyNdbDatabase<D> {
                 let mut trusted_coords = Vec::new();
                 let mut speculative_coords = Vec::new();
                 for (k, pk, d) in new_coords {
+                    let kind = Kind::from(k);
                     let verified_local = is_self_author || {
-                        let mut f = Filter::new().author(pk).kind(Kind::from(k)).limit(1);
+                        let mut f = Filter::new().author(pk).kind(kind);
                         if !d.is_empty() {
-                            f = f.identifier(d.as_str());
+                            f = f.identifier(d.as_str()).limit(1);
+                        } else if kind.is_replaceable() {
+                            f = f.limit(1);
+                        } else {
+                            // Empty-`d` addressable tag: never promote on an arbitrary
+                            // non-empty-`d` event of the same kind; inspect a bounded
+                            // page and require an exact coordinate match.
+                            f = f.limit(256);
                         }
-                        self.inner
-                            .query(f)
-                            .await
-                            .ok()
-                            .is_some_and(|evs| !evs.is_empty())
+                        self.inner.query(f).await.ok().is_some_and(|evs| {
+                            evs.iter().any(|ev| {
+                                ev.coordinate().is_some_and(|c| {
+                                    c.kind == kind && c.public_key == pk && c.identifier == d
+                                })
+                            })
+                        })
                     };
                     if verified_local {
                         trusted_coords.push((k, pk, d));

@@ -112,27 +112,29 @@ pub fn StoriesRail() -> Element {
         div {
             class: "overflow-x-auto flex items-start gap-2 scrollbar-hide",
             if can_post {
-                div { key: "{add_key}",
-                    button {
-                        r#type: "button",
-                        class: "flex flex-col items-center gap-1.5 px-1 shrink-0 group cursor-pointer",
-                        onclick: move |_| {
-                            navigator().push(crate::routes::Route::StoryNew {});
-                        },
-                        span {
-                            class: "relative rounded-full p-[5px]",
-                            StoryAvatar { pubkey: "{me_key}", size: 56 }
+                for _ in std::iter::once(()) {
+                    div { key: "{add_key}",
+                        button {
+                            r#type: "button",
+                            class: "flex flex-col items-center gap-1.5 px-1 shrink-0 group cursor-pointer",
+                            onclick: move |_| {
+                                navigator().push(crate::routes::Route::StoryNew {});
+                            },
                             span {
-                                class: "absolute right-0.5 bottom-0.5 w-5 h-5 rounded-full \
-                                        bg-primary text-primary-foreground flex items-center \
-                                        justify-center border-2 border-background shadow-xs \
-                                        group-hover:scale-105 transition-transform",
-                                PlusIcon { class: "w-3 h-3".to_string() }
+                                class: "relative rounded-full p-[5px]",
+                                StoryAvatar { pubkey: "{me_key}", size: 56 }
+                                span {
+                                    class: "absolute right-0.5 bottom-0.5 w-5 h-5 rounded-full \
+                                            bg-primary text-primary-foreground flex items-center \
+                                            justify-center border-2 border-background shadow-xs \
+                                            group-hover:scale-105 transition-transform",
+                                    PlusIcon { class: "w-3 h-3".to_string() }
+                                }
                             }
-                        }
-                        span {
-                            class: "text-[11px] leading-tight text-muted-foreground max-w-[66px] truncate",
-                            if has_own { "New story" } else { "Add story" }
+                            span {
+                                class: "text-[11px] leading-tight text-muted-foreground max-w-[66px] truncate",
+                                if has_own { "New story" } else { "Add story" }
+                            }
                         }
                     }
                 }

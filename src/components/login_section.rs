@@ -49,9 +49,7 @@ pub fn HelpModal(on_close: EventHandler<()>) -> Element {
             open: open,
             size: ModalSize::Xl,
             class: "max-h-[90vh] overflow-y-auto scrollbar-styled".to_string(),
-            on_close: Some(EventHandler::new(move |_| {
-                on_close.call(());
-            })),
+            on_close: Some(on_close),
             div { class: "sticky top-0 bg-card border-b border-border px-6 py-4 flex items-center justify-between",
                 DialogTitle { class: "text-xl font-bold text-foreground",
                     "About Nostr Sign-In Methods"

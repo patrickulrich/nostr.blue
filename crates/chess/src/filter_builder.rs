@@ -49,7 +49,6 @@ pub fn game_moves_subscription_filter_since(game_id: &EventId, since: Timestamp)
     Filter::new()
         .kind(Kind::Custom(KIND_JESTER))
         .custom_tag(SingleLetterTag::from_char('e').unwrap(), game_id.to_hex())
-        .limit(0)
         .since(since)
 }
 

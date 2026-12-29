@@ -864,9 +864,9 @@ pub fn NipDetail(nip_id: String) -> Element {
                                     .map(|d| Coordinate::new(ev.kind, ev.pubkey).identifier(d)),
                                 root: ev,
                                 pending_reply: Some(pending_comment_reply),
-                                on_count_change: Some(EventHandler::new(move |c| {
+                                on_count_change: move |c: usize| {
                                     comment_count_sig.set(c);
-                                })),
+                                },
                                 cached_muted_posts: cached_muted_posts.read().clone(),
                                 cached_blocked_users: cached_blocked_users.read().clone(),
                                 cached_muted_words: cached_muted_words.read().clone(),

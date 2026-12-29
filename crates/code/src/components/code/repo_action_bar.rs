@@ -490,11 +490,11 @@ pub fn RepoActionBar(repo: Repository, naddr: String) -> Element {
                     open: open,
                     size: ModalSize::Md,
                     class: "bg-background p-6 shadow-lg max-h-[90vh] overflow-y-auto scrollbar-styled".to_string(),
-                    on_close: Some(EventHandler::new(move |_| {
+                    on_close: move |_| {
                         if !*fork_loading.peek() {
                             show_fork_modal.set(false);
                         }
-                    })),
+                    },
                     div { class: "flex justify-between items-center mb-6",
                         DialogTitle { class: "text-xl font-bold", "Fork Repository" }
                         button {

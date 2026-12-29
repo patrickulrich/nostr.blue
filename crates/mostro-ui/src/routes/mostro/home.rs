@@ -191,11 +191,11 @@ pub fn MostroHome() -> Element {
     // Register overlays with Android/mobile back navigation.
     use_mostro_back_dismiss(
         *show_filters.read(),
-        EventHandler::new(move |_| show_filters.set(false)),
+        use_callback(move |()| show_filters.set(false)),
     );
     use_mostro_back_dismiss(
         *show_discover_modal.read(),
-        EventHandler::new(move |_| show_discover_modal.set(false)),
+        use_callback(move |()| show_discover_modal.set(false)),
     );
 
     let node_cfg = MOSTRO_NODE_CONFIG.read().clone();
@@ -1632,7 +1632,7 @@ fn OrderBookRow(order: P2POrder, virtual_index: usize, show_network_meta: bool) 
     let mut report_open = use_signal(|| false);
     use_mostro_back_dismiss(
         *report_open.read(),
-        EventHandler::new(move |_| report_open.set(false)),
+        use_callback(move |()| report_open.set(false)),
     );
     let is_xsl = nostrblue_mostro::scruple::is_scruple_currency(&order.currency);
     let is_taker_buying = order.order_type == OrderType::Sell;

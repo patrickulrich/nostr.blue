@@ -253,9 +253,9 @@ pub fn FollowersModal(props: FollowersModalProps) -> Element {
             size: ModalSize::Lg,
             label: "Following and followers".to_string(),
             class: "max-h-[85vh] flex flex-col".to_string(),
-            on_close: Some(EventHandler::new(move |_| {
+            on_close: move |_| {
                 open.set(false);
-            })),
+            },
             // Header with tabs
             div { class: "flex items-center justify-between border-b border-border px-4 pt-4",
                 div { class: "flex gap-1",

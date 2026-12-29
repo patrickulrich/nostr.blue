@@ -269,9 +269,9 @@ fn PaymentModalInner(prompt: PaymentPrompt) -> Element {
             open: modal_shown,
             size: ModalSize::Md,
             class: "rounded-2xl p-5 space-y-4".to_string(),
-            on_close: Some(EventHandler::new(move |_| {
+            on_close: move |_| {
                 close();
-            })),
+            },
             div { class: "flex items-start justify-between gap-2",
                 div { class: "flex items-center gap-2.5",
                     div { class: "w-9 h-9 rounded-xl bg-amber-500/12 border border-amber-500/25 flex items-center justify-center text-amber-600 dark:text-amber-400 shrink-0",

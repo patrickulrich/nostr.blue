@@ -549,9 +549,9 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>, #[props(default)] ini
             open: open,
             size: ModalSize::Md,
             class: "max-h-[90vh] overflow-y-auto scrollbar-styled".to_string(),
-            on_close: Some(EventHandler::new(move |_| {
+            on_close: move |_| {
                 on_close.call(());
-            })),
+            },
             div { class: "px-6 py-4 border-b border-border flex items-center justify-between",
                 DialogTitle { class: "text-lg font-bold flex items-center gap-2",
                     crate::components::icons::ZapIcon { class: "w-5 h-5 text-amber-500".to_string() }

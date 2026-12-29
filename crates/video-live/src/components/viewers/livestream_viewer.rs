@@ -113,7 +113,9 @@ fn aggregate_top_zappers(
 pub fn LiveStreamViewer(note_id: String) -> Element {
     let navigator = navigator();
     let toast = consume_toast();
-    let parsed_naddr = use_memo(move || crate::utils::nips::nip19::parse_naddr(&note_id).ok());
+    let parsed_naddr = use_memo(use_reactive(&note_id, |id| {
+        crate::utils::nips::nip19::parse_naddr(&id).ok()
+    }));
     let coord_key_memo = use_memo(move || {
         let p = parsed_naddr.read();
         let parsed = p.as_ref()?;
@@ -159,14 +161,15 @@ pub fn LiveStreamViewer(note_id: String) -> Element {
 
     let mut last_loaded_coord = use_signal(|| None::<String>);
 
+    let parsed_naddr_val = parsed_naddr.read().clone();
+
     // Initial readiness-gated coordinate fetch (includes Phase 1.5 Livelier lookup)
     use_effect(use_reactive(
-        (&client_ready, &relays_ready, &parsed_naddr),
-        move |(c_ready, r_ready, _)| {
+        (&client_ready, &relays_ready, &parsed_naddr_val),
+        move |(c_ready, r_ready, parsed)| {
             if !c_ready || !r_ready {
                 return;
             }
-            let parsed = (*parsed_naddr.read()).clone();
             let Some(parsed) = parsed else {
                 error.set(Some("Invalid livestream address".to_string()));
                 loading.set(false);
@@ -185,6 +188,7 @@ pub fn LiveStreamViewer(note_id: String) -> Element {
             let switched_stream = last_loaded_coord.peek().as_deref() != Some(coord_str.as_str());
             if switched_stream {
                 last_loaded_coord.set(Some(coord_str.clone()));
+                fetched_event.set(None);
                 zap_contributions.write().clear();
                 latest_raid.set(None);
                 stream_clips.write().clear();
@@ -565,12 +569,15 @@ pub fn LiveStreamViewer(note_id: String) -> Element {
     };
 
     // Pin chat message callback (Host only)
-    let pin_handler: Option<EventHandler<String>> = if is_owner_or_host
-        && let Some(ref cur_ev) = active_event
-    {
-        let ev_clone = cur_ev.clone();
-        Some(EventHandler::new(move |msg_id: String| {
-            let ev_base = ev_clone.clone();
+    let active_event_ref =
+        use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(None::<Event>)));
+    *active_event_ref.borrow_mut() = active_event.clone();
+    let on_pin_cb = {
+        let ev_ref = active_event_ref.clone();
+        use_callback(move |msg_id: String| {
+            let Some(ev_base) = ev_ref.borrow().clone() else {
+                return;
+            };
             spawn(async move {
                 match republish_stream_with_pinned(&ev_base, Some(&msg_id)).await {
                     Ok(updated) => {
@@ -583,10 +590,11 @@ pub fn LiveStreamViewer(note_id: String) -> Element {
                     }
                 }
             });
-        }))
-    } else {
-        None
+        })
     };
+    let pin_handler: Option<EventHandler<String>> =
+        (is_owner_or_host && active_event.is_some()).then_some(on_pin_cb);
+    let on_quick_zap_cb = use_callback(move |_: ()| show_zap_modal.set(true));
 
     let top_zappers = aggregate_top_zappers(&zap_contributions.read(), 10);
     let total_stream_zaps: u64 = zap_contributions.read().values().map(|c| c.sats).sum();
@@ -1215,11 +1223,10 @@ pub fn LiveStreamViewer(note_id: String) -> Element {
                                             stream_relays: meta.relays.clone(),
                                             stream_meta: Some(meta.clone()),
                                             stream_event: Some(event.clone()),
-                                            on_quick_zap: (has_signer() && can_receive_zaps).then(|| {
-                                                EventHandler::new(move |_| show_zap_modal.set(true))
-                                            }),
+                                            on_quick_zap: (has_signer() && can_receive_zaps)
+                                                .then_some(on_quick_zap_cb),
                                             on_pin_message: pin_handler,
-                                            on_raid_detected: Some(EventHandler::new(move |ev: Event| {
+                                            on_raid_detected: move |ev: Event| {
                                                 let newer = latest_raid
                                                     .peek()
                                                     .as_ref()
@@ -1227,22 +1234,20 @@ pub fn LiveStreamViewer(note_id: String) -> Element {
                                                 if newer {
                                                     latest_raid.set(Some(ev));
                                                 }
-                                            })),
-                                            on_clip_detected: Some(EventHandler::new(move |ev: Event| {
+                                            },
+                                            on_clip_detected: move |ev: Event| {
                                                 let mut clips = stream_clips.write();
                                                 if !clips.iter().any(|c| c.id == ev.id) {
                                                     clips.insert(0, ev);
                                                     clips.truncate(24);
                                                 }
-                                            })),
-                                            on_verified_zap: Some(EventHandler::new(
-                                                move |contrib: LiveZapContribution| {
-                                                    zap_contributions
-                                                        .write()
-                                                        .entry(contrib.receipt_id.clone())
-                                                        .or_insert(contrib);
-                                                },
-                                            )),
+                                            },
+                                            on_verified_zap: move |contrib: LiveZapContribution| {
+                                                zap_contributions
+                                                    .write()
+                                                    .entry(contrib.receipt_id.clone())
+                                                    .or_insert(contrib);
+                                            },
                                         }
                                     }
                                 }
@@ -1483,11 +1488,11 @@ fn HostStreamManageModal(
         Modal {
             open,
             size: ModalSize::Md,
-            on_close: Some(EventHandler::new(move |_| {
+            on_close: move |_| {
                 if !*saving.peek() {
                     on_close.call(());
                 }
-            })),
+            },
             div { class: "space-y-4",
                 DialogTitle { "Manage Live Stream" }
                 if let Some(ref err) = *err_msg.read() {
@@ -1641,11 +1646,11 @@ fn HostRaidModal(
         Modal {
             open,
             size: ModalSize::Sm,
-            on_close: Some(EventHandler::new(move |_| {
+            on_close: move |_| {
                 if !*sending.peek() {
                     on_close.call(());
                 }
-            })),
+            },
             div { class: "space-y-4",
                 DialogTitle {
                     span { class: "inline-flex items-center gap-2",

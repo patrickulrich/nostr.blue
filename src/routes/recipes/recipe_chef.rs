@@ -40,7 +40,9 @@ pub fn RecipeChef(npub: String) -> Element {
     let mut oldest_timestamp = use_signal(|| None::<u64>);
     let mut pagination_loading = use_signal(|| false);
 
-    let pubkey_hex = use_memo(move || {
+    let fetch_guard = crate::hooks::use_stale_guard();
+
+    let pubkey_hex = use_memo(use_reactive(&npub, |npub| {
         if npub.starts_with("npub")
             && let Ok(key) = PublicKey::from_bech32(&npub)
         {
@@ -50,23 +52,30 @@ pub fn RecipeChef(npub: String) -> Element {
             return Some(npub.clone());
         }
         None
-    });
+    }));
 
     let chef_metadata = use_author_metadata(pubkey_hex.read().clone().unwrap_or_default());
 
     use_effect(move || {
         let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
-        if !client_initialized {
+        let has_signer = *nostr_client::HAS_SIGNER.read();
+        let relays_applied = *crate::stores::relay::USER_RELAYS_APPLIED.read();
+        let pubkey_opt = pubkey_hex.read().clone();
+        if !client_initialized || (has_signer && !relays_applied) {
             return;
         }
-        let Some(pubkey_str) = pubkey_hex.read().clone() else {
+        let Some(pubkey_str) = pubkey_opt else {
             error.set(Some("Invalid public key".to_string()));
             loading.set(false);
             return;
         };
+        let stamp = fetch_guard.bump();
         loading.set(true);
         error.set(None);
         showcase.set(None);
+        recipes.set(Vec::new());
+        oldest_timestamp.set(None);
+        has_more.set(true);
 
         let pk_for_showcase = pubkey_str.clone();
         spawn(async move {
@@ -78,6 +87,7 @@ pub fn RecipeChef(npub: String) -> Element {
                     .limit(2);
                 if let Ok(events) =
                     nostr_client::fetch_events_db_merge(filter, Duration::from_secs(4)).await
+                    && !fetch_guard.is_stale(stamp)
                     && let Some(newest) = events
                         .iter()
                         .max_by_key(|e| (e.created_at, std::cmp::Reverse(e.id)))
@@ -91,6 +101,9 @@ pub fn RecipeChef(npub: String) -> Element {
         spawn(async move {
             match recipe_store::fetch_recipes_by_author(&pubkey_str, 50, None).await {
                 Ok(recipe_list) => {
+                    if fetch_guard.is_stale(stamp) {
+                        return;
+                    }
                     if let Some(last) = recipe_list.last() {
                         oldest_timestamp.set(Some(last.event.created_at.as_secs()));
                     }
@@ -99,6 +112,9 @@ pub fn RecipeChef(npub: String) -> Element {
                     loading.set(false);
                 }
                 Err(e) => {
+                    if fetch_guard.is_stale(stamp) {
+                        return;
+                    }
                     error.set(Some(e));
                     loading.set(false);
                 }

@@ -164,7 +164,7 @@ pub fn AddressViewer(address: String) -> Element {
         },
     ));
 
-    use_effect(move || {
+    use_effect(use_reactive(&is_sync_profile, move |is_sync_profile| {
         use crate::stores::ui::back_navigation::{
             ADDRESS_CUSTOM_HEADER_ACTIVE, ADDRESS_FULL_VIEWPORT_MODE, ADDRESS_WIDE_MODE,
         };
@@ -214,16 +214,18 @@ pub fn AddressViewer(address: String) -> Element {
             AddressState::Place { .. } => true,
             _ => false,
         };
-    });
+    }));
 
     // Zero-flash synchronous path for `npub1…` / `nprofile1…`: mount ProfileViewer
     // immediately keyed by canonical `pubkey_hex` with supplementary `relay_hints`.
     if let Some((pubkey_hex, relay_hints)) = sync_profile {
         return rsx! {
-            ProfileViewer {
-                key: "{pubkey_hex}",
-                pubkey: pubkey_hex,
-                relay_hints,
+            for (pubkey_hex, relay_hints) in std::iter::once((pubkey_hex, relay_hints)) {
+                ProfileViewer {
+                    key: "{pubkey_hex}",
+                    pubkey: pubkey_hex,
+                    relay_hints,
+                }
             }
         };
     }
@@ -301,175 +303,281 @@ pub fn AddressViewer(address: String) -> Element {
             navigator().replace(*route);
             rsx! { div { class: "min-h-screen" } }
         }
-        AddressState::Profile { pubkey_hex, relay_hints } => {
-            rsx! { ProfileViewer { key: "{pubkey_hex}", pubkey: pubkey_hex, relay_hints } }
-        }
-        AddressState::Photo { photo_id } => {
-            rsx! { PhotoViewer { key: "{address}", photo_id } }
-        }
-        AddressState::Video { video_id } => {
-            rsx! { crate::routes::video_live_split::VideoViewerLazy { key: "{address}", video_id } }
-        }
-        AddressState::VideoList { naddr } => {
-            rsx! { crate::routes::video_live_split::VideoListViewerLazy { key: "{address}", naddr } }
-        }
-        AddressState::VoiceMessage { voice_id } => {
-            rsx! { crate::routes::extras_split::VoiceViewerLazy { key: "{address}", voice_id } }
-        }
-        AddressState::Note { note_id, from_voice, event } => {
-            rsx! { NoteViewer { key: "{address}", note_id, from_voice, prefetched_event: event.map(|e| *e) } }
-        }
-        AddressState::Poll { noteid } => {
-            rsx! { crate::routes::extras_split::PollViewerLazy { key: "{address}", noteid } }
-        }
-        AddressState::Workout { note_id } => {
-            rsx! { crate::routes::extras_split::WorkoutViewerLazy { key: "{address}", note_id } }
-        }
-        AddressState::Highlight { note_id, event } => {
-            rsx! { crate::routes::extras_split::HighlightViewerLazy { key: "{address}", note_id, prefetched_event: event } }
-        }
-        AddressState::ExerciseTemplate { naddr } => {
-            rsx! { crate::routes::extras_split::ExerciseTemplateViewerLazy { key: "{address}", naddr } }
-        }
-        AddressState::LiveStream { note_id } => {
-            rsx! { crate::routes::video_live_split::LiveStreamViewerLazy { key: "{address}", note_id } }
-        }
+        AddressState::Profile { pubkey_hex, relay_hints } => rsx! {
+            for (pubkey_hex, relay_hints) in std::iter::once((pubkey_hex, relay_hints)) {
+                ProfileViewer { key: "{pubkey_hex}", pubkey: pubkey_hex, relay_hints }
+            }
+        },
+        AddressState::Photo { photo_id } => rsx! {
+            for photo_id in std::iter::once(photo_id) {
+                PhotoViewer { key: "{address}", photo_id }
+            }
+        },
+        AddressState::Video { video_id } => rsx! {
+            for video_id in std::iter::once(video_id) {
+                crate::routes::video_live_split::VideoViewerLazy { key: "{address}", video_id }
+            }
+        },
+        AddressState::VideoList { naddr } => rsx! {
+            for naddr in std::iter::once(naddr) {
+                crate::routes::video_live_split::VideoListViewerLazy { key: "{address}", naddr }
+            }
+        },
+        AddressState::VoiceMessage { voice_id } => rsx! {
+            for voice_id in std::iter::once(voice_id) {
+                crate::routes::extras_split::VoiceViewerLazy { key: "{address}", voice_id }
+            }
+        },
+        AddressState::Note { note_id, from_voice, event } => rsx! {
+            for (note_id, from_voice, event) in std::iter::once((note_id, from_voice, event)) {
+                NoteViewer { key: "{address}", note_id, from_voice, prefetched_event: event.map(|e| *e) }
+            }
+        },
+        AddressState::Poll { noteid } => rsx! {
+            for noteid in std::iter::once(noteid) {
+                crate::routes::extras_split::PollViewerLazy { key: "{address}", noteid }
+            }
+        },
+        AddressState::Workout { note_id } => rsx! {
+            for note_id in std::iter::once(note_id) {
+                crate::routes::extras_split::WorkoutViewerLazy { key: "{address}", note_id }
+            }
+        },
+        AddressState::Highlight { note_id, event } => rsx! {
+            for (note_id, event) in std::iter::once((note_id, event)) {
+                crate::routes::extras_split::HighlightViewerLazy { key: "{address}", note_id, prefetched_event: event }
+            }
+        },
+        AddressState::ExerciseTemplate { naddr } => rsx! {
+            for naddr in std::iter::once(naddr) {
+                crate::routes::extras_split::ExerciseTemplateViewerLazy { key: "{address}", naddr }
+            }
+        },
+        AddressState::LiveStream { note_id } => rsx! {
+            for note_id in std::iter::once(note_id) {
+                crate::routes::video_live_split::LiveStreamViewerLazy { key: "{address}", note_id }
+            }
+        },
         #[cfg(feature = "code_hosting")]
-        AddressState::CodeIssue { note_id } => {
-            rsx! { crate::routes::code_split::CodeIssueViewerLazy { key: "{address}", note_id } }
-        }
+        AddressState::CodeIssue { note_id } => rsx! {
+            for note_id in std::iter::once(note_id) {
+                crate::routes::code_split::CodeIssueViewerLazy { key: "{address}", note_id }
+            }
+        },
         #[cfg(feature = "code_hosting")]
-        AddressState::CodePull { note_id } => {
-            rsx! { crate::routes::code_split::CodePullViewerLazy { key: "{address}", note_id } }
-        }
+        AddressState::CodePull { note_id } => rsx! {
+            for note_id in std::iter::once(note_id) {
+                crate::routes::code_split::CodePullViewerLazy { key: "{address}", note_id }
+            }
+        },
         #[cfg(feature = "chess")]
-        AddressState::ChessPgn { note_id } => {
-            rsx! { crate::routes::extras_split::ChessPgnViewerLazy { key: "{address}", note_id } }
-        }
+        AddressState::ChessPgn { note_id } => rsx! {
+            for note_id in std::iter::once(note_id) {
+                crate::routes::extras_split::ChessPgnViewerLazy { key: "{address}", note_id }
+            }
+        },
         #[cfg(feature = "code_hosting")]
-        AddressState::CodeDiscussion { note_id, event } => {
-            rsx! { crate::routes::code_split::CodeDiscussionViewerLazy { key: "{address}", note_id, prefetched_event: event } }
-        }
+        AddressState::CodeDiscussion { note_id, event } => rsx! {
+            for (note_id, event) in std::iter::once((note_id, event)) {
+                crate::routes::code_split::CodeDiscussionViewerLazy { key: "{address}", note_id, prefetched_event: event }
+            }
+        },
         #[cfg(feature = "code_hosting")]
-        AddressState::CodeSnippet { note_id } => {
-            rsx! { crate::routes::code_split::CodeSnippetViewerLazy { key: "{address}", note_id } }
-        }
-        AddressState::Article { naddr } => {
-            rsx! { crate::routes::knowledge_base_split::ArticleViewerLazy { key: "{address}", naddr } }
-        }
-        AddressState::LongForm { naddr } => {
-            rsx! { LongFormResolver { key: "{address}", naddr } }
-        }
+        AddressState::CodeSnippet { note_id } => rsx! {
+            for note_id in std::iter::once(note_id) {
+                crate::routes::code_split::CodeSnippetViewerLazy { key: "{address}", note_id }
+            }
+        },
+        AddressState::Article { naddr } => rsx! {
+            for naddr in std::iter::once(naddr) {
+                crate::routes::knowledge_base_split::ArticleViewerLazy { key: "{address}", naddr }
+            }
+        },
+        AddressState::LongForm { naddr } => rsx! {
+            for naddr in std::iter::once(naddr) {
+                LongFormResolver { key: "{address}", naddr }
+            }
+        },
         #[cfg(feature = "code_hosting")]
-        AddressState::CodeRepo { naddr } => {
-            rsx! { crate::routes::code_split::CodeRepoViewerLazy { key: "{address}", naddr } }
-        }
-        AddressState::Badge { naddr } => {
-            rsx! { crate::routes::extras_split::BadgeViewerLazy { key: "{address}", naddr } }
-        }
-        AddressState::EmojiPack { naddr } => {
-            rsx! { crate::routes::extras_split::EmojiPackViewerLazy { key: "{address}", naddr } }
-        }
-        AddressState::Pack { naddr } => {
-            rsx! { crate::routes::extras_split::PackViewerLazy { key: "{address}", naddr } }
-        }
-        AddressState::Pinboard { naddr } => {
-            rsx! { crate::routes::extras_split::PinboardViewerLazy { key: "{address}", naddr } }
-        }
-        AddressState::WebBookmark { naddr } => {
-            rsx! { crate::routes::extras_split::WebBookmarkViewerLazy { key: "{address}", naddr } }
-        }
-        AddressState::Publication { naddr } => {
-            rsx! { crate::routes::knowledge_base_split::PublicationViewerLazy { key: "{address}", naddr } }
-        }
-        AddressState::PublicationSection { naddr } => {
-            rsx! { crate::routes::knowledge_base_split::PublicationSectionViewerLazy { key: "{address}", naddr } }
-        }
-        AddressState::Directory { naddr } => {
-            rsx! { crate::routes::knowledge_base_split::DirectoryViewerLazy { key: "{address}", naddr } }
-        }
-        AddressState::CalendarEvent { naddr, from } => {
-            rsx! { crate::routes::events_places_split::CalendarEventViewerLazy { key: "{address}", naddr, from } }
-        }
-        AddressState::CalendarCollection { naddr } => {
-            rsx! { crate::routes::events_places_split::CalendarCollectionViewerLazy { key: "{address}", naddr } }
-        }
-        AddressState::AvailabilityTemplate { naddr } => {
-            rsx! { crate::routes::events_places_split::AvailabilityViewerLazy { key: "{address}", naddr } }
-        }
+        AddressState::CodeRepo { naddr } => rsx! {
+            for naddr in std::iter::once(naddr) {
+                crate::routes::code_split::CodeRepoViewerLazy { key: "{address}", naddr }
+            }
+        },
+        AddressState::Badge { naddr } => rsx! {
+            for naddr in std::iter::once(naddr) {
+                crate::routes::extras_split::BadgeViewerLazy { key: "{address}", naddr }
+            }
+        },
+        AddressState::EmojiPack { naddr } => rsx! {
+            for naddr in std::iter::once(naddr) {
+                crate::routes::extras_split::EmojiPackViewerLazy { key: "{address}", naddr }
+            }
+        },
+        AddressState::Pack { naddr } => rsx! {
+            for naddr in std::iter::once(naddr) {
+                crate::routes::extras_split::PackViewerLazy { key: "{address}", naddr }
+            }
+        },
+        AddressState::Pinboard { naddr } => rsx! {
+            for naddr in std::iter::once(naddr) {
+                crate::routes::extras_split::PinboardViewerLazy { key: "{address}", naddr }
+            }
+        },
+        AddressState::WebBookmark { naddr } => rsx! {
+            for naddr in std::iter::once(naddr) {
+                crate::routes::extras_split::WebBookmarkViewerLazy { key: "{address}", naddr }
+            }
+        },
+        AddressState::Publication { naddr } => rsx! {
+            for naddr in std::iter::once(naddr) {
+                crate::routes::knowledge_base_split::PublicationViewerLazy { key: "{address}", naddr }
+            }
+        },
+        AddressState::PublicationSection { naddr } => rsx! {
+            for naddr in std::iter::once(naddr) {
+                crate::routes::knowledge_base_split::PublicationSectionViewerLazy { key: "{address}", naddr }
+            }
+        },
+        AddressState::Directory { naddr } => rsx! {
+            for naddr in std::iter::once(naddr) {
+                crate::routes::knowledge_base_split::DirectoryViewerLazy { key: "{address}", naddr }
+            }
+        },
+        AddressState::CalendarEvent { naddr, from } => rsx! {
+            for (naddr, from) in std::iter::once((naddr, from)) {
+                crate::routes::events_places_split::CalendarEventViewerLazy { key: "{address}", naddr, from }
+            }
+        },
+        AddressState::CalendarCollection { naddr } => rsx! {
+            for naddr in std::iter::once(naddr) {
+                crate::routes::events_places_split::CalendarCollectionViewerLazy { key: "{address}", naddr }
+            }
+        },
+        AddressState::AvailabilityTemplate { naddr } => rsx! {
+            for naddr in std::iter::once(naddr) {
+                crate::routes::events_places_split::AvailabilityViewerLazy { key: "{address}", naddr }
+            }
+        },
         #[cfg(feature = "marketplace")]
-        AddressState::ShopProduct { naddr } => {
-            rsx! { crate::routes::shop_split::ShopProductViewerLazy { key: "{address}", naddr } }
-        }
+        AddressState::ShopProduct { naddr } => rsx! {
+            for naddr in std::iter::once(naddr) {
+                crate::routes::shop_split::ShopProductViewerLazy { key: "{address}", naddr }
+            }
+        },
         #[cfg(feature = "marketplace")]
-        AddressState::ShopCollection { naddr } => {
-            rsx! { crate::routes::shop_split::ShopCollectionViewerLazy { key: "{address}", naddr } }
-        }
+        AddressState::ShopCollection { naddr } => rsx! {
+            for naddr in std::iter::once(naddr) {
+                crate::routes::shop_split::ShopCollectionViewerLazy { key: "{address}", naddr }
+            }
+        },
         #[cfg(feature = "marketplace")]
-        AddressState::ShopEventMarket { naddr } => {
-            rsx! { crate::routes::shop_split::ShopEventDetail { key: "{address}", naddr } }
-        }
+        AddressState::ShopEventMarket { naddr } => rsx! {
+            for naddr in std::iter::once(naddr) {
+                crate::routes::shop_split::ShopEventDetail { key: "{address}", naddr }
+            }
+        },
         #[cfg(feature = "marketplace")]
         AddressState::Nip15Legacy { naddr, kind } => {
             if kind == nostrblue_protocol::nip15::KIND_STALL {
-                rsx! { crate::routes::shop_split::ShopLegacyStall { key: "{address}", naddr } }
+                rsx! {
+                    for naddr in std::iter::once(naddr) {
+                        crate::routes::shop_split::ShopLegacyStall { key: "{address}", naddr }
+                    }
+                }
             } else {
-                rsx! { crate::routes::shop_split::Nip15AddressViewerLazy { key: "{address}", naddr, kind } }
+                rsx! {
+                    for naddr in std::iter::once(naddr) {
+                        crate::routes::shop_split::Nip15AddressViewerLazy { key: "{address}", naddr, kind }
+                    }
+                }
             }
         }
         #[cfg(feature = "nests")]
-        AddressState::Nest { naddr } => {
-            rsx! { crate::routes::extras_split::NestViewerLazy { key: "{address}", naddr } }
-        }
-        AddressState::Community { naddr } => {
-            rsx! { crate::routes::social_spaces_split::CommunityViewerLazy { key: "{address}", naddr } }
-        }
+        AddressState::Nest { naddr } => rsx! {
+            for naddr in std::iter::once(naddr) {
+                crate::routes::extras_split::NestViewerLazy { key: "{address}", naddr }
+            }
+        },
+        AddressState::Community { naddr } => rsx! {
+            for naddr in std::iter::once(naddr) {
+                crate::routes::social_spaces_split::CommunityViewerLazy { key: "{address}", naddr }
+            }
+        },
         #[cfg(feature = "podcasts")]
-        AddressState::PodcastNostr { naddr } => {
-            rsx! { crate::routes::audio_split::PodcastNostrViewerLazy { key: "{address}", naddr } }
-        }
+        AddressState::PodcastNostr { naddr } => rsx! {
+            for naddr in std::iter::once(naddr) {
+                crate::routes::audio_split::PodcastNostrViewerLazy { key: "{address}", naddr }
+            }
+        },
         #[cfg(feature = "podcasts")]
-        AddressState::PodcastEpisode { naddr } => {
-            rsx! { crate::routes::audio_split::PodcastEpisodeViewerLazy { key: "{address}", naddr } }
-        }
-        AddressState::Playlist { naddr } => {
-            rsx! { crate::routes::audio_split::PlaylistViewerLazy { key: "{address}", naddr } }
-        }
-        AddressState::BookmarkSet { naddr } => {
-            rsx! { BookmarkSetViewer { key: "{address}", naddr } }
-        }
-        AddressState::Citation { naddr } => {
-            rsx! { crate::routes::knowledge_base_split::CitationViewerLazy { key: "{address}", naddr } }
-        }
+        AddressState::PodcastEpisode { naddr } => rsx! {
+            for naddr in std::iter::once(naddr) {
+                crate::routes::audio_split::PodcastEpisodeViewerLazy { key: "{address}", naddr }
+            }
+        },
+        AddressState::Playlist { naddr } => rsx! {
+            for naddr in std::iter::once(naddr) {
+                crate::routes::audio_split::PlaylistViewerLazy { key: "{address}", naddr }
+            }
+        },
+        AddressState::BookmarkSet { naddr } => rsx! {
+            for naddr in std::iter::once(naddr) {
+                BookmarkSetViewer { key: "{address}", naddr }
+            }
+        },
+        AddressState::Citation { naddr } => rsx! {
+            for naddr in std::iter::once(naddr) {
+                crate::routes::knowledge_base_split::CitationViewerLazy { key: "{address}", naddr }
+            }
+        },
         #[cfg(feature = "mostro")]
-        AddressState::P2POrder { naddr } => {
-            rsx! { crate::routes::mostro_split::P2POrderViewerLazy { key: "{address}", naddr } }
-        }
-        AddressState::Recipe { naddr } => {
-            rsx! { crate::routes::extras_split::RecipeViewerLazy { key: "{address}", naddr } }
-        }
-        AddressState::RadioStation { naddr } => {
-            rsx! { crate::routes::audio_split::RadioViewerLazy { key: "{address}", naddr } }
-        }
-        AddressState::MusicTrack { track_id } => {
-            rsx! { crate::routes::audio_split::MusicTrackViewerLazy { key: "{address}", track_id } }
-        }
-        AddressState::Wiki { npub, identifier, naddr } => {
-            rsx! { crate::routes::knowledge_base_split::WikiViewerLazy { key: "{address}", npub, identifier, naddr } }
-        }
+        AddressState::P2POrder { naddr } => rsx! {
+            for naddr in std::iter::once(naddr) {
+                crate::routes::mostro_split::P2POrderViewerLazy { key: "{address}", naddr }
+            }
+        },
+        AddressState::Recipe { naddr } => rsx! {
+            for naddr in std::iter::once(naddr) {
+                crate::routes::extras_split::RecipeViewerLazy { key: "{address}", naddr }
+            }
+        },
+        AddressState::RadioStation { naddr } => rsx! {
+            for naddr in std::iter::once(naddr) {
+                crate::routes::audio_split::RadioViewerLazy { key: "{address}", naddr }
+            }
+        },
+        AddressState::MusicTrack { track_id } => rsx! {
+            for track_id in std::iter::once(track_id) {
+                crate::routes::audio_split::MusicTrackViewerLazy { key: "{address}", track_id }
+            }
+        },
+        AddressState::Wiki { npub, identifier, naddr } => rsx! {
+            for (npub, identifier, naddr) in std::iter::once((npub, identifier, naddr)) {
+                crate::routes::knowledge_base_split::WikiViewerLazy { key: "{address}", npub, identifier, naddr }
+            }
+        },
         #[cfg(feature = "places")]
-        AddressState::Place { naddr } => {
-            rsx! { crate::routes::events_places_split::PlaceViewerLazy { key: "{address}", naddr } }
-        }
-        AddressState::CustomNip { naddr } => {
-            rsx! { crate::routes::knowledge_base_split::NipDetail { key: "{address}", nip_id: naddr } }
-        }
-        AddressState::Attestation { naddr } => {
-            rsx! { crate::routes::extras_split::AttestationViewerLazy { key: "{address}", naddr } }
-        }
-        AddressState::EntityRating { naddr } => {
-            rsx! { EntityRatingAddressView { key: "{address}", naddr } }
-        }
+        AddressState::Place { naddr } => rsx! {
+            for naddr in std::iter::once(naddr) {
+                crate::routes::events_places_split::PlaceViewerLazy { key: "{address}", naddr }
+            }
+        },
+        AddressState::CustomNip { naddr } => rsx! {
+            for naddr in std::iter::once(naddr) {
+                crate::routes::knowledge_base_split::NipDetail { key: "{address}", nip_id: naddr }
+            }
+        },
+        AddressState::Attestation { naddr } => rsx! {
+            for naddr in std::iter::once(naddr) {
+                crate::routes::extras_split::AttestationViewerLazy { key: "{address}", naddr }
+            }
+        },
+        AddressState::EntityRating { naddr } => rsx! {
+            for naddr in std::iter::once(naddr) {
+                EntityRatingAddressView { key: "{address}", naddr }
+            }
+        },
         AddressState::Nsite { address: site_addr } => rsx! {
             div { class: "min-h-screen",
                 ViewerHeader {
@@ -478,10 +586,12 @@ pub fn AddressViewer(address: String) -> Element {
                     title: "Site".to_string(),
                 }
                 div { class: "max-w-2xl mx-auto px-4 py-6",
-                    crate::components::NsiteAddressCard {
-                        key: "{site_addr}",
-                        address: site_addr,
-                        show_files_preview: true,
+                    for site_addr in std::iter::once(site_addr) {
+                        crate::components::NsiteAddressCard {
+                            key: "{site_addr}",
+                            address: site_addr,
+                            show_files_preview: true,
+                        }
                     }
                 }
             }
@@ -654,8 +764,10 @@ enum AddressState {
     Nsite { address: String },
 }
 
-/// Extract optional `?invite=<code>` query parameter from either a trailing
-/// query suffix inside `address` or (on Web) `window.location.search`.
+/// Extract optional `?invite=<code>` query parameter from a trailing query
+/// suffix inside `address`, the one-shot `PENDING_GROUP_INVITE` handoff
+/// (populated from cold-boot Web URLs and Android/Desktop/in-app deep links),
+/// or (on Web) `window.location.search`.
 fn extract_invite_code(address: &str) -> (&str, Option<String>) {
     if let Some((base, query)) = address.split_once('?') {
         for pair in query.split('&') {
@@ -663,23 +775,28 @@ fn extract_invite_code(address: &str) -> (&str, Option<String>) {
                 && k == "invite"
                 && !v.trim().is_empty()
             {
-                return (base, Some(v.trim().to_string()));
+                let decoded = urlencoding::decode(v)
+                    .map(|c| c.into_owned())
+                    .unwrap_or_else(|_| v.to_string());
+                if !decoded.trim().is_empty() {
+                    return (base, Some(decoded.trim().to_string()));
+                }
             }
         }
-        return (base, None);
+        return (base, nostrblue_core::stores::ui::take_pending_group_invite(base));
+    }
+    if let Some(pending) = nostrblue_core::stores::ui::take_pending_group_invite(address) {
+        return (address, Some(pending));
     }
     #[cfg(feature = "web")]
     if let Some(search) = web_sys::window()
         .and_then(|w| w.location().search().ok())
     {
-        let q = search.trim_start_matches('?');
-        for pair in q.split('&') {
-            if let Some((k, v)) = pair.split_once('=')
-                && k == "invite"
-                && !v.trim().is_empty()
-            {
-                return (address, Some(v.trim().to_string()));
-            }
+        let params = nostrblue_protocol::deep_links::parse_raw_query_string(&search);
+        if let Some(v) = params.get("invite")
+            && !v.trim().is_empty()
+        {
+            return (address, Some(v.trim().to_string()));
         }
     }
     (address, None)

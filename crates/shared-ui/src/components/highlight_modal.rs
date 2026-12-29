@@ -77,10 +77,10 @@ pub fn HighlightModal(props: HighlightModalProps) -> Element {
             open: open,
             size: ModalSize::Md,
             class: "max-h-[80vh] overflow-hidden".to_string(),
-            on_close: Some(EventHandler::new(move |_| {
+            on_close: move |_| {
                 let mut do_cancel = do_cancel;
                 do_cancel();
-            })),
+            },
             div { class: "flex items-center justify-between p-4 border-b border-border",
                 DialogTitle {
                     class: "text-lg font-semibold",

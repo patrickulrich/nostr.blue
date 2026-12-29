@@ -67,7 +67,7 @@ pub fn NestViewer(naddr: String) -> Element {
         nest_room_store::ensure_initialized_for(&naddr);
     }));
 
-    let parsed_naddr = use_memo(move || parse_naddr(&naddr).ok());
+    let parsed_naddr = use_memo(use_reactive(&naddr, |naddr| parse_naddr(&naddr).ok()));
     let my_pubkey = use_memo(move || get_pubkey().unwrap_or_default());
 
     let room_author = parsed_naddr
@@ -82,15 +82,15 @@ pub fn NestViewer(naddr: String) -> Element {
         .unwrap_or_default();
     let room_coordinate = format!("30312:{}:{}", room_author, room_d_tag);
 
-    let naddr_hints = parsed_naddr
-        .read()
-        .as_ref()
-        .map(|p| p.relay_hints.clone())
-        .unwrap_or_default();
     let effective_relays: Memo<Vec<String>> = use_memo(move || {
+        let hints = parsed_naddr
+            .read()
+            .as_ref()
+            .map(|p| p.relay_hints.clone())
+            .unwrap_or_default();
         let user_relays = crate::stores::relay::user_nip65_relays();
         let room_relays = NEST_ROOM.resolve().room_relays().read().clone();
-        effective_room_relays(&user_relays, &naddr_hints, &room_relays)
+        effective_room_relays(&user_relays, &hints, &room_relays)
     });
 
     let signer_relays_ready: Memo<bool> = use_memo(move || {
@@ -845,9 +845,9 @@ pub fn NestViewer(naddr: String) -> Element {
                                             ParticipantGallery {
                                                 participants: audience_participants.clone(),
                                                 max_display: Some(60),
-                                                on_select: Some(EventHandler::new(move |pk: String| {
+                                                on_select: move |pk: String| {
                                                     participant_action_target.set(Some(pk));
-                                                })),
+                                                },
                                             }
                                         }
                                     }

@@ -581,14 +581,14 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
             open: open,
             size: ModalSize::Xl,
             class: "max-h-[90vh] overflow-y-auto scrollbar-styled".to_string(),
-            on_close: Some(EventHandler::new(move |_| {
+            on_close: move |_| {
                 unsaved.mark_saved(*content_hash.peek());
                 props.show.set(false);
                 error.set(None);
                 success.set(false);
                 show_picture_uploader.set(false);
                 show_banner_uploader.set(false);
-            })),
+            },
             div { class: "sticky top-0 bg-card/95 backdrop-blur-md border-b border-border px-6 py-4 flex items-center justify-between z-10",
                 DialogTitle { class: "text-xl font-bold text-foreground flex items-center gap-2",
                     EditIcon { class: "w-5 h-5 text-blue-500".to_string() }

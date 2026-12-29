@@ -115,7 +115,7 @@ pub fn MarmotNew() -> Element {
         });
     };
 
-    let on_submit = move |_| {
+    let on_submit = use_callback(move |()| {
         if *submitting.peek() {
             return;
         }
@@ -159,7 +159,7 @@ pub fn MarmotNew() -> Element {
                 }
             }
         });
-    };
+    });
 
     rsx! {
         ComposerShell {
@@ -174,7 +174,7 @@ pub fn MarmotNew() -> Element {
             submitting_label: "Creating…".to_string(),
             can_submit,
             is_submitting: *submitting.read(),
-            on_submit: Some(EventHandler::new(on_submit)),
+            on_submit: Some(on_submit),
 
             div { class: "space-y-4",
                 ComposerSegmentedControl {

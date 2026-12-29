@@ -28,12 +28,11 @@ pub struct PodcastRssFeedDetailProps {
 /// RSS podcast detail page (loaded via Podcast Index ID)
 #[component]
 pub fn PodcastRssFeedDetail(props: PodcastRssFeedDetailProps) -> Element {
-    let podcast_id = props.podcast_id.clone();
     // Only fetch feed metadata, episodes are loaded incrementally
-    let podcast_data = use_resource(move || {
-        let id_str = podcast_id.clone();
+    let podcast_data = use_resource(use_reactive(&props.podcast_id, move |id_str| {
         let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
-        let has_signer = nostr_client::has_signer();
+        let has_signer = *nostr_client::HAS_SIGNER.read();
+        let relays_applied = *crate::stores::relay::USER_RELAYS_APPLIED.read();
         async move {
             if !client_initialized {
                 return RssPodcastDetailState::Initializing;
@@ -47,6 +46,9 @@ pub fn PodcastRssFeedDetail(props: PodcastRssFeedDetailProps) -> Element {
             if !has_signer {
                 return RssPodcastDetailState::AuthRequired;
             }
+            if !relays_applied {
+                return RssPodcastDetailState::Initializing;
+            }
             log::info!("Fetching podcast metadata for ID: {}", id);
             match podcast_index::get_podcast_by_id(id).await {
                 Ok(feed) => {
@@ -56,7 +58,7 @@ pub fn PodcastRssFeedDetail(props: PodcastRssFeedDetailProps) -> Element {
                 Err(error) => RssPodcastDetailState::Error(error),
             }
         }
-    });
+    }));
     rsx! {
         div { class: "min-h-screen",
             div { class: "sticky top-0 z-20 bg-background/80 backdrop-blur-sm border-b border-border",
@@ -76,7 +78,13 @@ pub fn PodcastRssFeedDetail(props: PodcastRssFeedDetailProps) -> Element {
 }
                 },
                 Some(RssPodcastDetailState::Loaded(feed, id)) => rsx! {
-                    RssPodcastDetailContent { feed: (**feed).clone(), podcast_id: *id }
+                    for _ in std::iter::once(()) {
+                        RssPodcastDetailContent {
+                            key: "{id}",
+                            feed: (**feed).clone(),
+                            podcast_id: *id,
+                        }
+                    }
                 },
                 Some(RssPodcastDetailState::AuthRequired) => rsx! {
                     {podcast_index_auth_required("podcast", crate::route_paths::podcast_home().into(), "Back To Podcasts")}
@@ -111,58 +119,65 @@ fn RssPodcastDetailContent(props: RssPodcastDetailContentProps) -> Element {
     let mut episodes = use_signal(Vec::<DisplayEpisode>::new);
     let mut loading_more = use_signal(|| false);
     let mut has_more = use_signal(|| true);
-    let mut initial_load_started = use_signal(|| false);
     let mut initial_load_complete = use_signal(|| false);
+    let load_guard = use_stale_guard();
     let list_generation = use_stale_guard();
 
-    // Initial episode load
-    {
-        let feed = feed.clone();
-        use_effect(move || {
-            if *initial_load_started.read() {
-                return;
-            }
-            initial_load_started.set(true);
-            let feed = feed.clone();
-            spawn(async move {
-                log::info!("Loading initial episodes for podcast {}", podcast_id);
-                match podcast_index::get_episodes_by_feed_id(podcast_id, Some(30), None).await {
-                    Ok(eps) => {
-                        log::info!("Loaded {} initial episodes", eps.len());
-                        has_more.set(eps.len() >= 30);
-                        let display_eps: Vec<DisplayEpisode> = eps
-                            .iter()
-                            .map(|ep| DisplayEpisode::from_podcast_index_episode(ep, &feed))
-                            .collect();
-                        #[cfg(feature = "android_auto")]
-                        {
-                            let mut music_tracks: Vec<crate::stores::music_player::MusicTrack> =
-                                display_eps.iter().map(|de| de.to_music_track()).collect();
-                            crate::stores::downloads::resolver::rewrite_playlist(&mut music_tracks);
-                            if let Ok(json) = serde_json::to_string(&music_tracks) {
-                                let cache_key = if let Some(ref guid) = feed.podcast_guid
-                                    && !guid.is_empty()
-                                {
-                                    format!("episodes:rss:{}", guid)
-                                } else {
-                                    format!("episodes:rss:{}", podcast_id)
-                                };
-                                std::mem::drop(tokio::task::spawn_blocking(move || {
-                                    let _ = crate::platform::android_media::save_browse_cache(
-                                        &cache_key, &json,
-                                    );
-                                }));
-                            }
-                        }
-                        episodes.set(display_eps);
-                        list_generation.bump();
+    // Initial episode load (reacts to changing podcast_id/feed props)
+    use_effect(use_reactive((&podcast_id, &feed), move |(pid, feed)| {
+        let stamp = load_guard.bump();
+        episodes.set(Vec::new());
+        loading_more.set(false);
+        has_more.set(true);
+        initial_load_complete.set(false);
+        spawn(async move {
+            log::info!("Loading initial episodes for podcast {}", pid);
+            match podcast_index::get_episodes_by_feed_id(pid, Some(30), None).await {
+                Ok(eps) => {
+                    if load_guard.is_stale(stamp) {
+                        return;
                     }
-                    Err(e) => log::error!("Failed to load episodes: {}", e),
+                    log::info!("Loaded {} initial episodes", eps.len());
+                    has_more.set(eps.len() >= 30);
+                    let display_eps: Vec<DisplayEpisode> = eps
+                        .iter()
+                        .map(|ep| DisplayEpisode::from_podcast_index_episode(ep, &feed))
+                        .collect();
+                    #[cfg(feature = "android_auto")]
+                    {
+                        let mut music_tracks: Vec<crate::stores::music_player::MusicTrack> =
+                            display_eps.iter().map(|de| de.to_music_track()).collect();
+                        crate::stores::downloads::resolver::rewrite_playlist(&mut music_tracks);
+                        if let Ok(json) = serde_json::to_string(&music_tracks) {
+                            let cache_key = if let Some(ref guid) = feed.podcast_guid
+                                && !guid.is_empty()
+                            {
+                                format!("episodes:rss:{}", guid)
+                            } else {
+                                format!("episodes:rss:{}", pid)
+                            };
+                            std::mem::drop(tokio::task::spawn_blocking(move || {
+                                let _ = crate::platform::android_media::save_browse_cache(
+                                    &cache_key, &json,
+                                );
+                            }));
+                        }
+                    }
+                    episodes.set(display_eps);
+                    list_generation.bump();
                 }
+                Err(e) => {
+                    if load_guard.is_stale(stamp) {
+                        return;
+                    }
+                    log::error!("Failed to load episodes: {}", e);
+                }
+            }
+            if !load_guard.is_stale(stamp) {
                 initial_load_complete.set(true);
-            });
+            }
         });
-    }
+    }));
 
     // Load more callback - only runs after initial load is complete
     let load_more =
@@ -170,9 +185,10 @@ fn RssPodcastDetailContent(props: RssPodcastDetailContentProps) -> Element {
             let feed = feed.clone();
             move || {
                 // Don't load more until initial load is complete
-                if !*initial_load_complete.read() || *loading_more.read() || !*has_more.read() {
+                if !*initial_load_complete.peek() || *loading_more.peek() || !*has_more.peek() {
                     return;
                 }
+                let stamp = load_guard.current();
                 let current_count = episodes.peek().len();
                 let feed = feed.clone();
                 loading_more.set(true);
@@ -186,6 +202,9 @@ fn RssPodcastDetailContent(props: RssPodcastDetailContentProps) -> Element {
                     .await
                     {
                         Ok(new_eps) => {
+                            if load_guard.is_stale(stamp) {
+                                return;
+                            }
                             log::info!("Loaded {} more episodes", new_eps.len());
                             if new_eps.is_empty() {
                                 has_more.set(false);
@@ -197,11 +216,16 @@ fn RssPodcastDetailContent(props: RssPodcastDetailContentProps) -> Element {
                             }
                         }
                         Err(e) => {
+                            if load_guard.is_stale(stamp) {
+                                return;
+                            }
                             has_more.set(false);
                             log::error!("Load more failed: {}", e);
                         }
                     }
-                    loading_more.set(false);
+                    if !load_guard.is_stale(stamp) {
+                        loading_more.set(false);
+                    }
                 });
             }
         };
@@ -215,14 +239,16 @@ fn RssPodcastDetailContent(props: RssPodcastDetailContentProps) -> Element {
     let has_v4v = feed.has_v4v();
     let podcast_guid = feed.podcast_guid.clone();
     let feed_url = feed.url.clone();
-    let podcast_guid_for_memo = podcast_guid.clone();
-    let is_subscribed = use_memo(move || {
-        if let Some(ref guid) = podcast_guid_for_memo {
-            podcast_subscription::is_subscribed(guid)
-        } else {
-            podcast_subscription::is_subscribed(&podcast_id.to_string())
-        }
-    });
+    let is_subscribed = use_memo(use_reactive(
+        (&podcast_guid, &podcast_id),
+        move |(guid_opt, pid)| {
+            if let Some(ref guid) = guid_opt {
+                podcast_subscription::is_subscribed(guid)
+            } else {
+                podcast_subscription::is_subscribed(&pid.to_string())
+            }
+        },
+    ));
     let mut subscribing = use_signal(|| false);
     let category_names: Vec<String> = feed
         .categories

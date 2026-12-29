@@ -532,7 +532,6 @@ pub fn NoteViewer(
                 ])
                 .event(id)
                 .since(reply_since)
-                .limit(0)
         });
         use_relay_subscription(reply_filter, move |event: &nostr::event::Event| {
             if reply_ids.write().insert(event.id) {
@@ -564,7 +563,6 @@ pub fn NoteViewer(
                 ])
                 .event(root_id)
                 .since(root_since)
-                .limit(0)
         });
         use_relay_subscription(root_filter, move |event: &nostr::event::Event| {
             if reply_ids.write().insert(event.id) {
@@ -758,12 +756,10 @@ pub fn NoteViewer(
                             div { key: "{parent.id}", class: "relative",
                                 if is_voice_message(parent) {
                                     VoiceMessageCard {
-                                        key: "{parent.id}",
                                         event: parent.clone(),
                                     }
                                 } else {
                                     NoteCard {
-                                        key: "{parent.id}",
                                         event: parent.clone(),
                                          precomputed_counts: interaction_counts.read().get(&parent.id.to_hex()).cloned(),
                                          collapsible: true,
@@ -778,30 +774,34 @@ pub fn NoteViewer(
                     }
                 }
                 if is_voice_message(event) {
-                    VoiceMessageCard {
-                        key: "{event.id}",
-                        event: event.clone(),
+                    for _ in std::iter::once(()) {
+                        VoiceMessageCard {
+                            key: "{event.id}",
+                            event: event.clone(),
+                        }
                     }
                 } else {
-                    {
-                        let root_event_id = event.id;
-                        rsx! {
-                            NoteCard {
-                                key: "{event.id}",
-                                event: event.clone(),
-                                root_event: Some(event.clone()),
-                                 precomputed_counts: interaction_counts.read().get(&event.id.to_hex()).cloned(),
-                                 collapsible: false,
-                                 cached_muted_posts: cached_muted_posts.read().clone(),
-                                 cached_blocked_users: cached_blocked_users.read().clone(),
-                                 cached_muted_words: cached_muted_words.read().clone(),
-                                 on_reply: move |reply_event: NostrEvent| {
-                                    if reply_ids.write().insert(reply_event.id) {
-                                        log::info!("Adding reply optimistically from main note: {}", reply_event.id.to_hex());
-                                        replies.write().push(reply_event);
-                                        crate::utils::thread_tree::invalidate_thread_tree_cache(&root_event_id);
-                                    }
-                                },
+                    for _ in std::iter::once(()) {
+                        {
+                            let root_event_id = event.id;
+                            rsx! {
+                                NoteCard {
+                                    key: "{event.id}",
+                                    event: event.clone(),
+                                    root_event: Some(event.clone()),
+                                     precomputed_counts: interaction_counts.read().get(&event.id.to_hex()).cloned(),
+                                     collapsible: false,
+                                     cached_muted_posts: cached_muted_posts.read().clone(),
+                                     cached_blocked_users: cached_blocked_users.read().clone(),
+                                     cached_muted_words: cached_muted_words.read().clone(),
+                                     on_reply: move |reply_event: NostrEvent| {
+                                        if reply_ids.write().insert(reply_event.id) {
+                                            log::info!("Adding reply optimistically from main note: {}", reply_event.id.to_hex());
+                                            replies.write().push(reply_event);
+                                            crate::utils::thread_tree::invalidate_thread_tree_cache(&root_event_id);
+                                        }
+                                    },
+                                }
                             }
                         }
                     }

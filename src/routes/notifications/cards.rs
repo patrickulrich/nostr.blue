@@ -1206,9 +1206,6 @@ fn ZapNotification(event: NostrEvent) -> Element {
         lnurl::request_lnurl_pubkey_resolution(&recipient);
     }
     let forged = matches!(&verification, Err(e) if *e != ZapError::UnboundSigner);
-    if forged {
-        return rsx! {};
-    }
     let verified = verification.ok();
     let private_zap_resolved = use_signal(|| None::<dip03::DecryptedPrivateZap>);
     let private_zap_failed = use_signal(|| false);
@@ -1241,11 +1238,11 @@ fn ZapNotification(event: NostrEvent) -> Element {
     // DIP-03 private zap decryption (runs once per VERIFIED private zap card;
     // fail closed until NIP-57 receipt verification succeeds).
     {
-        let is_verified_receipt = verified.is_some();
+        let is_verified_receipt = !forged && verified.is_some();
         let zap_request_for_decrypt = zap_request_event.clone();
         let mut resolved_sig = private_zap_resolved;
         let mut failed_sig = private_zap_failed;
-        use_effect(move || {
+        use_effect(use_reactive(&is_verified_receipt, move |is_verified_receipt| {
             if !is_verified_receipt {
                 return;
             }
@@ -1273,7 +1270,7 @@ fn ZapNotification(event: NostrEvent) -> Element {
                     }
                 }
             });
-        });
+        }));
     }
 
     let private_resolved = private_zap_resolved.read().is_some();
@@ -1284,7 +1281,7 @@ fn ZapNotification(event: NostrEvent) -> Element {
         .unwrap_or_else(|| zapper_pubkey.clone());
 
     let pk_for_queue = zapper_link_pubkey.clone();
-    let fetch_zapper_profile = (!is_private_zap || private_resolved) && !is_anonymous_zap;
+    let fetch_zapper_profile = !forged && (!is_private_zap || private_resolved) && !is_anonymous_zap;
     use_effect(use_reactive!(|pk_for_queue, fetch_zapper_profile| {
         if fetch_zapper_profile
             && !pk_for_queue.is_empty()
@@ -1293,6 +1290,10 @@ fn ZapNotification(event: NostrEvent) -> Element {
             profiles::queue_profile_request(pk_for_queue.clone());
         }
     }));
+
+    if forged {
+        return rsx! {};
+    }
 
     let zapped_post = validated_zapped_eid
         .as_deref()

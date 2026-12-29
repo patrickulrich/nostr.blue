@@ -347,7 +347,7 @@ fn EntityDetailModal(
             open,
             size: ModalSize::Md,
             class: "max-h-[82vh] overflow-hidden flex flex-col".to_string(),
-            on_close: Some(EventHandler::new(move |_| on_close.call(()))),
+            on_close: move |_| on_close.call(()),
             div { class: "flex items-center justify-between p-4 border-b border-border shrink-0",
                 DialogTitle { class: "text-lg font-bold truncate", "{title}" }
                 button {
@@ -393,11 +393,13 @@ fn EntityDetailModal(
                         Some(Ok(EntityDetail::Place(pl))) => rsx! {
                             div { class: "space-y-3",
                                 if let (Some(lat), Some(lon)) = (pl.latitude, pl.longitude) && let Some(point) = Point::new(lat, lon) {
-                                    crate::components::map::MiniMap {
-                                        key: "{lat}-{lon}",
-                                        point,
-                                        label: title.clone(),
-                                        query: MapQuery::scripture(&translation, &book, chapter, Some((point, &title))),
+                                    for _ in std::iter::once(()) {
+                                        crate::components::map::MiniMap {
+                                            key: "{lat}-{lon}",
+                                            point,
+                                            label: title.clone(),
+                                            query: MapQuery::scripture(&translation, &book, chapter, Some((point, &title))),
+                                        }
                                     }
                                     p { class: "text-xs text-muted-foreground font-mono", "{lat:.4}°, {lon:.4}°" }
                                 }

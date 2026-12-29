@@ -540,11 +540,11 @@ pub fn CodeModerationMenu(
                 dismissible: !*submitting.read(),
                 label: "Report content".to_string(),
                 class: "p-6".to_string(),
-                on_close: Some(EventHandler::new(move |_| {
+                on_close: move |_| {
                     show_report_modal.set(false);
                     report_err.set(None);
                     report_done.set(false);
-                })),
+                },
                 div { class: "flex items-center justify-between gap-2 mb-4",
                     div { class: "flex items-center gap-2",
                         FlagIcon { class: "w-5 h-5 text-destructive shrink-0".to_string() }

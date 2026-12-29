@@ -68,7 +68,7 @@ pub fn NestCard(props: NestCardProps) -> Element {
     let listener_count = props.presence_count.unwrap_or(0);
 
     let (on_touch_start, on_touch_move, on_touch_end, on_touch_cancel) = use_long_press(
-        Callback::new(move |_| show_actions.set(true)),
+        use_callback(move |_: ()| show_actions.set(true)),
         DEFAULT_LONG_PRESS_MS,
     );
 
@@ -258,7 +258,7 @@ pub fn NestEndedCompactCard(props: NestEndedCompactCardProps) -> Element {
     let has_recording = props.space.recording.is_some();
 
     let (on_touch_start, on_touch_move, on_touch_end, on_touch_cancel) = use_long_press(
-        Callback::new(move |_| show_actions.set(true)),
+        use_callback(move |_: ()| show_actions.set(true)),
         DEFAULT_LONG_PRESS_MS,
     );
 

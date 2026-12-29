@@ -70,8 +70,9 @@ pub fn CodeRepoCommit(naddr: String, sha: String) -> Element {
     let request_id = use_stale_guard();
 
     let client_ready = *nostr_client::CLIENT_INITIALIZED.read();
+    let tick = *reload_tick.read();
     use_effect(use_reactive(
-        (&naddr, &sha, &client_ready, &reload_tick),
+        (&naddr, &sha, &client_ready, &tick),
         move |(n, s, initialized, _tick)| {
             if !initialized {
                 return;

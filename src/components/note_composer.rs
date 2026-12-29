@@ -66,21 +66,22 @@ pub fn NoteComposer(mode: NoteMode) -> Element {
         }
         scheduled_posts.set(next);
     });
-    let mut cancel_scheduled_action = use_action(move |post_id: String| async move {
-        crate::stores::content::scheduled_posts::cancel_scheduled_post(&post_id).await;
-        Ok::<Vec<crate::stores::content::scheduled_posts::ScheduledPost>, dioxus::CapturedError>(
-            crate::stores::content::scheduled_posts::list_scheduled_posts(),
-        )
-    });
-    use_effect(move || {
-        if let Some(Ok(updated_sig)) = cancel_scheduled_action.value() {
-            let updated = updated_sig.read().clone();
+    let mut is_canceling_scheduled = use_signal(|| false);
+    let cancel_scheduled_post = use_callback(move |post_id: String| {
+        if *is_canceling_scheduled.peek() {
+            return;
+        }
+        is_canceling_scheduled.set(true);
+        spawn(async move {
+            crate::stores::content::scheduled_posts::cancel_scheduled_post(&post_id).await;
+            let updated = crate::stores::content::scheduled_posts::list_scheduled_posts();
             let empty = updated.is_empty();
             scheduled_posts.set(updated);
             if empty {
                 show_scheduled_drawer.set(false);
             }
-        }
+            is_canceling_scheduled.set(false);
+        });
     });
     let is_authenticated = use_memo(move || auth_store::AUTH_STATE.read().is_authenticated);
     let has_signer = *HAS_SIGNER.read();
@@ -483,8 +484,8 @@ pub fn NoteComposer(mode: NoteMode) -> Element {
                                                     button {
                                                         r#type: "button",
                                                         class: "px-2 py-1 rounded-lg bg-destructive/10 text-destructive hover:bg-destructive/20 transition disabled:opacity-50 shrink-0 cursor-pointer",
-                                                        disabled: cancel_scheduled_action.pending(),
-                                                        onclick: move |_| cancel_scheduled_action.call(post_id.clone()),
+                                                        disabled: *is_canceling_scheduled.read(),
+                                                        onclick: move |_| cancel_scheduled_post.call(post_id.clone()),
                                                         "Cancel"
                                                     }
                                                 }
@@ -885,8 +886,8 @@ pub fn NoteComposer(mode: NoteMode) -> Element {
                                                 button {
                                                     r#type: "button",
                                                     class: "px-2.5 py-1 rounded-lg bg-destructive/10 text-destructive hover:bg-destructive/20 transition disabled:opacity-50 shrink-0 cursor-pointer",
-                                                    disabled: cancel_scheduled_action.pending(),
-                                                    onclick: move |_| cancel_scheduled_action.call(post_id.clone()),
+                                                    disabled: *is_canceling_scheduled.read(),
+                                                    onclick: move |_| cancel_scheduled_post.call(post_id.clone()),
                                                     "Cancel"
                                                 }
                                             }

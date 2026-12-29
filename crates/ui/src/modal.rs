@@ -93,10 +93,9 @@ impl ModalSize {
 
 #[derive(Props, Clone, PartialEq)]
 pub struct ModalProps {
-    /// Whether the modal is shown. The caller sets it to `false` to close a
-    /// modal it keeps in the tree; one it takes out of the tree needs nothing
-    /// here but a signal that starts `true`.
-    pub open: Signal<bool>,
+    /// Whether the modal is shown. Accepts a `Signal<bool>`, `ReadSignal<bool>`,
+    /// or plain `bool` (`true` for a modal taken out of the tree when closed).
+    pub open: ReadSignal<bool>,
     /// Asked to close — by its backdrop, Escape, or the close button of a
     /// `title` header. The caller decides, and closes the modal itself.
     #[props(default)]

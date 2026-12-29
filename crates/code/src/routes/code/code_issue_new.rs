@@ -35,18 +35,19 @@ pub fn CodeIssueNew(naddr: String) -> Element {
     let unsaved = use_unsaved_changes(content_hash);
     let repo = use_code_repo(&naddr, true);
     let nav = use_navigator();
-    let naddr_for_labels = naddr.clone();
     let repo_result = repo.loaded;
 
     let labels_gen = use_stale_guard();
-    use_effect(move || {
-        let n = naddr_for_labels.clone();
+    use_effect(use_reactive(&naddr, move |n| {
         let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
-        if !client_initialized || !auth_store::AUTH_STATE.read().is_authenticated {
-            return;
-        }
+        let has_signer = *nostr_client::HAS_SIGNER.read();
+        let user_relays_applied = *nostr_client::USER_RELAYS_APPLIED.read();
+        let signed_in = auth_store::AUTH_STATE.read().is_authenticated;
         let generation = labels_gen.bump();
         existing_labels.set(vec![]);
+        if !client_initialized || !signed_in || (has_signer && !user_relays_applied) {
+            return;
+        }
         spawn(async move {
             if let Ok(issues) = fetch_repo_issues(&n).await {
                 if labels_gen.current() != generation {
@@ -59,10 +60,10 @@ pub fn CodeIssueNew(naddr: String) -> Element {
                 existing_labels.set(labels);
             }
         });
-    });
+    }));
 
     let naddr_for_submit = naddr.clone();
-    let handle_submit = use_callback(move |_: ()| {
+    let handle_submit = move |_: ()| {
         if *is_publishing.peek() {
             return;
         }
@@ -103,7 +104,7 @@ pub fn CodeIssueNew(naddr: String) -> Element {
                 }
             }
         });
-    });
+    };
 
     let (repo_name, priority_pubkeys) = match &*repo_result.read() {
         Some(Ok(r)) => {

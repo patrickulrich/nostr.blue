@@ -169,7 +169,7 @@ pub fn CitationPickerModal(mut props: CitationPickerModalProps) -> Element {
             open,
             size: ModalSize::Xl,
             class: "bg-background rounded-2xl max-h-[85vh] overflow-hidden flex flex-col".to_string(),
-            on_close: Some(EventHandler::new(move |_| props.show.set(false))),
+            on_close: move |_| props.show.set(false),
             div { class: "flex items-center justify-between px-6 py-4 border-b border-border",
                 DialogTitle { class: "text-lg font-semibold", "Insert NKBIP-03 Citation" }
                 button {

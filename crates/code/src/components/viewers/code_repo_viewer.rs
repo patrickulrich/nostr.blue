@@ -23,7 +23,8 @@ pub fn CodeRepoViewer(naddr: String) -> Element {
     let mut reload_tick = use_signal(|| 0u32);
     let request_gen = use_stale_guard();
     let naddr_for_render = naddr.clone();
-    use_effect(use_reactive((&naddr, &reload_tick), move |(naddr_val, _tick)| {
+    let tick = *reload_tick.read();
+    use_effect(use_reactive((&naddr, &tick), move |(naddr_val, _tick)| {
         let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
         if !client_initialized {
             log::info!("CodeRepo: Waiting for client initialization...");

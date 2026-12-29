@@ -97,14 +97,27 @@ pub fn use_user_lists() -> (
     let mut loading = use_signal(|| true);
     let mut error = use_signal(|| None::<String>);
     let refresh_trigger = use_signal(|| 0u32);
+    let stale = crate::hooks::use_stale_guard();
     use_effect(move || {
         let _trigger = refresh_trigger.read();
         let client_ready = *nostr_client::CLIENT_INITIALIZED.read();
         let has_signer = *nostr_client::HAS_SIGNER.read();
-        let auth = auth_store::AUTH_STATE.read();
+        let (is_authenticated, requires_signer, pubkey_opt) = {
+            let auth = auth_store::AUTH_STATE.read();
+            (
+                auth.is_authenticated,
+                auth.login_method
+                    .as_ref()
+                    .is_some_and(auth_store::LoginMethod::requires_signer),
+                auth.pubkey.clone(),
+            )
+        };
         let relays_applied = *crate::stores::relay::USER_RELAYS_APPLIED.read();
-        if !auth.is_authenticated {
+        if !is_authenticated {
+            stale.bump();
             lists.set(Vec::new());
+            loading.set(false);
+            error.set(None);
             return;
         }
         if !client_ready {
@@ -112,10 +125,6 @@ pub fn use_user_lists() -> (
         }
         // Wait for signer before fetching lists (needed for private list decryption)
         // ReadOnly (npub) users don't need a signer - they can still see public list info
-        let requires_signer = auth
-            .login_method
-            .as_ref()
-            .is_some_and(auth_store::LoginMethod::requires_signer);
         if requires_signer && !has_signer {
             log::debug!("Waiting for signer before fetching lists...");
             return;
@@ -124,14 +133,19 @@ pub fn use_user_lists() -> (
             log::debug!("Waiting for user relay lists before fetching lists...");
             return;
         }
-        let pubkey_str = match &auth.pubkey {
-            Some(pk) => pk.clone(),
-            None => return,
+        let Some(pubkey_str) = pubkey_opt else {
+            return;
         };
+        let token = stale.bump();
+        let session_gen = auth_store::session_generation();
         loading.set(true);
         error.set(None);
         spawn(async move {
-            match fetch_user_lists(&pubkey_str).await {
+            let result = fetch_user_lists(&pubkey_str).await;
+            if stale.is_stale(token) || !auth_store::session_current(session_gen) {
+                return;
+            }
+            match result {
                 Ok(fetched_lists) => {
                     lists.set(fetched_lists);
                     error.set(None);

@@ -72,7 +72,9 @@ pub fn QuickAiDrawer() -> Element {
         payload.excerpt.len()
     );
     rsx! {
-        QuickAiDrawerInner { key: "{payload_key}", payload }
+        for payload in std::iter::once(payload) {
+            QuickAiDrawerInner { key: "{payload_key}", payload }
+        }
     }
 }
 

@@ -304,7 +304,7 @@ pub fn CommunityPostComposer(
                             textarea_rows: 5,
                             publish_label: if is_reply { "Reply".to_string() } else { "Post".to_string() },
                             on_publish: handle_submit,
-                            on_cancel: Some(EventHandler::new(move |_| request_close.call(()))),
+                            on_cancel: move |_| request_close.call(()),
                             thread_participants: (!thread_participants.is_empty()).then_some(thread_participants),
                         }
 
@@ -413,6 +413,7 @@ pub fn CommunityPostComposerInline(
         initial_content: String::new(),
         initial_mentions: Vec::new(),
     });
+    let collapse_composer = use_callback(move |()| expanded.set(false));
 
     if !has_signer {
         return rsx! {};
@@ -546,7 +547,7 @@ pub fn CommunityPostComposerInline(
                 textarea_rows: if is_reply { 3 } else { 4 },
                 publish_label: if is_reply { "Reply".to_string() } else { "Post".to_string() },
                 on_publish: handle_submit,
-                on_cancel: (!is_reply).then(|| EventHandler::new(move |_| expanded.set(false))),
+                on_cancel: (!is_reply).then_some(collapse_composer),
             }
 
             div { class: "flex items-center gap-2 flex-wrap",

@@ -128,10 +128,10 @@ pub fn reset_in_memory_account_state() {
     }
 }
 
-/// The resets that must await: the AI-provider credentials clear (the web
-/// IndexedDB delete is async) and the search-relay cache, a tokio lock.
+/// The resets that must await: the AI-provider credentials & chat history clear
+/// (the web IndexedDB delete is async) and the search-relay cache, a tokio lock.
 /// Logout calls it after `signer::clear_signer`.
-pub async fn reset_all_account_state_async() {
+pub async fn reset_all_account_state_async(outgoing_pubkey: Option<&str>) {
     #[cfg(feature = "web")]
     crate::services::nsite::web_bridge::clear_web_nsite_cache().await;
     #[cfg(feature = "web")]
@@ -145,9 +145,9 @@ pub async fn reset_all_account_state_async() {
     }
     #[cfg(feature = "ai_chat")]
     {
-        // Clear AI provider credentials directly without statically linking
-        // `nostrblue-ai-chat` into `main.wasm` (handles logout even when the
-        // `ai_chat` split chunk was never mounted in this session).
+        // Clear AI provider credentials AND persisted AI chat history directly
+        // without statically linking `nostrblue-ai-chat` into `main.wasm`
+        // (handles logout even when the `ai_chat` split chunk never mounted).
         const AI_STORAGE_KEY: &str = "nostr_blue_ai_provider_state";
         if let Err(e) = crate::platform::secure_storage::delete_secret_async(AI_STORAGE_KEY).await
         {
@@ -158,6 +158,7 @@ pub async fn reset_all_account_state_async() {
         }
         #[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
         {
+            let _ = outgoing_pubkey;
             if let Ok(db) = crate::platform::indexeddb::IdbKvDb::open(
                 "nostr_blue_ai_providers",
                 2,
@@ -165,12 +166,33 @@ pub async fn reset_all_account_state_async() {
                 &[],
             )
             .await
-                && let Err(e) = db.delete("settings", "state").await
+                && let Err(e) = db.delete_all(&["settings", "chat_history"]).await
             {
-                log::warn!("clear_local_credentials: failed to clear IndexedDB record: {e}");
+                log::warn!("clear_local_credentials: failed to clear AI IndexedDB stores: {e}");
             }
         }
+        #[cfg(not(all(target_arch = "wasm32", feature = "web", not(feature = "native"))))]
+        {
+            let _ = crate::platform::storage::delete_by_prefix("nostr_blue_ai_chat_history_");
+            if let Some(pk) = outgoing_pubkey {
+                let pk_lower = pk.trim().to_ascii_lowercase();
+                let _ = crate::platform::storage::delete(&format!(
+                    "nostr_blue_ai_chat_history_{pk}"
+                ));
+                let _ = crate::platform::storage::delete(&format!(
+                    "nostr_blue_ai_chat_history_{pk_lower}"
+                ));
+                if let Ok(norm) = crate::utils::nips::nip19::normalize_pubkey(pk) {
+                    let _ = crate::platform::storage::delete(&format!(
+                        "nostr_blue_ai_chat_history_{norm}"
+                    ));
+                }
+            }
+            let _ = crate::platform::storage::delete("nostr_blue_ai_chat_history_anonymous");
+        }
     }
+    #[cfg(not(feature = "ai_chat"))]
+    let _ = outgoing_pubkey;
     crate::services::search::search_relays::invalidate_search_relay_cache().await;
 }
 
@@ -253,6 +275,9 @@ fn reset_nip78_preference_signals() {
         &crate::stores::settings_store::AppSettings::default(),
     );
     *crate::stores::settings_store::SETTINGS_STATE.write() = Nip78LoadState::default();
+    *crate::stores::settings_store::PUBLISH_CLIENT_TAG_SAVE_PENDING.write() = None;
+    *crate::stores::settings_store::SETTINGS_ERROR.write() = None;
+    *crate::stores::settings_store::SETTINGS_LOADING.write() = false;
     *crate::stores::sidebar_store::SIDEBAR_ITEMS.write() = crate::stores::sidebar_store::default_sidebar_items();
     *crate::stores::sidebar_store::SIDEBAR_SLOT_COUNT.write() = crate::stores::sidebar_store::DEFAULT_MAIN_SIDEBAR_SLOTS;
     *crate::stores::sidebar_store::FAST_PASS_PREFS.write() = crate::stores::sidebar_store::FastPassPreferencesData::default();
@@ -332,6 +357,15 @@ fn reset_per_account_content() {
     crate::stores::onboarding::reset();
     crate::routes::home::types::reset_home_feed_session();
     crate::routes::photos::loader::reset_photos_feed_session();
+    // Root-crate stores mutated from `main.wasm` (`UserPrefsBlob`, `Explore`,
+    // `PinSaveButton`, `ShareIntake`, rich-content cards) must always reset on
+    // logout even when their deferred `extras_split` chunk never mounted.
+    crate::stores::fitness_store::reset_account_state();
+    crate::stores::dvm_store::reset_account_state();
+    crate::stores::webbookmarks::reset();
+    crate::stores::social::pin_boards_store::clear_cache();
+    crate::stores::recipe_store::clear_cache();
+    crate::stores::kitchen_store::clear_kitchen_state();
 }
 
 /// Caches that hold the previous account's data: shop, DMs, search results,
@@ -355,6 +389,8 @@ fn reset_caches() {
 fn reset_platform_and_prompt_state() {
     *crate::stores::auth_store::PASSWORD_PROMPT.write() =
         crate::stores::auth_store::PasswordPromptState::default();
+    crate::stores::media::close_lightbox();
+    nostrblue_core::stores::ui::clear_pending_group_invite();
     *crate::stores::ui::back_navigation::PENDING_CREATE_MODAL.write() = None;
     *crate::stores::ui::back_navigation::ACCOUNT_SWITCHER_OPEN.write() = false;
     use crate::stores::ui::incoming_share;
@@ -907,7 +943,11 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("stores/ui/notifications.rs", "UNREAD_COUNT", "stores/account_reset.rs"),
     ("crates/mostro-ui/src/stores/p2p_settings.rs", "MOSTRO_SETTINGS", "routes/mostro_split.rs"),
     ("crates/mostro-ui/src/stores/p2p_settings.rs", "MOSTRO_SETTINGS_STATE", "routes/mostro_split.rs"),
+    ("crates/core/src/stores/media/lightbox_store.rs", "LIGHTBOX_STATE", "crates/core/src/stores/media/lightbox_store.rs"),
+    ("crates/core/src/stores/ui/settings_store.rs", "PUBLISH_CLIENT_TAG_SAVE_PENDING", "stores/account_reset.rs"),
     ("crates/core/src/stores/ui/settings_store.rs", "SETTINGS", "crates/core/src/stores/ui/settings_store.rs"),
+    ("crates/core/src/stores/ui/settings_store.rs", "SETTINGS_ERROR", "stores/account_reset.rs"),
+    ("crates/core/src/stores/ui/settings_store.rs", "SETTINGS_LOADING", "stores/account_reset.rs"),
     ("crates/core/src/stores/ui/settings_store.rs", "SETTINGS_STATE", "stores/account_reset.rs"),
     ("stores/ui/sidebar_store.rs", "FAST_PASS_PREFS", "stores/account_reset.rs"),
     ("stores/ui/sidebar_store.rs", "SIDEBAR_ITEMS", "stores/account_reset.rs"),
@@ -987,7 +1027,6 @@ const NOT_CLEARED_AT_LOGOUT: &[(&str, &str)] = &[
     ("stores/media/gif_store.rs", "GIF_RESULTS"),
     ("stores/media/gif_store.rs", "GIF_SEARCH_SEQ"),
     ("stores/media/gif_store.rs", "RECENT_GIFS"),
-    ("crates/core/src/stores/media/lightbox_store.rs", "LIGHTBOX_STATE"),
     ("crates/core/src/stores/media/nip96_store.rs", "CURRENT_UPLOAD_ID"),
     ("crates/core/src/stores/media/nip96_store.rs", "NIP96_UPLOAD_PROGRESS"),
     ("crates/core/src/stores/memory_trim.rs", "MEMORY_TRIM_GENERATION"),
@@ -1080,9 +1119,6 @@ const NOT_CLEARED_AT_LOGOUT: &[(&str, &str)] = &[
     ("stores/ui/scroll_restore.rs", "HOME_SCROLL_ANCHOR"),
     ("stores/ui/scroll_restore.rs", "PENDING_SCROLL_TARGET"),
     ("stores/ui/scroll_restore.rs", "SCROLL_POSITIONS"),
-    ("crates/core/src/stores/ui/settings_store.rs", "PUBLISH_CLIENT_TAG_SAVE_PENDING"),
-    ("crates/core/src/stores/ui/settings_store.rs", "SETTINGS_ERROR"),
-    ("crates/core/src/stores/ui/settings_store.rs", "SETTINGS_LOADING"),
     ("crates/core/src/stores/ui/theme_store.rs", "SYSTEM_THEME_IS_DARK"),
     ("crates/core/src/stores/ui/theme_store.rs", "THEME"),
     ("crates/core/src/prefs_types.rs", "AUTH_RESTORING"),
@@ -2211,6 +2247,16 @@ mod tests {
             ..Default::default()
         };
         *crate::stores::settings_store::SETTINGS_STATE.write() = Nip78LoadState::Loaded;
+        *crate::stores::settings_store::PUBLISH_CLIENT_TAG_SAVE_PENDING.write() = Some(false);
+        *crate::stores::settings_store::SETTINGS_ERROR.write() = Some("seed err".to_string());
+        *crate::stores::settings_store::SETTINGS_LOADING.write() = true;
+        crate::stores::media::open_lightbox(
+            vec![crate::stores::media::LightboxImage::simple(
+                "blob:seed-dm-image".to_string(),
+                None,
+            )],
+            0,
+        );
         crate::stores::sidebar_store::SIDEBAR_ITEMS.write().clear();
         *crate::stores::sidebar_store::SIDEBAR_SLOT_COUNT.write() = 3;
         *crate::stores::sidebar_store::FAST_PASS_PREFS.write() =
@@ -2244,6 +2290,13 @@ mod tests {
         *crate::stores::settings_store::SETTINGS.peek()
             == crate::stores::settings_store::AppSettings::default()
             && *crate::stores::settings_store::SETTINGS_STATE.peek() == Nip78LoadState::default()
+            && crate::stores::settings_store::PUBLISH_CLIENT_TAG_SAVE_PENDING
+                .peek()
+                .is_none()
+            && crate::stores::settings_store::SETTINGS_ERROR.peek().is_none()
+            && !*crate::stores::settings_store::SETTINGS_LOADING.peek()
+            && !crate::stores::media::LIGHTBOX_STATE.peek().is_open
+            && crate::stores::media::LIGHTBOX_STATE.peek().images.is_empty()
             && *crate::stores::sidebar_store::SIDEBAR_ITEMS.peek()
                 == crate::stores::sidebar_store::default_sidebar_items()
             && *crate::stores::sidebar_store::SIDEBAR_SLOT_COUNT.peek()

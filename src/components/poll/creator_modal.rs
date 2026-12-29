@@ -213,10 +213,10 @@ pub fn PollCreatorModal(show: Signal<bool>, on_poll_created: EventHandler<String
             anchor: ModalAnchor::Top,
             size: ModalSize::Lg,
             class: "bg-background".to_string(),
-            on_close: Some(EventHandler::new(move |_| {
+            on_close: move |_| {
                 reset_form();
                 show.set(false);
-            })),
+            },
             div { class: "flex items-center justify-between p-4 border-b border-border",
                 DialogTitle { class: "text-xl font-bold flex items-center gap-2", "📊 Create Poll" }
                 button {

@@ -547,7 +547,7 @@ pub fn MusicHome() -> Element {
                                 let entries = chart_tracks.read().clone();
                                 rsx! {
                                     for (rank, boosts, track) in entries {
-                                        div { class: "flex items-center gap-2",
+                                        div { key: "{track.id}", class: "flex items-center gap-2",
                                             div {
                                                 class: if rank <= 3 { "w-10 shrink-0 text-center font-bold text-lg" } else { "w-10 shrink-0 text-center font-semibold text-muted-foreground" },
                                                 class: if rank == 1 { " text-amber-400" } else if rank == 2 { " text-muted-foreground" } else if rank == 3 { " text-amber-700" },
@@ -555,7 +555,6 @@ pub fn MusicHome() -> Element {
                                             }
                                             div { class: "flex-1 min-w-0",
                                                 TrackCard {
-                                                    key: "{track.id}",
                                                     track: track.clone(),
                                                     show_album: true,
                                                     show_sats: false,

@@ -1113,6 +1113,28 @@ pub async fn apply_proxy_change() -> std::result::Result<(), String> {
     Ok(())
 }
 
+/// Fail-closed detach of the active in-memory signer before rebuilding a
+/// remote signer transport (e.g. NIP-46) for a proxy change, without clearing
+/// persisted `signer_info` credentials or rebuilding the client yet.
+pub(crate) fn detach_signer_for_proxy_rebuild() {
+    *HAS_SIGNER.write() = false;
+    *CURRENT_SIGNER.write() = None;
+    crate::stores::relay::auth_coordinator::set_auth_available(false);
+    notify_readiness_gates();
+    crate::services::admission_policy::refresh_relay_mirrors();
+}
+
+/// Stage a rebuilt signer into memory right before [`apply_proxy_change`] runs
+/// so the proxy switch performs a single client rebuild that preserves all
+/// cached NIP-65, DM, local, and indexer relays.
+pub(crate) fn stage_signer_for_proxy_rebuild(signer: SignerType) {
+    crate::stores::relay::auth_coordinator::set_auth_available(true);
+    *CURRENT_SIGNER.write() = Some(signer);
+    *HAS_SIGNER.write() = true;
+    notify_readiness_gates();
+    crate::services::admission_policy::refresh_relay_mirrors();
+}
+
 /// Base ClientBuilder carrying the shared configuration. Used at boot AND
 /// on login/logout rebuilds.
 fn base_client_builder(

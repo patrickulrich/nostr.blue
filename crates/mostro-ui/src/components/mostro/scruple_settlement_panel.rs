@@ -920,10 +920,12 @@ pub fn ScrupleSettlementPanel(props: ScrupleSettlementPanelProps) -> Element {
                 p { class: "text-xs text-destructive", "{err}" }
             }
             if let Some(ts) = *last_checked_at.read() {
-                LastCheckedAgo {
-                    key: "{ts}",
-                    electrum_url: electrum_url.clone(),
-                    checked_at: ts,
+                for _ in std::iter::once(()) {
+                    LastCheckedAgo {
+                        key: "{ts}",
+                        electrum_url: electrum_url.clone(),
+                        checked_at: ts,
+                    }
                 }
             }
         }

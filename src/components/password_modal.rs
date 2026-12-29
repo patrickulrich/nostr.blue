@@ -74,11 +74,11 @@ fn PasswordModalInner() -> Element {
     rsx! {
         Modal {
             open,
-            on_close: Some(EventHandler::new(move |_| {
+            on_close: move |_| {
                 password.set(ZeroizeString::default());
                 confirm_password.set(ZeroizeString::default());
                 cancel_password_prompt();
-            })),
+            },
             class: "relative w-full max-w-md p-6".to_string(),
             button {
                 r#type: "button",

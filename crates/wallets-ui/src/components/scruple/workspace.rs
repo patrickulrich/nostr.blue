@@ -153,7 +153,7 @@ pub fn ScrupleWalletWorkspace(
         }
     };
 
-    let route_prefill = Callback::new(move |action: ScruplePrefillAction| {
+    let route_prefill = use_callback(move |action: ScruplePrefillAction| {
         if let ScruplePrefillAction::OpenScruplePayCheckout {
             origin,
             invoice_id,

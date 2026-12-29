@@ -676,16 +676,12 @@ pub fn ArticleNew(#[props(default)] edit: Option<String>) -> Element {
                         placeholder: "Write your article content here… Markdown is supported.".to_string(),
                         show_toolbar: true,
                         textarea_id: Some("md-editor-article-content".to_string()),
-                        on_image_upload_request: Some(
-                            EventHandler::new(move |_| {
-                                show_inline_image_upload.set(true);
-                            }),
-                        ),
-                        on_mention_request: Some(
-                            EventHandler::new(move |_| {
-                                show_mention_dialog.set(true);
-                            }),
-                        ),
+                        on_image_upload_request: move |_| {
+                            show_inline_image_upload.set(true);
+                        },
+                        on_mention_request: move |_| {
+                            show_mention_dialog.set(true);
+                        },
                     }
                 }
             }
@@ -708,7 +704,7 @@ pub fn ArticleNew(#[props(default)] edit: Option<String>) -> Element {
                 content: content.read().clone(),
                 cover_image: cover_image.read().clone(),
                 on_confirm: handle_publish_confirm,
-                on_cancel: EventHandler::new(move |_| {}),
+                on_cancel: move |_| {},
                 is_publishing: *is_publishing.read(),
             }
             NostrMentionDialog { open: show_mention_dialog, on_select: handle_mention_select }

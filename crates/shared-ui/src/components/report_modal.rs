@@ -98,9 +98,9 @@ pub fn ReportModal(props: ReportModalProps) -> Element {
             open: open,
             size: ModalSize::Md,
             class: "bg-background p-6 mx-4".to_string(),
-            on_close: Some(EventHandler::new(move |_| {
+            on_close: move |_| {
                 on_close.call(());
-            })),
+            },
             div { class: "flex justify-between items-center mb-4",
                 DialogTitle { class: "text-xl font-bold", "Report Post" }
                 button {

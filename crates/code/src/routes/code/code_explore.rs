@@ -28,7 +28,8 @@ pub fn CodeExplore() -> Element {
     let (_, cached_blocked_users, _) = use_mute_block_cache();
     let stale_gen = use_stale_guard();
 
-    use_effect(use_reactive(&reload_tick, move |_tick| {
+    use_effect(move || {
+        let _tick = *reload_tick.read();
         let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
         if !client_initialized {
             return;
@@ -47,7 +48,7 @@ pub fn CodeExplore() -> Element {
             repos.set(Some(repos_res));
             snippets.set(Some(snippets_res));
         });
-    }));
+    });
 
     let wot_active = *wot_only.read();
     let blocked = cached_blocked_users.read().clone();
@@ -65,9 +66,9 @@ pub fn CodeExplore() -> Element {
         CodeHubShell {
             active_tab: CodeHubTab::Explore,
             wot_only: Some(wot_active),
-            on_toggle_wot: Some(EventHandler::new(move |_| {
+            on_toggle_wot: move |_| {
                 wot_only.with_mut(|v| *v = !*v);
-            })),
+            },
             div { class: "space-y-6",
                 // Category pill filter
                 div { class: "flex items-center gap-2 overflow-x-auto scrollbar-hide",

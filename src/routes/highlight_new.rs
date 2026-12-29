@@ -32,6 +32,27 @@ pub fn HighlightNew(
     let nav = navigator();
     let toast = consume_toast();
 
+    let url = nostrblue_core::stores::ui::resolve_router_query_param(
+        &["/highlights/new"],
+        "url",
+        url,
+    );
+    let quote = nostrblue_core::stores::ui::resolve_router_query_param(
+        &["/highlights/new"],
+        "quote",
+        quote,
+    );
+    let source_addr = nostrblue_core::stores::ui::resolve_router_query_param(
+        &["/highlights/new"],
+        "source_addr",
+        source_addr,
+    );
+    let source_event = nostrblue_core::stores::ui::resolve_router_query_param(
+        &["/highlights/new"],
+        "source_event",
+        source_event,
+    );
+
     let initial_mode = if source_addr.is_some() || source_event.is_some() {
         "nostr".to_string()
     } else {

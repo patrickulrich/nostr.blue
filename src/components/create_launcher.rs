@@ -287,7 +287,6 @@ pub fn CreateLauncherOverlay() -> Element {
 
                 // Inner slot 7: More sub-menu trigger (always pinned inner-right)
                 div {
-                    key: "arc-inner-more",
                     class: "nb-arc-orb-wrap select-none",
                     style: "--tx: {more_coord.0}px; --ty: {more_coord.1}px; --delay-in: 48ms; --delay-out: 28ms;",
                     button {
@@ -658,7 +657,6 @@ pub fn WelcomeCreateFoldoutDemo() -> Element {
                         }
                     }
                     div {
-                        key: "demo-inner-more",
                         class: "nb-arc-orb-wrap select-none",
                         style: "--tx: {more_coord.0}px; --ty: {more_coord.1}px; --delay-in: 48ms; --delay-out: 24ms;",
                         div {

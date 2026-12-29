@@ -227,10 +227,10 @@ pub fn PlatedBySection(recipe: CachedRecipe) -> Element {
 
             if *show_modal.read() {
                 Modal {
-                    open: use_signal(|| true),
+                    open: true,
                     size: ModalSize::Md,
                     class: "bg-background p-5 mx-4".to_string(),
-                    on_close: Some(EventHandler::new(move |_| show_modal.set(false))),
+                    on_close: move |_| show_modal.set(false),
                     div { class: "space-y-4",
                         div { class: "flex items-center justify-between",
                             DialogTitle { class: "text-base font-bold flex items-center gap-2",
@@ -459,10 +459,10 @@ pub fn VoiceKitchenTipsSection(recipe: CachedRecipe) -> Element {
 
             if *show_modal.read() {
                 Modal {
-                    open: use_signal(|| true),
+                    open: true,
                     size: ModalSize::Md,
                     class: "bg-background p-5 mx-4".to_string(),
-                    on_close: Some(EventHandler::new(move |_| show_modal.set(false))),
+                    on_close: move |_| show_modal.set(false),
                     div { class: "space-y-4",
                         div { class: "flex items-center justify-between",
                             DialogTitle { class: "text-base font-bold flex items-center gap-2",
@@ -625,10 +625,10 @@ pub fn HostDinnerPartyModal(
 
     rsx! {
         Modal {
-            open: use_signal(|| true),
+            open: true,
             size: ModalSize::Md,
             class: "bg-background p-5 mx-4 max-h-[88vh] overflow-y-auto scrollbar-styled".to_string(),
-            on_close: Some(EventHandler::new(move |_| on_close.call(()))),
+            on_close: Some(on_close),
             div { class: "space-y-4",
                 div { class: "flex items-center justify-between",
                     DialogTitle { class: "text-base font-bold flex items-center gap-2",

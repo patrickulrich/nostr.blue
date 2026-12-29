@@ -365,12 +365,12 @@ pub fn ClinkOfferPaySheet(
                                     LightningInvoicePanel {
                                         invoice: inv.bolt11.clone(),
                                         expected_sats: Some(inv.sats),
-                                        on_paid: Some(EventHandler::new(move |_| {
+                                        on_paid: move |_| {
                                             paid_rail.set(Some("Lightning".to_string()));
-                                        })),
-                                        on_failed: Some(EventHandler::new(move |msg: String| {
+                                        },
+                                        on_failed: move |msg: String| {
                                             error_msg.set(Some(msg));
-                                        })),
+                                        },
                                     }
                                     if !instant_rails.is_empty() {
                                         button {

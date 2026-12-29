@@ -1578,9 +1578,9 @@ pub fn CalendarEventNew(
                             open: modal_open,
                             size: ModalSize::Lg,
                             class: "bg-background mx-4 max-h-[80vh] overflow-hidden".to_string(),
-                            on_close: Some(EventHandler::new(move |_| {
+                            on_close: move |_| {
                                 show_ics_selector.set(false);
-                            })),
+                            },
                             div { class: "p-4 border-b border-border flex items-center justify-between",
                                 DialogTitle { class: "font-bold text-lg", "Select Event to Import" }
                                 button {

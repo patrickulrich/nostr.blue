@@ -972,7 +972,12 @@ fn navigate_desktop_deep_link(nav: &dioxus::router::Navigator, raw_uri: &str) {
     };
     match resolve_incoming_deep_link(raw_uri) {
         Ok(path) => {
-            nav.push(NavigationTarget::<String>::Internal(path));
+            let (clean_path, invite_opt) =
+                nostrblue_protocol::deep_links::split_address_invite_from_path(&path);
+            if let Some((addr, code)) = invite_opt {
+                nostrblue_core::stores::ui::set_pending_group_invite(&addr, code);
+            }
+            nav.push(NavigationTarget::<String>::Internal(clean_path));
         }
         Err(DeepLinkError::PrivateKeyRejected) => {
             nav.push(Route::ProtocolOpen {
@@ -1004,7 +1009,12 @@ fn navigate_android_deep_link(nav: &dioxus::router::Navigator, raw_uri: &str) {
                 });
                 return;
             }
-            nav.push(NavigationTarget::<String>::Internal(path));
+            let (clean_path, invite_opt) =
+                nostrblue_protocol::deep_links::split_address_invite_from_path(&path);
+            if let Some((addr, code)) = invite_opt {
+                nostrblue_core::stores::ui::set_pending_group_invite(&addr, code);
+            }
+            nav.push(NavigationTarget::<String>::Internal(clean_path));
         }
         Err(DeepLinkError::PrivateKeyRejected) => {
             // Never place a real private key into router URLs or navigation history.

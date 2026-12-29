@@ -24,7 +24,7 @@ use crate::components::{
     ActionMenuPanel, ActionMenuTrigger, ClientInitializing, ConfirmModal, ShareModal,
     Sheet, SheetContent, SheetHeader, SheetSide, SheetTitle,
 };
-use crate::hooks::{use_relay_subscription_to, use_stale_guard};
+use crate::hooks::{use_pinned_since, use_relay_subscription_to, use_stale_guard};
 use crate::stores::auth_store;
 use crate::stores::nostr_client::{CLIENT_INITIALIZED, HAS_SIGNER};
 use crate::stores::social::group_store::{
@@ -80,12 +80,14 @@ pub fn GroupDetail(
     }
 
     rsx! {
-        GroupWorkspace {
-            key: "{relay_url}|{group_id}",
-            relay_url,
-            group_id,
-            invite,
-            embedded: false,
+        for (relay_url, group_id, invite) in std::iter::once((relay_url, group_id, invite)) {
+            GroupWorkspace {
+                key: "{relay_url}|{group_id}",
+                relay_url,
+                group_id,
+                invite,
+                embedded: false,
+            }
         }
     }
 }
@@ -269,6 +271,11 @@ pub fn GroupWorkspace(
 
     // Live relay-authored metadata/state subscription (`39000`–`39005`)
     let relays_ready = *group_relays_ready.read();
+    let live_events_since = nostr_sdk::prelude::Timestamp::from(
+        use_pinned_since((relay_url.clone(), group_id.clone()))
+            .as_secs()
+            .saturating_sub(15),
+    );
     let cached_relay_pk =
         crate::stores::relay::nip11_info::cached_relay_signing_pubkey(&relay_url);
     let metadata_sub_filter = relays_ready.then(|| {
@@ -277,8 +284,10 @@ pub fn GroupWorkspace(
             cached_relay_pk,
         )
     });
-    let events_sub_filter = relays_ready
-        .then(|| crate::stores::social::group_store::group_subscription_filter(&group_id));
+    let events_sub_filter = relays_ready.then(|| {
+        crate::stores::social::group_store::group_subscription_filter(&group_id)
+            .since(live_events_since)
+    });
 
     let mut ts_admins = use_signal(|| 0u64);
     let mut ts_members = use_signal(|| 0u64);

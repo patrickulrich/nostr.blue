@@ -47,7 +47,7 @@ pub fn DaemonDiscoveryModal(
 
     use_mostro_back_dismiss(
         !*is_switching.read(),
-        EventHandler::new(move |_| {
+        use_callback(move |()| {
             if !*is_switching.read() {
                 let _ = stale.bump();
                 on_close.call(());
@@ -266,12 +266,12 @@ pub fn DaemonDiscoveryModal(
             open: open,
             size: ModalSize::Lg,
             class: "max-h-[85vh] flex flex-col".to_string(),
-            on_close: Some(EventHandler::new(move |_| {
+            on_close: move |_| {
                 if !*is_switching.read() {
                     let _ = stale.bump();
                     on_close.call(());
                 }
-            })),
+            },
             // Modal header
             div { class: "px-5 py-4 border-b border-border flex items-center justify-between gap-2 shrink-0",
                 div {

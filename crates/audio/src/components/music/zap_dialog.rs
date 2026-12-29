@@ -361,11 +361,11 @@ pub fn MusicZapDialog() -> Element {
             Modal {
                 open: open,
                 size: ModalSize::Md,
-                on_close: Some(EventHandler::new(move |_| {
+                on_close: move |_| {
                     music_player::hide_zap_dialog();
                     invoice.set(None);
                     error_msg.set(None);
-                })),
+                },
                 div {
                     class: "bg-card border border-border rounded-lg shadow-lg p-6",
                     onclick: move |e: Event<MouseData>| e.stop_propagation(),

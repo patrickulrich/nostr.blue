@@ -95,12 +95,12 @@ pub fn CreateCookbookModal(on_close: EventHandler<()>) -> Element {
             open: open,
             size: ModalSize::Lg,
             class: "rounded-xl max-h-[90vh] overflow-y-auto scrollbar-styled".to_string(),
-            on_close: Some(EventHandler::new(move |_| {
+            on_close: move |_| {
                 if !*is_submitting.read() {
                     unsaved.reset();
                     on_close.call(());
                 }
-            })),
+            },
             div { class: "sticky top-0 bg-card border-b border-border px-4 py-3 flex items-center justify-between",
                 DialogTitle { class: "text-lg font-bold flex items-center gap-2",
                     span { class: "text-xl", "📚" }

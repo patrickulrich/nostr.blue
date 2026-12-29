@@ -316,9 +316,9 @@ pub fn CodeSearch(q: String) -> Element {
         CodeHubShell {
             active_tab: CodeHubTab::Search,
             wot_only: Some(wot_active),
-            on_toggle_wot: Some(EventHandler::new(move |_| {
+            on_toggle_wot: move |_| {
                 wot_only.with_mut(|v| *v = !*v);
-            })),
+            },
             initial_search: q.clone(),
             div { class: "space-y-5",
                 form {

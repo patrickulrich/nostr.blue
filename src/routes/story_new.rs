@@ -184,7 +184,7 @@ pub fn StoryNew() -> Element {
         })
         .collect();
 
-    let on_local_picked = Callback::new(move |res: Result<PickedFile, String>| match res {
+    let on_local_picked = use_callback(move |res: Result<PickedFile, String>| match res {
         Ok(file) => {
             if let Some((_, true)) = local_media.peek().as_ref() {
                 crate::platform::download::revoke_object_url(Some(&media_url.peek()));

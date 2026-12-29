@@ -135,9 +135,9 @@ pub fn PodcastAddFeedModal(
             open: open,
             size: ModalSize::Md,
             class: "rounded-xl overflow-hidden".to_string(),
-            on_close: Some(EventHandler::new(move |_| {
+            on_close: move |_| {
                 on_close.call(());
-            })),
+            },
             div { class: "p-4 border-b border-border",
                 div { class: "flex items-center justify-between",
                     DialogTitle { class: "text-lg font-bold", "Add Podcast Feed" }

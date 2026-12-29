@@ -118,11 +118,11 @@ pub fn ShopEvents() -> Element {
             ShopHeader {
                 active_tab: ShopHubTab::Events,
                 wot_only: Some(*wot_only.read()),
-                on_toggle_wot: Some(EventHandler::new(move |_| wot_only.with_mut(|v| *v = !*v))),
+                on_toggle_wot: move |_| wot_only.with_mut(|v| *v = !*v),
                 around_me_label: geohash_filter.read().as_ref().map(|(_, l)| l.clone()),
-                on_select_geohash: Some(EventHandler::new(move |v| geohash_filter.set(v))),
+                on_select_geohash: move |v| geohash_filter.set(v),
                 initial_search: query.read().clone(),
-                on_search_change: Some(EventHandler::new(move |val| query.set(val))),
+                on_search_change: move |val| query.set(val),
             }
 
             div { class: "max-w-6xl mx-auto px-4 py-6 space-y-7",

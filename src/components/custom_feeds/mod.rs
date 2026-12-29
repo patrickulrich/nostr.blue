@@ -343,14 +343,16 @@ pub fn CustomFeedManagerModal(
                         }
                     },
                     ManagerView::Edit { draft, is_new } => rsx! {
-                        CustomFeedEditor {
-                            key: "{draft.id}-{is_new}",
-                            initial: draft,
-                            is_new,
-                            all_lists,
-                            saving: ReadSignal::from(saving),
-                            on_cancel: move |_| view.set(ManagerView::List),
-                            on_save: handle_save,
+                        for draft in std::iter::once(draft) {
+                            CustomFeedEditor {
+                                key: "{draft.id}-{is_new}",
+                                initial: draft,
+                                is_new,
+                                all_lists,
+                                saving: ReadSignal::from(saving),
+                                on_cancel: move |_| view.set(ManagerView::List),
+                                on_save: handle_save.clone(),
+                            }
                         }
                     },
                 }

@@ -78,7 +78,7 @@ pub fn BondSlashPicker(props: BondSlashPickerProps) -> Element {
     // Register with mobile hardware back navigation (unconditional before early return).
     use_mostro_back_dismiss(
         props.show,
-        EventHandler::new(move |_| {
+        use_callback(move |()| {
             choice.set(BondSlashChoice::None);
             slash_confirmed.set(false);
             props.on_cancel.call(());
@@ -164,11 +164,11 @@ pub fn BondSlashPicker(props: BondSlashPickerProps) -> Element {
             open: open,
             size: ModalSize::Md,
             class: "p-6 mx-4 space-y-4 max-h-[85vh] overflow-y-auto scrollbar-styled".to_string(),
-            on_close: Some(EventHandler::new(move |_| {
+            on_close: move |_| {
                 choice.set(BondSlashChoice::None);
                 slash_confirmed.set(false);
                 props.on_cancel.call(());
-            })),
+            },
             DialogTitle { class: "text-lg font-semibold",
                 if bond_enabled {
                     "{action_label} Dispute & Bond Resolution"

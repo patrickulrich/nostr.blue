@@ -24,7 +24,7 @@ pub fn P2POrderCard(
     let mut report_open = use_signal(|| false);
     crate::components::mostro::use_mostro_back_dismiss(
         *report_open.read(),
-        EventHandler::new(move |_| report_open.set(false)),
+        use_callback(move |()| report_open.set(false)),
     );
     let is_xsl = nostrblue_mostro::scruple::is_scruple_currency(&order.currency);
     let amount_display = if is_xsl {

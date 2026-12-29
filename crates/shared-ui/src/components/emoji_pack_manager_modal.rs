@@ -110,9 +110,9 @@ pub fn EmojiPackManagerModal(props: EmojiPackManagerModalProps) -> Element {
             Modal {
                 open: open,
                 class: "pointer-events-auto w-full max-w-4xl max-h-[calc(100vh-2rem)] overflow-hidden rounded-2xl bg-background shadow-2xl flex flex-col".to_string(),
-                on_close: Some(EventHandler::new(move |_| {
+                on_close: move |_| {
                     props.on_close.call(());
-                })),
+                },
                 div { class: "flex items-center justify-between gap-4 border-b border-border px-5 py-4",
                     div {
                         DialogTitle { class: "text-lg font-semibold", "Manage Emoji Packs" }

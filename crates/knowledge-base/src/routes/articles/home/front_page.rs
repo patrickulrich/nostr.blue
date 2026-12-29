@@ -64,14 +64,16 @@ pub fn ArticlesEditorialContent(
                     aria_label: "Front page featured essays",
                     class: "grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch",
                     div { class: "lg:col-span-8",
-                        ArticleCard {
-                            key: "lead-{articles[0].id}",
-                            event: articles[0].clone(),
-                            variant: ArticleCardVariant::Featured,
-                            counts: counts.get(&articles[0].id.to_hex()).cloned(),
-                            progress_pct: lookup_progress(&articles[0]),
-                            show_wot_cue,
-                            on_tag_click: Some(on_tag_click),
+                        for lead in std::iter::once(&articles[0]) {
+                            ArticleCard {
+                                key: "lead-{lead.id}",
+                                event: lead.clone(),
+                                variant: ArticleCardVariant::Featured,
+                                counts: counts.get(&lead.id.to_hex()).cloned(),
+                                progress_pct: lookup_progress(lead),
+                                show_wot_cue,
+                                on_tag_click: Some(on_tag_click),
+                            }
                         }
                     }
                     aside {

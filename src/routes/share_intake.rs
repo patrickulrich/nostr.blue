@@ -114,6 +114,22 @@ pub fn ShareIntake(
             quick_saved_bookmark.set(false);
             saved_nostr_bookmark.set(false);
 
+            let title_opt = nostrblue_core::stores::ui::resolve_router_query_param(
+                &["/share", "/share-target"],
+                "title",
+                title_opt,
+            );
+            let text_opt = nostrblue_core::stores::ui::resolve_router_query_param(
+                &["/share", "/share-target"],
+                "text",
+                text_opt,
+            );
+            let url_opt = nostrblue_core::stores::ui::resolve_router_query_param(
+                &["/share", "/share-target"],
+                "url",
+                url_opt,
+            );
+
             // Check in-memory staged payload first (Android JNI or already hydrated).
             let existing = PENDING_INCOMING_SHARE.peek().clone();
             if let Some(p) = existing
@@ -265,7 +281,7 @@ pub fn ShareIntake(
     let ready_to_publish = client_initialized && !auth_restoring && is_authenticated && has_signer;
     let current_payload = payload.read().clone();
 
-    let execute_destination = Callback::new(move |dest: ShareDest| {
+    let execute_destination = use_callback(move |dest: ShareDest| {
         if *action_busy.peek() {
             return;
         }
@@ -287,7 +303,12 @@ pub fn ShareIntake(
                 ShareDest::OpenNostrLink { path } => {
                     p.cleanup_backing_storage().await;
                     *PENDING_INCOMING_SHARE.write() = None;
-                    nav.replace(NavigationTarget::<String>::Internal(path));
+                    let (clean_path, invite_opt) =
+                        nostrblue_protocol::deep_links::split_address_invite_from_path(&path);
+                    if let Some((addr, code)) = invite_opt {
+                        nostrblue_core::stores::ui::set_pending_group_invite(&addr, code);
+                    }
+                    nav.replace(NavigationTarget::<String>::Internal(clean_path));
                 }
                 ShareDest::QuoteInNote { bech32 } => {
                     p.cleanup_backing_storage().await;
@@ -491,8 +512,10 @@ pub fn ShareIntake(
                     p.cleanup_backing_storage().await;
                     *PENDING_INCOMING_SHARE.write() = None;
                     nav.replace(Route::HighlightNew {
-                        url: Some(url),
-                        quote: Some(quote),
+                        url: Some(nostrblue_protocol::deep_links::encode_route_field_param(&url)),
+                        quote: Some(nostrblue_protocol::deep_links::encode_route_field_param(
+                            &quote,
+                        )),
                         source_addr: None,
                         source_event: None,
                     });
@@ -503,7 +526,7 @@ pub fn ShareIntake(
         });
     });
 
-    let handle_quick_save_web_bookmark = Callback::new(
+    let handle_quick_save_web_bookmark = use_callback(
         move |(bookmark_url, bookmark_title, bookmark_desc): (
             String,
             Option<String>,

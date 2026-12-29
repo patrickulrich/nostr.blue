@@ -44,12 +44,12 @@ pub fn CodeSnippets() -> Element {
         CodeHubShell {
             active_tab: CodeHubTab::Snippets,
             wot_only: Some(wot_active),
-            on_toggle_wot: Some(EventHandler::new(move |_| {
+            on_toggle_wot: move |_| {
                 wot_only.with_mut(|v| *v = !*v);
-            })),
-            on_search_change: Some(EventHandler::new(move |val: String| {
+            },
+            on_search_change: move |val: String| {
                 search_query.set(val);
-            })),
+            },
             div { class: "space-y-4",
                 // Mobile search + language pills
                 div { class: "md:hidden relative",

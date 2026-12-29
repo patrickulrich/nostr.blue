@@ -298,27 +298,82 @@ pub async fn login_with_nostr_connect(bunker_uri: &str) -> Result<(), String> {
 
 /// Rebuild the active NIP-46 remote signer transport so an updated native
 /// SOCKS5/Tor proxy takes effect immediately on the bunker relay connection.
+///
+/// Shuts down the previous (unproxied) `NostrConnect` pool fail-closed BEFORE
+/// attempting to reconnect under the new proxy so clearnet bunker traffic can
+/// never leak while reconnecting or on failure. Updates the in-memory signer
+/// handle without triggering a duplicate `rebuild_client`; the caller
+/// (`settings_store::update_proxy_url`) follows with a single
+/// `nostr_client::apply_proxy_change()` that preserves all user NIP-65, DM,
+/// local, and indexer relays.
 pub async fn reapply_proxy_to_remote_signer() -> Result<(), String> {
     if AUTH_STATE.peek().login_method != Some(LoginMethod::RemoteSigner) {
         return Ok(());
     }
     let generation = session_generation();
-    let bunker_uri = crate::platform::storage::get::<String>(STORAGE_KEY_BUNKER_URI)
-        .map_err(|e| format!("Missing stored bunker URI: {e}"))?;
-    let app_keys_str = crate::utils::zeroize_string::ZeroizeString(
-        crate::platform::secure_storage::get_secret(STORAGE_KEY_APP_KEYS)
-            .or_else(|| crate::platform::storage::get::<String>(STORAGE_KEY_APP_KEYS).ok())
-            .ok_or_else(|| "Missing stored NIP-46 app keys".to_string())?,
-    );
-    let (nostr_connect, public_key) = restore_nostr_connect(&bunker_uri, &app_keys_str).await?;
+
+    // Fail-closed: detach and shut down the existing pre-proxy `NostrConnect`
+    // relay pool BEFORE connecting under the updated proxy.
+    let old_nc = match crate::stores::signer::get_signer().or_else(nostr_client::get_signer) {
+        Some(SignerType::NostrConnect(nc)) => Some(nc),
+        _ => None,
+    };
+    nostr_client::detach_signer_for_proxy_rebuild();
+    if let Some(old_nc) = old_nc {
+        (*old_nc).clone().shutdown().await;
+    }
+
+    let bunker_uri = match crate::platform::storage::get::<String>(STORAGE_KEY_BUNKER_URI) {
+        Ok(uri) => uri,
+        Err(e) => {
+            let msg = format!("Missing stored bunker URI: {e}");
+            if session_current(generation) {
+                set_bunker_reconnect_error(Some(msg.clone()));
+            }
+            return Err(msg);
+        }
+    };
+    let app_keys_str = match crate::platform::secure_storage::get_secret(STORAGE_KEY_APP_KEYS)
+        .or_else(|| crate::platform::storage::get::<String>(STORAGE_KEY_APP_KEYS).ok())
+    {
+        Some(keys) => crate::utils::zeroize_string::ZeroizeString(keys),
+        None => {
+            let msg = "Missing stored NIP-46 app keys".to_string();
+            if session_current(generation) {
+                set_bunker_reconnect_error(Some(msg.clone()));
+            }
+            return Err(msg);
+        }
+    };
+
+    let (nostr_connect, public_key) = match restore_nostr_connect_with_timeout(
+        &bunker_uri,
+        &app_keys_str,
+        Duration::from_secs(30),
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(e) => {
+            if session_current(generation) {
+                set_bunker_reconnect_error(Some(e.clone()));
+            }
+            return Err(e);
+        }
+    };
     if !session_current(generation) {
+        nostr_connect.shutdown().await;
         return Ok(());
     }
+    set_bunker_reconnect_error(None);
     let signer_type = SignerType::NostrConnect(Arc::new(nostr_connect));
     set_signer_with_pubkey(signer_type.clone(), public_key).await?;
     if !session_current(generation) {
+        if let SignerType::NostrConnect(nc) = signer_type {
+            (*nc).clone().shutdown().await;
+        }
         return Ok(());
     }
-    nostr_client::set_signer(signer_type).await?;
+    nostr_client::stage_signer_for_proxy_rebuild(signer_type);
     Ok(())
 }

@@ -563,11 +563,13 @@ pub fn HoldInvoicePanel(props: HoldInvoicePanelProps) -> Element {
             }
 
             if let Some(deadline) = deadline_secs {
-                HoldInvoiceCountdown {
-                    key: "{deadline}",
-                    deadline_secs: deadline,
-                    expiry_label,
-                    expired_label,
+                for (expiry_label, expired_label) in std::iter::once((expiry_label, expired_label)) {
+                    HoldInvoiceCountdown {
+                        key: "{deadline}",
+                        deadline_secs: deadline,
+                        expiry_label,
+                        expired_label,
+                    }
                 }
             } else {
                 p { class: "text-xs text-muted-foreground",

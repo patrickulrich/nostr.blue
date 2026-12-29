@@ -480,7 +480,7 @@ pub fn Events() -> Element {
     ));
 
     // Handle "Search this area" callback from EventMap.
-    let on_search_area = EventHandler::new(move |cells: Vec<String>| {
+    let on_search_area = use_callback(move |cells: Vec<String>| {
         if cells.is_empty() {
             return;
         }
@@ -1289,7 +1289,7 @@ pub fn Events() -> Element {
                                     events: filtered_events.read().clone(),
                                     height: "calc(100vh - 190px)".to_string(),
                                     hovered_event_id: hovered_event_id.read().clone(),
-                                    on_hover_event: Some(EventHandler::new(move |id| hovered_event_id.set(id))),
+                                    on_hover_event: move |id| hovered_event_id.set(id),
                                     on_search_area: Some(on_search_area),
                                     user_location: *near_me_point.read(),
                                     searching_area: *searching_area.read(),
@@ -1303,7 +1303,7 @@ pub fn Events() -> Element {
                                 events: filtered_events.read().clone(),
                                 height: "calc(100vh - 220px)".to_string(),
                                 hovered_event_id: hovered_event_id.read().clone(),
-                                on_hover_event: Some(EventHandler::new(move |id| hovered_event_id.set(id))),
+                                on_hover_event: move |id| hovered_event_id.set(id),
                                 on_search_area: Some(on_search_area),
                                 user_location: *near_me_point.read(),
                                 searching_area: *searching_area.read(),

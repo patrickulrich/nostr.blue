@@ -700,7 +700,7 @@ fn ControlCenterListCard(list: ParsedList, on_delete: EventHandler<ParsedList>) 
                         r#type: "button",
                         class: "px-4 py-2 text-xs sm:text-sm font-semibold rounded-xl bg-primary/10 text-primary hover:bg-primary/20 transition cursor-pointer",
                         onclick: move |_| {
-                            navigator.push(format!("/?list={}", d_tag_for_feed));
+                            navigator.push(nostrblue_core::route_paths::home_list(&d_tag_for_feed));
                         },
                         "Open Feed"
                     }

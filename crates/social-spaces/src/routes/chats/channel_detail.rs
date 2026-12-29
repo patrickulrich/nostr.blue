@@ -32,10 +32,12 @@ use std::time::Duration;
 #[component]
 pub fn ChatDetail(channel_id: String) -> Element {
     rsx! {
-        ChatWorkspace {
-            key: "{channel_id}",
-            channel_id,
-            embedded: false,
+        for channel_id in std::iter::once(channel_id) {
+            ChatWorkspace {
+                key: "{channel_id}",
+                channel_id,
+                embedded: false,
+            }
         }
     }
 }

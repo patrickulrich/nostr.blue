@@ -86,11 +86,11 @@ pub fn CashuAddMintModal(
         Modal {
             open: open,
             size: ModalSize::Md,
-            on_close: Some(EventHandler::new(move |_| {
+            on_close: move |_| {
                 if !*is_checking.read() && !*is_adding.read() {
                 on_close.call(());
                 }
-            })),
+            },
             div { class: "px-6 py-4 border-b border-border flex items-center justify-between",
                 DialogTitle { class: "text-lg font-bold flex items-center gap-2",
                     PlusIcon { class: "w-5 h-5 text-blue-500".to_string() }

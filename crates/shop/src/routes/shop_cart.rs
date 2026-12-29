@@ -235,9 +235,8 @@ fn MerchantCartGroup(
             }
             div { class: "divide-y divide-border/70",
                 for item in items.iter() {
-                    div { class: "p-4",
+                    div { key: "{item.product.naddr}", class: "p-4",
                         CartItemCard {
-                            key: "{item.product.naddr}",
                             item: item.clone(),
                             on_quantity_change: move |(naddr, qty): (String, u32)| {
                                 update_cart_quantity(&naddr, qty);

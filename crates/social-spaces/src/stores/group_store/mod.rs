@@ -1104,7 +1104,6 @@ pub fn group_subscription_filter(group_id: &str) -> Filter {
             Kind::Custom(KIND_ZAP_RECEIPT),
         ])
         .custom_tag(SingleLetterTag::from_char('h').unwrap(), group_id)
-        .limit(0)
 }
 
 /// Subscription filter for `#d`-tagged NIP-29 relay-authored group state events
@@ -1122,8 +1121,7 @@ pub fn group_metadata_subscription_filter(
             Kind::Custom(KIND_GROUP_LIVEKIT),
             Kind::Custom(KIND_GROUP_PINNED),
         ])
-        .identifier(group_id)
-        .limit(0);
+        .identifier(group_id);
     if let Some(pk) = relay_pk {
         filter = filter.author(pk);
     }

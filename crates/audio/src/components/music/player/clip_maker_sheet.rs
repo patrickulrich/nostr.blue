@@ -15,14 +15,14 @@ use super::format_time;
 #[component]
 pub fn ClipMakerSheet() -> Element {
     let store = MUSIC_PLAYER.resolve();
-    let Some(track) = store.current_track().cloned() else {
-        return rsx! {};
-    };
-    let duration = *store.duration().peek();
     let initial_start = (*store.current_time().peek()).max(0.0);
     let mut start_secs = use_signal(move || initial_start.floor());
     let mut clip_len = use_signal(|| 30.0f64);
     let toast = consume_toast();
+    let Some(track) = store.current_track().cloned() else {
+        return rsx! {};
+    };
+    let duration = *store.duration().peek();
 
     let close = move || music_player::set_active_sheet(ActivePlayerSheet::None);
 

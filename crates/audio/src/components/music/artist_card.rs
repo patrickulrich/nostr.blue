@@ -106,7 +106,6 @@ pub fn ArtistCard(props: ArtistCardProps) -> Element {
                 }
         });
     }));
-    let key = artist_key(&props.artist);
     let ArtistCardData {
         route,
         name,
@@ -130,7 +129,6 @@ pub fn ArtistCard(props: ArtistCardProps) -> Element {
     match props.layout {
         CardLayout::Row => rsx! {
             Link {
-                key: "{key}",
                 to: route,
                 class: "flex items-center gap-3 p-3 hover:bg-muted/50 rounded-lg transition group",
                 div { class: "relative shrink-0",
@@ -161,7 +159,6 @@ pub fn ArtistCard(props: ArtistCardProps) -> Element {
         },
         CardLayout::Cover => rsx! {
             Link {
-                key: "{key}",
                 to: route,
                 class: "group block text-center",
                 div { class: "aspect-square rounded-full overflow-hidden bg-muted relative mx-auto max-w-[160px]",

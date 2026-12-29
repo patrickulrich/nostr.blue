@@ -165,9 +165,9 @@ pub fn NutzapSettingsModal(on_close: EventHandler<()>) -> Element {
             open: open,
             size: ModalSize::Lg,
             class: "max-h-[90vh] overflow-y-auto scrollbar-styled".to_string(),
-            on_close: Some(EventHandler::new(move |_| {
+            on_close: move |_| {
                 on_close.call(());
-            })),
+            },
             div { class: "px-6 py-4 border-b border-border flex items-center justify-between sticky top-0 bg-card z-10",
                 DialogTitle { class: "text-lg font-bold", "Nutzap Settings" }
                 button {

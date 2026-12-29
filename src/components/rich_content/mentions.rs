@@ -2026,23 +2026,47 @@ pub fn TextLinkMention(mention: String) -> Element {
     let lower = mention.to_lowercase();
     let identifier = lower.strip_prefix("nostr:").unwrap_or(&lower);
     let nip19_result = Nip19::from_bech32(identifier).ok();
+    let is_coordinate = matches!(&nip19_result, Some(Nip19::Coordinate(_)));
 
-    if matches!(&nip19_result, Some(Nip19::Coordinate(_))) {
+    let parsed: Option<(EventId, Option<Kind>, Option<nostr::key::PublicKey>)> = if is_coordinate {
+        None
+    } else {
+        nip19_result
+            .and_then(|n| match n {
+                Nip19::Event(ne) => Some((ne.event_id, ne.kind, ne.author)),
+                Nip19::EventId(id) => Some((id, None, None)),
+                _ => None,
+            })
+            .or_else(|| try_extract_event_id_from_nevent(identifier).map(|id| (id, None, None)))
+    };
+
+    let lookup_eid = parsed.and_then(|(eid, tlv_kind, _)| tlv_kind.is_none().then_some(eid));
+    let mut resolved = use_signal(|| None::<(Route, &'static str)>);
+    let stale = crate::hooks::use_stale_guard::use_stale_guard();
+
+    use_effect(use_reactive(&lookup_eid, move |eid_opt| {
+        let stamp = stale.bump();
+        resolved.set(None);
+        let Some(eid) = eid_opt else {
+            return;
+        };
+        spawn(async move {
+            if let Some(client) = nostr_client::get_client()
+                && let Ok(Some(event)) = client.database().event_by_id(&eid).await
+                && !stale.is_stale(stamp)
+            {
+                let route = crate::utils::route_for_kind::route_for_event(&event);
+                let label = crate::utils::route_for_kind::content_label_for_event(&event);
+                resolved.set(Some((route, label)));
+            }
+        });
+    }));
+
+    if is_coordinate {
         return rsx! { TextLinkNaddr { mention: mention.clone() } };
     }
 
-    let parsed: Option<(EventId, Option<Kind>, Option<nostr::key::PublicKey>)> =
-        nip19_result.and_then(|n| match n {
-            Nip19::Event(ne) => Some((ne.event_id, ne.kind, ne.author)),
-            Nip19::EventId(id) => Some((id, None, None)),
-            _ => None,
-        });
-
-    let (event_id, tlv_kind, author) = if let Some(t) = parsed {
-        t
-    } else if let Some(id) = try_extract_event_id_from_nevent(identifier) {
-        (id, None, None)
-    } else {
+    let Some((event_id, tlv_kind, author)) = parsed else {
         return rsx! { span { class: "text-muted-foreground", "{mention}" } };
     };
 
@@ -2061,22 +2085,6 @@ pub fn TextLinkMention(mention: String) -> Element {
                 "{label}"
             }
         };
-    }
-
-    let mut resolved = use_signal(|| None::<(Route, &'static str)>);
-
-    {
-        let eid = event_id;
-        use_effect(move || {
-            spawn(async move {
-                if let Some(client) = nostr_client::get_client()
-                    && let Ok(Some(event)) = client.database().event_by_id(&eid).await {
-                        let route = crate::utils::route_for_kind::route_for_event(&event);
-                        let label = crate::utils::route_for_kind::content_label_for_event(&event);
-                        resolved.set(Some((route, label)));
-                    }
-            });
-        });
     }
 
     if let Some((route, label)) = resolved.cloned() {

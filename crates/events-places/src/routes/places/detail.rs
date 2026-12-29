@@ -40,7 +40,9 @@ pub fn OsmPlace(osm_type: String, osm_id: u64) -> Element {
         };
     };
     rsx! {
-        OsmBusiness { key: "{osm}", osm }
+        for osm in std::iter::once(osm) {
+            OsmBusiness { key: "{osm}", osm }
+        }
     }
 }
 
@@ -291,7 +293,9 @@ pub fn PlaceDetailView(
                         }
                     }
                     if let Some(id) = merchant_id {
-                        Storefront { key: "{id}", id }
+                        for _ in std::iter::once(()) {
+                            Storefront { key: "{id}", id }
+                        }
                     }
                 }
             }
@@ -449,12 +453,16 @@ pub fn PlaceDetailView(
                 }
             }
             if let Some(id) = merchant_id {
-                LocalCommunity { key: "{id}", id }
+                for _ in std::iter::once(()) {
+                    LocalCommunity { key: "{id}", id }
+                }
             }
-            MiniMap {
-                key: "{point.lat}/{point.lon}",
-                point,
-                label: place.name.clone(),
+            for _ in std::iter::once(()) {
+                MiniMap {
+                    key: "{point.lat}/{point.lon}",
+                    point,
+                    label: place.name.clone(),
+                }
             }
             div { class: "flex gap-2 flex-wrap items-center",
                 Link { class: ACTION, to: crate::route_paths::maps_with_query(&(dir)), "Directions" }
@@ -516,34 +524,44 @@ pub fn PlaceDetailView(
                 }
             }
             super::guides::SavePlace { place: place.clone() }
-            UpcomingEventsAtPlace {
-                key: "events-{place.id}",
-                place_coord: is_nostr.then(|| format!("37515:{}:{}", place.pubkey, place.d_tag)),
-                geohash_5: point.hash(5),
-                geohash_8: point.hash(8),
+            for _ in std::iter::once(()) {
+                UpcomingEventsAtPlace {
+                    key: "events-{place.id}",
+                    place_coord: is_nostr.then(|| format!("37515:{}:{}", place.pubkey, place.d_tag)),
+                    geohash_5: point.hash(5),
+                    geohash_8: point.hash(8),
+                }
             }
-            Reviews { key: "reviews-{place.id}", place: place.clone() }
+            for _ in std::iter::once(()) {
+                Reviews { key: "reviews-{place.id}", place: place.clone() }
+            }
             if let Some(ref rt) = rating_target {
                 section { class: "space-y-3 border-t border-border pt-4",
                     h2 { class: "font-bold text-lg", "Star Ratings" }
-                    EntityRatingsList {
-                        key: "ratings-list-{rt}",
-                        mark: RatingMark::Places,
-                        target: rt.clone(),
+                    for _ in std::iter::once(()) {
+                        EntityRatingsList {
+                            key: "ratings-list-{rt}",
+                            mark: RatingMark::Places,
+                            target: rt.clone(),
+                        }
                     }
                 }
             }
             if let Some(id) = merchant_id {
-                CommunityNotes { key: "{id}", id }
+                for _ in std::iter::once(()) {
+                    CommunityNotes { key: "{id}", id }
+                }
                 crate::components::places::contributions::Contributions { id }
             }
-            Tips { key: "tips-{place.id}", place: place.clone() }
+            for _ in std::iter::once(()) {
+                Tips { key: "tips-{place.id}", place: place.clone() }
+            }
             if show_checkin() {
                 Modal {
-                    open: use_signal(|| true),
+                    open: true,
                     size: ModalSize::Md,
                     class: "bg-background p-5 mx-4".to_string(),
-                    on_close: Some(EventHandler::new(move |_| show_checkin.set(false))),
+                    on_close: move |_| show_checkin.set(false),
                     div { class: "space-y-4",
                         div { class: "flex items-center justify-between",
                             DialogTitle { class: "text-base font-bold flex items-center gap-2",

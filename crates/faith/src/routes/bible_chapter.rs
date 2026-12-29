@@ -489,17 +489,171 @@ pub fn FaithBibleChapter(
         })
     });
 
+    let bible_ctx_ref = use_hook(|| {
+        std::rc::Rc::new(std::cell::RefCell::new((
+            translation.clone(),
+            book.clone(),
+            chapter,
+            listen_from_here_target.clone(),
+            playing_this_chapter_reader.clone(),
+        )))
+    });
+    *bible_ctx_ref.borrow_mut() = (
+        translation.clone(),
+        book.clone(),
+        chapter,
+        listen_from_here_target.clone(),
+        playing_this_chapter_reader.clone(),
+    );
+
+    #[cfg(feature = "ai_chat")]
+    let on_ask_ai_cb = {
+        let ctx = bible_ctx_ref.clone();
+        use_callback(move |_: ()| {
+            let (trans_ai, book_ai, chapter, _, _) = ctx.borrow().clone();
+            if let Some(Ok(ref data)) = *chapter_data.read() {
+                let verses = selected_verses.read().clone();
+                if verses.is_empty() {
+                    return;
+                }
+                let verse_text_map = build_verse_text_map(&data.chapter.content);
+                let reference = format_selected_verses_reference(
+                    &data.book.common_name,
+                    chapter,
+                    &verses,
+                    &trans_ai,
+                );
+                let selected_lines: Vec<String> = verses
+                    .iter()
+                    .filter_map(|v| verse_text_map.get(v).map(|t| format!("{v} {t}")))
+                    .collect();
+                let excerpt = selected_lines.join(" ");
+
+                // Include ±2 surrounding verses for literary context in hidden system grounding.
+                let min_v = verses.iter().copied().min().unwrap_or(1);
+                let max_v = verses.iter().copied().max().unwrap_or(min_v);
+                let surrounding: Vec<String> = (min_v.saturating_sub(2)..=max_v.saturating_add(2))
+                    .filter(|v| !verses.contains(v))
+                    .filter_map(|v| verse_text_map.get(&v).map(|t| format!("{v} {t}")))
+                    .collect();
+                let mut system_context =
+                    format_bible_context_for_ai(&reference, &verses, &verse_text_map);
+                if !surrounding.is_empty() {
+                    system_context.push_str("\n\nSurrounding chapter context:\n");
+                    system_context.push_str(&surrounding.join("\n"));
+                }
+
+                let payload = crate::stores::ai_chat_seed_store::AiContextPayload {
+                    kind: crate::stores::ai_chat_seed_store::AiContextKind::Bible,
+                    title: reference,
+                    subtitle: Some(format!(
+                        "{} · Chapter {} ({})",
+                        data.book.common_name, chapter, trans_ai
+                    )),
+                    excerpt: if excerpt.chars().count() > 280 {
+                        format!("{}…", excerpt.chars().take(280).collect::<String>())
+                    } else {
+                        excerpt
+                    },
+                    system_context,
+                    source_path: Some(route_paths::faith_bible_chapter(
+                        &trans_ai,
+                        &book_ai,
+                        chapter,
+                        verses.first().copied(),
+                    )),
+                    suggested_prompts: vec![
+                        crate::stores::ai_chat_seed_store::AiQuickPrompt::new(
+                            "Historical context",
+                            "Give concise historical and literary context for this Bible passage.",
+                        ),
+                        crate::stores::ai_chat_seed_store::AiQuickPrompt::new(
+                            "Cross-references",
+                            "List key Old and New Testament cross-references related to this passage.",
+                        ),
+                        crate::stores::ai_chat_seed_store::AiQuickPrompt::new(
+                            "Explain meaning",
+                            "Explain the main theological and practical meaning of these verses.",
+                        ),
+                        crate::stores::ai_chat_seed_store::AiQuickPrompt::new(
+                            "Original language",
+                            "Explain any notable Hebrew or Greek terms in these verses.",
+                        ),
+                    ],
+                    auto_prompt: None,
+                };
+                actions.ask_ai_context(payload);
+            }
+        })
+    };
+
+    let on_listen_here_cb = {
+        let ctx = bible_ctx_ref.clone();
+        use_callback(move |_: ()| {
+            let (tr, bk, chapter, target_opt, playing_reader) = ctx.borrow().clone();
+            let Some((reader, start_secs)) = target_opt else {
+                return;
+            };
+            let already_playing_same = playing_reader.as_deref() == Some(reader.as_str());
+            if already_playing_same {
+                if let Some(port) = lifecycle::playback_port() {
+                    port.seek_to(start_secs);
+                }
+            } else {
+                play_chapter_audio_at(
+                    chapter_data,
+                    &tr,
+                    &bk,
+                    chapter,
+                    &reader,
+                    Some(start_secs),
+                );
+            }
+        })
+    };
+
+    let on_share_cb = {
+        let ctx = bible_ctx_ref.clone();
+        use_callback(move |_: ()| {
+            let (trans_for_share, book_for_share, chapter, _, _) = ctx.borrow().clone();
+            if let Some(Ok(ref data)) = *chapter_data.read() {
+                let verses = selected_verses.read().clone();
+                if verses.is_empty() {
+                    return;
+                }
+                let verse_text_map = build_verse_text_map(&data.chapter.content);
+                let text_parts: Vec<String> = verses
+                    .iter()
+                    .filter_map(|v| verse_text_map.get(v).map(|t| format!("{v} {t}")))
+                    .collect();
+                let reference = format_selected_verses_reference(
+                    &data.book.common_name,
+                    chapter,
+                    &verses,
+                    &trans_for_share,
+                );
+                let url = bible_store::get_nostr_blue_bible_verse_url(
+                    &trans_for_share,
+                    &book_for_share,
+                    chapter,
+                    verses.first().copied(),
+                );
+                actions.share(ShareTarget::content(
+                    reference,
+                    url,
+                    ShareKind::BibleVerse,
+                    None,
+                    Some(text_parts.join(" ")),
+                ));
+            }
+        })
+    };
+
     // Clones for handlers
     let trans_for_copy = translation.clone();
     let trans_for_audio = translation.clone();
     let book_for_audio = book.clone();
-    let trans_for_listen = translation.clone();
-    let book_for_listen = book.clone();
-    #[cfg(feature = "ai_chat")]
-    let trans_for_ai = translation.clone();
     let trans_for_hl = translation.clone();
-    let trans_for_share = translation.clone();
-    let book_for_share = book.clone();
     let trans_for_card = translation.clone();
     let trans_for_reflections = translation.clone();
     let trans_for_picker = translation.clone();
@@ -1073,97 +1227,14 @@ pub fn FaithBibleChapter(
                     on_ask_ai: {
                         #[cfg(feature = "ai_chat")]
                         {
-                            let trans_ai = trans_for_ai.clone();
-                            let book_ai = book.clone();
-                            Some(EventHandler::new(move |_| {
-                                if let Some(Ok(ref data)) = *chapter_data.read() {
-                                    let verses = selected_verses.read().clone();
-                                    if verses.is_empty() {
-                                        return;
-                                    }
-                                    let verse_text_map = build_verse_text_map(&data.chapter.content);
-                                    let reference = format_selected_verses_reference(
-                                        &data.book.common_name,
-                                        chapter,
-                                        &verses,
-                                        &trans_ai,
-                                    );
-                                    let selected_lines: Vec<String> = verses
-                                        .iter()
-                                        .filter_map(|v| {
-                                            verse_text_map.get(v).map(|t| format!("{v} {t}"))
-                                        })
-                                        .collect();
-                                    let excerpt = selected_lines.join(" ");
-
-                                    // Include ±2 surrounding verses for literary context in hidden system grounding.
-                                    let min_v = verses.iter().copied().min().unwrap_or(1);
-                                    let max_v = verses.iter().copied().max().unwrap_or(min_v);
-                                    let surrounding: Vec<String> = (min_v.saturating_sub(2)..=max_v.saturating_add(2))
-                                        .filter(|v| !verses.contains(v))
-                                        .filter_map(|v| {
-                                            verse_text_map.get(&v).map(|t| format!("{v} {t}"))
-                                        })
-                                        .collect();
-                                    let mut system_context = format_bible_context_for_ai(
-                                        &reference,
-                                        &verses,
-                                        &verse_text_map,
-                                    );
-                                    if !surrounding.is_empty() {
-                                        system_context.push_str("\n\nSurrounding chapter context:\n");
-                                        system_context.push_str(&surrounding.join("\n"));
-                                    }
-
-                                    let payload = crate::stores::ai_chat_seed_store::AiContextPayload {
-                                        kind: crate::stores::ai_chat_seed_store::AiContextKind::Bible,
-                                        title: reference,
-                                        subtitle: Some(format!(
-                                            "{} · Chapter {} ({})",
-                                            data.book.common_name, chapter, trans_ai
-                                        )),
-                                        excerpt: if excerpt.chars().count() > 280 {
-                                            format!("{}…", excerpt.chars().take(280).collect::<String>())
-                                        } else {
-                                            excerpt
-                                        },
-                                        system_context,
-                                        source_path: Some(route_paths::faith_bible_chapter(
-                                            &trans_ai,
-                                            &book_ai,
-                                            chapter,
-                                            verses.first().copied(),
-                                        )),
-                                        suggested_prompts: vec![
-                                            crate::stores::ai_chat_seed_store::AiQuickPrompt::new(
-                                                "Historical context",
-                                                "Give concise historical and literary context for this Bible passage.",
-                                            ),
-                                            crate::stores::ai_chat_seed_store::AiQuickPrompt::new(
-                                                "Cross-references",
-                                                "List key Old and New Testament cross-references related to this passage.",
-                                            ),
-                                            crate::stores::ai_chat_seed_store::AiQuickPrompt::new(
-                                                "Explain meaning",
-                                                "Explain the main theological and practical meaning of these verses.",
-                                            ),
-                                            crate::stores::ai_chat_seed_store::AiQuickPrompt::new(
-                                                "Original language",
-                                                "Explain any notable Hebrew or Greek terms in these verses.",
-                                            ),
-                                        ],
-                                        auto_prompt: None,
-                                    };
-                                    actions.ask_ai_context(payload);
-                                }
-                            }))
+                            Some(on_ask_ai_cb)
                         }
                         #[cfg(not(feature = "ai_chat"))]
                         {
                             None
                         }
                     },
-                    on_highlight: Some(EventHandler::new(move |_| {
+                    on_highlight: move |_| {
                         if let Some(Ok(ref data)) = *chapter_data.read() {
                             let verses = selected_verses.read().clone();
                             if verses.is_empty() {
@@ -1186,8 +1257,8 @@ pub fn FaithBibleChapter(
                                 verses,
                             )));
                         }
-                    })),
-                    on_reflections: Some(EventHandler::new(move |_| {
+                    },
+                    on_reflections: move |_| {
                         if let Some(Ok(ref data)) = *chapter_data.read() {
                             let verses = selected_verses.read().clone();
                             if let Some(&first) = verses.first() {
@@ -1200,33 +1271,12 @@ pub fn FaithBibleChapter(
                                 social_sheet_verse.set(Some((first, reference, text)));
                             }
                         }
-                    })),
-                    on_compare: Some(EventHandler::new(move |_| {
+                    },
+                    on_compare: move |_| {
                         show_compare_modal.set(true);
-                    })),
-                    on_listen_here: listen_from_here_target.clone().map(|(reader, start_secs)| {
-                        let tr = trans_for_listen.clone();
-                        let bk = book_for_listen.clone();
-                        let already_playing_same =
-                            playing_this_chapter_reader.as_deref() == Some(reader.as_str());
-                        EventHandler::new(move |_| {
-                            if already_playing_same {
-                                if let Some(port) = lifecycle::playback_port() {
-                                    port.seek_to(start_secs);
-                                }
-                            } else {
-                                play_chapter_audio_at(
-                                    chapter_data,
-                                    &tr,
-                                    &bk,
-                                    chapter,
-                                    &reader,
-                                    Some(start_secs),
-                                );
-                            }
-                        })
-                    }),
-                    on_verse_card: Some(EventHandler::new(move |_| {
+                    },
+                    on_listen_here: listen_from_here_target.is_some().then_some(on_listen_here_cb),
+                    on_verse_card: move |_| {
                         if let Some(Ok(ref data)) = *chapter_data.read() {
                             let verses = selected_verses.read().clone();
                             if verses.is_empty() {
@@ -1245,39 +1295,8 @@ pub fn FaithBibleChapter(
                             );
                             verse_card_target.set(Some((text_parts.join(" "), reference)));
                         }
-                    })),
-                    on_share: is_authenticated.then_some(EventHandler::new(move |_| {
-                        if let Some(Ok(ref data)) = *chapter_data.read() {
-                            let verses = selected_verses.read().clone();
-                            if verses.is_empty() {
-                                return;
-                            }
-                            let verse_text_map = build_verse_text_map(&data.chapter.content);
-                            let text_parts: Vec<String> = verses
-                                .iter()
-                                .filter_map(|v| verse_text_map.get(v).map(|t| format!("{v} {t}")))
-                                .collect();
-                            let reference = format_selected_verses_reference(
-                                &data.book.common_name,
-                                chapter,
-                                &verses,
-                                &trans_for_share,
-                            );
-                            let url = bible_store::get_nostr_blue_bible_verse_url(
-                                &trans_for_share,
-                                &book_for_share,
-                                chapter,
-                                verses.first().copied(),
-                            );
-                            actions.share(ShareTarget::content(
-                                reference,
-                                url,
-                                ShareKind::BibleVerse,
-                                None,
-                                Some(text_parts.join(" ")),
-                            ));
-                        }
-                    })),
+                    },
+                    on_share: is_authenticated.then_some(on_share_cb),
                     on_clear: clear_selection,
                 }
             }

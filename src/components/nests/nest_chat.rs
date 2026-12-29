@@ -118,8 +118,7 @@ pub fn NestChat(props: NestChatProps) -> Element {
                 Filter::new()
                     .kind(Kind::from(1311))
                     .custom_tag(SingleLetterTag::from_char('a').unwrap(), a_tag.as_str())
-                    .since(chat_since)
-                    .limit(0),
+                    .since(chat_since),
             )
         } else {
             None

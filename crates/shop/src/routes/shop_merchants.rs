@@ -172,11 +172,11 @@ pub fn ShopMerchants() -> Element {
             ShopHeader {
                 active_tab: ShopHubTab::Merchants,
                 wot_only: Some(*wot_only.read()),
-                on_toggle_wot: Some(EventHandler::new(move |_| {
+                on_toggle_wot: move |_| {
                     wot_only.with_mut(|v| *v = !*v);
-                })),
+                },
                 initial_search: query.read().clone(),
-                on_search_change: Some(EventHandler::new(move |val| query.set(val))),
+                on_search_change: move |val| query.set(val),
             }
 
             div { class: "max-w-6xl mx-auto px-4 py-6 space-y-6",

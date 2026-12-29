@@ -86,10 +86,12 @@ pub fn BookmarkSetViewer(naddr: String) -> Element {
         }
 
         rsx! {
-            HydratedBookmarkSetBody {
-                key: "{ev.id}",
-                event: ev,
-                author_name: author_name.clone(),
+            for ev in std::iter::once(ev) {
+                HydratedBookmarkSetBody {
+                    key: "{ev.id}",
+                    event: ev,
+                    author_name: author_name.clone(),
+                }
             }
         }
     });

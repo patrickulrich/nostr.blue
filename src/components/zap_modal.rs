@@ -1205,9 +1205,7 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
             open: open,
             size: ModalSize::Md,
             class: "bg-background shadow-lg mx-4 max-h-[90vh] overflow-y-auto scrollbar-styled".to_string(),
-            on_close: Some(EventHandler::new(move |_| {
-                props.on_close.call(());
-            })),
+            on_close: Some(props.on_close),
             div { class: "flex items-center justify-between p-4 border-b border-border",
                 div { class: "min-w-0",
                     DialogTitle { class: "text-xl font-bold", "⚡ Zap {props.recipient_name}" }

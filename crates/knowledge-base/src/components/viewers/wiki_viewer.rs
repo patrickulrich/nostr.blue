@@ -881,9 +881,9 @@ pub fn WikiViewer(
                                                 .identifier(&wiki_page.article.identifier),
                                             ),
                                             pending_reply: Some(pending_comment_reply),
-                                            on_count_change: Some(EventHandler::new(move |c| {
+                                            on_count_change: move |c: usize| {
                                                 comment_count_sig.set(c);
-                                            })),
+                                            },
                                             cached_muted_posts: cached_muted_posts.read().clone(),
                                             cached_blocked_users: cached_blocked_users.read().clone(),
                                             cached_muted_words: cached_muted_words.read().clone(),
@@ -1180,7 +1180,7 @@ pub fn WikiViewer(
                     WikiPageNotFound {
                         identifier: identifier_for_notfound.clone(),
                         can_create: has_signer,
-                        on_create: Some(EventHandler::new(handle_create)),
+                        on_create: handle_create,
                     }
                 }
             }
@@ -1328,7 +1328,7 @@ fn BacklinksCollapsiblePanel(identifier: String) -> Element {
                     WikiBacklinks {
                         identifier,
                         class: "rounded-2xl bg-muted/30 border border-border/60 p-4".to_string(),
-                        on_count: Some(EventHandler::new(move |n: usize| count.set(Some(n)))),
+                        on_count: move |n: usize| count.set(Some(n)),
                     }
                 }
             }

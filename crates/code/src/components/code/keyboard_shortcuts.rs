@@ -111,9 +111,9 @@ pub fn CodeKeyboardShortcuts() -> Element {
                 open: open,
                 size: ModalSize::Md,
                 class: "p-6".to_string(),
-                on_close: Some(EventHandler::new(move |_| {
+                on_close: move |_| {
                     show_help.set(false);
-                })),
+                },
                 div { "data-code-shortcuts-help": "true",
                     DialogTitle { class: "text-lg font-bold mb-4", "Keyboard Shortcuts" }
 

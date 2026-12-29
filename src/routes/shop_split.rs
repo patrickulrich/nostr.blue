@@ -35,18 +35,22 @@ fn ensure_shop_chunk_initialized() {
                 },
             },
         );
-        lifecycle::register_commerce_rumor_ingestor(
-            nostrblue_shop::stores::shop_store::ingest_unwrapped_commerce_rumor,
-        );
         lifecycle::register_vertical_signal_reset_hook(|| {
             nostrblue_shop::stores::shop_store::clear_caches();
             nostrblue_shop::stores::shop_store::reset_orders_loaded_flag();
         });
+        // Use a detached runtime-lifetime task (never scope-bound `spawn`) so
+        // unmounting the first transient shop component cannot cancel DB init,
+        // and register/drain buffered NIP-17 commerce rumors ONLY AFTER
+        // `init_shop_store()` has opened `SHOP_DB` and loaded persisted orders.
         if dioxus::core::Runtime::try_current().is_some() {
-            spawn(async {
+            crate::platform::spawn::spawn_forever_catch_unwind("shop_chunk_init", async {
                 if let Err(e) = nostrblue_shop::stores::shop_store::init_shop_store().await {
                     log::warn!("Failed to initialize shop store: {e}");
                 }
+                lifecycle::register_commerce_rumor_ingestor(
+                    nostrblue_shop::stores::shop_store::ingest_unwrapped_commerce_rumor,
+                );
             });
         }
     });

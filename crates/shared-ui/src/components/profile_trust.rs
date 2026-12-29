@@ -158,7 +158,7 @@ pub fn ProfileTrustSheet(
             size: ModalSize::Md,
             label: "Web of Trust details".to_string(),
             class: "p-5 max-h-[85vh] overflow-y-auto scrollbar-styled".to_string(),
-            on_close: Some(EventHandler::new(move |_| open.set(false))),
+            on_close: move |_| open.set(false),
 
             div { class: "flex items-start justify-between gap-3 mb-4",
                 div { class: "flex items-center gap-2.5 min-w-0",
@@ -370,11 +370,11 @@ pub fn ReportUserModal(
             dismissible: !*submitting.read(),
             label: "Report user".to_string(),
             class: "p-6".to_string(),
-            on_close: Some(EventHandler::new(move |_| {
+            on_close: move |_| {
                 open.set(false);
                 error_msg.set(None);
                 success.set(false);
-            })),
+            },
 
             div { class: "flex items-center justify-between gap-2 mb-4",
                 div { class: "flex items-center gap-2 min-w-0",

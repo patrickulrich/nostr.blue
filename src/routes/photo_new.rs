@@ -170,7 +170,7 @@ pub fn PhotoNew() -> Element {
         && has_signer
         && (!is_cf || (cf_count > 0 && !has_unencryptable_remote));
 
-    let ingest_picked = Callback::new(move |files: Vec<Result<PickedFile, String>>| {
+    let ingest_picked = use_callback(move |files: Vec<Result<PickedFile, String>>| {
         for res in files {
             match res {
                 Ok(file) => {
@@ -235,7 +235,7 @@ pub fn PhotoNew() -> Element {
         }
     });
 
-    let apply_coords_to_location = Callback::new(move |(lat, lon): (f64, f64)| {
+    let apply_coords_to_location = use_callback(move |(lat, lon): (f64, f64)| {
         locating.set(true);
         spawn(async move {
             if let Ok(gh) = geohash::encode(geohash::Coord { x: lon, y: lat }, 5) {

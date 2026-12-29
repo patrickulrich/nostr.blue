@@ -258,11 +258,11 @@ pub fn ArticleHighlightModal(
             open,
             size: ModalSize::Md,
             class: "max-h-[85vh] overflow-hidden".to_string(),
-            on_close: Some(EventHandler::new(move |_| {
+            on_close: move |_| {
                 if !*submitting.peek() {
                     on_close.call(());
                 }
-            })),
+            },
             div { class: "flex items-center justify-between px-5 py-4 border-b border-border",
                 div { class: "flex items-center gap-2",
                     HighlighterIcon { class: "w-5 h-5 text-amber-500".to_string() }

@@ -162,7 +162,7 @@ pub fn ReactionButton(props: ReactionButtonProps) -> Element {
     // fires contextmenu for touch long-press), so this is a no-op there.
     let has_signer_for_lp = props.has_signer;
     let (mut lp_touch_start, lp_touch_move, lp_touch_end, lp_touch_cancel) = use_long_press(
-        Callback::new(move |_| {
+        use_callback(move |_: ()| {
             if has_signer_for_lp && !*show_picker.peek() {
                 #[cfg(not(feature = "web"))]
                 if let Some((x, y)) = *touch_anchor.peek() {

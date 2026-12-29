@@ -1,6 +1,7 @@
 //! BUD-10 `blossom:` URI & External Server Import Sheet for `/blossom`.
 //!
-//! Uses Dioxus 0.7 `use_action` so superseded imports auto-cancel cleanly.
+//! Uses explicit submission guards so in-flight Blossom imports cannot be
+//! cancelled or duplicated by re-clicks.
 
 use dioxus::prelude::*;
 
@@ -9,7 +10,7 @@ use crate::components::icons::{
 };
 use crate::components::modal::{DialogTitle, ModalSize};
 use crate::components::Modal;
-use crate::stores::media::blossom_store::{self, ExternalImportSummary};
+use crate::stores::media::blossom_store;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ImportTab {
@@ -25,70 +26,21 @@ pub fn ImportSheet(on_close: EventHandler<()>, on_imported: EventHandler<()>) ->
     let mut server_input = use_signal(String::new);
     let mut summary_msg = use_signal(|| None::<Result<String, String>>);
 
-    let mut import_uri_action = use_action(move |raw: String| async move {
-        let url = blossom_store::import_blossom_uri(&raw)
-            .await
-            .map_err(std::io::Error::other)?;
-        Ok::<String, std::io::Error>(url)
-    });
+    let mut importing_uri = use_signal(|| false);
+    let mut importing_server = use_signal(|| false);
 
-    let mut import_server_action = use_action(move |raw: String| async move {
-        let summary = blossom_store::import_from_external_server(&raw)
-            .await
-            .map_err(std::io::Error::other)?;
-        Ok::<ExternalImportSummary, std::io::Error>(summary)
-    });
-
-    // Surface completion results cleanly.
-    use_effect(move || {
-        if let Some(res) = import_uri_action.value() {
-            match res {
-                Ok(url_sig) => {
-                    let url = url_sig.read().clone();
-                    summary_msg.set(Some(Ok(format!(
-                        "Verified SHA-256 and mirrored into your primary server: {url}"
-                    ))));
-                    on_imported.call(());
-                }
-                Err(e) => {
-                    summary_msg.set(Some(Err(e.to_string())));
-                }
-            }
-        }
-    });
-
-    use_effect(move || {
-        if let Some(res) = import_server_action.value() {
-            match res {
-                Ok(sum_sig) => {
-                    let sum = sum_sig.read().clone();
-                    summary_msg.set(Some(Ok(format!(
-                        "Found {} blob(s) on source server: {} imported, {} already present, {} failed.",
-                        sum.found, sum.imported, sum.already_present, sum.failed
-                    ))));
-                    if sum.imported > 0 {
-                        on_imported.call(());
-                    }
-                }
-                Err(e) => {
-                    summary_msg.set(Some(Err(e.to_string())));
-                }
-            }
-        }
-    });
-
-    let busy = import_uri_action.pending() || import_server_action.pending();
+    let busy = *importing_uri.read() || *importing_server.read();
 
     rsx! {
         Modal {
             open: modal_shown,
             size: ModalSize::Md,
             class: "rounded-2xl overflow-hidden flex flex-col".to_string(),
-            on_close: Some(EventHandler::new(move |_| {
-                if !busy {
+            on_close: move |_| {
+                if !*importing_uri.peek() && !*importing_server.peek() {
                     on_close.call(());
                 }
-            })),
+            },
 
             div { class: "flex items-center justify-between px-5 py-4 border-b border-border",
                 div {
@@ -160,11 +112,32 @@ pub fn ImportSheet(on_close: EventHandler<()>, on_imported: EventHandler<()>) ->
                             disabled: busy || uri_input.read().trim().is_empty(),
                             class: "w-full inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl bg-primary text-primary-foreground hover:bg-primary/90 text-xs font-semibold transition cursor-pointer disabled:opacity-50",
                             onclick: move |_| {
+                                if *importing_uri.peek() || *importing_server.peek() {
+                                    return;
+                                }
+                                let raw = uri_input.peek().trim().to_string();
+                                if raw.is_empty() {
+                                    return;
+                                }
                                 summary_msg.set(None);
-                                import_uri_action.call(uri_input.read().trim().to_string());
+                                importing_uri.set(true);
+                                spawn(async move {
+                                    match blossom_store::import_blossom_uri(&raw).await {
+                                        Ok(url) => {
+                                            summary_msg.set(Some(Ok(format!(
+                                                "Verified SHA-256 and mirrored into your primary server: {url}"
+                                            ))));
+                                            on_imported.call(());
+                                        }
+                                        Err(e) => {
+                                            summary_msg.set(Some(Err(e)));
+                                        }
+                                    }
+                                    importing_uri.set(false);
+                                });
                             },
                             DownloadIcon { class: "w-3.5 h-3.5".to_string() }
-                            if import_uri_action.pending() { "Resolving & Verifying…" } else { "Import Blob" }
+                            if *importing_uri.read() { "Resolving & Verifying…" } else { "Import Blob" }
                         }
                     }
                 } else {
@@ -187,11 +160,35 @@ pub fn ImportSheet(on_close: EventHandler<()>, on_imported: EventHandler<()>) ->
                             disabled: busy || server_input.read().trim().is_empty(),
                             class: "w-full inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl bg-primary text-primary-foreground hover:bg-primary/90 text-xs font-semibold transition cursor-pointer disabled:opacity-50",
                             onclick: move |_| {
+                                if *importing_uri.peek() || *importing_server.peek() {
+                                    return;
+                                }
+                                let raw = server_input.peek().trim().to_string();
+                                if raw.is_empty() {
+                                    return;
+                                }
                                 summary_msg.set(None);
-                                import_server_action.call(server_input.read().trim().to_string());
+                                importing_server.set(true);
+                                spawn(async move {
+                                    match blossom_store::import_from_external_server(&raw).await {
+                                        Ok(sum) => {
+                                            summary_msg.set(Some(Ok(format!(
+                                                "Found {} blob(s) on source server: {} imported, {} already present, {} failed.",
+                                                sum.found, sum.imported, sum.already_present, sum.failed
+                                            ))));
+                                            if sum.imported > 0 {
+                                                on_imported.call(());
+                                            }
+                                        }
+                                        Err(e) => {
+                                            summary_msg.set(Some(Err(e)));
+                                        }
+                                    }
+                                    importing_server.set(false);
+                                });
                             },
                             CloudIcon { class: "w-3.5 h-3.5".to_string() }
-                            if import_server_action.pending() { "Importing Library…" } else { "Import Missing Blobs" }
+                            if *importing_server.read() { "Importing Library…" } else { "Import Missing Blobs" }
                         }
                     }
                 }

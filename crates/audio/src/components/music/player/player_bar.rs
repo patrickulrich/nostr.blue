@@ -242,6 +242,7 @@ fn BarScrubberRow(effective_speed: f64) -> Element {
 
 #[component]
 pub fn PlayerBar() -> Element {
+    let mut show_share_modal = use_signal(|| false);
     let store = MUSIC_PLAYER.resolve();
     let Some(track) = store.current_track().cloned() else {
         return rsx! {};
@@ -260,8 +261,6 @@ pub fn PlayerBar() -> Element {
     let active_sheet = *store.active_sheet().read();
     let is_downloaded =
         crate::stores::downloads::store::completed_download_id_for_track(&track).is_some();
-
-    let mut show_share_modal = use_signal(|| false);
 
     let art_url = track
         .album_art_url

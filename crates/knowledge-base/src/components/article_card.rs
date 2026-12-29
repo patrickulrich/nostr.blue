@@ -20,6 +20,39 @@ use nostr::event::Event as NostrEvent;
 use nostr::prelude::{Coordinate, Nip19Coordinate, RelayUrl, ToBech32};
 
 /// Visual layout variant for [`ArticleCard`].
+/// Render a keyed hashtag chip for `ArticleCard` loops.
+fn render_article_tag_chip(
+    tag: String,
+    idx: usize,
+    on_tag_click: Option<EventHandler<String>>,
+) -> Element {
+    if let Some(cb) = on_tag_click {
+        let tag_click = tag.clone();
+        rsx! {
+            button {
+                key: "tag-{idx}-{tag}",
+                r#type: "button",
+                class: "px-2 py-0.5 text-[11px] font-medium rounded-full bg-muted/80 text-muted-foreground hover:bg-blue-500/12 hover:text-blue-500 transition cursor-pointer",
+                onclick: move |e: MouseEvent| {
+                    e.stop_propagation();
+                    cb.call(tag_click.clone());
+                },
+                "#{tag}"
+            }
+        }
+    } else {
+        rsx! {
+            Link {
+                key: "tag-{idx}-{tag}",
+                to: crate::route_paths::hashtag(&(tag.clone())),
+                onclick: move |e: MouseEvent| e.stop_propagation(),
+                class: "px-2 py-0.5 text-[11px] font-medium rounded-full bg-muted/80 text-muted-foreground hover:bg-blue-500/12 hover:text-blue-500 transition",
+                "#{tag}"
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ArticleCardVariant {
     /// Balanced editorial card used in grids, Home feed, Profile, Notifications, and embeds.
@@ -143,6 +176,7 @@ pub fn ArticleCard(
     let author_pubkey = event.pubkey.to_hex();
     let author_metadata = use_author_metadata(author_pubkey.clone());
     let visibility = crate::stores::social::content_policy::use_event_visibility(event.clone());
+    let mut is_bookmarking = use_signal(|| false);
     if matches!(
         *visibility.read(),
         crate::stores::social::content_policy::VisibilityDecision::Hidden(_)
@@ -194,7 +228,6 @@ pub fn ArticleCard(
         .is_some_and(bookmarks::is_bookmarked)
         || bookmarks::is_bookmarked(&event_id_hex);
     let has_signer = *nostr_client::HAS_SIGNER.read();
-    let mut is_bookmarking = use_signal(|| false);
 
     let on_bookmark_click = {
         let coord_opt = coordinate.clone();
@@ -326,33 +359,7 @@ pub fn ArticleCard(
         }
     };
 
-    let render_tag_chip = |tag: String, idx: usize| {
-        if let Some(cb) = on_tag_click {
-            let tag_click = tag.clone();
-            rsx! {
-                button {
-                    key: "tag-{idx}-{tag}",
-                    r#type: "button",
-                    class: "px-2 py-0.5 text-[11px] font-medium rounded-full bg-muted/80 text-muted-foreground hover:bg-blue-500/12 hover:text-blue-500 transition cursor-pointer",
-                    onclick: move |e: MouseEvent| {
-                        e.stop_propagation();
-                        cb.call(tag_click.clone());
-                    },
-                    "#{tag}"
-                }
-            }
-        } else {
-            rsx! {
-                Link {
-                    key: "tag-{idx}-{tag}",
-                    to: crate::route_paths::hashtag(&(tag.clone())),
-                    onclick: move |e: MouseEvent| e.stop_propagation(),
-                    class: "px-2 py-0.5 text-[11px] font-medium rounded-full bg-muted/80 text-muted-foreground hover:bg-blue-500/12 hover:text-blue-500 transition",
-                    "#{tag}"
-                }
-            }
-        }
-    };
+    let render_tag_chip = |tag: String, idx: usize| render_article_tag_chip(tag, idx, on_tag_click);
 
     match variant {
         ArticleCardVariant::Featured => rsx! {

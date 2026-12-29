@@ -60,11 +60,19 @@ pub fn ListsQuietFollows() -> Element {
     });
 
     use_effect(move || {
-        if !*nostr_client::CLIENT_INITIALIZED.read() || !is_authenticated {
+        let client_ready = *nostr_client::CLIENT_INITIALIZED.read();
+        let is_auth = auth_store::AUTH_STATE.read().is_authenticated;
+        let has_signer = *HAS_SIGNER.read();
+        let relays_applied = *crate::stores::relay::USER_RELAYS_APPLIED.read();
+        let days = *quiet_days.read();
+        if !client_ready || !is_auth {
             loading.set(false);
             return;
         }
-        let days = *quiet_days.read();
+        if has_signer && !relays_applied {
+            loading.set(true);
+            return;
+        }
         run_scan.call(days);
     });
 

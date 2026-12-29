@@ -568,7 +568,7 @@ pub fn NoteCard(props: NoteCardProps) -> Element {
                 if let Some(reason) = content_filter.hidden_reason() {
                     HiddenPostBanner {
                         reason,
-                        on_show: EventHandler::new(move |_| content_filter.show_anyway()),
+                        on_show: move |_| content_filter.show_anyway(),
                     }
                 }
             } else {

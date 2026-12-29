@@ -303,7 +303,7 @@ pub fn WalletHub(
         ));
     };
 
-    let handle_universal_input = Callback::new(move |parsed: UniversalWalletInput| match parsed {
+    let handle_universal_input = use_callback(move |parsed: UniversalWalletInput| match parsed {
         UniversalWalletInput::Clink(ClinkPointer::Offer(offer)) => {
             if let Ok(encoded) = offer.encode() {
                 offer_sheet_bech32.set(encoded);
@@ -472,8 +472,14 @@ pub fn WalletHub(
         _ => {}
     });
 
-    // Route incoming `?uri=` deep links once per distinct URI string.
-    let incoming_uri = uri.filter(|s| !s.trim().is_empty());
+    // Route incoming `?uri=` deep links once per distinct URI string (recovering
+    // cold-boot raw query params or `b64u:` encoded multi-param URIs intact).
+    let incoming_uri = nostrblue_core::stores::ui::resolve_router_query_param(
+        &["/wallet", "/scruplewallet"],
+        "uri",
+        uri,
+    )
+    .filter(|s| !s.trim().is_empty());
     use_effect(use_reactive((&incoming_uri,), move |(maybe_uri,)| {
         let Some(raw) = maybe_uri else {
             return;
@@ -792,9 +798,9 @@ pub fn WalletHub(
                 open: add_debit_modal_open,
                 initial_pointer: add_debit_initial.read().clone(),
                 on_close: move |_| add_debit_modal_open.set(false),
-                on_added: Some(EventHandler::new(move |_| {
+                on_added: move |_| {
                     navigate_hub(WalletAssetTab::Bitcoin, Some(BitcoinSubWallet::Clink));
-                })),
+                },
             }
         }
     }

@@ -55,12 +55,16 @@ pub fn GuideBrowser() -> Element {
             }
             if tab() == "BTCMap saves" {
                 if let Some(pk) = auth_store::get_pubkey() {
-                    SavedMerchants { key: "{pk}" }
+                    for _ in std::iter::once(()) {
+                        SavedMerchants { key: "{pk}" }
+                    }
                 } else {
                     p { "Sign in to access saved Bitcoin merchants." }
                 }
             } else {
-                GuideList { key: "{tab}", mine: tab() == "My guides" }
+                for _ in std::iter::once(()) {
+                    GuideList { key: "{tab}", mine: tab() == "My guides" }
+                }
             }
         }
     }
@@ -433,7 +437,11 @@ async fn resolve(event: &NostrEvent) -> Result<Guide, String> {
 }
 #[component]
 pub fn PlaceGuide(naddr: String) -> Element {
-    rsx! { GuideBody { key: "{naddr}", naddr } }
+    rsx! {
+        for naddr in std::iter::once(naddr) {
+            GuideBody { key: "{naddr}", naddr }
+        }
+    }
 }
 
 #[component]

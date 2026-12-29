@@ -78,7 +78,6 @@ pub fn VoiceViewer(voice_id: String) -> Element {
                     .kinds([Kind::TextNote, Kind::VoiceMessageReply, Kind::Comment])
                     .event(id)
                     .since(reply_since)
-                    .limit(0)
             });
         use_relay_subscription(reply_filter, move |event: &nostr::event::Event| {
             let already_exists = replies.peek().iter().any(|e| e.id == event.id);

@@ -267,7 +267,7 @@ pub fn RateEntityModal(
             open,
             size: ModalSize::Md,
             class: "bg-background p-5 sm:p-6 mx-4".to_string(),
-            on_close: Some(EventHandler::new(move |_| on_close.call(()))),
+            on_close: Some(on_close),
             div { class: "space-y-4",
                 div { class: "flex items-start justify-between gap-2",
                     div {
@@ -294,7 +294,7 @@ pub fn RateEntityModal(
                     StarRatingRow {
                         rating: *stars.read(),
                         size_class: "w-8 h-8".to_string(),
-                        on_select: Some(EventHandler::new(move |val: f64| stars.set(val))),
+                        on_select: move |val: f64| stars.set(val),
                     }
                     span { class: "text-xs font-semibold text-muted-foreground",
                         {format!("{:.0} out of 5 stars", *stars.read())}

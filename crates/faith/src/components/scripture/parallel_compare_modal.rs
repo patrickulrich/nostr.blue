@@ -99,7 +99,7 @@ pub fn ParallelCompareModal(
             open,
             size: ModalSize::Lg,
             class: "max-h-[82vh] overflow-hidden flex flex-col".to_string(),
-            on_close: Some(EventHandler::new(move |_| on_close.call(()))),
+            on_close: move |_| on_close.call(()),
             div { class: "flex items-center justify-between p-4 border-b border-border shrink-0",
                 div {
                     DialogTitle { class: "text-lg font-bold", "Compare Translations" }

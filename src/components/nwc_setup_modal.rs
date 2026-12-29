@@ -43,7 +43,7 @@ pub fn NwcSetupModal(
             open: open,
             size: ModalSize::Md,
             class: "p-6".to_string(),
-            on_close: Some(EventHandler::new(move |_| on_close.call(()))),
+            on_close: Some(on_close),
             div { class: "flex items-center justify-between mb-4",
                 DialogTitle { class: "text-xl font-bold text-foreground flex items-center gap-2",
                     ZapIcon { class: "w-5 h-5 text-amber-500".to_string() }

@@ -156,7 +156,7 @@ pub fn OpmlModal(on_close: EventHandler<()>) -> Element {
             open: open,
             size: ModalSize::Lg,
             class: "rounded-xl overflow-hidden".to_string(),
-            on_close: Some(EventHandler::new(move |_| on_close.call(()))),
+            on_close: move |_| on_close.call(()),
             div { class: "p-4 border-b border-border flex items-center justify-between",
                 DialogTitle { class: "text-lg font-bold", "OPML Import & Export" }
                 button {

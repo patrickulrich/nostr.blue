@@ -59,6 +59,23 @@ pub fn StoryViewer(
     if groups.is_empty() {
         return rsx! {};
     }
+    rsx! {
+        StoryViewerInner {
+            groups,
+            start_group,
+            start_story,
+            on_close,
+        }
+    }
+}
+
+#[component]
+fn StoryViewerInner(
+    groups: Vec<StoryGroup>,
+    start_group: usize,
+    start_story: Option<usize>,
+    on_close: EventHandler<()>,
+) -> Element {
     let start_group = start_group.min(groups.len() - 1);
     let nav = navigator();
     let toast = consume_toast();
@@ -405,59 +422,67 @@ pub fn StoryViewer(
     let media_element = rsx! {
         if let Some(enc) = story.media.encryption.clone() {
             if is_video {
-                EncryptedMediaVideo {
-                    key: "enc-vid-{story.id}",
-                    url: story.media.url.clone(),
-                    mime: story.media.mime.clone(),
-                    encryption: enc,
-                    sha256: story.media.sha256.clone(),
-                    plain_sha256: story.media.plain_sha256.clone(),
-                    preview_url: story.media.preview.clone(),
-                    preview_encryption: story.media.preview_encryption.clone(),
-                    preview_sha256: story.media.preview_sha256.clone(),
-                    preview_plain_sha256: story.media.preview_plain_sha256.clone(),
-                    blurhash: story.media.blurhash.clone(),
-                    thumbhash: story.media.thumbhash.clone(),
-                    muted: is_muted,
-                    video_dom_id: video_element_id.clone(),
-                    on_ended: move |_| forward_for_ended.call(()),
+                for enc in std::iter::once(enc) {
+                    EncryptedMediaVideo {
+                        key: "enc-vid-{story.id}",
+                        url: story.media.url.clone(),
+                        mime: story.media.mime.clone(),
+                        encryption: enc,
+                        sha256: story.media.sha256.clone(),
+                        plain_sha256: story.media.plain_sha256.clone(),
+                        preview_url: story.media.preview.clone(),
+                        preview_encryption: story.media.preview_encryption.clone(),
+                        preview_sha256: story.media.preview_sha256.clone(),
+                        preview_plain_sha256: story.media.preview_plain_sha256.clone(),
+                        blurhash: story.media.blurhash.clone(),
+                        thumbhash: story.media.thumbhash.clone(),
+                        muted: is_muted,
+                        video_dom_id: video_element_id.clone(),
+                        on_ended: move |_| forward_for_ended.call(()),
+                    }
                 }
             } else {
-                EncryptedMediaImage {
-                    key: "enc-img-{story.id}",
-                    url: story.media.url.clone(),
-                    mime: story.media.mime.clone(),
-                    encryption: enc,
-                    sha256: story.media.sha256.clone(),
-                    plain_sha256: story.media.plain_sha256.clone(),
-                    alt: "Close Friends story".to_string(),
-                    dim: story.media.width.zip(story.media.height),
-                    blurhash: story.media.blurhash.clone(),
-                    thumbhash: story.media.thumbhash.clone(),
-                    container_class: "w-full h-full".to_string(),
-                    class: "w-full h-full object-contain".to_string(),
-                    reserve_aspect: false,
+                for enc in std::iter::once(enc) {
+                    EncryptedMediaImage {
+                        key: "enc-img-{story.id}",
+                        url: story.media.url.clone(),
+                        mime: story.media.mime.clone(),
+                        encryption: enc,
+                        sha256: story.media.sha256.clone(),
+                        plain_sha256: story.media.plain_sha256.clone(),
+                        alt: "Close Friends story".to_string(),
+                        dim: story.media.width.zip(story.media.height),
+                        blurhash: story.media.blurhash.clone(),
+                        thumbhash: story.media.thumbhash.clone(),
+                        container_class: "w-full h-full".to_string(),
+                        class: "w-full h-full object-contain".to_string(),
+                        reserve_aspect: false,
+                    }
                 }
             }
         } else if is_video {
-            video {
-                key: "pub-vid-{story.id}",
-                id: "{video_element_id}",
-                class: "w-full h-full object-contain",
-                src: "{story.media.url}",
-                autoplay: may_play,
-                muted: is_muted,
-                "playsinline": "true",
-                poster: story.media.preview.clone().unwrap_or_default(),
-                onended: move |_| forward_for_ended.call(()),
+            for _ in std::iter::once(()) {
+                video {
+                    key: "pub-vid-{story.id}",
+                    id: "{video_element_id}",
+                    class: "w-full h-full object-contain",
+                    src: "{story.media.url}",
+                    autoplay: may_play,
+                    muted: is_muted,
+                    "playsinline": "true",
+                    poster: story.media.preview.clone().unwrap_or_default(),
+                    onended: move |_| forward_for_ended.call(()),
+                }
             }
         } else {
-            img {
-                key: "pub-img-{story.id}",
-                id: "{image_element_id}",
-                class: "w-full h-full object-contain",
-                src: "{story.media.url}",
-                alt: "Story",
+            for _ in std::iter::once(()) {
+                img {
+                    key: "pub-img-{story.id}",
+                    id: "{image_element_id}",
+                    class: "w-full h-full object-contain",
+                    src: "{story.media.url}",
+                    alt: "Story",
+                }
             }
         }
     };

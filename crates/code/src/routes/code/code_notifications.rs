@@ -135,9 +135,9 @@ pub fn CodeNotifications() -> Element {
         CodeHubShell {
             active_tab: CodeHubTab::Notifications,
             wot_only: Some(wot_active),
-            on_toggle_wot: Some(EventHandler::new(move |_| {
+            on_toggle_wot: move |_| {
                 wot_only.with_mut(|v| *v = !*v);
-            })),
+            },
             max_width: "max-w-4xl".to_string(),
             div { class: "space-y-4",
                 // Filter chips

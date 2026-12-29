@@ -681,7 +681,6 @@ pub fn LiveChat(
                                                 .map(|m| m.content.chars().take(64).collect::<String>())
                                         });
                                         let msg_for_reply = message.clone();
-                                        let msg_id_for_pin = message.id.to_hex();
                                         rsx! {
                                             ChatMessage {
                                                 key: "{message.id}",
@@ -691,7 +690,7 @@ pub fn LiveChat(
                                                 cached_blocked_users: cached_blocked_users.read().clone(),
                                                 cached_muted_words: cached_muted_words.read().clone(),
                                                 on_reply: move |_| reply_to.set(Some(msg_for_reply.clone())),
-                                                on_pin: on_pin_message.map(|cb| EventHandler::new(move |_| cb.call(msg_id_for_pin.clone()))),
+                                                on_pin: on_pin_message,
                                             }
                                         }
                                     }
@@ -920,7 +919,7 @@ fn ChatMessage(
     #[props(default = None)] cached_blocked_users: Option<Rc<HashSet<String>>>,
     #[props(default = None)] cached_muted_words: Option<Rc<HashSet<String>>>,
     on_reply: EventHandler<()>,
-    #[props(default)] on_pin: Option<EventHandler<()>>,
+    #[props(default)] on_pin: Option<EventHandler<String>>,
 ) -> Element {
     let author_pubkey = event.pubkey.to_hex();
     let mut is_author_blocked = use_signal(|| None::<bool>);
@@ -1061,12 +1060,13 @@ fn ChatMessage(
                             if let Some(ref pin_cb) = on_pin {
                                 {
                                     let pin_cb = *pin_cb;
+                                    let pin_msg_id = event.id.to_hex();
                                     rsx! {
                                         button {
                                             r#type: "button",
                                             class: "text-[10px] text-muted-foreground hover:text-foreground px-1",
                                             title: "Pin message",
-                                            onclick: move |_| pin_cb.call(()),
+                                            onclick: move |_| pin_cb.call(pin_msg_id.clone()),
                                             "📌"
                                         }
                                     }

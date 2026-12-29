@@ -347,7 +347,7 @@ pub fn MostroCreateOrder(
 
     use_mostro_back_dismiss(
         *show_discover_modal.read(),
-        EventHandler::new(move |_| show_discover_modal.set(false)),
+        use_callback(move |()| show_discover_modal.set(false)),
     );
 
     let content_hash = use_memo(move || {
@@ -648,7 +648,7 @@ pub fn MostroCreateOrder(
             !fiat_amount.read().trim().is_empty()
         };
 
-    let on_submit_order = move |()| {
+    let on_submit_order = use_callback(move |()| {
         if *submitting.peek() {
             return;
         }
@@ -1418,7 +1418,7 @@ pub fn MostroCreateOrder(
             nav.replace(crate::route_paths::mostro_trade_detail(&(order_id_for_nav)));
             submitting.set(false);
         });
-    };
+    });
 
     let suggested_methods = payment_methods_for_currency(&fc_upper);
     let current_pm_text = payment_method.read().clone();
@@ -1475,11 +1475,11 @@ pub fn MostroCreateOrder(
             submitting_label: "Publishing…".to_string(),
             can_submit: can_submit_form,
             is_submitting: *submitting.read(),
-            on_submit: EventHandler::new(on_submit_order),
+            on_submit: Some(on_submit_order),
             header_actions: Some(daemon_header_btn),
             draft_badge,
             error: error.read().clone(),
-            on_dismiss_error: EventHandler::new(move |_| error.set(None)),
+            on_dismiss_error: move |_| error.set(None),
             has_unsaved_changes: *unsaved.is_dirty.read(),
 
             if *show_discover_modal.read() {

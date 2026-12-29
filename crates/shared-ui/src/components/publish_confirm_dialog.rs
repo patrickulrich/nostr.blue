@@ -21,7 +21,7 @@ pub struct PublishConfirmDialogProps {
     #[props(default)]
     pub summary: String,
     /// Article content (markdown)
-    pub content: String,
+    pub content: ReadSignal<String>,
     /// Cover image URL (optional)
     #[props(default)]
     pub cover_image: String,
@@ -37,24 +37,23 @@ pub struct PublishConfirmDialogProps {
 pub fn PublishConfirmDialog(props: PublishConfirmDialogProps) -> Element {
     let mut promote_to_feed = use_signal(|| false);
     let mut open = props.open;
-    let content_for_preview = props.content.clone();
-    let content_for_count = props.content.clone();
+    let content = props.content;
     use_effect(move || {
         if *open.read() {
             promote_to_feed.set(false);
         }
     });
     let content_preview = use_memo(move || {
-        let content = &content_for_preview;
+        let content = content.read();
         if content.chars().count() > 500 {
             let truncated: String = content.chars().take(500).collect();
             let end = truncated.rfind(' ').unwrap_or(truncated.len());
             format!("{}...", render_markdown(&truncated[..end]))
         } else {
-            render_markdown(content)
+            render_markdown(&content)
         }
     });
-    let word_count = content_for_count.split_whitespace().count();
+    let word_count = content.read().split_whitespace().count();
     let read_time = (word_count as f32 / 200.0).ceil() as usize;
     let handle_confirm = {
         let on_confirm = props.on_confirm;
@@ -75,7 +74,7 @@ pub fn PublishConfirmDialog(props: PublishConfirmDialogProps) -> Element {
     rsx! {
         Modal {
             open,
-            on_close: Some(EventHandler::new(move |_| dismiss.call(()))),
+            on_close: move |_| dismiss.call(()),
             class: "w-full max-w-2xl p-0 overflow-hidden".to_string(),
             div { class: "w-full max-h-[80vh] flex flex-col",
                 div { class: "flex items-center justify-between p-4 border-b border-border",

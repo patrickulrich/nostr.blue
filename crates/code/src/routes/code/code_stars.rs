@@ -151,7 +151,7 @@ pub fn CodeStars() -> Element {
     rsx! {
         CodeHubShell {
             active_tab: CodeHubTab::Stars,
-            on_search_change: Some(EventHandler::new(move |val: String| search_query.set(val))),
+            on_search_change: move |val: String| search_query.set(val),
             div { class: "space-y-4",
                 div { class: "flex items-center justify-between gap-3 flex-wrap",
                     div { class: "flex items-center gap-1.5",

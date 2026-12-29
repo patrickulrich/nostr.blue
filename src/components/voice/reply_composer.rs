@@ -101,7 +101,7 @@ pub fn VoiceReplyComposer(
             anchor: ModalAnchor::Top,
             size: ModalSize::Xl,
             class: "bg-card border border-border overflow-hidden".to_string(),
-            on_close: Some(EventHandler::new(move |_| on_close.call(()))),
+            on_close: Some(on_close),
             div { class: "flex items-center justify-between px-5 py-4 border-b border-border",
                 div { class: "flex items-center gap-2",
                     MicrophoneIcon { class: "w-5 h-5 text-blue-500".to_string() }

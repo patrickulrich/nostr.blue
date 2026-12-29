@@ -121,6 +121,7 @@ pub fn open_mini_player(
     poster: Option<String>,
     is_replay: bool,
 ) {
+    crate::stores::video_store::ensure_video_live_reset_hook_registered();
     let store = LIVE_MINI_PLAYER.resolve();
     store.active().set(true);
     store.naddr().set(naddr);
@@ -159,6 +160,7 @@ pub fn live_stream_for_host_tracked(pubkey_hex: &str) -> Option<LiveHostEntry> {
 
 /// Index observed kind-30311 events into `LIVE_NOW_BY_HOST` and `event_cache::ADDRESSABLES`.
 pub fn record_observed_live_streams(events: &[Event]) {
+    crate::stores::video_store::ensure_video_live_reset_hook_registered();
     let now = crate::platform::timestamp::now_secs();
     let mut host_map = LIVE_NOW_BY_HOST.resolve();
     for ev in events {
@@ -214,6 +216,7 @@ pub fn record_observed_live_nests(
     spaces: &[MeetingSpace],
     presence_counts: &HashMap<String, usize>,
 ) {
+    crate::stores::video_store::ensure_video_live_reset_hook_registered();
     let now = crate::platform::timestamp::now_secs();
     let stale_limit = nostrblue_protocol::nips::nip53::LIVE_STREAM_STALE_SECS;
     let host_map = LIVE_NOW_BY_HOST.resolve();

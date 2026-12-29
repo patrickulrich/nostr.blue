@@ -1055,10 +1055,10 @@ pub fn PinboardViewer(naddr: String) -> Element {
             && let Some((slide_pin, slide_img, slide_title)) = visual_pins.get(idx)
         {
             Modal {
-                open: use_signal(|| true),
+                open: true,
                 size: ModalSize::Lg,
                 class: "bg-black/95 text-white p-4 mx-2 max-h-[92vh] overflow-hidden flex flex-col".to_string(),
-                on_close: Some(EventHandler::new(move |_| slideshow_index.set(None))),
+                on_close: move |_| slideshow_index.set(None),
                 div { class: "flex items-center justify-between gap-2 pb-3",
                     span { class: "text-xs text-white/70 font-medium",
                         {format!("{} / {} · {}", idx + 1, visual_pins.len(), slide_title)}
@@ -1108,10 +1108,10 @@ pub fn PinboardViewer(naddr: String) -> Element {
         // 1-Tap Remix Board Modal
         if *show_remix_modal.read() {
             Modal {
-                open: use_signal(|| true),
+                open: true,
                 size: ModalSize::Md,
                 class: "bg-background p-5 mx-4".to_string(),
-                on_close: Some(EventHandler::new(move |_| show_remix_modal.set(false))),
+                on_close: move |_| show_remix_modal.set(false),
                 div { class: "space-y-4",
                     div { class: "flex items-center justify-between",
                         DialogTitle { class: "text-lg font-bold flex items-center gap-2",

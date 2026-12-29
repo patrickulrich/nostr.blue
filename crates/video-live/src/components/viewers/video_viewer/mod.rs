@@ -187,16 +187,20 @@ pub fn VideoViewer(video_id: String) -> Element {
 
     if is_vertical_video(event.kind.as_u16()) {
         rsx! {
-            VertsPlayer {
-                key: "short-{event.id}",
-                single_event: Some(event),
-                open_panel_by_default_on_desktop: true,
-                fallback_back_route: Some(crate::route_paths::videos().into()),
+            for event in std::iter::once(event) {
+                VertsPlayer {
+                    key: "short-{event.id}",
+                    single_event: Some(event),
+                    open_panel_by_default_on_desktop: true,
+                    fallback_back_route: Some(crate::route_paths::videos().into()),
+                }
             }
         }
     } else {
         rsx! {
-            LandscapePlayer { key: "land-{event.id}", event }
+            for event in std::iter::once(event) {
+                LandscapePlayer { key: "land-{event.id}", event }
+            }
         }
     }
 }

@@ -87,11 +87,11 @@ pub fn MostroNodeInfo() -> Element {
 
     use_mostro_back_dismiss(
         *show_discovery.read(),
-        EventHandler::new(move |_| show_discovery.set(false)),
+        use_callback(move |()| show_discovery.set(false)),
     );
     use_mostro_back_dismiss(
         *trust_sheet_open.read(),
-        EventHandler::new(move |_| trust_sheet_open.set(false)),
+        use_callback(move |()| trust_sheet_open.set(false)),
     );
 
     let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();

@@ -22,7 +22,8 @@ pub fn CodePages() -> Element {
     let (_, cached_blocked_users, _) = use_mute_block_cache();
     let stale_gen = use_stale_guard();
 
-    use_effect(use_reactive(&reload_tick, move |_tick| {
+    use_effect(move || {
+        let _tick = *reload_tick.read();
         let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
         if !client_initialized {
             return;
@@ -48,7 +49,7 @@ pub fn CodePages() -> Element {
                 }
             }
         });
-    }));
+    });
 
     let wot_active = *wot_only.read();
     let blocked = cached_blocked_users.read().clone();
@@ -57,10 +58,10 @@ pub fn CodePages() -> Element {
         CodeHubShell {
             active_tab: CodeHubTab::Pages,
             wot_only: Some(wot_active),
-            on_toggle_wot: Some(EventHandler::new(move |_| {
+            on_toggle_wot: move |_| {
                 wot_only.with_mut(|v| *v = !*v);
-            })),
-            on_search_change: Some(EventHandler::new(move |val: String| search.set(val))),
+            },
+            on_search_change: move |val: String| search.set(val),
             div { class: "space-y-5",
                 div { class: "rounded-2xl bg-card border border-border/60 shadow-xs p-4 flex items-center justify-between gap-3 flex-wrap",
                     div { class: "flex items-start gap-3",

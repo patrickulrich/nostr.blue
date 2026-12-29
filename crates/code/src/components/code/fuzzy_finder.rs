@@ -104,9 +104,9 @@ pub fn FuzzyFinder(
             anchor: ModalAnchor::Top,
             size: ModalSize::Lg,
             class: "overflow-hidden".to_string(),
-            on_close: Some(EventHandler::new(move |_| {
+            on_close: move |_| {
                 on_close.call(());
-            })),
+            },
             div { class: "flex flex-col",
                 onkeydown: move |evt: Event<KeyboardData>| {
                     match evt.key() {

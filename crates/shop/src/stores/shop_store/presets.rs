@@ -145,6 +145,7 @@ pub fn snapshot_shopper_presets_for_sync() -> Option<ShopperPresetsData> {
 
 /// Apply shopper presets restored from an authoritative (non-cache) NIP-44 `UserPrefsBlob`.
 pub fn apply_synced_shopper_presets(remote: ShopperPresetsData) {
+    super::ensure_shop_reset_hook_registered();
     if SHOPPER_PRESETS.peek().device_local_only {
         // Respect the local device's explicit opt-out from cloud sync.
         return;
@@ -168,6 +169,7 @@ pub async fn load_device_local_shopper_presets() {
 /// Persist updated shopper presets either strictly locally (`device_local_only`)
 /// or synced via NIP-44 `UserPrefsBlob`.
 pub async fn save_shopper_presets(mut next: ShopperPresetsData) -> Result<(), String> {
+    super::ensure_shop_reset_hook_registered();
     next.version = 1;
     // Normalize country codes
     next.preferred_country = next

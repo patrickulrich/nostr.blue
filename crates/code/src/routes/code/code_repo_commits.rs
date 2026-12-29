@@ -35,8 +35,9 @@ pub fn CodeRepoCommits(naddr: String) -> Element {
     let mut commits_result = use_signal(|| None::<Result<Vec<CommitEntry>, String>>);
     let mut reload_tick = use_signal(|| 0u32);
     let request_gen = use_stale_guard();
+    let tick = *reload_tick.read();
 
-    use_effect(use_reactive((&naddr, &reload_tick), move |(n, _tick)| {
+    use_effect(use_reactive((&naddr, &tick), move |(n, _tick)| {
         let generation = request_gen.bump();
         commits_result.set(None);
         repo_result.set(None);

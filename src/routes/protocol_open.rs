@@ -13,6 +13,7 @@ use nostrblue_protocol::deep_links::{parse_nostr_uri, DeepLinkError, NostrDeepLi
 #[component]
 pub fn ProtocolOpen(uri: Option<String>) -> Element {
     let nav = use_navigator();
+    let uri = nostrblue_core::stores::ui::resolve_router_query_param(&["/open"], "uri", uri);
     let parsed = uri.as_deref().map(parse_nostr_uri);
 
     // On FOSS builds, forward `nostr:noffer1…` / `nostr:ndebit1…` / bare CLINK
@@ -45,7 +46,12 @@ pub fn ProtocolOpen(uri: Option<String>) -> Element {
     let target_for_effect = redirect_target.clone();
     use_effect(use_reactive(&target_for_effect, move |target| {
         if let Some(path) = target {
-            nav.replace(NavigationTarget::<String>::Internal(path));
+            let (clean_path, invite_opt) =
+                nostrblue_protocol::deep_links::split_address_invite_from_path(&path);
+            if let Some((addr, code)) = invite_opt {
+                nostrblue_core::stores::ui::set_pending_group_invite(&addr, code);
+            }
+            nav.replace(NavigationTarget::<String>::Internal(clean_path));
         }
     }));
 

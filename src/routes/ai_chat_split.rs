@@ -51,7 +51,7 @@ fn ensure_ai_chat_chunk_initialized() {
             && *crate::stores::nostr_client::HAS_SIGNER.peek()
             && dioxus::core::Runtime::try_current().is_some()
         {
-            spawn(async {
+            crate::platform::spawn::spawn_forever_catch_unwind("ai_chat_chunk_legacy_sync", async {
                 nostrblue_ai_chat::stores::ai_provider_store::sync_provider_state_from_relays()
                     .await;
             });

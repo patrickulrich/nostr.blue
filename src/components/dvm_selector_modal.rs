@@ -47,9 +47,7 @@ pub fn DvmSelectorModal(
             open: open,
             size: ModalSize::Md,
             class: "max-h-[82vh] overflow-hidden flex flex-col".to_string(),
-            on_close: Some(EventHandler::new(move |_| {
-                on_close.call(());
-            })),
+            on_close: Some(on_close),
             div { class: "px-4 py-3 border-b border-border/70 flex items-center justify-between gap-2",
                 div { class: "flex items-center gap-2",
                     CompassIcon { class: "w-4 h-4 text-blue-500".to_string() }

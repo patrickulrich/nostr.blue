@@ -57,12 +57,7 @@ fn FloatingProgressRing(is_live: bool) -> Element {
 #[component]
 pub fn PlayerFloating() -> Element {
     let store = MUSIC_PLAYER.resolve();
-    let Some(track) = store.current_track().cloned() else {
-        return rsx! {};
-    };
     let floating_pos = store.floating_pos().cloned();
-    let is_playing = store.is_playing().cloned();
-
     let mut is_dragging = use_signal(|| false);
     let mut pos = use_signal(|| floating_pos);
     let mut drag_offset = use_signal(|| (0.0_f64, 0.0_f64));
@@ -81,6 +76,11 @@ pub fn PlayerFloating() -> Element {
             }
         });
     });
+
+    let Some(track) = store.current_track().cloned() else {
+        return rsx! {};
+    };
+    let is_playing = store.is_playing().cloned();
 
     let current_pos = pos();
     let (px, py) = current_pos;

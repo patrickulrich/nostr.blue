@@ -344,7 +344,7 @@ pub fn PinMenu(props: PinMenuProps) -> Element {
                     cancel_text: Some("Cancel".to_string()),
                     busy: *is_deleting.read(),
                     on_cancel: move |_| show_delete_confirm.set(false),
-                    on_confirm: EventHandler::new(move |_| {
+                    on_confirm: move |_| {
                         is_deleting.set(true);
                         let event_id = pin_for_delete.event_id.clone();
                         spawn(async move {
@@ -375,7 +375,7 @@ pub fn PinMenu(props: PinMenuProps) -> Element {
                                 }
                             }
                         });
-                    }),
+                    },
                 }
             }
         }

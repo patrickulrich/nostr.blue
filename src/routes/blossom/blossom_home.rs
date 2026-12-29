@@ -54,6 +54,72 @@ enum PageSection {
 #[component]
 pub fn BlossomPage() -> Element {
     let is_authenticated = auth_store::is_authenticated();
+
+    let stale = use_stale_guard();
+    let mut section = use_signal(|| PageSection::Library);
+    let mut active_filter = use_signal(|| MediaFilter::All);
+    let mut sort_mode = use_signal(|| BlossomSort::Newest);
+    let mut search_query = use_signal(String::new);
+
+    // Fine-grained multi-select store (`HashMap<String, ()>`).
+    let selection = use_store(BlossomSelection::default);
+
+    // O(1) active inspected blob highlight via `use_set_compare`.
+    let mut inspected_item = use_signal(|| None::<MediaItem>);
+    let active_compare = use_set_compare(move || {
+        inspected_item.read().as_ref().map(|i| i.sha256.clone())
+    });
+
+    let mut show_upload_sheet = use_signal(|| false);
+    let mut dropped_files = use_signal(Vec::<PickedFile>::new);
+
+    // Consume one-shot incoming OS share seed into the Blossom UploadSheet.
+    use_effect(move || {
+        if !auth_store::is_authenticated() {
+            return;
+        }
+        if let Some(files) = crate::stores::ui::incoming_share::take_blossom_seed()
+            && !files.is_empty()
+        {
+            dropped_files.set(files);
+            show_upload_sheet.set(true);
+        }
+    });
+    let mut show_import_sheet = use_signal(|| false);
+    let mut drag_over_page = use_signal(|| false);
+    let mut bulk_deleting = use_signal(|| false);
+    let mut confirm_bulk_delete = use_signal(|| false);
+    let mut initial_load_triggered = use_signal(|| false);
+
+    // Hydrate servers, media inventory, and local cache on signer + user-relay readiness.
+    use_effect(move || {
+        if !auth_store::is_authenticated() {
+            if *initial_load_triggered.peek() {
+                initial_load_triggered.set(false);
+            }
+            return;
+        }
+        if *initial_load_triggered.peek() {
+            return;
+        }
+        let client_ready = *nostr_client::CLIENT_INITIALIZED.read();
+        let has_signer = *HAS_SIGNER.read();
+        let relays_applied = *crate::stores::relay::USER_RELAYS_APPLIED.read();
+        if !client_ready || !has_signer || !relays_applied {
+            return;
+        }
+        initial_load_triggered.set(true);
+        let req = stale.bump();
+        spawn(async move {
+            let _ = blossom_store::fetch_user_servers().await;
+            if stale.is_stale(req) {
+                return;
+            }
+            let _ = blossom_store::probe_local_blossom_cache().await;
+            let _ = blossom_store::list_files().await;
+        });
+    });
+
     if !is_authenticated {
         return rsx! {
             div { class: "min-h-screen bg-background",
@@ -83,61 +149,6 @@ pub fn BlossomPage() -> Element {
             }
         };
     }
-
-    let stale = use_stale_guard();
-    let mut section = use_signal(|| PageSection::Library);
-    let mut active_filter = use_signal(|| MediaFilter::All);
-    let mut sort_mode = use_signal(|| BlossomSort::Newest);
-    let mut search_query = use_signal(String::new);
-
-    // Fine-grained multi-select store (`HashMap<String, ()>`).
-    let selection = use_store(BlossomSelection::default);
-
-    // O(1) active inspected blob highlight via `use_set_compare`.
-    let mut inspected_item = use_signal(|| None::<MediaItem>);
-    let active_compare = use_set_compare(move || {
-        inspected_item.read().as_ref().map(|i| i.sha256.clone())
-    });
-
-    let mut show_upload_sheet = use_signal(|| false);
-    let mut dropped_files = use_signal(Vec::<PickedFile>::new);
-
-    // Consume one-shot incoming OS share seed into the Blossom UploadSheet.
-    use_effect(move || {
-        if let Some(files) = crate::stores::ui::incoming_share::take_blossom_seed()
-            && !files.is_empty()
-        {
-            dropped_files.set(files);
-            show_upload_sheet.set(true);
-        }
-    });
-    let mut show_import_sheet = use_signal(|| false);
-    let mut drag_over_page = use_signal(|| false);
-    let mut bulk_deleting = use_signal(|| false);
-    let mut confirm_bulk_delete = use_signal(|| false);
-    let mut initial_load_triggered = use_signal(|| false);
-
-    // Hydrate servers, media inventory, and local cache on signer readiness.
-    use_effect(move || {
-        if *initial_load_triggered.peek() {
-            return;
-        }
-        let client_ready = *nostr_client::CLIENT_INITIALIZED.read();
-        let has_signer = *HAS_SIGNER.read();
-        if !client_ready || !has_signer {
-            return;
-        }
-        initial_load_triggered.set(true);
-        let req = stale.bump();
-        spawn(async move {
-            let _ = blossom_store::fetch_user_servers().await;
-            if stale.is_stale(req) {
-                return;
-            }
-            let _ = blossom_store::probe_local_blossom_cache().await;
-            let _ = blossom_store::list_files().await;
-        });
-    });
 
     let prefs = BLOSSOM_PREFS.read().clone();
     let media_items = MEDIA_ITEMS.read().clone();

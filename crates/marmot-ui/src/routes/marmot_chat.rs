@@ -541,9 +541,9 @@ pub fn MarmotChatWorkspace(
                 room_key: format!("marmot:{gid_lower}"),
                 message_count: page_messages.len(),
                 has_more,
-                on_load_older: Some(EventHandler::new(move |_| {
+                on_load_older: move |_| {
                     visible_limit.with_mut(|n| *n = n.saturating_add(100));
-                })),
+                },
                 empty_title: "End-to-end encrypted".to_string(),
                 empty_subtitle: "Messages, media, polls, and reactions here are protected by MLS forward secrecy.".to_string(),
 

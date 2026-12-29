@@ -218,16 +218,18 @@ pub fn WorkoutCard(
     #[props(default = true)] show_report_banner: bool,
 ) -> Element {
     let visibility = crate::stores::social::content_policy::use_event_visibility(event.clone());
-    let workout = match nip101e::parse_workout(&event) {
-        Ok(w) => w,
-        Err(_) => return rsx! {},
-    };
+    let parsed_workout = nip101e::parse_workout(&event).ok();
 
     let author_pubkey = event.pubkey.to_hex();
     let event_id = event.id;
     let event_id_hex = event_id.to_hex();
     let created_at = event.created_at;
-    let author_metadata = crate::hooks::use_author_metadata(author_pubkey.clone());
+    let author_metadata = crate::hooks::use_author_metadata(if parsed_workout.is_some() {
+        author_pubkey.clone()
+    } else {
+        String::new()
+    });
+    let nav = use_navigator();
 
     let mut is_reposting = use_signal(|| false);
     let mut is_reposted = use_signal(|| false);
@@ -271,6 +273,10 @@ pub fn WorkoutCard(
         }
     }));
 
+    let Some(workout) = parsed_workout else {
+        return rsx! {};
+    };
+
     let units_pref = units::effective_units();
     let hero = hero_kind(&workout);
     let stats = build_stats(&workout, hero, units_pref);
@@ -306,7 +312,6 @@ pub fn WorkoutCard(
         "flex items-center text-muted-foreground hover:text-blue-500 transition"
     };
 
-    let nav = use_navigator();
     let event_id_for_nav = event_id_hex.clone();
     let author_for_nav = author_pubkey.clone();
     let event_id_repost = event_id_hex.clone();

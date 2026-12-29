@@ -465,12 +465,12 @@ pub fn ZapDistribution(
             open: open,
             size: ModalSize::Lg,
             class: "max-h-[80vh] overflow-y-auto scrollbar-styled".to_string(),
-            on_close: Some(EventHandler::new(move |_| {
+            on_close: move |_| {
                 if !*is_sending.peek() {
                     timed_out_pubkeys.set(HashSet::new());
                     on_close.call(());
                 }
-            })),
+            },
             div { class: "p-4 border-b border-border flex items-center justify-between",
                 DialogTitle { class: "text-lg font-semibold", "Distribute Zaps" }
                 button {

@@ -376,7 +376,6 @@ pub fn SchedulePickerControls(
                     }
                 }
                 button {
-                    key: "sched-custom",
                     r#type: "button",
                     disabled,
                     class: if is_custom {

@@ -64,13 +64,17 @@ fn enc(s: &str) -> String {
     urlencoding::encode(s).into_owned()
 }
 
+fn enc_query(s: &str) -> String {
+    nostrblue_protocol::deep_links::encode_router_query_param(s)
+}
+
 fn with_optional_query(base: &str, params: &[(&str, Option<&str>)]) -> RoutePath {
     let mut qs = Vec::new();
     for (k, v) in params {
         if let Some(val) = v
             && !val.is_empty()
         {
-            qs.push(format!("{k}={}", enc(val)));
+            qs.push(format!("{k}={}", enc_query(val)));
         }
     }
     if qs.is_empty() {

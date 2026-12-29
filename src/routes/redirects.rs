@@ -153,6 +153,15 @@ redirect! {
         text: Option<String>,
         url: Option<String>,
     ) -> Route {
+        use nostrblue_core::stores::ui::resolve_router_query_param;
+        use nostrblue_protocol::deep_links::encode_route_field_param;
+        let paths = &["/share-target", "/share"];
+        let title = resolve_router_query_param(paths, "title", title)
+            .map(|s| encode_route_field_param(&s));
+        let text = resolve_router_query_param(paths, "text", text)
+            .map(|s| encode_route_field_param(&s));
+        let url = resolve_router_query_param(paths, "url", url)
+            .map(|s| encode_route_field_param(&s));
         Route::ShareIntake {
             id: None,
             title,
@@ -210,11 +219,15 @@ redirect! {
     }
     #[cfg(feature = "scruple")]
     fn ScrupleWallet(tab: Option<String>, uri: Option<String>) -> Route {
+        use nostrblue_core::stores::ui::resolve_router_query_param;
+        use nostrblue_protocol::deep_links::encode_route_field_param;
+        let resolved_uri = resolve_router_query_param(&["/scruplewallet"], "uri", uri)
+            .map(|s| encode_route_field_param(&s));
         Route::WalletHub {
             asset: Some("xsl".to_string()),
             wallet: None,
             tab,
-            uri,
+            uri: resolved_uri,
         }
     }
     #[cfg(feature = "bch")]

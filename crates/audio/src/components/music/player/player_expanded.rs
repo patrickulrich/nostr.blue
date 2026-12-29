@@ -147,6 +147,9 @@ fn ExpandedTranscriptTab(transcripts: Vec<crate::utils::podcast::TranscriptRef>)
 pub fn PlayerExpanded() -> Element {
     let overlay = crate::components::overlay::use_overlay(60);
     crate::components::overlay::use_focus_return(overlay);
+    let mut show_share_modal = use_signal(|| false);
+    let mut drawer_tab = use_signal(|| DrawerTab::Queue);
+    let mut swipe_start_y = use_signal(|| None::<f64>);
     let store = MUSIC_PLAYER.resolve();
     let Some(track) = store.current_track().cloned() else {
         return rsx! {};
@@ -164,10 +167,6 @@ pub fn PlayerExpanded() -> Element {
     let has_markers = !store.active_markers().read().is_empty();
     let sleep_active = *store.sleep_timer().read() != SleepTimerState::Off;
     let active_sheet = *store.active_sheet().read();
-
-    let mut show_share_modal = use_signal(|| false);
-    let mut drawer_tab = use_signal(|| DrawerTab::Queue);
-    let mut swipe_start_y = use_signal(|| None::<f64>);
 
     let art_url = track
         .album_art_url

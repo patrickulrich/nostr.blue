@@ -126,7 +126,7 @@ pub fn AttestModal(
             open,
             size: ModalSize::Md,
             class: "bg-background p-6 mx-4 max-h-[85vh] overflow-y-auto scrollbar-styled".to_string(),
-            on_close: Some(EventHandler::new(move |_| on_close.call(()))),
+            on_close: Some(on_close),
             div { class: "flex justify-between items-center mb-4",
                 DialogTitle { class: "text-lg font-bold",
                     if existing_d_tag.is_some() {
@@ -340,7 +340,7 @@ pub fn RequestAttestationModal(
             open,
             size: ModalSize::Md,
             class: "bg-background p-6 mx-4 max-h-[85vh] overflow-y-auto scrollbar-styled".to_string(),
-            on_close: Some(EventHandler::new(move |_| on_close.call(()))),
+            on_close: Some(on_close),
             div { class: "flex justify-between items-center mb-4",
                 DialogTitle { class: "text-lg font-bold", "Request Attestation" }
                 button {
@@ -549,7 +549,7 @@ pub fn RecommendAttestorModal(
             open,
             size: ModalSize::Md,
             class: "bg-background p-6 mx-4".to_string(),
-            on_close: Some(EventHandler::new(move |_| on_close.call(()))),
+            on_close: Some(on_close),
             div { class: "flex justify-between items-center mb-4",
                 DialogTitle { class: "text-lg font-bold", "Recommend as Attestor" }
                 button {

@@ -23,97 +23,92 @@ pub(super) fn use_nest_subscriptions(
 
     // Load the room event from relays on mount / when client becomes ready.
     let room_fetch_guard = use_stale_guard();
-    use_effect(use_reactive(
-        (
-            &*CLIENT_INITIALIZED.read(),
-            &parsed_naddr,
-            &*signer_relays_ready.read(),
-        ),
-        move |(client_ready, _, relays_ready)| {
-            if !client_ready || !relays_ready {
-                return;
+    use_effect(move || {
+        let client_ready = *CLIENT_INITIALIZED.read();
+        let relays_ready = *signer_relays_ready.read();
+        let parsed = (*parsed_naddr.read()).clone();
+        if !client_ready || !relays_ready {
+            return;
+        }
+        let Some(parsed) = parsed else {
+            return;
+        };
+        let stamp = room_fetch_guard.bump();
+        let naddr_hint_urls = parsed.relay_hints.clone();
+        spawn(async move {
+            if NEST_ROOM.resolve().space().peek().is_none() {
+                nest_room_store::set_loading(true);
             }
-            let parsed = (*parsed_naddr.read()).clone();
-            let Some(parsed) = parsed else {
-                return;
-            };
-            let stamp = room_fetch_guard.bump();
-            let naddr_hint_urls = parsed.relay_hints.clone();
-            spawn(async move {
-                if NEST_ROOM.resolve().space().peek().is_none() {
-                    nest_room_store::set_loading(true);
-                }
-                nest_room_store::set_error(None);
-                match nostr_client::fetch_event_by_coordinate_with_relays(
-                    parsed.kind,
-                    parsed.pubkey.clone(),
-                    parsed.identifier,
-                    parsed.relay_hints,
-                )
-                .await
-                {
-                    Ok(Some(event)) => {
-                        if room_fetch_guard.is_stale(stamp) {
-                            return;
-                        }
-                        match parse_meeting_space(&event) {
-                            Ok(ms) => {
-                                let host_pk = ms.pubkey.clone();
-                                let room_relays = ms.relays.clone();
-                                let mut to_ensure = naddr_hint_urls.clone();
-                                to_ensure.extend(room_relays.iter().cloned());
-                                if !to_ensure.is_empty()
-                                    && let Some(client) = nostr_client::get_client()
-                                {
-                                    let membership =
-                                        crate::stores::relay::room_relays::ensure_room_relays(
-                                            &client, &to_ensure,
-                                        )
-                                        .await;
-                                    if !membership.newly_added.is_empty() {
-                                        nest_room_store::set_pool_added_relays(
-                                            membership.newly_added,
-                                        );
-                                    }
-                                }
-                                if room_fetch_guard.is_stale(stamp) {
-                                    return;
-                                }
-                                nest_room_store::set_space(Some(ms));
-                                if !room_relays.is_empty() {
-                                    nest_room_store::set_room_relays(room_relays);
-                                }
-                                nest_room_store::set_loading(false);
-                                profiles::queue_profile_request(host_pk);
-                            }
-                            Err(e) => {
-                                nest_room_store::set_error(Some(format!(
-                                    "Failed to parse room: {}",
-                                    e
-                                )));
-                                nest_room_store::set_loading(false);
-                            }
-                        }
+            nest_room_store::set_error(None);
+            match nostr_client::fetch_event_by_coordinate_with_relays(
+                parsed.kind,
+                parsed.pubkey.clone(),
+                parsed.identifier,
+                parsed.relay_hints,
+            )
+            .await
+            {
+                Ok(Some(event)) => {
+                    if room_fetch_guard.is_stale(stamp) {
+                        return;
                     }
-                    Ok(None) => {
-                        if !room_fetch_guard.is_stale(stamp) {
-                            nest_room_store::set_error(Some("Room not found".to_string()));
+                    match parse_meeting_space(&event) {
+                        Ok(ms) => {
+                            let host_pk = ms.pubkey.clone();
+                            let room_relays = ms.relays.clone();
+                            let mut to_ensure = naddr_hint_urls.clone();
+                            to_ensure.extend(room_relays.iter().cloned());
+                            if !to_ensure.is_empty()
+                                && let Some(client) = nostr_client::get_client()
+                            {
+                                let membership =
+                                    crate::stores::relay::room_relays::ensure_room_relays(
+                                        &client, &to_ensure,
+                                    )
+                                    .await;
+                                if !membership.newly_added.is_empty() {
+                                    nest_room_store::set_pool_added_relays(
+                                        membership.newly_added,
+                                    );
+                                }
+                            }
+                            if room_fetch_guard.is_stale(stamp) {
+                                return;
+                            }
+                            nest_room_store::set_space(Some(ms));
+                            if !room_relays.is_empty() {
+                                nest_room_store::set_room_relays(room_relays);
+                            }
                             nest_room_store::set_loading(false);
+                            profiles::queue_profile_request(host_pk);
                         }
-                    }
-                    Err(e) => {
-                        if !room_fetch_guard.is_stale(stamp) {
+                        Err(e) => {
                             nest_room_store::set_error(Some(format!(
-                                "Failed to load room: {}",
+                                "Failed to parse room: {}",
                                 e
                             )));
                             nest_room_store::set_loading(false);
                         }
                     }
                 }
-            });
-        },
-    ));
+                Ok(None) => {
+                    if !room_fetch_guard.is_stale(stamp) {
+                        nest_room_store::set_error(Some("Room not found".to_string()));
+                        nest_room_store::set_loading(false);
+                    }
+                }
+                Err(e) => {
+                    if !room_fetch_guard.is_stale(stamp) {
+                        nest_room_store::set_error(Some(format!(
+                            "Failed to load room: {}",
+                            e
+                        )));
+                        nest_room_store::set_loading(false);
+                    }
+                }
+            }
+        });
+    });
 
     // Preview presence subscription (active ONLY when NOT joined; joined rooms
     // receive presence via root-mounted `NestSessionHost` with zero duplication).

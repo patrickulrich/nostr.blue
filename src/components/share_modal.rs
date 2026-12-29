@@ -360,11 +360,11 @@ pub fn ShareModal(
             open,
             size: ModalSize::Md,
             class: "max-h-[80vh] overflow-y-auto scrollbar-hide".to_string(),
-            on_close: Some(EventHandler::new(move |_| {
+            on_close: move |_| {
                 if !*is_publishing.read() && !*uploading_attachment.read() {
                     on_close.call(());
                 }
-            })),
+            },
             div { class: "sticky top-0 bg-card border-b border-border px-6 py-4 flex items-center justify-between z-10",
                 div { class: "flex items-center gap-2",
                     if *share_mode.read() != ShareMode::Main {

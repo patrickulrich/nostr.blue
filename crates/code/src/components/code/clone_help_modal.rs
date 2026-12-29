@@ -78,9 +78,9 @@ pub fn CloneHelpModal(
             open: open,
             size: ModalSize::Lg,
             class: "bg-background p-6 shadow-lg".to_string(),
-            on_close: Some(EventHandler::new(move |_| {
+            on_close: move |_| {
                 on_close.call(());
-            })),
+            },
             // Header
             div { class: "flex justify-between items-center mb-4",
                 DialogTitle { class: "text-lg font-bold", "Clone Repository" }

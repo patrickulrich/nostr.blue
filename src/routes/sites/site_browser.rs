@@ -517,27 +517,31 @@ pub fn SiteBrowser(address: String) -> Element {
                         let frame_dom_id = format!("nb-nsite-frame-{site_key}-{reload_stamp}");
                         match src {
                             HostFrameSource::Url(url) => rsx! {
-                                iframe {
-                                    key: "nsite-frame-{reload_stamp}-{url}",
-                                    id: "{frame_dom_id}",
-                                    src: "{url}",
-                                    title: "{title}",
-                                    "sandbox": "{sandbox_attr}",
-                                    allow: "fullscreen; clipboard-write",
-                                    referrerpolicy: "no-referrer",
-                                    class: "w-full h-full border-0 bg-white",
+                                for _ in std::iter::once(()) {
+                                    iframe {
+                                        key: "nsite-frame-{reload_stamp}-{url}",
+                                        id: "{frame_dom_id}",
+                                        src: "{url}",
+                                        title: "{title}",
+                                        "sandbox": "{sandbox_attr}",
+                                        allow: "fullscreen; clipboard-write",
+                                        referrerpolicy: "no-referrer",
+                                        class: "w-full h-full border-0 bg-white",
+                                    }
                                 }
                             },
                             HostFrameSource::SrcDoc(html) => rsx! {
-                                iframe {
-                                    key: "nsite-srcdoc-{reload_stamp}",
-                                    id: "{frame_dom_id}",
-                                    srcdoc: "{html}",
-                                    title: "{title}",
-                                    "sandbox": "allow-scripts allow-forms allow-pointer-lock",
-                                    allow: "fullscreen; clipboard-write",
-                                    referrerpolicy: "no-referrer",
-                                    class: "w-full h-full border-0 bg-white",
+                                for _ in std::iter::once(()) {
+                                    iframe {
+                                        key: "nsite-srcdoc-{reload_stamp}",
+                                        id: "{frame_dom_id}",
+                                        srcdoc: "{html}",
+                                        title: "{title}",
+                                        "sandbox": "allow-scripts allow-forms allow-pointer-lock",
+                                        allow: "fullscreen; clipboard-write",
+                                        referrerpolicy: "no-referrer",
+                                        class: "w-full h-full border-0 bg-white",
+                                    }
                                 }
                             },
                         }

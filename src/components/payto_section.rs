@@ -237,7 +237,7 @@ fn PayToChip(
     let long_press_address = target.address.clone();
     let long_press_label = label.clone();
     let (on_touch_start, on_touch_move, on_touch_end, on_touch_cancel) = use_long_press(
-        Callback::new(move |_| {
+        use_callback(move |_: ()| {
             let address = long_press_address.clone();
             let label = long_press_label.clone();
             let toast = consume_toast();

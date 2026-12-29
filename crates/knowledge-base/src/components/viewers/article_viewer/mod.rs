@@ -119,6 +119,83 @@ pub fn ArticleViewer(naddr: String) -> Element {
     let mut zap_summary = use_signal(ArticleZapSummary::default);
     let zaps_guard = use_stale_guard();
 
+    #[cfg(feature = "ai_chat")]
+    let ask_ai_ctx = use_hook(|| {
+        std::rc::Rc::new(std::cell::RefCell::new(
+            None::<(String, Option<String>, String, String, usize)>,
+        ))
+    });
+    #[cfg(feature = "ai_chat")]
+    let on_ask_ai_cb = {
+        let ctx = ask_ai_ctx.clone();
+        use_callback(move |_: ()| {
+            let Some((title_ai, summary_ai, naddr_ai, author_pk_ai, read_mins)) =
+                ctx.borrow().clone()
+            else {
+                return;
+            };
+            let Some(sel) = active_selection.peek().clone() else {
+                return;
+            };
+            let author_label = author_metadata
+                .peek()
+                .as_ref()
+                .and_then(|m| {
+                    m.display_name
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| m.name.as_deref().filter(|s| !s.trim().is_empty()))
+                })
+                .map(String::from)
+                .unwrap_or_else(|| crate::utils::format::format_npub_short(&author_pk_ai));
+            let trimmed_sel = sel.text.trim();
+            let excerpt = if trimmed_sel.chars().count() > 280 {
+                format!("{}…", trimmed_sel.chars().take(280).collect::<String>())
+            } else {
+                trimmed_sel.to_string()
+            };
+            let mut system_context = format!(
+                "Long-form Nostr Article (NIP-23)\nTitle: {title_ai}\nAuthor: {author_label}\nAddress: nostr:{naddr_ai}\n"
+            );
+            if let Some(sum) = summary_ai.as_deref().filter(|s| !s.trim().is_empty()) {
+                system_context.push_str(&format!("Article summary: {sum}\n"));
+            }
+            system_context.push_str(&format!("\nHighlighted passage:\n> {trimmed_sel}"));
+
+            nostrblue_core::lifecycle::open_quick_ai_payload(
+                nostrblue_core::lifecycle::QuickAiPayload {
+                    kind: nostrblue_core::lifecycle::AiContextKind::Article,
+                    title: title_ai.clone(),
+                    subtitle: Some(format!("{author_label} · {read_mins} min read")),
+                    excerpt,
+                    system_context,
+                    source_path: Some(crate::route_paths::article_detail(&naddr_ai)),
+                    suggested_prompts: vec![
+                        nostrblue_core::lifecycle::AiQuickPrompt::new(
+                            "Explain passage",
+                            "Explain this highlighted passage clearly in plain language.",
+                        ),
+                        nostrblue_core::lifecycle::AiQuickPrompt::new(
+                            "Key takeaways",
+                            "Summarize the key takeaways and implications of this passage.",
+                        ),
+                        nostrblue_core::lifecycle::AiQuickPrompt::new(
+                            "Counterarguments",
+                            "What assumptions, strengths, or counterarguments stand out in this excerpt?",
+                        ),
+                        nostrblue_core::lifecycle::AiQuickPrompt::new(
+                            "Summarize article",
+                            "Give a concise overview connecting this passage to the article's core thesis.",
+                        ),
+                    ],
+                    auto_prompt: None,
+                },
+            );
+            clear_browser_selection();
+            active_selection.set(None);
+        })
+    };
+
     // Load resume checkpoint and on-demand NIP-85 trust assertion when article resolves.
     use_effect(move || {
         let Some(ev) = article.read().clone() else {
@@ -497,71 +574,14 @@ pub fn ArticleViewer(naddr: String) -> Element {
 
                     #[cfg(feature = "ai_chat")]
                     let ask_ai_handler: Option<EventHandler<()>> = {
-                        let title_ai = title.clone();
-                        let summary_ai = crate::utils::article_meta::get_summary(&event);
-                        let naddr_ai = naddr.clone();
-                        let author_pk_ai = author_pk.clone();
-                        Some(EventHandler::new(move |_| {
-                            let Some(sel) = active_selection.peek().clone() else {
-                                return;
-                            };
-                            let author_label = author_metadata
-                                .peek()
-                                .as_ref()
-                                .and_then(|m| {
-                                    m.display_name
-                                        .as_deref()
-                                        .filter(|s| !s.trim().is_empty())
-                                        .or_else(|| m.name.as_deref().filter(|s| !s.trim().is_empty()))
-                                })
-                                .map(String::from)
-                                .unwrap_or_else(|| crate::utils::format::format_npub_short(&author_pk_ai));
-                            let trimmed_sel = sel.text.trim();
-                            let excerpt = if trimmed_sel.chars().count() > 280 {
-                                format!("{}…", trimmed_sel.chars().take(280).collect::<String>())
-                            } else {
-                                trimmed_sel.to_string()
-                            };
-                            let mut system_context = format!(
-                                "Long-form Nostr Article (NIP-23)\nTitle: {title_ai}\nAuthor: {author_label}\nAddress: nostr:{naddr_ai}\n"
-                            );
-                            if let Some(sum) = summary_ai.as_deref().filter(|s| !s.trim().is_empty()) {
-                                system_context.push_str(&format!("Article summary: {sum}\n"));
-                            }
-                            system_context.push_str(&format!("\nHighlighted passage:\n> {trimmed_sel}"));
-
-                            nostrblue_core::lifecycle::open_quick_ai_payload(
-                                nostrblue_core::lifecycle::QuickAiPayload {
-                                    kind: nostrblue_core::lifecycle::AiContextKind::Article,
-                                    title: title_ai.clone(),
-                                    subtitle: Some(format!("{author_label} · {read_mins} min read")),
-                                    excerpt,
-                                    system_context,
-                                    source_path: Some(crate::route_paths::article_detail(&naddr_ai)),
-                                    suggested_prompts: vec![
-                                        nostrblue_core::lifecycle::AiQuickPrompt::new(
-                                            "Explain passage",
-                                            "Explain this highlighted passage clearly in plain language.",
-                                        ),
-                                        nostrblue_core::lifecycle::AiQuickPrompt::new(
-                                            "Key takeaways",
-                                            "Summarize the key takeaways and implications of this passage.",
-                                        ),
-                                        nostrblue_core::lifecycle::AiQuickPrompt::new(
-                                            "Counterarguments",
-                                            "What assumptions, strengths, or counterarguments stand out in this excerpt?",
-                                        ),
-                                        nostrblue_core::lifecycle::AiQuickPrompt::new(
-                                            "Summarize article",
-                                            "Give a concise overview connecting this passage to the article's core thesis.",
-                                        ),
-                                    ],
-                                    auto_prompt: None,
-                                },
-                            );
-                            clear_browser_selection();
-                            active_selection.set(None);
-                        }))
+                        *ask_ai_ctx.borrow_mut() = Some((
+                            title.clone(),
+                            crate::utils::article_meta::get_summary(&event),
+                            naddr.clone(),
+                            author_pk.clone(),
+                            read_mins,
+                        ));
+                        Some(on_ask_ai_cb)
                     };
                     #[cfg(not(feature = "ai_chat"))]
                     let ask_ai_handler: Option<EventHandler<()>> = None;
@@ -671,9 +691,9 @@ pub fn ArticleViewer(naddr: String) -> Element {
                                                 root: event.clone(),
                                                 coordinate: event.coordinate(),
                                                 pending_reply: Some(pending_comment_reply),
-                                                on_count_change: Some(EventHandler::new(move |c| {
+                                                on_count_change: move |c: usize| {
                                                     comment_count_sig.set(c);
-                                                })),
+                                                },
                                                 cached_muted_posts: cached_muted_posts.read().clone(),
                                                 cached_blocked_users: cached_blocked_users.read().clone(),
                                                 cached_muted_words: cached_muted_words.read().clone(),
@@ -743,7 +763,7 @@ pub fn ArticleViewer(naddr: String) -> Element {
                                         ArticleTocList {
                                             headings: headings_list.clone(),
                                             active_heading: active_heading.read().clone(),
-                                            on_select: Some(EventHandler::new(move |_| mobile_toc_open.set(false))),
+                                            on_select: move |_| mobile_toc_open.set(false),
                                         }
                                     }
                                 }
@@ -841,7 +861,7 @@ pub fn ArticleViewer(naddr: String) -> Element {
                                             zap_splits: nostrblue_protocol::zap_splits::parse_zap_splits(event.tags.as_slice()),
                                             zapraiser_target_sats: nostrblue_protocol::zap_splits::parse_zapraiser_sats(event.tags.as_slice()),
                                             zapraiser_raised_sats: zap_sum.total_sats,
-                                            on_success: Some(EventHandler::new(move |_| {
+                                            on_success: move |_| {
                                                 let ev_c = ev_refresh_zaps.clone();
                                                 let stamp = zaps_guard.bump();
                                                 spawn(async move {
@@ -851,7 +871,7 @@ pub fn ArticleViewer(naddr: String) -> Element {
                                                         zap_summary.set(summary);
                                                     }
                                                 });
-                                            })),
+                                            },
                                             on_close: move |_| show_zap_modal.set(false),
                                         }
                                     }

@@ -312,7 +312,7 @@ pub fn GifUploadModal(props: GifUploadModalProps) -> Element {
             open: open,
             size: ModalSize::Lg,
             class: "max-h-[90vh] overflow-y-auto scrollbar-styled mx-4".to_string(),
-            on_close: Some(EventHandler::new(move |_| {
+            on_close: move |_| {
                 if *uploading.peek() {
                     return;
                 }
@@ -326,7 +326,7 @@ pub fn GifUploadModal(props: GifUploadModalProps) -> Element {
                 error.set(None);
                 success.set(false);
                 picker.clear();
-            })),
+            },
             div { class: "flex items-center justify-between p-4 border-b border-border",
                 DialogTitle { class: "text-lg font-bold text-foreground flex items-center gap-2",
                     FilmIcon { class: "w-5 h-5 text-blue-500".to_string() }

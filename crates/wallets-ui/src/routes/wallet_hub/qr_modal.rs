@@ -70,9 +70,9 @@ pub fn UniversalWalletQrModal(
                         QrScanner {
                             label: "Scan QR / Upload Image".to_string(),
                             on_scan: move |decoded: String| handle_raw(decoded),
-                            on_error: Some(EventHandler::new(move |err: String| {
+                            on_error: move |err: String| {
                                 error_msg.set(Some(err));
-                            })),
+                            },
                         }
                         button {
                             r#type: "button",

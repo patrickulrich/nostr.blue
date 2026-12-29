@@ -32,7 +32,22 @@ fn apply_speed_change(
 #[component]
 pub fn AudioControlsSheet() -> Element {
     let store = MUSIC_PLAYER.resolve();
-    let Some(track) = store.current_track().cloned() else {
+    let track_opt = store.current_track().cloned();
+    let mut show_prefs = use_signal(|| {
+        track_opt
+            .as_ref()
+            .map(music_player::get_show_prefs)
+            .unwrap_or_default()
+    });
+    let track_id_for_prefs = track_opt.as_ref().map(|t| t.id.clone());
+    use_effect(use_reactive((&track_id_for_prefs,), move |_| {
+        let current_opt = MUSIC_PLAYER.resolve().current_track().peek().clone();
+        if let Some(current) = current_opt {
+            show_prefs.set(music_player::get_show_prefs(&current));
+        }
+    }));
+
+    let Some(track) = track_opt else {
         return rsx! {};
     };
     let caps = track.capabilities();
@@ -40,13 +55,6 @@ pub fn AudioControlsSheet() -> Element {
     let skip_silence = *store.skip_silence().read();
     let voice_boost = *store.voice_boost().read();
     let dsp_status = *store.audio_dsp_status().read();
-
-    let mut show_prefs = use_signal(|| music_player::get_show_prefs(&track));
-    let track_id_for_prefs = track.id.clone();
-    let track_for_prefs_sync = track.clone();
-    use_effect(use_reactive((&track_id_for_prefs,), move |_| {
-        show_prefs.set(music_player::get_show_prefs(&track_for_prefs_sync));
-    }));
     let effective_speed = if caps.supports_per_show_prefs {
         show_prefs.read().speed.unwrap_or(global_speed)
     } else {

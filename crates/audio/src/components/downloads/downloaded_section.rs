@@ -56,11 +56,11 @@ pub fn DownloadedFilterChip(
 #[cfg(feature = "podcasts")]
 #[component]
 pub fn DownloadedShowsList() -> Element {
+    let mut expanded = use_signal(String::new);
     if !downloads_available() {
         return rsx! {};
     }
     let shows = downloads_store::downloaded_collections(MediaKind::Podcast);
-    let mut expanded = use_signal(String::new);
     rsx! {
         if shows.is_empty() {
             div { class: "text-center py-12 space-y-3",

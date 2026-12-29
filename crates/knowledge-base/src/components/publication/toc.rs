@@ -57,13 +57,15 @@ pub fn PublicationTocDynamic(
                 }
             }
             div { class: "flex-1 py-2 overflow-y-auto scrollbar-minimal",
-                DynamicTocList {
-                    key: "{parent_key}",
-                    section_refs: refs_to_show,
-                    tree: tree.clone(),
-                    selected: selected.clone(),
-                    on_select,
-                    on_sections_resolved,
+                for section_refs in std::iter::once(refs_to_show) {
+                    DynamicTocList {
+                        key: "{parent_key}",
+                        section_refs,
+                        tree: tree.clone(),
+                        selected: selected.clone(),
+                        on_select,
+                        on_sections_resolved,
+                    }
                 }
             }
         }
@@ -82,77 +84,94 @@ fn DynamicTocList(
     let mut loading = use_signal(|| false);
     let guard = use_stale_guard();
 
-    let refs_key: String = section_refs
-        .iter()
-        .map(|r| r.address.as_str())
-        .collect::<Vec<_>>()
-        .join("|");
     let auto_update = tree.root.auto_update;
-    let refs_for_effect = section_refs.clone();
-    let tree_sections_snapshot = tree.sections.clone();
+    let auto_update_key = match auto_update {
+        publication_store::AutoUpdate::No => "no",
+        publication_store::AutoUpdate::Yes => "yes",
+        publication_store::AutoUpdate::Ask => "ask",
+    };
+    let refs_key: String = format!(
+        "{auto_update_key}::{}",
+        section_refs
+            .iter()
+            .map(|r| match r.event_id.as_deref() {
+                Some(eid) => format!("{}@{eid}", r.address),
+                None => r.address.clone(),
+            })
+            .collect::<Vec<_>>()
+            .join("|")
+    );
+    let latest_tree_sections =
+        use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(tree.sections.clone())));
+    *latest_tree_sections.borrow_mut() = tree.sections.clone();
+    let latest_tree_sections_for_effect = latest_tree_sections.clone();
 
-    use_effect(use_reactive(&refs_key, move |_| {
-        let token = guard.bump();
-        // Seed synchronously from `tree.sections` + `SECTIONS_CACHE` honoring version pinning.
-        let mut initial = std::collections::HashMap::new();
-        let mut missing = Vec::new();
-        for r in &refs_for_effect {
-            let from_tree = tree_sections_snapshot
-                .get(&r.address)
-                .filter(|sec| {
-                    if auto_update == publication_store::AutoUpdate::No
-                        && let Some(ref pinned) = r.event_id
-                    {
-                        sec.event.id.to_hex().eq_ignore_ascii_case(pinned)
-                    } else {
-                        true
-                    }
-                })
-                .cloned();
-            if let Some(sec) = from_tree
-                .or_else(|| publication_store::get_cached_section_for_ref(r, auto_update))
-            {
-                initial.insert(r.address.clone(), sec);
-            } else {
-                missing.push(r.clone());
-            }
-        }
-        loaded_map.set(initial);
-
-        if missing.is_empty() {
-            loading.set(false);
-            return;
-        }
-        loading.set(true);
-        spawn(async move {
-            match publication_store::fetch_sections_batch(&missing, auto_update).await {
-                Ok(fetched) => {
-                    if guard.is_stale(token) {
-                        return;
-                    }
-                    if !fetched.is_empty() {
+    use_effect(use_reactive(
+        (&refs_key, &section_refs, &auto_update),
+        move |(_key, refs_for_effect, auto_update)| {
+            let token = guard.bump();
+            let tree_sections_snapshot = latest_tree_sections_for_effect.borrow().clone();
+            // Seed synchronously from `tree.sections` + `SECTIONS_CACHE` honoring version pinning.
+            let mut initial = std::collections::HashMap::new();
+            let mut missing = Vec::new();
+            for r in &refs_for_effect {
+                let from_tree = tree_sections_snapshot
+                    .get(&r.address)
+                    .filter(|sec| {
+                        if auto_update == publication_store::AutoUpdate::No
+                            && let Some(ref pinned) = r.event_id
                         {
-                            let mut map = loaded_map.write();
-                            for sec in &fetched {
-                                map.insert(sec.a_tag.clone(), sec.clone());
-                                map.insert(sec.event.id.to_hex(), sec.clone());
+                            sec.event.id.to_hex().eq_ignore_ascii_case(pinned)
+                        } else {
+                            true
+                        }
+                    })
+                    .cloned();
+                if let Some(sec) = from_tree
+                    .or_else(|| publication_store::get_cached_section_for_ref(r, auto_update))
+                {
+                    initial.insert(r.address.clone(), sec);
+                } else {
+                    missing.push(r.clone());
+                }
+            }
+            loaded_map.set(initial);
+
+            if missing.is_empty() {
+                loading.set(false);
+                return;
+            }
+            loading.set(true);
+            spawn(async move {
+                match publication_store::fetch_sections_batch(&missing, auto_update).await {
+                    Ok(fetched) => {
+                        if guard.is_stale(token) {
+                            return;
+                        }
+                        if !fetched.is_empty() {
+                            {
+                                let mut map = loaded_map.write();
+                                for sec in &fetched {
+                                    map.insert(sec.a_tag.clone(), sec.clone());
+                                    map.insert(sec.event.id.to_hex(), sec.clone());
+                                }
+                            }
+                            if let Some(cb) = on_sections_resolved {
+                                cb.call(fetched);
                             }
                         }
-                        if let Some(cb) = on_sections_resolved {
-                            cb.call(fetched);
-                        }
-                    }
-                    loading.set(false);
-                }
-                Err(e) => {
-                    log::warn!("Failed to hydrate TOC sections: {e}");
-                    if !guard.is_stale(token) {
                         loading.set(false);
                     }
+                    Err(e) => {
+                        log::warn!("Failed to hydrate TOC sections: {e}");
+                        if !guard.is_stale(token) {
+                            loading.set(false);
+                        }
+                    }
                 }
-            }
-        });
-    }));
+            });
+        },
+    ));
 
     let map_read = loaded_map.read();
     let is_loading = *loading.read();

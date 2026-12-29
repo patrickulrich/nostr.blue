@@ -95,6 +95,10 @@ pub fn ProductCard(
     #[props(default)] on_visible_hydrate: Option<EventHandler<(String, String)>>,
 ) -> Element {
     let toast = consume_toast();
+    let mut variant_tray_open = use_signal(|| false);
+    let mut selected_axes = use_signal(BTreeMap::<String, String>::new);
+    let mut place_tray_top = use_signal(|| false);
+    let mut visible_fired = use_signal(|| false);
 
     // Reactive NIP-09 tombstone suppression
     if let Ok(pk) = nostr::key::PublicKey::from_hex(&product.pubkey) {
@@ -103,11 +107,6 @@ pub fn ProductCard(
             return rsx! {};
         }
     }
-
-    let mut variant_tray_open = use_signal(|| false);
-    let mut selected_axes = use_signal(BTreeMap::<String, String>::new);
-    let mut place_tray_top = use_signal(|| false);
-    let mut visible_fired = use_signal(|| false);
 
     // Pre-compute family variation model when sibling variants exist.
     let variant_candidates: Vec<FamilyVariantCandidate> = family_variants

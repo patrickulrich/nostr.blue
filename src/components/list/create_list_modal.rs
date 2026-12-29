@@ -159,11 +159,11 @@ pub fn CreateListModal(props: CreateListModalProps) -> Element {
             open,
             size: ModalSize::Lg,
             class: "bg-background p-5 sm:p-6 mx-4 max-h-[90vh] overflow-y-auto scrollbar-styled".to_string(),
-            on_close: Some(EventHandler::new(move |_| {
+            on_close: move |_| {
                 if !*loading.peek() {
                     props.on_close.call(());
                 }
-            })),
+            },
             div { class: "flex justify-between items-center mb-5",
                 DialogTitle { class: "text-lg font-bold", "Create New List" }
                 button {

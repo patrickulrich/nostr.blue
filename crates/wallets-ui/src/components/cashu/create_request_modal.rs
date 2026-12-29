@@ -157,9 +157,9 @@ pub fn CashuCreateRequestModal(on_close: EventHandler<()>) -> Element {
             open: open,
             size: ModalSize::Md,
             class: "rounded-xl p-6 mx-4".to_string(),
-            on_close: Some(EventHandler::new(move |_| {
+            on_close: move |_| {
                 handle_close(());
-            })),
+            },
             div { class: "flex items-center justify-between mb-6",
                 DialogTitle { class: "text-xl font-bold", "Create Payment Request" }
                 button {

@@ -133,7 +133,7 @@ pub(super) fn SpeakerInviteDialog(
     rsx! {
         Modal {
             open,
-            on_close: Some(EventHandler::new(move |_| on_decline.call(()))),
+            on_close: Some(on_decline),
             class: "w-full max-w-md p-6".to_string(),
             DialogTitle { class: "text-lg font-bold", "Invited to speak" }
             DialogDescription { class: "text-muted-foreground text-sm",

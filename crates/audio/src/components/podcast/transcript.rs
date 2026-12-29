@@ -78,7 +78,7 @@ pub fn PodcastTranscript(props: PodcastTranscriptProps) -> Element {
                     }
                 }
             }
-            if let Some(transcript) = transcripts.get(*selected_lang.read()) {
+            for transcript in transcripts.get(*selected_lang.read()) {
                 TranscriptContent {
                     key: "{transcript.url}",
                     transcript: transcript.clone(),

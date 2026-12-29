@@ -94,10 +94,10 @@ pub fn GifPicker(props: GifPickerProps) -> Element {
                 Modal {
                     open: open,
                     class: "flex flex-col sm:w-[500px] md:w-[700px] max-h-[80vh] overflow-hidden".to_string(),
-                    on_close: Some(EventHandler::new(move |_| {
+                    on_close: move |_| {
                         show_picker.set(false);
                         show_upload_modal.set(false);
-                    })),
+                    },
                     div { class: "shrink-0 flex items-center justify-between p-4 border-b border-border bg-muted/40 rounded-t-2xl",
                         DialogTitle { class: "text-base font-bold text-foreground flex items-center gap-2",
                             FilmIcon { class: "w-4 h-4 text-blue-500".to_string() }

@@ -136,7 +136,7 @@ pub fn BchWalletWorkspace(
         }
     };
 
-    let route_prefill = Callback::new(move |action: BchPrefillAction| {
+    let route_prefill = use_callback(move |action: BchPrefillAction| {
         prefill_action.set(Some(action));
         switch_tab(BchWalletTab::Transfer);
     });

@@ -59,7 +59,7 @@ pub fn MostroNotifications() -> Element {
 
     use_mostro_back_dismiss(
         *clear_confirm_open.read(),
-        EventHandler::new(move |_| clear_confirm_open.set(false)),
+        use_callback(move |()| clear_confirm_open.set(false)),
     );
 
     let active_daemon_pk = crate::stores::mostro::MOSTRO_NODE_CONFIG

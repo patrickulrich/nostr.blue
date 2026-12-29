@@ -239,7 +239,7 @@ pub fn BitcoinHub(
     };
 
     let has_clink_active = clink_active.is_some();
-    let route_btc_destination = Callback::new(move |raw: String| {
+    let route_btc_destination = use_callback(move |raw: String| {
         let trimmed = raw.trim().to_string();
         quick_send_err.set(None);
         if trimmed.is_empty() {

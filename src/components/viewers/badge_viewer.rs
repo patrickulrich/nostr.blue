@@ -429,9 +429,9 @@ pub fn BadgeViewer(naddr: String) -> Element {
                             BadgeAwardSheet {
                                 badge: b.clone(),
                                 on_close: move |_| show_award_sheet.set(false),
-                                on_awarded: Some(EventHandler::new(move |_| {
+                                on_awarded: move |_| {
                                     let _ = refresh_trigger.bump();
-                                })),
+                                },
                             }
                         }
                     }

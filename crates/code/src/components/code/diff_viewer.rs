@@ -189,7 +189,23 @@ pub fn DiffViewer(
     let has_commenting =
         pr_event_id.is_some() && (on_line_comment.is_some() || on_line_comment_with_side.is_some());
 
-    if is_cover_letter || !is_unified_diff(&content) {
+    let is_diff = !is_cover_letter && is_unified_diff(&content);
+    let parsed = use_memo(use_reactive((&is_diff, &content), |(diff, c)| {
+        if diff {
+            parse_unified_diff(&c)
+        } else {
+            Default::default()
+        }
+    }));
+    let comment_map = use_memo(use_reactive((&is_diff, &line_comments), |(diff, lc)| {
+        if diff {
+            build_line_comment_map(&lc)
+        } else {
+            HashMap::new()
+        }
+    }));
+
+    if !is_diff {
         return rsx! {
             div { class: "rounded-2xl bg-card border border-border/60 shadow-xs overflow-hidden",
                 div { class: "px-4 py-2.5 bg-muted/40 border-b border-border/60",
@@ -204,17 +220,12 @@ pub fn DiffViewer(
         };
     }
 
-    let parsed = use_memo(use_reactive(&content, |c| parse_unified_diff(&c)));
     let parsed_ref = parsed.read();
     let files = &parsed_ref.files;
     let total_adds = parsed_ref.total_additions;
     let total_dels = parsed_ref.total_deletions;
 
     let current_mode = *view_mode.read();
-
-    let comment_map = use_memo(use_reactive(&line_comments, |lc| {
-        build_line_comment_map(&lc)
-    }));
     let comment_map = comment_map.read();
 
     let unified_colspan = if has_commenting { "5" } else { "4" };

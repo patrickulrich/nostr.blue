@@ -120,7 +120,7 @@ fn FundsKeyModalInner() -> Element {
         .map(str::to_string)
         .collect();
 
-    let hide_revealed_current = Callback::new(move |()| {
+    let hide_revealed_current = use_callback(move |()| {
         reveal_guard.bump();
         if let Ok(mut cur) = revealed_current_phrase.try_write() {
             if let Some(ref mut s) = *cur {

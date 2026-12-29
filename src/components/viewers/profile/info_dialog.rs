@@ -34,7 +34,7 @@ pub(crate) fn ProfileInfoDialog(
         Modal {
             open,
             // Kept in the tree while closed, so it answers a request itself.
-            on_close: Some(EventHandler::new(move |_| open.set(false))),
+            on_close: move |_| open.set(false),
             class: "w-full max-w-md p-6",
             DialogTitle { class: "text-xl font-semibold mb-2", "Profile Information" }
             DialogDescription { class: "text-sm text-muted-foreground mb-4",
@@ -182,11 +182,11 @@ pub(crate) fn ProfileDmDialog(
         Modal {
             open,
             dismissible: !*dm_sending.read(),
-            on_close: Some(EventHandler::new(move |_| {
+            on_close: move |_| {
                 open.set(false);
                 dm_message.set(String::new());
                 dm_error.set(None);
-            })),
+            },
             size: ModalSize::Md,
             class: "p-6".to_string(),
             DialogTitle { class: "text-xl font-semibold mb-2",

@@ -13,7 +13,11 @@ pub fn PlaceViewer(naddr: String) -> Element {
     if !*CLIENT_INITIALIZED.read() {
         return rsx! { ClientInitializing {} };
     }
-    rsx! { SignedPlace { key: "{naddr}", naddr } }
+    rsx! {
+        for naddr in std::iter::once(naddr) {
+            SignedPlace { key: "{naddr}", naddr }
+        }
+    }
 }
 
 #[component]
@@ -79,11 +83,13 @@ fn SignedPlace(naddr: String) -> Element {
                             .and_then(profiles::display_name_or_name)
                             .unwrap_or_else(|| format_npub_short(&p.pubkey));
                         rsx! {
-                            PlaceDetailView {
-                                key: "{p.id}",
-                                place: p.clone(),
-                                creator_name: creator,
-                                naddr: Some(naddr.clone()),
+                            for (place, creator_name, naddr) in std::iter::once((p.clone(), creator, Some(naddr.clone()))) {
+                                PlaceDetailView {
+                                    key: "{place.id}",
+                                    place,
+                                    creator_name,
+                                    naddr,
+                                }
                             }
                         }
                     },

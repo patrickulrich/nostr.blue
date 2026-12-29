@@ -134,7 +134,9 @@ async fn gps() -> Result<Point, String> {
 pub fn Maps(query: MapQuery) -> Element {
     let key = query.to_string();
     rsx! {
-        MapPage { key: "{key}", query }
+        for query in std::iter::once(query) {
+            MapPage { key: "{key}", query }
+        }
     }
 }
 #[component]
@@ -530,19 +532,21 @@ fn MapPage(query: MapQuery) -> Element {
                         on_directions: move |_| directions.set(true),
                     }
                     if directions() {
-                        DirectionsPanel {
-                            key: "{pin.point.lat}-{pin.point.lon}",
-                            handle,
-                            destination: pin.point,
-                            profile,
-                            origin,
-                            picking,
-                            on_close: move |_| {
-                                directions.set(false);
-                                picking.set(false);
-                                origin.set(None);
-                                handle.clear_route()
-                            },
+                        for _ in std::iter::once(()) {
+                            DirectionsPanel {
+                                key: "{pin.point.lat}-{pin.point.lon}",
+                                handle,
+                                destination: pin.point,
+                                profile,
+                                origin,
+                                picking,
+                                on_close: move |_| {
+                                    directions.set(false);
+                                    picking.set(false);
+                                    origin.set(None);
+                                    handle.clear_route()
+                                },
+                            }
                         }
                     }
                 }
@@ -623,10 +627,14 @@ fn MapInspectorSheet(
                             Link { class: "text-primary", to: crate::routes::places::guides::route(id), "View place" }
                         }
                         if layer == "deflock" && let Ok(node) = id.parse::<u64>() {
-                            cameras::CameraNotes { key: "{node}", node, point: pin.point }
+                            for _ in std::iter::once(()) {
+                                cameras::CameraNotes { key: "{node}", node, point: pin.point }
+                            }
                         }
                         if layer == "btcmap" && let Ok(mid) = id.parse::<u64>() {
-                            places::MerchantInfo { key: "{mid}", id: mid, point: pin.point }
+                            for _ in std::iter::once(()) {
+                                places::MerchantInfo { key: "{mid}", id: mid, point: pin.point }
+                            }
                         }
                     }
                     #[cfg(not(feature = "places"))]
@@ -863,18 +871,22 @@ fn MapLayerControls(
                             places::PlacesLayer { handle, viewport, adding }
                         }
                         if enabled(MapLayer::BtcMap) {
-                            places::BitcoinLayer {
-                                key: "{prefs.btcmap_url}",
-                                handle,
-                                base: prefs.btcmap_url.clone(),
+                            for _ in std::iter::once(()) {
+                                places::BitcoinLayer {
+                                    key: "{prefs.btcmap_url}",
+                                    handle,
+                                    base: prefs.btcmap_url.clone(),
+                                }
                             }
                         }
                         if enabled(MapLayer::Deflock) {
-                            cameras::CameraLayer {
-                                key: "{prefs.deflock_url}",
-                                handle,
-                                viewport,
-                                mirror: prefs.deflock_url.clone(),
+                            for _ in std::iter::once(()) {
+                                cameras::CameraLayer {
+                                    key: "{prefs.deflock_url}",
+                                    handle,
+                                    viewport,
+                                    mirror: prefs.deflock_url.clone(),
+                                }
                             }
                         }
                     }

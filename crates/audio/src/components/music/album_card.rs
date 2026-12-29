@@ -68,7 +68,6 @@ pub struct AlbumCardProps {
 
 #[component]
 pub fn AlbumCard(props: AlbumCardProps) -> Element {
-    let key = album_key(&props.album);
     let AlbumCardData {
         route,
         art_url,
@@ -79,7 +78,6 @@ pub fn AlbumCard(props: AlbumCardProps) -> Element {
     match props.layout {
         CardLayout::Row => rsx! {
             Link {
-                key: "{key}",
                 to: route,
                 class: "flex items-center gap-3 p-3 hover:bg-muted/50 rounded-lg transition group",
                 div { class: "relative shrink-0",
@@ -104,7 +102,6 @@ pub fn AlbumCard(props: AlbumCardProps) -> Element {
         },
         CardLayout::Cover => rsx! {
             Link {
-                key: "{key}",
                 to: route,
                 class: "group block",
                 div { class: "aspect-square rounded-lg overflow-hidden bg-muted relative",

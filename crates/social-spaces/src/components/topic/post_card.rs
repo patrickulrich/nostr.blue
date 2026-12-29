@@ -90,7 +90,7 @@ pub fn TopicPostCard(
                     HiddenPostBanner {
                         reason,
                         class: "flex items-center gap-3 w-full py-2".to_string(),
-                        on_show: EventHandler::new(move |_| content_filter.show_anyway()),
+                        on_show: move |_| content_filter.show_anyway(),
                     }
                 }
             } else {

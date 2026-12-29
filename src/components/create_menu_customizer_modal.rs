@@ -59,11 +59,11 @@ pub fn CreateMenuCustomizerModal(props: CreateMenuCustomizerModalProps) -> Eleme
             open,
             size: ModalSize::Lg,
             class: "p-0 max-h-[90vh] flex flex-col overflow-hidden".to_string(),
-            on_close: Some(EventHandler::new(move |_| {
+            on_close: move |_| {
                 if !*saving.read() {
                     props.on_close.call(());
                 }
-            })),
+            },
 
             // Header
             div { class: "flex items-center justify-between px-5 py-4 border-b border-border shrink-0",

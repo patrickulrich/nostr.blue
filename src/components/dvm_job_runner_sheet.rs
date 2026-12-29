@@ -39,37 +39,20 @@ pub fn DvmJobRunnerSheet(
     let mut job_result = use_signal(|| None::<DvmJobResult>);
     let mut show_login = use_signal(|| false);
 
-    let provider_pk = provider.pubkey;
-    let mut run_job_action = use_action(move |(kind, job_input): (u16, DvmJobInput)| async move {
-        job_result.set(None);
-        live_status.set(DvmJobStatus::Submitting);
-        dvm_store::run_dvm_job(
-            provider_pk,
-            kind,
-            job_input,
-            Duration::from_secs(45),
-            move |status| {
-                live_status.set(status);
-            },
-        )
-        .await
-        .map_err(dioxus::CapturedError::from_display)
-    });
-
-    use_effect(move || {
-        if let Some(Ok(res)) = run_job_action.value() {
-            job_result.set(Some(res.read().clone()));
-        }
-    });
+    let mut is_submitting = use_signal(|| false);
 
     let has_signer = *nostr_client::HAS_SIGNER.read();
-    let is_running = run_job_action.pending();
+    let is_running = *is_submitting.read();
     let cur_status = live_status.read().clone();
     let cur_kind = *selected_kind.read();
     let cur_input_type = input_type.read().clone();
     let result_opt = job_result.read().clone();
 
+    let provider_pk = provider.pubkey;
     let mut handle_submit = move || {
+        if *is_submitting.peek() {
+            return;
+        }
         if !*nostr_client::HAS_SIGNER.peek() {
             show_login.set(true);
             return;
@@ -102,7 +85,32 @@ pub fn DvmJobRunnerSheet(
             params,
             bid_msats,
         };
-        run_job_action.call((kind, job_input));
+        is_submitting.set(true);
+        job_result.set(None);
+        live_status.set(DvmJobStatus::Submitting);
+        spawn(async move {
+            match dvm_store::run_dvm_job(
+                provider_pk,
+                kind,
+                job_input,
+                Duration::from_secs(45),
+                move |status| {
+                    live_status.set(status);
+                },
+            )
+            .await
+            {
+                Ok(res) => {
+                    job_result.set(Some(res));
+                }
+                Err(err) => {
+                    if !matches!(*live_status.peek(), DvmJobStatus::Error(_)) {
+                        live_status.set(DvmJobStatus::Error(err));
+                    }
+                }
+            }
+            is_submitting.set(false);
+        });
     };
 
     let liveness_dot = match provider.liveness {

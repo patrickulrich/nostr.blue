@@ -933,7 +933,7 @@ pub fn ZapPollCard(
                 max_amount: poll_max,
                 lightning_only: true,
                 subtitle: Some(format!("Voting for #{opt_idx}: {opt_label}")),
-                on_success: Some(EventHandler::new(on_vote_success)),
+                on_success: on_vote_success,
                 on_close: move |_| voting_option.set(None),
             }
         }

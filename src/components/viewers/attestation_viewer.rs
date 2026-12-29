@@ -619,9 +619,9 @@ pub fn AttestationViewer(naddr: String) -> Element {
                         initial_status: att.status,
                         request_ref: att.request_ref.clone(),
                         on_close: move |_| show_update_modal.set(false),
-                        on_published: Some(EventHandler::new(move |new_ev: Event| {
+                        on_published: move |new_ev: Event| {
                             event_sig.set(Some(new_ev));
-                        })),
+                        },
                     }
                 }
 

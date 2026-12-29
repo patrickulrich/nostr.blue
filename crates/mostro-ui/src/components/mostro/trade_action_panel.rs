@@ -170,7 +170,7 @@ pub fn TradeActionPanel(props: TradeActionPanelProps) -> Element {
         || *release_confirm_open.read();
     use_mostro_back_dismiss(
         any_confirm_open,
-        EventHandler::new(move |_| {
+        use_callback(move |()| {
             dispute_confirm_open.set(false);
             cancel_confirm_open.set(false);
             accept_cancel_confirm_open.set(false);
@@ -320,11 +320,13 @@ pub fn TradeActionPanel(props: TradeActionPanelProps) -> Element {
                                 }
                             }
                             if interval > 0 {
-                                PaymentRetryCountdown {
-                                    key: "{t.updated_at}-{interval}-{attempts}",
-                                    updated_at: t.updated_at,
-                                    interval,
-                                    max_attempts: attempts,
+                                for _ in std::iter::once(()) {
+                                    PaymentRetryCountdown {
+                                        key: "{t.updated_at}-{interval}-{attempts}",
+                                        updated_at: t.updated_at,
+                                        interval,
+                                        max_attempts: attempts,
+                                    }
                                 }
                             }
                         }
@@ -408,10 +410,12 @@ pub fn TradeActionPanel(props: TradeActionPanelProps) -> Element {
                         "Counterparty's bond was slashed. Submit a Lightning invoice or address to claim your share."
                     }
                     if let Some(deadline) = t.bond_payout_deadline {
-                        BondClaimDeadline {
-                            key: "{deadline}",
-                            deadline,
-                            on_expired: move |_| bond_expired_live.set(true),
+                        for _ in std::iter::once(()) {
+                            BondClaimDeadline {
+                                key: "{deadline}",
+                                deadline,
+                                on_expired: move |_| bond_expired_live.set(true),
+                            }
                         }
                     }
                     ReceiveInvoicePicker {

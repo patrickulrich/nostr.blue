@@ -153,8 +153,22 @@ pub fn video_identity_key(event: &Event) -> String {
     }
 }
 
+static VIDEO_RESET_HOOK_REGISTERED: std::sync::Once = std::sync::Once::new();
+
+/// Ensure `video_store` + `live_store` logout reset hooks are registered
+/// whenever any video state is mutated outside `video_live_split` (`P1-14`).
+pub(crate) fn ensure_video_live_reset_hook_registered() {
+    VIDEO_RESET_HOOK_REGISTERED.call_once(|| {
+        nostrblue_core::lifecycle::register_vertical_signal_reset_hook(|| {
+            crate::stores::live_store::reset_account_state();
+            reset_account_state();
+        });
+    });
+}
+
 /// Seed a 0ms playlist handoff before navigating to `crate::route_paths::videos_verts()`.
 pub fn set_verts_playlist_handoff(handoff: VertsPlaylistHandoff) {
+    ensure_video_live_reset_hook_registered();
     *VERTS_PLAYLIST_HANDOFF.write() = Some(handoff);
 }
 
@@ -289,6 +303,7 @@ fn ensure_watch_positions_hydrated() {
 
 /// Record playback progress for a video (debounced persistence handled by caller).
 pub fn save_watch_position(video_key: &str, position_secs: f64, duration_secs: f64) {
+    ensure_video_live_reset_hook_registered();
     let trimmed = video_key.trim();
     if trimmed.is_empty() || !position_secs.is_finite() || !duration_secs.is_finite() {
         return;

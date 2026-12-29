@@ -69,8 +69,11 @@ impl SqlitePolicyState {
                     }
                 }
                 Some("a") => {
-                    if let Some(coord) = slice.get(1).and_then(|s| Coordinate::parse(s).ok())
+                    if let Some(coord) = slice
+                        .get(1)
+                        .and_then(|s| Coordinate::from_kpi_format(s).ok())
                         && coord.public_key == deleter
+                        && (coord.kind.is_replaceable() || coord.kind.is_addressable())
                     {
                         let key = (coord.kind.as_u16(), coord.public_key, coord.identifier);
                         if self.deleted_coords.len() < MAX_DELETED_COORDS
@@ -294,19 +297,31 @@ impl<D: NostrDatabase> PolicySqliteDatabase<D> {
                     }
                 }
                 Some("a") => {
-                    if let Some(coord) = slice.get(1).and_then(|s| Coordinate::parse(s).ok())
+                    if let Some(coord) = slice
+                        .get(1)
+                        .and_then(|s| Coordinate::from_kpi_format(s).ok())
                         && coord.public_key == deleter
+                        && (coord.kind.is_replaceable() || coord.kind.is_addressable())
                     {
                         let mut f = Filter::new()
                             .author(coord.public_key)
                             .kind(coord.kind)
                             .until(Timestamp::from(del_ts));
                         if !coord.identifier.is_empty() {
-                            f = f.identifier(coord.identifier);
+                            f = f.identifier(coord.identifier.clone());
                         }
                         if let Ok(existing) = self.inner.query(f).await {
                             for ev in existing {
-                                if ev.kind != Kind::EventDeletion {
+                                // Post-filter by exact coordinate so an empty-`d`
+                                // addressable deletion (`30023:<pk>:`) only removes
+                                // events whose `d` tag is empty/absent rather than
+                                // wiping every addressable event of that kind.
+                                let coord_matches = ev.coordinate().is_some_and(|c| {
+                                    c.kind == coord.kind
+                                        && c.public_key == coord.public_key
+                                        && c.identifier == coord.identifier
+                                });
+                                if ev.kind != Kind::EventDeletion && coord_matches {
                                     self.invalidate_non_expiring(&ev.id);
                                     let _ = self.inner.delete(Filter::new().id(ev.id)).await;
                                 }
@@ -770,5 +785,57 @@ mod tests {
             .unwrap();
         assert!(db.save_event(&bob_future).await.unwrap().is_success());
         assert!(db.event_by_id(&bob_future.id).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn empty_d_tag_a_deletion_does_not_wipe_regular_or_named_addressable_events() {
+        let raw = UnfilteredStubDb::default();
+        let alice = Keys::generate();
+        let pk_hex = alice.public_key().to_hex();
+
+        let regular_note = EventBuilder::new(Kind::TextNote, "regular note")
+            .custom_created_at(Timestamp::from(1_000))
+            .finalize(&alice)
+            .unwrap();
+        let named_article = EventBuilder::new(Kind::LongFormTextNote, "named")
+            .tag(Tag::identifier("keep-me"))
+            .custom_created_at(Timestamp::from(1_000))
+            .finalize(&alice)
+            .unwrap();
+        let empty_d_article = EventBuilder::new(Kind::LongFormTextNote, "empty-d")
+            .tag(Tag::identifier(""))
+            .custom_created_at(Timestamp::from(1_000))
+            .finalize(&alice)
+            .unwrap();
+
+        let db = PolicySqliteDatabase::new(raw);
+        db.save_event(&regular_note).await.unwrap();
+        db.save_event(&named_article).await.unwrap();
+        db.save_event(&empty_d_article).await.unwrap();
+
+        // Malicious or malformed kind:5 with `["a", "1:<pk>:"]` and `["a", "30023:<pk>:"]`.
+        let del = EventBuilder::new(Kind::EventDeletion, "")
+            .custom_created_at(Timestamp::from(2_000))
+            .tags(vec![
+                Tag::custom("a", [format!("1:{pk_hex}:")]),
+                Tag::custom("a", [format!("30023:{pk_hex}:")]),
+            ])
+            .finalize(&alice)
+            .unwrap();
+        assert!(db.save_event(&del).await.unwrap().is_success());
+
+        // Regular kind:1 note and named-d article MUST survive; empty-d article is deleted.
+        assert!(
+            db.event_by_id(&regular_note.id).await.unwrap().is_some(),
+            "regular kind:1 note must not be wiped by an `a` tag deletion"
+        );
+        assert!(
+            db.event_by_id(&named_article.id).await.unwrap().is_some(),
+            "addressable event with non-empty d-tag must not be wiped by empty-d `a` tag deletion"
+        );
+        assert!(
+            db.event_by_id(&empty_d_article.id).await.unwrap().is_none(),
+            "addressable event with matching empty d-tag must be deleted"
+        );
     }
 }

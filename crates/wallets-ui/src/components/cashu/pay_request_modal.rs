@@ -140,11 +140,11 @@ pub fn CashuPayRequestModal(
             open: open,
             size: ModalSize::Md,
             class: "rounded-xl p-6 mx-4".to_string(),
-            on_close: Some(EventHandler::new(move |_| {
+            on_close: move |_| {
                 if !matches!(*pay_state.read(), PayState::Paying) {
                 on_close.call(());
                 }
-            })),
+            },
             div { class: "flex items-center justify-between mb-6",
                 DialogTitle { class: "text-xl font-bold", "Pay Request" }
                 if !matches!(*pay_state.read(), PayState::Paying) {

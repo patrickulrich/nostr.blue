@@ -156,11 +156,11 @@ pub fn ScriptureHighlightModal(props: ScriptureHighlightModalProps) -> Element {
             open,
             size: ModalSize::Md,
             class: "max-h-[88vh] overflow-hidden flex flex-col".to_string(),
-            on_close: Some(EventHandler::new(move |_| {
+            on_close: move |_| {
                 if !submitting {
                     on_cancel.call(());
                 }
-            })),
+            },
             div { class: "flex items-center justify-between px-5 py-4 border-b border-border shrink-0",
                 DialogTitle { class: "text-lg font-bold", "{props.title}" }
                 button {

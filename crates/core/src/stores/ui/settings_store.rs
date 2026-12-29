@@ -1389,18 +1389,19 @@ fn cache_settings(settings: &AppSettings) {
 }
 
 async fn drain_publish_client_tag_queue() {
-    if !auth_store::is_authenticated() || *SETTINGS_LOADING.read() {
+    if !auth_store::is_authenticated() || *SETTINGS_LOADING.peek() {
         return;
     }
 
-    SETTINGS_LOADING.write().clone_from(&true);
-    SETTINGS_ERROR.write().clone_from(&None);
+    let session_gen = auth_store::session_generation();
+    *SETTINGS_LOADING.write() = true;
+    *SETTINGS_ERROR.write() = None;
 
     loop {
-        let next_enabled = {
-            let pending = PUBLISH_CLIENT_TAG_SAVE_PENDING.read();
-            pending.as_ref().copied()
-        };
+        if !auth_store::session_current(session_gen) {
+            return;
+        }
+        let next_enabled = *PUBLISH_CLIENT_TAG_SAVE_PENDING.peek();
         let Some(next_enabled) = next_enabled else {
             break;
         };
@@ -1410,12 +1411,16 @@ async fn drain_publish_client_tag_queue() {
         };
         cache_settings(&settings_to_save);
 
-        if let Err(e) = save_settings(&settings_to_save).await {
+        let save_res = save_settings(&settings_to_save).await;
+        if !auth_store::session_current(session_gen) {
+            return;
+        }
+        if let Err(e) = save_res {
             log::warn!("Failed to persist client tag setting to Nostr: {}", e);
-            SETTINGS_ERROR.write().clone_from(&Some(e));
+            *SETTINGS_ERROR.write() = Some(e);
             break;
         } else {
-            SETTINGS_ERROR.write().clone_from(&None);
+            *SETTINGS_ERROR.write() = None;
             let mut pending = PUBLISH_CLIENT_TAG_SAVE_PENDING.write();
             if pending.as_ref() == Some(&next_enabled) {
                 pending.take();
@@ -1423,7 +1428,9 @@ async fn drain_publish_client_tag_queue() {
         }
     }
 
-    SETTINGS_LOADING.write().clone_from(&false);
+    if auth_store::session_current(session_gen) {
+        *SETTINGS_LOADING.write() = false;
+    }
 }
 fn detect_legacy_faith_traditions() -> Vec<FaithTradition> {
     let mut detected = Vec::new();
@@ -2188,12 +2195,16 @@ pub async fn update_proxy_url(proxy_url: Option<String>) -> Result<(), String> {
     crate::stores::nostr_client::set_proxy_mirror(cleaned.clone());
     save_device_proxy_url(cleaned.as_deref());
     SETTINGS.resolve().proxy_url().set(cleaned);
+    // Rebuild NIP-46 remote signer FIRST (shutting down the old unproxied
+    // bunker fail-closed) so `apply_proxy_change()` performs a single client
+    // rebuild with the new proxied signer while preserving all user NIP-65,
+    // DM, local, and indexer relays.
+    if let Err(e) = crate::stores::auth_store::reapply_proxy_to_remote_signer().await {
+        log::warn!("Failed to reapply proxy to NIP-46 remote signer (detached fail-closed): {e}");
+    }
     crate::stores::nostr_client::apply_proxy_change().await?;
     if let Err(e) = crate::stores::nwc_store::reapply_proxy().await {
         log::warn!("Failed to reapply proxy to NWC wallet transport: {e}");
-    }
-    if let Err(e) = crate::stores::auth_store::reapply_proxy_to_remote_signer().await {
-        log::warn!("Failed to reapply proxy to NIP-46 remote signer: {e}");
     }
     crate::lifecycle::run_proxy_change_hooks().await;
     Ok(())

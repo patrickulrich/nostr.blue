@@ -199,11 +199,15 @@ pub fn LiveStreamBubble(event: Event) -> Element {
         .map(|cached| (*cached.event).clone())
         .unwrap_or(event);
 
-    let Some(meta) = parse_live_stream(&active_event) else {
+    let meta_opt = parse_live_stream(&active_event);
+    let host_pk = meta_opt
+        .as_ref()
+        .map(|m| m.primary_author_pubkey().to_string())
+        .unwrap_or_default();
+    let author_meta = use_author_metadata(host_pk.clone());
+    let Some(meta) = meta_opt else {
         return rsx! {};
     };
-    let host_pk = meta.primary_author_pubkey().to_string();
-    let author_meta = use_author_metadata(host_pk.clone());
     let host_name = author_meta
         .read()
         .as_ref()
@@ -358,7 +362,14 @@ pub fn LiveChatContextCard(event: Event) -> Element {
 /// Renderer for Kind 1312 live stream raid events (usable in both NoteCard and LiveChat).
 #[component]
 pub fn LiveRaidCard(event: Event, #[props(default = false)] compact: bool) -> Element {
-    let Some(raid) = parse_live_raid(&event) else {
+    let raid_opt = parse_live_raid(&event);
+    let target_pk = raid_opt
+        .as_ref()
+        .and_then(|raid| raid.to_coordinate.as_deref())
+        .and_then(|s| Coordinate::parse(s).ok())
+        .map(|c| c.public_key.to_hex());
+    let target_meta = use_author_metadata(target_pk.clone().unwrap_or_default());
+    let Some(raid) = raid_opt else {
         return rsx! {};
     };
     let target_naddr = raid.to_coordinate.as_deref().and_then(|coord_str| {
@@ -370,13 +381,6 @@ pub fn LiveRaidCard(event: Event, #[props(default = false)] compact: bool) -> El
             &relays,
         ))
     });
-    let target_pk = raid
-        .to_coordinate
-        .as_deref()
-        .and_then(|s| Coordinate::parse(s).ok())
-        .map(|c| c.public_key.to_hex());
-
-    let target_meta = use_author_metadata(target_pk.clone().unwrap_or_default());
     let target_name = target_pk.as_ref().map(|pk| {
         target_meta
             .read()
@@ -420,10 +424,26 @@ pub fn LiveRaidCard(event: Event, #[props(default = false)] compact: bool) -> El
 /// Renderer for Kind 1313 live stream clip events (usable in NoteCard, LiveChat, and Viewer Clips rail).
 #[component]
 pub fn LiveClipCard(event: Event, #[props(default = false)] compact: bool) -> Element {
-    let Some(clip) = parse_live_clip(&event) else {
+    let mut playing = use_signal(|| false);
+    let clip_opt = parse_live_clip(&event);
+    let host_pk = clip_opt
+        .as_ref()
+        .map(|clip| {
+            clip.host_pubkey
+                .clone()
+                .or_else(|| {
+                    clip.stream_coordinate
+                        .as_deref()
+                        .and_then(|s| Coordinate::parse(s).ok())
+                        .map(|c| c.public_key.to_hex())
+                })
+                .unwrap_or_else(|| clip.author_pubkey.clone())
+        })
+        .unwrap_or_default();
+    let host_meta = use_author_metadata(host_pk.clone());
+    let Some(clip) = clip_opt else {
         return rsx! {};
     };
-    let mut playing = use_signal(|| false);
 
     let stream_naddr = clip.stream_coordinate.as_deref().and_then(|coord_str| {
         let c = Coordinate::parse(coord_str).ok()?;
@@ -441,17 +461,6 @@ pub fn LiveClipCard(event: Event, #[props(default = false)] compact: bool) -> El
         .filter(|u| is_valid_http_url(u))
         .map(str::to_string);
 
-    let host_pk = clip
-        .host_pubkey
-        .clone()
-        .or_else(|| {
-            clip.stream_coordinate
-                .as_deref()
-                .and_then(|s| Coordinate::parse(s).ok())
-                .map(|c| c.public_key.to_hex())
-        })
-        .unwrap_or_else(|| clip.author_pubkey.clone());
-    let host_meta = use_author_metadata(host_pk.clone());
     let host_name = host_meta
         .read()
         .as_ref()

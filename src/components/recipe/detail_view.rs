@@ -815,10 +815,12 @@ pub fn RecipeDetailView(recipe: CachedRecipe) -> Element {
             VoiceKitchenTipsSection { recipe: recipe.clone() }
             section { class: "space-y-3 pt-6 border-t border-border/70",
                 h2 { class: "text-lg font-bold text-foreground", "Ratings & Reviews" }
-                EntityRatingsList {
-                    key: "rec-ratings-{a_tag}",
-                    mark: RatingMark::Recipes,
-                    target: a_tag.clone(),
+                for _ in std::iter::once(()) {
+                    EntityRatingsList {
+                        key: "rec-ratings-{a_tag}",
+                        mark: RatingMark::Recipes,
+                        target: a_tag.clone(),
+                    }
                 }
             }
 
@@ -850,10 +852,10 @@ pub fn RecipeDetailView(recipe: CachedRecipe) -> Element {
                     let coord_for_add = a_tag.clone();
                     rsx! {
                         Modal {
-                            open: use_signal(|| true),
+                            open: true,
                             size: ModalSize::Md,
                             class: "bg-background p-5 mx-4".to_string(),
-                            on_close: Some(EventHandler::new(move |_| show_grocery_modal.set(false))),
+                            on_close: move |_| show_grocery_modal.set(false),
                             div { class: "space-y-4 max-h-[80vh] overflow-y-auto scrollbar-styled",
                                 div { class: "flex items-center justify-between gap-2",
                                     DialogTitle { class: "text-base font-bold flex items-center gap-2",

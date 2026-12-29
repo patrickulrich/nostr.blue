@@ -232,11 +232,11 @@ pub fn UploadSheet(
             open: modal_shown,
             size: ModalSize::Lg,
             class: "rounded-2xl overflow-hidden flex flex-col max-h-[90vh]".to_string(),
-            on_close: Some(EventHandler::new(move |_| {
+            on_close: move |_| {
                 if !*uploading.peek() {
                     on_close.call(());
                 }
-            })),
+            },
 
             // Header
             div { class: "flex items-center justify-between px-5 py-4 border-b border-border",

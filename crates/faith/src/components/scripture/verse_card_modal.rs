@@ -235,7 +235,7 @@ pub fn VerseCardModal(
             open,
             size: ModalSize::Lg,
             class: "max-h-[90vh] overflow-hidden flex flex-col".to_string(),
-            on_close: Some(EventHandler::new(move |_| on_close.call(()))),
+            on_close: move |_| on_close.call(()),
             div { class: "flex items-center justify-between px-5 py-4 border-b border-border shrink-0",
                 DialogTitle { class: "text-lg font-bold", "Create Verse Card" }
                 button {

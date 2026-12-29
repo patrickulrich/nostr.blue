@@ -27,6 +27,10 @@ pub fn LoginModal(props: LoginModalProps) -> Element {
     let is_add_account = props.mode == LoginModalMode::AddAccount;
     let on_close_for_auth = props.on_close;
     let on_close_for_welcome = props.on_close;
+    let handle_open_welcome = use_callback(move |()| {
+        on_close_for_welcome.call(());
+        navigator.push(Route::Welcome {});
+    });
     let locked = *close_locked.read();
 
     rsx! {
@@ -35,11 +39,11 @@ pub fn LoginModal(props: LoginModalProps) -> Element {
             size: ModalSize::Lg,
             dismissible: !locked,
             class: "max-h-[90vh] overflow-y-auto scrollbar-styled".to_string(),
-            on_close: Some(EventHandler::new(move |_| {
+            on_close: move |_| {
                 if !*close_locked.peek() {
                     props.on_close.call(());
                 }
-            })),
+            },
             div { class: "sticky top-0 z-10 bg-card/95 backdrop-blur-md border-b border-border px-6 py-4 flex items-center justify-between gap-3",
                 div { class: "min-w-0",
                     DialogTitle { class: "text-xl font-bold text-foreground",
@@ -69,15 +73,10 @@ pub fn LoginModal(props: LoginModalProps) -> Element {
                 in_modal: true,
                 add_account_mode: is_add_account,
                 on_authenticated: move |_| on_close_for_auth.call(()),
-                on_lock_close: Some(EventHandler::new(move |is_locked| {
+                on_lock_close: move |is_locked| {
                     close_locked.set(is_locked);
-                })),
-                on_open_welcome: (!is_add_account).then(|| {
-                    EventHandler::new(move |_| {
-                        on_close_for_welcome.call(());
-                        navigator.push(Route::Welcome {});
-                    })
-                }),
+                },
+                on_open_welcome: (!is_add_account).then_some(handle_open_welcome),
             }
         }
     }

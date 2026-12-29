@@ -301,23 +301,25 @@ fn MomentDetailModal(
                             }
                         }
                     }
-                    MomentCard {
-                        key: "{post.id}",
-                        post,
-                        is_detail_view: false,
-                        show_wot_cue,
-                        on_open_comments: move |p| {
-                            on_close.call(());
-                            on_open_comments.call(p);
-                        },
-                        on_hashtag_click: move |tag| {
-                            on_close.call(());
-                            on_hashtag_click.call(tag);
-                        },
-                        on_location_click: move |loc| {
-                            on_close.call(());
-                            on_location_click.call(loc);
-                        },
+                    for post in std::iter::once(post) {
+                        MomentCard {
+                            key: "{post.id}",
+                            post,
+                            is_detail_view: false,
+                            show_wot_cue,
+                            on_open_comments: move |p| {
+                                on_close.call(());
+                                on_open_comments.call(p);
+                            },
+                            on_hashtag_click: move |tag| {
+                                on_close.call(());
+                                on_hashtag_click.call(tag);
+                            },
+                            on_location_click: move |loc| {
+                                on_close.call(());
+                                on_location_click.call(loc);
+                            },
+                        }
                     }
                 }
             }

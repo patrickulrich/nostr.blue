@@ -77,10 +77,41 @@ pub fn parse_coordinate_ref(raw: &str) -> Option<(CoordinateKey, Vec<String>)> {
     None
 }
 
+fn event_matches_target(ev: &Event, target: &ViewerEventRef) -> bool {
+    match target {
+        ViewerEventRef::EventId(_) => target.event_id().is_some_and(|eid| ev.id == eid),
+        ViewerEventRef::Naddr(_) => target.coordinate().is_some_and(|(ck, _)| {
+            ev.kind.as_u16() == ck.kind
+                && ev.pubkey == ck.pubkey
+                && (Kind::from(ck.kind).is_replaceable()
+                    || ev.tags.identifier().as_deref().unwrap_or("") == ck.identifier.as_str())
+        }),
+    }
+}
+
+fn should_accept_fetched_event(
+    current: Option<&Event>,
+    incoming: &Event,
+    target: &ViewerEventRef,
+) -> bool {
+    match current {
+        None => true,
+        Some(cur) => {
+            if !event_matches_target(cur, target) {
+                true
+            } else {
+                cur.id != incoming.id && incoming.created_at >= cur.created_at
+            }
+        }
+    }
+}
+
 fn seed_from_cache(target: Option<&ViewerEventRef>, prefetched: Option<Event>) -> Option<Event> {
     if let Some(ev) = prefetched {
         event_cache::ingest_event(&ev);
-        return Some(ev);
+        if target.is_none_or(|t| event_matches_target(&ev, t)) {
+            return Some(ev);
+        }
     }
     let target = target?;
     if let Some(id) = target.event_id() {
@@ -127,6 +158,7 @@ pub fn use_viewer_event(
         (&target, &network_ready, &retry_tick),
         move |(target_opt, ready, _tick)| {
             let Some(ref target_ref) = target_opt else {
+                stale.bump();
                 event_sig.set(None);
                 loading_sig.set(false);
                 error_sig.set(None);
@@ -134,15 +166,29 @@ pub fn use_viewer_event(
             };
 
             // Re-seed synchronously from cache when the target address changes.
+            // If the current signal holds a *different* target from prior in-place
+            // navigation, clear it immediately so stale content never persists and
+            // Stage 2 network fetch is never skipped.
             let cached_now = seed_from_cache(Some(target_ref), None);
             if let Some(ref ev) = cached_now {
                 let same_id = event_sig.peek().as_ref().is_some_and(|e| e.id == ev.id);
                 if !same_id {
                     event_sig.set(Some(ev.clone()));
                 }
+                error_sig.set(None);
                 loading_sig.set(false);
-            } else if event_sig.peek().is_none() {
-                loading_sig.set(true);
+            } else {
+                let current_matches = event_sig
+                    .peek()
+                    .as_ref()
+                    .is_some_and(|cur| event_matches_target(cur, target_ref));
+                if !current_matches {
+                    event_sig.set(None);
+                    error_sig.set(None);
+                    loading_sig.set(true);
+                } else if event_sig.peek().is_none() {
+                    loading_sig.set(true);
+                }
             }
 
             if !ready {
@@ -195,10 +241,11 @@ pub fn use_viewer_event(
                     }
                     if let Some(ev) = db_hit {
                         event_cache::ingest_event(&ev);
-                        let should_update = event_sig
-                            .peek()
-                            .as_ref()
-                            .is_none_or(|cur| cur.id != ev.id && ev.created_at >= cur.created_at);
+                        let should_update = should_accept_fetched_event(
+                            event_sig.peek().as_ref(),
+                            &ev,
+                            &target_owned,
+                        );
                         if should_update {
                             event_sig.set(Some(ev));
                         }
@@ -207,10 +254,14 @@ pub fn use_viewer_event(
                 }
 
                 // Stage 2: network resolution / SWR.
-                // Immutable regular events that already painted from cache/DB
-                // need no redundant network fetch unless the user clicked Retry.
+                // Immutable regular events that already painted the matching target
+                // from cache/DB need no redundant network fetch unless the user clicked Retry.
                 let is_coordinate = target_owned.coordinate().is_some();
-                if !is_coordinate && event_sig.peek().is_some() && _tick == 0 {
+                let current_matches = event_sig
+                    .peek()
+                    .as_ref()
+                    .is_some_and(|cur| event_matches_target(cur, &target_owned));
+                if !is_coordinate && current_matches && _tick == 0 {
                     loading_sig.set(false);
                     return;
                 }
@@ -291,10 +342,11 @@ pub fn use_viewer_event(
                 match fetched {
                     Ok(Some(ev)) => {
                         event_cache::ingest_event(&ev);
-                        let should_update = event_sig
-                            .peek()
-                            .as_ref()
-                            .is_none_or(|cur| cur.id != ev.id && ev.created_at >= cur.created_at);
+                        let should_update = should_accept_fetched_event(
+                            event_sig.peek().as_ref(),
+                            &ev,
+                            &target_owned,
+                        );
                         if should_update {
                             event_sig.set(Some(ev));
                         }
@@ -347,5 +399,48 @@ mod tests {
         let raw = format!("30023:{}:hello-world", pk.to_hex());
         let (k2, _) = parse_coordinate_ref(&raw).expect("raw kpi");
         assert_eq!(k2, k1);
+    }
+
+    #[test]
+    fn switching_targets_accepts_older_incoming_event_but_rejects_older_same_coordinate() {
+        use nostr::event::{EventBuilder, FinalizeEvent};
+        use nostr::types::Timestamp;
+
+        let keys = nostr::key::Keys::generate();
+        let newer_note = EventBuilder::new(Kind::TextNote, "newer")
+            .custom_created_at(Timestamp::from(2_000))
+            .finalize(&keys)
+            .unwrap();
+        let older_note = EventBuilder::new(Kind::TextNote, "older")
+            .custom_created_at(Timestamp::from(1_000))
+            .finalize(&keys)
+            .unwrap();
+
+        let target_older = ViewerEventRef::EventId(older_note.id.to_hex());
+        assert!(!event_matches_target(&newer_note, &target_older));
+        assert!(event_matches_target(&older_note, &target_older));
+        // Navigating from newer_note to older_note MUST accept older_note even though created_at is lower.
+        assert!(should_accept_fetched_event(
+            Some(&newer_note),
+            &older_note,
+            &target_older,
+        ));
+
+        let coord = Coordinate::new(Kind::LongFormTextNote, keys.public_key()).identifier("slug-a");
+        let target_coord = ViewerEventRef::Naddr(coord.to_bech32().unwrap());
+        let rev2 = EventBuilder::new(Kind::LongFormTextNote, "v2")
+            .tag(nostr::event::Tag::identifier("slug-a"))
+            .custom_created_at(Timestamp::from(2_000))
+            .finalize(&keys)
+            .unwrap();
+        let rev1 = EventBuilder::new(Kind::LongFormTextNote, "v1")
+            .tag(nostr::event::Tag::identifier("slug-a"))
+            .custom_created_at(Timestamp::from(1_000))
+            .finalize(&keys)
+            .unwrap();
+        // Same coordinate: reject stale older revision.
+        assert!(!should_accept_fetched_event(Some(&rev2), &rev1, &target_coord));
+        // Same coordinate: accept newer revision.
+        assert!(should_accept_fetched_event(Some(&rev1), &rev2, &target_coord));
     }
 }

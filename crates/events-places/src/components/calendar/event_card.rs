@@ -173,19 +173,19 @@ pub fn EventCard(
         event.created_at(),
         format!("{} {}", event.title(), event.summary().unwrap_or("")),
     );
+    let nav = navigator();
+    let toast = consume_toast();
+    let mut menu_open = use_signal(|| false);
+    let mut rsvp_busy = use_signal(|| false);
+    let mut save_busy = use_signal(|| false);
+
     if crate::stores::social::content_policy::is_hidden(&visibility.read()) {
         return rsx! {};
     }
 
-    let nav = navigator();
-    let toast = consume_toast();
     let use_24h = SETTINGS.resolve().calendar().read().use_24h_time;
     let has_signer = *HAS_SIGNER.read();
     let now_secs = crate::platform::timestamp::now_secs();
-
-    let mut menu_open = use_signal(|| false);
-    let mut rsvp_busy = use_signal(|| false);
-    let mut save_busy = use_signal(|| false);
 
     let is_marmot = matches!(event.source(), EventSource::MarmotGroup { .. });
     let is_external_ics = matches!(event.source(), EventSource::ExternalIcs { .. });

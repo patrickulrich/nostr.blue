@@ -38,6 +38,12 @@ pub fn MapCanvas(
         }
     }));
     use_drop(move || handle.destroy());
+    let callback = use_callback(move |event: MapJsEvent| {
+        if matches!(event, MapJsEvent::Ready { .. }) {
+            ready.set(true)
+        }
+        on_event.call(event)
+    });
     rsx! {
         div {
             id: handle.id(),
@@ -51,12 +57,6 @@ pub fn MapCanvas(
                     interactive,
                     style: style.clone(),
                 };
-                let callback = EventHandler::new(move |event| {
-                    if matches!(event, MapJsEvent::Ready { .. }) {
-                        ready.set(true)
-                    }
-                    on_event.call(event)
-                });
                 async move {
                     if let Err(message) = handle.listen(config, dark, callback).await {
                         on_event.call(MapJsEvent::Error { message })

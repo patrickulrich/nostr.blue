@@ -19,8 +19,9 @@ pub fn CodeSnippetViewer(note_id: String) -> Element {
     let mut reload_tick = use_signal(|| 0u32);
     let guard = use_stale_guard();
     let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
+    let tick = *reload_tick.read();
     use_effect(use_reactive(
-        (&note_id, &client_initialized, &reload_tick),
+        (&note_id, &client_initialized, &tick),
         move |(id, initialized, _tick)| {
             if !initialized {
                 return;
@@ -86,37 +87,13 @@ fn SnippetContent(snippet: DisplaySnippet) -> Element {
     let nav = navigator();
     let mut show_delete_confirm = use_signal(|| false);
     let mut delete_error = use_signal(|| None::<String>);
+    let mut is_deleting = use_signal(|| false);
     let is_author = auth_store::AUTH_STATE
         .read()
         .pubkey
         .as_deref()
         .is_some_and(|pk| pk.eq_ignore_ascii_case(&snippet.pubkey))
         && *nostr_client::HAS_SIGNER.read();
-
-    let snippet_id_for_delete = snippet.event_id.clone();
-    let mut delete_action = use_action(move |_: ()| {
-        let id_hex = snippet_id_for_delete.clone();
-        async move {
-            let eid = nostr::event::EventId::from_hex(&id_hex)
-                .map_err(|e| dioxus::CapturedError::from_display(format!("Invalid snippet ID: {e}")))?;
-            delete_snippet(eid)
-                .await
-                .map_err(dioxus::CapturedError::from_display)
-        }
-    });
-    use_effect(move || {
-        if let Some(res) = delete_action.value() {
-            show_delete_confirm.set(false);
-            match res {
-                Ok(_) => {
-                    nav.push(crate::route_paths::code_snippets());
-                }
-                Err(e) => {
-                    delete_error.set(Some(format!("Failed to delete snippet: {e}")));
-                }
-            }
-        }
-    });
 
     let filename = snippet
         .name
@@ -199,12 +176,12 @@ fn SnippetContent(snippet: DisplaySnippet) -> Element {
                             button {
                                 r#type: "button",
                                 class: "px-2.5 py-1 text-xs font-medium rounded-full bg-destructive/10 text-destructive border border-destructive/20 hover:bg-destructive/20 transition disabled:opacity-50 cursor-pointer",
-                                disabled: delete_action.pending(),
+                                disabled: *is_deleting.read(),
                                 onclick: move |_| {
                                     delete_error.set(None);
                                     show_delete_confirm.set(true);
                                 },
-                                if delete_action.pending() { "Deleting..." } else { "Delete" }
+                                if *is_deleting.read() { "Deleting..." } else { "Delete" }
                             }
                         }
                     }
@@ -219,9 +196,41 @@ fn SnippetContent(snippet: DisplaySnippet) -> Element {
                         confirm_text: Some("Delete Snippet".to_string()),
                         cancel_text: Some("Cancel".to_string()),
                         destructive: true,
-                        busy: delete_action.pending(),
-                        on_confirm: move |_| delete_action.call(()),
-                        on_cancel: move |_| show_delete_confirm.set(false),
+                        busy: *is_deleting.read(),
+                        on_confirm: {
+                            let id_hex = snippet.event_id.clone();
+                            move |_| {
+                                if *is_deleting.peek() {
+                                    return;
+                                }
+                                is_deleting.set(true);
+                                delete_error.set(None);
+                                let id_hex = id_hex.clone();
+                                spawn(async move {
+                                    let res: Result<(), String> = async {
+                                        let eid = nostr::event::EventId::from_hex(&id_hex)
+                                            .map_err(|e| format!("Invalid snippet ID: {e}"))?;
+                                        delete_snippet(eid).await
+                                    }
+                                    .await;
+                                    is_deleting.set(false);
+                                    show_delete_confirm.set(false);
+                                    match res {
+                                        Ok(()) => {
+                                            nav.push(crate::route_paths::code_snippets());
+                                        }
+                                        Err(e) => {
+                                            delete_error.set(Some(format!("Failed to delete snippet: {e}")));
+                                        }
+                                    }
+                                });
+                            }
+                        },
+                        on_cancel: move |_| {
+                            if !*is_deleting.peek() {
+                                show_delete_confirm.set(false);
+                            }
+                        },
                     }
                 }
                 if let Some(name) = &snippet.name {

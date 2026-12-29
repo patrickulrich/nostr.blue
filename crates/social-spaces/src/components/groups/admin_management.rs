@@ -84,12 +84,14 @@ pub fn GroupAdminManagement(
             }
 
             if let Some(adm) = editing_admin.read().clone() {
-                AssignRoleModal {
-                    key: "edit-{adm.pubkey}",
-                    relay_url: relay_url.clone(),
-                    group_id: group_id.clone(),
-                    initial_admin: Some(adm),
-                    on_close: move |_| editing_admin.set(None),
+                for adm in std::iter::once(adm) {
+                    AssignRoleModal {
+                        key: "edit-{adm.pubkey}",
+                        relay_url: relay_url.clone(),
+                        group_id: group_id.clone(),
+                        initial_admin: Some(adm),
+                        on_close: move |_| editing_admin.set(None),
+                    }
                 }
             }
         }

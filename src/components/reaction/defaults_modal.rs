@@ -117,11 +117,11 @@ pub fn ReactionDefaultsModal(props: ReactionDefaultsModalProps) -> Element {
             open: open,
             size: ModalSize::Md,
             class: "p-6 max-h-[90vh] overflow-y-auto scrollbar-styled".to_string(),
-            on_close: Some(EventHandler::new(move |_| {
+            on_close: move |_| {
                 if !*saving.read() {
                     props.on_close.call(());
                 }
-            })),
+            },
             div { class: "flex items-center justify-between mb-4",
                 div { class: "flex items-center gap-2",
                     SettingsIcon { class: "w-5 h-5 text-muted-foreground" }

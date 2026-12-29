@@ -25,10 +25,10 @@ pub struct PodcastPersonsProps {
 /// Podcast persons/contributors display component
 #[component]
 pub fn PodcastPersons(props: PodcastPersonsProps) -> Element {
+    let mut show_all = use_signal(|| false);
     if props.persons.is_empty() {
         return rsx! {};
     }
-    let mut show_all = use_signal(|| false);
     let (hosts, guests, crew) = categorize_persons(props.persons.clone());
     let display_persons: Vec<&Person> = if props.max_visible > 0 && !*show_all.read() {
         props.persons.iter().take(props.max_visible).collect()

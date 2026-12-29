@@ -2,7 +2,7 @@
 //!
 //! Lets a badge creator search profiles or paste `npub1...`/`nprofile1...`/hex
 //! pubkeys, stage multiple recipients as removable chips, and publish a single
-//! `kind 8` (`Kind::BadgeAward`) event using Dioxus 0.7 `use_action`.
+//! `kind 8` (`Kind::BadgeAward`) event with an explicit in-flight submission guard.
 use crate::components::icons::{AwardIcon, CheckCircleIcon, PlusIcon, SearchIcon, XIcon};
 use crate::components::{
     Sheet, SheetContent, SheetDescription, SheetSide, SheetTitle, UserAvatar,
@@ -27,37 +27,8 @@ pub fn BadgeAwardSheet(
     let mut recipients = use_signal(Vec::<PublicKey>::new);
     let mut input_error = use_signal(|| None::<String>);
 
-    let coord_for_action = badge.coordinate.clone();
-    let mut award_action = use_action(move |pks: Vec<PublicKey>| {
-        let coord = coord_for_action.clone();
-        async move {
-            let count = pks.len();
-            nip58::award_badge(&coord, pks)
-                .await
-                .map(|_| count)
-                .map_err(dioxus::CapturedError::from_display)
-        }
-    });
-
-    // Notify caller once action succeeds
-    let mut notified = use_signal(|| false);
-    use_effect(move || {
-        let already_notified = *notified.peek();
-        if !already_notified
-            && let Some(Ok(count_sig)) = award_action.value()
-        {
-            notified.set(true);
-            let n = *count_sig.read();
-            toast.success(
-                format!("Badge awarded to {n} recipient(s)"),
-                ToastOptions::new().duration(Duration::from_secs(3)),
-            );
-            if let Some(cb) = on_awarded {
-                cb.call(n);
-            }
-            on_close.call(());
-        }
-    });
+    let mut is_submitting = use_signal(|| false);
+    let mut submit_error = use_signal(|| None::<String>);
 
     let q_trimmed = query.read().trim().to_string();
     let parsed_direct_pk = crate::utils::nips::nip19::parse_pubkey(&q_trimmed);
@@ -130,11 +101,8 @@ pub fn BadgeAwardSheet(
     };
 
     let staged_list = recipients.read().clone();
-    let is_pending = award_action.pending();
-    let action_err = match award_action.value() {
-        Some(Err(e)) => Some(e.to_string()),
-        _ => None,
-    };
+    let is_pending = *is_submitting.read();
+    let action_err = submit_error.read().clone();
 
     rsx! {
         Sheet {
@@ -337,8 +305,40 @@ pub fn BadgeAwardSheet(
                         r#type: "button",
                         class: "inline-flex items-center gap-1.5 px-5 py-2 rounded-full bg-gradient-to-r from-blue-500 to-blue-600 text-white text-xs font-semibold shadow-sm shadow-blue-500/25 hover:opacity-95 transition disabled:opacity-50 cursor-pointer",
                         disabled: staged_list.is_empty() || is_pending,
-                        onclick: move |_| {
-                            award_action.call(recipients.read().clone());
+                        onclick: {
+                            let coord = badge.coordinate.clone();
+                            move |_| {
+                                if *is_submitting.peek() {
+                                    return;
+                                }
+                                let pks = recipients.peek().clone();
+                                if pks.is_empty() {
+                                    return;
+                                }
+                                is_submitting.set(true);
+                                submit_error.set(None);
+                                let coord = coord.clone();
+                                spawn(async move {
+                                    let count = pks.len();
+                                    match nip58::award_badge(&coord, pks).await {
+                                        Ok(_) => {
+                                            is_submitting.set(false);
+                                            toast.success(
+                                                format!("Badge awarded to {count} recipient(s)"),
+                                                ToastOptions::new().duration(Duration::from_secs(3)),
+                                            );
+                                            if let Some(cb) = on_awarded {
+                                                cb.call(count);
+                                            }
+                                            on_close.call(());
+                                        }
+                                        Err(e) => {
+                                            submit_error.set(Some(e.to_string()));
+                                            is_submitting.set(false);
+                                        }
+                                    }
+                                });
+                            }
                         },
                         if is_pending {
                             span { class: "w-3.5 h-3.5 border-2 border-white border-t-transparent rounded-full animate-spin" }

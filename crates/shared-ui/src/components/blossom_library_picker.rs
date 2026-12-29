@@ -16,7 +16,7 @@ use crate::stores::media::blossom_store::{
     self, MediaItem, LAST_FETCH_TIME, MEDIA_ITEMS, MEDIA_LOADING,
 };
 use crate::stores::media::imeta::{self, ImetaAttachment};
-use crate::stores::nostr_client::HAS_SIGNER;
+use crate::stores::nostr_client::{CLIENT_INITIALIZED, HAS_SIGNER, USER_RELAYS_APPLIED};
 
 /// Register full NIP-92 `imeta` metadata (including BUD-08 `nip94` fields and
 /// mirror `fallback` URLs) for an existing Blossom [`MediaItem`].
@@ -115,23 +115,52 @@ pub fn BlossomLibraryPicker(
     on_select: EventHandler<String>,
 ) -> Element {
     let is_authenticated = auth_store::is_authenticated();
-    let has_signer = *HAS_SIGNER.read();
     let mut query = use_signal(String::new);
     let mut load_error = use_signal(|| None::<String>);
+    let mut auto_fetch_attempted = use_signal(|| false);
+    let stale = crate::hooks::use_stale_guard();
 
-    // Hydrate inventory on first open when signed in and not loaded yet.
+    // Hydrate user Blossom servers and inventory reactively once auth, signer,
+    // client, and user relays are ready (and re-run if session resets while open).
     use_effect(move || {
-        if is_authenticated
-            && has_signer
-            && *LAST_FETCH_TIME.peek() == 0
-            && !*MEDIA_LOADING.peek()
-        {
-            spawn(async move {
-                if let Err(e) = blossom_store::list_files().await {
-                    load_error.set(Some(e));
-                }
-            });
+        let authenticated = auth_store::is_authenticated();
+        let has_signer = *HAS_SIGNER.read();
+        let client_ready = *CLIENT_INITIALIZED.read();
+        let user_relays_applied = *USER_RELAYS_APPLIED.read();
+        let last_fetch = *LAST_FETCH_TIME.read();
+
+        if !authenticated || !has_signer || last_fetch > 0 {
+            if *auto_fetch_attempted.peek() {
+                auto_fetch_attempted.set(false);
+            }
+            return;
         }
+        if !client_ready
+            || !user_relays_applied
+            || *MEDIA_LOADING.peek()
+            || *auto_fetch_attempted.peek()
+        {
+            return;
+        }
+
+        auto_fetch_attempted.set(true);
+        if load_error.peek().is_some() {
+            load_error.set(None);
+        }
+        let stamp = stale.bump();
+        spawn(async move {
+            if !*blossom_store::SERVERS_LOADED.peek() {
+                let _ = blossom_store::fetch_user_servers().await;
+                if stale.is_stale(stamp) {
+                    return;
+                }
+            }
+            if let Err(e) = blossom_store::list_files().await
+                && !stale.is_stale(stamp)
+            {
+                load_error.set(Some(e));
+            }
+        });
     });
 
     if !is_authenticated {
@@ -178,9 +207,12 @@ pub fn BlossomLibraryPicker(
                     disabled: loading,
                     class: "p-1.5 rounded-lg border border-border bg-background hover:bg-accent text-muted-foreground hover:text-foreground transition cursor-pointer disabled:opacity-50",
                     onclick: move |_| {
+                        let stamp = stale.bump();
                         load_error.set(None);
                         spawn(async move {
-                            if let Err(e) = blossom_store::list_files().await {
+                            if let Err(e) = blossom_store::list_files().await
+                                && !stale.is_stale(stamp)
+                            {
                                 load_error.set(Some(e));
                             }
                         });

@@ -36,9 +36,10 @@ pub fn CodeRepoBlame(naddr: String, git_ref: String, path: Vec<String>) -> Eleme
 
     let filename = path_str.rsplit('/').next().unwrap_or(&path_str).to_string();
     let stale_gen = use_stale_guard();
+    let tick = *reload_tick.read();
 
     use_effect(use_reactive(
-        (&naddr, &decoded_ref, &path_str, &reload_tick),
+        (&naddr, &decoded_ref, &path_str, &tick),
         move |(naddr, git_ref, path, _tick)| {
             let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
             if !client_initialized {

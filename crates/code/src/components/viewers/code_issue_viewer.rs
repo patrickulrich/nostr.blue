@@ -113,38 +113,9 @@ fn IssueContent(issue: Issue, is_authenticated: bool, user_pubkey: String) -> El
     let mut editing_labels = use_signal(|| false);
     let mut draft_labels = use_signal(|| issue.labels.clone());
     let mut label_error = use_signal(|| None::<String>);
+    let mut is_saving_labels = use_signal(|| false);
     let mut pending_cancel_bounty = use_signal(|| None::<(String, u64)>);
-
-    let issue_id_for_labels = issue_id.clone();
-    let repo_naddr_for_labels = issue.repository_naddr.clone();
-    let mut save_labels_action = use_action(move |next_labels: Vec<String>| {
-        let i_id = issue_id_for_labels.clone();
-        let naddr = repo_naddr_for_labels.clone();
-        async move {
-            let target_eid = nostr::event::EventId::from_hex(&i_id)
-                .map_err(|e| dioxus::CapturedError::from_display(format!("Invalid issue ID: {e}")))?;
-            let repo_coord = crate::utils::nip34::decode_naddr(&naddr).ok();
-            let refs: Vec<&str> = next_labels.iter().map(String::as_str).collect();
-            publish_label_overlay(target_eid, repo_coord.as_ref(), &refs)
-                .await
-                .map_err(dioxus::CapturedError::from_display)?;
-            Ok::<Vec<String>, dioxus::CapturedError>(next_labels)
-        }
-    });
-    use_effect(move || {
-        if let Some(res) = save_labels_action.value() {
-            match res {
-                Ok(saved_sig) => {
-                    display_labels.set(saved_sig.read().clone());
-                    editing_labels.set(false);
-                    label_error.set(None);
-                }
-                Err(e) => {
-                    label_error.set(Some(format!("Failed to save labels: {e}")));
-                }
-            }
-        }
-    });
+    let mut is_cancelling_bounty = use_signal(|| false);
 
     let pk_for_req = issue.pubkey.clone();
     use_effect(use_reactive(&pk_for_req, move |pk| {
@@ -226,41 +197,6 @@ fn IssueContent(issue: Issue, is_authenticated: bool, user_pubkey: String) -> El
     let mut status_error = use_signal(|| None::<String>);
     let mut claiming_bounty = use_signal(|| Option::<String>::None);
     let mut bounty_error = use_signal(|| Option::<String>::None);
-
-    let issue_id_for_cancel = issue_id.clone();
-    let repo_naddr_for_cancel = issue.repository_naddr.clone();
-    let mut cancel_bounty_action = use_action(move |(bounty_hex, amount): (String, u64)| {
-        let i_hex = issue_id_for_cancel.clone();
-        let naddr = repo_naddr_for_cancel.clone();
-        async move {
-            let b_id = nostr::event::EventId::from_hex(&bounty_hex)
-                .map_err(|e| dioxus::CapturedError::from_display(format!("Invalid bounty ID: {e}")))?;
-            let i_id = nostr::event::EventId::from_hex(&i_hex)
-                .map_err(|e| dioxus::CapturedError::from_display(format!("Invalid issue ID: {e}")))?;
-            let repo_coord = crate::utils::nip34::decode_naddr(&naddr).ok();
-            cancel_bounty(b_id, i_id, amount, repo_coord.as_ref())
-                .await
-                .map_err(dioxus::CapturedError::from_display)?;
-            let refreshed = fetch_bounties_for_issue(&i_hex)
-                .await
-                .map_err(dioxus::CapturedError::from_display)?;
-            Ok::<Vec<Bounty>, dioxus::CapturedError>(refreshed)
-        }
-    });
-    use_effect(move || {
-        if let Some(res) = cancel_bounty_action.value() {
-            pending_cancel_bounty.set(None);
-            match res {
-                Ok(refreshed_sig) => {
-                    bounties.set(refreshed_sig.read().clone());
-                    bounty_error.set(None);
-                }
-                Err(e) => {
-                    bounty_error.set(Some(format!("Failed to cancel bounty: {e}")));
-                }
-            }
-        }
-    });
 
     let comments_gen = use_stale_guard();
     let comments = use_resource(use_reactive(&issue_id, move |id| {
@@ -737,7 +673,7 @@ fn IssueContent(issue: Issue, is_authenticated: bool, user_pubkey: String) -> El
                                                     button {
                                                         r#type: "button",
                                                         class: "w-full px-3 py-1.5 text-xs bg-destructive/10 text-destructive border border-destructive/20 rounded-lg hover:bg-destructive/20 transition disabled:opacity-50 cursor-pointer",
-                                                        disabled: cancel_bounty_action.pending() || claiming_bounty.read().is_some(),
+                                                        disabled: *is_cancelling_bounty.read() || claiming_bounty.read().is_some(),
                                                         onclick: {
                                                             let b_eid = bounty_eid.clone();
                                                             let amount = bounty_amount;
@@ -746,7 +682,7 @@ fn IssueContent(issue: Issue, is_authenticated: bool, user_pubkey: String) -> El
                                                                 pending_cancel_bounty.set(Some((b_eid.clone(), amount)));
                                                             }
                                                         },
-                                                        if cancel_bounty_action.pending() { "Cancelling..." } else { "Cancel Bounty" }
+                                                        if *is_cancelling_bounty.read() { "Cancelling..." } else { "Cancel Bounty" }
                                                     }
                                                 }
                                             }
@@ -766,11 +702,52 @@ fn IssueContent(issue: Issue, is_authenticated: bool, user_pubkey: String) -> El
                             confirm_text: Some("Cancel Bounty".to_string()),
                             cancel_text: Some("Keep Bounty".to_string()),
                             destructive: true,
-                            busy: cancel_bounty_action.pending(),
-                            on_confirm: move |_| {
-                                cancel_bounty_action.call((b_eid.clone(), b_amount));
+                            busy: *is_cancelling_bounty.read(),
+                            on_confirm: {
+                                let i_hex = issue_id.clone();
+                                let naddr = issue.repository_naddr.clone();
+                                move |_| {
+                                    if *is_cancelling_bounty.peek() {
+                                        return;
+                                    }
+                                    is_cancelling_bounty.set(true);
+                                    bounty_error.set(None);
+                                    let bounty_hex = b_eid.clone();
+                                    let i_hex = i_hex.clone();
+                                    let naddr = naddr.clone();
+                                    let gen_before = bounties_gen.current();
+                                    spawn(async move {
+                                        let res: Result<Vec<Bounty>, String> = async {
+                                            let b_id = nostr::event::EventId::from_hex(&bounty_hex)
+                                                .map_err(|e| format!("Invalid bounty ID: {e}"))?;
+                                            let i_id = nostr::event::EventId::from_hex(&i_hex)
+                                                .map_err(|e| format!("Invalid issue ID: {e}"))?;
+                                            let repo_coord = crate::utils::nip34::decode_naddr(&naddr).ok();
+                                            cancel_bounty(b_id, i_id, b_amount, repo_coord.as_ref()).await?;
+                                            fetch_bounties_for_issue(&i_hex).await
+                                        }
+                                        .await;
+                                        pending_cancel_bounty.set(None);
+                                        match res {
+                                            Ok(refreshed) => {
+                                                if bounties_gen.current() == gen_before {
+                                                    bounties.set(refreshed);
+                                                }
+                                                bounty_error.set(None);
+                                            }
+                                            Err(e) => {
+                                                bounty_error.set(Some(format!("Failed to cancel bounty: {e}")));
+                                            }
+                                        }
+                                        is_cancelling_bounty.set(false);
+                                    });
+                                }
                             },
-                            on_cancel: move |_| pending_cancel_bounty.set(None),
+                            on_cancel: move |_| {
+                                if !*is_cancelling_bounty.peek() {
+                                    pending_cancel_bounty.set(None);
+                                }
+                            },
                         }
                     }
 
@@ -809,19 +786,54 @@ fn IssueContent(issue: Issue, is_authenticated: bool, user_pubkey: String) -> El
                                         button {
                                             r#type: "button",
                                             class: "px-3 py-1.5 text-xs rounded-lg border border-border hover:bg-accent transition cursor-pointer",
-                                            disabled: save_labels_action.pending(),
+                                            disabled: *is_saving_labels.read(),
                                             onclick: move |_| editing_labels.set(false),
                                             "Cancel"
                                         }
                                         button {
                                             r#type: "button",
                                             class: "px-3 py-1.5 text-xs font-medium rounded-lg bg-primary text-primary-foreground hover:bg-primary/90 disabled:opacity-50 transition cursor-pointer",
-                                            disabled: save_labels_action.pending() || draft_labels.read().is_empty(),
-                                            onclick: move |_| {
-                                                label_error.set(None);
-                                                save_labels_action.call(draft_labels.peek().clone());
+                                            disabled: *is_saving_labels.read() || draft_labels.read().is_empty(),
+                                            onclick: {
+                                                let i_id = issue_id.clone();
+                                                let naddr = issue.repository_naddr.clone();
+                                                move |_| {
+                                                    if *is_saving_labels.peek() {
+                                                        return;
+                                                    }
+                                                    let next_labels = draft_labels.peek().clone();
+                                                    if next_labels.is_empty() {
+                                                        return;
+                                                    }
+                                                    is_saving_labels.set(true);
+                                                    label_error.set(None);
+                                                    let i_id = i_id.clone();
+                                                    let naddr = naddr.clone();
+                                                    spawn(async move {
+                                                        let res: Result<(), String> = async {
+                                                            let target_eid = nostr::event::EventId::from_hex(&i_id)
+                                                                .map_err(|e| format!("Invalid issue ID: {e}"))?;
+                                                            let repo_coord = crate::utils::nip34::decode_naddr(&naddr).ok();
+                                                            let refs: Vec<&str> = next_labels.iter().map(String::as_str).collect();
+                                                            publish_label_overlay(target_eid, repo_coord.as_ref(), &refs).await?;
+                                                            Ok(())
+                                                        }
+                                                        .await;
+                                                        match res {
+                                                            Ok(()) => {
+                                                                display_labels.set(next_labels);
+                                                                editing_labels.set(false);
+                                                                label_error.set(None);
+                                                            }
+                                                            Err(e) => {
+                                                                label_error.set(Some(format!("Failed to save labels: {e}")));
+                                                            }
+                                                        }
+                                                        is_saving_labels.set(false);
+                                                    });
+                                                }
                                             },
-                                            if save_labels_action.pending() { "Saving..." } else { "Save Labels" }
+                                            if *is_saving_labels.read() { "Saving..." } else { "Save Labels" }
                                         }
                                     }
                                 } else if display_labels.read().is_empty() {

@@ -212,25 +212,28 @@ pub fn Home(list: String) -> Element {
         count_flush_nonce,
     );
 
-    // Deep link: set feed type from ?list= parameter
-    use_effect({
-        let list_param = list.clone();
-        move || {
-            if list_param.is_empty() {
-                return;
-            }
-            let lists = people_lists.read();
-            if lists.is_empty() {
-                return;
-            }
-            if let Some(matching_list) = lists.iter().find(|l| l.identifier == list_param) {
-                log::info!("Deep link: Setting feed to list '{}'", matching_list.name);
-                feed_type.set(FeedType::PeopleList(Box::new(matching_list.clone())));
-            } else {
-                log::warn!("Deep link: List with identifier '{}' not found", list_param);
-            }
+    // Deep link: set feed type from ?list= parameter (recovering encoded `&`/`=`/`%` intact)
+    let resolved_list_param = nostrblue_core::stores::ui::resolve_router_query_param(
+        &["/"],
+        "list",
+        (!list.is_empty()).then_some(list.clone()),
+    )
+    .unwrap_or_default();
+    use_effect(use_reactive(&resolved_list_param, move |list_param| {
+        if list_param.is_empty() {
+            return;
         }
-    });
+        let lists = people_lists.read();
+        if lists.is_empty() {
+            return;
+        }
+        if let Some(matching_list) = lists.iter().find(|l| l.identifier == list_param) {
+            log::info!("Deep link: Setting feed to list '{}'", matching_list.name);
+            feed_type.set(FeedType::PeopleList(Box::new(matching_list.clone())));
+        } else {
+            log::warn!("Deep link: List with identifier '{}' not found", list_param);
+        }
+    }));
 
     // Page-wake listeners (web)
     #[cfg(feature = "web")]
@@ -1080,14 +1083,14 @@ pub fn Home(list: String) -> Element {
                 people_lists,
                 relay_lists,
                 on_refresh: move |_| refresh_and_scroll_to_top(),
-                on_manage_custom_feeds: Some(EventHandler::new(move |_| {
+                on_manage_custom_feeds: move |_| {
                     custom_feed_edit_target.set(None);
                     show_custom_feeds_modal.set(true);
-                })),
-                on_edit_custom_feed: Some(EventHandler::new(move |def| {
+                },
+                on_edit_custom_feed: move |def| {
                     custom_feed_edit_target.set(Some(def));
                     show_custom_feeds_modal.set(true);
-                })),
+                },
             }
             if *show_custom_feeds_modal.read() {
                 {
@@ -1107,12 +1110,12 @@ pub fn Home(list: String) -> Element {
                                 custom_feed_edit_target.set(None);
                                 show_custom_feeds_modal.set(false);
                             },
-                            on_active_updated: Some(EventHandler::new(move |def| {
+                            on_active_updated: move |def| {
                                 feed_type.set(FeedType::Custom(Box::new(def)));
-                            })),
-                            on_active_deleted: Some(EventHandler::new(move |_| {
+                            },
+                            on_active_deleted: move |_| {
                                 feed_type.set(FeedType::Following);
-                            })),
+                            },
                             on_close: move |_| {
                                 custom_feed_edit_target.set(None);
                                 show_custom_feeds_modal.set(false);

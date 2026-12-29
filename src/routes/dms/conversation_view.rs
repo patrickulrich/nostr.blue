@@ -585,13 +585,13 @@ pub(super) fn ConversationView(
                 loading: *decrypt_loading.read(),
                 has_more: has_more_timeline,
                 loading_more: loading_older,
-                on_load_older: Some(EventHandler::new(move |_| {
+                on_load_older: move |_| {
                     if hidden_earlier > 0 {
                         visible_msg_limit.with_mut(|n| *n = n.saturating_add(80));
                     } else {
                         on_load_older.call(());
                     }
-                })),
+                },
                 empty_title: "No messages yet".to_string(),
                 empty_subtitle: "Messages here are end-to-end encrypted with NIP-17.".to_string(),
                 top_banner: top_boundary_banner,
@@ -737,8 +737,8 @@ pub(super) fn ConversationView(
                                                         reply_to_preview,
                                                         reactions: reactions_for_msg,
                                                         delivery: delivery_rec.clone(),
-                                                        on_jump_to_reply: reply_target_id.map(|target_id| {
-                                                            EventHandler::new(move |_| {
+                                                        on_jump_to_reply: move |_| {
+                                                            if let Some(target_id) = reply_target_id {
                                                                 let el_id = format!("dm-msg-{}", target_id.to_hex());
                                                                 if reply_in_loaded {
                                                                     visible_msg_limit.set(total_msg_count.max(80));
@@ -747,8 +747,8 @@ pub(super) fn ConversationView(
                                                                     pending_scroll_target.set(Some(el_id));
                                                                     on_load_older.call(());
                                                                 }
-                                                            })
-                                                        }),
+                                                            }
+                                                        },
                                                         on_reply: move |_| {
                                                             let snippet: String = reply_snippet_src.chars().take(80).collect();
                                                             reply_to.set(Some((msg_id, snippet)));
@@ -762,29 +762,25 @@ pub(super) fn ConversationView(
                                                                 }
                                                             });
                                                         },
-                                                        on_zap: (!is_mine).then(|| {
-                                                            EventHandler::new(move |_| {
-                                                                let prof = profiles::get_cached_profile_tracked(&sender_for_zap);
-                                                                if let Some(p) = prof
-                                                                    && (p.lud16.is_some() || p.lud06.is_some())
-                                                                {
-                                                                    zap_target.set(Some(ZapTarget {
-                                                                        pubkey: sender_for_zap.clone(),
-                                                                        name: p.get_display_name(),
-                                                                        lud16: p.lud16,
-                                                                        lud06: p.lud06,
-                                                                    }));
-                                                                }
-                                                            })
-                                                        }),
-                                                        on_report: (!is_mine).then(|| {
-                                                            EventHandler::new(move |_| {
-                                                                on_report.call(ReportTarget {
-                                                                    event_id: msg_hex_for_report.clone(),
-                                                                    author_pubkey: sender_for_report.clone(),
-                                                                });
-                                                            })
-                                                        }),
+                                                        on_zap: move |_| {
+                                                            let prof = profiles::get_cached_profile_tracked(&sender_for_zap);
+                                                            if let Some(p) = prof
+                                                                && (p.lud16.is_some() || p.lud06.is_some())
+                                                            {
+                                                                zap_target.set(Some(ZapTarget {
+                                                                    pubkey: sender_for_zap.clone(),
+                                                                    name: p.get_display_name(),
+                                                                    lud16: p.lud16,
+                                                                    lud06: p.lud06,
+                                                                }));
+                                                            }
+                                                        },
+                                                        on_report: move |_| {
+                                                            on_report.call(ReportTarget {
+                                                                event_id: msg_hex_for_report.clone(),
+                                                                author_pubkey: sender_for_report.clone(),
+                                                            });
+                                                        },
                                                         on_inspect_delivery: move |_| {
                                                             if let Some(ref rec) = delivery_rec {
                                                                 delivery_modal_record.set(Some(rec.clone()));

@@ -613,10 +613,10 @@ pub fn Bookmarks() -> Element {
                                 is_private: is_priv,
                                 show_controls: true,
                                 on_toggle_visibility: Some(handle_toggle_visibility),
-                                on_add_to_collection: Some(EventHandler::new(move |r: String| {
+                                on_add_to_collection: move |r: String| {
                                     add_to_col_private.set(false);
                                     add_to_col_ref.set(Some(r));
-                                })),
+                                },
                                 on_remove: Some(handle_remove_bookmark),
                                 cached_muted_posts: cached_muted_posts.read().clone(),
                                 cached_blocked_users: cached_blocked_users.read().clone(),
@@ -1015,7 +1015,7 @@ pub fn Bookmarks() -> Element {
                         Modal {
                             open: show_collection_modal,
                             size: ModalSize::Md,
-                            on_close: Some(EventHandler::new(move |_| show_collection_modal.set(false))),
+                            on_close: move |_| show_collection_modal.set(false),
                             div { class: "p-5 space-y-4",
                                 div { class: "flex items-center justify-between",
                                     DialogTitle { class: "text-lg font-bold",

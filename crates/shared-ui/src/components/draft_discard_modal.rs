@@ -16,7 +16,7 @@ pub fn DraftDiscardModal(props: DraftDiscardModalProps) -> Element {
     rsx! {
         Modal {
             open,
-            on_close: Some(EventHandler::new(move |_| props.on_continue.call(()))),
+            on_close: move |_| props.on_continue.call(()),
             size: ModalSize::Sm,
             class: "p-6 rounded-lg",
             DialogTitle { class: "text-lg font-semibold mb-2", "Unsaved Content" }

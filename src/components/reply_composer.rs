@@ -483,9 +483,9 @@ pub fn ReplyComposer(
             anchor: ModalAnchor::Top,
             size: ModalSize::Xl,
             class: "bg-background".to_string(),
-            on_close: Some(EventHandler::new(move |_| {
+            on_close: move |_| {
                 try_close();
-            })),
+            },
             div { class: "flex items-center justify-between p-4 border-b border-border",
                 DialogTitle { class: "text-xl font-bold", "{header_title}" }
                 button {

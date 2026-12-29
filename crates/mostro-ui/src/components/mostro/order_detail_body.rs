@@ -73,11 +73,11 @@ pub fn OrderDetailBody(order: P2POrder) -> Element {
 
     crate::components::mostro::use_mostro_back_dismiss(
         *trust_sheet_open.read(),
-        EventHandler::new(move |_| trust_sheet_open.set(false)),
+        use_callback(move |()| trust_sheet_open.set(false)),
     );
     crate::components::mostro::use_mostro_back_dismiss(
         *report_open.read(),
-        EventHandler::new(move |_| report_open.set(false)),
+        use_callback(move |()| report_open.set(false)),
     );
 
     // Queue kind-0 profile hydration for the daemon / publisher pubkey.
@@ -296,7 +296,9 @@ pub fn OrderDetailBody(order: P2POrder) -> Element {
                     if let Some(exp) = order.expires_at {
                         div { class: "space-y-1",
                             p { class: "text-muted-foreground", "Expiration" }
-                            OrderExpiryCountdown { key: "{exp}", expires_at: exp }
+                            for _ in std::iter::once(()) {
+                                OrderExpiryCountdown { key: "{exp}", expires_at: exp }
+                            }
                         }
                     }
                     if let Some(ref rating) = order.rating {
