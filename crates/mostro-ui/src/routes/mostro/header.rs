@@ -86,21 +86,10 @@ pub fn MostroHeader(
     let active_daemon_chat_unread: usize = active_daemon_trades
         .iter()
         .map(|t| {
-            let peer = crate::stores::mostro::chat_read_state::unread_count_for(
+            crate::stores::mostro::chat_read_state::unread_count_for_trade(
                 &t.order_id,
-                crate::stores::mostro::chat_read_state::PEER,
-            );
-            let disp = t
-                .dispute_id
-                .as_deref()
-                .map(|did| {
-                    crate::stores::mostro::chat_read_state::unread_count_for(
-                        did,
-                        crate::stores::mostro::chat_read_state::DISPUTE,
-                    )
-                })
-                .unwrap_or(0);
-            peer.saturating_add(disp)
+                t.dispute_id.as_deref(),
+            )
         })
         .sum();
     let total_chat_unread = crate::stores::mostro::chat_read_state::total_unread_count();
@@ -124,14 +113,17 @@ pub fn MostroHeader(
     let notif_unread_active = notification_store::unread_count_for_daemon(active_daemon_pk.as_deref());
     let notif_unread_all = notification_store::unread_count_for_daemon(None);
     let other_daemon_notif_dot = notif_unread_all > notif_unread_active;
-    let bell_unread = notif_unread_all.saturating_add(total_chat_unread);
+    // Strict surface ownership (`M8`): Header Bell opens `/mostro/notifications`,
+    // so it reflects ONLY notification unreads; `My Trades` owns trade + chat unreads.
+    let bell_unread = notif_unread_all;
     let has_admin_keys = admin_keys::try_get().is_some();
     let solver_badge_count = if has_admin_keys {
-        let open_disputes = active_daemon_pk
+        let daemon_disputes = active_daemon_pk
             .as_deref()
             .map(dispute_store::filter_for_daemon)
-            .unwrap_or_default()
-            .into_iter()
+            .unwrap_or_default();
+        let mut distinct_open: std::collections::HashSet<String> = daemon_disputes
+            .iter()
             .filter(|d| {
                 matches!(
                     d.status,
@@ -139,9 +131,26 @@ pub fn MostroHeader(
                         | dispute_store::DisputeStatus::InProgress
                 )
             })
-            .count();
-        let handoffs = solver_dms::unacknowledged_handoffs().len();
-        open_disputes.max(handoffs)
+            .map(|d| d.dispute_id.clone())
+            .collect();
+        let terminal_dispute_ids: std::collections::HashSet<&str> = daemon_disputes
+            .iter()
+            .filter(|d| d.status.is_terminal())
+            .map(|d| d.dispute_id.as_str())
+            .collect();
+        for dm in solver_dms::unacknowledged_handoffs() {
+            match dm.dispute_id {
+                Some(ref did) if !did.is_empty() => {
+                    if !terminal_dispute_ids.contains(did.as_str()) {
+                        distinct_open.insert(did.clone());
+                    }
+                }
+                _ => {
+                    distinct_open.insert(format!("dm:{}", dm.event_id));
+                }
+            }
+        }
+        distinct_open.len()
     } else {
         0
     };

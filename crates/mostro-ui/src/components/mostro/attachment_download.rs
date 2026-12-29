@@ -260,7 +260,7 @@ pub fn InlineAttachmentPreview(
         let att_for_fx = att.clone();
         let key_for_fx = shared_key_hex.clone();
         let url_key = att.blossom_url.clone();
-        use_effect(use_reactive!(|(url_key, is_inline_image)| {
+        use_effect(use_reactive!(|(url_key, key_for_fx, is_inline_image)| {
             let _ = url_key;
             if !is_inline_image {
                 loading.set(false);

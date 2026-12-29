@@ -20,11 +20,12 @@ use crate::stores::mostro::client::{
 };
 use crate::stores::mostro::restore::handle_restore_event;
 use crate::stores::mostro::{
-    apply_status_with_recovery, chat, chat_log, chat_read_state, dedup, emit_toasts,
+    apply_status_for_action, chat, chat_log, chat_read_state, dedup, emit_toasts,
+    TradeRole, TradeStatus,
     enqueue_background_toast, find_by_order_id, health_store, node_config, notification_store,
     notifications, parse_node_pubkey, publish_trades, remove_trade, request_last_trade_index,
     trade_store, try_get as try_get_mostro_keys, try_get_node_config, upsert_trade, waiter,
-    ACTIVE_TRADE_VIEW_ID, MOSTRO_KEYS, MOSTRO_NODE_CONFIG, TRADE_UNREAD,
+    ACTIVE_TRADE_CHAT_CHANNEL, ACTIVE_TRADE_VIEW_ID, MOSTRO_KEYS, MOSTRO_NODE_CONFIG, TRADE_UNREAD,
 };
 use dioxus::prelude::*;
 use mostro_core::chat::SharedKey;
@@ -214,8 +215,6 @@ pub fn use_mostro_session() {
                 if !crate::stores::auth_store::session_current(session) {
                     return;
                 }
-                // Mark seen ONLY AFTER signature/decryption verification succeeds.
-                dedup::mark_seen(event.id);
 
                 let inner = unwrapped.message.get_inner_message_kind();
                 let action = unwrapped
@@ -230,10 +229,14 @@ pub fn use_mostro_session() {
                         | MostroAction::Orders
                         | MostroAction::UserInfo
                 ) {
-                    if let Some(ref ik) = id_keys
-                        && active_daemon_pk.is_some_and(|dpk| dpk == daemon_pk)
+                    if active_daemon_pk.is_some_and(|dpk| dpk == daemon_pk)
+                        && crate::stores::mostro::restore::handle_restore_message_from_session(
+                            action,
+                            &unwrapped.message,
+                            &keys,
+                        )
                     {
-                        let _ = handle_restore_event(&event, ik).await;
+                        dedup::mark_seen(event.id);
                     }
                     return;
                 }
@@ -247,6 +250,8 @@ pub fn use_mostro_session() {
                     );
                     return;
                 };
+                // Mark seen ONLY AFTER verification AND routing/disambiguation succeeded.
+                dedup::mark_seen(event.id);
                 let matched_order_id = matched.order_id.clone();
 
                 // Wake any TradeDetail button waiter immediately.
@@ -277,36 +282,48 @@ pub fn use_mostro_session() {
                 let my_pk_hex = tk.public_key().to_hex();
 
                 // Handle range-child `Action::NewOrder` BEFORE `apply_mostro_action_from`
-                // mutates `trade.order_id`: link its parent's `child_order_id` cleanly.
+                // mutates `trade.order_id`: consume any persisted `pending_next_trades`
+                // binding (`H19`), inherit `parent.privacy_mode`, and link `parent.child_order_id`.
                 if action == MostroAction::NewOrder
-                    && original_order_id.starts_with("range-child-pending-")
                     && let Some(MostroPayload::Order(ref ord)) = payload
                     && let Some(real_id) = ord.id
                 {
-                    let real_id_str = real_id.to_string();
-                    if let Some(ref parent_id) = trade.parent_order_id
-                        && let Some(mut parent) = find_by_order_id(parent_id)
+                    let persisted_bind = trade
+                        .trade_index
+                        .and_then(crate::stores::mostro::trade_store::take_pending_next_trade_by_index);
+                    if let Some(ref entry) = persisted_bind {
+                        if trade.parent_order_id.is_none() {
+                            trade.parent_order_id = Some(entry.parent_order_id.clone());
+                        }
+                        trade.privacy_mode = entry.parent_privacy_mode;
+                    }
+                    if original_order_id.starts_with("range-child-pending-")
+                        || persisted_bind.is_some()
                     {
-                        parent.child_order_id = Some(real_id_str.clone());
-                        upsert_trade(parent);
-                    }
-                    if ord.fiat_amount > 0 {
-                        trade.fiat_amount = ord.fiat_amount.to_string();
-                    }
-                    if ord.min_amount.is_some() {
-                        trade.min_fiat = ord.min_amount.map(|v| v as f64);
-                    }
-                    if ord.max_amount.is_some() {
-                        trade.max_fiat = ord.max_amount.map(|v| v as f64);
-                    }
-                    if ord.amount > 0 {
-                        trade.sats_amount = Some(ord.amount);
+                        let real_id_str = real_id.to_string();
+                        if let Some(ref parent_id) = trade.parent_order_id
+                            && let Some(mut parent) = find_by_order_id(parent_id)
+                        {
+                            parent.child_order_id = Some(real_id_str.clone());
+                            upsert_trade(parent);
+                        }
+                        if ord.fiat_amount > 0 {
+                            trade.fiat_amount = ord.fiat_amount.to_string();
+                        }
+                        if ord.min_amount.is_some() {
+                            trade.min_fiat = ord.min_amount.map(|v| v as f64);
+                        }
+                        if ord.max_amount.is_some() {
+                            trade.max_fiat = ord.max_amount.map(|v| v as f64);
+                        }
+                        if ord.amount > 0 {
+                            trade.sats_amount = Some(ord.amount);
+                        }
                     }
                 }
 
                 let action_for_side_effects = action.clone();
                 let payload_for_notify = payload.clone();
-                let allow_payment_failed_recovery = action == MostroAction::AddInvoice;
                 let (new_status, toasts) = apply_mostro_action_from(
                     &mut trade,
                     action,
@@ -329,31 +346,63 @@ pub fn use_mostro_session() {
                     }
                 }
 
-                // Handle CantDo side effects.
+                // Handle CantDo side effects: clean up unconfirmed placeholders AND
+                // unconfirmed pending taker rows from both `TRADES` and `CREATION_LEDGER`
+                // when the daemon rejects creation/take asynchronously.
                 if action_for_side_effects == MostroAction::CantDo
                     && let Some(MostroPayload::CantDo(Some(reason))) = &payload_for_notify
                 {
-                    match reason {
-                        CantDoReason::PendingOrderExists | CantDoReason::NotFound
-                            if trade.is_placeholder() =>
-                        {
-                            remove_trade(&original_order_id);
-                            let _ = publish_trades().await;
-                            return;
-                        }
-                        CantDoReason::InvalidTradeIndex => {
+                    let is_creation_or_take_reject = matches!(
+                        reason,
+                        CantDoReason::PendingOrderExists
+                            | CantDoReason::NotFound
+                            | CantDoReason::InvalidAmount
+                            | CantDoReason::OutOfRangeSatsAmount
+                            | CantDoReason::OutOfRangeFiatAmount
+                            | CantDoReason::InvalidFiatCurrency
+                            | CantDoReason::InvalidInvoice
+                            | CantDoReason::InvalidTradeIndex
+                            | CantDoReason::NotAllowedByStatus
+                    );
+                    let is_unconfirmed_taker_pending = trade.role == TradeRole::Taker
+                        && trade.status == TradeStatus::Pending
+                        && !crate::stores::mostro::creation_ledger::entries_for_order(
+                            &original_order_id,
+                        )
+                        .iter()
+                        .any(|e| e.confirmed);
+                    if is_creation_or_take_reject
+                        && (trade.is_placeholder() || is_unconfirmed_taker_pending)
+                    {
+                        if matches!(reason, CantDoReason::InvalidTradeIndex) {
                             crate::stores::mostro::pending_retry::activate();
-                            spawn(async move {
-                                let _ = request_last_trade_index().await;
-                            });
+                            crate::platform::spawn::spawn_forever_catch_unwind(
+                                "mostro_session_sync_trade_index",
+                                async move {
+                                    let _ = request_last_trade_index().await;
+                                },
+                            );
                         }
-                        _ => {}
+                        remove_trade(&original_order_id);
+                        crate::stores::mostro::creation_ledger::remove_by_order_id(
+                            &original_order_id,
+                        );
+                        let _ = publish_trades().await;
+                        return;
+                    }
+                    if matches!(reason, CantDoReason::InvalidTradeIndex) {
+                        crate::stores::mostro::pending_retry::activate();
+                        crate::platform::spawn::spawn_forever_catch_unwind(
+                            "mostro_session_sync_trade_index",
+                            async move {
+                                let _ = request_last_trade_index().await;
+                            },
+                        );
                     }
                 }
 
                 if let Some(ns) = new_status {
-                    trade =
-                        apply_status_with_recovery(&trade, ns, allow_payment_failed_recovery);
+                    trade = apply_status_for_action(&trade, ns, &action_for_side_effects);
                 }
 
                 let trade_changed = trade.status != old_status || trade != trade_before;
@@ -374,12 +423,34 @@ pub fn use_mostro_session() {
                         old_status,
                         trade.status
                     );
-                    if original_order_id != trade.order_id
+                    let migrated_from_placeholder = original_order_id != trade.order_id
                         && (original_order_id.starts_with("maker-")
                             || original_order_id.starts_with("taker-")
-                            || original_order_id.starts_with("range-child-pending-"))
-                    {
+                            || original_order_id.starts_with("range-child-pending-"));
+                    if migrated_from_placeholder {
                         remove_trade(&original_order_id);
+                        crate::stores::mostro::creation_ledger::remove_by_order_id(
+                            &original_order_id,
+                        );
+                    }
+                    if (migrated_from_placeholder
+                        || (action_for_side_effects != MostroAction::CantDo
+                            && old_status == TradeStatus::Pending))
+                        && uuid::Uuid::parse_str(&trade.order_id).is_ok()
+                    {
+                        crate::stores::mostro::creation_ledger::append(
+                            crate::stores::mostro::creation_ledger::CreationLedgerEntry {
+                                order_id: trade.order_id.clone(),
+                                role: trade.role,
+                                kind: trade.kind.clone(),
+                                trade_index: trade.trade_index,
+                                privacy_mode: trade.privacy_mode,
+                                my_trade_pubkey: trade.my_trade_pubkey.clone(),
+                                daemon_pubkey: trade.daemon_pubkey.clone(),
+                                created_at: trade.created_at,
+                                confirmed: true,
+                            },
+                        );
                     }
                     upsert_trade(trade.clone());
                     let _ = publish_trades().await;
@@ -568,11 +639,16 @@ pub fn use_mostro_session() {
                     return;
                 }
 
-                let viewing_this_trade = ACTIVE_TRADE_VIEW_ID
+                let expected_channel = if route.is_solver {
+                    chat_read_state::DISPUTE
+                } else {
+                    chat_read_state::PEER
+                };
+                let viewing_this_channel = ACTIVE_TRADE_CHAT_CHANNEL
                     .peek()
-                    .as_deref()
-                    .is_some_and(|open_id| open_id == route.order_id);
-                if viewing_this_trade {
+                    .as_ref()
+                    .is_some_and(|(open_id, ch)| open_id == &route.order_id && *ch == expected_channel);
+                if viewing_this_channel {
                     return;
                 }
 
@@ -808,7 +884,7 @@ pub(crate) fn build_multi_daemon_dm_targets(
                     .kind(Kind::PrivateDirectMessage)
                     .author(daemon_pk)
                     .pubkeys(chunk.iter().copied())
-                    .limit(0)
+                    .since(crate::stores::mostro::client::live_since_timestamp())
             })
             .collect();
         let mut target_relays: BTreeSet<String> = BTreeSet::new();
@@ -860,7 +936,7 @@ fn build_multi_daemon_chat_targets(
                     Filter::new()
                         .kind(Kind::PrivateDirectMessage)
                         .authors(chunk.iter().copied())
-                        .limit(0)
+                        .since(crate::stores::mostro::client::live_since_timestamp())
                 })
                 .collect();
             Some((relay_url, filters))

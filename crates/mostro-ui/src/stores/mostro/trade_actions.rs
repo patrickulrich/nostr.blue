@@ -83,21 +83,19 @@ pub async fn declare_payer_for_trade(order_id: &str, canonical: &str) -> Result<
         .kind(Kind::PrivateDirectMessage)
         .author(daemon_pk)
         .pubkey(trade_pk)
-        .limit(0);
+        .since(super::client::live_since_timestamp());
     let targets: Vec<_> = node
         .relays
         .iter()
         .filter_map(|u| nostr::types::RelayUrl::parse(u).ok())
         .map(|u| (u, vec![reply_filter.clone()]))
         .collect();
-    let sub_target = if targets.is_empty() {
-        SubTarget::Auto(reply_filter)
-    } else {
-        SubTarget::Targeted(targets)
-    };
+    if targets.is_empty() {
+        return Err("No valid daemon relays configured for payer declaration.".to_string());
+    }
     let mut reply_watch = ReqWatcher::open(
         client,
-        sub_target,
+        SubTarget::Targeted(targets),
         None,
         "mostro declare_payer",
     )
@@ -137,7 +135,7 @@ pub async fn declare_payer_for_trade(order_id: &str, canonical: &str) -> Result<
                     inner.action,
                     MostroAction::PayerDeclared | MostroAction::CantDo
                 ) {
-                    Some(unwrapped)
+                    Some((event.id, unwrapped))
                 } else {
                     None
                 }
@@ -150,12 +148,13 @@ pub async fn declare_payer_for_trade(order_id: &str, canonical: &str) -> Result<
         return Err("Session changed while declaring payer account.".to_string());
     }
 
-    let Some(unwrapped) = reply else {
+    let Some((reply_event_id, unwrapped)) = reply else {
         return Err(
             "Daemon did not acknowledge payer declaration within 15s. Please try again."
                 .to_string(),
         );
     };
+    super::dedup::mark_seen(reply_event_id);
     let inner = unwrapped.message.get_inner_message_kind();
     match &inner.action {
         MostroAction::PayerDeclared => {
@@ -303,21 +302,19 @@ pub async fn rotate_maker_trade_pubkey(order_id: &str) -> Result<String, String>
         .kind(Kind::PrivateDirectMessage)
         .author(daemon_pk)
         .pubkey(new_pk)
-        .limit(0);
+        .since(super::client::live_since_timestamp());
     let targets: Vec<_> = node
         .relays
         .iter()
         .filter_map(|u| nostr::types::RelayUrl::parse(u).ok())
         .map(|u| (u, vec![reply_filter.clone()]))
         .collect();
-    let sub_target = if targets.is_empty() {
-        SubTarget::Auto(reply_filter)
-    } else {
-        SubTarget::Targeted(targets)
-    };
+    if targets.is_empty() {
+        return Err("No valid daemon relays configured for trade key rotation.".to_string());
+    }
     let mut reply_watch = ReqWatcher::open(
         client,
-        sub_target,
+        SubTarget::Targeted(targets),
         None,
         "mostro rotate_trade_pubkey",
     )
@@ -368,7 +365,7 @@ pub async fn rotate_maker_trade_pubkey(order_id: &str) -> Result<String, String>
                     return None;
                 }
                 if matches!(inner.action, MostroAction::TradePubkey | MostroAction::CantDo) {
-                    Some(unwrapped)
+                    Some((event.id, unwrapped))
                 } else {
                     None
                 }
@@ -381,12 +378,13 @@ pub async fn rotate_maker_trade_pubkey(order_id: &str) -> Result<String, String>
         return Err("Session changed while rotating trade pubkey.".to_string());
     }
 
-    let Some(unwrapped) = reply else {
+    let Some((reply_event_id, unwrapped)) = reply else {
         return Err(
             "Daemon did not confirm key rotation within 15s; watching both keys in case confirmation arrives late."
                 .to_string(),
         );
     };
+    super::dedup::mark_seen(reply_event_id);
     let inner = unwrapped.message.get_inner_message_kind();
     match &inner.action {
         MostroAction::TradePubkey => {

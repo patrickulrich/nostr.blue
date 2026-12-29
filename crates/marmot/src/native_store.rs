@@ -21,6 +21,32 @@ use zeroize::Zeroizing;
 const AAD_PREFIX: &str = "nostrblue:marmot-mdk-v1:";
 const ACCOUNT_PARTITION_KEY: &str = "account";
 const GROUP_PARTITION_PREFIX: &str = "group:";
+const GROUP_ANCHORS_PARTITION_PREFIX: &str = "group_anchors:";
+
+#[cfg(unix)]
+fn enforce_private_file_mode(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(meta) = std::fs::metadata(path) {
+        let mut perms = meta.permissions();
+        if perms.mode() & 0o777 != 0o600 {
+            perms.set_mode(0o600);
+            let _ = std::fs::set_permissions(path, perms);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn enforce_sqlite_sidecar_modes(db_path: &Path) {
+    enforce_private_file_mode(db_path);
+    for suffix in ["-wal", "-shm"] {
+        let mut os = db_path.as_os_str().to_os_string();
+        os.push(suffix);
+        let sidecar = std::path::PathBuf::from(os);
+        if sidecar.exists() {
+            enforce_private_file_mode(&sidecar);
+        }
+    }
+}
 
 pub struct NativeMarmotStore {
     conn: Connection,
@@ -36,20 +62,34 @@ impl NativeMarmotStore {
         dek: [u8; 32],
     ) -> Result<Self, String> {
         if let Some(parent) = path.parent() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                let mut builder = std::fs::DirBuilder::new();
+                builder.recursive(true).mode(0o700);
+                builder
+                    .create(parent)
+                    .map_err(|e| format!("Failed creating Marmot DB directory: {e}"))?;
+            }
+            #[cfg(not(unix))]
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("Failed creating Marmot DB directory: {e}"))?;
         }
-        let conn = Connection::open(path)
-            .map_err(|e| format!("Failed opening Marmot SQLite DB: {e}"))?;
+        // Pre-create DB file with mode 0600 before SQLite opens it to eliminate
+        // the post-open `chmod` TOCTOU window on Unix.
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            if let Ok(meta) = std::fs::metadata(path) {
-                let mut perms = meta.permissions();
-                perms.set_mode(0o600);
-                let _ = std::fs::set_permissions(path, perms);
-            }
+            use std::os::unix::fs::OpenOptionsExt;
+            let _ = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(path);
+            enforce_private_file_mode(path);
         }
+        let conn = Connection::open(path)
+            .map_err(|e| format!("Failed opening Marmot SQLite DB: {e}"))?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = FULL;
@@ -77,6 +117,8 @@ impl NativeMarmotStore {
                  ON chat_messages (expires_at) WHERE expires_at IS NOT NULL;",
         )
         .map_err(|e| format!("Failed initializing Marmot SQLite schema: {e}"))?;
+        #[cfg(unix)]
+        enforce_sqlite_sidecar_modes(path);
 
         Ok(Self {
             conn,
@@ -181,6 +223,8 @@ impl NativeMarmotStore {
                 loaded.account_b64 = Some(b64);
             } else if let Some(gid_hex) = pkey.strip_prefix(GROUP_PARTITION_PREFIX) {
                 loaded.groups.push((gid_hex.to_string(), b64));
+            } else if let Some(gid_hex) = pkey.strip_prefix(GROUP_ANCHORS_PARTITION_PREFIX) {
+                loaded.group_anchors.push((gid_hex.to_string(), b64));
             }
         }
         Ok(loaded)
@@ -219,6 +263,21 @@ impl NativeMarmotStore {
                 }
                 StoragePartitionOp::DeleteGroup { group_id_hex } => {
                     prepared_deletes.push(format!("{GROUP_PARTITION_PREFIX}{group_id_hex}"));
+                }
+                StoragePartitionOp::PutGroupAnchors {
+                    group_id_hex,
+                    bytes_b64,
+                } => {
+                    let raw = BASE64_STANDARD
+                        .decode(bytes_b64.as_bytes())
+                        .map_err(|e| format!("Invalid group anchors partition base64: {e}"))?;
+                    let pkey = format!("{GROUP_ANCHORS_PARTITION_PREFIX}{group_id_hex}");
+                    let (nonce, ct) = self.seal(&pkey, &raw)?;
+                    prepared_puts.push((pkey, nonce, ct));
+                }
+                StoragePartitionOp::DeleteGroupAnchors { group_id_hex } => {
+                    prepared_deletes
+                        .push(format!("{GROUP_ANCHORS_PARTITION_PREFIX}{group_id_hex}"));
                 }
             }
         }
@@ -333,6 +392,21 @@ impl NativeMarmotStore {
                 params![now_secs as i64],
             )
             .map_err(|e| format!("Failed pruning expired Marmot messages: {e}"))
+    }
+
+    /// Delete a single persisted chat message locally ("Delete for me").
+    pub fn delete_chat_message(
+        &mut self,
+        group_id_hex: &str,
+        event_id: &str,
+    ) -> Result<(), String> {
+        self.conn
+            .execute(
+                "DELETE FROM chat_messages WHERE group_id = ?1 AND event_id = ?2",
+                params![group_id_hex, event_id],
+            )
+            .map_err(|e| format!("Failed deleting Marmot chat message: {e}"))?;
+        Ok(())
     }
 
     /// Delete all persisted chat messages for a forgotten/removed group.

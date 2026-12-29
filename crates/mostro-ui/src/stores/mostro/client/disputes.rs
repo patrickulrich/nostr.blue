@@ -178,28 +178,36 @@ async fn start_background_dispute_monitor(
         .iter()
         .filter_map(|u| nostr::types::RelayUrl::parse(u).ok())
         .collect();
-    let sub_target = if relay_urls.is_empty() {
-        crate::stores::subscription_manager::SubTarget::Auto(filter)
-    } else {
-        let targets: Vec<_> = relay_urls
-            .into_iter()
-            .map(|u| (u, vec![filter.clone()]))
-            .collect();
-        crate::stores::subscription_manager::SubTarget::Targeted(targets)
-    };
+    if relay_urls.is_empty() {
+        log::warn!(
+            "mostro: refusing to start dispute monitor without connected daemon relays (fail-closed)"
+        );
+        return None;
+    }
+    let targets: Vec<_> = relay_urls
+        .into_iter()
+        .map(|u| (u, vec![filter.clone()]))
+        .collect();
+    let sub_target = crate::stores::subscription_manager::SubTarget::Targeted(targets);
 
-    let sub_id = match crate::stores::subscription_manager::subscribe_target(
+    // Pre-register the dispatcher listener BEFORE issuing the REQ so fast
+    // relay responses are never dropped and a missing dispatcher never leaks a
+    // live relay subscription.
+    let sub_id = nostr::message::SubscriptionId::generate();
+    let (handle, rx) =
+        crate::stores::notification_dispatcher::DispatcherHandle::create(sub_id.clone())?;
+
+    if let Err(e) = crate::stores::subscription_manager::subscribe_target_with_id(
         client,
         sub_target,
         None,
+        sub_id,
     )
     .await
     {
-        Ok(output) => output.value,
-        Err(e) => {
-            log::warn!("Failed to start dispute monitor: {e}");
-            return None;
-        }
-    };
-    crate::stores::notification_dispatcher::DispatcherHandle::create(sub_id)
+        log::warn!("Failed to start dispute monitor: {e}");
+        drop(handle);
+        return None;
+    }
+    Some((handle, rx))
 }

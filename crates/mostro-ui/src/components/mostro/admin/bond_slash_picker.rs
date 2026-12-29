@@ -98,10 +98,16 @@ pub fn BondSlashPicker(props: BondSlashPickerProps) -> Element {
         return rsx! {};
     }
 
+    let live_info: Option<&OrderInfo> = match props.order_check.as_ref() {
+        Some(FinalizationCheckState::Ready(oi)) => Some(oi.as_ref()),
+        _ => None,
+    };
+
     let bond_enabled = crate::stores::mostro::MOSTRO_NODE_CONFIG
         .read()
         .as_ref()
-        .is_some_and(|c| c.bond_enabled);
+        .is_some_and(|c| c.bond_enabled)
+        || live_info.is_some_and(|oi| !oi.bonds.is_empty());
 
     let current_choice = if bond_enabled {
         *choice.read()
@@ -126,11 +132,6 @@ pub fn BondSlashPicker(props: BondSlashPickerProps) -> Element {
         "bg-emerald-600 hover:bg-emerald-700 text-white disabled:opacity-50"
     } else {
         "bg-destructive hover:bg-destructive/90 text-destructive-foreground disabled:opacity-50"
-    };
-
-    let live_info: Option<&OrderInfo> = match props.order_check.as_ref() {
-        Some(FinalizationCheckState::Ready(oi)) => Some(oi.as_ref()),
-        _ => None,
     };
     let seller_stake_suffix = live_info
         .and_then(|oi| bond_stake_for_party(oi, true))

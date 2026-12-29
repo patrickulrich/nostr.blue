@@ -350,6 +350,241 @@ pub async fn send_presigned_event_confirmed_with_timeout(
     })
 }
 
+/// Typed per-relay outcome returned by [`send_presigned_event_confirmed_classified`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RelayDeliveryOutcome {
+    /// Relay returned `OK true`.
+    Accepted,
+    /// Relay deterministically returned `OK false` (or auth rejection).
+    Rejected {
+        reason: String,
+        required_pow: Option<u8>,
+    },
+    /// Transport/timeout/connection error where relay persistence is unknown
+    /// (`CompletionUnknown`). Callers must NOT assume the event was rejected.
+    Ambiguous {
+        reason: String,
+    },
+}
+
+/// Aggregated typed outcome across all target relays for one pre-signed event.
+#[derive(Clone, Debug)]
+pub struct ClassifiedPublishResult {
+    pub event_id: String,
+    pub per_relay: Vec<(String, RelayDeliveryOutcome)>,
+}
+
+impl ClassifiedPublishResult {
+    pub fn any_accepted(&self) -> bool {
+        self.per_relay
+            .iter()
+            .any(|(_, o)| matches!(o, RelayDeliveryOutcome::Accepted))
+    }
+
+    pub fn all_deterministically_rejected(&self) -> bool {
+        !self.per_relay.is_empty()
+            && self
+                .per_relay
+                .iter()
+                .all(|(_, o)| matches!(o, RelayDeliveryOutcome::Rejected { .. }))
+    }
+
+    pub fn any_ambiguous(&self) -> bool {
+        self.per_relay
+            .iter()
+            .any(|(_, o)| matches!(o, RelayDeliveryOutcome::Ambiguous { .. }))
+    }
+
+    pub fn accepted_relays(&self) -> Vec<String> {
+        self.per_relay
+            .iter()
+            .filter(|(_, o)| matches!(o, RelayDeliveryOutcome::Accepted))
+            .map(|(url, _)| url.clone())
+            .collect()
+    }
+
+    pub fn rejected_relays(&self) -> Vec<(String, String, Option<u8>)> {
+        self.per_relay
+            .iter()
+            .filter_map(|(url, o)| match o {
+                RelayDeliveryOutcome::Rejected {
+                    reason,
+                    required_pow,
+                } => Some((url.clone(), reason.clone(), *required_pow)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub fn ambiguous_relays(&self) -> Vec<(String, String)> {
+        self.per_relay
+            .iter()
+            .filter_map(|(url, o)| match o {
+                RelayDeliveryOutcome::Ambiguous { reason } => Some((url.clone(), reason.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub fn max_required_pow(&self) -> Option<u8> {
+        self.per_relay
+            .iter()
+            .filter_map(|(_, o)| match o {
+                RelayDeliveryOutcome::Rejected { required_pow, .. } => *required_pow,
+                _ => None,
+            })
+            .max()
+    }
+
+    pub fn has_pow_rejection(&self) -> bool {
+        self.per_relay.iter().any(|(_, o)| match o {
+            RelayDeliveryOutcome::Rejected {
+                reason,
+                required_pow,
+            } => required_pow.is_some() || relay::refusal::is_pow_rejection_message(reason),
+            _ => false,
+        })
+    }
+
+    pub fn summary_error(&self) -> String {
+        let mut parts = Vec::new();
+        for (url, outcome) in &self.per_relay {
+            match outcome {
+                RelayDeliveryOutcome::Accepted => {}
+                RelayDeliveryOutcome::Rejected { reason, .. } => {
+                    parts.push(format!("{url}: rejected ({reason})"));
+                }
+                RelayDeliveryOutcome::Ambiguous { reason } => {
+                    parts.push(format!("{url}: ambiguous ({reason})"));
+                }
+            }
+        }
+        if parts.is_empty() {
+            "No target relays accepted the event".to_string()
+        } else {
+            parts.join("; ")
+        }
+    }
+}
+
+/// Send a pre-signed event directly to specific relays using per-relay
+/// `Relay::send_event().wait_for_ok(true)` so `nostr_sdk::error::ErrorKind` is
+/// preserved without string flattening:
+/// - `Ok(out)` with `out.status.is_ack()` → [`RelayDeliveryOutcome::Accepted`]
+/// - `Err(err)` with `ErrorKind::Rejected` → [`RelayDeliveryOutcome::Rejected`]
+/// - Timeout/State/IO/Transport/disconnect → [`RelayDeliveryOutcome::Ambiguous`]
+///
+/// Filters blocked relays, verifies BIP-340 event ID/signature before sending,
+/// feeds refusal hints (including `pow:` requirements) into `relay::refusal`,
+/// and keeps session-persistent group relays connected when `keep_connected` is true.
+pub async fn send_presigned_event_confirmed_classified(
+    event: nostr::event::Event,
+    relay_urls: Vec<String>,
+    ok_timeout: std::time::Duration,
+    auth_timeout: std::time::Duration,
+    keep_connected: bool,
+) -> std::result::Result<ClassifiedPublishResult, String> {
+    let client = get_client().ok_or("Client not initialized")?;
+    refuse_protected_rebroadcast(&event)?;
+    event
+        .verify()
+        .map_err(|e| format!("Refusing to publish invalid event signature/ID: {e}"))?;
+    let urls: Vec<nostr::types::url::RelayUrl> = parse_relay_urls(&relay_urls)?
+        .into_iter()
+        .filter(|relay_url| !relay::is_relay_blocked(relay_url.as_str()))
+        .collect();
+    if urls.is_empty() {
+        return Err("No unblocked target relay URLs provided".to_string());
+    }
+    let event_id = event.id.to_hex();
+    let url_strings: Vec<String> = urls.iter().map(ToString::to_string).collect();
+
+    // Establish connections once across the target set: keep session-persistent
+    // `GOSSIP` relays alive for MLS group traffic, or use refcounted ephemeral
+    // guards for one-shot inbox/KeyPackage deliveries.
+    let (_persistent_grants, ephemeral_guard) = if keep_connected {
+        let connected =
+            crate::stores::relay::coverage::ensure_gossip_relays_connected(&client, &url_strings)
+                .await;
+        let conn_strs: Vec<String> = connected.iter().map(ToString::to_string).collect();
+        let grants =
+            crate::stores::relay::coverage::acquire_temporary_write_grants(&client, &conn_strs)
+                .await;
+        (Some(grants), None)
+    } else {
+        let eph = crate::stores::relay::coverage::connect_ephemeral_relays_for_write_guarded(
+            &client,
+            &url_strings,
+        )
+        .await;
+        (None, Some(eph))
+    };
+
+    let pool_relays = client.relays().all().await;
+    let mut futs = Vec::with_capacity(urls.len());
+    for url in urls {
+        let url_str = url.to_string();
+        let relay_handle = pool_relays.get(&url).cloned();
+        let ev_clone = event.clone();
+        futs.push(async move {
+            let Some(relay_handle) = relay_handle else {
+                return (
+                    url_str,
+                    RelayDeliveryOutcome::Ambiguous {
+                        reason: "Could not connect to target relay".to_string(),
+                    },
+                );
+            };
+            #[allow(clippy::disallowed_methods)]
+            // Classified publish-before-apply / Welcome PoW delivery requires typed `Relay::send_event` ErrorKind preservation.
+            let res = relay_handle
+                .send_event(&ev_clone)
+                .wait_for_ok(true)
+                .ok_timeout(ok_timeout)
+                .authentication_timeout(auth_timeout)
+                .await;
+            let outcome = match res {
+                Ok(out) => {
+                    if out.status().is_ack() {
+                        RelayDeliveryOutcome::Accepted
+                    } else {
+                        RelayDeliveryOutcome::Ambiguous {
+                            reason: "Relay did not return OK ack".to_string(),
+                        }
+                    }
+                }
+                Err(err) => {
+                    let reason = err.to_string();
+                    crate::stores::relay::refusal::record_learned_hint_from_message(&url, &reason);
+                    if err.kind() == nostr_sdk::error::ErrorKind::Rejected {
+                        let required_pow =
+                            crate::stores::relay::refusal::parse_pow_difficulty_from_message(
+                                &reason,
+                            );
+                        RelayDeliveryOutcome::Rejected {
+                            reason,
+                            required_pow,
+                        }
+                    } else {
+                        RelayDeliveryOutcome::Ambiguous { reason }
+                    }
+                }
+            };
+            (url_str, outcome)
+        });
+    }
+
+    let per_relay = join_all(futs).await;
+    if let Some(eph) = ephemeral_guard {
+        eph.cleanup().await;
+    }
+
+    Ok(ClassifiedPublishResult {
+        event_id,
+        per_relay,
+    })
+}
+
 /// Broadcast an existing signed event to additional relays.
 pub async fn broadcast_presigned_event(
     event: nostr::event::Event,

@@ -37,7 +37,86 @@ enum SettingsKeySnapshot {
     Ready {
         identity_npub: String,
         trade_index: u32,
+        identity_epoch: u32,
     },
+}
+
+fn validate_scruple_endpoint_url(raw: &str, label: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{label} cannot be empty"));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://localhost")
+        || lower.starts_with("http://127.0.0.1")
+        || lower.starts_with("http://[::1]")
+    {
+        return Ok(trimmed.trim_end_matches('/').to_string());
+    }
+    crate::utils::validation::validate_blossom_server_url(trimmed)
+        .map_err(|e| format!("Invalid {label}: {e}"))
+}
+
+fn validate_lud16_address(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err("Lightning address cannot contain whitespace.".to_string());
+    }
+    let mut parts = trimmed.split('@');
+    let user = parts.next().unwrap_or("");
+    let domain = parts.next().unwrap_or("");
+    if user.is_empty()
+        || domain.is_empty()
+        || parts.next().is_some()
+        || !domain.contains('.')
+        || domain.starts_with('.')
+        || domain.ends_with('.')
+    {
+        return Err("Default Lightning address must be a valid LUD-16 address (user@domain.tld).".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+pub(crate) fn validate_mostro_settings_draft(
+    draft: &crate::stores::ui::p2p_settings::MostroSettings,
+    blossom_servers_text: &str,
+) -> Result<crate::stores::ui::p2p_settings::MostroSettings, String> {
+    let mut validated = draft.clone();
+    if let Some(ref addr) = validated.default_ln_address {
+        validated.default_ln_address = Some(validate_lud16_address(addr)?);
+    }
+    if let Some(ref url) = validated.push_server_url {
+        validated.push_server_url = Some(
+            crate::utils::validation::validate_blossom_server_url(url)
+                .map_err(|e| format!("Invalid Outbound Peer-Wake Push URL: {e}"))?,
+        );
+    }
+    if let Some(ref url) = validated.scruple_electrum_url {
+        validated.scruple_electrum_url =
+            Some(validate_scruple_endpoint_url(url, "Scruple Electrum JSON-RPC URL")?);
+    }
+    if let Some(ref url) = validated.scruple_explorer_url {
+        validated.scruple_explorer_url =
+            Some(validate_scruple_endpoint_url(url, "Scruple Block Explorer URL")?);
+    }
+    if let Some(ref addr) = validated.scruple_default_address {
+        nostrblue_mostro::scruple::ScrupleAddress::parse(addr)
+            .map_err(|e| format!("Invalid Default Scruple Receive Address: {e}"))?;
+    }
+    let mut servers = Vec::new();
+    for line in blossom_servers_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let valid = crate::utils::validation::validate_blossom_server_url(trimmed)
+            .map_err(|e| format!("Invalid Blossom server '{trimmed}': {e}"))?;
+        if !servers.iter().any(|s: &String| s.eq_ignore_ascii_case(&valid)) {
+            servers.push(valid);
+        }
+    }
+    validated.blossom_servers = servers;
+    Ok(validated)
 }
 
 #[component]
@@ -49,6 +128,7 @@ pub fn SettingsMostro() -> Element {
         MostroKeyState::Ready(keys) => SettingsKeySnapshot::Ready {
             identity_npub: keys.identity_keys.public_key().to_bech32().unwrap_or_default(),
             trade_index: keys.trade_index,
+            identity_epoch: keys.identity_epoch,
         },
     };
     let privacy = *MOSTRO_PRIVACY_MODE.read();
@@ -58,7 +138,6 @@ pub fn SettingsMostro() -> Element {
         .read()
         .as_ref()
         .map(|a| a.keys.public_key().to_bech32().unwrap_or_default());
-    let p2p_settings = crate::stores::ui::p2p_settings::MOSTRO_SETTINGS.read().clone();
     let _fk_modal_tick = nostrblue_core::lifecycle::mostro_host_port()
         .is_some_and(|p| p.funds_key_modal_open_reactive());
     let has_funds_key = nostrblue_core::lifecycle::mostro_host_port()
@@ -72,13 +151,28 @@ pub fn SettingsMostro() -> Element {
     let mut importing = use_signal(|| false);
     let mut import_confirm_modal = use_signal(|| false);
     let mut reset_confirm = use_signal(|| false);
+    let mut reset_busy = use_signal(|| false);
     let mut reset_error = use_signal(|| Option::<String>::None);
+    let mut epoch_confirm_target = use_signal(|| Option::<u32>::None);
+    let mut epoch_busy = use_signal(|| false);
+    let mut epoch_error = use_signal(|| Option::<String>::None);
+    let mut draft_settings =
+        use_signal(|| crate::stores::ui::p2p_settings::MOSTRO_SETTINGS.peek().clone());
+    let mut blossom_servers_text = use_signal(|| {
+        crate::stores::ui::p2p_settings::MOSTRO_SETTINGS
+            .peek()
+            .blossom_servers
+            .join("\n")
+    });
     let mut prefs_dirty = use_signal(|| false);
+    let mut prefs_saving = use_signal(|| false);
+    let mut prefs_error = use_signal(|| Option::<String>::None);
     let mut notif_granted =
         use_signal(crate::stores::mostro::notifications::has_notification_permission);
     let mut scruple_testing = use_signal(|| false);
     let mut scruple_test_result = use_signal(|| Option::<Result<String, String>>::None);
     let mut manual_daemon_open = use_signal(|| node_cfg.is_none());
+    let p2p_settings = draft_settings.read().clone();
     let mut scruple_open = use_signal(|| {
         p2p_settings.scruple_electrum_url.is_some()
             || p2p_settings.scruple_explorer_url.is_some()
@@ -89,6 +183,16 @@ pub fn SettingsMostro() -> Element {
                 .is_some_and(nostrblue_mostro::scruple::is_scruple_currency)
     });
     let mut solver_open = use_signal(|| admin_npub_snapshot.is_some());
+
+    // Keep buffered preferences draft in sync with remote NIP-78 updates whenever
+    // the user does not have unsaved local edits (`M16`).
+    use_effect(move || {
+        let live = crate::stores::ui::p2p_settings::MOSTRO_SETTINGS.read().clone();
+        if !*prefs_dirty.peek() {
+            blossom_servers_text.set(live.blossom_servers.join("\n"));
+            draft_settings.set(live);
+        }
+    });
 
     let mut node_pubkey = use_signal(|| {
         node_cfg
@@ -141,6 +245,14 @@ pub fn SettingsMostro() -> Element {
         *show_discover_modal.read(),
         EventHandler::new(move |_| show_discover_modal.set(false)),
     );
+    use_mostro_back_dismiss(
+        *reset_confirm.read(),
+        EventHandler::new(move |_| reset_confirm.set(false)),
+    );
+    use_mostro_back_dismiss(
+        epoch_confirm_target.read().is_some(),
+        EventHandler::new(move |_| epoch_confirm_target.set(None)),
+    );
 
     use_effect(move || {
         admin_keys::init();
@@ -174,7 +286,7 @@ pub fn SettingsMostro() -> Element {
     };
 
     let mut do_import_mnemonic = move || {
-        let text = import_text.read().clone();
+        let text = import_text.peek().clone();
         if text.trim().is_empty() {
             import_error.set(Some("Please paste a mnemonic first.".to_string()));
             return;
@@ -203,29 +315,80 @@ pub fn SettingsMostro() -> Element {
     };
 
     let on_import = move |_| {
-        if import_text.read().trim().is_empty() {
+        if import_text.peek().trim().is_empty() {
             import_error.set(Some("Please paste a mnemonic first.".to_string()));
             return;
         }
         import_confirm_modal.set(true);
     };
 
-    let on_reset = move || {
+    let mut on_reset = move || {
+        if *reset_busy.peek() {
+            return;
+        }
+        reset_busy.set(true);
+        reset_error.set(None);
         spawn(async move {
-            if let Err(e) = mostro::reset_mostro(true).await {
-                reset_error.set(Some(e));
-            } else {
-                reset_error.set(None);
+            match mostro::reset_mostro(true).await {
+                Ok(()) => {
+                    reset_confirm.set(false);
+                    toast.info(
+                        "Mostro session reset".to_string(),
+                        ToastOptions::new()
+                            .description(
+                                "Local Mostro session cleared. Your 24-word Funding Key and monotonic trade_index floor were preserved."
+                                    .to_string(),
+                            )
+                            .duration(Duration::from_secs(4)),
+                    );
+                }
+                Err(e) => {
+                    reset_error.set(Some(e));
+                }
             }
+            reset_busy.set(false);
+        });
+    };
+
+    let mut on_confirm_epoch_switch = move |target_epoch: u32| {
+        if *epoch_busy.peek() {
+            return;
+        }
+        epoch_busy.set(true);
+        epoch_error.set(None);
+        epoch_confirm_target.set(None);
+        spawn(async move {
+            match mostro::keys::switch_identity_epoch_session(target_epoch).await {
+                Ok(applied) => {
+                    let msg = if applied == 0 {
+                        "Switched back to Standard Mostro Identity (Epoch #0) from your Funding Key."
+                            .to_string()
+                    } else {
+                        format!(
+                            "Switched to Fresh Mostro Identity (Epoch #{applied}) derived from your Funding Key."
+                        )
+                    };
+                    toast.info(
+                        "Mostro identity updated".to_string(),
+                        ToastOptions::new()
+                            .description(msg)
+                            .duration(Duration::from_secs(4)),
+                    );
+                }
+                Err(e) => {
+                    epoch_error.set(Some(e));
+                }
+            }
+            epoch_busy.set(false);
         });
     };
 
     let mut do_save_node = move |force_switch: bool| {
         node_saving.set(true);
         node_error.set(None);
-        let pk = node_pubkey.read().clone();
-        let relays_text = node_relays.read().clone();
-        let label = node_label.read().clone();
+        let pk = node_pubkey.peek().clone();
+        let relays_text = node_relays.peek().clone();
+        let label = node_label.peek().clone();
         spawn(async move {
             let relays: Vec<String> = relays_text
                 .lines()
@@ -239,19 +402,22 @@ pub fn SettingsMostro() -> Element {
             };
             match mostro::MostroNodeConfig::new(pk, relays, label_opt) {
                 Ok(cfg) => {
-                    let prev_pk = MOSTRO_NODE_CONFIG
+                    let prev_pk_hex = MOSTRO_NODE_CONFIG
                         .peek()
                         .as_ref()
-                        .map(|n| n.pubkey.clone());
-                    let daemon_changed = prev_pk
+                        .and_then(|n| mostro::parse_node_pubkey(&n.pubkey).ok())
+                        .map(|p| p.to_hex());
+                    let target_pk_hex = mostro::parse_node_pubkey(&cfg.pubkey)
+                        .map(|p| p.to_hex())
+                        .unwrap_or_else(|_| cfg.pubkey.to_ascii_lowercase());
+                    let daemon_changed = prev_pk_hex
                         .as_deref()
-                        .is_some_and(|prev| !prev.is_empty() && prev != cfg.pubkey);
+                        .is_some_and(|prev| !prev.eq_ignore_ascii_case(&target_pk_hex));
+                    let now = crate::platform::timestamp::now_secs() as i64;
                     let active_count = mostro::active_trades_for_daemon().len();
                     let unclaimed_bonds = mostro::all_trades_for_daemon()
                         .into_iter()
-                        .filter(|t| {
-                            t.status.is_terminal() && t.needs_bond_payout && !t.bond_payout_accepted
-                        })
+                        .filter(|t| t.has_unpaid_bond_claim(now))
                         .count();
                     if daemon_changed && (active_count > 0 || unclaimed_bonds > 0) && !force_switch
                     {
@@ -345,11 +511,17 @@ pub fn SettingsMostro() -> Element {
         });
     };
 
+    let now_for_bonds = crate::platform::timestamp::now_secs() as i64;
     let total_active_trade_count = mostro::active_trades().len();
     let active_trade_count = mostro::active_trades_for_daemon().len();
     let unclaimed_bond_count = mostro::all_trades_for_daemon()
         .into_iter()
-        .filter(|t| t.status.is_terminal() && t.needs_bond_payout && !t.bond_payout_accepted)
+        .filter(|t| t.has_unpaid_bond_claim(now_for_bonds))
+        .count();
+    let total_unclaimed_bond_count = mostro::TRADES
+        .read()
+        .iter()
+        .filter(|t| t.has_unpaid_bond_claim(now_for_bonds))
         .count();
 
     let daemon_summary = node_cfg.as_ref().map(|cfg| {
@@ -432,6 +604,55 @@ pub fn SettingsMostro() -> Element {
                     destructive: true,
                     on_confirm: move |_| do_clear_daemon(),
                     on_cancel: move |_| clear_confirm.set(false),
+                }
+            }
+            if *reset_confirm.read() {
+                ConfirmModal {
+                    title: "Reset Local Mostro Session?".to_string(),
+                    message: if total_active_trade_count > 0 || total_unclaimed_bond_count > 0 {
+                        format!(
+                            "You have {total_active_trade_count} active trade(s) and {total_unclaimed_bond_count} unclaimed bond payout(s). Resetting clears your local Mostro trades, chats, and daemon config on this device. Your 24-word Funding Key is NEVER modified or deleted, and your monotonic trade_index floor is preserved. Continue?"
+                        )
+                    } else {
+                        "Reset local Mostro trades, chats, preferences, and daemon selection on this device? Your Unified 24-Word Funding Key is NEVER modified or deleted, and your monotonic trade_index floor is preserved so future trades will not collide.".to_string()
+                    },
+                    confirm_text: Some("Reset Mostro Session".to_string()),
+                    destructive: true,
+                    on_confirm: move |_| on_reset(),
+                    on_cancel: move |_| reset_confirm.set(false),
+                }
+            }
+            if let Some(target_epoch) = *epoch_confirm_target.read() {
+                ConfirmModal {
+                    title: if target_epoch == 0 {
+                        "Return to Standard Mostro Identity (Epoch #0)?".to_string()
+                    } else {
+                        format!("Switch to Fresh Mostro Identity (Epoch #{target_epoch})?")
+                    },
+                    message: {
+                        let base = if target_epoch == 0 {
+                            "Switch back to the standard cross-client BIP-32 branch m/44'/1237'/38383'/0/{index} derived from your same 24-word Funding Key. Local cached trades for the current branch will be replaced and restored from your daemon.".to_string()
+                        } else {
+                            format!(
+                                "Derive a fresh unlinkable Mostro identity at m/44'/1237'/38383'/{target_epoch}/{{index}} from your SAME 24-word Funding Key (your wallet seed is untouched). Note: Epoch #{target_epoch} is nostr.blue-specific; standard external Mostro clients only restore Epoch #0. You can switch back to Epoch #0 anytime."
+                            )
+                        };
+                        if total_active_trade_count > 0 || total_unclaimed_bond_count > 0 {
+                            format!(
+                                "Warning: you have {total_active_trade_count} active trade(s) and {total_unclaimed_bond_count} unclaimed bond payout(s) on your current identity branch. Finish or claim them first if needed.\n\n{base}"
+                            )
+                        } else {
+                            base
+                        }
+                    },
+                    confirm_text: Some(if target_epoch == 0 {
+                        "Switch to Epoch #0".to_string()
+                    } else {
+                        format!("Advance to Epoch #{target_epoch}")
+                    }),
+                    destructive: target_epoch > 0,
+                    on_confirm: move |_| on_confirm_epoch_switch(target_epoch),
+                    on_cancel: move |_| epoch_confirm_target.set(None),
                 }
             }
             if *show_discover_modal.read() {
@@ -647,6 +868,7 @@ pub fn SettingsMostro() -> Element {
                             SettingsKeySnapshot::Ready {
                                 identity_npub,
                                 trade_index,
+                                identity_epoch,
                             } => rsx! {
                                 div { class: "p-3.5 rounded-xl bg-muted/35 border border-border/60 space-y-2 text-xs tabular-nums",
                                     div { class: "flex items-center justify-between gap-2 flex-wrap",
@@ -660,6 +882,16 @@ pub fn SettingsMostro() -> Element {
                                             CopyButton {
                                                 value: identity_npub.clone(),
                                                 class: "px-2 py-0.5 border border-border rounded-md text-[11px]".to_string(),
+                                            }
+                                        }
+                                    }
+                                    div { class: "flex items-center justify-between gap-2 pt-2 border-t border-border/60",
+                                        span { class: "text-muted-foreground", "HD Identity Branch" }
+                                        span { class: "font-semibold font-mono px-2 py-0.5 rounded-md bg-background border border-border",
+                                            if *identity_epoch == 0 {
+                                                "Standard (Epoch #0)"
+                                            } else {
+                                                "Fresh Branch (Epoch #{identity_epoch})"
                                             }
                                         }
                                     }
@@ -770,7 +1002,6 @@ pub fn SettingsMostro() -> Element {
                                                         let mnemonic = mnemonic.clone();
                                                         move |_| {
                                                             let mnemonic = mnemonic.clone();
-                                                            let toast = consume_toast();
                                                             spawn(async move {
                                                                 if crate::platform::clipboard::copy_to_clipboard(&mnemonic).await.is_ok() {
                                                                     toast.info(
@@ -875,8 +1106,9 @@ pub fn SettingsMostro() -> Element {
                                             } else {
                                                 Some(e.value().trim().to_uppercase())
                                             };
-                                            crate::stores::ui::p2p_settings::MOSTRO_SETTINGS.write().default_fiat_code = val;
+                                            draft_settings.write().default_fiat_code = val;
                                             prefs_dirty.set(true);
+                                            prefs_error.set(None);
                                         },
                                     }
                                 }
@@ -893,8 +1125,9 @@ pub fn SettingsMostro() -> Element {
                                             } else {
                                                 Some(e.value().trim().to_string())
                                             };
-                                            crate::stores::ui::p2p_settings::MOSTRO_SETTINGS.write().default_ln_address = val;
+                                            draft_settings.write().default_ln_address = val;
                                             prefs_dirty.set(true);
+                                            prefs_error.set(None);
                                         },
                                     }
                                 }
@@ -918,8 +1151,9 @@ pub fn SettingsMostro() -> Element {
                                         "0" => 0,
                                         _ => 30,
                                     };
-                                    crate::stores::ui::p2p_settings::MOSTRO_SETTINGS.write().trade_history_expiration_days = days;
+                                    draft_settings.write().trade_history_expiration_days = days;
                                     prefs_dirty.set(true);
+                                    prefs_error.set(None);
                                 },
                             }
 
@@ -934,12 +1168,57 @@ pub fn SettingsMostro() -> Element {
                                     oninput: move |e| {
                                         let trimmed = e.value().trim().to_string();
                                         let val = if trimmed.is_empty() { None } else { Some(trimmed) };
-                                        crate::stores::ui::p2p_settings::MOSTRO_SETTINGS.write().push_server_url = val;
+                                        draft_settings.write().push_server_url = val;
                                         prefs_dirty.set(true);
+                                        prefs_error.set(None);
                                     },
                                 }
                                 p { class: "mt-1 text-[11px] text-muted-foreground leading-relaxed",
                                     "Outbound-only peer wake: optionally notifies a sleeping mobile peer when you send a trade chat message. Inbound WebPush / UnifiedPush registration is not active yet; this device relies on local OS notifications while open (or Android background relay service). Disabled by default and automatically bypassed when Tor or a proxy is active."
+                                }
+                            }
+
+                            // Encrypted Chat Attachment Blossom Servers (opaque application/octet-stream blobs, M21)
+                            div { class: "pt-3 border-t border-border/60 space-y-2.5",
+                                div { class: "flex items-center justify-between gap-2 flex-wrap",
+                                    label { class: "text-xs font-semibold text-foreground",
+                                        "Encrypted Chat Attachment Blossom Servers"
+                                    }
+                                    button {
+                                        r#type: "button",
+                                        class: "px-2.5 py-1 border border-border rounded-lg text-[11px] font-medium text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer",
+                                        onclick: move |_| {
+                                            blossom_servers_text.set(String::new());
+                                            draft_settings.write().blossom_servers.clear();
+                                            draft_settings.write().blossom_fallback_social = false;
+                                            prefs_dirty.set(true);
+                                            prefs_error.set(None);
+                                        },
+                                        "Restore Defaults"
+                                    }
+                                }
+                                textarea {
+                                    class: "w-full p-2.5 border border-border rounded-xl bg-background text-xs font-mono min-h-24 focus:outline-hidden focus:ring-2 focus:ring-primary/40",
+                                    placeholder: "{crate::stores::ui::p2p_settings::DEFAULT_MOSTRO_BLOSSOM_SERVERS.join(\"\\n\")}",
+                                    value: "{blossom_servers_text}",
+                                    oninput: move |e| {
+                                        blossom_servers_text.set(e.value());
+                                        prefs_dirty.set(true);
+                                        prefs_error.set(None);
+                                    },
+                                }
+                                p { class: "text-[11px] text-muted-foreground leading-relaxed",
+                                    "Mostro trade & dispute chat files are encrypted end-to-end as opaque application/octet-stream blobs. Leave blank to use the built-in opaque-blob public servers, or list custom https:// Blossom URLs (one per line)."
+                                }
+                                SettingsToggleRow {
+                                    title: "Fallback to social Blossom servers".to_string(),
+                                    description: Some("Off by default. Only enable if opaque-blob servers are unreachable — social media Blossom servers frequently reject encrypted octet-stream blobs and link uploads to your social server list.".to_string()),
+                                    checked: p2p_settings.blossom_fallback_social,
+                                    on_change: move |v| {
+                                        draft_settings.write().blossom_fallback_social = v;
+                                        prefs_dirty.set(true);
+                                        prefs_error.set(None);
+                                    },
                                 }
                             }
 
@@ -952,7 +1231,7 @@ pub fn SettingsMostro() -> Element {
                                     title: "Trade updates".to_string(),
                                     checked: p2p_settings.notify_trade_updates,
                                     on_change: move |v| {
-                                        crate::stores::ui::p2p_settings::MOSTRO_SETTINGS.write().notify_trade_updates = v;
+                                        draft_settings.write().notify_trade_updates = v;
                                         prefs_dirty.set(true);
                                     },
                                 }
@@ -960,7 +1239,7 @@ pub fn SettingsMostro() -> Element {
                                     title: "Chat messages".to_string(),
                                     checked: p2p_settings.notify_chat_messages,
                                     on_change: move |v| {
-                                        crate::stores::ui::p2p_settings::MOSTRO_SETTINGS.write().notify_chat_messages = v;
+                                        draft_settings.write().notify_chat_messages = v;
                                         prefs_dirty.set(true);
                                     },
                                 }
@@ -968,7 +1247,7 @@ pub fn SettingsMostro() -> Element {
                                     title: "Dispute updates".to_string(),
                                     checked: p2p_settings.notify_dispute_updates,
                                     on_change: move |v| {
-                                        crate::stores::ui::p2p_settings::MOSTRO_SETTINGS.write().notify_dispute_updates = v;
+                                        draft_settings.write().notify_dispute_updates = v;
                                         prefs_dirty.set(true);
                                     },
                                 }
@@ -977,7 +1256,7 @@ pub fn SettingsMostro() -> Element {
                                     description: Some("Masks fiat amounts, payment methods, and order IDs on OS lock screens while keeping full detail inside the in-app Activity tab.".to_string()),
                                     checked: p2p_settings.hide_notification_previews,
                                     on_change: move |v| {
-                                        crate::stores::ui::p2p_settings::MOSTRO_SETTINGS.write().hide_notification_previews = v;
+                                        draft_settings.write().hide_notification_previews = v;
                                         prefs_dirty.set(true);
                                     },
                                 }
@@ -985,7 +1264,7 @@ pub fn SettingsMostro() -> Element {
                                     title: "Sound".to_string(),
                                     checked: p2p_settings.notify_sound,
                                     on_change: move |v| {
-                                        crate::stores::ui::p2p_settings::MOSTRO_SETTINGS.write().notify_sound = v;
+                                        draft_settings.write().notify_sound = v;
                                         prefs_dirty.set(true);
                                     },
                                 }
@@ -993,7 +1272,7 @@ pub fn SettingsMostro() -> Element {
                                     title: "Vibration".to_string(),
                                     checked: p2p_settings.notify_vibration,
                                     on_change: move |v| {
-                                        crate::stores::ui::p2p_settings::MOSTRO_SETTINGS.write().notify_vibration = v;
+                                        draft_settings.write().notify_vibration = v;
                                         prefs_dirty.set(true);
                                     },
                                 }
@@ -1038,8 +1317,9 @@ pub fn SettingsMostro() -> Element {
                                                     oninput: move |e| {
                                                         let trimmed = e.value().trim().to_string();
                                                         let val = if trimmed.is_empty() { None } else { Some(trimmed) };
-                                                        crate::stores::ui::p2p_settings::MOSTRO_SETTINGS.write().scruple_electrum_url = val;
+                                                        draft_settings.write().scruple_electrum_url = val;
                                                         prefs_dirty.set(true);
+                                                        prefs_error.set(None);
                                                         scruple_test_result.set(None);
                                                     },
                                                 }
@@ -1048,7 +1328,14 @@ pub fn SettingsMostro() -> Element {
                                                     class: "px-3 py-1.5 border border-border rounded-xl text-xs font-medium hover:bg-accent disabled:opacity-50 shrink-0 cursor-pointer",
                                                     disabled: *scruple_testing.read(),
                                                     onclick: move |_| {
-                                                        let url = crate::stores::ui::p2p_settings::effective_scruple_electrum_url();
+                                                        let url = draft_settings
+                                                            .peek()
+                                                            .scruple_electrum_url
+                                                            .as_deref()
+                                                            .map(str::trim)
+                                                            .filter(|u| !u.is_empty())
+                                                            .unwrap_or(nostrblue_mostro::scruple::DEFAULT_SCRUPLE_ELECTRUM_URL)
+                                                            .to_string();
                                                         scruple_testing.set(true);
                                                         scruple_test_result.set(None);
                                                         spawn(async move {
@@ -1092,8 +1379,9 @@ pub fn SettingsMostro() -> Element {
                                                 oninput: move |e| {
                                                     let trimmed = e.value().trim().to_string();
                                                     let val = if trimmed.is_empty() { None } else { Some(trimmed) };
-                                                    crate::stores::ui::p2p_settings::MOSTRO_SETTINGS.write().scruple_explorer_url = val;
+                                                    draft_settings.write().scruple_explorer_url = val;
                                                     prefs_dirty.set(true);
+                                                    prefs_error.set(None);
                                                 },
                                             }
                                         }
@@ -1111,7 +1399,7 @@ pub fn SettingsMostro() -> Element {
                                                     "6" => 6,
                                                     _ => 2,
                                                 };
-                                                crate::stores::ui::p2p_settings::MOSTRO_SETTINGS.write().scruple_required_confs = confs;
+                                                draft_settings.write().scruple_required_confs = confs;
                                                 prefs_dirty.set(true);
                                             },
                                         }
@@ -1136,8 +1424,9 @@ pub fn SettingsMostro() -> Element {
                                                         oninput: move |e| {
                                                             let trimmed = e.value().trim().to_string();
                                                             let val = if trimmed.is_empty() { None } else { Some(trimmed) };
-                                                            crate::stores::ui::p2p_settings::MOSTRO_SETTINGS.write().scruple_default_address = val;
+                                                            draft_settings.write().scruple_default_address = val;
                                                             prefs_dirty.set(true);
+                                                            prefs_error.set(None);
                                                         },
                                                     }
                                                     if let Some(res) = validation {
@@ -1160,41 +1449,78 @@ pub fn SettingsMostro() -> Element {
                                 }
                             }
 
-                            // Save button + unsaved indicator
-                            div { class: "flex items-center gap-3 flex-wrap pt-2",
-                                button {
-                                    r#type: "button",
-                                    class: "px-4 py-2 bg-primary text-primary-foreground rounded-xl text-xs font-semibold hover:bg-primary/90 transition cursor-pointer",
-                                    onclick: move |_| {
-                                        let toast = consume_toast();
-                                        spawn(async move {
-                                            match crate::stores::ui::p2p_settings::publish().await {
-                                                Ok(()) => {
-                                                    prefs_dirty.set(false);
-                                                    toast.info(
-                                                        "Saved".to_string(),
-                                                        ToastOptions::new()
-                                                            .description("Mostro preferences saved.")
-                                                            .duration(Duration::from_secs(3)),
-                                                    );
-                                                }
-                                                Err(e) => {
-                                                    toast.error(
-                                                        "Save failed".to_string(),
-                                                        ToastOptions::new()
-                                                            .description(e)
-                                                            .duration(Duration::from_secs(5)),
-                                                    );
-                                                }
+                            // Save / Discard buttons + validation error + unsaved indicator (`M16`)
+                            div { class: "space-y-2 pt-2",
+                                div { class: "flex items-center gap-3 flex-wrap",
+                                    button {
+                                        r#type: "button",
+                                        class: "px-4 py-2 bg-primary text-primary-foreground rounded-xl text-xs font-semibold hover:bg-primary/90 transition disabled:opacity-50 cursor-pointer",
+                                        disabled: *prefs_saving.read(),
+                                        onclick: move |_| {
+                                            if *prefs_saving.peek() {
+                                                return;
                                             }
-                                        });
-                                    },
-                                    "Save Preferences"
-                                }
-                                if *prefs_dirty.read() {
-                                    span { class: "text-xs text-amber-600 dark:text-amber-400 font-medium",
-                                        "Unsaved changes"
+                                            let draft_snap = draft_settings.peek().clone();
+                                            let blossom_snap = blossom_servers_text.peek().clone();
+                                            let validated = match validate_mostro_settings_draft(&draft_snap, &blossom_snap) {
+                                                Ok(v) => v,
+                                                Err(e) => {
+                                                    prefs_error.set(Some(e));
+                                                    return;
+                                                }
+                                            };
+                                            prefs_error.set(None);
+                                            prefs_saving.set(true);
+                                            *crate::stores::ui::p2p_settings::MOSTRO_SETTINGS.write() = validated.clone();
+                                            blossom_servers_text.set(validated.blossom_servers.join("\n"));
+                                            draft_settings.set(validated);
+                                            spawn(async move {
+                                                match crate::stores::ui::p2p_settings::publish().await {
+                                                    Ok(()) => {
+                                                        prefs_dirty.set(false);
+                                                        toast.info(
+                                                            "Saved".to_string(),
+                                                            ToastOptions::new()
+                                                                .description("Mostro preferences saved.")
+                                                                .duration(Duration::from_secs(3)),
+                                                        );
+                                                    }
+                                                    Err(e) => {
+                                                        prefs_error.set(Some(format!("Save failed: {e}")));
+                                                        toast.error(
+                                                            "Save failed".to_string(),
+                                                            ToastOptions::new()
+                                                                .description(e)
+                                                                .duration(Duration::from_secs(5)),
+                                                        );
+                                                    }
+                                                }
+                                                prefs_saving.set(false);
+                                            });
+                                        },
+                                        if *prefs_saving.read() { "Saving…" } else { "Save Preferences" }
                                     }
+                                    if *prefs_dirty.read() {
+                                        button {
+                                            r#type: "button",
+                                            class: "px-3 py-2 border border-border rounded-xl text-xs font-medium text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer",
+                                            disabled: *prefs_saving.read(),
+                                            onclick: move |_| {
+                                                let live = crate::stores::ui::p2p_settings::MOSTRO_SETTINGS.peek().clone();
+                                                blossom_servers_text.set(live.blossom_servers.join("\n"));
+                                                draft_settings.set(live);
+                                                prefs_dirty.set(false);
+                                                prefs_error.set(None);
+                                            },
+                                            "Discard"
+                                        }
+                                        span { class: "text-xs text-amber-600 dark:text-amber-400 font-medium",
+                                            "Unsaved changes"
+                                        }
+                                    }
+                                }
+                                if let Some(ref err) = *prefs_error.read() {
+                                    p { class: "text-xs text-destructive font-medium", "{err}" }
                                 }
                             }
 
@@ -1323,13 +1649,12 @@ pub fn SettingsMostro() -> Element {
                                             r#type: "button",
                                             disabled: admin_secret_input.read().trim().is_empty(),
                                             onclick: move |_| {
-                                                let raw = admin_secret_input.read().clone();
-                                                let persist = *admin_persist.read();
+                                                let raw = admin_secret_input.peek().clone();
+                                                let persist = *admin_persist.peek();
                                                 match admin_keys::set_from_secret(&raw, persist) {
                                                     Ok(_) => {
                                                         admin_secret_input.set(String::new());
                                                         admin_error.set(None);
-                                                        let toast = consume_toast();
                                                         toast.info(
                                                             "Solver key loaded".to_string(),
                                                             ToastOptions::new().duration(Duration::from_secs(2)),
@@ -1349,48 +1674,123 @@ pub fn SettingsMostro() -> Element {
                         }
                     }
 
-                    // 6. Danger Zone: Reset
+                    // 6. Danger Zone: Funding-Key-Safe Reset & Fresh HD Identity Branch (`H5`)
                     SettingsSectionCard {
-                        title: "Reset Mostro".to_string(),
+                        title: "Reset Mostro Session & HD Identity".to_string(),
                         description: Some(
-                            "Delete all Mostro keys, trade index, and terms agreement on this device. Your published orders and ratings on Nostr remain visible."
+                            "Clear local Mostro session caches or step forward to a fresh BIP-32 identity branch — your Unified 24-Word Funding Key is NEVER modified or deleted."
                                 .to_string(),
                         ),
                         icon: Some(rsx! { AlertTriangleIcon { class: "w-5 h-5".to_string() } }),
                         danger: true,
 
-                        if *reset_confirm.read() {
-                            div { class: "flex items-center gap-2.5 flex-wrap",
-                                button {
-                                    r#type: "button",
-                                    class: "px-4 py-2 bg-destructive text-destructive-foreground rounded-xl text-xs font-semibold cursor-pointer",
-                                    onclick: move |_| {
-                                        on_reset();
-                                        reset_confirm.set(false);
-                                    },
-                                    "Yes, reset everything"
+                        div { class: "space-y-4",
+                            div { class: "space-y-2",
+                                p { class: "text-xs font-semibold text-foreground", "Reset Mostro Session" }
+                                p { class: "text-xs text-muted-foreground leading-relaxed",
+                                    "Clears local Mostro trades, chats, preferences, and daemon selection on this device. Your Unified 24-Word Funding Key stays intact, and your monotonic trade_index floor is preserved so future trades never collide."
                                 }
                                 button {
                                     r#type: "button",
-                                    class: "px-4 py-2 border border-border rounded-xl text-xs font-medium hover:bg-accent transition cursor-pointer",
-                                    onclick: move |_| reset_confirm.set(false),
-                                    "Cancel"
+                                    class: "px-4 py-2 border border-destructive/30 text-destructive rounded-xl text-xs font-semibold hover:bg-destructive/10 transition disabled:opacity-50 cursor-pointer",
+                                    disabled: *reset_busy.read(),
+                                    onclick: move |_| reset_confirm.set(true),
+                                    if *reset_busy.read() { "Resetting…" } else { "Reset Mostro Session" }
+                                }
+                                if let Some(err) = reset_error.read().as_ref() {
+                                    p { class: "text-xs text-destructive font-medium", "{err}" }
                                 }
                             }
-                        } else {
-                            button {
-                                r#type: "button",
-                                class: "px-4 py-2 border border-destructive/30 text-destructive rounded-xl text-xs font-semibold hover:bg-destructive/10 transition cursor-pointer",
-                                onclick: move |_| reset_confirm.set(true),
-                                "Reset Mostro"
+
+                            if let SettingsKeySnapshot::Ready { identity_epoch, .. } = key_snapshot {
+                                {
+                                    let next_epoch = identity_epoch.saturating_add(1);
+                                    rsx! {
+                                        div { class: "pt-3 border-t border-border/60 space-y-2",
+                                            p { class: "text-xs font-semibold text-foreground",
+                                                "Fresh Mostro Identity (Advance HD Key Index)"
+                                            }
+                                            p { class: "text-xs text-muted-foreground leading-relaxed",
+                                                "Derives a brand-new unlinkable Mostro identity at "
+                                                code { class: "font-mono text-foreground", "m/44'/1237'/38383'/{next_epoch}/{{index}}" }
+                                                " rooted in the SAME 24-word Funding Key. Reputation starts fresh on the new branch; standard external Mostro clients only restore Epoch #0, and you can switch back to Epoch #0 anytime."
+                                            }
+                                            div { class: "flex items-center gap-2 flex-wrap",
+                                                button {
+                                                    r#type: "button",
+                                                    class: "px-3.5 py-2 border border-amber-500/40 text-amber-700 dark:text-amber-300 bg-amber-500/10 hover:bg-amber-500/20 rounded-xl text-xs font-semibold transition disabled:opacity-50 cursor-pointer",
+                                                    disabled: *epoch_busy.read() || identity_epoch >= mostro::keys::MAX_IDENTITY_EPOCH,
+                                                    onclick: move |_| epoch_confirm_target.set(Some(next_epoch)),
+                                                    if *epoch_busy.read() {
+                                                        "Switching…"
+                                                    } else {
+                                                        "Advance to Epoch #{next_epoch}"
+                                                    }
+                                                }
+                                                if identity_epoch > 0 {
+                                                    button {
+                                                        r#type: "button",
+                                                        class: "px-3.5 py-2 border border-border rounded-xl text-xs font-medium text-foreground hover:bg-accent transition disabled:opacity-50 cursor-pointer",
+                                                        disabled: *epoch_busy.read(),
+                                                        onclick: move |_| epoch_confirm_target.set(Some(0)),
+                                                        "Return to Standard Identity (Epoch #0)"
+                                                    }
+                                                }
+                                            }
+                                            if let Some(err) = epoch_error.read().as_ref() {
+                                                p { class: "text-xs text-destructive font-medium", "{err}" }
+                                            }
+                                        }
+                                    }
+                                }
                             }
-                        }
-                        if let Some(err) = reset_error.read().as_ref() {
-                            p { class: "text-xs text-destructive font-medium", "{err}" }
                         }
                     }
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stores::ui::p2p_settings::MostroSettings;
+
+    #[test]
+    fn validate_mostro_settings_draft_enforces_urls_lud16_and_scruple_address() {
+        let valid = validate_mostro_settings_draft(
+            &MostroSettings {
+                default_ln_address: Some("alice@wallet.example".to_string()),
+                push_server_url: Some("https://push.mostro.network".to_string()),
+                scruple_electrum_url: Some("http://127.0.0.1:50001".to_string()),
+                scruple_explorer_url: Some("https://explorer.scruple.example".to_string()),
+                ..Default::default()
+            },
+            "https://cdn.hzrd149.com\nhttps://nostr.download\n",
+        )
+        .expect("valid draft must pass");
+        assert_eq!(valid.blossom_servers.len(), 2);
+
+        // Invalid LUD-16 address rejected.
+        let mut bad_lud16 = MostroSettings::default();
+        bad_lud16.default_ln_address = Some("not-an-address".to_string());
+        assert!(validate_mostro_settings_draft(&bad_lud16, "").is_err());
+
+        // Plain HTTP push server rejected.
+        let mut bad_push = MostroSettings::default();
+        bad_push.push_server_url = Some("http://push.insecure.example".to_string());
+        assert!(validate_mostro_settings_draft(&bad_push, "").is_err());
+
+        // Loopback Blossom server rejected.
+        assert!(
+            validate_mostro_settings_draft(&MostroSettings::default(), "https://127.0.0.1")
+                .is_err()
+        );
+
+        // Invalid Scruple address rejected.
+        let mut bad_xsl = MostroSettings::default();
+        bad_xsl.scruple_default_address = Some("invalid-xsl-addr".to_string());
+        assert!(validate_mostro_settings_draft(&bad_xsl, "").is_err());
     }
 }

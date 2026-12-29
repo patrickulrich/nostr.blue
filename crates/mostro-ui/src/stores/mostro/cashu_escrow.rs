@@ -49,12 +49,17 @@ pub fn is_cashu_trade(trade: &Trade, node: Option<&MostroNodeConfig>) -> bool {
 }
 
 /// Deserialize stored daemon `P_M` signatures (`Action::CashuPmSignature`) from `Trade`.
+/// Accepts both single-object JSON entries and JSON-array entries.
 pub fn parse_stored_pm_signatures(trade: &Trade) -> Vec<CashuProofSignature> {
-    trade
-        .cashu_pm_signatures
-        .iter()
-        .filter_map(|json| serde_json::from_str::<CashuProofSignature>(json).ok())
-        .collect()
+    let mut out = Vec::new();
+    for json in &trade.cashu_pm_signatures {
+        if let Ok(single) = serde_json::from_str::<CashuProofSignature>(json) {
+            out.push(single);
+        } else if let Ok(batch) = serde_json::from_str::<Vec<CashuProofSignature>>(json) {
+            out.extend(batch);
+        }
+    }
+    out
 }
 
 /// Format a [`CashuPeerEscrowBundle`] for NIP-44 peer trade chat transmission.
@@ -440,5 +445,27 @@ mod tests {
         assert_eq!(extract_token_locktime(&exact), Some(1_750_000_000));
         let no_lt = make_cashu_a_token(10_000, None);
         assert_eq!(extract_token_locktime(&no_lt), None);
+    }
+
+    #[test]
+    fn parse_stored_pm_signatures_accepts_object_and_json_array_formats() {
+        let sigs = vec![
+            CashuProofSignature::new("sec-a".to_string(), "sig-a".to_string()),
+            CashuProofSignature::new("sec-b".to_string(), "sig-b".to_string()),
+        ];
+        let mut trade = crate::stores::mostro::trade_store::tests::default_test_trade(
+            crate::stores::mostro::trade_store::TradeStatus::Dispute,
+        );
+        // Single-object per entry format (used by apply_mostro_action_from)
+        trade.cashu_pm_signatures = sigs
+            .iter()
+            .map(|s| serde_json::to_string(s).unwrap())
+            .collect();
+        assert_eq!(parse_stored_pm_signatures(&trade), sigs);
+        // JSON array format
+        trade.cashu_pm_signatures = vec![serde_json::to_string(&sigs).unwrap()];
+        assert_eq!(parse_stored_pm_signatures(&trade), sigs);
+        trade.cashu_pm_signatures = vec!["not-json".to_string()];
+        assert!(parse_stored_pm_signatures(&trade).is_empty());
     }
 }

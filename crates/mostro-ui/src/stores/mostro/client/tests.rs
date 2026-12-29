@@ -35,8 +35,13 @@ fn test_order_live_filter_shape() {
 #[test]
 fn test_backfill_filter_has_since_cursor() {
     let pk = PublicKey::from_hex(TEST_PK_HEX).unwrap();
+    let daemon = PublicKey::from_hex(
+        "1111111111111111111111111111111111111111111111111111111111111111",
+    )
+    .unwrap();
     let last_sync = 1_700_000_000_i64; // arbitrary non-zero timestamp
-    let f = dm_backfill_filter(Transport::Nip44Direct, None, &[pk], last_sync);
+    let f = dm_backfill_filter(Transport::Nip44Direct, Some(daemon), &[pk], last_sync)
+        .expect("backfill filter with daemon pubkey must be Some");
     assert!(f.since.is_some(), "backfill_filter must set a since cursor");
     let since = f.since.unwrap().as_secs();
     let expected_min = (last_sync.saturating_sub(BACKFILL_SLACK_SECS)).max(0) as u64;
@@ -44,31 +49,23 @@ fn test_backfill_filter_has_since_cursor() {
         since <= expected_min,
         "since ({since}) must be at most last_sync - BACKFILL_SLACK_SECS ({expected_min})"
     );
-}
-
-/// Phase 1.6 (M5): `active_trade_filter` must NOT include a `since`
-/// cursor. It uses `.limit(0)` for live-only semantics.
-#[test]
-fn test_active_trade_filter_omits_since() {
-    let pk = PublicKey::from_hex(TEST_PK_HEX).unwrap();
-    let f = dm_live_filter(Transport::Nip44Direct, None, &[pk]);
     assert!(
-        f.since.is_none(),
-        "active_trade_filter must NOT set since"
+        dm_backfill_filter(Transport::Nip44Direct, None, &[pk], last_sync).is_none(),
+        "v2 backfill filter must fail closed (None) without daemon pubkey"
     );
 }
 
-/// Phase 2d: v2 (NIP-44 direct) live filter must be `kinds=[14]` with an
-/// `authors=[daemon]` pin (load-bearing NIP-17 disambiguation) and the
-/// `#p` trade-pubkey tags.
+/// Live v2 DM filters use `.since(now - skew)` without `.limit(0)` so
+/// `nostr-sdk 0.45`'s `verify_subscriptions(true)` never drops pre-EOSE events.
 #[test]
-fn test_dm_live_filter_v2_pins_daemon_author() {
+fn test_dm_live_filter_v2_pins_daemon_author_and_avoids_limit_zero() {
     let trade = PublicKey::from_hex(TEST_PK_HEX).unwrap();
     let daemon = PublicKey::from_hex(
         "1111111111111111111111111111111111111111111111111111111111111111",
     )
     .unwrap();
-    let f = dm_live_filter(Transport::Nip44Direct, Some(daemon), &[trade]);
+    let f = dm_live_filter(Transport::Nip44Direct, Some(daemon), &[trade])
+        .expect("v2 filter with daemon pubkey must be Some");
     let kinds = f.kinds.as_ref().expect("v2 filter must set kinds");
     assert!(
         kinds.iter().any(|k| *k == NostrKind::PrivateDirectMessage),
@@ -79,23 +76,19 @@ fn test_dm_live_filter_v2_pins_daemon_author() {
         authors.iter().any(|a| *a == daemon),
         "v2 filter must authors-pin the daemon pubkey (NIP-17 disambiguation)"
     );
-    assert!(f.since.is_none(), "live filter must not set since");
+    assert!(f.since.is_some(), "v2 live filter must set a recent since cursor");
+    assert!(
+        f.limit.is_none(),
+        "v2 live filter must not set limit(0) under nostr-sdk 0.45 verify_subscriptions"
+    );
 }
 
-/// Phase 2d: when v2 is requested but the daemon pubkey isn't known yet
-/// (config still loading), the builder must fall back to the gift-wrap
-/// shape rather than emit an un-pinned kind-14 filter that would collide
-/// with NIP-17 peer chat.
+/// Without a daemon pubkey, v2 live filter returns `None` (no removed NIP-59
+/// GiftWrap fallback and no un-pinned kind-14 collision with NIP-17 chat).
 #[test]
-fn test_dm_live_filter_v2_without_daemon_falls_back_to_giftwrap() {
+fn test_dm_live_filter_v2_without_daemon_returns_none() {
     let trade = PublicKey::from_hex(TEST_PK_HEX).unwrap();
-    let f = dm_live_filter(Transport::Nip44Direct, None, &[trade]);
-    let kinds = f.kinds.as_ref().expect("filter must set kinds");
-    assert!(
-        kinds.iter().any(|k| *k == NostrKind::GiftWrap),
-        "v2-without-daemon must fall back to kind 1059 (no un-pinned kind-14)"
-    );
-    assert!(f.authors.is_none(), "fallback must not set an authors pin");
+    assert!(dm_live_filter(Transport::Nip44Direct, None, &[trade]).is_none());
 }
 
 /// Fix 2 regression test: `AdminSettled` must map to `Settled` (not
@@ -417,12 +410,13 @@ fn test_backward_regression_still_blocked() {
     );
 }
 
-/// Fix 1 regression: InvoiceUpdated mutates pending_hold_invoice
-/// without changing status. The caller must detect the mutation
-/// via trade comparison, not just status comparison.
+/// M3/H11 regression: `InvoiceUpdated` confirms the buyer's replacement payout
+/// invoice (`my_payout_invoice`), NEVER mutates seller `pending_hold_invoice`,
+/// clears stale `payment_failed_reason`, and recovers `PaymentFailed → Settled`.
 #[test]
 fn test_invoice_updated_mutates_without_status_change() {
     let mut trade = default_test_trade(TradeStatus::WaitingBuyerInvoice);
+    trade.pending_hold_invoice = Some("lnbc1hold_untouched".to_string());
     let original = trade.clone();
     let payload = Some(P::PaymentRequest(None, "lnbc1new".to_string(), None));
     let (status, toast) = apply_mostro_action_from(
@@ -434,9 +428,38 @@ fn test_invoice_updated_mutates_without_status_change() {
         "deadbeef",
     );
     assert!(status.is_none());
-    assert!(!toast.is_empty(), "InvoiceUpdated now produces a toast");
+    assert!(!toast.is_empty(), "InvoiceUpdated produces a toast");
     assert_ne!(trade, original, "trade must differ after mutation");
-    assert_eq!(trade.pending_hold_invoice.as_deref(), Some("lnbc1new"));
+    assert_eq!(
+        trade.pending_hold_invoice.as_deref(),
+        Some("lnbc1hold_untouched"),
+        "InvoiceUpdated must NEVER overwrite seller pending_hold_invoice"
+    );
+    assert_eq!(trade.my_payout_invoice.as_deref(), Some("lnbc1new"));
+
+    // On PaymentFailed, InvoiceUpdated promotes staged pending_payout_invoice,
+    // clears payment_failed_* diagnostics, and transitions back to Settled.
+    let mut failed = default_test_trade(TradeStatus::PaymentFailed);
+    failed.my_payout_invoice = Some("lnbc1old_failed".to_string());
+    failed.pending_payout_invoice = Some("lnbc1fresh_replacement".to_string());
+    failed.payment_failed_reason = Some("no-route".to_string());
+    failed.payment_failed_attempts = Some(3);
+    let (rec_status, _) = apply_mostro_action_from(
+        &mut failed,
+        A::InvoiceUpdated,
+        &None,
+        test_sender(),
+        &test_sender(),
+        "deadbeef",
+    );
+    assert_eq!(rec_status, Some(TradeStatus::Settled));
+    assert_eq!(
+        failed.my_payout_invoice.as_deref(),
+        Some("lnbc1fresh_replacement")
+    );
+    assert!(failed.pending_payout_invoice.is_none());
+    assert!(failed.payment_failed_reason.is_none());
+    assert!(failed.payment_failed_attempts.is_none());
 }
 
 /// Fix 3 regression: AddBondInvoice WITHOUT BondPayoutRequest returns
@@ -1089,10 +1112,15 @@ fn test_dm_backfill_filter_sets_nonzero_limit_and_since() {
     let pk = nostr::key::Keys::generate().public_key();
     let daemon = nostr::key::Keys::generate().public_key();
     let last_sync_secs: i64 = 1_700_000_000;
-    let filter = dm_backfill_filter(Transport::Nip44Direct, Some(daemon), &[pk], last_sync_secs);
+    let filter = dm_backfill_filter(Transport::Nip44Direct, Some(daemon), &[pk], last_sync_secs)
+        .expect("backfill filter should build when daemon pubkey is present");
     assert_ne!(filter.limit, Some(0), "backfill filter must NEVER have limit: 0");
     assert!(filter.limit.is_some_and(|n| n > 0));
     assert!(filter.since.is_some());
+    assert!(
+        dm_backfill_filter(Transport::Nip44Direct, None, &[pk], last_sync_secs).is_none(),
+        "backfill filter must fail closed without a daemon pubkey"
+    );
 }
 
 #[test]
@@ -1159,8 +1187,22 @@ fn test_bond_payout_lifecycle_persists_amount_and_clears_on_accept() {
         &test_sender(),
         "deadbeef",
     );
-    assert!(!trade.needs_bond_payout);
+    assert!(
+        trade.needs_bond_payout,
+        "BondInvoiceAccepted must keep needs_bond_payout=true until BondPayoutCompleted"
+    );
     assert!(trade.bond_payout_accepted);
+
+    let (_, _) = apply_mostro_action_from(
+        &mut trade,
+        A::BondPayoutCompleted,
+        &None,
+        test_sender(),
+        &test_sender(),
+        "deadbeef",
+    );
+    assert!(!trade.needs_bond_payout);
+    assert!(trade.bond_payout_completed);
 }
 
 #[test]
@@ -1396,4 +1438,180 @@ fn test_buyer_and_seller_fee_lifecycle_separates_gross_from_net_and_total_sats()
     );
     assert_eq!(maker_seller.sats_amount, Some(100_000));
     assert_eq!(maker_seller.seller_total_sats, Some(100_300));
+}
+
+#[test]
+fn test_mostro_078_add_invoice_fixed_and_market_validation() {
+    let mut fixed_trade = default_test_trade(TradeStatus::WaitingBuyerInvoice);
+    fixed_trade.fixed_price_sats = Some(100_000);
+    fixed_trade.sats_amount = Some(100_000);
+    fixed_trade.fiat_code = "USD".to_string();
+    fixed_trade.fiat_amount = "100".to_string();
+
+    // Exact net sats (100,000 - 300 split fee = 99,700) succeeds without warning.
+    let ok_order = mostro_core::order::SmallOrder {
+        id: uuid::Uuid::parse_str(&fixed_trade.order_id).ok(),
+        amount: 99_700,
+        fiat_code: "USD".to_string(),
+        fiat_amount: 100,
+        status: Some(mostro_core::order::Status::WaitingBuyerInvoice),
+        ..Default::default()
+    };
+    let (sats, warn) = validate_add_invoice_for_trade(
+        &fixed_trade,
+        &ok_order,
+        Some(0.006),
+        AddInvoiceFeeCheck::ExactRequired,
+    )
+    .expect("exact fixed-price net sats must pass");
+    assert_eq!(sats, 99_700);
+    assert!(warn.is_none());
+
+    // Fixed-price under-quote (daemon offers 80,000 instead of 99,700) must fail closed.
+    let mut under_order = ok_order.clone();
+    under_order.amount = 80_000;
+    assert!(
+        validate_add_invoice_for_trade(
+            &fixed_trade,
+            &under_order,
+            Some(0.006),
+            AddInvoiceFeeCheck::ExactRequired,
+        )
+        .is_err()
+    );
+
+    // Currency mismatch must fail closed.
+    let mut wrong_ccy = ok_order.clone();
+    wrong_ccy.fiat_code = "EUR".to_string();
+    assert!(
+        validate_add_invoice_for_trade(
+            &fixed_trade,
+            &wrong_ccy,
+            Some(0.006),
+            AddInvoiceFeeCheck::ExactRequired,
+        )
+        .is_err()
+    );
+
+    // Market-price order with >15% drift returns Ok with an inline drift warning.
+    let mut market_trade = default_test_trade(TradeStatus::WaitingBuyerInvoice);
+    market_trade.fixed_price_sats = None;
+    market_trade.sats_amount = Some(100_000);
+    market_trade.fiat_code = "USD".to_string();
+    market_trade.fiat_amount = "100".to_string();
+    let drifted = mostro_core::order::SmallOrder {
+        amount: 75_000,
+        fiat_code: "USD".to_string(),
+        fiat_amount: 100,
+        status: Some(mostro_core::order::Status::WaitingBuyerInvoice),
+        ..Default::default()
+    };
+    let (quoted, drift_warn) = validate_add_invoice_for_trade(
+        &market_trade,
+        &drifted,
+        Some(0.006),
+        AddInvoiceFeeCheck::ExactOrUpperBound,
+    )
+    .expect("market drift warns inline rather than dropping action");
+    assert_eq!(quoted, 75_000);
+    assert!(drift_warn.is_some());
+}
+
+#[test]
+fn test_hold_invoice_payment_canceled_preserves_fiat_sent_and_dispute() {
+    // Mid-dispute or after fiat was sent, HoldInvoicePaymentCanceled must NOT overwrite
+    // the trade to Canceled (`C4`).
+    for protected in [TradeStatus::FiatSent, TradeStatus::Dispute] {
+        let mut trade = default_test_trade(protected);
+        let (next_status, toasts) = apply_mostro_action_from(
+            &mut trade,
+            A::HoldInvoicePaymentCanceled,
+            &None,
+            test_sender(),
+            &test_sender(),
+            "deadbeef",
+        );
+        assert_eq!(next_status, None, "must preserve {protected:?}");
+        assert_eq!(trade.status, protected);
+        assert!(!toasts.is_empty());
+    }
+
+    // Pre-Active (`WaitingSellerToPay`) cleanly transitions to Canceled.
+    let mut waiting = default_test_trade(TradeStatus::WaitingSellerToPay);
+    let (next_status, _) = apply_mostro_action_from(
+        &mut waiting,
+        A::HoldInvoicePaymentCanceled,
+        &None,
+        test_sender(),
+        &test_sender(),
+        "deadbeef",
+    );
+    assert_eq!(next_status, Some(TradeStatus::Canceled));
+}
+
+#[test]
+fn test_invoice_updated_promotes_pending_invoice_and_recovers_payment_failed() {
+    let mut trade = default_test_trade(TradeStatus::PaymentFailed);
+    trade.my_payout_invoice = Some("lnbc1old".to_string());
+    trade.pending_payout_invoice = Some("lnbc1new".to_string());
+
+    // Stale Settled / Released DM must NOT mask PaymentFailed (`C3`).
+    let (stale, _) = apply_mostro_action_from(
+        &mut trade,
+        A::Released,
+        &None,
+        test_sender(),
+        &test_sender(),
+        "deadbeef",
+    );
+    assert_eq!(stale, None);
+    assert_eq!(trade.status, TradeStatus::PaymentFailed);
+
+    // Explicit Action::InvoiceUpdated promotes staged invoice and recovers to Settled (`C10`).
+    let (recovered, _) = apply_mostro_action_from(
+        &mut trade,
+        A::InvoiceUpdated,
+        &None,
+        test_sender(),
+        &test_sender(),
+        "deadbeef",
+    );
+    assert_eq!(recovered, Some(TradeStatus::Settled));
+    assert_eq!(trade.my_payout_invoice.as_deref(), Some("lnbc1new"));
+    assert_eq!(trade.pending_payout_invoice, None);
+}
+
+#[test]
+fn test_dispute_blocks_stale_fiat_sent_and_empty_kind_allows_waiting_progression() {
+    // Out-of-order FiatSentOk must NEVER regress Dispute -> FiatSent (`C3`).
+    let mut disputed = default_test_trade(TradeStatus::Dispute);
+    let (next, _) = apply_mostro_action_from(
+        &mut disputed,
+        A::FiatSentOk,
+        &None,
+        test_sender(),
+        &test_sender(),
+        "deadbeef",
+    );
+    assert_eq!(next, None);
+    assert_eq!(disputed.status, TradeStatus::Dispute);
+
+    // Empty kind (early skeleton trade before SmallOrder arrives) must allow both
+    // WaitingSellerToPay <-> WaitingBuyerInvoice directions (`C3`).
+    assert!(crate::stores::mostro::trade_store::is_status_transition_allowed_for_trade_with_options(
+        crate::stores::mostro::trade_store::TradeRole::Taker,
+        "",
+        &TradeStatus::WaitingSellerToPay,
+        &TradeStatus::WaitingBuyerInvoice,
+        false,
+        false,
+    ));
+    assert!(crate::stores::mostro::trade_store::is_status_transition_allowed_for_trade_with_options(
+        crate::stores::mostro::trade_store::TradeRole::Taker,
+        "",
+        &TradeStatus::WaitingBuyerInvoice,
+        &TradeStatus::WaitingSellerToPay,
+        false,
+        false,
+    ));
 }

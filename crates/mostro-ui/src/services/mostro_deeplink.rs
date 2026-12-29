@@ -82,8 +82,8 @@ pub async fn handle_mostro_deep_link(link: &ParsedSourceTag) -> Result<(), Strin
     let daemon_pk_hex = link.mostro_pubkey.to_hex();
     let matches_current = current
         .as_ref()
-        .map(|c| c.pubkey == daemon_pk_hex)
-        .unwrap_or(false);
+        .and_then(|c| crate::stores::mostro::parse_node_pubkey(&c.pubkey).ok())
+        .is_some_and(|cur_pk| cur_pk.to_hex().eq_ignore_ascii_case(&daemon_pk_hex));
 
     let candidate_relays = if link.relays.is_empty() {
         current.as_ref().map(|c| c.relays.clone()).unwrap_or_default()

@@ -72,6 +72,8 @@ fn mostro_prefs_blob_round_trip() {
         archive_cursor: None,
         creation_ledger: vec![],
         notifications: vec![],
+        identity_epoch: 0,
+        node_config_cleared: false,
     };
     let json = serde_json::to_string(&blob).expect("serialize");
     let decoded: MostroPrefsBlob = serde_json::from_str(&json).expect("deserialize");

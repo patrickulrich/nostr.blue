@@ -194,6 +194,24 @@ pub fn validate_invoice_for_node_full(
     )
 }
 
+/// Normalize a user-entered Lightning payment request (BOLT-11, LNURL, or
+/// Lightning Address) before validation and wire transmission: trims outer
+/// whitespace and strips any case-insensitive `lightning:` URI scheme prefix
+/// (which `mostrod`'s `Bolt11Invoice::from_str` / `LightningAddress::from_str`
+/// rejects with `CantDo(InvalidInvoice)`).
+pub fn normalize_payment_request(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 10 && trimmed[..10].eq_ignore_ascii_case("lightning:") {
+        trimmed[10..]
+            .trim()
+            .trim_start_matches("//")
+            .trim()
+            .to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn validate_invoice_for_node_inner(
     input: &str,
@@ -205,14 +223,11 @@ fn validate_invoice_for_node_inner(
     min_order_amount: Option<u64>,
     now_secs: u64,
 ) -> std::result::Result<(), String> {
-    let trimmed = input.trim();
-    if trimmed.is_empty() {
+    let normalized = normalize_payment_request(input);
+    if normalized.is_empty() {
         return Err("Invoice is empty".to_string());
     }
-    let stripped = trimmed
-        .strip_prefix("lightning:")
-        .or_else(|| trimmed.strip_prefix("LIGHTNING:"))
-        .unwrap_or(trimmed);
+    let stripped = normalized.as_str();
     let lower = stripped.to_ascii_lowercase();
     if lower.starts_with("lnbc") || lower.starts_with("lntb") {
         match lightning_invoice::Bolt11Invoice::from_str(stripped) {
@@ -241,7 +256,13 @@ fn validate_invoice_for_node_inner(
                     ));
                 }
                 if let Some(msats) = inv.amount_milli_satoshis() {
-                    let invoice_sats = msats.div_ceil(1000);
+                    if msats % 1000 != 0 {
+                        return Err(
+                            "Invoice must specify whole satoshis (sub-satoshi millisatoshis are rejected by Mostro)"
+                                .to_string(),
+                        );
+                    }
+                    let invoice_sats = msats / 1000;
                     if let Some(min_sats) = min_order_amount
                         && invoice_sats > 0
                         && invoice_sats < min_sats
@@ -896,7 +917,9 @@ mod tests {
         MostroKeys {
             mnemonic: crate::utils::zeroize_string::ZeroizeString(words.to_string()),
             trade_index: 0,
-            identity_keys: id,
+            identity_keys: id.clone(),
+            storage_keys: id,
+            identity_epoch: 0,
             privacy_mode: false,
         }
     }
@@ -1392,5 +1415,53 @@ mod tests {
         assert!(
             validate_invoice_for_node_full("", None, None, &nets, Some(3600), Some(1000), 1_700_000_000).is_err()
         );
+    }
+
+    #[test]
+    fn test_normalize_payment_request_strips_lightning_scheme_and_rejects_sub_sat_msats() {
+        assert_eq!(
+            normalize_payment_request("  LIGHTNING:lnbc100n1test  "),
+            "lnbc100n1test"
+        );
+        assert_eq!(
+            normalize_payment_request("lightning://lnbc100n1test"),
+            "lnbc100n1test"
+        );
+        assert_eq!(
+            normalize_payment_request("alice@wallet.example"),
+            "alice@wallet.example"
+        );
+
+        // Construct a real BOLT-11 with fractional sub-satoshi msats (10,000,500 msat).
+        use bitcoin::hashes::{sha256::Hash as Sha256, Hash as _};
+        use lightning_invoice::{Currency, InvoiceBuilder, PaymentSecret};
+        let sk = bitcoin::secp256k1::SecretKey::from_slice(&[0x22; 32]).unwrap();
+        let secp = bitcoin::secp256k1::Secp256k1::new();
+        let now = 1_700_000_000u64;
+        let sub_sat_inv = InvoiceBuilder::new(Currency::Bitcoin)
+            .description("sub-sat test".into())
+            .payment_hash(Sha256::hash(b"sub-sat-test"))
+            .payment_secret(PaymentSecret([0x55; 32]))
+            .duration_since_epoch(std::time::Duration::from_secs(now))
+            .expiry_time(std::time::Duration::from_secs(7200))
+            .min_final_cltv_expiry_delta(144)
+            .amount_milli_satoshis(10_000_500)
+            .build_raw()
+            .unwrap()
+            .sign(|msg| Ok::<_, ()>(secp.sign_ecdsa_recoverable(msg, &sk)))
+            .unwrap()
+            .to_string();
+        let nets = vec!["mainnet".to_string()];
+        let err = validate_invoice_for_node_full(
+            &format!("lightning:{sub_sat_inv}"),
+            Some(10_000),
+            Some(0.0),
+            &nets,
+            Some(3600),
+            Some(1000),
+            now,
+        )
+        .unwrap_err();
+        assert!(err.contains("sub-satoshi"), "unexpected error: {err}");
     }
 }

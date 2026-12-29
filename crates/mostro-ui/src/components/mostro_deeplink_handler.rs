@@ -28,24 +28,58 @@ pub fn MostroDeepLinkHandler() -> Element {
     // Phase 11.2: on mount, check window.location.hash for a `mostro:` deep
     // link and subscribe to `hashchange` events, cleaning up the listener on
     // unmount instead of leaking via `Closure::forget()`.
+    //
+    // Runtime safety: the JS `hashchange` closure runs OUTSIDE any Dioxus
+    // runtime scope, so it NEVER calls `dioxus::prelude::spawn` or touches
+    // signals directly — it only extracts the raw `mostro:` URL and forwards it
+    // over a lock-free `mpsc::unbounded` channel to a `use_future` inside the
+    // Dioxus runtime. Deep links are held until `CLIENT_INITIALIZED == true`
+    // so cold-start links are never lost before Nostr relays boot.
     #[cfg(feature = "web")]
     {
+        use futures::StreamExt;
         use wasm_bindgen::closure::Closure;
         use wasm_bindgen::JsCast;
 
         type HashChangeSlot = std::rc::Rc<std::cell::RefCell<Option<Closure<dyn FnMut()>>>>;
 
+        let mut queued_raw_url: Signal<Option<String>> = use_signal(|| None);
+        let client_initialized = *crate::stores::nostr_client::CLIENT_INITIALIZED.read();
         let hash_cb_holder: HashChangeSlot =
             use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(None)));
+        let (tx, rx_slot) = use_hook(|| {
+            let (tx, rx) = futures::channel::mpsc::unbounded::<String>();
+            (tx, std::rc::Rc::new(std::cell::RefCell::new(Some(rx))))
+        });
+
+        let rx_for_future = rx_slot.clone();
+        use_future(move || {
+            let rx_opt = rx_for_future.borrow_mut().take();
+            async move {
+                let Some(mut rx) = rx_opt else {
+                    return;
+                };
+                while let Some(url) = rx.next().await {
+                    queued_raw_url.set(Some(url));
+                }
+            }
+        });
+
         let holder_for_effect = hash_cb_holder.clone();
+        let tx_for_effect = tx.clone();
         use_effect(move || {
-            check_hash_for_deep_link();
+            if let Some(url) = extract_hash_deep_link() {
+                queued_raw_url.set(Some(url));
+            }
             if holder_for_effect.borrow().is_some() {
                 return;
             }
             if let Some(window) = web_sys::window() {
+                let tx_cb = tx_for_effect.clone();
                 let cb = Closure::<dyn FnMut()>::new(move || {
-                    check_hash_for_deep_link();
+                    if let Some(url) = extract_hash_deep_link() {
+                        let _ = tx_cb.unbounded_send(url);
+                    }
                 });
                 let _ = window.add_event_listener_with_callback(
                     "hashchange",
@@ -54,6 +88,20 @@ pub fn MostroDeepLinkHandler() -> Element {
                 *holder_for_effect.borrow_mut() = Some(cb);
             }
         });
+
+        use_effect(use_reactive(&client_initialized, move |initialized| {
+            if !initialized {
+                return;
+            }
+            let pending = queued_raw_url.read().clone();
+            if let Some(url) = pending {
+                queued_raw_url.set(None);
+                spawn(async move {
+                    process_mostro_url(&url).await;
+                });
+            }
+        }));
+
         use_drop(move || {
             if let Some(cb) = hash_cb_holder.borrow_mut().take()
                 && let Some(window) = web_sys::window()
@@ -69,6 +117,9 @@ pub fn MostroDeepLinkHandler() -> Element {
     #[cfg(not(feature = "web"))]
     use_future(move || async move {
         loop {
+            while !*crate::stores::nostr_client::CLIENT_INITIALIZED.peek() {
+                crate::platform::timer::sleep_ms(100).await;
+            }
             if let Ok(Some(url)) =
                 crate::platform::storage::get::<Option<String>>("mostro_pending_deeplink")
             {
@@ -106,10 +157,11 @@ pub fn MostroDeepLinkHandler() -> Element {
         return rsx! {};
     };
 
+    let now = crate::platform::timestamp::now_secs() as i64;
     let active_count = crate::stores::mostro::trade_store::active_trades_for_daemon().len();
     let unclaimed_bonds = crate::stores::mostro::trade_store::all_trades_for_daemon()
         .into_iter()
-        .filter(|t| t.status.is_terminal() && t.needs_bond_payout && !t.bond_payout_accepted)
+        .filter(|t| t.has_unpaid_bond_claim(now))
         .count();
     let has_blockers = active_count > 0 || unclaimed_bonds > 0;
     let can_switch = !*switching.read() && (!has_blockers || *switch_anyway.read());
@@ -245,11 +297,8 @@ pub fn MostroDeepLinkHandler() -> Element {
 }
 
 #[cfg(feature = "web")]
-fn check_hash_for_deep_link() {
-    let window = match web_sys::window() {
-        Some(w) => w,
-        None => return,
-    };
+fn extract_hash_deep_link() -> Option<String> {
+    let window = web_sys::window()?;
     let hash = window.location().hash().unwrap_or_default();
     let hash = hash.strip_prefix('#').unwrap_or(&hash);
     if hash.starts_with("mostro:") {
@@ -263,11 +312,9 @@ fn check_hash_for_deep_link() {
         if let Ok(h) = window.history() {
             let _ = h.replace_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some(&clean_url));
         }
-        let url = hash.to_string();
-        spawn(async move {
-            process_mostro_url(&url).await;
-        });
+        return Some(hash.to_string());
     }
+    None
 }
 
 async fn process_mostro_url(url: &str) {

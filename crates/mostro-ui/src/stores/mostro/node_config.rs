@@ -157,6 +157,9 @@ pub struct MostroNodeConfig {
     /// Lightning networks supported by the daemon's LND node (`mainnet`, `signet`, etc.).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lnd_networks: Vec<String>,
+    /// Daemon software version string from kind-38385 `mostro_version` tag (e.g. `"0.20.5"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mostro_version: Option<String>,
     /// Timestamp (`created_at`) of the last applied kind-38385 info event.
     #[serde(default)]
     pub info_updated_at: u64,
@@ -326,10 +329,63 @@ fn parse_multi_value_tag(tag: &Tag) -> Vec<String> {
     out
 }
 
+/// Returns `true` when `mostro_version` is missing or strictly below `0.21.0`
+/// (used to display the non-dismissible experimental Cashu advisory on `mostrod < 0.21.0`).
+pub fn is_mostro_version_below_0_21(version: Option<&str>) -> bool {
+    let Some(raw) = version.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let clean = raw.strip_prefix('v').or_else(|| raw.strip_prefix('V')).unwrap_or(raw);
+    let core = clean.split(['-', '+']).next().unwrap_or(clean);
+    let mut parts = core.split('.');
+    let major: u32 = match parts.next().and_then(|s| s.parse().ok()) {
+        Some(v) => v,
+        None => return true,
+    };
+    let minor: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    (major, minor) < (0, 21)
+}
+
+/// Human-readable incompatibility explanation when `protocol_version != 2`.
+pub fn unsupported_protocol_reason_for(protocol_version: u8) -> Option<String> {
+    match protocol_version {
+        2 => None,
+        1 => Some(
+            "This daemon advertises legacy protocol v1 (NIP-59), which was removed in protocol v2. Switch to a protocol v2 daemon."
+                .to_string(),
+        ),
+        0 => Some(
+            "This daemon advertised an invalid or unrecognized protocol_version tag. Switch to a verified protocol v2 daemon."
+                .to_string(),
+        ),
+        v => Some(format!(
+            "This daemon requires newer protocol v{v}, which is not yet supported by this app version. Please update nostr.blue."
+        )),
+    }
+}
+
 impl MostroNodeInfo {
-    /// True if this daemon advertises legacy protocol v1 (incompatible with `mostro-core 0.18`).
+    /// True if this daemon advertises legacy protocol v1 (incompatible with protocol v2).
     pub fn is_legacy_v1(&self) -> bool {
         self.protocol_version == 1
+    }
+
+    /// True if this daemon's protocol version is not supported (`!= 2`).
+    pub fn is_unsupported_protocol(&self) -> bool {
+        self.protocol_version != 2
+    }
+
+    /// Human-readable reason if this daemon's protocol version is unsupported (`!= 2`).
+    pub fn unsupported_protocol_reason(&self) -> Option<String> {
+        unsupported_protocol_reason_for(self.protocol_version)
+    }
+
+    /// True when this Cashu-mode daemon runs `mostrod < 0.21.0` (experimental escrow warning).
+    pub fn is_cashu_experimental(&self) -> bool {
+        self.escrow_mode
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case("cashu"))
+            && is_mostro_version_below_0_21(self.mostro_version.as_deref())
     }
 
     pub fn from_event(event: &NostrEvent) -> Option<Self> {
@@ -370,7 +426,12 @@ impl MostroNodeInfo {
             return None;
         }
 
-        let mut info = MostroNodeInfo::default();
+        let mut info = MostroNodeInfo {
+            // Per the Mostro NIP-69/v2 spec, a kind-38385 info event that omits the
+            // `protocol_version` tag is a legacy v1 daemon (`1`), never silently `2`.
+            protocol_version: 1,
+            ..Default::default()
+        };
         if let Some(y_tag) = event.tags.iter().find(|t| t.kind() == "y") {
             info.instance_name = y_tag
                 .as_slice()
@@ -426,7 +487,9 @@ impl MostroNodeInfo {
             } else if kind == "pow" {
                 info.pow = val.parse().unwrap_or(0);
             } else if kind == "protocol_version" {
-                info.protocol_version = val.parse::<u8>().unwrap_or(2);
+                // Unparseable values yield `0` (unsupported/invalid) rather than
+                // silently assuming `2`.
+                info.protocol_version = val.trim().parse::<u8>().unwrap_or(0);
             } else if kind == "pow_first_contact" {
                 info.pow_first_contact = val.parse::<u8>().ok();
             } else if kind == "bond_enabled" {
@@ -561,12 +624,14 @@ impl MostroNodeConfig {
             max_orders_per_response: None,
             serbero: None,
             lnd_networks: Vec::new(),
+            mostro_version: None,
             info_updated_at: 0,
             nip65_updated_at: 0,
         })
     }
 
     pub fn apply_info(&mut self, info: &MostroNodeInfo) {
+        self.mostro_version = info.mostro_version.clone();
         self.pow = info.pow;
         if info.bond_payout_claim_window_days > 0 {
             self.bond_payout_claim_window_days = info.bond_payout_claim_window_days;
@@ -587,9 +652,7 @@ impl MostroNodeConfig {
         self.bond_apply_to = info.bond_apply_to.clone();
         self.bond_slash_on_waiting_timeout = info.bond_slash_on_waiting_timeout;
         self.bond_slash_node_share_pct = info.bond_slash_node_share_pct;
-        if info.protocol_version > 0 {
-            self.protocol_version = info.protocol_version;
-        }
+        self.protocol_version = info.protocol_version;
         self.pow_first_contact = info.pow_first_contact;
         self.maintenance_mode = info.maintenance_mode;
         self.escrow_mode = info.escrow_mode.clone();
@@ -650,13 +713,29 @@ impl MostroNodeConfig {
         self.reputation_import_issuers = prev.reputation_import_issuers.clone();
         self.serbero = prev.serbero.clone();
         self.lnd_networks = prev.lnd_networks.clone();
+        self.mostro_version = prev.mostro_version.clone();
         self.info_updated_at = prev.info_updated_at;
         self.nip65_updated_at = prev.nip65_updated_at;
     }
 
-    /// True if this daemon advertises legacy protocol v1 (removed in `mostro-core 0.18`).
+    /// True if this daemon advertises legacy protocol v1 (removed in protocol v2).
     pub fn is_legacy_v1(&self) -> bool {
         self.protocol_version == 1
+    }
+
+    /// True if this daemon's protocol version is not supported (`!= 2`).
+    pub fn is_unsupported_protocol(&self) -> bool {
+        self.protocol_version != 2
+    }
+
+    /// Human-readable incompatibility explanation when `protocol_version != 2`.
+    pub fn unsupported_protocol_reason(&self) -> Option<String> {
+        unsupported_protocol_reason_for(self.protocol_version)
+    }
+
+    /// True when this Cashu-mode daemon runs `mostrod < 0.21.0` (experimental escrow warning).
+    pub fn is_cashu_experimental(&self) -> bool {
+        self.is_cashu_escrow() && is_mostro_version_below_0_21(self.mostro_version.as_deref())
     }
 
     /// True if this daemon uses Cashu 2-of-3 escrow instead of Lightning hold invoices.
@@ -709,6 +788,8 @@ impl MostroNodeConfig {
                 | Action::AdminTakeDispute
                 | Action::AdminOrderInfo
                 | Action::AdminAddSolver
+                | Action::AdminSettle
+                | Action::AdminCancel
                 | Action::TradePubkey
                 | Action::ExportReputation
                 | Action::ImportReputation
@@ -839,6 +920,7 @@ pub fn record_known_daemon_info(
             max_orders_per_response: None,
             serbero: None,
             lnd_networks: Vec::new(),
+            mostro_version: None,
             info_updated_at: 0,
             nip65_updated_at: 0,
         });
@@ -961,9 +1043,29 @@ pub fn monitored_daemon_relays() -> Vec<String> {
 
 /// Apply node config decoded from `MostroPrefsBlob` into memory, cache, and `KNOWN_DAEMONS`.
 pub fn apply_from_blob(cfg: MostroNodeConfig) {
+    let _ = storage::delete(&active_cleared_sentinel_key());
+    let _ = storage::delete(CLEARED_SENTINEL_KEY);
     let _ = write_cache(&cfg);
     record_known_daemon(&cfg);
     *MOSTRO_NODE_CONFIG.write() = Some(cfg);
+}
+
+/// True when the active account explicitly cleared their configured daemon.
+pub fn is_node_config_cleared() -> bool {
+    let cleared_key = active_cleared_sentinel_key();
+    storage::get::<bool>(&cleared_key).ok() == Some(true)
+        || (cleared_key != CLEARED_SENTINEL_KEY
+            && storage::get::<bool>(CLEARED_SENTINEL_KEY).ok() == Some(true))
+}
+
+/// Honor a cross-device `node_config_cleared: true` tombstone from `MostroPrefsBlob`.
+pub fn apply_cleared_from_blob() {
+    clear_cache();
+    let _ = storage::set(&active_cleared_sentinel_key(), &true);
+    if dioxus::core::Runtime::try_current().is_some() {
+        *MOSTRO_NODE_CONFIG.write() = None;
+        *MOSTRO_NODE_INFO.write() = None;
+    }
 }
 
 fn active_cache_key() -> String {
@@ -1054,7 +1156,7 @@ pub fn update_pow_from_event(event: &NostrEvent) {
     }
     let event_ts = event.created_at.as_secs();
     let expected_pk = MOSTRO_NODE_CONFIG
-        .read()
+        .peek()
         .as_ref()
         .and_then(|c| super::helpers::parse_node_pubkey(&c.pubkey).ok());
     let Some(expected_pk) = expected_pk else {
@@ -1149,11 +1251,8 @@ pub fn validate_against_node_limits(
         None => return warnings,
     };
 
-    if cfg.is_legacy_v1() {
-        warnings.push(
-            "This daemon only advertises legacy protocol v1 (NIP-59), which is incompatible with protocol v2 clients."
-                .to_string(),
-        );
+    if let Some(reason) = cfg.unsupported_protocol_reason() {
+        warnings.push(reason);
     }
 
     if cfg.maintenance_mode {
@@ -1280,12 +1379,13 @@ pub fn validate_against_node_limits(
 /// Fetch the daemon's NIP-65 relay list (kind 10002) and update the node
 /// config's relay list if it differs from what we have cached.
 pub async fn sync_relays_from_nip65() -> Result<(), String> {
+    let session_gen = auth_store::session_generation();
     let cfg = try_get().ok_or("Node not configured")?;
     let pk = PublicKey::from_hex(&cfg.pubkey)
         .or_else(|_| PublicKey::from_bech32(&cfg.pubkey))
         .map_err(|e| format!("Bad daemon pubkey: {e}"))?;
     let client = nostr_client::NOSTR_CLIENT
-        .read()
+        .peek()
         .as_ref()
         .ok_or("Client not initialized")?
         .clone();
@@ -1304,6 +1404,9 @@ pub async fn sync_relays_from_nip65() -> Result<(), String> {
         nostr_client::FetchProfile::Ui,
     );
     let (indexer_res, daemon_res) = futures::future::join(indexer_fut, daemon_fut).await;
+    if !auth_store::session_current(session_gen) {
+        return Ok(());
+    }
     let mut events = indexer_res.unwrap_or_default();
     if let Ok(daemon_events) = daemon_res {
         events.extend(daemon_events);
@@ -1359,7 +1462,7 @@ pub fn update_relays_from_nip65_event(event: &NostrEvent) -> Result<(), String> 
     if raw_relays.is_empty() {
         return Ok(());
     }
-    let mut new_relays = match super::discovery::validate_daemon_relays(&raw_relays) {
+    let mut new_relays = match super::discovery::validate_nip65_daemon_relays(&raw_relays) {
         Ok(valid) => valid,
         Err(e) => {
             log::warn!("Ignoring invalid NIP-65 daemon relay list: {e}");
@@ -1371,9 +1474,12 @@ pub fn update_relays_from_nip65_event(event: &NostrEvent) -> Result<(), String> 
     let mut old_relays = cfg.relays.clone();
     old_relays.sort();
     if new_relays == old_relays {
-        cfg.nip65_updated_at = event_ts;
-        let _ = write_cache(&cfg);
-        *MOSTRO_NODE_CONFIG.write() = Some(cfg);
+        if event_ts > cfg.nip65_updated_at {
+            cfg.nip65_updated_at = event_ts;
+            let _ = write_cache(&cfg);
+            record_known_daemon(&cfg);
+            *MOSTRO_NODE_CONFIG.write() = Some(cfg);
+        }
         return Ok(());
     }
     log::info!(
@@ -1385,18 +1491,40 @@ pub fn update_relays_from_nip65_event(event: &NostrEvent) -> Result<(), String> 
     cfg.nip65_updated_at = event_ts;
     cfg.updated_at = crate::platform::timestamp::now_secs();
     write_cache(&cfg)?;
+    record_known_daemon(&cfg);
     *MOSTRO_NODE_CONFIG.write() = Some(cfg);
+    if dioxus::core::Runtime::try_current().is_some() {
+        let session_gen = auth_store::session_generation();
+        crate::platform::spawn::spawn_forever_catch_unwind(
+            "mostro_nip65_relay_refresh",
+            async move {
+                if !auth_store::session_current(session_gen) {
+                    return;
+                }
+                super::client::ensure_node_relays_connected().await;
+                super::client::restart_monitors_for_daemon_switch().await;
+                if auth_store::is_authenticated()
+                    && super::keys::try_get().is_some()
+                    && let Some(port) = nostrblue_core::lifecycle::mostro_host_port()
+                {
+                    port.enqueue_mostro_prefs().await;
+                }
+            },
+        );
+    }
     Ok(())
 }
 
-/// Clear the saved daemon: publish a NIP-09 deletion for the kind 30078
-/// coordinate, wipe local cache, set a sentinel to prevent re-seeding the
-/// default community node on next app load, and set the global signal to
-/// `None`.
+/// Clear the saved daemon: stop active monitors, publish a NIP-09 deletion for
+/// the legacy kind 30078 coordinate, wipe local cache, set a sentinel +
+/// cross-device `MostroPrefsBlob.node_config_cleared` tombstone to prevent
+/// re-seeding or resurrecting the cleared daemon, and set the global signal to `None`.
 pub async fn clear_config() -> Result<(), String> {
     if !auth_store::is_authenticated() {
         return Err("Not authenticated".to_string());
     }
+
+    super::client::unregister_monitors().await;
 
     let pubkey_str = auth_store::get_pubkey().ok_or("Not authenticated")?;
     let pubkey = PublicKey::parse(&pubkey_str).map_err(|e| format!("Invalid pubkey: {e}"))?;
@@ -1516,6 +1644,7 @@ mod tests {
             max_orders_per_response: None,
             serbero: None,
             lnd_networks: Vec::new(),
+            mostro_version: None,
             info_updated_at: 0,
             nip65_updated_at: 0,
         };
@@ -1588,6 +1717,7 @@ mod tests {
             max_orders_per_response: None,
             serbero: None,
             lnd_networks: Vec::new(),
+            mostro_version: None,
             info_updated_at: 0,
             nip65_updated_at: 0,
         };
@@ -1638,6 +1768,7 @@ mod tests {
             max_orders_per_response: None,
             serbero: None,
             lnd_networks: Vec::new(),
+            mostro_version: None,
             info_updated_at: 0,
             nip65_updated_at: 0,
         };
@@ -1699,6 +1830,7 @@ mod tests {
             max_orders_per_response: None,
             serbero: None,
             lnd_networks: Vec::new(),
+            mostro_version: None,
             info_updated_at: 200,
             nip65_updated_at: 0,
         };
@@ -1963,5 +2095,51 @@ mod tests {
             resolved.config.relays.as_slice(),
             &["wss://custom-a.example.com/".to_string()]
         );
+    }
+
+    #[test]
+    fn test_protocol_version_defaulting_and_cashu_experimental_version_check() {
+        let daemon = nostr::key::Keys::generate();
+        // Omitted protocol_version defaults to 1 (unsupported).
+        let omitted = EventBuilder::new(Kind::Custom(38385), "")
+            .tag(Tag::parse(["d", &daemon.public_key().to_hex()]).unwrap())
+            .tag(Tag::parse(["y", "mostro"]).unwrap())
+            .tag(Tag::parse(["z", "info"]).unwrap())
+            .finalize(&daemon)
+            .unwrap();
+        let info_omitted = MostroNodeInfo::from_event(&omitted).unwrap();
+        assert_eq!(info_omitted.protocol_version, 1);
+        assert!(info_omitted.is_unsupported_protocol());
+
+        // Unparseable protocol_version defaults to 0 (unsupported).
+        let unparseable = EventBuilder::new(Kind::Custom(38385), "")
+            .tag(Tag::parse(["d", &daemon.public_key().to_hex()]).unwrap())
+            .tag(Tag::parse(["y", "mostro"]).unwrap())
+            .tag(Tag::parse(["z", "info"]).unwrap())
+            .tag(Tag::parse(["protocol_version", "abc"]).unwrap())
+            .finalize(&daemon)
+            .unwrap();
+        let info_bad = MostroNodeInfo::from_event(&unparseable).unwrap();
+        assert_eq!(info_bad.protocol_version, 0);
+        assert!(info_bad.is_unsupported_protocol());
+
+        // Future protocol_version 3 is also rejected (`!= 2`).
+        let v3 = EventBuilder::new(Kind::Custom(38385), "")
+            .tag(Tag::parse(["d", &daemon.public_key().to_hex()]).unwrap())
+            .tag(Tag::parse(["y", "mostro"]).unwrap())
+            .tag(Tag::parse(["z", "info"]).unwrap())
+            .tag(Tag::parse(["protocol_version", "3"]).unwrap())
+            .finalize(&daemon)
+            .unwrap();
+        let info_v3 = MostroNodeInfo::from_event(&v3).unwrap();
+        assert_eq!(info_v3.protocol_version, 3);
+        assert!(info_v3.is_unsupported_protocol());
+
+        // Cashu experimental threshold (`mostrod < 0.21.0`).
+        assert!(is_mostro_version_below_0_21(None));
+        assert!(is_mostro_version_below_0_21(Some("0.20.5")));
+        assert!(is_mostro_version_below_0_21(Some("v0.20.9-rc1")));
+        assert!(!is_mostro_version_below_0_21(Some("0.21.0")));
+        assert!(!is_mostro_version_below_0_21(Some("1.0.0")));
     }
 }

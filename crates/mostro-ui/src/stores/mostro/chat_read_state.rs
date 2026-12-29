@@ -92,7 +92,15 @@ pub fn hydrate_unread_counts() {
             store.insert_entry(history_unread_key(PEER, &trade.order_id), peer_unread);
             total = total.saturating_add(peer_unread);
         }
-        if let Some(ref did) = trade.dispute_id {
+        let fallback_did = format!("order-{}", trade.order_id);
+        let dispute_ids: Vec<&str> = match trade.dispute_id.as_deref() {
+            Some(did) if !did.is_empty() && did != fallback_did => {
+                vec![did, fallback_did.as_str()]
+            }
+            Some(did) if !did.is_empty() => vec![did],
+            _ => vec![fallback_did.as_str()],
+        };
+        for did in dispute_ids {
             let dmsgs: Vec<super::chat_log::ChatMsg> =
                 super::chat_log::load_dispute_chat_messages(did)
                     .into_iter()
@@ -250,6 +258,87 @@ pub fn unread_count_for(order_id: &str, channel: &str) -> usize {
         .unwrap_or(0)
 }
 
+/// O(1) reactive total unread chat messages for a trade across peer chat,
+/// real `dispute_id` solver chat, AND early `order-{order_id}` fallback solver chat (`M8`).
+pub fn unread_count_for_trade(order_id: &str, dispute_id: Option<&str>) -> usize {
+    let peer = unread_count_for(order_id, PEER);
+    let fallback_id = format!("order-{order_id}");
+    let fallback_disp = unread_count_for(&fallback_id, DISPUTE);
+    let real_disp = dispute_id
+        .filter(|did| !did.is_empty() && *did != fallback_id)
+        .map(|did| unread_count_for(did, DISPUTE))
+        .unwrap_or(0);
+    peer.saturating_add(fallback_disp).saturating_add(real_disp)
+}
+
+/// Migrate read watermark and in-memory unread counter from `dispute/order-{order_id}`
+/// to `dispute/{dispute_id}` once the real `dispute_id` arrives (`M8`).
+pub fn migrate_dispute_fallback_unread(order_id: &str, dispute_id: &str) {
+    if order_id.is_empty() || dispute_id.is_empty() {
+        return;
+    }
+    let fallback_id = format!("order-{order_id}");
+    if fallback_id == dispute_id {
+        return;
+    }
+    if let Some(fb_ts) = get_last_read_at(&fallback_id, DISPUTE) {
+        let cur_ts = get_last_read_at(dispute_id, DISPUTE).unwrap_or(0);
+        let merged_ts = fb_ts.max(cur_ts);
+        let target_key = storage_key(dispute_id, DISPUTE);
+        let _ = storage::set(&target_key, &merged_ts);
+        record_read_key(&target_key);
+        let _ = storage::delete(&storage_key(&fallback_id, DISPUTE));
+        let _ = storage::delete(&legacy_storage_key(&fallback_id, DISPUTE));
+    }
+    if dioxus::core::Runtime::try_current().is_some() {
+        let fb_key = history_unread_key(DISPUTE, &fallback_id);
+        let target_key = history_unread_key(DISPUTE, dispute_id);
+        let store = CHAT_UNREAD_BY_HISTORY.resolve();
+        let fb_count = store.peek_entry(&fb_key).unwrap_or(0);
+        if fb_count > 0 {
+            store.remove_entry(&fb_key);
+            let merged = store.peek_entry(&target_key).unwrap_or(0).saturating_add(fb_count);
+            store.insert_entry(target_key, merged);
+            recompute_total_from_map();
+            bump_unread_version();
+        }
+    }
+}
+
+/// Purge persisted read watermarks and in-memory unread counters for a deleted
+/// or pruned trade (`M17`).
+pub fn clear_for_trade(order_id: &str, dispute_id: Option<&str>) {
+    let mut keys_to_drop: Vec<String> = Vec::new();
+    if !order_id.is_empty() {
+        let _ = storage::delete(&storage_key(order_id, PEER));
+        let _ = storage::delete(&legacy_storage_key(order_id, PEER));
+        keys_to_drop.push(history_unread_key(PEER, order_id));
+        let fallback_id = format!("order-{order_id}");
+        let _ = storage::delete(&storage_key(&fallback_id, DISPUTE));
+        let _ = storage::delete(&legacy_storage_key(&fallback_id, DISPUTE));
+        keys_to_drop.push(history_unread_key(DISPUTE, &fallback_id));
+    }
+    if let Some(did) = dispute_id.filter(|d| !d.is_empty()) {
+        let _ = storage::delete(&storage_key(did, DISPUTE));
+        let _ = storage::delete(&legacy_storage_key(did, DISPUTE));
+        keys_to_drop.push(history_unread_key(DISPUTE, did));
+    }
+    if dioxus::core::Runtime::try_current().is_some() {
+        let store = CHAT_UNREAD_BY_HISTORY.resolve();
+        let mut changed = false;
+        for key in keys_to_drop {
+            if store.peek_entry(&key).is_some() {
+                store.remove_entry(&key);
+                changed = true;
+            }
+        }
+        if changed {
+            recompute_total_from_map();
+            bump_unread_version();
+        }
+    }
+}
+
 /// O(1) total unread count across all monitored Mostro trade & dispute chats.
 pub fn total_unread_count() -> usize {
     if dioxus::core::Runtime::try_current().is_none() {
@@ -277,6 +366,9 @@ pub fn reset_all_for_account(account_pubkey: Option<&str>) {
         for trade in &trades {
             let _ = storage::delete(&storage_key_for(account_pubkey, &trade.order_id, PEER));
             let _ = storage::delete(&legacy_storage_key(&trade.order_id, PEER));
+            let fallback_id = format!("order-{}", trade.order_id);
+            let _ = storage::delete(&storage_key_for(account_pubkey, &fallback_id, DISPUTE));
+            let _ = storage::delete(&legacy_storage_key(&fallback_id, DISPUTE));
             if let Some(ref did) = trade.dispute_id {
                 let _ = storage::delete(&storage_key_for(account_pubkey, did, DISPUTE));
                 let _ = storage::delete(&legacy_storage_key(did, DISPUTE));

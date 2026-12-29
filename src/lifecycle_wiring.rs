@@ -765,7 +765,16 @@ fn login_post_lists(generation: u64) -> lifecycle::LocalBoxFuture<'static, ()> {
         }
         #[cfg(feature = "mostro")]
         {
-            crate::routes::mostro_split::maybe_activate_mostro_from_local_state();
+            if crate::routes::mostro_split::has_local_mostro_state()
+                && lifecycle::mostro_runtime_port().is_none()
+            {
+                let _ = crate::routes::mostro_split::ensure_mostro_loaded().await;
+                if !crate::stores::auth_store::session_current(generation) {
+                    return;
+                }
+            } else {
+                crate::routes::mostro_split::maybe_activate_mostro_from_local_state();
+            }
             if let Some(port) = lifecycle::mostro_runtime_port() {
                 port.on_login_post_lists(generation).await;
                 if !crate::stores::auth_store::session_current(generation) {
@@ -785,18 +794,18 @@ fn account_purge_sync(pk: &str) {
     #[cfg(feature = "mostro")]
     crate::routes::mostro_split::purge_account_storage_lightweight(pk);
     crate::stores::onboarding::purge_account_funds_storage(pk);
+    crate::stores::social::marmot_store::reset_if_active(pk);
 }
 
 fn account_purge_async(pk: String) -> lifecycle::SendBoxFuture<'static, ()> {
     Box::pin(async move {
+        crate::stores::social::marmot_store::purge_account_marmot_storage(&pk).await;
         #[cfg(feature = "scruple")]
         crate::stores::scruple::purge_account_blobs(&pk).await;
         #[cfg(feature = "bch")]
         crate::stores::bch::purge_account_blobs(&pk).await;
         #[cfg(feature = "spark")]
         crate::stores::spark::purge_account_blobs(&pk).await;
-        #[cfg(not(any(feature = "scruple", feature = "bch", feature = "spark")))]
-        let _ = pk;
     })
 }
 
@@ -1275,6 +1284,29 @@ impl lifecycle::MarmotGroupPort for RootMarmotGroupPort {
     }
 }
 
+/// Run a non-idempotent Marmot MLS / Blossom mutation on Dioxus's root scope so
+/// component unmount or route navigation never cancels an in-flight MLS commit,
+/// Welcome delivery, or Blossom upload mid-flight (Dioxus 0.7 component `spawn`
+/// drops futures on scope teardown).
+fn run_unmount_safe<T, F>(
+    name: &'static str,
+    fut: F,
+) -> lifecycle::LocalBoxFuture<'static, Result<T, String>>
+where
+    T: 'static,
+    F: std::future::Future<Output = Result<T, String>> + 'static,
+{
+    let (tx, rx) = futures::channel::oneshot::channel();
+    crate::platform::spawn::spawn_forever_catch_unwind(name, async move {
+        let res = fut.await;
+        let _ = tx.send(res);
+    });
+    Box::pin(async move {
+        rx.await
+            .unwrap_or_else(|_| Err("Marmot task terminated unexpectedly".to_string()))
+    })
+}
+
 struct RootMarmotUiPort;
 
 impl lifecycle::MarmotUiPort for RootMarmotUiPort {
@@ -1283,11 +1315,15 @@ impl lifecycle::MarmotUiPort for RootMarmotUiPort {
     }
 
     fn publish_own_key_package(&self) -> lifecycle::LocalBoxFuture<'static, Result<String, String>> {
-        Box::pin(async { crate::stores::social::marmot_store::publish_key_package().await })
+        run_unmount_safe("marmot_ui_publish_kp", async {
+            crate::stores::social::marmot_store::ensure_key_package_published().await
+        })
     }
 
     fn rotate_key_package(&self) -> lifecycle::LocalBoxFuture<'static, Result<String, String>> {
-        Box::pin(async { crate::stores::social::marmot_store::publish_key_package().await })
+        run_unmount_safe("marmot_ui_rotate_kp", async {
+            crate::stores::social::marmot_store::rotate_key_package().await
+        })
     }
 
     fn sync_welcomes_and_messages(
@@ -1316,7 +1352,7 @@ impl lifecycle::MarmotUiPort for RootMarmotUiPort {
         'static,
         Result<nostrblue_protocol::marmot_types::MarmotGroupSummary, String>,
     > {
-        Box::pin(async move {
+        run_unmount_safe("marmot_ui_create_group", async move {
             crate::stores::social::marmot_store::create_group_with_options(
                 name,
                 description,
@@ -1337,7 +1373,7 @@ impl lifecycle::MarmotUiPort for RootMarmotUiPort {
         'static,
         Result<nostrblue_protocol::marmot_types::MarmotGroupSummary, String>,
     > {
-        Box::pin(async move {
+        run_unmount_safe("marmot_ui_accept_welcome", async move {
             crate::stores::social::marmot_store::accept_welcome(&wrap_event_id).await
         })
     }
@@ -1360,7 +1396,7 @@ impl lifecycle::MarmotUiPort for RootMarmotUiPort {
         'static,
         Result<nostrblue_protocol::marmot_types::MarmotGroupSummary, String>,
     > {
-        Box::pin(async move {
+        run_unmount_safe("marmot_ui_add_members", async move {
             for pk in member_pubkeys {
                 let trimmed = pk.trim();
                 if !trimmed.is_empty() {
@@ -1384,7 +1420,7 @@ impl lifecycle::MarmotUiPort for RootMarmotUiPort {
         'static,
         Result<nostrblue_protocol::marmot_types::MarmotGroupSummary, String>,
     > {
-        Box::pin(async move {
+        run_unmount_safe("marmot_ui_remove_member", async move {
             crate::stores::social::marmot_store::remove_member(&group_id, &member_pubkey).await
         })
     }
@@ -1399,7 +1435,7 @@ impl lifecycle::MarmotUiPort for RootMarmotUiPort {
         'static,
         Result<nostrblue_protocol::marmot_types::MarmotGroupSummary, String>,
     > {
-        Box::pin(async move {
+        run_unmount_safe("marmot_ui_update_metadata", async move {
             crate::stores::social::marmot_store::update_group_metadata(
                 &group_id,
                 name,
@@ -1420,7 +1456,7 @@ impl lifecycle::MarmotUiPort for RootMarmotUiPort {
         'static,
         Result<nostrblue_protocol::marmot_types::MarmotGroupSummary, String>,
     > {
-        Box::pin(async move {
+        run_unmount_safe("marmot_ui_set_admins", async move {
             crate::stores::social::marmot_store::update_group_metadata(
                 &group_id,
                 None,
@@ -1441,7 +1477,7 @@ impl lifecycle::MarmotUiPort for RootMarmotUiPort {
         'static,
         Result<nostrblue_protocol::marmot_types::MarmotGroupSummary, String>,
     > {
-        Box::pin(async move {
+        run_unmount_safe("marmot_ui_set_timer", async move {
             crate::stores::social::marmot_store::update_group_settings(
                 &group_id,
                 None,
@@ -1466,7 +1502,7 @@ impl lifecycle::MarmotUiPort for RootMarmotUiPort {
         'static,
         Result<nostrblue_protocol::marmot_types::MarmotGroupSummary, String>,
     > {
-        Box::pin(async move {
+        run_unmount_safe("marmot_ui_rotate_keys", async move {
             let _ = crate::stores::social::marmot_store::rotate_group_keys(&group_id).await?;
             crate::stores::social::marmot_store::MARMOT_GROUPS
                 .peek()
@@ -1484,20 +1520,91 @@ impl lifecycle::MarmotUiPort for RootMarmotUiPort {
         'static,
         Result<nostrblue_protocol::marmot_types::MarmotGroupSummary, String>,
     > {
-        Box::pin(async move {
+        run_unmount_safe("marmot_ui_upgrade_caps", async move {
             crate::stores::social::marmot_store::upgrade_group_capabilities(&group_id).await
         })
     }
 
+    fn get_reinit_readiness(
+        &self,
+        group_id: String,
+    ) -> lifecycle::LocalBoxFuture<
+        'static,
+        Result<nostrblue_protocol::marmot_types::MarmotReinitReadiness, String>,
+    > {
+        Box::pin(async move {
+            crate::stores::social::marmot_store::get_reinit_readiness(&group_id).await
+        })
+    }
+
+    fn request_reinit_key_packages(
+        &self,
+        group_id: String,
+    ) -> lifecycle::LocalBoxFuture<'static, Result<(), String>> {
+        run_unmount_safe("marmot_ui_req_reinit_kps", async move {
+            crate::stores::social::marmot_store::request_reinit_key_packages(&group_id).await
+        })
+    }
+
+    fn upgrade_group_to_post_quantum(
+        &self,
+        group_id: String,
+    ) -> lifecycle::LocalBoxFuture<'static, Result<String, String>> {
+        run_unmount_safe("marmot_ui_upgrade_pq", async move {
+            crate::stores::social::marmot_store::upgrade_group_to_post_quantum(&group_id).await
+        })
+    }
+
+    fn sync_own_devices_into_chat(
+        &self,
+        group_id: String,
+    ) -> lifecycle::LocalBoxFuture<
+        'static,
+        Result<nostrblue_protocol::marmot_types::MarmotGroupSummary, String>,
+    > {
+        run_unmount_safe("marmot_ui_sync_devices", async move {
+            crate::stores::social::marmot_store::sync_own_devices_into_chat(&group_id).await
+        })
+    }
+
+    fn retry_group_hydration(
+        &self,
+        group_id: String,
+    ) -> lifecycle::LocalBoxFuture<'static, Result<(), String>> {
+        run_unmount_safe("marmot_ui_retry_hydration", async move {
+            crate::stores::social::marmot_store::retry_group_hydration(&group_id).await
+        })
+    }
+
+    fn dismiss_group_alert(&self, group_id: &str, index: usize) {
+        crate::stores::social::marmot_store::dismiss_group_alert(group_id, index);
+    }
+
+    fn retry_pending_send(
+        &self,
+        group_id: String,
+        send_id: String,
+    ) -> lifecycle::LocalBoxFuture<'static, Result<(), String>> {
+        run_unmount_safe("marmot_ui_retry_send", async move {
+            crate::stores::social::marmot_store::retry_pending_send(&group_id, &send_id).await
+        })
+    }
+
+    fn discard_pending_send(&self, group_id: &str, send_id: &str) {
+        crate::stores::social::marmot_store::discard_pending_send(group_id, send_id);
+    }
+
     fn leave_group(&self, group_id: String) -> lifecycle::LocalBoxFuture<'static, Result<(), String>> {
-        Box::pin(async move { crate::stores::social::marmot_store::leave_group(&group_id).await })
+        run_unmount_safe("marmot_ui_leave_group", async move {
+            crate::stores::social::marmot_store::leave_group(&group_id).await
+        })
     }
 
     fn disband_group(
         &self,
         group_id: String,
     ) -> lifecycle::LocalBoxFuture<'static, Result<(), String>> {
-        Box::pin(async move {
+        run_unmount_safe("marmot_ui_disband_group", async move {
             crate::stores::social::marmot_store::update_group_metadata(
                 &group_id, None, None, None, None, true,
             )
@@ -1510,7 +1617,7 @@ impl lifecycle::MarmotUiPort for RootMarmotUiPort {
         &self,
         group_id: String,
     ) -> lifecycle::LocalBoxFuture<'static, Result<(), String>> {
-        Box::pin(async move {
+        run_unmount_safe("marmot_ui_delete_solo", async move {
             crate::stores::social::marmot_store::reset_group_local_state(&group_id).await
         })
     }
@@ -1524,7 +1631,7 @@ impl lifecycle::MarmotUiPort for RootMarmotUiPort {
         'static,
         Result<nostrblue_protocol::marmot_types::DecryptedMarmotMessage, String>,
     > {
-        Box::pin(async move {
+        run_unmount_safe("marmot_ui_send_msg", async move {
             let trimmed = content.trim();
             if trimmed.is_empty() {
                 return Err("Message cannot be empty".to_string());
@@ -1553,7 +1660,7 @@ impl lifecycle::MarmotUiPort for RootMarmotUiPort {
         'static,
         Result<nostrblue_protocol::marmot_types::DecryptedMarmotMessage, String>,
     > {
-        Box::pin(async move {
+        run_unmount_safe("marmot_ui_send_rumor", async move {
             crate::stores::social::marmot_store::send_app_event(&group_id, kind, &content, tags)
                 .await
         })
@@ -1568,7 +1675,7 @@ impl lifecycle::MarmotUiPort for RootMarmotUiPort {
         'static,
         Result<nostrblue_protocol::marmot_types::DecryptedMarmotMessage, String>,
     > {
-        Box::pin(async move {
+        run_unmount_safe("marmot_ui_send_reaction", async move {
             crate::stores::social::marmot_store::send_app_event(
                 &group_id,
                 nostrblue_protocol::marmot_types::KIND_INNER_REACTION,
@@ -1588,7 +1695,7 @@ impl lifecycle::MarmotUiPort for RootMarmotUiPort {
         'static,
         Result<nostrblue_protocol::marmot_types::DecryptedMarmotMessage, String>,
     > {
-        Box::pin(async move {
+        run_unmount_safe("marmot_ui_send_edit", async move {
             crate::stores::social::marmot_store::send_app_event(
                 &group_id,
                 nostrblue_protocol::marmot_types::KIND_INNER_EDIT,
@@ -1608,7 +1715,7 @@ impl lifecycle::MarmotUiPort for RootMarmotUiPort {
         'static,
         Result<nostrblue_protocol::marmot_types::DecryptedMarmotMessage, String>,
     > {
-        Box::pin(async move {
+        run_unmount_safe("marmot_ui_send_delete", async move {
             crate::stores::social::marmot_store::send_app_event(
                 &group_id,
                 nostrblue_protocol::marmot_types::KIND_INNER_DELETE,
@@ -1624,7 +1731,7 @@ impl lifecycle::MarmotUiPort for RootMarmotUiPort {
         group_id: String,
         target_id: String,
     ) -> lifecycle::LocalBoxFuture<'static, Result<(), String>> {
-        Box::pin(async move {
+        run_unmount_safe("marmot_ui_delete_local", async move {
             crate::stores::social::marmot_store::delete_group_message_local(&group_id, &target_id)
                 .await
         })
@@ -1642,7 +1749,7 @@ impl lifecycle::MarmotUiPort for RootMarmotUiPort {
         'static,
         Result<nostrblue_protocol::marmot_types::DecryptedMarmotMessage, String>,
     > {
-        Box::pin(async move {
+        run_unmount_safe("marmot_ui_send_media", async move {
             crate::stores::social::marmot_store::send_group_media(
                 &group_id, bytes, filename, mime_type, caption, reply_to,
             )
@@ -1673,7 +1780,7 @@ impl lifecycle::MarmotUiPort for RootMarmotUiPort {
         'static,
         Result<nostrblue_protocol::marmot_types::MarmotGroupSummary, String>,
     > {
-        Box::pin(async move {
+        run_unmount_safe("marmot_ui_set_avatar", async move {
             crate::stores::social::marmot_store::upload_and_set_group_avatar(
                 &group_id, bytes, mime_type,
             )
@@ -1709,22 +1816,8 @@ impl lifecycle::MarmotUiPort for RootMarmotUiPort {
         'static,
         Result<Option<nostrblue_protocol::marmot_types::MarmotPairingStatus>, String>,
     > {
-        Box::pin(async {
-            let kp_ref = match lifecycle::MARMOT_KEY_PACKAGE_REF.peek().clone() {
-                Some(r) => r,
-                None => crate::stores::social::marmot_store::publish_key_package().await?,
-            };
-            let (status, outbound_kind, outbound_content) =
-                crate::stores::social::marmot_store::pairing_start_new_device(
-                    kp_ref.clone(),
-                    kp_ref,
-                )
-                .await?;
-            if let (Some(kind), Some(content)) = (outbound_kind, outbound_content) {
-                crate::stores::social::marmot_store::publish_pairing_message_to_self(kind, content)
-                    .await?;
-            }
-            Ok(status)
+        run_unmount_safe("marmot_ui_pairing_start", async {
+            crate::stores::social::marmot_store::pairing_start_new_device_flow().await
         })
     }
 
@@ -1734,22 +1827,8 @@ impl lifecycle::MarmotUiPort for RootMarmotUiPort {
         'static,
         Result<Option<nostrblue_protocol::marmot_types::MarmotPairingStatus>, String>,
     > {
-        Box::pin(async {
-            let kp_ref = match lifecycle::MARMOT_KEY_PACKAGE_REF.peek().clone() {
-                Some(r) => r,
-                None => crate::stores::social::marmot_store::publish_key_package().await?,
-            };
-            let (status, outbound_kind, outbound_content) =
-                crate::stores::social::marmot_store::pairing_answer_existing_device(
-                    kp_ref.clone(),
-                    kp_ref,
-                )
-                .await?;
-            if let (Some(kind), Some(content)) = (outbound_kind, outbound_content) {
-                crate::stores::social::marmot_store::publish_pairing_message_to_self(kind, content)
-                    .await?;
-            }
-            Ok(status)
+        run_unmount_safe("marmot_ui_pairing_answer", async {
+            crate::stores::social::marmot_store::pairing_answer_existing_device_flow().await
         })
     }
 
@@ -1760,20 +1839,13 @@ impl lifecycle::MarmotUiPort for RootMarmotUiPort {
         'static,
         Result<Option<nostrblue_protocol::marmot_types::MarmotPairingStatus>, String>,
     > {
-        Box::pin(async move {
-            let (status, outbound_kind, outbound_content) =
-                crate::stores::social::marmot_store::pairing_confirm_sas(device_group_id_hex)
-                    .await?;
-            if let (Some(kind), Some(content)) = (outbound_kind, outbound_content) {
-                crate::stores::social::marmot_store::publish_pairing_message_to_self(kind, content)
-                    .await?;
-            }
-            Ok(status)
+        run_unmount_safe("marmot_ui_pairing_confirm", async move {
+            crate::stores::social::marmot_store::pairing_confirm_sas_flow(device_group_id_hex).await
         })
     }
 
     fn pairing_cancel(&self) -> lifecycle::LocalBoxFuture<'static, Result<(), String>> {
-        Box::pin(async {
+        run_unmount_safe("marmot_ui_pairing_cancel", async {
             let (_, outbound_kind, outbound_content) =
                 crate::stores::social::marmot_store::pairing_cancel().await?;
             if let (Some(kind), Some(content)) = (outbound_kind, outbound_content) {

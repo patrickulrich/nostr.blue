@@ -168,6 +168,40 @@ pub fn clear() {
 /// Re-execute the stashed `TakeOrder` or `NewOrder` intent using the freshly
 /// synced trade index, returning the resulting `order_id` for navigation.
 pub async fn execute_retry() -> Result<String, String> {
+    // Validate transient preconditions BEFORE consuming `PENDING_TRADE_RETRY`
+    // so a temporary rejection (restore in progress, maintenance, daemon switch)
+    // never permanently discards the stashed retry (`L3`).
+    let snapshot = PENDING_TRADE_RETRY
+        .peek()
+        .clone()
+        .ok_or_else(|| "No pending order retry available.".to_string())?;
+    if super::restore::is_restore_in_progress() {
+        return Err(
+            "Session restore in progress — please wait a few seconds before retrying.".to_string(),
+        );
+    }
+    let node =
+        super::node_config::try_get().ok_or_else(|| "Mostro node not configured.".to_string())?;
+    if !snapshot.daemon_pubkey.is_empty()
+        && !node.pubkey.eq_ignore_ascii_case(&snapshot.daemon_pubkey)
+    {
+        return Err(
+            "Active daemon changed since this order was stashed. Switch back or recreate the order."
+                .to_string(),
+        );
+    }
+    if node.is_unsupported_protocol() {
+        return Err(
+            "This daemon advertises an unsupported Mostro protocol version. Switch to a protocol v2 daemon."
+                .to_string(),
+        );
+    }
+    if node.maintenance_mode {
+        return Err(
+            "This daemon is currently in maintenance mode and is not accepting orders.".to_string(),
+        );
+    }
+
     let state = PENDING_TRADE_RETRY
         .write()
         .take()
@@ -200,34 +234,6 @@ pub async fn execute_retry() -> Result<String, String> {
             expires_at,
             cashu_mint_url,
         } => {
-            if super::restore::is_restore_in_progress() {
-                return Err(
-                    "Session restore in progress — please wait a few seconds before retrying."
-                        .to_string(),
-                );
-            }
-            let node = super::node_config::try_get()
-                .ok_or_else(|| "Mostro node not configured.".to_string())?;
-            if !state.daemon_pubkey.is_empty()
-                && !node.pubkey.eq_ignore_ascii_case(&state.daemon_pubkey)
-            {
-                return Err(
-                    "Active daemon changed since this order was stashed. Switch back or recreate the order."
-                        .to_string(),
-                );
-            }
-            if node.is_legacy_v1() {
-                return Err(
-                    "This daemon only supports legacy protocol v1 (NIP-59). Switch to a protocol v2 daemon."
-                        .to_string(),
-                );
-            }
-            if node.maintenance_mode {
-                return Err(
-                    "This daemon is currently in maintenance mode and is not accepting new orders."
-                        .to_string(),
-                );
-            }
             let node_pk = super::helpers::parse_node_pubkey(&node.pubkey)?;
             let (trade_keys, trade_index_used, is_privacy_trade) =
                 super::keys::allocate_next_protocol_trade_keys_with_mode()?;
@@ -317,7 +323,10 @@ pub async fn execute_retry() -> Result<String, String> {
             // Subscribe BEFORE sending (`C8`) so fast daemon ACKs (`NewOrder`,
             // `PayBondInvoice`, `CantDo`) are captured immediately.
             let reply_watch = if let Some(client) = crate::stores::nostr_client::get_client() {
-                let sub_filter = super::client::active_trade_filter(&[trade_keys.public_key()]);
+                let sub_filter = super::client::active_trade_filter_for_daemon(
+                    node_pk,
+                    &[trade_keys.public_key()],
+                );
                 let sub_targets: Vec<(nostr::types::RelayUrl, Vec<Filter>)> = node
                     .relays
                     .iter()

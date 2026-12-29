@@ -167,21 +167,21 @@ pub fn MostroAdminSolvers() -> Element {
                 .kind(Kind::PrivateDirectMessage)
                 .author(node_pk)
                 .pubkey(keys.public_key())
-                .limit(0);
+                .since(crate::stores::mostro::client::live_since_timestamp());
             let targets: Vec<_> = node
                 .relays
                 .iter()
                 .filter_map(|u| nostr::types::RelayUrl::parse(u).ok())
                 .map(|url| (url, vec![reply_filter.clone()]))
                 .collect();
-            let sub_target = if targets.is_empty() {
-                SubTarget::Auto(reply_filter)
-            } else {
-                SubTarget::Targeted(targets)
-            };
+            if targets.is_empty() {
+                error_msg.set(Some("No valid daemon relays configured.".to_string()));
+                sending.set(false);
+                return;
+            }
             let mut reply_watch = match ReqWatcher::open(
                 client,
-                sub_target,
+                SubTarget::Targeted(targets),
                 None,
                 "mostro admin_add_solver",
             )

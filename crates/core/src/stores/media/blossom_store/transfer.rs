@@ -1384,7 +1384,6 @@ pub async fn upload_encrypted_blob(
 }
 
 /// Upload a raw blob signed with an explicit keypair (per-trade / ephemeral isolation).
-#[cfg_attr(not(feature = "mostro"), allow(dead_code))]
 pub async fn upload_raw_blob_with_signer(
     data: Vec<u8>,
     content_type: String,
@@ -1571,6 +1570,33 @@ pub async fn download_blob_with_payment(
             }
         }
     }
+}
+
+/// Delete a blob from a Blossom server using a caller-supplied ephemeral keypair
+/// (e.g., condemned `0xF2E1` external ratchet-tree blobs signed by their per-blob
+/// `upload_secret_key`).
+pub async fn delete_blob_with_keys(
+    sha256: &str,
+    server_url: &str,
+    upload_keys: &nostr::key::Keys,
+) -> Result<(), String> {
+    let validated = crate::utils::validation::validate_blossom_server_url(server_url)?;
+    let url = Url::parse(&validated).map_err(|e| format!("Invalid server URL: {e}"))?;
+    let sha: Sha256Hash = sha256
+        .parse()
+        .map_err(|_| "Invalid SHA-256 hash".to_string())?;
+    let http = crate::platform::http::http_client_cloned()?;
+    let client = BlossomClient::with_client(url, http);
+    let opts = BlossomAuthorizationOptions {
+        content: Some("Delete expired encrypted blob".to_string()),
+        expiration: Some(expiration_after_secs(300)),
+        server_domains: super::auth::bud11_server_domain(&validated).map(|d| vec![d]),
+        ..Default::default()
+    };
+    client
+        .delete_blob_with_payment(sha, Some(opts), upload_keys, None)
+        .await
+        .map_err(|e| format!("Blossom delete failed: {e}"))
 }
 
 /// Delete a blob from a single specific Blossom server (BUD-12 + BUD-07 402 +

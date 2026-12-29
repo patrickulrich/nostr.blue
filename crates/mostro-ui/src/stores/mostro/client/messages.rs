@@ -7,6 +7,7 @@ use nostr_sdk::prelude::Kind as NostrKind;
 /// cannot hang the browser tab or grind past `mostro`'s 10-second freshness window.
 #[cfg(target_arch = "wasm32")]
 pub const AUTO_POW_CEILING: u8 = 16;
+
 #[cfg(not(target_arch = "wasm32"))]
 pub const AUTO_POW_CEILING: u8 = 20;
 
@@ -95,11 +96,8 @@ pub async fn send_mostro_message(
         });
     let (transport, effective_pow) = match target_cfg {
         Some(cfg) => {
-            if cfg.is_legacy_v1() {
-                return Err(
-                    "This daemon advertises legacy protocol v1 (NIP-59), which was removed in protocol v2. Switch to a protocol v2 daemon."
-                        .to_string(),
-                );
+            if let Some(reason) = cfg.unsupported_protocol_reason() {
+                return Err(reason);
             }
             (cfg.transport(), cfg.effective_pow_for_action(action))
         }
@@ -127,6 +125,10 @@ pub async fn send_mostro_message(
     } else {
         connected_relays
     };
+    // Wait boundedly for at least one target relay WebSocket handshake BEFORE
+    // wrapping/signing/PoW mining so cold connects never consume `mostrod`'s
+    // 10-second `FRESHNESS_SECS` window.
+    await_any_relay_connected(&client, &target_relays, std::time::Duration::from_secs(3)).await;
 
     // Up to 2 attempts: initial direct send + 1 fast re-wrap retry on transient
     // socket drop when PoW is light enough to stay fresh.
@@ -187,6 +189,36 @@ pub async fn send_mostro_message(
     }
 
     Err(last_err)
+}
+
+/// Wait boundedly until at least one relay in `relays` reports
+/// `RelayStatus::Connected` (returns immediately if one is already connected).
+async fn await_any_relay_connected(
+    client: &nostr_sdk::prelude::Client,
+    relays: &[String],
+    timeout: std::time::Duration,
+) {
+    let parsed: Vec<nostr::types::RelayUrl> = relays
+        .iter()
+        .filter_map(|u| nostr::types::RelayUrl::parse(u).ok())
+        .collect();
+    if parsed.is_empty() {
+        return;
+    }
+    let deadline = universal_time::Instant::now() + timeout;
+    loop {
+        for url in &parsed {
+            if let Ok(Some(relay)) = client.relay(url.clone()).await
+                && relay.status() == nostr_sdk::prelude::RelayStatus::Connected
+            {
+                return;
+            }
+        }
+        if universal_time::Instant::now() >= deadline {
+            return;
+        }
+        crate::platform::timer::sleep_ms(50).await;
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -327,10 +359,10 @@ pub async fn unwrap_mostro_response_from(
     receiver_keys: &nostr::key::Keys,
     expected_daemon: &PublicKey,
 ) -> Result<Option<UnwrappedMessage>, String> {
-    // Only attempt Mostro transports (1059 gift-wrap, 14 nip44-direct). Other
-    // kinds — including kind 14 events from NIP-17 peer chat, which must be
-    // handled by the dedicated chat path — are "not for us" here.
-    if event.kind != NostrKind::GiftWrap && event.kind != NostrKind::PrivateDirectMessage {
+    // Protocol v2 (`mostro-core 0.18+`) speaks NIP-44 direct (`kind: 14`)
+    // exclusively; ignore legacy NIP-59 GiftWraps (`kind: 1059`) and all other
+    // event kinds so unrelated events never hit Mostro unwrap.
+    if event.kind != NostrKind::PrivateDirectMessage {
         return Ok(None);
     }
     let unwrapped = mostro_core::transport::unwrap_incoming(event, receiver_keys)

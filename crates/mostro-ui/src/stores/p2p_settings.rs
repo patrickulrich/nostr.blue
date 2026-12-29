@@ -37,6 +37,16 @@ const SETTINGS_VERSION: u32 = 1;
 /// Default trade-history expiration in days (0 = never expire).
 const DEFAULT_TRADE_HISTORY_DAYS: u32 = 30;
 
+/// Default public Blossom servers that accept opaque `application/octet-stream`
+/// encrypted blobs signed by ephemeral per-trade keys (`M21`).
+pub const DEFAULT_MOSTRO_BLOSSOM_SERVERS: &[&str] = &[
+    "https://cdn.hzrd149.com",
+    "https://nostr.download",
+    "https://blossom-01.uid.ovh",
+    "https://files.sovbit.host",
+    "https://blssm.us",
+];
+
 /// User-configurable Mostro P2P preferences.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct MostroSettings {
@@ -92,6 +102,16 @@ pub struct MostroSettings {
     /// Optional default Scruple Bech32m receive address (`xsl1p...` / `xsl1z...`, stored encrypted).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scruple_default_address: Option<String>,
+    /// Custom Blossom servers for encrypted Mostro trade/dispute attachments
+    /// (`application/octet-stream`). When empty, [`DEFAULT_MOSTRO_BLOSSOM_SERVERS`]
+    /// are used instead of the user's social media servers (`M21`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blossom_servers: Vec<String>,
+    /// Opt-in fallback to the user's social Blossom servers if all dedicated
+    /// Mostro opaque-blob servers fail (default: `false` to preserve privacy
+    /// separation between social identity and P2P trade keys).
+    #[serde(default)]
+    pub blossom_fallback_social: bool,
 }
 
 fn default_scruple_required_confs() -> u32 {
@@ -128,6 +148,8 @@ impl Default for MostroSettings {
             scruple_explorer_url: None,
             scruple_required_confs: default_scruple_required_confs(),
             scruple_default_address: None,
+            blossom_servers: Vec::new(),
+            blossom_fallback_social: false,
         }
     }
 }
@@ -141,6 +163,7 @@ impl MostroSettings {
         copy.default_ln_address = None;
         copy.push_server_url = None;
         copy.scruple_default_address = None;
+        copy.blossom_servers.clear();
         copy
     }
 }
@@ -181,13 +204,15 @@ pub fn init_from_cache() {
     {
         let had_sensitive = parsed.default_ln_address.is_some()
             || parsed.push_server_url.is_some()
-            || parsed.scruple_default_address.is_some();
+            || parsed.scruple_default_address.is_some()
+            || !parsed.blossom_servers.is_empty();
         *MOSTRO_SETTINGS.write() = parsed.clone();
         *MOSTRO_SETTINGS_STATE.write() = Nip78LoadState::LoadedDefaults;
         if had_sensitive {
-            // Migrate sensitive addresses into encrypted per-account cache
-            // and scrub them from the plaintext legacy key once keys exist.
-            write_cache(&parsed);
+            // Migrate sensitive addresses into encrypted per-account cache and
+            // scrub them from the plaintext legacy key ONLY if encrypted write
+            // actually succeeds (keys must already be unlocked).
+            let _ = write_cache(&parsed, false);
         }
         return;
     }
@@ -196,7 +221,7 @@ pub fn init_from_cache() {
 
 /// Apply settings decoded from `MostroPrefsBlob` into memory and caches.
 pub fn apply_from_blob(settings: MostroSettings) {
-    write_cache(&settings);
+    let _ = write_cache(&settings, false);
     *MOSTRO_SETTINGS.write() = settings;
     *MOSTRO_SETTINGS_STATE.write() = Nip78LoadState::Loaded;
 }
@@ -280,7 +305,7 @@ pub async fn load_legacy_settings() -> Result<(), String> {
             let parsed = maybe_event.as_ref().and_then(|e| evaluate_settings_event(e, &pubkey));
             if let Some(settings) = parsed {
                 *MOSTRO_SETTINGS.write() = settings.clone();
-                write_cache(&settings);
+                let _ = write_cache(&settings, false);
                 *MOSTRO_SETTINGS_STATE.write() = Nip78LoadState::Loaded;
             } else {
                 // No settings event found. Distinguish "user relays not
@@ -332,8 +357,8 @@ pub async fn publish() -> Result<(), String> {
     if !auth_store::is_authenticated() {
         return Err("Not authenticated".to_string());
     }
-    let settings = MOSTRO_SETTINGS.read().clone();
-    write_cache(&settings);
+    let settings = MOSTRO_SETTINGS.peek().clone();
+    let _ = write_cache(&settings, true);
     if crate::stores::mostro::try_get().is_none() {
         // No Mostro identity yet, so nothing can encrypt the blob. The
         // settings are kept locally and reach the blob with the next save
@@ -346,19 +371,58 @@ pub async fn publish() -> Result<(), String> {
     }
 }
 
-
-fn write_cache(settings: &MostroSettings) {
-    // Store full settings (including default LN address, push server URL, and
-    // Scruple receive address) only in the NIP-44 encrypted per-account cache.
+/// Persist settings to the NIP-44 encrypted per-account cache when Mostro keys
+/// are ready, scrubbing sensitive fields from the plaintext boot cache ONLY once
+/// encrypted storage has succeeded. Returns `true` when encrypted persistence
+/// succeeded.
+fn write_cache(settings: &MostroSettings, allow_pre_key_plaintext: bool) -> bool {
+    let mut encrypted_saved = false;
     if let Some(enc_key) = encrypted_cache_key_for(None)
         && let Ok(ct) = crate::stores::private_app_data::encrypt_json_to_self(settings)
+        && storage::set(&enc_key, &ct).is_ok()
     {
-        let _ = storage::set(&enc_key, &ct);
+        encrypted_saved = true;
     }
-    // Keep only non-sensitive UI preferences in the plaintext boot cache.
-    let sanitized = settings.sanitized_for_plaintext_cache();
-    if let Ok(json) = serde_json::to_string(&sanitized) {
-        let _ = storage::set(P2P_SETTINGS_STORAGE_KEY, &json);
+
+    if encrypted_saved {
+        // Encrypted cache holds the full payload — keep only non-sensitive UI
+        // preferences in the plaintext boot cache.
+        let sanitized = settings.sanitized_for_plaintext_cache();
+        if let Ok(json) = serde_json::to_string(&sanitized) {
+            let _ = storage::set(P2P_SETTINGS_STORAGE_KEY, &json);
+        }
+        return true;
+    }
+
+    let has_sensitive = settings.default_ln_address.is_some()
+        || settings.push_server_url.is_some()
+        || settings.scruple_default_address.is_some()
+        || !settings.blossom_servers.is_empty();
+
+    if !has_sensitive {
+        let sanitized = settings.sanitized_for_plaintext_cache();
+        if let Ok(json) = serde_json::to_string(&sanitized) {
+            let _ = storage::set(P2P_SETTINGS_STORAGE_KEY, &json);
+        }
+    } else if allow_pre_key_plaintext {
+        // Explicit user save before Mostro keys exist (pre-ToS): retain full
+        // settings locally until Mostro keys initialize and migrate them into
+        // the encrypted cache.
+        if let Ok(json) = serde_json::to_string(settings) {
+            let _ = storage::set(P2P_SETTINGS_STORAGE_KEY, &json);
+        }
+    }
+    // Otherwise (`!encrypted_saved && has_sensitive && !allow_pre_key_plaintext`):
+    // leave any existing legacy plaintext key intact so a pre-unlock boot read
+    // never destroys sensitive fields.
+    false
+}
+
+/// Reset in-memory Mostro settings signals without touching disk (safe on Vault lock & reset).
+pub fn clear_memory() {
+    if dioxus::core::Runtime::try_current().is_some() {
+        *MOSTRO_SETTINGS.write() = MostroSettings::default();
+        *MOSTRO_SETTINGS_STATE.write() = Nip78LoadState::default();
     }
 }
 
@@ -531,6 +595,8 @@ mod tests {
             scruple_explorer_url: Some("https://explorer.scruple.money".to_string()),
             scruple_required_confs: 6,
             scruple_default_address: None,
+            blossom_servers: vec!["https://cdn.hzrd149.com".to_string()],
+            blossom_fallback_social: true,
         };
         let json = serde_json::to_string(&s).unwrap();
         let parsed: MostroSettings = serde_json::from_str(&json).unwrap();

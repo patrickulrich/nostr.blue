@@ -31,6 +31,8 @@ pub struct Nip11RowInfo {
     pub max_subscriptions: Option<u32>,
     /// `limitation.max_message_length`
     pub max_message_length: Option<u32>,
+    /// `limitation.max_content_length`
+    pub max_content_length: Option<u32>,
     /// `limitation.max_limit`
     pub max_limit: Option<u32>,
     /// `limitation.min_pow_difficulty`
@@ -70,6 +72,7 @@ impl Nip11RowInfo {
             max_message_length: lim
                 .and_then(|l| l.max_message_length)
                 .and_then(|v| u32::try_from(v).ok()),
+            max_content_length: None,
             max_limit: lim.and_then(|l| l.max_limit).and_then(|v| u32::try_from(v).ok()),
             min_pow_difficulty: lim
                 .and_then(|l| l.min_pow_difficulty)
@@ -118,6 +121,52 @@ pub fn max_message_length_for(relay_url: &nostr::types::url::RelayUrl) -> Option
         .docs
         .get(&normalized)
         .and_then(|info| info.max_message_length)
+}
+
+/// Cached NIP-11 `limitation.max_content_length` for `relay_url`, if known.
+pub fn max_content_length_for(relay_url: &nostr::types::url::RelayUrl) -> Option<u32> {
+    let normalized = normalize_known_relay_url(relay_url.as_str());
+    NIP11_INFO
+        .peek()
+        .docs
+        .get(&normalized)
+        .and_then(|info| info.max_content_length)
+}
+
+/// Effective minimum NIP-13 PoW difficulty for `relay_url`, taking the higher
+/// of cached NIP-11 `limitation.min_pow_difficulty` and any runtime-learned
+/// `pow:` refusal difficulty from [`crate::stores::relay::refusal::learned_min_pow_difficulty`].
+pub fn min_pow_difficulty_for(relay_url: &nostr::types::url::RelayUrl) -> Option<u8> {
+    let normalized = normalize_known_relay_url(relay_url.as_str());
+    let nip11_pow = NIP11_INFO
+        .peek()
+        .docs
+        .get(&normalized)
+        .and_then(|info| info.min_pow_difficulty)
+        .filter(|&bits| bits > 0);
+    let learned_pow = crate::stores::relay::refusal::learned_min_pow_difficulty(relay_url);
+    match (nip11_pow, learned_pow) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+/// Whether `relay_url` explicitly advertises NIP-77 negentropy sync in its
+/// cached NIP-11 document AND is not currently in the NIP-77 negative cache.
+/// Uses `.peek()` so async sync loops never subscribe to signal re-renders.
+pub fn supports_nip77(relay_url: &nostr::types::url::RelayUrl) -> bool {
+    if is_nip77_unsupported(relay_url.as_str()) {
+        return false;
+    }
+    let normalized = normalize_known_relay_url(relay_url.as_str());
+    NIP11_INFO
+        .peek()
+        .docs
+        .get(&normalized)
+        .and_then(|info| info.supported_nips.as_ref())
+        .is_some_and(|nips| nips.contains(&77))
 }
 
 /// Cached NIP-11 `limitation.max_subscriptions` for `relay_url`, if known.
@@ -255,16 +304,27 @@ fn parse_nip29_subgroups(body: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Parse `limitation.max_content_length` from raw NIP-11 JSON.
+fn parse_max_content_length(body: &str) -> Option<u32> {
+    let val = serde_json::from_str::<serde_json::Value>(body).ok()?;
+    val.get("limitation")
+        .and_then(|l| l.get("max_content_length"))
+        .and_then(|v| v.as_u64())
+        .and_then(|v| u32::try_from(v).ok())
+}
+
 /// Parse a NIP-11 document body into [`Nip11RowInfo`] with tolerant JSON
 /// fallback so a single malformed field (e.g. a non-URL `icon` or stringified
 /// `supported_nips`) does not discard the rest of the relay metadata.
 fn parse_row_info(body: &str) -> Result<Nip11RowInfo, String> {
     let nip50_extensions = parse_nip50_extensions(body);
     let nip29_subgroups = parse_nip29_subgroups(body);
+    let max_content_length = parse_max_content_length(body);
     if let Ok(doc) = RelayInformationDocument::from_json(body) {
         let mut info = Nip11RowInfo::from_document(&doc);
         info.nip50_extensions = nip50_extensions;
         info.nip29_subgroups = nip29_subgroups;
+        info.max_content_length = max_content_length;
         return Ok(info);
     }
     let value: serde_json::Value =
@@ -341,6 +401,7 @@ fn parse_row_info(body: &str) -> Result<Nip11RowInfo, String> {
         restricted_writes,
         max_subscriptions,
         max_message_length,
+        max_content_length,
         max_limit,
         min_pow_difficulty,
         supported_nips,

@@ -17,8 +17,9 @@ use cgka_traits::message::MessageRecord;
 use cgka_traits::peeler::LocalWelcomeWrapKey;
 use cgka_traits::ratchet_tree_reference::{
     OutboundRatchetTreeBlob, OutboundRatchetTreeBlobMetadata, OutboundRatchetTreeBlobState,
-    RatchetTreeInviteCustodyRecord, RatchetTreeLocator,
+    RatchetTreeInviteCustodyRecord, RatchetTreeLocator, RatchetTreeReference,
 };
+use nostrblue_protocol::marmot_types::MarmotPendingWelcomeInfo;
 use cgka_traits::storage::{
     AccountDeviceHistoryKey, AccountDeviceSignerBinding, ChangeNotDelivered, CommittedMembers,
     CommittedRoster, DeferredPeelGeneration, DeviceGroupWelcomeExpectation, DisbandCandidate,
@@ -413,6 +414,33 @@ pub struct StoredGroupCheckpoint {
     pub openmls_group_values: BTreeMap<Vec<u8>, Vec<u8>>,
 }
 
+/// Persisted `0xF2E1` external ratchet-tree Welcome awaiting explicit user
+/// acceptance and Blossom blob download. Stored inside `AccountPartition` so
+/// pending invitations survive page reloads and worker restarts without
+/// auto-fetching untrusted URLs.
+#[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+pub struct StoredPendingRatchetTreeWelcome {
+    pub welcome_id_hex: String,
+    pub gift_wrap_json: String,
+    pub seal_json: String,
+    pub rumor_json: String,
+    pub tree_key: [u8; 32],
+    #[zeroize(skip)]
+    pub reference: RatchetTreeReference,
+    #[zeroize(skip)]
+    pub info: MarmotPendingWelcomeInfo,
+}
+
+/// Validated single-use private KeyPackage handed off by a linked sibling over
+/// inner `kind 460` inside the trusted `0x800e` device group.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredSiblingKeyPackage {
+    pub ciphersuite: u16,
+    pub kp_ref_hex: String,
+    pub key_package_bytes: Vec<u8>,
+    pub not_after: u64,
+}
+
 /// Account-wide partition serialized atomically when account-scoped records change.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct AccountPartition {
@@ -437,6 +465,8 @@ pub struct AccountPartition {
     pub device_group_welcome_expectations: BTreeMap<Vec<u8>, DeviceGroupWelcomeExpectation>,
     #[serde(default)]
     pub welcomes: BTreeMap<Vec<u8>, PendingWelcome>,
+    #[serde(default)]
+    pub pending_ratchet_tree_welcomes: BTreeMap<String, StoredPendingRatchetTreeWelcome>,
     #[serde(default)]
     pub handled_welcome_ids: Vec<String>,
     #[serde(default)]
@@ -475,6 +505,18 @@ pub struct AccountPartition {
     pub pending_ref_high_water: u64,
     #[serde(default)]
     pub committed_roster_revision_counter: u64,
+    /// Durable per-`(mls_group_id_hex, normalized_relay_url)` high-water `created_at`
+    /// cursors so group sync fetches incremental deltas rather than full history.
+    #[serde(default)]
+    pub group_sync_cursors: BTreeMap<(String, String), u64>,
+    /// MLS group ID (lowercase hex) of this account's trusted `0x800e` device
+    /// group, restored into `Engine::set_device_tag_group` on every reopen.
+    #[serde(default)]
+    pub trusted_device_group_id_hex: Option<String>,
+    /// Validated single-use private sibling KeyPackages received over inner
+    /// `kind 460`, keyed by lowercase sender `DeviceSlotId` hex.
+    #[serde(default)]
+    pub received_sibling_key_packages: BTreeMap<String, Vec<StoredSiblingKeyPackage>>,
 }
 
 impl Default for AccountPartition {
@@ -489,6 +531,7 @@ impl Default for AccountPartition {
             account_device_history_keys: BTreeMap::new(),
             device_group_welcome_expectations: BTreeMap::new(),
             welcomes: BTreeMap::new(),
+            pending_ratchet_tree_welcomes: BTreeMap::new(),
             handled_welcome_ids: Vec::new(),
             features: BTreeMap::new(),
             disband_tombstones: BTreeMap::new(),
@@ -508,6 +551,31 @@ impl Default for AccountPartition {
             ratchet_tree_invite_custody: BTreeMap::new(),
             pending_ref_high_water: 0,
             committed_roster_revision_counter: 0,
+            group_sync_cursors: BTreeMap::new(),
+            trusted_device_group_id_hex: None,
+            received_sibling_key_packages: BTreeMap::new(),
+        }
+    }
+}
+
+/// Rarely-mutated per-group anchor partition serialized independently of hot
+/// chat traffic so sending/receiving application messages does not re-encode
+/// retained MLS snapshots and checkpoints.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct GroupAnchorsPartition {
+    pub format_version: u16,
+    #[serde(default)]
+    pub snapshots: BTreeMap<String, StoredGroupSnapshot>,
+    #[serde(default)]
+    pub checkpoints: BTreeMap<String, StoredGroupCheckpoint>,
+}
+
+impl Default for GroupAnchorsPartition {
+    fn default() -> Self {
+        Self {
+            format_version: PARTITION_FORMAT_VERSION,
+            snapshots: BTreeMap::new(),
+            checkpoints: BTreeMap::new(),
         }
     }
 }
@@ -539,9 +607,12 @@ pub struct GroupPartition {
     pub pending_application_authority: BTreeMap<Vec<u8>, PendingAppMessageAuthority>,
     #[serde(default)]
     pub processed_transport_ids: BTreeSet<Vec<u8>>,
-    #[serde(default)]
+    /// Legacy inline snapshots/checkpoints kept readable for backward
+    /// compatibility; newly persisted partitions store these in
+    /// [`GroupAnchorsPartition`] so hot writes keep these maps empty.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub snapshots: BTreeMap<String, StoredGroupSnapshot>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub checkpoints: BTreeMap<String, StoredGroupCheckpoint>,
     #[serde(default)]
     pub queued_outbound_intents: Vec<QueuedOutboundIntent>,

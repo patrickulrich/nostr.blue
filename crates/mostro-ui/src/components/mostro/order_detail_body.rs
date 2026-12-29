@@ -71,6 +71,15 @@ pub fn OrderDetailBody(order: P2POrder) -> Element {
     let mut report_open = use_signal(|| false);
     let ore_stats = use_signal(|| Option::<crate::services::brainstorm::PubkeyStatsResponse>::None);
 
+    crate::components::mostro::use_mostro_back_dismiss(
+        *trust_sheet_open.read(),
+        EventHandler::new(move |_| trust_sheet_open.set(false)),
+    );
+    crate::components::mostro::use_mostro_back_dismiss(
+        *report_open.read(),
+        EventHandler::new(move |_| report_open.set(false)),
+    );
+
     // Queue kind-0 profile hydration for the daemon / publisher pubkey.
     {
         let publisher_pk = order.pubkey.clone();
@@ -116,8 +125,26 @@ pub fn OrderDetailBody(order: P2POrder) -> Element {
     let sats_display = if order.amount_sats > 0 {
         format_sats_with_unit(order.amount_sats)
     } else if let Some(price) = btc_price::get_btc_price(&order.currency) {
-        let sats = order.calc_sats_at_rate(price);
-        format!("~{}", format_sats_with_unit(sats))
+        match order.fiat_amount {
+            crate::utils::nip69::FiatAmount::Range { min, max } => {
+                let prem = order.premium.unwrap_or(0.0);
+                match (
+                    nostrblue_mostro::sats_from_fiat_with_premium(min, price, prem),
+                    nostrblue_mostro::sats_from_fiat_with_premium(max, price, prem),
+                ) {
+                    (Some(min_s), Some(max_s)) => format!(
+                        "~{} – {}",
+                        format_sats_with_unit(min_s),
+                        format_sats_with_unit(max_s)
+                    ),
+                    _ => format!("~{}", format_sats_with_unit(order.calc_sats_at_rate(price))),
+                }
+            }
+            crate::utils::nip69::FiatAmount::Fixed(_) => {
+                let sats = order.calc_sats_at_rate(price);
+                format!("~{}", format_sats_with_unit(sats))
+            }
+        }
     } else {
         "Market rate".to_string()
     };
@@ -269,7 +296,7 @@ pub fn OrderDetailBody(order: P2POrder) -> Element {
                     if let Some(exp) = order.expires_at {
                         div { class: "space-y-1",
                             p { class: "text-muted-foreground", "Expiration" }
-                            OrderExpiryCountdown { expires_at: exp }
+                            OrderExpiryCountdown { key: "{exp}", expires_at: exp }
                         }
                     }
                     if let Some(ref rating) = order.rating {
@@ -455,9 +482,14 @@ pub fn OrderDetailBody(order: P2POrder) -> Element {
                         r#type: "button",
                         class: "inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium border border-border rounded-xl bg-background hover:bg-accent transition cursor-pointer disabled:opacity-50 shrink-0",
                         disabled: *recovering.read() || mostro::is_restore_in_progress(),
-                        onclick: move |_| {
+                        onclick: {
+                            let order_daemon_pk = order.pubkey.clone();
+                            let order_source_tag = order.source.clone();
+                            move |_| {
                             let oid = recover_oid.clone();
                             let nav_inner = nav_for_recover;
+                            let order_daemon_pk = order_daemon_pk.clone();
+                            let order_source_tag = order_source_tag.clone();
                             spawn(async move {
                                 let uuid = match uuid::Uuid::parse_str(&oid) {
                                     Ok(u) => u,
@@ -471,8 +503,72 @@ pub fn OrderDetailBody(order: P2POrder) -> Element {
                                         return;
                                     }
                                 };
+                                // Resolve the order's OWN hosting daemon (`M4`) so recovery works
+                                // even when browsing a non-active daemon's order.
+                                let target_daemon_cfg = {
+                                    use crate::stores::entity_store::EntityStoreExt;
+                                    let parsed_src = order_source_tag
+                                        .as_deref()
+                                        .and_then(mostro::parse_source_tag);
+                                    let hosting_pk = parsed_src
+                                        .as_ref()
+                                        .map(|s| s.mostro_pubkey.to_hex())
+                                        .unwrap_or_else(|| order_daemon_pk.trim().to_ascii_lowercase());
+                                    if !hosting_pk.is_empty() {
+                                        if let Some(active) = mostro::try_get_node_config()
+                                            && active.pubkey.eq_ignore_ascii_case(&hosting_pk)
+                                        {
+                                            Some(active)
+                                        } else if let Some(known) =
+                                            mostro::KNOWN_DAEMONS.resolve().peek_entry(&hosting_pk)
+                                        {
+                                            Some(known)
+                                        } else if let Some(src) = parsed_src
+                                            && !src.relays.is_empty()
+                                        {
+                                            let relays =
+                                                crate::services::mostro_deeplink::filter_valid_deeplink_relays(
+                                                    &src.relays,
+                                                );
+                                            if !relays.is_empty() {
+                                                mostro::MostroNodeConfig::new(
+                                                    hosting_pk.clone(),
+                                                    relays,
+                                                    None,
+                                                )
+                                                .ok()
+                                            } else {
+                                                None
+                                            }
+                                        } else if let Some(comm) =
+                                            mostro::find_by_pubkey(&hosting_pk)
+                                        {
+                                            let relays: Vec<String> = comm
+                                                .relays
+                                                .iter()
+                                                .map(|r| (*r).to_string())
+                                                .collect();
+                                            mostro::MostroNodeConfig::new(
+                                                hosting_pk.clone(),
+                                                relays,
+                                                Some(comm.region.to_string()),
+                                            )
+                                            .ok()
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                };
                                 recovering.set(true);
-                                match mostro::recover_order_by_id(uuid).await {
+                                let res = match target_daemon_cfg {
+                                    Some(ref cfg) => {
+                                        mostro::restore::recover_order_by_id_on(uuid, cfg).await
+                                    }
+                                    None => mostro::recover_order_by_id(uuid).await,
+                                };
+                                match res {
                                     Ok(1) => {
                                         toast.success(
                                             "Order recovered".to_string(),
@@ -499,7 +595,7 @@ pub fn OrderDetailBody(order: P2POrder) -> Element {
                                 }
                                 recovering.set(false);
                             });
-                        },
+                        }},
                         RefreshIcon { class: "w-3.5 h-3.5".to_string() }
                         if *recovering.read() { "Recovering…" } else { "Recover My Order" }
                     }

@@ -131,8 +131,8 @@ fn compute_depth_data(orders: &[P2POrder], currency: &str) -> DepthData {
         return data;
     }
 
-    buy_btc_points.sort_compact_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-    sell_btc_points.sort_compact_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    buy_btc_points.sort_compact_by(|a, b| a.0.total_cmp(&b.0));
+    sell_btc_points.sort_compact_by(|a, b| b.0.total_cmp(&a.0));
 
     let mut min_p = 0.0_f64;
     let mut max_p = 0.0_f64;
@@ -197,17 +197,19 @@ fn sats_to_y(sats: u64, max_sats: u64, height: f64, margins: &ChartMargins) -> f
 
 fn build_area_path(
     data: &[(f64, u64)],
-    min_premium: f64,
-    max_premium: f64,
+    depth_data: &DepthData,
     width: f64,
     height: f64,
     margins: &ChartMargins,
-    max_sats: u64,
+    extend_to_premium: f64,
 ) -> String {
     if data.is_empty() {
         return String::new();
     }
     use std::fmt::Write;
+    let min_premium = depth_data.min_premium;
+    let max_premium = depth_data.max_premium;
+    let max_sats = depth_data.max_cumulative;
     let baseline = height - margins.bottom;
     let first_x = premium_to_x(data[0].0, min_premium, max_premium, width, margins);
     let mut prev_y = sats_to_y(data[0].1, max_sats, height, margins);
@@ -219,8 +221,10 @@ fn build_area_path(
         let _ = write!(path, " L {x} {prev_y} L {x} {y}");
         prev_y = y;
     }
-    let last_x = premium_to_x(data.last().unwrap().0, min_premium, max_premium, width, margins);
-    let _ = write!(path, " L {last_x} {baseline} Z");
+    // Extend the cumulative plateau cleanly to the outer chart edge so single-order
+    // books still render a full horizontal step rather than a 0-width vertical line (`M19`).
+    let edge_x = premium_to_x(extend_to_premium, min_premium, max_premium, width, margins);
+    let _ = write!(path, " L {edge_x} {prev_y} L {edge_x} {baseline} Z");
     path
 }
 
@@ -264,21 +268,19 @@ pub fn P2PDepthChart(
 
     let buy_btc_path = build_area_path(
         &depth_data.taker_buy_btc,
-        depth_data.min_premium,
-        depth_data.max_premium,
+        &depth_data,
         width,
         height,
         &margins,
-        depth_data.max_cumulative,
+        depth_data.max_premium,
     );
     let sell_btc_path = build_area_path(
         &depth_data.taker_sell_btc,
-        depth_data.min_premium,
-        depth_data.max_premium,
+        &depth_data,
         width,
         height,
         &margins,
-        depth_data.max_cumulative,
+        depth_data.min_premium,
     );
 
     let y_ticks: Vec<u64> = (0..=4)

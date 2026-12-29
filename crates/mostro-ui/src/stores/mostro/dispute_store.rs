@@ -96,7 +96,12 @@ pub struct Dispute {
     pub created_at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub published_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_id: Option<String>,
 }
+
+/// Hard upper bound on in-memory dispute records to prevent unbounded growth (`L5`).
+pub const MAX_DISPUTES: usize = 500;
 
 /// Global reactive list of disputes.
 pub static DISPUTES: GlobalSignal<Vec<Dispute>> = Signal::global(Vec::new);
@@ -155,23 +160,59 @@ pub fn parse_dispute_event(event: &Event) -> Option<Dispute> {
         daemon_pubkey: event.pubkey.to_hex(),
         created_at: event.created_at.as_secs() as i64,
         published_at,
+        event_id: Some(event.id.to_hex()),
     })
 }
 
 /// Pure monotonic upsert into a dispute list (testable without Dioxus runtime).
-/// Rejects older revisions (`dispute.created_at < existing.created_at`) AND
-/// refuses to let any non-terminal revision overwrite a finalized terminal status.
+/// - Rejects older revisions (`dispute.created_at < existing.created_at`).
+/// - Applies NIP-01 tie-breaker on equal `created_at` (lexicographically smallest `event_id` wins).
+/// - Refuses terminal → non-terminal and `InProgress → Initiated` regressions.
+/// - Bounds the list to [`MAX_DISPUTES`], evicting oldest terminal disputes first (`L5`).
 pub(crate) fn upsert_in_vec(list: &mut Vec<Dispute>, dispute: Dispute) -> bool {
     if let Some(existing) = list.iter_mut().find(|d| d.dispute_id == dispute.dispute_id) {
         if dispute.created_at < existing.created_at {
             return false;
         }
+        if dispute.created_at == existing.created_at
+            && let (Some(cand_id), Some(exist_id)) =
+                (dispute.event_id.as_deref(), existing.event_id.as_deref())
+            && cand_id >= exist_id
+        {
+            return false;
+        }
         if existing.status.is_terminal() && !dispute.status.is_terminal() {
+            return false;
+        }
+        if existing.status == DisputeStatus::InProgress
+            && dispute.status == DisputeStatus::Initiated
+        {
             return false;
         }
         *existing = dispute;
     } else {
         list.push(dispute);
+        while list.len() > MAX_DISPUTES {
+            // Prefer evicting the oldest terminal dispute first; fall back to oldest overall.
+            let evict_idx = list
+                .iter()
+                .enumerate()
+                .filter(|(_, d)| d.status.is_terminal())
+                .min_by_key(|(_, d)| d.created_at)
+                .map(|(i, _)| i)
+                .or_else(|| {
+                    list.iter()
+                        .enumerate()
+                        .min_by_key(|(_, d)| d.created_at)
+                        .map(|(i, _)| i)
+                });
+            match evict_idx {
+                Some(idx) => {
+                    list.swap_remove(idx);
+                }
+                None => break,
+            }
+        }
     }
     true
 }
@@ -303,6 +344,7 @@ mod tests {
             created_at: 200,
             published_at: Some(100),
             initiator: DisputeInitiator::Unknown,
+            event_id: Some("22".repeat(32)),
         };
         let older = Dispute {
             dispute_id: "disp-1".to_string(),
@@ -311,6 +353,7 @@ mod tests {
             created_at: 100,
             published_at: Some(100),
             initiator: DisputeInitiator::Unknown,
+            event_id: Some("11".repeat(32)),
         };
         let mut list = vec![newer.clone()];
         assert!(
@@ -327,6 +370,7 @@ mod tests {
             created_at: 300,
             published_at: Some(100),
             initiator: DisputeInitiator::Unknown,
+            event_id: Some("00".repeat(32)),
         };
         assert!(
             !upsert_in_vec(&mut list, reopen),
@@ -358,5 +402,88 @@ mod tests {
             .finalize(&daemon)
             .unwrap();
         assert_eq!(parse_dispute_event(&zero_ts).unwrap().published_at, None);
+    }
+
+    #[test]
+    fn upsert_in_vec_enforces_nip01_tiebreak_in_progress_guard_and_cap() {
+        let daemon_hex = "aa".repeat(32);
+        let in_prog = Dispute {
+            dispute_id: "disp-tie".to_string(),
+            status: DisputeStatus::InProgress,
+            daemon_pubkey: daemon_hex.clone(),
+            created_at: 500,
+            published_at: None,
+            initiator: DisputeInitiator::Buyer,
+            event_id: Some("11".repeat(32)),
+        };
+        let mut list = vec![in_prog];
+
+        // InProgress -> Initiated regression must be rejected even with newer timestamp (`L5`).
+        let regress = Dispute {
+            dispute_id: "disp-tie".to_string(),
+            status: DisputeStatus::Initiated,
+            daemon_pubkey: daemon_hex.clone(),
+            created_at: 600,
+            published_at: None,
+            initiator: DisputeInitiator::Buyer,
+            event_id: Some("00".repeat(32)),
+        };
+        assert!(!upsert_in_vec(&mut list, regress));
+        assert_eq!(list[0].status, DisputeStatus::InProgress);
+
+        // Equal created_at with larger event_id loses NIP-01 tie-breaker; smaller wins.
+        let lose_tie = Dispute {
+            dispute_id: "disp-tie".to_string(),
+            status: DisputeStatus::Settled,
+            daemon_pubkey: daemon_hex.clone(),
+            created_at: 500,
+            published_at: None,
+            initiator: DisputeInitiator::Buyer,
+            event_id: Some("22".repeat(32)),
+        };
+        assert!(!upsert_in_vec(&mut list, lose_tie));
+        let win_tie = Dispute {
+            dispute_id: "disp-tie".to_string(),
+            status: DisputeStatus::Settled,
+            daemon_pubkey: daemon_hex.clone(),
+            created_at: 500,
+            published_at: None,
+            initiator: DisputeInitiator::Buyer,
+            event_id: Some("00".repeat(32)),
+        };
+        assert!(upsert_in_vec(&mut list, win_tie));
+        assert_eq!(list[0].status, DisputeStatus::Settled);
+
+        // Exceeding MAX_DISPUTES evicts oldest terminal disputes first, preserving active ones.
+        let mut bounded: Vec<Dispute> = Vec::new();
+        for i in 0..MAX_DISPUTES {
+            upsert_in_vec(
+                &mut bounded,
+                Dispute {
+                    dispute_id: format!("term-{i}"),
+                    status: DisputeStatus::Settled,
+                    daemon_pubkey: daemon_hex.clone(),
+                    created_at: 100 + i as i64,
+                    published_at: None,
+                    initiator: DisputeInitiator::Unknown,
+                    event_id: None,
+                },
+            );
+        }
+        upsert_in_vec(
+            &mut bounded,
+            Dispute {
+                dispute_id: "active-oldest".to_string(),
+                status: DisputeStatus::InProgress,
+                daemon_pubkey: daemon_hex,
+                created_at: 1,
+                published_at: None,
+                initiator: DisputeInitiator::Buyer,
+                event_id: None,
+            },
+        );
+        assert_eq!(bounded.len(), MAX_DISPUTES);
+        assert!(bounded.iter().any(|d| d.dispute_id == "active-oldest"));
+        assert!(!bounded.iter().any(|d| d.dispute_id == "term-0"));
     }
 }

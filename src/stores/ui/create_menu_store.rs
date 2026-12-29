@@ -499,7 +499,10 @@ impl CreateAction {
             #[cfg(not(feature = "code_hosting"))]
             Self::CodeSnippet => None,
             #[cfg(feature = "mostro")]
-            Self::P2pOrder => Some(Route::MostroCreateOrder { relist: None }),
+            Self::P2pOrder => Some(Route::MostroCreateOrder {
+                relist: None,
+                currency: None,
+            }),
             #[cfg(not(feature = "mostro"))]
             Self::P2pOrder => None,
             Self::GameListing => Some(Route::GameSubmit {}),

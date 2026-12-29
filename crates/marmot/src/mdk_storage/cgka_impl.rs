@@ -8,6 +8,7 @@ use super::partitions::{
     StoredSiblingAdd, StoredTransportRoute, StoredWelcomeWrapKey,
 };
 use super::{InnerState, MarmotEngineStorage};
+use cgka_traits::WallClock;
 use cgka_traits::app_event::PendingAppMessageAuthority;
 use cgka_traits::capabilities::{CapabilityRequirement, Feature};
 use cgka_traits::convergence_pass::DurableConvergencePass;
@@ -64,32 +65,25 @@ fn snapshot_fingerprint(
     convergence_policy: &Option<Vec<u8>>,
     validated_tree_marker: &Option<Vec<u8>>,
     openmls_values: &BTreeMap<Vec<u8>, Vec<u8>>,
-    nonce_counter: u64,
-) -> [u8; 32] {
+    messages: &Option<Vec<MessageRecord>>,
+    queued_outbound_intents: &Option<Vec<QueuedOutboundIntent>>,
+    pending_application_events: &Option<Vec<StoredPendingAppEvent>>,
+) -> StorageResult<[u8; 32]> {
+    let encoded = rmp_serde::to_vec_named(&(
+        group,
+        convergence_policy,
+        validated_tree_marker,
+        openmls_values,
+        messages,
+        queued_outbound_intents,
+        pending_application_events,
+    ))
+    .map_err(|e| StorageError::Serialization(format!("snapshot fingerprint encode failed: {e}")))?;
     let mut hasher = Sha256::new();
-    hasher.update(b"nostrblue-mdk-snapshot-fp-v1");
-    hasher.update(nonce_counter.to_be_bytes());
-    if let Ok(g) = serde_json::to_vec(group) {
-        hasher.update((g.len() as u64).to_be_bytes());
-        hasher.update(&g);
-    }
-    if let Some(p) = convergence_policy {
-        hasher.update(b"P");
-        hasher.update((p.len() as u64).to_be_bytes());
-        hasher.update(p);
-    }
-    if let Some(m) = validated_tree_marker {
-        hasher.update(b"M");
-        hasher.update((m.len() as u64).to_be_bytes());
-        hasher.update(m);
-    }
-    for (k, v) in openmls_values {
-        hasher.update((k.len() as u64).to_be_bytes());
-        hasher.update(k);
-        hasher.update((v.len() as u64).to_be_bytes());
-        hasher.update(v);
-    }
-    hasher.finalize().into()
+    hasher.update(b"nostrblue-mdk-snapshot-fp-v2");
+    hasher.update((encoded.len() as u64).to_be_bytes());
+    hasher.update(&encoded);
+    Ok(hasher.finalize().into())
 }
 
 fn write_committed_roster_inner(
@@ -175,8 +169,10 @@ fn delete_group_inner(state: &mut InnerState, id: &GroupId) -> StorageResult<boo
     let gid = id.as_slice();
     state.save_account_for_tx();
     state.save_group_for_tx(gid);
+    state.save_group_anchors_for_tx(gid);
 
-    condemn_group_blobs_inner(state, id, "group_wiped", 0);
+    let now_secs = cgka_engine::engine::SystemWallClock.now().0;
+    condemn_group_blobs_inner(state, id, "group_wiped", now_secs);
 
     let before_routes = state.account.transport_routes.len();
     state
@@ -191,7 +187,9 @@ fn delete_group_inner(state: &mut InnerState, id: &GroupId) -> StorageResult<boo
         .groups
         .remove(gid)
         .is_some_and(|partition| partition.group.is_some());
+    state.group_anchors.remove(gid);
     state.mark_group_deleted(gid);
+    state.mark_group_anchors_deleted(gid);
     state.bump_mls_group_write(gid, true);
     Ok(existed)
 }
@@ -939,9 +937,9 @@ impl MessageStorage for MarmotEngineStorage {
     fn list_group_snapshots(&self, group_id: &GroupId) -> StorageResult<Vec<String>> {
         let state = self.lock()?;
         Ok(state
-            .groups
+            .group_anchors
             .get(group_id.as_slice())
-            .map(|p| p.snapshots.keys().cloned().collect())
+            .map(|a| a.snapshots.keys().cloned().collect())
             .unwrap_or_default())
     }
 
@@ -952,9 +950,9 @@ impl MessageStorage for MarmotEngineStorage {
     ) -> StorageResult<Option<[u8; 32]>> {
         let state = self.lock()?;
         Ok(state
-            .groups
+            .group_anchors
             .get(group_id.as_slice())
-            .and_then(|p| p.snapshots.get(name))
+            .and_then(|a| a.snapshots.get(name))
             .map(|snap| snap.fingerprint))
     }
 
@@ -974,18 +972,19 @@ impl MessageStorage for MarmotEngineStorage {
         let mut state = self.lock()?;
         state.ensure_writable()?;
         let gid = group_id.as_slice();
-        if state
-            .groups
+        if !state
+            .group_anchors
             .get(gid)
-            .is_some_and(|p| p.snapshots.contains_key(name))
+            .is_some_and(|a| a.snapshots.contains_key(name))
         {
-            state.save_group_for_tx(gid);
-            if let Some(partition) = state.groups.get_mut(gid) {
-                partition.snapshots.remove(name);
-            }
-            state.mark_group_dirty(gid);
-            state.bump_past_peel_gen();
+            return Err(StorageError::SnapshotMissing(name.to_owned()));
         }
+        state.save_group_anchors_for_tx(gid);
+        if let Some(anchors) = state.group_anchors.get_mut(gid) {
+            anchors.snapshots.remove(name);
+        }
+        state.mark_group_anchors_dirty(gid);
+        state.bump_past_peel_gen();
         Ok(())
     }
 
@@ -1009,19 +1008,24 @@ impl MessageStorage for MarmotEngineStorage {
             validated_tree_marker: partition.validated_tree_marker.clone(),
             openmls_group_values: partition.openmls_group_values.clone(),
         };
-        if let Some(existing) = partition.checkpoints.get(&checkpoint.id) {
+        if let Some(existing) = state
+            .group_anchors
+            .get(gid)
+            .and_then(|a| a.checkpoints.get(&checkpoint.id))
+        {
             if existing == &candidate {
                 return Ok(());
             }
             return Err(StorageError::AlreadyExists);
         }
-        state.save_group_for_tx(gid);
-        if let Some(partition) = state.groups.get_mut(gid) {
-            partition
-                .checkpoints
-                .insert(checkpoint.id.clone(), candidate);
-        }
-        state.mark_group_dirty(gid);
+        state.save_group_anchors_for_tx(gid);
+        state
+            .group_anchors
+            .entry(gid.to_vec())
+            .or_default()
+            .checkpoints
+            .insert(checkpoint.id.clone(), candidate);
+        state.mark_group_anchors_dirty(gid);
         state.bump_past_peel_gen();
         Ok(())
     }
@@ -1035,9 +1039,9 @@ impl MessageStorage for MarmotEngineStorage {
         state.ensure_writable()?;
         let gid = group_id.as_slice();
         let checkpoint = state
-            .groups
+            .group_anchors
             .get(gid)
-            .and_then(|p| p.checkpoints.get(checkpoint_id))
+            .and_then(|a| a.checkpoints.get(checkpoint_id))
             .cloned()
             .ok_or_else(|| StorageError::SnapshotMissing(checkpoint_id.to_owned()))?;
         state.save_group_for_tx(gid);
@@ -1056,9 +1060,9 @@ impl MessageStorage for MarmotEngineStorage {
     ) -> StorageResult<Vec<GroupStateCheckpointRef>> {
         let state = self.lock()?;
         Ok(state
-            .groups
+            .group_anchors
             .get(group_id.as_slice())
-            .map(|p| p.checkpoints.values().map(|c| c.meta.clone()).collect())
+            .map(|a| a.checkpoints.values().map(|c| c.meta.clone()).collect())
             .unwrap_or_default())
     }
 
@@ -1071,15 +1075,15 @@ impl MessageStorage for MarmotEngineStorage {
         state.ensure_writable()?;
         let gid = group_id.as_slice();
         if state
-            .groups
+            .group_anchors
             .get(gid)
-            .is_some_and(|p| p.checkpoints.contains_key(checkpoint_id))
+            .is_some_and(|a| a.checkpoints.contains_key(checkpoint_id))
         {
-            state.save_group_for_tx(gid);
-            if let Some(partition) = state.groups.get_mut(gid) {
-                partition.checkpoints.remove(checkpoint_id);
+            state.save_group_anchors_for_tx(gid);
+            if let Some(anchors) = state.group_anchors.get_mut(gid) {
+                anchors.checkpoints.remove(checkpoint_id);
             }
-            state.mark_group_dirty(gid);
+            state.mark_group_anchors_dirty(gid);
             state.bump_past_peel_gen();
         }
         Ok(())
@@ -1096,35 +1100,52 @@ impl MarmotEngineStorage {
         let mut state = self.lock()?;
         state.ensure_writable()?;
         let gid = group_id.as_slice();
-        let nonce = state.next_snapshot_nonce();
         let Some(partition) = state.groups.get(gid) else {
             return Err(StorageError::NotFound);
         };
         let Some(group) = partition.group.clone() else {
             return Err(StorageError::NotFound);
         };
+        let messages = full.then(|| partition.messages.clone());
+        let queued_outbound_intents = full.then(|| partition.queued_outbound_intents.clone());
+        let pending_application_events = full.then(|| partition.pending_application_events.clone());
         let fp = snapshot_fingerprint(
             &group,
             &partition.convergence_policy,
             &partition.validated_tree_marker,
             &partition.openmls_group_values,
-            nonce,
-        );
+            &messages,
+            &queued_outbound_intents,
+            &pending_application_events,
+        )?;
+        // Match `storage-sqlite`: skip rewrite & dirtying when identical bytes
+        // are already stored under `name`.
+        if state
+            .group_anchors
+            .get(gid)
+            .and_then(|a| a.snapshots.get(name))
+            .is_some_and(|existing| existing.fingerprint == fp)
+        {
+            return Ok(());
+        }
         let snap = StoredGroupSnapshot {
             group,
             convergence_policy: partition.convergence_policy.clone(),
             validated_tree_marker: partition.validated_tree_marker.clone(),
             openmls_group_values: partition.openmls_group_values.clone(),
-            messages: full.then(|| partition.messages.clone()),
-            queued_outbound_intents: full.then(|| partition.queued_outbound_intents.clone()),
-            pending_application_events: full.then(|| partition.pending_application_events.clone()),
+            messages,
+            queued_outbound_intents,
+            pending_application_events,
             fingerprint: fp,
         };
-        state.save_group_for_tx(gid);
-        if let Some(partition) = state.groups.get_mut(gid) {
-            partition.snapshots.insert(name.to_owned(), snap);
-        }
-        state.mark_group_dirty(gid);
+        state.save_group_anchors_for_tx(gid);
+        state
+            .group_anchors
+            .entry(gid.to_vec())
+            .or_default()
+            .snapshots
+            .insert(name.to_owned(), snap);
+        state.mark_group_anchors_dirty(gid);
         state.bump_past_peel_gen();
         Ok(())
     }
@@ -1139,9 +1160,9 @@ impl MarmotEngineStorage {
         state.ensure_writable()?;
         let gid = group_id.as_slice();
         let snap = state
-            .groups
+            .group_anchors
             .get(gid)
-            .and_then(|p| p.snapshots.get(name))
+            .and_then(|a| a.snapshots.get(name))
             .cloned()
             .ok_or_else(|| StorageError::SnapshotMissing(name.to_owned()))?;
         state.save_group_for_tx(gid);

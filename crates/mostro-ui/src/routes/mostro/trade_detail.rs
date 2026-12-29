@@ -14,7 +14,7 @@ use crate::components::mostro::trade_status_badge::TradeStatusBadge;
 use crate::components::mostro::trade_timeline::TradeTimeline;
 use crate::components::mostro::use_mostro_back_dismiss;
 use crate::components::{ChatFlavor, ClientInitializing, ConfirmModal, EncryptedChat};
-use crate::hooks::{use_mostro_chat_channel_with_mode, ChatChannelMode};
+use crate::hooks::{use_mostro_chat_channel_with_visibility, ChatChannelMode};
 use crate::routes::mostro::header::MostroHeader;
 use crate::stores::mostro::chat_log::ChatHistory;
 use crate::stores::mostro::chat_read_state;
@@ -297,6 +297,9 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
     });
     let mut mobile_pane = use_signal(|| MobilePane::Trade);
     let mut active_chat_tab = use_signal(|| ChatTab::Peer);
+    let action_guard = crate::hooks::use_stale_guard();
+    let sync_guard = crate::hooks::use_stale_guard();
+    let recover_guard = crate::hooks::use_stale_guard();
     // Hoist toast handle to component render scope — never call `consume_toast()`
     // inside async `spawn(...)` tasks after `.await` (`H8`).
     let toast = consume_toast();
@@ -324,6 +327,11 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
         if guard.as_deref() == Some(mine.as_str()) {
             *guard = None;
         }
+        drop(guard);
+        let mut ch_guard = mostro::ACTIVE_TRADE_CHAT_CHANNEL.write();
+        if ch_guard.as_ref().is_some_and(|(id, _)| id == &mine) {
+            *ch_guard = None;
+        }
     });
 
     // Track placeholder metadata so if `use_mostro_session` migrates the
@@ -331,16 +339,20 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
     // replace the URL instead of flashing "Trade not found".
     let mut placeholder_hint: Signal<Option<PlaceholderHint>> = use_signal(|| None);
 
-    // Reset transient UI state inside an effect (never mutating signals during render)
-    // when navigating between trades.
+    // Reset transient UI state & invalidate in-flight async tasks inside an effect
+    // (never mutating signals during render) when navigating between trades (`H18`).
     {
         let oid = order_id.clone();
         let mut last_order_id = use_signal(|| order_id.clone());
         use_effect(use_reactive!(|oid| {
             if *last_order_id.peek() != oid {
                 last_order_id.set(oid);
+                action_guard.bump();
+                sync_guard.bump();
+                recover_guard.bump();
                 action_busy.set(false);
                 action_error.set(None);
+                syncing_state.set(false);
                 recovering.set(false);
                 rotating_key.set(false);
                 switching_daemon.set(false);
@@ -511,8 +523,24 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
         }
     };
 
-    // Peer chat & solver dispute chat channels (always called unconditionally).
-    let chat = use_mostro_chat_channel_with_mode(
+    let solver_tab_visible =
+        solver_pubkey.is_some() && *active_chat_tab.read() == ChatTab::Solver;
+    let peer_tab_visible = !solver_tab_visible;
+    {
+        let oid_ch = order_id.clone();
+        let ch_name = if solver_tab_visible {
+            chat_read_state::DISPUTE
+        } else {
+            chat_read_state::PEER
+        };
+        use_effect(use_reactive!(|(oid_ch, ch_name)| {
+            *mostro::ACTIVE_TRADE_CHAT_CHANNEL.write() = Some((oid_ch, ch_name));
+        }));
+    }
+
+    // Peer chat & solver dispute chat channels (always called unconditionally;
+    // visibility-gated so viewing Peer chat never marks Solver chat read, `M8`).
+    let chat = use_mostro_chat_channel_with_visibility(
         trade_keys.clone(),
         shared_key.clone(),
         counterparty.clone(),
@@ -521,18 +549,27 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
         ChatHistory::Trade(order_id.clone()),
         true,
         chat_mode,
+        peer_tab_visible,
     );
-    // M3: Migrate any early solver DMs saved under `order-{order_id}` once `dispute_id` arrives,
-    // and fall back to `order-{order_id}` while a solver is assigned before `dispute_id` hydrates.
+    // M3 / M4: Migrate any early solver DMs saved under `order-{order_id}` once
+    // `dispute_id` arrives inside a reactive effect (never in the render body).
+    {
+        let oid_mig = order_id.clone();
+        let did_mig = dispute_id.clone();
+        use_effect(use_reactive!(|(oid_mig, did_mig)| {
+            if let Some(did) = did_mig {
+                mostro::chat_log::migrate_dispute_fallback_key(&oid_mig, &did);
+            }
+        }));
+    }
     let effective_dispute_chat_id = if let Some(ref did) = dispute_id {
-        mostro::chat_log::migrate_dispute_fallback_key(&order_id, did);
         Some(did.clone())
     } else if solver_pubkey.is_some() {
         Some(format!("order-{order_id}"))
     } else {
         None
     };
-    let dispute_chat = use_mostro_chat_channel_with_mode(
+    let dispute_chat = use_mostro_chat_channel_with_visibility(
         trade_keys.clone(),
         admin_shared_key.clone(),
         solver_pubkey.clone(),
@@ -541,6 +578,7 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
         ChatHistory::Dispute(effective_dispute_chat_id),
         false,
         chat_mode,
+        solver_tab_visible,
     );
 
     // Ensure this trade's specific hosting daemon relays are connected on mount/change.
@@ -612,31 +650,17 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
             rating_loading.set(true);
             let relays = relays.clone();
             spawn(async move {
-                let Some(client) = crate::stores::nostr_client::get_client() else {
-                    if !rating_guard.is_stale(stamp) {
-                        rating_loading.set(false);
-                    }
-                    return;
-                };
                 let filter = crate::stores::mostro::ratings::rating_filter(daemon_pk, &cpk);
-                let targets: Vec<_> = relays
-                    .iter()
-                    .filter_map(|u| nostr::types::RelayUrl::parse(u).ok())
-                    .map(|u| (u, vec![filter.clone()]))
-                    .collect();
-                if targets.is_empty() {
-                    if !rating_guard.is_stale(stamp) {
-                        rating_loading.set(false);
-                    }
-                    return;
-                }
-                if let Ok(events) = crate::stores::nostr_client::fetch_with_client(
-                    &client,
-                    crate::stores::nostr_client::FetchTarget::Targeted(targets),
+                if let Ok(events) = mostro::client::fetch_from_daemon_relays(
+                    &relays,
+                    vec![filter],
                     crate::stores::nostr_client::FetchProfile::Std,
                 )
                 .await
                 {
+                    if rating_guard.is_stale(stamp) {
+                        return;
+                    }
                     for event in events.into_iter() {
                         if let Some((pubkey, rating)) =
                             crate::stores::mostro::ratings::parse_rating_event(&event)
@@ -669,22 +693,27 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
             return;
         }
         let oid = mounted_order_id.peek().clone();
+        let stamp = action_guard.bump();
         action_busy.set(true);
         action_error.set(None);
         spawn(async move {
             let mut t = match mostro::find_by_order_id(&oid) {
                 Some(t) => t,
                 None => {
-                    action_error.set(Some("Trade not found".to_string()));
-                    action_busy.set(false);
+                    if !action_guard.is_stale(stamp) {
+                        action_error.set(Some("Trade not found".to_string()));
+                        action_busy.set(false);
+                    }
                     return;
                 }
             };
             let keys = match mostro::try_get() {
                 Some(k) => k,
                 None => {
-                    action_error.set(Some("Mostro keys not ready".to_string()));
-                    action_busy.set(false);
+                    if !action_guard.is_stale(stamp) {
+                        action_error.set(Some("Mostro keys not ready".to_string()));
+                        action_busy.set(false);
+                    }
                     return;
                 }
             };
@@ -692,16 +721,20 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
             let trade_keys = match keys.get_trade_key_for_trade(t.trade_index, t.privacy_mode) {
                 Ok(k) => k,
                 Err(e) => {
-                    action_error.set(Some(format!("Key derivation failed: {e}")));
-                    action_busy.set(false);
+                    if !action_guard.is_stale(stamp) {
+                        action_error.set(Some(format!("Key derivation failed: {e}")));
+                        action_busy.set(false);
+                    }
                     return;
                 }
             };
             let resolved = match mostro::resolve_daemon_for_trade(&t) {
                 Ok(r) => r,
                 Err(e) => {
-                    action_error.set(Some(e));
-                    action_busy.set(false);
+                    if !action_guard.is_stale(stamp) {
+                        action_error.set(Some(e));
+                        action_busy.set(false);
+                    }
                     return;
                 }
             };
@@ -712,16 +745,18 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
                 if t.is_placeholder()
                     && !matches!(action, TradeAction::Cancel | TradeAction::Discard)
                 {
-                    toast.warning(
-                        "Order not yet confirmed".to_string(),
-                        ToastOptions::new()
-                            .description(
-                                "Wait for the daemon's confirmation before performing actions."
-                                    .to_string(),
-                            )
-                            .duration(Duration::from_secs(5)),
-                    );
-                    action_busy.set(false);
+                    if !action_guard.is_stale(stamp) {
+                        toast.warning(
+                            "Order not yet confirmed".to_string(),
+                            ToastOptions::new()
+                                .description(
+                                    "Wait for the daemon's confirmation before performing actions."
+                                        .to_string(),
+                                )
+                                .duration(Duration::from_secs(5)),
+                        );
+                        action_busy.set(false);
+                    }
                     return;
                 }
 
@@ -729,13 +764,16 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
                     && matches!(action, TradeAction::Cancel | TradeAction::Discard)
                 {
                     mostro::remove_trade(&t.order_id);
+                    mostro::creation_ledger::remove_by_order_id(&t.order_id);
                     let _ = mostro::publish_trades().await;
-                    toast.info(
-                        "Trade discarded".to_string(),
-                        ToastOptions::new().duration(Duration::from_secs(3)),
-                    );
-                    let _ = nav.push(crate::route_paths::mostro_my_trades());
-                    action_busy.set(false);
+                    if !action_guard.is_stale(stamp) {
+                        toast.info(
+                            "Trade discarded".to_string(),
+                            ToastOptions::new().duration(Duration::from_secs(3)),
+                        );
+                        let _ = nav.push(crate::route_paths::mostro_my_trades());
+                        action_busy.set(false);
+                    }
                     return;
                 }
 
@@ -746,15 +784,17 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
                             "mostro: order_id is neither placeholder nor UUID: {}",
                             t.order_id
                         );
-                        action_busy.set(false);
+                        if !action_guard.is_stale(stamp) {
+                            action_busy.set(false);
+                        }
                         return;
                     }
                 };
 
-                // Allocate a range child `NextTrade` key ONLY on the specific
-                // maker action that spawns the remainder slice (Buy maker →
-                // FiatSent, Sell maker → Release) — NEVER on Cancel, Dispute,
-                // Rate, or AddInvoice.
+                // Allocate (or REUSE on retry, `H19`) a range child `NextTrade` key
+                // ONLY on the specific maker action that spawns the remainder slice
+                // (Buy maker → FiatSent, Sell maker → Release) — NEVER on Cancel,
+                // Dispute, Rate, or AddInvoice.
                 let triggers_range_child = t.should_send_next_trade()
                     && !t.privacy_mode
                     && ((t.kind.eq_ignore_ascii_case("buy")
@@ -763,37 +803,51 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
                             && matches!(action, TradeAction::Release)));
 
                 let next_trade = if triggers_range_child {
-                    match mostro::keys::allocate_next_protocol_trade_keys() {
-                        Ok((k, Some(nidx))) => {
-                            let pk = k.public_key().to_hex();
-                            t.next_trade_pubkey = Some(pk.clone());
-                            t.next_trade_index = Some(nidx);
-                            Some((pk, nidx))
+                    if let (Some(pk), Some(nidx)) =
+                        (t.next_trade_pubkey.clone(), t.next_trade_index)
+                    {
+                        Some((pk, nidx))
+                    } else if let Some(persisted) =
+                        crate::stores::mostro::trade_store::lookup_pending_next_trade_for_parent(
+                            &t.order_id,
+                        )
+                    {
+                        t.next_trade_pubkey = Some(persisted.child_trade_pubkey.clone());
+                        t.next_trade_index = Some(persisted.child_trade_index);
+                        Some((persisted.child_trade_pubkey, persisted.child_trade_index))
+                    } else {
+                        match mostro::keys::allocate_next_protocol_trade_keys() {
+                            Ok((k, Some(nidx))) => {
+                                let pk = k.public_key().to_hex();
+                                t.next_trade_pubkey = Some(pk.clone());
+                                t.next_trade_index = Some(nidx);
+                                Some((pk, nidx))
+                            }
+                            _ => None,
                         }
-                        _ => None,
                     }
                 } else {
                     None
                 };
 
-                let mut inserted_range_child_id: Option<String> = None;
-                let prev_trade_snapshot = t.clone();
+                // Capture snapshot AFTER binding `next_trade_pubkey`/`next_trade_index`
+                // so a send-failure rollback never discards the allocated child key
+                // or causes retries to burn a fresh trade index (`H19`).
                 if let Some((ref next_pk, next_idx)) = next_trade {
                     mostro::upsert_trade(t.clone());
-                    let placeholder_id =
-                        crate::stores::mostro::trade_store::insert_range_child_placeholder(
-                            &t,
-                            next_pk.clone(),
-                            next_idx,
-                        );
-                    inserted_range_child_id = Some(placeholder_id);
+                    let _ = crate::stores::mostro::trade_store::insert_range_child_placeholder(
+                        &t,
+                        next_pk.clone(),
+                        next_idx,
+                    );
                 }
+                let prev_trade_snapshot = t.clone();
 
                 let now_secs = crate::platform::timestamp::now_secs();
                 let trade_privacy = t.privacy_mode;
                 let message = match &action {
                     TradeAction::AddInvoice(input) => {
-                        let trimmed = input.trim().to_string();
+                        let trimmed = mostro::flow::normalize_payment_request(input);
                         let lower = trimmed.to_ascii_lowercase();
                         // Per `mostro/src/lightning/invoice.rs:293-297`, Mostro accepts
                         // Lightning Addresses (`user@domain`) and Bech32 LNURL (`lnurl1...`)
@@ -805,10 +859,15 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
                                 crate::services::payments::lnurl::check_lud16_reachable(&trimmed)
                                     .await
                         {
-                            action_error.set(Some(format!(
-                                "Lightning Address {trimmed} appears unreachable: {e}. Try a direct invoice instead."
-                            )));
-                            action_busy.set(false);
+                            if !action_guard.is_stale(stamp) {
+                                action_error.set(Some(format!(
+                                    "Lightning Address {trimmed} appears unreachable: {e}. Try a direct invoice instead."
+                                )));
+                                action_busy.set(false);
+                            }
+                            return;
+                        }
+                        if action_guard.is_stale(stamp) {
                             return;
                         }
                         let validation = if t.has_authoritative_buyer_net_sats() {
@@ -837,13 +896,23 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
                             return;
                         }
                         // Record our submitted payout invoice on the trade so `PayoutProofCard`
-                        // can pin the receipt's payment hash (for BOLT-11 invoices).
-                        t.my_payout_invoice = Some(trimmed.clone());
+                        // can pin the receipt's payment hash. During `Settled` / `PaymentFailed`,
+                        // stage it in `pending_payout_invoice` until `Action::InvoiceUpdated`
+                        // confirms the swap (if the daemon rejects with `CantDo(NotAllowedByStatus)`
+                        // while the original payout is still in flight, the original invoice stays intact).
+                        if matches!(
+                            t.status,
+                            mostro::TradeStatus::Settled | mostro::TradeStatus::PaymentFailed
+                        ) {
+                            t.pending_payout_invoice = Some(trimmed.clone());
+                        } else {
+                            t.my_payout_invoice = Some(trimmed.clone());
+                        }
                         mostro::upsert_trade(t.clone());
                         mostro::add_invoice(trade_privacy, order_uuid, idx, trimmed)
                     }
                     TradeAction::AddBondInvoice(input) => {
-                        let trimmed = input.trim().to_string();
+                        let trimmed = mostro::flow::normalize_payment_request(input);
                         let lower = trimmed.to_ascii_lowercase();
                         if lower.contains('@')
                             && lower.contains('.')
@@ -851,19 +920,24 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
                                 crate::services::payments::lnurl::check_lud16_reachable(&trimmed)
                                     .await
                         {
-                            action_error.set(Some(format!(
-                                "Lightning Address {trimmed} appears unreachable: {e}. Try a direct invoice instead."
-                            )));
-                            action_busy.set(false);
+                            if !action_guard.is_stale(stamp) {
+                                action_error.set(Some(format!(
+                                    "Lightning Address {trimmed} appears unreachable: {e}. Try a direct invoice instead."
+                                )));
+                                action_busy.set(false);
+                            }
+                            return;
+                        }
+                        if action_guard.is_stale(stamp) {
                             return;
                         }
                         // Per `mostro/src/lightning/invoice.rs:279-284`, bond payout invoices
                         // have `min_amount_sats = 0` (payouts can be below `min_payment_amount`)
-                        // and must match `bond_payout_amount_sats` (no split fee) or be amountless.
-                        if let Err(e) = mostro::flow::validate_invoice_for_node_full(
+                        // and must match `bond_payout_amount_sats` exactly (no ±1 sat tolerance)
+                        // or be amountless.
+                        if let Err(e) = mostro::flow::validate_invoice_for_node_exact_net(
                             &trimmed,
                             t.bond_payout_amount_sats.and_then(|s| u64::try_from(s).ok()),
-                            None,
                             &node.lnd_networks,
                             node.invoice_expiration_window,
                             Some(0),
@@ -942,20 +1016,22 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
                 )
                 .await
                 {
-                    // Roll back speculative local mutations on send failure.
+                    // Roll back speculative local mutations on send failure (preserving
+                    // any bound range-child key & placeholder so retries reuse them).
                     mostro::upsert_trade(prev_trade_snapshot);
-                    if let Some(child_id) = inserted_range_child_id {
-                        mostro::remove_trade(&child_id);
-                    }
                     if let Some(rid) = sent_req_id {
                         mostro::waiter::prune_waiter(&oid, rid);
                     }
                     let err_msg = if let Some(required_pow) =
                         mostro::client::fetch_daemon_pow(node_pk, &relays).await
                     {
-                        if required_pow > pow {
+                        let effective_req = mostro::node_config::try_get()
+                            .filter(|c| c.pubkey.eq_ignore_ascii_case(&node_pk.to_hex()))
+                            .map(|c| c.effective_pow_for_action(&sent_action))
+                            .unwrap_or(required_pow);
+                        if effective_req > pow {
                             format!(
-                                "Send failed: daemon requires PoW of {required_pow} bits but we sent {pow}. Try again or switch daemons."
+                                "Send failed: daemon requires PoW of {effective_req} bits for this action but we sent {pow}. Try again or switch daemons."
                             )
                         } else {
                             format!("Send failed: {e}")
@@ -963,12 +1039,14 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
                     } else {
                         format!("Send failed: {e}")
                     };
-                    action_error.set(Some(err_msg));
-                    action_busy.set(false);
+                    if !action_guard.is_stale(stamp) {
+                        action_error.set(Some(err_msg));
+                        action_busy.set(false);
+                    }
                     return;
                 }
 
-                // Step 4: Now that send succeeded, start the 15s reply timeout (`H2`).
+                // Step 4: Now that send succeeded, start the 15s reply timeout (`H2`, `H18`).
                 if let Some((rid, rx)) = waiter_rx {
                     let mut busy_signal = action_busy;
                     let mut err_signal = action_error;
@@ -980,17 +1058,23 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
                         let sleep_fut = crate::platform::timer::sleep(Duration::from_secs(15));
                         pin_mut!(rx, sleep_fut);
                         match select(rx, sleep_fut).await {
-                            Either::Left(_) => busy_signal.set(false),
+                            Either::Left(_) => {
+                                if !action_guard.is_stale(stamp) {
+                                    busy_signal.set(false);
+                                }
+                            }
                             Either::Right(_) => {
                                 log::warn!(
                                     "mostro: timed out after 15s waiting for ack on {log_oid} (request_id {rid})"
                                 );
                                 mostro::waiter::prune_waiter(&log_oid, rid);
-                                err_signal.set(Some(
-                                    "No confirmation received from the Mostro daemon within 15s. Tap Sync above to check live trade status before retrying."
-                                        .to_string(),
-                                ));
-                                busy_signal.set(false);
+                                if !action_guard.is_stale(stamp) {
+                                    err_signal.set(Some(
+                                        "No confirmation received from the Mostro daemon within 15s. Tap Sync above to check live trade status before retrying."
+                                            .to_string(),
+                                    ));
+                                    busy_signal.set(false);
+                                }
                             }
                         }
                     });
@@ -1005,6 +1089,10 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
                     updated.my_rating = Some(r);
                     mostro::upsert_trade(updated);
                     let _ = mostro::publish_trades().await;
+                }
+
+                if action_guard.is_stale(stamp) {
+                    return;
                 }
 
                 // Emit neutral "Sent — awaiting daemon confirmation" feedback until the
@@ -1066,6 +1154,7 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
         .unwrap_or(false);
     let oid_for_sync = order_id.clone();
     let trade_for_sync_meta = trade.as_ref().map(|t| (t.privacy_mode, t.is_placeholder()));
+    let sync_daemon_cfg = trade_daemon_cfg.clone();
     let header_status_badge = trade.as_ref().map(|t| t.status);
 
     let right_extra = rsx! {
@@ -1080,9 +1169,11 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
                     if *syncing_state.peek() {
                         return;
                     }
+                    let stamp = sync_guard.bump();
                     syncing_state.set(true);
                     let oid = oid_for_sync.clone();
                     let meta = trade_for_sync_meta;
+                    let cfg_opt = sync_daemon_cfg.clone();
                     spawn(async move {
                         mostro::backfill_active_trades().await;
                         if let Some((privacy, is_placeholder)) = meta
@@ -1090,13 +1181,20 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
                             && !is_placeholder
                             && let Ok(uuid) = uuid::Uuid::parse_str(&oid)
                         {
-                            let _ = mostro::recover_order_by_id(uuid).await;
+                            let _ = match cfg_opt {
+                                Some(ref cfg) => {
+                                    mostro::restore::recover_order_by_id_on(uuid, cfg).await
+                                }
+                                None => mostro::recover_order_by_id(uuid).await,
+                            };
                         }
-                        toast.info(
-                            "Trade state synced".to_string(),
-                            ToastOptions::new().duration(Duration::from_secs(2)),
-                        );
-                        syncing_state.set(false);
+                        if !sync_guard.is_stale(stamp) {
+                            toast.info(
+                                "Trade state synced".to_string(),
+                                ToastOptions::new().duration(Duration::from_secs(2)),
+                            );
+                            syncing_state.set(false);
+                        }
                     });
                 },
                 RefreshIcon {
@@ -1440,11 +1538,11 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
                                     }
                                 }
 
-                                // Order expiration countdown (isolated ticking leaf, keyed by order_id)
+                                // Order expiration countdown (isolated ticking leaf, keyed by order_id + expires_at, `M15`)
                                 if let Some(expires) = t.expires_at {
                                     if !t.status.is_terminal() {
                                         OrderExpirationBanner {
-                                            key: "{t.order_id}",
+                                            key: "{t.order_id}-{expires}",
                                             expires_at: expires,
                                             created_at: t.created_at,
                                         }
@@ -1569,6 +1667,13 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
                                             max_order_notional_sats: t
                                                 .max_fiat
                                                 .filter(|&m| m.is_finite() && m > 0.0)
+                                                .or_else(|| {
+                                                    t.fiat_amount
+                                                        .trim()
+                                                        .parse::<f64>()
+                                                        .ok()
+                                                        .filter(|&v| v.is_finite() && v > 0.0)
+                                                })
                                                 .and_then(|max_f| {
                                                     crate::services::btc_price::fiat_to_sats(
                                                         max_f,
@@ -1706,26 +1811,59 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
                                 },
 
                                 if t.solver_pubkey.is_some() {
-                                    div { class: "flex rounded-xl border border-border overflow-hidden text-xs bg-card",
-                                        button {
-                                            r#type: "button",
-                                            class: if *active_chat_tab.read() == ChatTab::Peer {
-                                                "flex-1 py-2 font-semibold bg-accent text-foreground cursor-pointer"
-                                            } else {
-                                                "flex-1 py-2 text-muted-foreground hover:text-foreground cursor-pointer"
-                                            },
-                                            onclick: move |_| active_chat_tab.set(ChatTab::Peer),
-                                            "Counterparty Chat ({peer_msgs_count})"
-                                        }
-                                        button {
-                                            r#type: "button",
-                                            class: if *active_chat_tab.read() == ChatTab::Solver {
-                                                "flex-1 py-2 font-semibold bg-amber-500/20 text-amber-700 dark:text-amber-300 border-l border-border cursor-pointer"
-                                            } else {
-                                                "flex-1 py-2 text-muted-foreground hover:text-foreground border-l border-border cursor-pointer"
-                                            },
-                                            onclick: move |_| active_chat_tab.set(ChatTab::Solver),
-                                            "Solver Chat ({solver_msgs_count})"
+                                    {
+                                        let peer_unread = chat_read_state::unread_count_for(
+                                            &t.order_id,
+                                            chat_read_state::PEER,
+                                        );
+                                        let fallback_id = format!("order-{}", t.order_id);
+                                        let solver_unread = chat_read_state::unread_count_for(
+                                            &fallback_id,
+                                            chat_read_state::DISPUTE,
+                                        ) + t
+                                            .dispute_id
+                                            .as_deref()
+                                            .filter(|d| *d != fallback_id)
+                                            .map(|d| {
+                                                chat_read_state::unread_count_for(
+                                                    d,
+                                                    chat_read_state::DISPUTE,
+                                                )
+                                            })
+                                            .unwrap_or(0);
+                                        rsx! {
+                                            div { class: "flex rounded-xl border border-border overflow-hidden text-xs bg-card",
+                                                button {
+                                                    r#type: "button",
+                                                    class: if *active_chat_tab.read() == ChatTab::Peer {
+                                                        "flex-1 py-2 font-semibold bg-accent text-foreground cursor-pointer inline-flex items-center justify-center gap-1.5"
+                                                    } else {
+                                                        "flex-1 py-2 text-muted-foreground hover:text-foreground cursor-pointer inline-flex items-center justify-center gap-1.5"
+                                                    },
+                                                    onclick: move |_| active_chat_tab.set(ChatTab::Peer),
+                                                    span { "Counterparty Chat ({peer_msgs_count})" }
+                                                    if peer_unread > 0 {
+                                                        span { class: "px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-primary text-primary-foreground tabular-nums",
+                                                            "{peer_unread}"
+                                                        }
+                                                    }
+                                                }
+                                                button {
+                                                    r#type: "button",
+                                                    class: if *active_chat_tab.read() == ChatTab::Solver {
+                                                        "flex-1 py-2 font-semibold bg-amber-500/20 text-amber-700 dark:text-amber-300 border-l border-border cursor-pointer inline-flex items-center justify-center gap-1.5"
+                                                    } else {
+                                                        "flex-1 py-2 text-muted-foreground hover:text-foreground border-l border-border cursor-pointer inline-flex items-center justify-center gap-1.5"
+                                                    },
+                                                    onclick: move |_| active_chat_tab.set(ChatTab::Solver),
+                                                    span { "Solver Chat ({solver_msgs_count})" }
+                                                    if solver_unread > 0 {
+                                                        span { class: "px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-amber-600 text-white tabular-nums",
+                                                            "{solver_unread}"
+                                                        }
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -1747,6 +1885,8 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
                                                 shared_key_hex: shared_key_hex,
                                                 uploading: *chat.uploading.read(),
                                                 upload_error: chat.upload_error.read().clone(),
+                                                has_pending_attachment: *chat.has_pending_attachment.read(),
+                                                on_retry_attachment: Some(chat.retry_pending_attachment),
                                             }
                                         }
                                     }
@@ -1790,6 +1930,8 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
                                                 shared_key_hex: admin_sk_hex,
                                                 uploading: *dispute_chat.uploading.read(),
                                                 upload_error: dispute_chat.upload_error.read().clone(),
+                                                has_pending_attachment: *dispute_chat.has_pending_attachment.read(),
+                                                on_retry_attachment: Some(dispute_chat.retry_pending_attachment),
                                             }
                                             // Phase 10.5: Consent-gated read-only trade chat sharing with solver
                                             if t.status == TradeStatus::Dispute && shared_key.is_some() && !dispute_locked {
@@ -1859,21 +2001,28 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
                                                 || crate::stores::mostro::is_restore_in_progress(),
                                             onclick: move |_| {
                                                 let oid = oid_recover.clone();
+                                                let stamp = recover_guard.bump();
                                                 spawn(async move {
                                                     let uuid = match uuid::Uuid::parse_str(&oid) {
                                                         Ok(u) => u,
                                                         Err(_) => {
-                                                            toast.error(
-                                                                "Cannot recover".to_string(),
-                                                                ToastOptions::new()
-                                                                    .description("Order id is not a valid UUID.")
-                                                                    .duration(Duration::from_secs(4)),
-                                                            );
+                                                            if !recover_guard.is_stale(stamp) {
+                                                                toast.error(
+                                                                    "Cannot recover".to_string(),
+                                                                    ToastOptions::new()
+                                                                        .description("Order id is not a valid UUID.")
+                                                                        .duration(Duration::from_secs(4)),
+                                                                );
+                                                            }
                                                             return;
                                                         }
                                                     };
                                                     recovering.set(true);
-                                                    match mostro::recover_order_by_id(uuid).await {
+                                                    let res = mostro::recover_order_by_id(uuid).await;
+                                                    if recover_guard.is_stale(stamp) {
+                                                        return;
+                                                    }
+                                                    match res {
                                                         Ok(1) => {
                                                             toast.success(
                                                                 "Order recovered".to_string(),

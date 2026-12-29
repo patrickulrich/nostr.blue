@@ -279,9 +279,12 @@ mod route_def {
     #[route("/mostro/trade/:order_id")]
     MostroTradeDetail { order_id: String },
     #[cfg(feature = "mostro")]
-    #[redirect("/p2p/create", || Route::MostroCreateOrder { relist: None })]
-    #[route("/mostro/create?:relist")]
-    MostroCreateOrder { relist: Option<String> },
+    #[redirect("/p2p/create", || Route::MostroCreateOrder { relist: None, currency: None })]
+    #[route("/mostro/create?:relist&:currency")]
+    MostroCreateOrder {
+        relist: Option<String>,
+        currency: Option<String>,
+    },
     #[cfg(feature = "mostro")]
     #[redirect("/p2p/trades", || Route::MostroMyTrades {})]
     #[route("/mostro/trades")]

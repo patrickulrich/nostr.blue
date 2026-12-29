@@ -7,7 +7,8 @@
 
 use dioxus::prelude::*;
 use nostr::prelude::PublicKey;
-use nostrblue_core::lifecycle::{MarmotPeerKpStatus, marmot_ui_port};
+use nostrblue_core::hooks::use_stale_guard;
+use nostrblue_core::lifecycle::{MarmotPeerKpStatus, PeerKpAvailability, marmot_ui_port};
 use nostrblue_core::route_paths;
 use nostrblue_core::stores::profiles;
 use nostrblue_icons::{CheckCircleIcon, ClockIcon, LockIcon, PlusIcon, ShieldIcon, SpinnerIcon, XIcon};
@@ -50,6 +51,7 @@ pub fn MarmotNew() -> Element {
             .unwrap_or(0)
     });
     let mut submitting = use_signal(|| false);
+    let peer_lookup_guard = use_stale_guard();
 
     let is_group_mode = *mode.read() == "group";
     let can_submit = !*submitting.read()
@@ -89,12 +91,22 @@ pub fn MarmotNew() -> Element {
         peers.set(next);
         peer_input.set(String::new());
 
-        // Fetch peer KeyPackage readiness asynchronously.
+        // In 1:1 direct mode replacing the recipient invalidates any prior
+        // lookup; in group mode capture `.current()` so multiple concurrent
+        // peer lookups finish cleanly unless mode changes.
+        let stamp = if *mode.peek() == "direct" {
+            peer_lookup_guard.bump()
+        } else {
+            peer_lookup_guard.current()
+        };
         spawn(async move {
             let Some(port) = marmot_ui_port() else {
                 return;
             };
             let res = port.fetch_peer_kp_status(hex.clone()).await;
+            if peer_lookup_guard.is_stale(stamp) {
+                return;
+            }
             let mut list = peers.peek().clone();
             if let Some(entry) = list.iter_mut().find(|p| p.pubkey_hex == hex) {
                 entry.kp_status = Some(res);
@@ -172,6 +184,7 @@ pub fn MarmotNew() -> Element {
                     ],
                     value: mode.read().clone(),
                     on_change: move |next: String| {
+                        peer_lookup_guard.bump();
                         mode.set(next.clone());
                         if next == "direct" && peers.peek().len() > 1 {
                             let first = peers.peek().first().cloned().into_iter().collect();
@@ -239,14 +252,35 @@ pub fn MarmotNew() -> Element {
                                                                     SpinnerIcon { class: "w-3 h-3 animate-spin text-muted-foreground".to_string() }
                                                                     span { class: "text-muted-foreground", "Checking KeyPackages…" }
                                                                 },
-                                                                Some(Ok(ref st)) if st.valid_count > 0 => rsx! {
-                                                                    CheckCircleIcon { class: "w-3 h-3 text-emerald-500".to_string() }
+                                                                Some(Ok(ref st)) if st.availability == PeerKpAvailability::Ready => rsx! {
+                                                                    CheckCircleIcon { class: "w-3 h-3 text-emerald-500 shrink-0".to_string() }
                                                                     span { class: "text-emerald-600 dark:text-emerald-400 font-medium",
-                                                                        if st.has_post_quantum {
-                                                                            "PQ 0x0020 ready ({st.valid_count} KP)"
+                                                                        if st.all_devices_pq && st.has_post_quantum {
+                                                                            "PQ 0x0020 ready ({st.device_count} "
+                                                                            if st.device_count == 1 { "device" } else { "devices" }
+                                                                            ")"
+                                                                        } else if st.has_post_quantum && st.device_count > 1 {
+                                                                            "Classical 0x0001 fallback ({st.device_count} devices — mixed PQ support)"
                                                                         } else {
-                                                                            "Classical 0x0001 ready ({st.valid_count} KP)"
+                                                                            "Classical 0x0001 ready ({st.device_count} "
+                                                                            if st.device_count == 1 { "device" } else { "devices" }
+                                                                            ")"
                                                                         }
+                                                                    }
+                                                                },
+                                                                Some(Ok(ref st)) if st.availability == PeerKpAvailability::ObsoleteOnly => rsx! {
+                                                                    span { class: "text-amber-600 dark:text-amber-400",
+                                                                        "Only legacy/obsolete KeyPackages found — peer needs to update client"
+                                                                    }
+                                                                },
+                                                                Some(Ok(ref st)) if st.availability == PeerKpAvailability::Incompatible => rsx! {
+                                                                    span { class: "text-amber-600 dark:text-amber-400",
+                                                                        "Incompatible KeyPackage ciphersuite or capabilities"
+                                                                    }
+                                                                },
+                                                                Some(Ok(ref st)) if st.availability == PeerKpAvailability::LookupIncomplete => rsx! {
+                                                                    span { class: "text-amber-600 dark:text-amber-400",
+                                                                        "Peer relay lookup incomplete — check connectivity and retry"
                                                                     }
                                                                 },
                                                                 Some(Ok(_)) => rsx! {

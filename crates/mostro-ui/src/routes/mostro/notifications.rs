@@ -138,13 +138,16 @@ pub fn MostroNotifications() -> Element {
     let on_row_click = use_callback(move |id: String| {
         notification_store::mark_read(&id);
         if let Some(record) = notification_for_id(&id) {
-            let is_solver_notif =
-                record.action_str == "serbero-handoff" || record.action_str.starts_with("admin-");
+            // `admin-took-dispute`, `admin-settled`, and `admin-canceled` are
+            // delivered to regular traders as well as solvers (`H16`). Route to
+            // the Solver workbench ONLY for solver-only Serbero handoffs or
+            // when the user does not own a local trade for `order_id`.
+            let is_solver_only_notif = record.action_str == "serbero-handoff";
             let has_local_trade = record
                 .order_id
                 .as_deref()
                 .is_some_and(|oid| crate::stores::mostro::find_by_order_id(oid).is_some());
-            if (is_solver_notif || !has_local_trade)
+            if (is_solver_only_notif || !has_local_trade)
                 && let Some(dispute_id) = record.dispute_id
             {
                 let _ = nav.push(crate::route_paths::mostro_admin_dispute_detail(&(dispute_id)));

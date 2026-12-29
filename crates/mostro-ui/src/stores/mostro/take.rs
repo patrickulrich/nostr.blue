@@ -14,7 +14,7 @@ use std::sync::{Mutex, OnceLock};
 use uuid::Uuid;
 
 use super::client::{
-    active_trade_filter, apply_mostro_action_from, ensure_node_relays_connected,
+    apply_mostro_action_from, ensure_node_relays_connected,
     resolve_effective_pow_for_action, send_mostro_message, unwrap_mostro_response_from,
 };
 use super::discovery::validate_daemon_relays;
@@ -189,7 +189,7 @@ where
     // Refuse to silently switch active daemons when an order's `source` tag
     // targets a different Mostro daemon; callers must obtain explicit user
     // confirmation via `check_source_tag_daemon_switch` first.
-    let node = match auto_config_from_source(&node, &req.order).await {
+    let mut node = match auto_config_from_source(&node, &req.order).await {
         Some((cfg, false)) => cfg,
         Some((_cfg, true)) => {
             return Err(
@@ -270,9 +270,8 @@ where
     } else {
         req.buyer_invoice
             .as_deref()
-            .map(str::trim)
+            .map(flow::normalize_payment_request)
             .filter(|s| !s.is_empty())
-            .map(str::to_string)
     };
     if let Some(ref inv) = effective_buyer_invoice {
         // Only pin exact amount when order sats are fixed; for market/range orders
@@ -299,10 +298,38 @@ where
         }
     }
 
+    // MOSTRO-078: before taking a fixed-price Sell order without an upfront buyer
+    // invoice, ensure the daemon's `fee` rate is known (refreshing kind-38385 once
+    // if missing) so the daemon's `AddInvoice` quote can be strictly verified.
+    let is_fixed_price = req.order.amount_sats > 0 && req.fiat_amount_override.is_none();
+    if is_fixed_price
+        && matches!(req.order.order_type, crate::utils::nip69::OrderType::Sell)
+        && !is_cashu_order
+        && effective_buyer_invoice.is_none()
+        && node.fee.is_none()
+    {
+        if let Ok(node_pk) = parse_node_pubkey(&node.pubkey) {
+            ensure_node_relays_connected().await;
+            if let Some(fresh_info) =
+                super::client::fetch_and_apply_daemon_info(node_pk, &node.relays).await
+            {
+                node.apply_info(&fresh_info);
+            }
+            if auth_store::session_generation() != session_gen {
+                return Err("Account session changed while fetching daemon fee info.".to_string());
+            }
+        }
+        if node.fee.is_none() {
+            return Err(
+                "Cannot verify fixed-price payout sats because this daemon's fee rate (kind 38385) is unavailable. Refresh Node Info or supply a Lightning Address."
+                    .to_string(),
+            );
+        }
+    }
+
     // Currency check: fixed-price orders (amount_sats > 0) do not depend on
     // Yadio at all; for market-price orders accept any currency backed by
     // fresh daemon MOSTRO_RATES, daemon fiat_currencies_accepted, or Yadio.
-    let is_fixed_price = req.order.amount_sats > 0 && req.fiat_amount_override.is_none();
     let daemon_accepts_currency = !node.fiat_currencies_accepted.is_empty()
         && node
             .fiat_currencies_accepted
@@ -421,7 +448,7 @@ where
     let mut trade = Trade::new_pending(
         stable_id.clone(),
         req.order.order_id.clone(),
-        req.order.maker_name.clone().unwrap_or_default(),
+        String::new(),
         role,
         kind_str.to_string(),
         fiat_amount_str,
@@ -436,6 +463,12 @@ where
     trade.privacy_mode = is_privacy_trade;
     trade.daemon_pubkey = node.pubkey.clone();
     trade.daemon_relays = node.relays.clone();
+    trade.fixed_price_sats = if is_fixed_price {
+        i64::try_from(req.order.amount_sats).ok()
+    } else {
+        None
+    };
+    trade.daemon_fee_rate = node.fee;
     trade.cashu_mint_url = req.order.cashu_mint_url.clone().or_else(|| {
         if is_cashu_order {
             node.all_cashu_mint_urls().into_iter().next()
@@ -492,7 +525,10 @@ where
     // `AddInvoice`, `PayBondInvoice`, `WaitingSellerToPay`, `CantDo`) are never
     // missed while `use_mostro_session` asynchronously rebuilds its subscription.
     let reply_watch = if let Some(client) = crate::stores::nostr_client::get_client() {
-        let sub_filter = active_trade_filter(&[trade_keys.public_key()]);
+        let sub_filter = super::client::active_trade_filter_for_daemon(
+            node_pubkey,
+            &[trade_keys.public_key()],
+        );
         let sub_targets: Vec<(nostr::types::RelayUrl, Vec<Filter>)> = node
             .relays
             .iter()
@@ -627,6 +663,31 @@ where
             }
 
             if let Some(mut live_trade) = trade_store::find_by_order_id(&stable_id) {
+                // MOSTRO-078: strictly validate sync TakeSell AddInvoice replies against
+                // the book order BEFORE applying status or persisting `buyer_net_sats`.
+                if action == Action::AddInvoice
+                    && matches!(req.order.order_type, crate::utils::nip69::OrderType::Sell)
+                    && let Some(Payload::Order(ref returned_order)) = inner.payload
+                {
+                    match super::client::validate_take_sell_add_invoice_reply(
+                        &req.order,
+                        returned_order,
+                        range_fiat_amount,
+                        node.fee,
+                        super::client::AddInvoiceFeeCheck::ExactRequired,
+                    ) {
+                        Ok((_trusted_net, drift_warning)) => {
+                            live_trade.add_invoice_drift_warning = drift_warning;
+                        }
+                        Err(reason) => {
+                            live_trade.add_invoice_drift_warning = Some(reason.clone());
+                            trade_store::upsert(live_trade);
+                            let _ = trade_store::publish().await;
+                            return Err(format!("Daemon AddInvoice quote failed verification: {reason}"));
+                        }
+                    }
+                }
+                let action_for_status = action.clone();
                 let (new_status, _toasts) = apply_mostro_action_from(
                     &mut live_trade,
                     action,
@@ -636,7 +697,8 @@ where
                     &trade_pubkey,
                 );
                 if let Some(status) = new_status {
-                    live_trade = trade_store::apply_status(&live_trade, status);
+                    live_trade =
+                        trade_store::apply_status_for_action(&live_trade, status, &action_for_status);
                 }
                 trade_store::upsert(live_trade);
                 crate::stores::mostro::creation_ledger::append(

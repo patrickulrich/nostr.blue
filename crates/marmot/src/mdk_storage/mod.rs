@@ -17,7 +17,11 @@ use cgka_traits::storage::{
 use cgka_traits::types::{Backend, GroupId};
 use nostrblue_protocol::marmot_types::{LoadedMarmotPartitions, StoragePartitionOp};
 use openmls_impl::PartitionedOpenMlsStorage;
-use partitions::{AccountPartition, GroupPartition, decode_partition, encode_partition};
+use partitions::{
+    AccountPartition, GroupAnchorsPartition, GroupPartition, StoredPendingRatchetTreeWelcome,
+    StoredSiblingKeyPackage, decode_partition, encode_partition,
+};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -25,25 +29,36 @@ use std::sync::{Arc, Mutex, MutexGuard};
 struct TxFrame {
     saved_account: Option<AccountPartition>,
     saved_groups: BTreeMap<Vec<u8>, Option<GroupPartition>>,
+    saved_group_anchors: BTreeMap<Vec<u8>, Option<GroupAnchorsPartition>>,
     saved_dirty_account: bool,
     saved_dirty_groups: BTreeSet<Vec<u8>>,
     saved_deleted_groups: BTreeSet<Vec<u8>>,
+    saved_dirty_group_anchors: BTreeSet<Vec<u8>>,
+    saved_deleted_group_anchors: BTreeSet<Vec<u8>>,
     after_commit: Vec<Box<dyn FnOnce() + Send + 'static>>,
 }
 
 pub(crate) struct InnerState {
     pub(crate) account: AccountPartition,
     pub(crate) groups: BTreeMap<Vec<u8>, GroupPartition>,
+    pub(crate) group_anchors: BTreeMap<Vec<u8>, GroupAnchorsPartition>,
     dirty_account: bool,
     dirty_groups: BTreeSet<Vec<u8>>,
     deleted_groups: BTreeSet<Vec<u8>>,
+    dirty_group_anchors: BTreeSet<Vec<u8>>,
+    deleted_group_anchors: BTreeSet<Vec<u8>>,
     tx_stack: Vec<TxFrame>,
     read_only_depth: usize,
     mls_write_gen: u64,
+    /// Bumped only on account-wide OpenMLS mutations/rollbacks that may move
+    /// every group's view, never on unrelated single-group writes.
+    global_mls_reset_gen: u64,
     mls_group_write_gens: BTreeMap<Vec<u8>, u64>,
     group_write_gens: BTreeMap<Vec<u8>, GroupWriteGeneration>,
     past_peel_gen: u64,
-    snapshot_nonce: u64,
+    /// Cached immutable `Arc` of `account.openmls_account_values` for O(1)
+    /// read-only anchor/checkpoint overlays; invalidated on account OpenMLS writes.
+    cached_account_openmls: Option<Arc<BTreeMap<Vec<u8>, Vec<u8>>>>,
 }
 
 impl Default for InnerState {
@@ -51,16 +66,20 @@ impl Default for InnerState {
         Self {
             account: AccountPartition::default(),
             groups: BTreeMap::new(),
+            group_anchors: BTreeMap::new(),
             dirty_account: false,
             dirty_groups: BTreeSet::new(),
             deleted_groups: BTreeSet::new(),
+            dirty_group_anchors: BTreeSet::new(),
+            deleted_group_anchors: BTreeSet::new(),
             tx_stack: Vec::new(),
             read_only_depth: 0,
             mls_write_gen: 1,
+            global_mls_reset_gen: 1,
             mls_group_write_gens: BTreeMap::new(),
             group_write_gens: BTreeMap::new(),
             past_peel_gen: 1,
-            snapshot_nonce: 1,
+            cached_account_openmls: None,
         }
     }
 }
@@ -73,6 +92,15 @@ impl InnerState {
             ));
         }
         Ok(())
+    }
+
+    pub(crate) fn openmls_account_values_arc(&mut self) -> Arc<BTreeMap<Vec<u8>, Vec<u8>>> {
+        if let Some(ref cached) = self.cached_account_openmls {
+            return cached.clone();
+        }
+        let arc = Arc::new(self.account.openmls_account_values.clone());
+        self.cached_account_openmls = Some(arc.clone());
+        arc
     }
 
     pub(crate) fn save_account_for_tx(&mut self) {
@@ -93,6 +121,16 @@ impl InnerState {
         }
     }
 
+    pub(crate) fn save_group_anchors_for_tx(&mut self, gid: &[u8]) {
+        if let Some(frame) = self.tx_stack.last_mut()
+            && !frame.saved_group_anchors.contains_key(gid)
+        {
+            frame
+                .saved_group_anchors
+                .insert(gid.to_vec(), self.group_anchors.get(gid).cloned());
+        }
+    }
+
     pub(crate) fn mark_account_dirty(&mut self) {
         self.dirty_account = true;
     }
@@ -107,9 +145,21 @@ impl InnerState {
         self.deleted_groups.insert(gid.to_vec());
     }
 
+    pub(crate) fn mark_group_anchors_dirty(&mut self, gid: &[u8]) {
+        self.deleted_group_anchors.remove(gid);
+        self.dirty_group_anchors.insert(gid.to_vec());
+    }
+
+    pub(crate) fn mark_group_anchors_deleted(&mut self, gid: &[u8]) {
+        self.dirty_group_anchors.remove(gid);
+        self.deleted_group_anchors.insert(gid.to_vec());
+    }
+
     pub(crate) fn bump_mls_account_write(&mut self) {
         self.mls_write_gen = self.mls_write_gen.wrapping_add(1).max(1);
+        self.global_mls_reset_gen = self.global_mls_reset_gen.wrapping_add(1).max(1);
         self.past_peel_gen = self.past_peel_gen.wrapping_add(1).max(1);
+        self.cached_account_openmls = None;
     }
 
     pub(crate) fn bump_mls_group_write(&mut self, gid: &[u8], committed: bool) {
@@ -137,19 +187,16 @@ impl InnerState {
         self.past_peel_gen = self.past_peel_gen.wrapping_add(1).max(1);
     }
 
-    pub(crate) fn next_snapshot_nonce(&mut self) -> u64 {
-        let n = self.snapshot_nonce;
-        self.snapshot_nonce = self.snapshot_nonce.wrapping_add(1).max(1);
-        n
-    }
-
     fn push_tx_frame(&mut self) {
         self.tx_stack.push(TxFrame {
             saved_account: None,
             saved_groups: BTreeMap::new(),
+            saved_group_anchors: BTreeMap::new(),
             saved_dirty_account: self.dirty_account,
             saved_dirty_groups: self.dirty_groups.clone(),
             saved_deleted_groups: self.deleted_groups.clone(),
+            saved_dirty_group_anchors: self.dirty_group_anchors.clone(),
+            saved_deleted_group_anchors: self.deleted_group_anchors.clone(),
             after_commit: Vec::new(),
         });
     }
@@ -164,6 +211,9 @@ impl InnerState {
             }
             for (gid, prev) in frame.saved_groups {
                 parent.saved_groups.entry(gid).or_insert(prev);
+            }
+            for (gid, prev) in frame.saved_group_anchors {
+                parent.saved_group_anchors.entry(gid).or_insert(prev);
             }
             parent.after_commit.extend(frame.after_commit);
             Vec::new()
@@ -180,7 +230,9 @@ impl InnerState {
         if let Some(account) = frame.saved_account {
             self.account = account;
             self.mls_write_gen = self.mls_write_gen.wrapping_add(1).max(1);
+            self.global_mls_reset_gen = self.global_mls_reset_gen.wrapping_add(1).max(1);
             self.past_peel_gen = self.past_peel_gen.wrapping_add(1).max(1);
+            self.cached_account_openmls = None;
         }
         for (gid, prev) in frame.saved_groups {
             invalidated_groups.push(gid.clone());
@@ -193,9 +245,22 @@ impl InnerState {
                 }
             }
         }
+        for (gid, prev) in frame.saved_group_anchors {
+            match prev {
+                Some(anchors) => {
+                    self.group_anchors.insert(gid, anchors);
+                }
+                None => {
+                    self.group_anchors.remove(&gid);
+                }
+            }
+            self.past_peel_gen = self.past_peel_gen.wrapping_add(1).max(1);
+        }
         self.dirty_account = frame.saved_dirty_account;
         self.dirty_groups = frame.saved_dirty_groups;
         self.deleted_groups = frame.saved_deleted_groups;
+        self.dirty_group_anchors = frame.saved_dirty_group_anchors;
+        self.deleted_group_anchors = frame.saved_deleted_group_anchors;
         for gid in invalidated_groups {
             self.bump_mls_group_write(&gid, true);
         }
@@ -248,8 +313,36 @@ impl MarmotEngineStorage {
                     "invalid base64 group partition `{gid_hex}`: {e}"
                 ))
             })?;
-            let partition = decode_partition::<GroupPartition>(&bytes)?;
+            let mut partition = decode_partition::<GroupPartition>(&bytes)?;
+            // Migrate any legacy inline snapshots/checkpoints into the split
+            // `group_anchors` partition seamlessly on load.
+            if !partition.snapshots.is_empty() || !partition.checkpoints.is_empty() {
+                let anchors = state.group_anchors.entry(gid.clone()).or_default();
+                anchors.snapshots.extend(std::mem::take(&mut partition.snapshots));
+                anchors
+                    .checkpoints
+                    .extend(std::mem::take(&mut partition.checkpoints));
+            }
             state.groups.insert(gid, partition);
+        }
+        for (gid_hex, anchors_b64) in &loaded.group_anchors {
+            if anchors_b64.is_empty() {
+                continue;
+            }
+            let gid = hex::decode(gid_hex).map_err(|e| {
+                StorageError::Serialization(format!(
+                    "invalid group anchors partition id `{gid_hex}`: {e}"
+                ))
+            })?;
+            let bytes = BASE64_STANDARD
+                .decode(anchors_b64.as_bytes())
+                .map_err(|e| {
+                    StorageError::Serialization(format!(
+                        "invalid base64 group anchors partition `{gid_hex}`: {e}"
+                    ))
+                })?;
+            let anchors = decode_partition::<GroupAnchorsPartition>(&bytes)?;
+            state.group_anchors.insert(gid, anchors);
         }
         let inner = Arc::new(Mutex::new(state));
         let mls = PartitionedOpenMlsStorage::new_shared(inner.clone());
@@ -321,6 +414,231 @@ impl MarmotEngineStorage {
         Ok(())
     }
 
+    pub fn list_pending_ratchet_tree_welcomes(
+        &self,
+    ) -> StorageResult<Vec<StoredPendingRatchetTreeWelcome>> {
+        let state = self.lock()?;
+        Ok(state
+            .account
+            .pending_ratchet_tree_welcomes
+            .values()
+            .cloned()
+            .collect())
+    }
+
+    pub fn get_pending_ratchet_tree_welcome(
+        &self,
+        welcome_id_hex: &str,
+    ) -> StorageResult<Option<StoredPendingRatchetTreeWelcome>> {
+        let state = self.lock()?;
+        Ok(state
+            .account
+            .pending_ratchet_tree_welcomes
+            .get(&welcome_id_hex.trim().to_ascii_lowercase())
+            .cloned())
+    }
+
+    pub fn put_pending_ratchet_tree_welcome(
+        &self,
+        entry: StoredPendingRatchetTreeWelcome,
+    ) -> StorageResult<()> {
+        let mut state = self.lock()?;
+        state.ensure_writable()?;
+        state.save_account_for_tx();
+        let key = entry.welcome_id_hex.trim().to_ascii_lowercase();
+        state.account.pending_ratchet_tree_welcomes.insert(key, entry);
+        state.mark_account_dirty();
+        Ok(())
+    }
+
+    pub fn remove_pending_ratchet_tree_welcome(
+        &self,
+        welcome_id_hex: &str,
+    ) -> StorageResult<Option<StoredPendingRatchetTreeWelcome>> {
+        let mut state = self.lock()?;
+        state.ensure_writable()?;
+        let key = welcome_id_hex.trim().to_ascii_lowercase();
+        if !state.account.pending_ratchet_tree_welcomes.contains_key(&key) {
+            return Ok(None);
+        }
+        state.save_account_for_tx();
+        let removed = state.account.pending_ratchet_tree_welcomes.remove(&key);
+        state.mark_account_dirty();
+        Ok(removed)
+    }
+
+    pub fn get_group_sync_cursors(&self) -> StorageResult<Vec<(String, String, u64)>> {
+        let state = self.lock()?;
+        Ok(state
+            .account
+            .group_sync_cursors
+            .iter()
+            .map(|((gid, relay), ts)| (gid.clone(), relay.clone(), *ts))
+            .collect())
+    }
+
+    /// Monotonically advance per-`(mls_group_id_hex, relay_url)` high-water cursors.
+    pub fn update_group_sync_cursors(
+        &self,
+        updates: &[(String, String, u64)],
+    ) -> StorageResult<bool> {
+        if updates.is_empty() {
+            return Ok(false);
+        }
+        let mut state = self.lock()?;
+        state.ensure_writable()?;
+        let mut changed = false;
+        for (gid, relay, ts) in updates {
+            let key = (
+                gid.trim().to_ascii_lowercase(),
+                relay.trim().trim_end_matches('/').to_ascii_lowercase(),
+            );
+            if key.0.is_empty() || key.1.is_empty() || *ts == 0 {
+                continue;
+            }
+            let current = state.account.group_sync_cursors.get(&key).copied().unwrap_or(0);
+            if *ts > current {
+                if !changed {
+                    state.save_account_for_tx();
+                    changed = true;
+                }
+                state.account.group_sync_cursors.insert(key, *ts);
+            }
+        }
+        if changed {
+            state.mark_account_dirty();
+        }
+        Ok(changed)
+    }
+
+    pub fn trusted_device_group_id(&self) -> StorageResult<Option<GroupId>> {
+        let state = self.lock()?;
+        Ok(state
+            .account
+            .trusted_device_group_id_hex
+            .as_deref()
+            .and_then(|h| hex::decode(h).ok())
+            .filter(|b| !b.is_empty())
+            .map(GroupId::new))
+    }
+
+    pub fn set_trusted_device_group_id(&self, group_id: Option<&GroupId>) -> StorageResult<()> {
+        let mut state = self.lock()?;
+        state.ensure_writable()?;
+        let next = group_id.map(|g| hex::encode(g.as_slice()));
+        if state.account.trusted_device_group_id_hex != next {
+            state.save_account_for_tx();
+            state.account.trusted_device_group_id_hex = next;
+            state.mark_account_dirty();
+        }
+        Ok(())
+    }
+
+    pub fn store_received_sibling_key_packages(
+        &self,
+        from_slot_hex: &str,
+        items: Vec<StoredSiblingKeyPackage>,
+        now_secs: u64,
+    ) -> StorageResult<usize> {
+        let slot_key = from_slot_hex.trim().to_ascii_lowercase();
+        if slot_key.is_empty() || items.is_empty() {
+            return Ok(0);
+        }
+        let mut state = self.lock()?;
+        state.ensure_writable()?;
+        state.save_account_for_tx();
+        let entry = state
+            .account
+            .received_sibling_key_packages
+            .entry(slot_key)
+            .or_default();
+        entry.retain(|kp| kp.not_after > now_secs);
+        let mut added = 0usize;
+        for item in items {
+            if item.not_after <= now_secs {
+                continue;
+            }
+            if !entry.iter().any(|e| e.kp_ref_hex == item.kp_ref_hex) {
+                entry.push(item);
+                added += 1;
+            }
+        }
+        if entry.len() > 100 {
+            let excess = entry.len() - 100;
+            entry.drain(0..excess);
+        }
+        if added > 0 {
+            state.mark_account_dirty();
+        }
+        Ok(added)
+    }
+
+    /// Pop at most one unexpired received private KeyPackage per sibling slot
+    /// matching `ciphersuite` so `AddOwnAccountDevices` can add linked siblings.
+    pub fn take_received_sibling_key_packages_for_ciphersuite(
+        &self,
+        ciphersuite: u16,
+        now_secs: u64,
+    ) -> StorageResult<Vec<(String, StoredSiblingKeyPackage)>> {
+        let mut state = self.lock()?;
+        state.ensure_writable()?;
+        let mut out = Vec::new();
+        let mut mutated = false;
+        let slots: Vec<String> = state
+            .account
+            .received_sibling_key_packages
+            .keys()
+            .cloned()
+            .collect();
+        let needs_mutation = state
+            .account
+            .received_sibling_key_packages
+            .values()
+            .any(|list| {
+                list.iter()
+                    .any(|kp| kp.not_after <= now_secs || kp.ciphersuite == ciphersuite)
+            });
+        if !needs_mutation {
+            return Ok(out);
+        }
+        state.save_account_for_tx();
+        for slot in slots {
+            if let Some(list) = state.account.received_sibling_key_packages.get_mut(&slot) {
+                let before_len = list.len();
+                list.retain(|kp| kp.not_after > now_secs);
+                if list.len() != before_len {
+                    mutated = true;
+                }
+                if let Some(pos) = list.iter().position(|kp| kp.ciphersuite == ciphersuite) {
+                    mutated = true;
+                    let chosen = list.remove(pos);
+                    out.push((slot, chosen));
+                }
+            }
+        }
+        if mutated {
+            state
+                .account
+                .received_sibling_key_packages
+                .retain(|_, list| !list.is_empty());
+            state.mark_account_dirty();
+        }
+        Ok(out)
+    }
+
+    /// Put unconsumed sibling KeyPackages back if staging `AddOwnAccountDevices`
+    /// fails or skips them.
+    pub fn restore_received_sibling_key_packages(
+        &self,
+        items: Vec<(String, StoredSiblingKeyPackage)>,
+        now_secs: u64,
+    ) -> StorageResult<()> {
+        for (slot, item) in items {
+            let _ = self.store_received_sibling_key_packages(&slot, vec![item], now_secs)?;
+        }
+        Ok(())
+    }
+
     /// Drain dirty partition ops ready for encrypted commit to SQLite (Native)
     /// or IndexedDB `STORE_BLOBS` (Web WASM).
     pub fn take_dirty_partition_ops(&self) -> StorageResult<Vec<StoragePartitionOp>> {
@@ -358,13 +676,35 @@ impl MarmotEngineStorage {
                 });
             }
         }
+        let dirty_anchor_gids: Vec<Vec<u8>> = std::mem::take(&mut state.dirty_group_anchors)
+            .into_iter()
+            .collect();
+        for gid in dirty_anchor_gids {
+            if let Some(anchors) = state.group_anchors.get(&gid) {
+                let bytes = encode_partition(anchors)?;
+                ops.push(StoragePartitionOp::PutGroupAnchors {
+                    group_id_hex: hex::encode(&gid),
+                    bytes_b64: BASE64_STANDARD.encode(&bytes),
+                });
+            }
+        }
+        let deleted_anchor_gids: Vec<Vec<u8>> = std::mem::take(&mut state.deleted_group_anchors)
+            .into_iter()
+            .collect();
+        for gid in deleted_anchor_gids {
+            if !state.group_anchors.contains_key(&gid) {
+                ops.push(StoragePartitionOp::DeleteGroupAnchors {
+                    group_id_hex: hex::encode(&gid),
+                });
+            }
+        }
         Ok(ops)
     }
 
     /// Export all currently stored partitions (used when bootstrapping persistence).
     pub fn export_all_partition_ops(&self) -> StorageResult<Vec<StoragePartitionOp>> {
         let state = self.lock()?;
-        let mut ops = Vec::with_capacity(1 + state.groups.len());
+        let mut ops = Vec::with_capacity(1 + state.groups.len() + state.group_anchors.len());
         let acct_bytes = encode_partition(&state.account)?;
         ops.push(StoragePartitionOp::PutAccount {
             bytes_b64: BASE64_STANDARD.encode(&acct_bytes),
@@ -375,6 +715,15 @@ impl MarmotEngineStorage {
                 group_id_hex: hex::encode(gid),
                 bytes_b64: BASE64_STANDARD.encode(&grp_bytes),
             });
+        }
+        for (gid, anchors) in &state.group_anchors {
+            if !anchors.snapshots.is_empty() || !anchors.checkpoints.is_empty() {
+                let bytes = encode_partition(anchors)?;
+                ops.push(StoragePartitionOp::PutGroupAnchors {
+                    group_id_hex: hex::encode(gid),
+                    bytes_b64: BASE64_STANDARD.encode(&bytes),
+                });
+            }
         }
         Ok(ops)
     }
@@ -443,7 +792,10 @@ impl StorageProvider for MarmotEngineStorage {
             .get(group_id.as_slice())
             .copied()
             .unwrap_or(1);
-        Some((state.mls_write_gen << 32) ^ per_group)
+        // Pack account-wide reset epoch in the high 32 bits and this group's
+        // own OpenMLS write counter in the low 32 bits so unrelated group writes
+        // never bust this group's cached `MlsGroup` and cannot XOR-collide.
+        Some(((state.global_mls_reset_gen & 0xffff_ffff) << 32) | (per_group & 0xffff_ffff))
     }
 
     fn group_write_generation(&self, group_id: &GroupId) -> Option<GroupWriteGeneration> {
@@ -495,6 +847,59 @@ impl StorageProvider for MarmotEngineStorage {
 
     fn sibling_add_storage(&self) -> Option<&dyn SiblingAddStorage> {
         Some(self)
+    }
+
+    fn group_replay_state_fingerprint(
+        &self,
+        group_id: &GroupId,
+    ) -> StorageResult<Option<[u8; 32]>> {
+        let state = self.lock()?;
+        let gid = group_id.as_slice();
+        let Some(partition) = state.groups.get(gid) else {
+            return Err(StorageError::NotFound);
+        };
+        let Some(group) = partition.group.as_ref() else {
+            return Err(StorageError::NotFound);
+        };
+        let mut hasher = Sha256::new();
+        hasher.update(b"nostrblue-mdk-group-replay-state/v1");
+        let live_bytes = rmp_serde::to_vec_named(&(
+            group,
+            &partition.convergence_policy,
+            &partition.validated_tree_marker,
+            &partition.openmls_group_values,
+        ))
+        .map_err(|e| StorageError::Serialization(format!("replay fingerprint live encode: {e}")))?;
+        hasher.update((live_bytes.len() as u64).to_be_bytes());
+        hasher.update(&live_bytes);
+
+        hasher.update(b"snapshots");
+        if let Some(anchors) = state.group_anchors.get(gid) {
+            for (name, snap) in &anchors.snapshots {
+                hasher.update([1]);
+                hasher.update((name.len() as u64).to_be_bytes());
+                hasher.update(name.as_bytes());
+                hasher.update(snap.fingerprint);
+            }
+        }
+        hasher.update([0]);
+
+        hasher.update(b"checkpoints");
+        if let Some(anchors) = state.group_anchors.get(gid) {
+            for (checkpoint_id, cp) in &anchors.checkpoints {
+                hasher.update([1]);
+                hasher.update(cp.meta.resulting_epoch.0.to_be_bytes());
+                hasher.update((checkpoint_id.len() as u64).to_be_bytes());
+                hasher.update(checkpoint_id.as_bytes());
+                let cp_bytes = rmp_serde::to_vec_named(cp).map_err(|e| {
+                    StorageError::Serialization(format!("replay fingerprint checkpoint encode: {e}"))
+                })?;
+                hasher.update((cp_bytes.len() as u64).to_be_bytes());
+                hasher.update(&cp_bytes);
+            }
+        }
+        hasher.update([0]);
+        Ok(Some(hasher.finalize().into()))
     }
 
     fn with_transaction<T, E, F>(&self, f: F) -> Result<T, E>
@@ -551,21 +956,23 @@ impl StorageProvider for MarmotEngineStorage {
         group_id: &GroupId,
         name: &str,
     ) -> StorageResult<Option<GroupStateImage<Self::Mls>>> {
-        let state = self.lock()?;
+        let mut state = self.lock()?;
         let snap = state
-            .groups
+            .group_anchors
             .get(group_id.as_slice())
-            .and_then(|p| p.snapshots.get(name))
+            .and_then(|a| a.snapshots.get(name))
+            .cloned()
             .ok_or_else(|| StorageError::SnapshotMissing(name.to_owned()))?;
+        let account_values = state.openmls_account_values_arc();
         let openmls = PartitionedOpenMlsStorage::new_isolated(
-            state.account.openmls_account_values.clone(),
+            account_values,
             group_id.as_slice().to_vec(),
-            snap.openmls_group_values.clone(),
+            snap.openmls_group_values,
         );
         Ok(Some(GroupStateImage {
-            group: snap.group.clone(),
-            convergence_policy: snap.convergence_policy.clone(),
-            validated_tree_marker: snap.validated_tree_marker.clone(),
+            group: snap.group,
+            convergence_policy: snap.convergence_policy,
+            validated_tree_marker: snap.validated_tree_marker,
             openmls,
         }))
     }
@@ -575,20 +982,22 @@ impl StorageProvider for MarmotEngineStorage {
         group_id: &GroupId,
         checkpoint_id: &str,
     ) -> StorageResult<Option<GroupCheckpointImage<Self::Mls>>> {
-        let state = self.lock()?;
+        let mut state = self.lock()?;
         let cp = state
-            .groups
+            .group_anchors
             .get(group_id.as_slice())
-            .and_then(|p| p.checkpoints.get(checkpoint_id))
+            .and_then(|a| a.checkpoints.get(checkpoint_id))
+            .cloned()
             .ok_or_else(|| StorageError::SnapshotMissing(checkpoint_id.to_owned()))?;
+        let account_values = state.openmls_account_values_arc();
         let openmls = PartitionedOpenMlsStorage::new_isolated(
-            state.account.openmls_account_values.clone(),
+            account_values,
             group_id.as_slice().to_vec(),
-            cp.openmls_group_values.clone(),
+            cp.openmls_group_values,
         );
         Ok(Some(GroupCheckpointImage {
-            group: cp.group.clone(),
-            validated_tree_marker: cp.validated_tree_marker.clone(),
+            group: cp.group,
+            validated_tree_marker: cp.validated_tree_marker,
             openmls,
         }))
     }
@@ -612,10 +1021,22 @@ impl StorageProvider for MarmotEngineStorage {
             return Ok(Vec::new());
         }
         let state = self.lock()?;
+        let mut seen = BTreeSet::new();
         let mut out = Vec::new();
+        for (gid, anchors) in &state.group_anchors {
+            for name in anchors.snapshots.keys() {
+                if prefixes.iter().any(|prefix| name.starts_with(prefix))
+                    && seen.insert((gid.clone(), name.clone()))
+                {
+                    out.push((GroupId::new(gid.clone()), name.clone()));
+                }
+            }
+        }
         for (gid, partition) in &state.groups {
             for name in partition.snapshots.keys() {
-                if prefixes.iter().any(|prefix| name.starts_with(prefix)) {
+                if prefixes.iter().any(|prefix| name.starts_with(prefix))
+                    && seen.insert((gid.clone(), name.clone()))
+                {
                     out.push((GroupId::new(gid.clone()), name.clone()));
                 }
             }

@@ -88,10 +88,11 @@ pub fn DaemonDiscoveryModal(
             .map(|c| c.pubkey.clone())
             .unwrap_or_default()
     });
+    let now = crate::platform::timestamp::now_secs() as i64;
     let active_trade_count = mostro::active_trades_for_daemon().len();
     let unclaimed_bond_count = mostro::all_trades_for_daemon()
         .into_iter()
-        .filter(|t| t.status.is_terminal() && t.needs_bond_payout && !t.bond_payout_accepted)
+        .filter(|t| t.has_unpaid_bond_claim(now))
         .count();
     let has_active_guard = active_trade_count > 0 || unclaimed_bond_count > 0;
 

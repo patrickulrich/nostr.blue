@@ -39,14 +39,15 @@ fn classify_unwrapped_gift_wrap(
     let unwrapped = raw.unwrapped;
     let rumor_kind = unwrapped.rumor.kind.as_u16();
     // Route Marmot MLS account-inbox rumors (442 PQ Welcome, 444 classical
-    // Welcome, 461 sibling Welcome, 1159 group recovery) directly to
-    // marmot_store with the pre-decrypted seal+rumor JSON so MDK's
-    // NostrInboxSealer runs full validation with zero double signer prompts.
+    // Welcome, 1159 group recovery) directly to marmot_store with the
+    // pre-decrypted seal+rumor JSON so MDK's NostrInboxSealer runs full
+    // validation with zero double signer prompts.
+    // Note: kind 461 (sibling Welcome) is an inner MLS application message
+    // inside the trusted Device Group, not an outer NIP-59 gift wrap.
     if matches!(
         rumor_kind,
         nostrblue_protocol::marmot_types::KIND_PQ_WELCOME_RUMOR
             | nostrblue_protocol::marmot_types::KIND_WELCOME_RUMOR
-            | nostrblue_protocol::marmot_types::KIND_SIBLING_WELCOME
             | nostrblue_protocol::marmot_types::KIND_GROUP_RECOVERY_RUMOR
     ) {
         crate::stores::social::marmot_store::ingest_unwrapped_inbox_gift_wrap(
@@ -66,10 +67,13 @@ fn classify_unwrapped_gift_wrap(
             crate::platform::spawn::spawn_forever_catch_unwind(
                 "marmot_pairing_rx",
                 async move {
-                    let _ = crate::stores::social::marmot_store::pairing_handle_message(
+                    if let Err(e) = crate::stores::social::marmot_store::pairing_handle_message(
                         rumor_kind, content, created_at,
                     )
-                    .await;
+                    .await
+                    {
+                        log::warn!("Marmot pairing message (kind {rumor_kind}) handling failed: {e}");
+                    }
                 },
             );
         }

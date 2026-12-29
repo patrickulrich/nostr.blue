@@ -18,7 +18,7 @@ use super::message_index::{GroupMessageIndex, build_nip22_thread_reply_tags};
 
 #[component]
 pub fn ThreadDrawerSheet(
-    open: Signal<bool>,
+    open: bool,
     group_id: String,
     root_message: Option<DecryptedMarmotMessage>,
     replies: Vec<DecryptedMarmotMessage>,
@@ -67,11 +67,9 @@ pub fn ThreadDrawerSheet(
         }
     };
 
-    let open_val = *open.read();
-
     rsx! {
         Sheet {
-            open: Some(open_val),
+            open: Some(open),
             on_open_change: move |next: bool| {
                 if !next {
                     on_close.call(());

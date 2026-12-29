@@ -13,6 +13,7 @@
 //!   signatures (`Action::CashuPmSignature`), or Seller recovers alone after locktime.
 
 use crate::components::icons::{AlertTriangleIcon, ClockIcon, WalletIcon};
+use crate::components::mostro::use_mostro_back_dismiss;
 use crate::components::{ConfirmModal, CopyButton};
 use crate::stores::mostro::cashu_escrow::{
     self, extract_peer_escrow_bundle, format_peer_escrow_bundle, parse_stored_pm_signatures,
@@ -116,6 +117,10 @@ pub fn CashuEscrowPanel(props: CashuEscrowPanelProps) -> Element {
     // Hoist toast handle into component render scope — never call `consume_toast()`
     // inside `async move` / detached tasks.
     let toast = consume_toast();
+    use_mostro_back_dismiss(
+        *confirm_release_sig_open.read(),
+        EventHandler::new(move |_| confirm_release_sig_open.set(false)),
+    );
     {
         let oid = props.trade.order_id.clone();
         let mut last_order_id = use_signal(|| props.trade.order_id.clone());
@@ -162,12 +167,27 @@ pub fn CashuEscrowPanel(props: CashuEscrowPanelProps) -> Element {
     let is_buyer = props.trade.is_buyer();
     let has_cashu_wallet = cfg!(feature = "cashu");
 
-    // Detect any peer-shared 2-of-3 Cashu release/refund bundle from NIP-44 trade chat.
-    let detected_bundle: Option<CashuPeerEscrowBundle> = props
+    // Detect counterparty-shared 2-of-3 Cashu release/refund bundles from NIP-44
+    // trade chat (`!m.is_me` ONLY — never treat our own echoed message as a
+    // counterparty signature!). Keep the latest signed counterparty bundle
+    // separately so a later unsigned token share never shadows an earlier
+    // counterparty signature.
+    let peer_bundles: Vec<CashuPeerEscrowBundle> = props
         .peer_messages
         .iter()
         .rev()
-        .find_map(|m| extract_peer_escrow_bundle(&m.content));
+        .filter(|m| !m.is_me)
+        .filter_map(|m| extract_peer_escrow_bundle(&m.content))
+        .collect();
+    let detected_signed_bundle: Option<CashuPeerEscrowBundle> = peer_bundles
+        .iter()
+        .find(|b| !b.signatures.is_empty())
+        .cloned();
+    let detected_bundle: Option<CashuPeerEscrowBundle> =
+        detected_signed_bundle.clone().or_else(|| peer_bundles.first().cloned());
+    let cashu_experimental = node_cfg
+        .as_ref()
+        .is_some_and(|c| c.is_cashu_experimental());
     let pm_sigs = parse_stored_pm_signatures(&props.trade);
     let local_token = props
         .trade
@@ -212,7 +232,7 @@ pub fn CashuEscrowPanel(props: CashuEscrowPanelProps) -> Element {
             if manual.is_empty() { None } else { Some(manual) }
         });
     let mut external_sigs = pm_sigs.clone();
-    if let Some(ref bundle) = detected_bundle {
+    if let Some(ref bundle) = detected_signed_bundle {
         for sig in &bundle.signatures {
             if !external_sigs.iter().any(|e| e.secret == sig.secret && e.signature == sig.signature) {
                 external_sigs.push(sig.clone());
@@ -292,6 +312,17 @@ pub fn CashuEscrowPanel(props: CashuEscrowPanelProps) -> Element {
                     span { class: "text-[11px] font-mono text-muted-foreground truncate max-w-[240px]",
                         title: "{mint_url}",
                         "{mint_url}"
+                    }
+                }
+            }
+
+            if cashu_experimental {
+                div {
+                    role: "alert",
+                    class: "p-3 rounded-xl border border-amber-500/40 bg-amber-500/10 text-xs text-amber-800 dark:text-amber-300 flex items-start gap-2",
+                    AlertTriangleIcon { class: "w-4 h-4 shrink-0 mt-0.5".to_string() }
+                    span {
+                        "Experimental Cashu Escrow (mostrod < 0.21.0): this daemon version does not process post-lock Lightning actions (FiatSent / Release / Cancel / Dispute) for Cashu orders. Settlement and recovery rely on client-side 2-of-3 P2PK signatures in E2E chat or seller locktime recovery."
                     }
                 }
             }
@@ -488,6 +519,10 @@ pub fn CashuEscrowPanel(props: CashuEscrowPanelProps) -> Element {
                             onclick: move |_| confirm_release_sig_open.set(true),
                             "Sign & Send Release Signature in E2E Chat"
                         }
+                    } else {
+                        p { class: "text-[11px] text-amber-700 dark:text-amber-300",
+                            "Built-in Cashu wallet is disabled in this build. Sign your 2-of-3 P2PK escrow token in an external Cashu wallet and share the signed bundle in E2E trade chat."
+                        }
                     }
                 }
             }
@@ -641,9 +676,10 @@ pub fn CashuEscrowPanel(props: CashuEscrowPanelProps) -> Element {
                 }
             }
 
-            // Track D Locktime countdown badge (ticks live in isolated leaf component)
+            // Track D Locktime countdown badge (ticks live in isolated leaf component, keyed on deadline, `M15`)
             if is_seller && local_token.is_some() && props.trade.status != TradeStatus::Success {
                 LocktimeCountdownBadge {
+                    key: "{locktime_deadline}-{locktime_from_token}",
                     locktime_deadline,
                     locktime_days,
                     from_token: locktime_from_token,
@@ -745,8 +781,17 @@ pub fn CashuEscrowPanel(props: CashuEscrowPanelProps) -> Element {
                         }
                     } else if !props.trade.cashu_pm_signatures.is_empty() {
                         {
-                            let sig_json = serde_json::to_string(&props.trade.cashu_pm_signatures)
-                                .unwrap_or_default();
+                            let parsed_sigs: Vec<serde_json::Value> = props
+                                .trade
+                                .cashu_pm_signatures
+                                .iter()
+                                .map(|s| {
+                                    serde_json::from_str::<serde_json::Value>(s)
+                                        .unwrap_or_else(|_| serde_json::Value::String(s.clone()))
+                                })
+                                .collect();
+                            let sig_json =
+                                serde_json::to_string(&parsed_sigs).unwrap_or_default();
                             rsx! {
                                 div { class: "flex items-center justify-between gap-2",
                                     span { class: "text-muted-foreground", "Copy P_M signatures for external Cashu wallet:" }

@@ -66,11 +66,8 @@ pub fn TradeCardCompact(props: TradeCardCompactProps) -> Element {
         }
     };
 
-    let unread_chat = chat_read_state::unread_count_for(&t.order_id, chat_read_state::PEER)
-        + t.dispute_id
-            .as_deref()
-            .map(|did| chat_read_state::unread_count_for(did, chat_read_state::DISPUTE))
-            .unwrap_or(0);
+    let unread_chat =
+        chat_read_state::unread_count_for_trade(&t.order_id, t.dispute_id.as_deref());
 
     let amount_label = if nostrblue_mostro::scruple::is_scruple_currency(&t.fiat_code) {
         nostrblue_mostro::scruple::format_xsl_display(&t.fiat_amount)

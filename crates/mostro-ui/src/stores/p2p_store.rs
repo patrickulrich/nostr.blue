@@ -22,10 +22,23 @@ fn bump_orders_version() {
     }
 }
 
+/// Strip relay hints from a NIP-19 `naddr1…` coordinate so cache and tombstone
+/// lookups always resolve to the same canonical key (`M9`).
+pub(crate) fn canonicalize_naddr(naddr: &str) -> String {
+    let trimmed = naddr.trim();
+    match Nip19Coordinate::from_bech32(trimmed) {
+        Ok(nip19) => Nip19Coordinate::new(nip19.coordinate, Vec::new())
+            .to_bech32()
+            .unwrap_or_else(|_| trimmed.to_string()),
+        Err(_) => trimmed.to_string(),
+    }
+}
+
 /// Get an order from cache by naddr (O(1) per-order reactive)
 pub fn get_cached_order(naddr: &str) -> Option<P2POrder> {
     dioxus::core::Runtime::try_current()?;
-    P2P_ORDERS_CACHE.resolve().get_tracked(naddr)
+    let key = canonicalize_naddr(naddr);
+    P2P_ORDERS_CACHE.resolve().get_tracked(&key)
 }
 /// Monotonic cache insert: never let an older kind-38383 revision resurrect a
 /// newer terminal/in-progress order, and avoid inserting already-terminal
@@ -43,28 +56,31 @@ fn should_accept_order(existing: Option<&P2POrder>, incoming: &P2POrder) -> bool
     }
 }
 
-/// Compact tombstone map (`naddr` -> terminal `created_at`) so already-closed
-/// orders do not bloat `P2P_ORDERS_CACHE`, yet a lagging relay delivering an
-/// older `Pending` event cannot resurrect a closed order.
+/// Compact tombstone map (`canonical_naddr` -> `(terminal created_at, event_id)`)
+/// so already-closed orders do not bloat `P2P_ORDERS_CACHE`, yet a lagging relay
+/// delivering an older or NIP-01 tie-broken `Pending` event cannot resurrect a
+/// closed order (`M9`).
 static TERMINAL_TOMBSTONES: std::sync::OnceLock<
-    std::sync::Mutex<std::collections::HashMap<String, u64>>,
+    std::sync::Mutex<std::collections::HashMap<String, (u64, String)>>,
 > = std::sync::OnceLock::new();
 
-fn tombstones() -> &'static std::sync::Mutex<std::collections::HashMap<String, u64>> {
+fn tombstones() -> &'static std::sync::Mutex<std::collections::HashMap<String, (u64, String)>> {
     TERMINAL_TOMBSTONES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
-fn record_tombstone(naddr: &str, created_at: u64) {
+fn record_tombstone(naddr: &str, created_at: u64, event_id: &str) {
+    let key = canonicalize_naddr(naddr);
     let mut map = tombstones().lock().unwrap_or_else(|e| e.into_inner());
-    map.entry(naddr.to_string())
-        .and_modify(|ts| {
-            if created_at > *ts {
+    map.entry(key)
+        .and_modify(|(ts, id)| {
+            if created_at > *ts || (created_at == *ts && event_id < id.as_str()) {
                 *ts = created_at;
+                *id = event_id.to_string();
             }
         })
-        .or_insert(created_at);
+        .or_insert_with(|| (created_at, event_id.to_string()));
     if map.len() > 2_000 {
-        let mut by_ts: Vec<(String, u64)> = map.iter().map(|(k, v)| (k.clone(), *v)).collect();
+        let mut by_ts: Vec<(String, u64)> = map.iter().map(|(k, (ts, _))| (k.clone(), *ts)).collect();
         by_ts.sort_compact_by_key(|(_, ts)| *ts);
         for (k, _) in by_ts.into_iter().take(500) {
             map.remove(&k);
@@ -72,19 +88,23 @@ fn record_tombstone(naddr: &str, created_at: u64) {
     }
 }
 
-fn is_superseded_by_tombstone(naddr: &str, created_at: u64) -> bool {
+fn is_superseded_by_tombstone(naddr: &str, created_at: u64, event_id: &str) -> bool {
+    let key = canonicalize_naddr(naddr);
     let map = tombstones().lock().unwrap_or_else(|e| e.into_inner());
-    map.get(naddr).is_some_and(|&ts| created_at < ts)
+    map.get(&key).is_some_and(|(ts, id)| {
+        created_at < *ts || (created_at == *ts && event_id >= id.as_str())
+    })
 }
 
-/// Cache an order (monotonic by `created_at`).
-pub fn cache_order(order: P2POrder) {
+/// Cache an order (monotonic by NIP-01 `(created_at DESC, event_id ASC)`).
+pub fn cache_order(mut order: P2POrder) {
     if dioxus::core::Runtime::try_current().is_none() {
         return;
     }
+    order.naddr = canonicalize_naddr(&order.naddr);
     if order.status.is_terminal() {
-        record_tombstone(&order.naddr, order.created_at);
-    } else if is_superseded_by_tombstone(&order.naddr, order.created_at) {
+        record_tombstone(&order.naddr, order.created_at, &order.event_id);
+    } else if is_superseded_by_tombstone(&order.naddr, order.created_at, &order.event_id) {
         return;
     }
     let store = P2P_ORDERS_CACHE.resolve();
@@ -108,7 +128,8 @@ pub fn cache_order_events(events: &[NostrEvent]) {
     let mut newest_by_naddr: std::collections::HashMap<String, P2POrder> =
         std::collections::HashMap::new();
     for event in events {
-        if let Ok(order) = parse_p2p_order(event) {
+        if let Ok(mut order) = parse_p2p_order(event) {
+            order.naddr = canonicalize_naddr(&order.naddr);
             newest_by_naddr
                 .entry(order.naddr.clone())
                 .and_modify(|prev| {
@@ -122,8 +143,8 @@ pub fn cache_order_events(events: &[NostrEvent]) {
     let mut changed = false;
     for order in newest_by_naddr.into_values() {
         if order.status.is_terminal() {
-            record_tombstone(&order.naddr, order.created_at);
-        } else if is_superseded_by_tombstone(&order.naddr, order.created_at) {
+            record_tombstone(&order.naddr, order.created_at, &order.event_id);
+        } else if is_superseded_by_tombstone(&order.naddr, order.created_at, &order.event_id) {
             continue;
         }
         let existing = store.peek_entry(&order.naddr);
@@ -310,14 +331,14 @@ pub fn sort_orders(orders: &mut [P2POrder], sort_by: OrderSortBy) {
         }
         OrderSortBy::Oldest => orders.sort_compact_by_key(|a| a.published_at.unwrap_or(a.created_at)),
         OrderSortBy::PremiumLow => orders.sort_compact_by(|a, b| {
-            let pa = a.premium.unwrap_or(0.0);
-            let pb = b.premium.unwrap_or(0.0);
-            pa.partial_cmp(&pb).unwrap_or(std::cmp::Ordering::Equal)
+            let pa = a.premium.filter(|v| v.is_finite()).unwrap_or(0.0);
+            let pb = b.premium.filter(|v| v.is_finite()).unwrap_or(0.0);
+            pa.total_cmp(&pb)
         }),
         OrderSortBy::PremiumHigh => orders.sort_compact_by(|a, b| {
-            let pa = a.premium.unwrap_or(0.0);
-            let pb = b.premium.unwrap_or(0.0);
-            pb.partial_cmp(&pa).unwrap_or(std::cmp::Ordering::Equal)
+            let pa = a.premium.filter(|v| v.is_finite()).unwrap_or(0.0);
+            let pb = b.premium.filter(|v| v.is_finite()).unwrap_or(0.0);
+            pb.total_cmp(&pa)
         }),
         OrderSortBy::AmountLow => orders.sort_compact_by(|a, b| {
             let aa = match &a.fiat_amount {
@@ -328,7 +349,9 @@ pub fn sort_orders(orders: &mut [P2POrder], sort_by: OrderSortBy) {
                 crate::utils::nip69::FiatAmount::Fixed(v) => *v,
                 crate::utils::nip69::FiatAmount::Range { min, .. } => *min,
             };
-            aa.partial_cmp(&ab).unwrap_or(std::cmp::Ordering::Equal)
+            let aa = if aa.is_finite() { aa } else { 0.0 };
+            let ab = if ab.is_finite() { ab } else { 0.0 };
+            aa.total_cmp(&ab)
         }),
         OrderSortBy::AmountHigh => orders.sort_compact_by(|a, b| {
             let aa = match &a.fiat_amount {
@@ -339,17 +362,39 @@ pub fn sort_orders(orders: &mut [P2POrder], sort_by: OrderSortBy) {
                 crate::utils::nip69::FiatAmount::Fixed(v) => *v,
                 crate::utils::nip69::FiatAmount::Range { max, .. } => *max,
             };
-            ab.partial_cmp(&aa).unwrap_or(std::cmp::Ordering::Equal)
+            let aa = if aa.is_finite() { aa } else { 0.0 };
+            let ab = if ab.is_finite() { ab } else { 0.0 };
+            ab.total_cmp(&aa)
         }),
         OrderSortBy::RatingHigh => orders.sort_compact_by(|a, b| {
-            let ra = a.rating.as_ref().map(|r| r.average()).unwrap_or(0.0);
-            let rb = b.rating.as_ref().map(|r| r.average()).unwrap_or(0.0);
-            rb.partial_cmp(&ra).unwrap_or(std::cmp::Ordering::Equal)
+            let ra = a
+                .rating
+                .as_ref()
+                .map(|r| r.average())
+                .filter(|v| v.is_finite())
+                .unwrap_or(0.0);
+            let rb = b
+                .rating
+                .as_ref()
+                .map(|r| r.average())
+                .filter(|v| v.is_finite())
+                .unwrap_or(0.0);
+            rb.total_cmp(&ra)
         }),
         OrderSortBy::RatingLow => orders.sort_compact_by(|a, b| {
-            let ra = a.rating.as_ref().map(|r| r.average()).unwrap_or(0.0);
-            let rb = b.rating.as_ref().map(|r| r.average()).unwrap_or(0.0);
-            ra.partial_cmp(&rb).unwrap_or(std::cmp::Ordering::Equal)
+            let ra = a
+                .rating
+                .as_ref()
+                .map(|r| r.average())
+                .filter(|v| v.is_finite())
+                .unwrap_or(0.0);
+            let rb = b
+                .rating
+                .as_ref()
+                .map(|r| r.average())
+                .filter(|v| v.is_finite())
+                .unwrap_or(0.0);
+            ra.total_cmp(&rb)
         }),
     }
 }
@@ -522,5 +567,36 @@ mod monotonicity_tests {
         assert!(should_accept_order(Some(&pending_old), &canceled_new));
         // Older pending revision MUST NOT resurrect a newer canceled order.
         assert!(!should_accept_order(Some(&canceled_new), &pending_old));
+    }
+
+    #[test]
+    fn canonicalize_naddr_strips_relay_hints_and_tombstones_follow_nip01() {
+        let keys = Keys::generate();
+        let coord = Coordinate::new(Kind::Custom(38383), keys.public_key()).identifier("ord-canon");
+        let plain = Nip19Coordinate::new(coord.clone(), Vec::<RelayUrl>::new())
+            .to_bech32()
+            .unwrap();
+        let hinted = Nip19Coordinate::new(
+            coord,
+            vec![RelayUrl::parse("wss://relay.mostro.network").unwrap()],
+        )
+        .to_bech32()
+        .unwrap();
+        assert_ne!(plain, hinted);
+        assert_eq!(canonicalize_naddr(&plain), canonicalize_naddr(&hinted));
+
+        clear_caches();
+        let high_id = "ff".repeat(32);
+        let low_id = "00".repeat(32);
+        record_tombstone(&plain, 500, &high_id);
+        // Older created_at is tombstoned.
+        assert!(is_superseded_by_tombstone(&hinted, 499, &low_id));
+        // Equal created_at with larger event_id is tombstoned.
+        assert!(is_superseded_by_tombstone(&hinted, 500, &high_id));
+        // Equal created_at with lexicographically smaller event_id wins under NIP-01.
+        assert!(!is_superseded_by_tombstone(&hinted, 500, &low_id));
+        // Strictly newer created_at is not tombstoned.
+        assert!(!is_superseded_by_tombstone(&hinted, 501, &high_id));
+        clear_caches();
     }
 }

@@ -155,15 +155,20 @@ fn validate_hold_invoice(
         let notional = max_order_notional_sats
             .filter(|&s| s > 0)
             .or_else(|| expected_order_sats.filter(|&s| s > 0));
-        let pct_bond = match (bond_amount_pct.filter(|p| p.is_finite() && *p >= 0.0 && *p <= 1.0), notional) {
+        let valid_pct = bond_amount_pct.filter(|p| p.is_finite() && *p >= 0.0 && *p <= 1.0);
+        let pct_bond = match (valid_pct, notional) {
             (Some(pct), Some(n)) => Some(((n as f64) * pct).ceil() as u64),
             _ => None,
         };
         let base_bond = bond_base_amount_sats;
+        // When `notional` is unknown on a market-priced order while a percentage
+        // bond rate is active (`pct > 0`), `bond_base_amount_sats` is ONLY the
+        // minimum floor — never treat it as a ceiling or larger maker bonds will
+        // be hard-blocked. Only cap by `base_bond` when no percentage rate applies.
         let expected_bond = match (pct_bond, base_bond) {
             (Some(a), Some(b)) => Some(a.max(b)),
             (Some(a), None) => Some(a),
-            (None, Some(b)) if notional.is_none() => Some(b),
+            (None, Some(b)) if notional.is_none() && valid_pct.is_none_or(|p| p == 0.0) => Some(b),
             _ => None,
         };
         if let Some(exp) = expected_bond
@@ -559,6 +564,7 @@ pub fn HoldInvoicePanel(props: HoldInvoicePanelProps) -> Element {
 
             if let Some(deadline) = deadline_secs {
                 HoldInvoiceCountdown {
+                    key: "{deadline}",
                     deadline_secs: deadline,
                     expiry_label,
                     expired_label,
@@ -934,5 +940,41 @@ mod tests {
         )
         .unwrap();
         assert_eq!(sats, 10_030);
+    }
+
+    #[test]
+    fn hold_invoice_allows_market_order_maker_bond_above_base_but_enforces_ceiling() {
+        // Market-priced maker bond (`expected_trade_sats = None`) where percentage bond
+        // exceeds `bond_base_amount_sats` (e.g., 15,000 sats vs 1,000 base) must pass (`C11`).
+        let bond_15k = make_bolt11(Currency::Bitcoin, 15_000_000);
+        let sats = validate_hold_invoice(
+            &bond_15k,
+            &[Currency::Bitcoin],
+            true,
+            None,
+            None,
+            Some(0.006),
+            Some(0.10),
+            Some(1_000),
+        )
+        .expect("market-order percentage bond above base must be allowed");
+        assert_eq!(sats, 15_000);
+
+        // With known notional trade sats = 100,000 and 10% bond (10,000), a 50,000 sat bond
+        // far above the expected bond must still be rejected.
+        let oversized = make_bolt11(Currency::Bitcoin, 50_000_000);
+        assert!(
+            validate_hold_invoice(
+                &oversized,
+                &[Currency::Bitcoin],
+                true,
+                Some(100_000),
+                None,
+                Some(0.006),
+                Some(0.10),
+                Some(1_000),
+            )
+            .is_err()
+        );
     }
 }

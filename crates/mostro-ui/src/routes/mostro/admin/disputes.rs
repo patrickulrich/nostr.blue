@@ -16,6 +16,43 @@ use crate::stores::mostro::{
 };
 use dioxus::prelude::*;
 use nostr::prelude::*;
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
+use std::time::Duration;
+
+async fn fetch_daemon_disputes(pk: PublicKey, relays: &[String]) -> Result<usize, String> {
+    ensure_node_relays_connected().await;
+    let client = crate::stores::nostr_client::get_client()
+        .ok_or_else(|| "Nostr client not initialized".to_string())?;
+    let filter = Filter::new()
+        .kind(Kind::Custom(38386))
+        .author(pk)
+        .limit(100);
+    let targets: Vec<_> = relays
+        .iter()
+        .filter_map(|u| nostr::types::RelayUrl::parse(u).ok())
+        .map(|url| (url, vec![filter.clone()]))
+        .collect();
+    if targets.is_empty() {
+        log::warn!("Dispute backfill skipped: no valid daemon relays configured (fail-closed)");
+        return Err("No valid daemon relays configured".to_string());
+    }
+    let target = crate::stores::nostr_client::FetchTarget::Targeted(targets);
+    let events = crate::stores::nostr_client::fetch_with_client(
+        &client,
+        target,
+        crate::stores::nostr_client::FetchProfile::Std,
+    )
+    .await
+    .map_err(|e| format!("{e}"))?;
+    let mut parsed_count = 0usize;
+    for event in events.into_iter() {
+        if let Some(d) = dispute_store::parse_dispute_event(&event) {
+            dispute_store::upsert(d);
+            parsed_count += 1;
+        }
+    }
+    Ok(parsed_count)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DisputeFilter {
@@ -30,6 +67,7 @@ enum DisputeFilter {
 #[component]
 pub fn MostroAdminDisputes() -> Element {
     let nav = navigator();
+    let toast = consume_toast();
     let client_initialized = *crate::stores::nostr_client::CLIENT_INITIALIZED.read();
     let mut recovering_inbox = use_signal(|| false);
     let mut active_filter = use_signal(|| DisputeFilter::NeedsAttention);
@@ -82,39 +120,8 @@ pub fn MostroAdminDisputes() -> Element {
         backfilled_for.set(Some(dedup_key));
         let relays = cfg.relays.clone();
         spawn(async move {
-            ensure_node_relays_connected().await;
-            let Some(client) = crate::stores::nostr_client::get_client() else {
-                return;
-            };
-            let filter = Filter::new()
-                .kind(Kind::Custom(38386))
-                .author(pk)
-                .limit(100);
-            let targets: Vec<_> = relays
-                .iter()
-                .filter_map(|u| nostr::types::RelayUrl::parse(u).ok())
-                .map(|url| (url, vec![filter.clone()]))
-                .collect();
-            let target = if targets.is_empty() {
-                crate::stores::nostr_client::FetchTarget::Auto(vec![filter])
-            } else {
-                crate::stores::nostr_client::FetchTarget::Targeted(targets)
-            };
-            match crate::stores::nostr_client::fetch_with_client(
-                &client,
-                target,
-                crate::stores::nostr_client::FetchProfile::Std,
-            )
-            .await
-            {
-                Ok(events) => {
-                    for event in events.into_iter() {
-                        if let Some(d) = dispute_store::parse_dispute_event(&event) {
-                            dispute_store::upsert(d);
-                        }
-                    }
-                }
-                Err(e) => log::warn!("Failed to fetch disputes: {e}"),
+            if let Err(e) = fetch_daemon_disputes(pk, &relays).await {
+                log::warn!("Failed to fetch disputes: {e}");
             }
             solver_dms::backfill_solver_inbox(&akeys, pk, &relays).await;
         });
@@ -126,7 +133,10 @@ pub fn MostroAdminDisputes() -> Element {
         let serbero_filter = if client_initialized && !trusted.is_empty() {
             admin_keys_opt
                 .as_ref()
-                .map(|k| nostrblue_mostro::solver_dm::solver_dm_filter(&trusted, k.public_key()).limit(0))
+                .map(|k| {
+                    nostrblue_mostro::solver_dm::solver_dm_filter(&trusted, k.public_key())
+                        .since(crate::stores::mostro::client::live_since_timestamp())
+                })
         } else {
             None
         };
@@ -159,7 +169,7 @@ pub fn MostroAdminDisputes() -> Element {
             Filter::new()
                 .kind(Kind::Custom(38386))
                 .author(pk)
-                .limit(0)
+                .since(crate::stores::mostro::client::live_since_timestamp())
         });
         crate::hooks::use_relay_subscription_to(
             live_f,
@@ -301,7 +311,31 @@ pub fn MostroAdminDisputes() -> Element {
                                     let relays = relays.clone();
                                     recovering_inbox.set(true);
                                     spawn(async move {
+                                        let disputes_res = fetch_daemon_disputes(pk, &relays).await;
                                         solver_dms::backfill_solver_inbox(&keys, pk, &relays).await;
+                                        let handoff_count = solver_dms::unacknowledged_handoffs().len();
+                                        match disputes_res {
+                                            Ok(n) => {
+                                                toast.info(
+                                                    "Disputes & inbox synced".to_string(),
+                                                    ToastOptions::new()
+                                                        .description(format!(
+                                                            "Synced {n} dispute event(s) and {handoff_count} open handoff(s)."
+                                                        ))
+                                                        .duration(Duration::from_secs(3)),
+                                                );
+                                            }
+                                            Err(e) => {
+                                                toast.warning(
+                                                    "Partial sync".to_string(),
+                                                    ToastOptions::new()
+                                                        .description(format!(
+                                                            "Solver inbox synced, but dispute list fetch failed: {e}"
+                                                        ))
+                                                        .duration(Duration::from_secs(4)),
+                                                );
+                                            }
+                                        }
                                         recovering_inbox.set(false);
                                     });
                                 }

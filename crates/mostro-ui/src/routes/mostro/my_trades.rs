@@ -160,10 +160,16 @@ pub fn MostroMyTrades() -> Element {
     });
 
     let node_cfg = MOSTRO_NODE_CONFIG.read().clone();
-    let requires_payer = node_cfg
+    let default_requires_payer = node_cfg
         .as_ref()
         .and_then(|c| c.payer_declaration_required)
         .unwrap_or(false);
+    let requires_payer_for = |t: &Trade| -> bool {
+        mostro::resolve_daemon_for_trade(t)
+            .ok()
+            .and_then(|r| r.config.payer_declaration_required)
+            .unwrap_or(default_requires_payer)
+    };
     let now_secs = crate::platform::timestamp::now_secs() as i64;
     let viewing_all_daemons = *show_all_daemons.read();
     let all_snapshot: Rc<Vec<Trade>> = all_trades_memo.read().clone();
@@ -174,8 +180,8 @@ pub fn MostroMyTrades() -> Element {
     };
     let mut sorted = base_list;
     sorted.sort_compact_by(|a, b| {
-        let a_act = a.next_step(now_secs, requires_payer).is_user_action();
-        let b_act = b.next_step(now_secs, requires_payer).is_user_action();
+        let a_act = a.next_step(now_secs, requires_payer_for(a)).is_user_action();
+        let b_act = b.next_step(now_secs, requires_payer_for(b)).is_user_action();
         b_act.cmp(&a_act).then_with(|| b.updated_at.cmp(&a.updated_at))
     });
 
@@ -185,7 +191,7 @@ pub fn MostroMyTrades() -> Element {
     let count_for = |b: TradeBucket| -> usize {
         sorted
             .iter()
-            .filter(|t| trade_matches_bucket(t, b, now_secs, requires_payer))
+            .filter(|t| trade_matches_bucket(t, b, now_secs, requires_payer_for(t)))
             .count()
     };
     let action_count = count_for(TradeBucket::ActionNeeded);
@@ -210,10 +216,11 @@ pub fn MostroMyTrades() -> Element {
     let q_lower = search_query.read().trim().to_ascii_lowercase();
     let visible: Vec<Trade> = sorted
         .iter()
-        .filter(|t| trade_matches_bucket(t, current_bucket, now_secs, requires_payer))
+        .filter(|t| trade_matches_bucket(t, current_bucket, now_secs, requires_payer_for(t)))
         .filter(|t| trade_matches_search(t, &q_lower))
         .cloned()
         .collect();
+    let visible_for_export = visible.clone();
 
     let deletable_ids: Vec<String> = sorted
         .iter()
@@ -231,7 +238,10 @@ pub fn MostroMyTrades() -> Element {
     );
 
     let on_delete_single = use_callback(move |oid: String| {
+        let dispute_id = mostro::find_by_order_id(&oid).and_then(|t| t.dispute_id);
         mostro::remove_trade(&oid);
+        mostro::chat_log::delete_chat_for_trade(&oid, dispute_id.as_deref());
+        mostro::chat_read_state::clear_for_trade(&oid, dispute_id.as_deref());
         spawn(async move {
             let _ = trade_store::publish().await;
             toast.info(
@@ -329,12 +339,12 @@ pub fn MostroMyTrades() -> Element {
                                     "Clean closed ({deletable_count})"
                                 }
                             }
-                            if has_trades {
+                            if !visible_for_export.is_empty() {
                                 button {
                                     r#type: "button",
                                     class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-border bg-card hover:bg-accent text-xs font-medium text-foreground transition cursor-pointer",
                                     title: "Export visible trades as CSV",
-                                    onclick: move |_| export_trades_csv(viewing_all_daemons),
+                                    onclick: move |_| export_trades_csv(&visible_for_export, toast),
                                     DownloadArrowIcon { class: "w-3.5 h-3.5".to_string() }
                                     "Export CSV"
                                 }
@@ -460,7 +470,7 @@ pub fn MostroMyTrades() -> Element {
                                             "data-virtual-index": "{idx}",
                                             TradeCardCompact {
                                                 trade: trade.clone(),
-                                                requires_payer_declaration: requires_payer,
+                                                requires_payer_declaration: requires_payer_for(trade),
                                                 show_daemon_badge: viewing_all_daemons,
                                                 can_relist,
                                                 on_delete: can_delete.then_some(on_delete_single),
@@ -493,12 +503,22 @@ pub fn MostroMyTrades() -> Element {
                             destructive: true,
                             on_confirm: move |_| {
                                 clean_confirm_open.set(false);
-                                let kept: Vec<Trade> = trade_store::TRADES
-                                    .peek()
-                                    .iter()
-                                    .filter(|t| !ids_to_remove.contains(&t.order_id))
-                                    .cloned()
-                                    .collect();
+                                let current_trades = trade_store::TRADES.peek().clone();
+                                let mut kept = Vec::with_capacity(current_trades.len());
+                                for t in current_trades {
+                                    if ids_to_remove.contains(&t.order_id) {
+                                        mostro::chat_log::delete_chat_for_trade(
+                                            &t.order_id,
+                                            t.dispute_id.as_deref(),
+                                        );
+                                        mostro::chat_read_state::clear_for_trade(
+                                            &t.order_id,
+                                            t.dispute_id.as_deref(),
+                                        );
+                                    } else {
+                                        kept.push(t);
+                                    }
+                                }
                                 trade_store::replace_all_trades(kept);
                                 spawn(async move {
                                     let _ = trade_store::publish().await;
@@ -540,16 +560,11 @@ fn csv_escape_cell(value: &str) -> String {
     }
 }
 
-fn export_trades_csv(all_daemons: bool) {
-    let trades = if all_daemons {
-        trade_store::TRADES.read().clone()
-    } else {
-        trade_store::all_trades_for_daemon()
-    };
+fn export_trades_csv(trades: &[Trade], toast: nostrblue_ui::toast::Toasts) {
     let mut csv = String::from(
         "Order ID,Daemon,Kind,Role,Fiat Amount,Fiat Code,Sats,Premium,Status,Payment Methods,Created,Updated\n",
     );
-    for t in &trades {
+    for t in trades {
         let methods = t.payment_methods.join("; ");
         csv.push_str(&format!(
             "{},{},{},{},{},{},{},{},{},{},{},{}\n",
@@ -568,7 +583,6 @@ fn export_trades_csv(all_daemons: bool) {
         ));
     }
     if let Err(e) = crate::platform::download::save_file("mostro-trades.csv", &csv, "text/csv") {
-        let toast = nostrblue_ui::toast::consume_toast();
         toast.error(
             "Export failed".to_string(),
             nostrblue_ui::toast::ToastOptions::new()

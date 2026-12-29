@@ -36,7 +36,7 @@ pub fn set_pending_deep_link(order_id: String) {
 
 /// Consume (take) the pending deep link, returning it for navigation.
 pub fn take_pending_deep_link() -> Option<String> {
-    let pending = PENDING_DEEP_LINK.read().clone();
+    let pending = PENDING_DEEP_LINK.peek().clone();
     if pending.is_some() {
         *PENDING_DEEP_LINK.write() = None;
     }
@@ -58,10 +58,12 @@ static NATIVE_DEEPLINK_NOTIFY: std::sync::LazyLock<tokio::sync::Notify> =
     std::sync::LazyLock::new(tokio::sync::Notify::new);
 
 /// Wake the native Mostro deep-link handler after writing `"mostro_pending_deeplink"`.
+/// Uses `notify_one()` (not `notify_waiters()`) so a permit is retained if the
+/// receiver is currently awaiting `process_mostro_url`.
 #[cfg(not(feature = "web"))]
 #[allow(dead_code)]
 pub fn notify_native_deeplink() {
-    NATIVE_DEEPLINK_NOTIFY.notify_waiters();
+    NATIVE_DEEPLINK_NOTIFY.notify_one();
 }
 
 /// Suspend until a native Mostro deep-link wake signal arrives (replaces 2s disk polling).

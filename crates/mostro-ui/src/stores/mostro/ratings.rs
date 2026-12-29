@@ -5,15 +5,13 @@
 //! as NIP-33 parameterized replaceable events with `y=mostro z=rating`
 //! platform tags.
 //!
-//! **d-tag keying caveat** (daemon-side bug, tracked upstream): the spec
-//! (`mostro/docs/SEPARATE_EVENT_KINDS_SPEC.md` §Rating) says `d` = the
-//! rated user's master pubkey, but mostrod 0.18.x keys it by the *rater's*
-//! single-use trade key (`mostro/src/app/rate_user.rs:23-35` resolves the
-//! sender-side key). A `#d` query by the counterparty's pubkey can
-//! therefore never match — the fetch below is kept as best-effort for
-//! future fixed daemons. The authoritative in-trade source is the inline
-//! `Payload::Peer.reputation` snapshot (`record_peer_reputation`), which
-//! current mostrod leaves `None` until it populates it.
+//! **Reputation keying**: per `mostro/src/nip33.rs` and
+//! `mostro/docs/SEPARATE_EVENT_KINDS_SPEC.md`, the daemon keys kind 38384
+//! parameterized replaceable rating events by `d` = the rated user's master
+//! pubkey (for non-privacy-mode users). Queries by `#d = counterparty_pubkey`
+//! on the daemon's own relays return the daemon's aggregated rating when
+//! available, complementing inline `Payload::Peer.reputation` snapshots
+//! (`record_peer_reputation`).
 //!
 //! See `mostro/src/nip33.rs:83-96` and `mostro-core/src/rating.rs`.
 

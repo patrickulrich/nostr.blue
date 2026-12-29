@@ -9,8 +9,8 @@ use nostrblue_core::lifecycle::{
 use nostrblue_core::route_paths;
 use nostrblue_core::stores::auth_store;
 use nostrblue_icons::{
-    ArrowLeftIcon, CheckCircleIcon, CheckIcon, KeyIcon, LockIcon, QrCodeIcon, RotateCwIcon,
-    ShieldIcon, SpinnerIcon, XIcon,
+    AlertTriangleIcon, ArrowLeftIcon, CheckCircleIcon, CheckIcon, KeyIcon, LockIcon, QrCodeIcon,
+    RotateCwIcon, ShieldIcon, SpinnerIcon, XIcon,
 };
 use nostrblue_ui::toast::{ToastOptions, consume_toast};
 
@@ -161,92 +161,121 @@ pub fn MarmotDevices() -> Element {
                         }
 
                         if let Some(ref st) = pairing_status {
-                            div { class: "rounded-xl border border-primary/40 bg-primary/5 p-3.5 space-y-3",
-                                div { class: "flex items-center justify-between text-xs",
-                                    span { class: "font-semibold text-foreground", "Role: {st.role}" }
-                                    span { class: "px-2 py-0.5 rounded-full bg-primary/15 text-primary font-semibold",
-                                        "{st.phase}"
-                                    }
-                                }
-                                if !st.sas_emojis.is_empty() {
-                                    div { class: "space-y-1.5",
-                                        p { class: "text-[11px] font-semibold text-muted-foreground",
-                                            "Verify these 7 emojis match your other device:"
+                            {
+                                let phase_label = match st.phase.as_str() {
+                                    "awaiting_answer" => "Waiting for existing device",
+                                    "requested" => "Incoming link request",
+                                    "answered" => "Answered — waiting for SAS code",
+                                    "comparing" => "Compare 7-emoji code",
+                                    "peer_confirmed" => "Other device confirmed — confirm match",
+                                    "waiting_for_peer_confirm" => "Confirmed — waiting for other device",
+                                    "awaiting_new_device_confirm" => "Confirmed — waiting for new device",
+                                    "linked" => "Linked",
+                                    "ended" => "Session ended",
+                                    other => other,
+                                };
+                                let can_confirm_sas = !st.sas_emojis.is_empty()
+                                    && matches!(st.phase.as_str(), "comparing" | "peer_confirmed");
+                                rsx! {
+                                    div { class: "rounded-xl border border-primary/40 bg-primary/5 p-3.5 space-y-3",
+                                        div { class: "flex items-center justify-between text-xs",
+                                            span { class: "font-semibold text-foreground", "Role: {st.role}" }
+                                            span { class: "px-2 py-0.5 rounded-full bg-primary/15 text-primary font-semibold",
+                                                "{phase_label}"
+                                            }
                                         }
-                                        div { class: "grid grid-cols-7 gap-1.5 text-center",
-                                            for sas in &st.sas_emojis {
-                                                div {
-                                                    key: "sas-{sas.description}",
-                                                    class: "rounded-xl bg-background border border-border p-2 space-y-0.5",
-                                                    div { class: "text-xl leading-none", "{sas.symbol}" }
-                                                    div { class: "text-[9px] text-muted-foreground truncate", "{sas.description}" }
+                                        if st.competing_requests {
+                                            div { class: "rounded-xl bg-amber-500/12 border border-amber-500/30 p-2.5 text-xs text-amber-700 dark:text-amber-300 flex items-start gap-2",
+                                                AlertTriangleIcon { class: "w-4 h-4 shrink-0 mt-0.5".to_string() }
+                                                span { "Multiple device pairing requests detected simultaneously. Cancel unless you initiated all of them." }
+                                            }
+                                        }
+                                        if !st.sas_emojis.is_empty() {
+                                            div { class: "space-y-1.5",
+                                                p { class: "text-[11px] font-semibold text-muted-foreground",
+                                                    "Verify these 7 emojis match your other device:"
+                                                }
+                                                div { class: "grid grid-cols-7 gap-1.5 text-center",
+                                                    for sas in &st.sas_emojis {
+                                                        div {
+                                                            key: "sas-{sas.description}",
+                                                            class: "rounded-xl bg-background border border-border p-2 space-y-0.5",
+                                                            div { class: "text-xl leading-none", "{sas.symbol}" }
+                                                            div { class: "text-[9px] text-muted-foreground truncate", "{sas.description}" }
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
-                                    }
-                                }
-                                div { class: "flex items-center gap-2 flex-wrap",
-                                    if st.phase.eq_ignore_ascii_case("requested") {
-                                        button {
-                                            r#type: "button",
-                                            disabled: *busy.read(),
-                                            class: "px-3.5 py-2 rounded-xl bg-primary text-primary-foreground text-xs font-semibold cursor-pointer",
-                                            onclick: move |_| {
-                                                busy.set(true);
-                                                let toast = toast;
-                                                spawn(async move {
-                                                    if let Some(port) = marmot_ui_port()
-                                                        && let Err(e) = port.pairing_answer_existing_device().await
-                                                    {
-                                                        toast.error(format!("Answer failed: {e}"), ToastOptions::new());
-                                                    }
-                                                    busy.set(false);
-                                                });
-                                            },
-                                            "Answer Request"
+                                        if st.phase == "linked" {
+                                            p { class: "text-xs text-emerald-600 dark:text-emerald-400 font-medium",
+                                                "SAS verified and device link committed. Your new device will join the encrypted device group automatically."
+                                            }
                                         }
-                                    }
-                                    if !st.sas_emojis.is_empty() && !st.phase.eq_ignore_ascii_case("completed") {
-                                        button {
-                                            r#type: "button",
-                                            disabled: *busy.read(),
-                                            class: "inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-600 text-white text-xs font-semibold cursor-pointer",
-                                            onclick: {
-                                                let dgid = active_device_group_id.clone();
-                                                move |_| {
-                                                    let dgid = dgid.clone();
-                                                    let toast = toast;
+                                        div { class: "flex items-center gap-2 flex-wrap",
+                                            if st.phase.eq_ignore_ascii_case("requested") {
+                                                button {
+                                                    r#type: "button",
+                                                    disabled: *busy.read(),
+                                                    class: "px-3.5 py-2 rounded-xl bg-primary text-primary-foreground text-xs font-semibold cursor-pointer",
+                                                    onclick: move |_| {
+                                                        busy.set(true);
+                                                        let toast = toast;
+                                                        spawn(async move {
+                                                            if let Some(port) = marmot_ui_port()
+                                                                && let Err(e) = port.pairing_answer_existing_device().await
+                                                            {
+                                                                toast.error(format!("Answer failed: {e}"), ToastOptions::new());
+                                                            }
+                                                            busy.set(false);
+                                                        });
+                                                    },
+                                                    "Answer Request"
+                                                }
+                                            }
+                                            if can_confirm_sas {
+                                                button {
+                                                    r#type: "button",
+                                                    disabled: *busy.read(),
+                                                    class: "inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-600 text-white text-xs font-semibold cursor-pointer",
+                                                    onclick: {
+                                                        let dgid = active_device_group_id.clone();
+                                                        move |_| {
+                                                            let dgid = dgid.clone();
+                                                            let toast = toast;
+                                                            busy.set(true);
+                                                            spawn(async move {
+                                                                if let Some(port) = marmot_ui_port() {
+                                                                    match port.pairing_confirm_sas(dgid).await {
+                                                                        Ok(_) => toast.success("SAS confirmed".to_string(), ToastOptions::new()),
+                                                                        Err(e) => toast.error(format!("Confirm failed: {e}"), ToastOptions::new()),
+                                                                    }
+                                                                }
+                                                                busy.set(false);
+                                                            });
+                                                        }
+                                                    },
+                                                    CheckIcon { class: "w-3.5 h-3.5".to_string() }
+                                                    "Confirm 7 Emojis Match"
+                                                }
+                                            }
+                                            button {
+                                                r#type: "button",
+                                                disabled: *busy.read(),
+                                                class: "inline-flex items-center gap-1 px-3 py-2 rounded-xl border border-border bg-background hover:bg-accent text-xs font-medium text-muted-foreground hover:text-foreground cursor-pointer",
+                                                onclick: move |_| {
                                                     busy.set(true);
                                                     spawn(async move {
                                                         if let Some(port) = marmot_ui_port() {
-                                                            match port.pairing_confirm_sas(dgid).await {
-                                                                Ok(_) => toast.success("SAS confirmed".to_string(), ToastOptions::new()),
-                                                                Err(e) => toast.error(format!("Confirm failed: {e}"), ToastOptions::new()),
-                                                            }
+                                                            let _ = port.pairing_cancel().await;
                                                         }
                                                         busy.set(false);
                                                     });
-                                                }
-                                            },
-                                            CheckIcon { class: "w-3.5 h-3.5".to_string() }
-                                            "Confirm 7 Emojis Match"
+                                                },
+                                                XIcon { class: "w-3.5 h-3.5".to_string() }
+                                                if matches!(st.phase.as_str(), "linked" | "ended") { "Dismiss" } else { "Cancel" }
+                                            }
                                         }
-                                    }
-                                    button {
-                                        r#type: "button",
-                                        disabled: *busy.read(),
-                                        class: "inline-flex items-center gap-1 px-3 py-2 rounded-xl border border-border bg-background hover:bg-accent text-xs font-medium text-muted-foreground hover:text-foreground cursor-pointer",
-                                        onclick: move |_| {
-                                            busy.set(true);
-                                            spawn(async move {
-                                                if let Some(port) = marmot_ui_port() {
-                                                    let _ = port.pairing_cancel().await;
-                                                }
-                                                busy.set(false);
-                                            });
-                                        },
-                                        XIcon { class: "w-3.5 h-3.5".to_string() }
-                                        "Cancel"
                                     }
                                 }
                             }

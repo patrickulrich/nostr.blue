@@ -9,7 +9,7 @@
 //! - 1-click Copy button on every message bubble.
 //! - Bounded inline decrypted image thumbnails (`image/png|jpeg|webp|gif` ONLY)
 //!   with `open_lightbox` + clean `revoke_object_url` on unmount.
-//! - Unified `10 MiB` (`MAX_ATTACHMENT_BYTES`) file cap & safe MIME allowlist.
+//! - Unified `25 MiB` (`MAX_ATTACHMENT_BYTES`) file cap & safe MIME allowlist.
 
 use crate::components::chat::timeline::ChatTimeline;
 use crate::components::icons::{CheckIcon, CopyIcon, FileIcon, LockIcon, SendIcon, SpinnerIcon};
@@ -122,6 +122,7 @@ fn resolve_sender_role(
     is_serbero: bool,
     buyer_pubkey: Option<&str>,
     seller_pubkey: Option<&str>,
+    peer_role_override: Option<ChatSenderRole>,
 ) -> ChatSenderRole {
     if flavor == ChatFlavor::Observer {
         if buyer_pubkey.is_some_and(|pk| pk.eq_ignore_ascii_case(&msg.sender_hex)) {
@@ -134,6 +135,9 @@ fn resolve_sender_role(
     }
     if msg.is_me {
         return ChatSenderRole::You;
+    }
+    if let Some(override_role) = peer_role_override {
+        return override_role;
     }
     match flavor {
         ChatFlavor::Trade => ChatSenderRole::Counterparty,
@@ -293,6 +297,17 @@ pub fn EncryptedChat(
     buyer_pubkey: Option<String>,
     #[props(default)]
     seller_pubkey: Option<String>,
+    /// Optional explicit role badge for non-self messages (e.g. `Buyer` /
+    /// `Seller` inside the Solver workbench dispute chat panes, `H20`).
+    #[props(default)]
+    peer_role_override: Option<ChatSenderRole>,
+    /// True when an encrypted attachment uploaded to Blossom but DM delivery
+    /// failed and can be retried without re-uploading (`M21`).
+    #[props(default = false)]
+    has_pending_attachment: bool,
+    /// Callback to retry sending a staged attachment DM without re-uploading (`M21`).
+    #[props(default)]
+    on_retry_attachment: Option<EventHandler<()>>,
     /// Show bottom text/file composer bar (`false` for read-only Observer Mode).
     #[props(default = true)]
     show_composer: bool,
@@ -365,6 +380,7 @@ pub fn EncryptedChat(
                                     is_serbero,
                                     buyer_pubkey.as_deref(),
                                     seller_pubkey.as_deref(),
+                                    peer_role_override,
                                 );
                                 rsx! {
                                     ChatBubble {
@@ -380,10 +396,21 @@ pub fn EncryptedChat(
                 }
             }
 
-            // Inline upload / validation error
+            // Inline upload / validation error (plus 1-click DM retry when blob is already uploaded)
             if let Some(reason) = active_error.as_ref() {
-                div { class: "px-3.5 py-1.5 bg-destructive/10 border-t border-destructive/25 text-xs text-destructive shrink-0",
-                    "{reason}"
+                div { class: "px-3.5 py-1.5 bg-destructive/10 border-t border-destructive/25 text-xs text-destructive flex items-center justify-between gap-2 shrink-0",
+                    span { class: "min-w-0 break-words", "{reason}" }
+                    if has_pending_attachment {
+                        if let Some(on_retry) = on_retry_attachment {
+                            button {
+                                r#type: "button",
+                                class: "px-2 py-0.5 rounded-md bg-destructive text-destructive-foreground font-semibold text-[11px] hover:bg-destructive/90 transition disabled:opacity-50 cursor-pointer shrink-0",
+                                disabled: uploading,
+                                onclick: move |_| on_retry.call(()),
+                                "Retry Send"
+                            }
+                        }
+                    }
                 }
             }
 
@@ -401,7 +428,7 @@ pub fn EncryptedChat(
                         class: "p-2 rounded-xl border border-border text-muted-foreground hover:text-foreground hover:bg-accent transition disabled:opacity-50 cursor-pointer shrink-0",
                         r#type: "button",
                         disabled: locked || uploading,
-                        title: "Attach encrypted receipt or file (max 10 MB)",
+                        title: "Attach encrypted receipt or file (max 25 MB)",
                         "aria-label": "Attach file",
                         onclick: move |_| picker.pick(ATTACHMENT_SPEC, picked),
                         if uploading {

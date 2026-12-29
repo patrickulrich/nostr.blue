@@ -81,6 +81,15 @@ const LEGACY_NIP78_CACHE_KEYS: [&str; 18] = [
 /// Synchronous; the resets that must await are in
 /// [`reset_all_account_state_async`].
 pub fn reset_all_account_state(pubkey: Option<&str>) {
+    // Run Mostro storage sweep BEFORE `reset_account_signals()` clears `TRADES`
+    // and `MOSTRO_NODE_CONFIG`, so chat/backfill cleanup sees active trade and
+    // daemon IDs (`H15`).
+    #[cfg(feature = "mostro")]
+    if let Some(port) = nostrblue_core::lifecycle::mostro_runtime_port() {
+        port.reset_state_for_account(pubkey);
+    } else {
+        crate::routes::mostro_split::reset_mostro_storage_lightweight(pubkey);
+    }
     reset_account_signals();
     // The device-local broadcast list and SOCKS5/Tor proxy survive logout;
     // re-seed both signals from their device-local copies.
@@ -91,12 +100,6 @@ pub fn reset_all_account_state(pubkey: Option<&str>) {
         .resolve()
         .proxy_url()
         .set(crate::stores::settings_store::load_device_proxy_url());
-    #[cfg(feature = "mostro")]
-    if let Some(port) = nostrblue_core::lifecycle::mostro_runtime_port() {
-        port.reset_state_for_account(pubkey);
-    } else {
-        crate::routes::mostro_split::reset_mostro_storage_lightweight(pubkey);
-    }
     for key in LEGACY_NIP78_CACHE_KEYS {
         let _ = crate::platform::storage::delete(key);
     }
@@ -661,6 +664,7 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("crates/mostro-ui/src/stores/mostro/health_store.rs", "DAEMON_HEALTH", "crates/mostro-ui/src/stores/mostro/health_store.rs"),
     ("crates/mostro-ui/src/stores/mostro/keys.rs", "MOSTRO_KEYS", "crates/mostro-ui/src/stores/mostro/keys.rs"),
     ("crates/mostro-ui/src/stores/mostro/keys.rs", "MOSTRO_PRIVACY_MODE", "crates/mostro-ui/src/stores/mostro/keys.rs"),
+    ("crates/mostro-ui/src/stores/mostro/mod.rs", "ACTIVE_TRADE_CHAT_CHANNEL", "crates/mostro-ui/src/stores/mostro/mod.rs"),
     ("crates/mostro-ui/src/stores/mostro/mod.rs", "ACTIVE_TRADE_VIEW_ID", "crates/mostro-ui/src/stores/mostro/mod.rs"),
     ("crates/mostro-ui/src/stores/mostro/mod.rs", "MOSTRO_BACKGROUND_TOASTS", "crates/mostro-ui/src/stores/mostro/mod.rs"),
     ("crates/mostro-ui/src/stores/mostro/mod.rs", "MOSTRO_OVERLAY_DISMISS_NONCE", "crates/mostro-ui/src/stores/mostro/mod.rs"),
@@ -800,11 +804,13 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("crates/social-spaces/src/stores/group_store/mod.rs", "MUTED_GROUPS", "crates/social-spaces/src/stores/group_store/mod.rs"),
     ("crates/social-spaces/src/stores/group_store/mod.rs", "USER_GROUP_RELAYS", "crates/social-spaces/src/stores/group_store/mod.rs"),
     ("crates/core/src/lifecycle.rs", "ACTIVE_MLS_GROUP", "stores/social/marmot_store.rs"),
+    ("crates/core/src/lifecycle.rs", "MARMOT_GROUP_ALERTS", "stores/social/marmot_store.rs"),
     ("crates/core/src/lifecycle.rs", "MARMOT_GROUPS", "stores/social/marmot_store.rs"),
     ("crates/core/src/lifecycle.rs", "MARMOT_KEY_PACKAGE_REF", "stores/social/marmot_store.rs"),
     ("crates/core/src/lifecycle.rs", "MARMOT_MESSAGES", "stores/social/marmot_store.rs"),
     ("crates/core/src/lifecycle.rs", "MARMOT_MESSAGES_REVISION", "stores/social/marmot_store.rs"),
     ("crates/core/src/lifecycle.rs", "MARMOT_PAIRING_STATUS", "stores/social/marmot_store.rs"),
+    ("crates/core/src/lifecycle.rs", "MARMOT_PENDING_SENDS", "stores/social/marmot_store.rs"),
     ("crates/core/src/lifecycle.rs", "MARMOT_PENDING_WELCOMES", "stores/social/marmot_store.rs"),
     ("crates/core/src/lifecycle.rs", "UNIFIED_CHAT_INDEX", "stores/social/unified_messages.rs"),
     ("crates/core/src/lifecycle.rs", "UNIFIED_CHAT_ROWS", "stores/social/unified_messages.rs"),
@@ -1650,6 +1656,8 @@ mod tests {
     fn seed_mostro_memory() {
         *mostro::TRADE_UNREAD.write() = 3;
         *mostro::ACTIVE_TRADE_VIEW_ID.write() = Some("order-seed".to_string());
+        *mostro::ACTIVE_TRADE_CHAT_CHANNEL.write() =
+            Some(("order-seed".to_string(), mostro::chat_read_state::PEER));
         *mostro::MOSTRO_BACKGROUND_TOASTS.write() = vec![("a".to_string(), "b".to_string())];
         *mostro::MOSTRO_OVERLAY_OPEN_COUNT.write() = 2;
         *mostro::MOSTRO_OVERLAY_DISMISS_NONCE.write() = 5;
@@ -1796,6 +1804,7 @@ mod tests {
         use crate::stores::entity_store::EntityStoreExt;
         *mostro::TRADE_UNREAD.peek() == 0
             && mostro::ACTIVE_TRADE_VIEW_ID.peek().is_none()
+            && mostro::ACTIVE_TRADE_CHAT_CHANNEL.peek().is_none()
             && mostro::MOSTRO_BACKGROUND_TOASTS.peek().is_empty()
             && *mostro::MOSTRO_OVERLAY_OPEN_COUNT.peek() == 0
             && *mostro::MOSTRO_OVERLAY_DISMISS_NONCE.peek() == 0

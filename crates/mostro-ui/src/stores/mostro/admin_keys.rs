@@ -43,12 +43,22 @@ pub struct AdminKeys {
 pub static ADMIN_KEYS: GlobalSignal<Option<AdminKeys>> = Signal::global(|| None);
 
 pub fn try_get() -> Option<AdminKeys> {
+    dioxus::core::Runtime::try_current()?;
     ADMIN_KEYS.read().clone()
+}
+
+/// Non-tracking peek accessor for async/background stores (`L4`).
+pub fn try_peek() -> Option<AdminKeys> {
+    dioxus::core::Runtime::try_current()?;
+    ADMIN_KEYS.peek().clone()
 }
 
 /// Load a persisted admin/solver key for the active account, if present.
 pub fn init() {
-    if ADMIN_KEYS.read().is_some() {
+    if dioxus::core::Runtime::try_current().is_none() {
+        return;
+    }
+    if ADMIN_KEYS.peek().is_some() {
         return;
     }
     let key_name = scoped_admin_key();
@@ -85,7 +95,9 @@ pub fn set_from_secret(raw_secret: &str, persist: bool) -> Result<String, String
     }
     trimmed.zeroize();
 
-    *ADMIN_KEYS.write() = Some(AdminKeys { keys: parsed });
+    if dioxus::core::Runtime::try_current().is_some() {
+        *ADMIN_KEYS.write() = Some(AdminKeys { keys: parsed });
+    }
     Ok(pubkey_hex)
 }
 

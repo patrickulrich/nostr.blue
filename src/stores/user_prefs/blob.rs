@@ -102,6 +102,29 @@ pub fn clear_preserved_disabled_fields() {
     nostrblue_core::lifecycle::clear_pending_vertical_prefs();
 }
 
+/// Read any `p2p_terms_accepted` version preserved before the lazy `mostro`
+/// split chunk mounted, so `MostroRuntimePort` can replay it immediately on init.
+#[cfg_attr(not(feature = "mostro"), allow(dead_code))]
+pub fn preserved_p2p_terms_accepted() -> Option<u32> {
+    PRESERVED_DISABLED_FIELDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .p2p_terms_accepted
+}
+
+/// Read any synced Mostro mnemonic preserved before the lazy `mostro` split
+/// chunk mounted, so cross-device recovery can restore it BEFORE decrypting
+/// `MostroPrefsBlob`.
+#[cfg_attr(not(feature = "mostro"), allow(dead_code))]
+pub fn preserved_mostro_mnemonic() -> Option<String> {
+    PRESERVED_DISABLED_FIELDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .mostro_mnemonic
+        .as_ref()
+        .map(|z| z.to_string())
+}
+
 /// Unified user preference blob.
 ///
 /// Serialized to JSON, encrypted via NIP-44 to self using the main signer,
@@ -754,21 +777,39 @@ impl PrefsBlob for UserPrefsBlob {
                         }
                     }
                 } else {
-                    // Lazy cross-device recovery: load `chunk:mostro` and apply the
-                    // synced mnemonic without statically linking `mostro` into `main.wasm`.
+                    // Lazy cross-device recovery: load `chunk:mostro`, restore the
+                    // synced mnemonic FIRST, and then load `MostroPrefsBlob` so it
+                    // decrypts with the restored identity key.
+                    let expected_gen = crate::stores::auth_store::session_generation();
                     crate::platform::spawn::spawn_forever_catch_unwind(
                         "mostro_mnemonic_lazy_restore",
                         async move {
-                            if crate::routes::mostro_split::ensure_mostro_loaded().await
-                                && let Some(port) = nostrblue_core::lifecycle::mostro_key_sync_port()
-                                && port.stored_mnemonic().as_deref() != Some(words.as_str())
-                            {
-                                log::info!(
-                                    "apply (main): replacing local Mostro mnemonic with \
-                                     the value from the {src} blob (cross-device / recovery sync)"
-                                );
-                                if let Err(e) = port.restore_mnemonic(&words) {
-                                    log::warn!("apply (main): failed to restore Mostro mnemonic: {e}");
+                            if crate::routes::mostro_split::ensure_mostro_loaded().await {
+                                if !crate::stores::auth_store::session_current(expected_gen) {
+                                    return;
+                                }
+                                let mut restored = false;
+                                if let Some(port) = nostrblue_core::lifecycle::mostro_key_sync_port()
+                                    && port.stored_mnemonic().as_deref() != Some(words.as_str())
+                                {
+                                    log::info!(
+                                        "apply (main): replacing local Mostro mnemonic with \
+                                         the value from the {src} blob (cross-device / recovery sync)"
+                                    );
+                                    if let Err(e) = port.restore_mnemonic(&words) {
+                                        log::warn!("apply (main): failed to restore Mostro mnemonic: {e}");
+                                    } else {
+                                        restored = true;
+                                    }
+                                }
+                                if restored
+                                    && crate::stores::auth_store::session_current(expected_gen)
+                                    && let Some(runtime) = nostrblue_core::lifecycle::mostro_runtime_port()
+                                {
+                                    runtime.load_and_migrate_prefs().await;
+                                    if crate::stores::auth_store::session_current(expected_gen) {
+                                        runtime.start_prefs_subscription().await;
+                                    }
                                 }
                             }
                         },

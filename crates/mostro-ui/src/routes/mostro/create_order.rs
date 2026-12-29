@@ -132,7 +132,10 @@ enum CreateOrderKeyUiState {
 }
 
 #[component]
-pub fn MostroCreateOrder(#[props(default)] relist: Option<String>) -> Element {
+pub fn MostroCreateOrder(
+    #[props(default)] relist: Option<String>,
+    #[props(default)] currency: Option<String>,
+) -> Element {
     let toast = consume_toast();
     // Auto-hydrate Mostro keys immediately once the user creates/imports a
     // Funding Key (or NIP-78 restores one) while viewing `/mostro/create`.
@@ -141,6 +144,21 @@ pub fn MostroCreateOrder(#[props(default)] relist: Option<String>) -> Element {
         if funds_ready && mostro::try_get().is_none() {
             mostro::keys::init();
         }
+    });
+    // Hydrate Mostro terms status on direct deep-link to `/mostro/create` (`H17`).
+    use_effect(move || {
+        if !auth_store::is_authenticated() {
+            return;
+        }
+        if !*crate::stores::nostr_client::CLIENT_INITIALIZED.read() {
+            return;
+        }
+        if mostro_terms::P2P_TERMS_ACCEPTED.read().is_some() {
+            return;
+        }
+        spawn(async move {
+            let _ = mostro_terms::check_p2p_terms_accepted().await;
+        });
     });
 
     let key_ui_state = match &*MOSTRO_KEYS.read() {
@@ -205,6 +223,29 @@ pub fn MostroCreateOrder(#[props(default)] relist: Option<String>) -> Element {
                 false,
             ));
         }
+        if let Some(ref cur) = currency {
+            let trimmed = cur.trim().to_uppercase();
+            if !trimmed.is_empty() {
+                let is_xsl = nostrblue_mostro::scruple::is_scruple_currency(&trimmed);
+                return Some((
+                    OrderKind::Sell,
+                    trimmed,
+                    false,
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    "0".to_string(),
+                    "0".to_string(),
+                    if is_xsl {
+                        "Scruple L1 (On-Chain)".to_string()
+                    } else {
+                        String::new()
+                    },
+                    ExpirationPreset::OneDay,
+                    false,
+                ));
+            }
+        }
         let pk = auth_store::get_pubkey().unwrap_or_default();
         if !pk.is_empty()
             && let Some(draft) = MOSTRO_ORDER_DRAFTS.read(&[&pk])
@@ -265,6 +306,11 @@ pub fn MostroCreateOrder(#[props(default)] relist: Option<String>) -> Element {
             .map(|s| s.6.clone())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "0".to_string())
+    });
+    let mut use_fixed_sats = use_signal(|| {
+        initial_seed
+            .as_ref()
+            .is_some_and(|s| s.6.trim().parse::<i64>().unwrap_or(0) > 0)
     });
     let mut premium = use_signal(|| {
         initial_seed
@@ -393,13 +439,24 @@ pub fn MostroCreateOrder(#[props(default)] relist: Option<String>) -> Element {
     let xsl_requires_fixed_sats = is_xsl_order && btc_price::get_btc_price("XSL").is_none();
     let sats_val: i64 = sats_amount.read().trim().parse().unwrap_or(0);
     let prem_val: i64 = premium.read().trim().parse().unwrap_or(0);
-    let is_fixed_pricing = sats_val > 0 || xsl_requires_fixed_sats;
+    let is_fixed_pricing = *use_fixed_sats.read() || xsl_requires_fixed_sats;
     let is_buy = *order_kind.read() == OrderKind::Buy;
+
+    // Force Fixed Amount whenever Full Privacy Mode is active (prevents range drafts
+    // or toggled privacy mode from leaving `is_range = true` stuck on the form, `H17`).
+    use_effect(move || {
+        if *mostro::MOSTRO_PRIVACY_MODE.read() && *is_range.peek() {
+            is_range.set(false);
+        }
+    });
 
     // When switching to `XSL` on a daemon without an `XSL` market feed, enforce
     // Fixed Sats mode (`premium = 0`, non-range) and prefill Scruple L1 payment method.
     use_effect(use_reactive!(|xsl_requires_fixed_sats| {
         if xsl_requires_fixed_sats {
+            if !*use_fixed_sats.peek() {
+                use_fixed_sats.set(true);
+            }
             if *is_range.peek() {
                 is_range.set(false);
             }
@@ -418,6 +475,21 @@ pub fn MostroCreateOrder(#[props(default)] relist: Option<String>) -> Element {
         .as_ref()
         .map(|n| n.all_cashu_mint_urls())
         .unwrap_or_default();
+    // Reactively sync `cashu_mint_url` whenever the active daemon or its advertised
+    // Cashu mint allowlist changes (`H17`).
+    {
+        let mints_key = daemon_cashu_mints.clone();
+        use_effect(use_reactive!(|mints_key| {
+            if !mints_key.is_empty() {
+                let current = cashu_mint_url.peek().trim().to_string();
+                if current.is_empty()
+                    || !mints_key.iter().any(|m| m.eq_ignore_ascii_case(&current))
+                {
+                    cashu_mint_url.set(mints_key[0].clone());
+                }
+            }
+        }));
+    }
     let in_maintenance = node_cfg.as_ref().is_some_and(|n| n.maintenance_mode);
     let accepted_currencies: Vec<String> = node_cfg
         .as_ref()
@@ -494,23 +566,30 @@ pub fn MostroCreateOrder(#[props(default)] relist: Option<String>) -> Element {
         Some(pct_sats.max(base))
     });
     let sats_limit_warning: Option<String> = node_cfg.as_ref().and_then(|n| {
-        if ref_sats_for_limits == 0 {
+        let (min_check, max_check) = match est_sats_pair {
+            Some((min_s, Some(max_s))) => (min_s, max_s),
+            Some((s, None)) => (s, s),
+            None => return None,
+        };
+        if min_check == 0 && max_check == 0 {
             return None;
         }
         if let Some(min_s) = n.min_order_amount
-            && ref_sats_for_limits < min_s
+            && min_check < min_s
         {
             return Some(format!(
-                "Below daemon minimum ({} sats).",
-                format_sats_with_separator(min_s)
+                "Below daemon minimum ({} sats; minimum side is ~{} sats).",
+                format_sats_with_separator(min_s),
+                format_sats_with_separator(min_check),
             ));
         }
         if let Some(max_s) = n.max_order_amount
-            && ref_sats_for_limits > max_s
+            && max_check > max_s
         {
             return Some(format!(
-                "Above daemon maximum ({} sats).",
-                format_sats_with_separator(max_s)
+                "Above daemon maximum ({} sats; maximum side is ~{} sats).",
+                format_sats_with_separator(max_s),
+                format_sats_with_separator(max_check),
             ));
         }
         None
@@ -581,13 +660,13 @@ pub fn MostroCreateOrder(#[props(default)] relist: Option<String>) -> Element {
             return;
         }
         error.set(None);
-        let fc = fiat_code.read().trim().to_uppercase();
-        let pm = payment_method.read().trim().to_string();
+        let fc = fiat_code.peek().trim().to_uppercase();
+        let pm = payment_method.peek().trim().to_string();
         if fc.is_empty() {
             error.set(Some("Currency is required.".to_string()));
             return;
         }
-        let sats_raw = sats_amount.read().trim().to_string();
+        let sats_raw = sats_amount.peek().trim().to_string();
         let sats: i64 = if sats_raw.is_empty() {
             0
         } else {
@@ -602,7 +681,7 @@ pub fn MostroCreateOrder(#[props(default)] relist: Option<String>) -> Element {
                 }
             }
         };
-        let prem_raw = premium.read().trim().to_string();
+        let prem_raw = premium.peek().trim().to_string();
         let prem: i64 = if prem_raw.is_empty() {
             0
         } else {
@@ -618,6 +697,12 @@ pub fn MostroCreateOrder(#[props(default)] relist: Option<String>) -> Element {
         };
         if sats < 0 {
             error.set(Some("Sats amount cannot be negative.".to_string()));
+            return;
+        }
+        if *use_fixed_sats.peek() && sats == 0 {
+            error.set(Some(
+                "Fixed-sats pricing requires a positive sats amount (> 0).".to_string(),
+            ));
             return;
         }
         if !(-99..=99).contains(&prem) {
@@ -647,13 +732,17 @@ pub fn MostroCreateOrder(#[props(default)] relist: Option<String>) -> Element {
             )));
             return;
         }
+        let is_xsl = nostrblue_mostro::scruple::is_scruple_currency(&fc);
         let has_market_quote =
             btc_price::get_btc_price(&fc).is_some() || yadio::is_currency_supported(&fc);
         let yadio_has_rates = {
             use crate::services::btc_price::RateTableStoreExt;
-            !yadio::YADIO_RATES.resolve().data().read().is_empty()
+            !yadio::YADIO_RATES.resolve().data().peek().is_empty()
         };
-        if sats == 0 && !has_market_quote && yadio_has_rates {
+        if sats == 0
+            && ((is_xsl && btc_price::get_btc_price("XSL").is_none())
+                || (!has_market_quote && yadio_has_rates))
+        {
             error.set(Some(format!(
                 "No market price feed available for {fc}. Enter a fixed sats amount (> 0) instead."
             )));
@@ -664,15 +753,21 @@ pub fn MostroCreateOrder(#[props(default)] relist: Option<String>) -> Element {
             return;
         }
 
-        let (fiat_amt, min_amt, max_amt) = if *is_range.read() {
-            let min: i64 = match range_min.read().trim().parse::<i64>() {
+        let (fiat_amt, min_amt, max_amt) = if *is_range.peek() {
+            if *mostro::MOSTRO_PRIVACY_MODE.peek() {
+                error.set(Some(
+                    "Range orders cannot be created while Full Privacy Mode is enabled. Switch to Fixed Amount or disable Privacy Mode in /settings/mostro.".to_string(),
+                ));
+                return;
+            }
+            let min: i64 = match range_min.peek().trim().parse::<i64>() {
                 Ok(v) => v,
                 Err(_) => {
                     error.set(Some("Range minimum must be a whole integer.".to_string()));
                     return;
                 }
             };
-            let max: i64 = match range_max.read().trim().parse::<i64>() {
+            let max: i64 = match range_max.peek().trim().parse::<i64>() {
                 Ok(v) => v,
                 Err(_) => {
                     error.set(Some("Range maximum must be a whole integer.".to_string()));
@@ -695,7 +790,7 @@ pub fn MostroCreateOrder(#[props(default)] relist: Option<String>) -> Element {
             }
             (0, Some(min), Some(max))
         } else {
-            let fa: i64 = match fiat_amount.read().trim().parse::<i64>() {
+            let fa: i64 = match fiat_amount.peek().trim().parse::<i64>() {
                 Ok(v) => v,
                 Err(_) => {
                     error.set(Some(
@@ -716,7 +811,7 @@ pub fn MostroCreateOrder(#[props(default)] relist: Option<String>) -> Element {
             (fa, None, None)
         };
 
-        let inv = buyer_invoice.read().trim().to_string();
+        let inv = mostro::flow::normalize_payment_request(&buyer_invoice.peek());
         let node_cfg_snapshot = mostro::try_get_node_config();
         let is_cashu_d = node_cfg_snapshot.as_ref().is_some_and(|n| n.is_cashu_escrow());
         let buyer_inv = if is_buy && !is_cashu_d && !inv.is_empty() {
@@ -750,7 +845,7 @@ pub fn MostroCreateOrder(#[props(default)] relist: Option<String>) -> Element {
             None
         };
         let chosen_cashu_mint = if is_cashu_d {
-            let trimmed = cashu_mint_url.read().trim().to_string();
+            let trimmed = cashu_mint_url.peek().trim().to_string();
             if trimmed.is_empty() {
                 error.set(Some(
                     "Select or enter a Cashu mint URL for this Cashu-escrow daemon.".to_string(),
@@ -762,6 +857,18 @@ pub fn MostroCreateOrder(#[props(default)] relist: Option<String>) -> Element {
                 && !trimmed.starts_with("http://127.0.0.1")
             {
                 error.set(Some("Cashu mint URL must use https://.".to_string()));
+                return;
+            }
+            let allowed_mints = node_cfg_snapshot
+                .as_ref()
+                .map(|n| n.all_cashu_mint_urls())
+                .unwrap_or_default();
+            if !allowed_mints.is_empty()
+                && !allowed_mints.iter().any(|m| m.eq_ignore_ascii_case(&trimmed))
+            {
+                error.set(Some(
+                    "Selected Cashu mint is not in this daemon's accepted mint list.".to_string(),
+                ));
                 return;
             }
             Some(trimmed)
@@ -978,7 +1085,8 @@ pub fn MostroCreateOrder(#[props(default)] relist: Option<String>) -> Element {
                 .iter()
                 .filter_map(|u| nostr::types::RelayUrl::parse(u).ok())
                 .collect();
-            let sub_filter = mostro::active_trade_filter(&[trade_keys.public_key()]);
+            let sub_filter =
+                mostro::client::active_trade_filter_for_daemon(node_pk, &[trade_keys.public_key()]);
             let sub_targets: Vec<(nostr::types::RelayUrl, Vec<Filter>)> = urls
                 .iter()
                 .map(|url| (url.clone(), vec![sub_filter.clone()]))
@@ -1076,6 +1184,8 @@ pub fn MostroCreateOrder(#[props(default)] relist: Option<String>) -> Element {
 
             let mut real_order_id: Option<String> = None;
             let mut maker_bond_invoice: Option<String> = None;
+            let mut daemon_expires_at: Option<i64> = None;
+            let mut daemon_sats: Option<i64> = None;
 
             match ack {
                 Some((ack_event_id, action, unwrapped)) => {
@@ -1084,9 +1194,18 @@ pub fn MostroCreateOrder(#[props(default)] relist: Option<String>) -> Element {
                         mostro_core::prelude::Action::NewOrder => {
                             if let Some(mostro_core::prelude::Payload::Order(ord)) =
                                 &unwrapped.message.get_inner_message_kind().payload
-                                && let Some(id) = ord.id
                             {
-                                real_order_id = Some(id.to_string());
+                                if let Some(id) = ord.id {
+                                    real_order_id = Some(id.to_string());
+                                }
+                                if let Some(exp) = ord.expires_at
+                                    && exp > 0
+                                {
+                                    daemon_expires_at = Some(exp);
+                                }
+                                if ord.amount > 0 {
+                                    daemon_sats = Some(ord.amount);
+                                }
                             } else if let Some(id) = unwrapped.message.get_inner_message_kind().id {
                                 real_order_id = Some(id.to_string());
                             }
@@ -1219,7 +1338,18 @@ pub fn MostroCreateOrder(#[props(default)] relist: Option<String>) -> Element {
             trade.privacy_mode = is_privacy_trade;
             trade.min_fiat = trade.min_fiat.or(min_amt.map(|v| v as f64));
             trade.max_fiat = trade.max_fiat.or(max_amt.map(|v| v as f64));
-            trade.expires_at = trade.expires_at.or(expires_at);
+            if let Some(exp) = daemon_expires_at {
+                trade.expires_at = Some(exp);
+            } else {
+                trade.expires_at = trade.expires_at.or(expires_at);
+            }
+            if let Some(amt) = daemon_sats {
+                trade.sats_amount = Some(amt);
+            }
+            if sats > 0 && min_amt.is_none() {
+                trade.fixed_price_sats = Some(sats);
+            }
+            trade.daemon_fee_rate = trade.daemon_fee_rate.or(node.fee);
             if trade.daemon_pubkey.is_empty() {
                 trade.daemon_pubkey = node.pubkey.clone();
             }
@@ -1285,7 +1415,7 @@ pub fn MostroCreateOrder(#[props(default)] relist: Option<String>) -> Element {
                 );
             }
             unsaved.mark_saved(*content_hash.peek());
-            let _ = nav.push(crate::route_paths::mostro_trade_detail(&(order_id_for_nav)));
+            nav.replace(crate::route_paths::mostro_trade_detail(&(order_id_for_nav)));
             submitting.set(false);
         });
     };
@@ -1368,6 +1498,13 @@ pub fn MostroCreateOrder(#[props(default)] relist: Option<String>) -> Element {
                     if in_maintenance {
                         div { class: "p-3.5 rounded-2xl border border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-300 text-sm",
                             "This daemon is in maintenance mode — creating new orders is temporarily paused."
+                        }
+                    }
+                    if is_cashu_daemon && node_cfg.as_ref().is_some_and(|n| n.is_cashu_experimental()) {
+                        div {
+                            role: "alert",
+                            class: "p-3.5 rounded-2xl border border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-300 text-xs leading-relaxed",
+                            "Experimental Cashu Escrow (mostrod < 0.21.0): this daemon advertises Cashu escrow, where post-lock daemon actions (FiatSent / Release / Cancel / Dispute) are not active yet. Settlement and refunds rely on client-side 2-of-3 P2PK signatures in E2E chat or seller locktime recovery."
                         }
                     }
 
@@ -1464,7 +1601,17 @@ pub fn MostroCreateOrder(#[props(default)] relist: Option<String>) -> Element {
                                                 }
                                             }
                                         }
+                                        if let Some(ref warn) = sats_limit_warning {
+                                            div { class: "mt-2 p-2 rounded-xl border border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-300",
+                                                "{warn}"
+                                            }
+                                        }
                                     }
+                                }
+                            }
+                            if let Some(ref warn) = sats_limit_warning {
+                                div { class: "lg:hidden p-2.5 rounded-xl border border-amber-500/40 bg-amber-500/10 text-xs text-amber-800 dark:text-amber-300",
+                                    "{warn}"
                                 }
                             }
 
@@ -1624,6 +1771,7 @@ pub fn MostroCreateOrder(#[props(default)] relist: Option<String>) -> Element {
                                                     let next_range = val == "range";
                                                     is_range.set(next_range);
                                                     if next_range {
+                                                        use_fixed_sats.set(false);
                                                         sats_amount.set("0".to_string());
                                                         buyer_invoice.set(String::new());
                                                     }
@@ -1666,7 +1814,19 @@ pub fn MostroCreateOrder(#[props(default)] relist: Option<String>) -> Element {
                                                     r#type: "number",
                                                     placeholder: "100",
                                                     value: "{fiat_amount}",
-                                                    oninput: move |e| fiat_amount.set(e.value()),
+                                                    oninput: move |e| {
+                                                        let raw = e.value();
+                                                        fiat_amount.set(raw.clone());
+                                                        if is_xsl_order
+                                                            && let (Ok(rate), Ok(qty)) = (
+                                                                xsl_rate_input.peek().trim().parse::<f64>(),
+                                                                raw.trim().parse::<u64>(),
+                                                            )
+                                                            && let Some(total) = nostrblue_mostro::scruple::total_sats_from_rate(qty, rate)
+                                                        {
+                                                            sats_amount.set(total.to_string());
+                                                        }
+                                                    },
                                                 }
                                             }
                                         }
@@ -1742,12 +1902,14 @@ pub fn MostroCreateOrder(#[props(default)] relist: Option<String>) -> Element {
                                                     compact: true,
                                                     on_change: move |mode: String| {
                                                         if mode == "fixed" {
+                                                            use_fixed_sats.set(true);
                                                             premium.set("0".to_string());
                                                             if sats_amount.peek().trim().parse::<i64>().unwrap_or(0) <= 0 {
                                                                 let suggested = est_sats_pair.map(|(s, _)| s).unwrap_or(50_000);
                                                                 sats_amount.set(suggested.to_string());
                                                             }
                                                         } else {
+                                                            use_fixed_sats.set(false);
                                                             sats_amount.set("0".to_string());
                                                         }
                                                     },
@@ -1935,11 +2097,11 @@ pub fn MostroCreateOrder(#[props(default)] relist: Option<String>) -> Element {
                                             ReceiveInvoicePicker {
                                                 value: buyer_invoice,
                                                 expected_sats: net_buyer_sats,
-                                                is_fixed_sats: sats_val > 0,
+                                                is_fixed_sats: is_fixed_pricing && sats_val > 0,
                                                 auto_prefill_lud16: true,
                                                 label: "Payout Invoice or Lightning Address (optional)".to_string(),
                                                 helper_text: Some(
-                                                    if sats_val > 0 {
+                                                    if is_fixed_pricing && sats_val > 0 {
                                                         "Optional: supply a Lightning Address or net-amount invoice now, or add one after a seller takes your order.".to_string()
                                                     } else {
                                                         "For market-priced orders, use a Lightning Address here or wait until take-time to generate an exact BOLT-11 invoice.".to_string()

@@ -752,7 +752,14 @@ pub fn mostro_trade_detail(order_id: &str) -> RoutePath {
 }
 
 pub fn mostro_create_order(relist: Option<&str>) -> RoutePath {
-    with_optional_query("/mostro/create", &[("relist", relist)])
+    mostro_create_order_with_currency(relist, None)
+}
+
+pub fn mostro_create_order_with_currency(
+    relist: Option<&str>,
+    currency: Option<&str>,
+) -> RoutePath {
+    with_optional_query("/mostro/create", &[("relist", relist), ("currency", currency)])
 }
 
 pub fn mostro_my_trades() -> RoutePath {

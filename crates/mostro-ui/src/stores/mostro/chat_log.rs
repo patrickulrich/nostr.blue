@@ -231,10 +231,16 @@ pub fn clear_all_for_account(account_pubkey: Option<&str>) {
 /// Migrate any early solver DMs persisted under the `order-{order_id}` fallback
 /// key before `trade.dispute_id` arrived into the canonical `dispute_id` log (`M3`).
 pub fn migrate_dispute_fallback_key(order_id: &str, dispute_id: &str) {
+    if order_id.is_empty() || dispute_id.is_empty() {
+        return;
+    }
     let fallback_id = format!("order-{order_id}");
     if fallback_id == dispute_id {
         return;
     }
+    // Always migrate read-state / unread counters even if the fallback chat
+    // log itself is empty or was already moved (`M8`).
+    super::chat_read_state::migrate_dispute_fallback_unread(order_id, dispute_id);
     let fallback_msgs = load_dispute_chat_messages(&fallback_id);
     if fallback_msgs.is_empty() {
         return;
@@ -253,6 +259,22 @@ pub fn migrate_dispute_fallback_key(order_id: &str, dispute_id: &str) {
         save_dispute_chat_messages(dispute_id, &target);
     }
     let _ = crate::platform::storage::delete(&dispute_chat_storage_key(&fallback_id));
+}
+
+/// Delete local encrypted peer + dispute chat transcripts (including any
+/// `order-{order_id}` pre-dispute fallback) when a trade is pruned or removed (`M17`).
+pub fn delete_chat_for_trade(order_id: &str, dispute_id: Option<&str>) {
+    if !order_id.is_empty() {
+        let _ = crate::platform::storage::delete(&chat_storage_key(order_id));
+        let _ = crate::platform::storage::delete(&legacy_chat_storage_key(order_id));
+        let fallback_id = format!("order-{order_id}");
+        let _ = crate::platform::storage::delete(&dispute_chat_storage_key(&fallback_id));
+        let _ = crate::platform::storage::delete(&legacy_dispute_chat_storage_key(&fallback_id));
+    }
+    if let Some(did) = dispute_id.filter(|d| !d.is_empty()) {
+        let _ = crate::platform::storage::delete(&dispute_chat_storage_key(did));
+        let _ = crate::platform::storage::delete(&legacy_dispute_chat_storage_key(did));
+    }
 }
 
 impl ChatMsg {

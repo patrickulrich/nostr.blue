@@ -160,6 +160,7 @@ pub fn TradeActionPanel(props: TradeActionPanelProps) -> Element {
     let mut accept_cancel_confirm_open = use_signal(|| false);
     let mut fiat_sent_confirm_open = use_signal(|| false);
     let mut release_confirm_open = use_signal(|| false);
+    let mut settled_replace_open = use_signal(|| false);
 
     // Register all confirmation dialogs with mobile hardware back navigation.
     let any_confirm_open = *dispute_confirm_open.read()
@@ -196,17 +197,26 @@ pub fn TradeActionPanel(props: TradeActionPanelProps) -> Element {
                 accept_cancel_confirm_open.set(false);
                 fiat_sent_confirm_open.set(false);
                 release_confirm_open.set(false);
+                settled_replace_open.set(false);
             } else if dl_expired && !*bond_expired_live.peek() {
                 bond_expired_live.set(true);
             }
         }));
     }
 
+    let node_cfg = crate::stores::mostro::resolve_daemon_for_trade(t)
+        .ok()
+        .map(|r| r.config)
+        .or_else(crate::stores::mostro::node_config::try_get);
+    let is_cashu_trade = crate::stores::mostro::cashu_escrow::is_cashu_trade(t, node_cfg.as_ref());
     let is_xsl = nostrblue_mostro::scruple::is_scruple_currency(&t.fiat_code);
+    let show_settled_payout_banner =
+        matches!(t.status, TradeStatus::Settled) && t.is_buyer() && !is_cashu_trade;
     let show_invoice_input = (matches!(t.status, TradeStatus::WaitingBuyerInvoice)
         || matches!(t.status, TradeStatus::PaymentFailed)
-        || matches!(t.status, TradeStatus::Settled))
-        && t.is_buyer();
+        || (show_settled_payout_banner && *settled_replace_open.read()))
+        && t.is_buyer()
+        && !is_cashu_trade;
     let show_payment_failed_info = matches!(t.status, TradeStatus::PaymentFailed)
         && (t.payment_failed_attempts.is_some() || t.payment_failed_reason.is_some());
     let bond_claim_expired = *bond_expired_live.read();
@@ -214,10 +224,13 @@ pub fn TradeActionPanel(props: TradeActionPanelProps) -> Element {
     // Deduplicate: ScrupleSettlementPanel already renders "Share TXID in E2E Chat & Mark XSL Sent"
     // on Active XSL trades, so hide the bare "I Sent Fiat" button on Active XSL trades.
     let show_fiat_sent = matches!(t.status, TradeStatus::Active) && t.is_buyer() && !is_xsl;
+    // Cashu 2-of-3 trades release P2P via `CashuEscrowPanel` (Track B), never via
+    // Lightning `Action::Release`.
     let show_release = (matches!(t.status, TradeStatus::FiatSent)
         || (matches!(t.status, TradeStatus::CancelPending) && t.fiat_was_sent)
         || matches!(t.status, TradeStatus::Dispute))
-        && t.is_seller();
+        && t.is_seller()
+        && !is_cashu_trade;
 
     // Per `mostro/src/app/dispute.rs:90`, ONLY `Active` and `FiatSent` (plus active
     // `CancelPending`) can open a dispute — never `CooperativelyCanceled`.
@@ -256,7 +269,8 @@ pub fn TradeActionPanel(props: TradeActionPanelProps) -> Element {
     let show_rating = can_rate_status && !t.rated;
     let show_rated_receipt = can_rate_status && t.rated;
 
-    let any_action_visible = show_invoice_input
+    let any_action_visible = show_settled_payout_banner
+        || show_invoice_input
         || show_payment_failed_info
         || show_bond_payout
         || show_fiat_sent
@@ -274,10 +288,6 @@ pub fn TradeActionPanel(props: TradeActionPanelProps) -> Element {
         return rsx! {};
     }
 
-    let node_cfg = crate::stores::mostro::resolve_daemon_for_trade(t)
-        .ok()
-        .map(|r| r.config)
-        .or_else(crate::stores::mostro::node_config::try_get);
     let node_fee = node_cfg.as_ref().and_then(|n| n.fee);
     let sats_for_gen = t.effective_buyer_payout_sats(node_fee).unwrap_or(0);
     let bond_payout_sats = t.bond_payout_amount_sats.unwrap_or(0).max(0) as u64;
@@ -311,6 +321,7 @@ pub fn TradeActionPanel(props: TradeActionPanelProps) -> Element {
                             }
                             if interval > 0 {
                                 PaymentRetryCountdown {
+                                    key: "{t.updated_at}-{interval}-{attempts}",
                                     updated_at: t.updated_at,
                                     interval,
                                     max_attempts: attempts,
@@ -321,8 +332,39 @@ pub fn TradeActionPanel(props: TradeActionPanelProps) -> Element {
                 }
             }
 
+            if show_settled_payout_banner {
+                div { class: "p-3 bg-emerald-500/10 border border-emerald-500/30 rounded-xl space-y-2",
+                    p { class: "text-xs font-semibold text-emerald-700 dark:text-emerald-300",
+                        "Payout in progress…"
+                    }
+                    p { class: "text-xs text-muted-foreground",
+                        "The seller's hold invoice has settled and Mostro is routing sats to your Lightning invoice. No action is required unless payout fails."
+                    }
+                    button {
+                        r#type: "button",
+                        class: "text-[11px] font-medium text-primary hover:underline cursor-pointer",
+                        onclick: move |_| {
+                            let next = !*settled_replace_open.peek();
+                            settled_replace_open.set(next);
+                        },
+                        if *settled_replace_open.read() {
+                            "Hide replacement invoice form"
+                        } else {
+                            "Payout stuck? Submit a replacement invoice"
+                        }
+                    }
+                }
+            }
+
             if show_invoice_input {
                 div { class: "space-y-3",
+                    if let Some(ref drift_warn) = t.add_invoice_drift_warning {
+                        div {
+                            role: "alert",
+                            class: "p-3 bg-amber-500/10 border border-amber-500/35 rounded-xl text-xs text-amber-800 dark:text-amber-300",
+                            "{drift_warn}"
+                        }
+                    }
                     ReceiveInvoicePicker {
                         value: payout_invoice_input,
                         expected_sats: (sats_for_gen > 0).then_some(sats_for_gen),
@@ -367,6 +409,7 @@ pub fn TradeActionPanel(props: TradeActionPanelProps) -> Element {
                     }
                     if let Some(deadline) = t.bond_payout_deadline {
                         BondClaimDeadline {
+                            key: "{deadline}",
                             deadline,
                             on_expired: move |_| bond_expired_live.set(true),
                         }
@@ -438,7 +481,11 @@ pub fn TradeActionPanel(props: TradeActionPanelProps) -> Element {
                     if t.fiat_was_sent {
                         div { class: "p-3 bg-destructive/10 border border-destructive/30 rounded-xl",
                             p { class: "text-xs text-destructive",
-                                "Warning: Fiat was already sent. Accepting cancel will NOT reverse the fiat transfer."
+                                if is_xsl {
+                                    "Warning: XSL was already marked sent. Accepting cancel will NOT reverse an on-chain Scruple transfer."
+                                } else {
+                                    "Warning: Fiat was already sent. Accepting cancel will NOT reverse the fiat transfer."
+                                }
                             }
                         }
                     } else {
@@ -502,7 +549,7 @@ pub fn TradeActionPanel(props: TradeActionPanelProps) -> Element {
                             class: "w-full px-4 py-2.5 bg-amber-500 hover:bg-amber-600 text-white rounded-xl text-sm font-semibold transition cursor-pointer disabled:opacity-50",
                             disabled: props.busy,
                             onclick: move |_| {
-                                let r = *rating.read();
+                                let r = *rating.peek();
                                 (props.on_action)(TradeAction::Rate(r));
                             },
                             "Submit {rating()} / 5 ({rating_word(*rating.read())}) Rating"
@@ -557,17 +604,28 @@ pub fn TradeActionPanel(props: TradeActionPanelProps) -> Element {
             {
                 let missing_payer_decl =
                     props.requires_payer_declaration && t.payer_declaration_hash.is_none();
+                let asset_word = if is_xsl { "XSL" } else { "fiat" };
                 let msg = if missing_payer_decl {
-                    "WARNING: This daemon requires a payer account commitment before marking fiat sent, and you haven't declared one yet in the Payer Anti-Triangulation card below. Sending without declaring may be rejected by the daemon.\n\nOnly confirm after you have actually sent the fiat payment to your counterparty."
+                    format!(
+                        "WARNING: This daemon requires a payer account commitment before marking {asset_word} sent, and you haven't declared one yet in the Payer Anti-Triangulation card below. Sending without declaring may be rejected by the daemon.\n\nOnly confirm after you have actually sent the {asset_word} payment to your counterparty."
+                    )
+                } else if is_xsl {
+                    "Only confirm after you have broadcast the exact Scruple (XSL) on-chain payment to the seller's address. False confirmations can trigger a dispute and slash your anti-abuse bond.".to_string()
                 } else {
-                    "Only confirm after you have actually sent the fiat payment to your counterparty. False confirmations can trigger a dispute and slash your anti-abuse bond."
+                    "Only confirm after you have actually sent the fiat payment to your counterparty. False confirmations can trigger a dispute and slash your anti-abuse bond.".to_string()
                 };
                 rsx! {
                     ConfirmModal {
-                        title: "Confirm Fiat Sent".to_string(),
-                        message: msg.to_string(),
+                        title: if is_xsl {
+                            "Confirm XSL Sent".to_string()
+                        } else {
+                            "Confirm Fiat Sent".to_string()
+                        },
+                        message: msg,
                         confirm_text: Some(if missing_payer_decl {
                             "Send Anyway".to_string()
+                        } else if is_xsl {
+                            "Yes, I Sent XSL".to_string()
                         } else {
                             "Yes, I Sent Fiat".to_string()
                         }),

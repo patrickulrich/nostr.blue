@@ -107,6 +107,34 @@ fn info_cache_key() -> Option<String> {
     info_cache_key_for(None)
 }
 
+/// Encrypt solver cache JSON to self: prefers `MOSTRO_KEYS.storage_keys`,
+/// falling back to loaded `ADMIN_KEYS` so solver-only operators without a
+/// trading Funding Key still retain encrypted local solver caches (`L4`).
+fn encrypt_solver_json<T: serde::Serialize + ?Sized>(value: &T) -> Result<String, String> {
+    if let Ok(ct) = crate::stores::private_app_data::encrypt_json_to_self(value) {
+        return Ok(ct);
+    }
+    let admin = super::admin_keys::try_peek()
+        .ok_or_else(|| "Neither Mostro keys nor Admin keys loaded".to_string())?;
+    let json = serde_json::to_string(value).map_err(|e| format!("serialize: {e}"))?;
+    let pk = admin.keys.public_key();
+    crate::stores::private_app_data::encrypt_with_keys(&json, admin.keys.secret_key(), &pk)
+}
+
+/// Decrypt solver cache JSON from self: tries `MOSTRO_KEYS.storage_keys` first,
+/// then falls back to `ADMIN_KEYS` (`L4`).
+fn decrypt_solver_json<T: serde::de::DeserializeOwned>(ct: &str) -> Result<T, String> {
+    if let Ok(val) = crate::stores::private_app_data::decrypt_json_from_self::<T>(ct) {
+        return Ok(val);
+    }
+    let admin = super::admin_keys::try_peek()
+        .ok_or_else(|| "Neither Mostro keys nor Admin keys loaded".to_string())?;
+    let pk = admin.keys.public_key();
+    let plaintext = nostr::nips::nip44::decrypt(admin.keys.secret_key(), &pk, ct)
+        .map_err(|e| format!("admin NIP-44 decrypt: {e}"))?;
+    serde_json::from_str(&plaintext).map_err(|e| format!("decrypted JSON parse: {e}"))
+}
+
 fn read_dms_cache() -> Vec<SolverDm> {
     let Some(key) = dms_cache_key() else {
         return Vec::new();
@@ -114,15 +142,14 @@ fn read_dms_cache() -> Vec<SolverDm> {
     let Ok(ct) = storage::get::<String>(&key) else {
         return Vec::new();
     };
-    crate::stores::private_app_data::decrypt_json_from_self::<Vec<SolverDm>>(&ct)
-        .unwrap_or_default()
+    decrypt_solver_json::<Vec<SolverDm>>(&ct).unwrap_or_default()
 }
 
 fn write_dms_cache(list: &[SolverDm]) {
     let Some(key) = dms_cache_key() else {
         return;
     };
-    if let Ok(ct) = crate::stores::private_app_data::encrypt_json_to_self(list) {
+    if let Ok(ct) = encrypt_solver_json(list) {
         let _ = storage::set(&key, &ct);
         record_solver_cache_key(&key);
     }
@@ -135,24 +162,21 @@ fn read_info_cache() -> HashMap<String, SolverDisputeInfo> {
     let Ok(ct) = storage::get::<String>(&key) else {
         return HashMap::new();
     };
-    crate::stores::private_app_data::decrypt_json_from_self::<HashMap<String, SolverDisputeInfo>>(
-        &ct,
-    )
-    .unwrap_or_default()
+    decrypt_solver_json::<HashMap<String, SolverDisputeInfo>>(&ct).unwrap_or_default()
 }
 
 fn write_info_cache(map: &HashMap<String, SolverDisputeInfo>) {
     let Some(key) = info_cache_key() else {
         return;
     };
-    if let Ok(ct) = crate::stores::private_app_data::encrypt_json_to_self(map) {
+    if let Ok(ct) = encrypt_solver_json(map) {
         let _ = storage::set(&key, &ct);
         record_solver_cache_key(&key);
     }
 }
 
 pub fn init_from_cache() {
-    if SOLVER_DMS.read().is_empty() {
+    if SOLVER_DMS.peek().is_empty() {
         let cached = read_dms_cache();
         if !cached.is_empty() {
             *SOLVER_DMS.write() = cached;
@@ -364,7 +388,13 @@ pub async fn backfill_solver_inbox(
     else {
         return;
     };
-    if !auth_store::session_current(session) {
+    let daemon_hex = daemon_pk.to_hex();
+    let is_still_active_daemon = || {
+        auth_store::session_current(session)
+            && super::node_config::try_get()
+                .is_some_and(|cfg| cfg.pubkey.eq_ignore_ascii_case(&daemon_hex))
+    };
+    if !is_still_active_daemon() {
         return;
     }
 
@@ -372,7 +402,7 @@ pub async fn backfill_solver_inbox(
     ordered.sort_compact_by_key(|e| (e.created_at, e.id));
 
     for event in ordered {
-        if !auth_store::session_current(session) {
+        if !is_still_active_daemon() {
             return;
         }
         if event.pubkey == daemon_pk {

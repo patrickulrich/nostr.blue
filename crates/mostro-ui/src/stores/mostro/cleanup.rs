@@ -171,7 +171,7 @@ fn cleanup_expired() -> usize {
 
     let max_age = effective_max_age_secs();
     let trades = trade_store::TRADES.peek().clone();
-    let expired_ids: Vec<String> = trades
+    let expired: Vec<(String, Option<String>)> = trades
         .iter()
         .filter(|t| {
             let bonds_enabled = crate::stores::mostro::node_config::resolve_daemon_for_trade(t)
@@ -180,12 +180,14 @@ fn cleanup_expired() -> usize {
             let in_active_range = trade_store::is_in_active_range_chain(t, &trades);
             should_expire_terminal_trade(t, now, max_age, bonds_enabled, in_active_range)
         })
-        .map(|t| t.order_id.clone())
+        .map(|t| (t.order_id.clone(), t.dispute_id.clone()))
         .collect();
 
-    let removed = expired_ids.len();
-    for id in &expired_ids {
+    let removed = expired.len();
+    for (id, did) in &expired {
         trade_store::remove(id);
+        super::chat_log::delete_chat_for_trade(id, did.as_deref());
+        super::chat_read_state::clear_for_trade(id, did.as_deref());
     }
     removed
 }
@@ -327,15 +329,17 @@ fn cleanup_orphans() -> usize {
             .filter(|e| e.confirmed)
             .map(|e| e.order_id.clone())
             .collect();
-    let orphan_ids: Vec<String> = trades
+    let orphans: Vec<(String, Option<String>)> = trades
         .iter()
         .filter(|t| is_orphan(t, now, confirmed_ledger_ids.contains(&t.order_id)))
-        .map(|t| t.order_id.clone())
+        .map(|t| (t.order_id.clone(), t.dispute_id.clone()))
         .collect();
 
-    let removed = orphan_ids.len();
-    for id in &orphan_ids {
+    let removed = orphans.len();
+    for (id, did) in &orphans {
         trade_store::remove(id);
+        super::chat_log::delete_chat_for_trade(id, did.as_deref());
+        super::chat_read_state::clear_for_trade(id, did.as_deref());
     }
     removed
 }

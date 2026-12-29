@@ -237,11 +237,15 @@ pub async fn unwrap_gift_wrap(
 /// event signed by a fresh one-time key, so relays see neither the sender
 /// nor the content. Replaces the per-backend matches the DM and shop paths
 /// each carried.
-pub async fn gift_wrap(
+/// Wrap a rumor into a NIP-59 gift wrap (kind 1059) using any `BlueSigner`,
+/// returning both the outer kind-1059 gift wrap AND the signed kind-13 seal so
+/// callers that need reactive NIP-13 PoW re-wrapping can re-wrap the seal with
+/// a fresh ephemeral key without prompting the account signer again.
+pub async fn gift_wrap_with_seal(
     signer: &dyn BlueSigner,
     receiver: PublicKey,
     mut rumor: UnsignedEvent,
-) -> Result<Event, String> {
+) -> Result<(Event, Event), String> {
     use nostr::event::{EventBuilder, FinalizeEvent, FinalizeUnsignedEvent, Kind};
     use nostr::nips::nip44;
     // Exactly what the receiver will parse: the JSON, with its event id.
@@ -286,11 +290,22 @@ pub async fn gift_wrap(
             outer_exp,
         )));
     }
-    EventBuilder::new(Kind::GiftWrap, wrap_content)
+    let gift_wrap = EventBuilder::new(Kind::GiftWrap, wrap_content)
         .tags(wrap_tags)
         .custom_created_at(tweaked_timestamp())
         .finalize(&one_time)
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    Ok((gift_wrap, seal))
+}
+
+pub async fn gift_wrap(
+    signer: &dyn BlueSigner,
+    receiver: PublicKey,
+    rumor: UnsignedEvent,
+) -> Result<Event, String> {
+    gift_wrap_with_seal(signer, receiver, rumor)
+        .await
+        .map(|(wrap, _)| wrap)
 }
 
 /// A timestamp randomized into the last two days, to thwart time-analysis

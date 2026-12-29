@@ -71,6 +71,17 @@ pub struct MostroPrefsBlob {
     /// periodic external-signer popups).
     #[serde(default)]
     pub notifications: Vec<MostroNotification>,
+
+    /// BIP-32 identity branch epoch (`m/44'/1237'/38383'/{identity_epoch}/{index}`).
+    /// Default `0` is the standard cross-client path; `1+` derives a fresh Mostro
+    /// identity rooted in the same 24-word Funding Key.
+    #[serde(default)]
+    pub identity_epoch: u32,
+
+    /// Explicit cross-device tombstone set when the user clears their configured
+    /// Mostro daemon so another device doesn't resurrect the cleared daemon.
+    #[serde(default)]
+    pub node_config_cleared: bool,
 }
 
 fn default_version() -> u32 {
@@ -87,6 +98,8 @@ impl Default for MostroPrefsBlob {
             archive_cursor: None,
             creation_ledger: Vec::new(),
             notifications: Vec::new(),
+            identity_epoch: 0,
+            node_config_cleared: false,
         }
     }
 }
@@ -146,8 +159,9 @@ impl MostroPrefsBlob {
             match by_order.get(&key) {
                 Some(existing) => {
                     if t.updated_at >= existing.updated_at {
-                        let transition_allowed = crate::stores::mostro::trade_store::is_status_transition_allowed_for_role(
+                        let transition_allowed = crate::stores::mostro::trade_store::is_status_transition_allowed_for_trade(
                             existing.role,
+                            &existing.kind,
                             &existing.status,
                             &t.status,
                         );
@@ -255,8 +269,11 @@ impl PrefsBlob for MostroPrefsBlob {
             .read()
             .clone();
         let notifications = crate::stores::mostro::notification_store::NOTIFICATIONS
-            .read()
+            .peek()
             .clone();
+        let identity_epoch = crate::stores::mostro::keys::current_identity_epoch();
+        let node_config_cleared = node_config.is_none()
+            && crate::stores::mostro::node_config::is_node_config_cleared();
 
         let mut blob = MostroPrefsBlob {
             version: 1,
@@ -266,6 +283,8 @@ impl PrefsBlob for MostroPrefsBlob {
             archive_cursor: carry_forward_archive_cursor(),
             creation_ledger,
             notifications,
+            identity_epoch,
+            node_config_cleared,
         };
         // Active, range-chain, and unpaid-bond trades are always retained;
         // remaining terminal trades cap at `MAX_RECENT_TRADES`.
@@ -275,12 +294,17 @@ impl PrefsBlob for MostroPrefsBlob {
 
     /// Apply the Mostro blob to existing per-store GlobalSignals.
     fn apply(&self, source: BlobSource) {
+        // Sync BIP-32 identity epoch before applying session caches.
+        crate::stores::mostro::keys::apply_epoch_from_blob(self.identity_epoch);
+
         // Settings (writes encrypted per-account cache + sanitized boot cache).
         crate::stores::ui::p2p_settings::apply_from_blob(self.settings.clone());
 
-        // Node config (also seeds `KNOWN_DAEMONS`).
+        // Node config (also seeds `KNOWN_DAEMONS`, and honors cross-device clear tombstone).
         if let Some(ref cfg) = self.node_config {
             crate::stores::mostro::node_config::apply_from_blob(cfg.clone());
+        } else if self.node_config_cleared {
+            crate::stores::mostro::node_config::apply_cleared_from_blob();
         }
 
         // Trades — merge with any existing local trades and atomically sync
@@ -359,6 +383,8 @@ impl PrefsBlob for MostroPrefsBlob {
             archive_cursor: self.archive_cursor.clone(),
             creation_ledger: Vec::new(),
             notifications: Vec::new(),
+            identity_epoch: self.identity_epoch,
+            node_config_cleared: self.node_config_cleared,
         }
     }
 
@@ -404,5 +430,52 @@ mod tests {
         );
         assert_eq!(archive_cursor_from_cache(Some("not json".to_string())), None);
         assert_eq!(archive_cursor_from_cache(None), None);
+    }
+
+    #[test]
+    fn mostro_blob_persists_node_config_cleared_and_identity_epoch_and_merges_by_kind() {
+        let vdom = dioxus::prelude::VirtualDom::new(|| dioxus::prelude::rsx! { div {} });
+        let _rt = dioxus::core::RuntimeGuard::new(vdom.runtime());
+
+        let blob = MostroPrefsBlob {
+            identity_epoch: 3,
+            node_config_cleared: true,
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&blob).unwrap();
+        let parsed: MostroPrefsBlob = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.identity_epoch, 3);
+        assert!(parsed.node_config_cleared);
+        let sanitized = parsed.sanitized_for_local_cache();
+        assert_eq!(sanitized.identity_epoch, 3);
+        assert!(sanitized.node_config_cleared);
+
+        // Buy order: WaitingSellerToPay (rank 1) -> WaitingBuyerInvoice (rank 2) must advance on merge (`H8`).
+        let mut local = crate::stores::mostro::trade_store::Trade::new_pending(
+            "11111111-1111-1111-1111-111111111111".to_string(),
+            "daemon".to_string(),
+            "maker".to_string(),
+            crate::stores::mostro::trade_store::TradeRole::Maker,
+            "buy".to_string(),
+            "100".to_string(),
+            "USD".to_string(),
+            Some(100_000),
+            0.0,
+            vec!["Wise".to_string()],
+            Some(1),
+        );
+        local.created_at = 100;
+        local.updated_at = 100;
+        local.status = crate::stores::mostro::trade_store::TradeStatus::WaitingSellerToPay;
+        let mut remote = local.clone();
+        remote.status = crate::stores::mostro::trade_store::TradeStatus::WaitingBuyerInvoice;
+        remote.updated_at = 200;
+
+        let merged = MostroPrefsBlob::merge_trades(&[local], &[remote]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(
+            merged[0].status,
+            crate::stores::mostro::trade_store::TradeStatus::WaitingBuyerInvoice
+        );
     }
 }

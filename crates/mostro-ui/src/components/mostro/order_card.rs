@@ -22,6 +22,10 @@ pub fn P2POrderCard(
     #[props(default = false)] show_network_meta: bool,
 ) -> Element {
     let mut report_open = use_signal(|| false);
+    crate::components::mostro::use_mostro_back_dismiss(
+        *report_open.read(),
+        EventHandler::new(move |_| report_open.set(false)),
+    );
     let is_xsl = nostrblue_mostro::scruple::is_scruple_currency(&order.currency);
     let amount_display = if is_xsl {
         format!(
@@ -65,8 +69,26 @@ pub fn P2POrderCard(
     let sats_display = if order.amount_sats > 0 {
         format_sats_with_unit(order.amount_sats)
     } else if let Some(price) = btc_price::get_btc_price(&order.currency) {
-        let sats = order.calc_sats_at_rate(price);
-        format!("~{}", format_sats_with_unit(sats))
+        match order.fiat_amount {
+            crate::utils::nip69::FiatAmount::Range { min, max } => {
+                let prem = order.premium.unwrap_or(0.0);
+                match (
+                    nostrblue_mostro::sats_from_fiat_with_premium(min, price, prem),
+                    nostrblue_mostro::sats_from_fiat_with_premium(max, price, prem),
+                ) {
+                    (Some(min_s), Some(max_s)) => format!(
+                        "~{} – {}",
+                        format_sats_with_unit(min_s),
+                        format_sats_with_unit(max_s)
+                    ),
+                    _ => format!("~{}", format_sats_with_unit(order.calc_sats_at_rate(price))),
+                }
+            }
+            crate::utils::nip69::FiatAmount::Fixed(_) => {
+                let sats = order.calc_sats_at_rate(price);
+                format!("~{}", format_sats_with_unit(sats))
+            }
+        }
     } else {
         "Market rate".to_string()
     };

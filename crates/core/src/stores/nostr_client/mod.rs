@@ -146,7 +146,8 @@ pub use reactions::{
 };
 pub use relay_publishing::{
     broadcast_presigned_event, publish_vanish_request_scoped, send_presigned_event_confirmed,
-    send_presigned_event_confirmed_with_timeout,
+    send_presigned_event_confirmed_classified, send_presigned_event_confirmed_with_timeout,
+    ClassifiedPublishResult, RelayDeliveryOutcome,
 };
 pub use reposts::{delete_repost, publish_repost, publish_repost_for_event_tracked};
 pub use signals::{

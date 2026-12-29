@@ -139,9 +139,67 @@ fn is_ratchet_label(label: &[u8]) -> bool {
 
 #[derive(Clone)]
 struct IsolatedOverlayState {
-    account_values: BTreeMap<Vec<u8>, Vec<u8>>,
+    /// Immutable shared snapshot of `AccountPartition::openmls_account_values`
+    /// cloned in O(1) via `Arc::clone` on every read-only anchor/checkpoint load.
+    base_account_values: Arc<BTreeMap<Vec<u8>, Vec<u8>>>,
+    /// Copy-on-write per-overlay overrides (`Some(v)` = inserted, `None` = deleted).
+    overlay_account_values: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     group_id: Vec<u8>,
     group_values: BTreeMap<Vec<u8>, Vec<u8>>,
+}
+
+impl IsolatedOverlayState {
+    fn get_account(&self, key: &[u8]) -> Option<Vec<u8>> {
+        if let Some(overridden) = self.overlay_account_values.get(key) {
+            return overridden.clone();
+        }
+        self.base_account_values.get(key).cloned()
+    }
+
+    fn insert_account(&mut self, key: Vec<u8>, value: Vec<u8>) {
+        self.overlay_account_values.insert(key, Some(value));
+    }
+
+    fn remove_account(&mut self, key: &[u8]) {
+        self.overlay_account_values.insert(key.to_vec(), None);
+    }
+
+    fn key_package_rows(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut merged: BTreeMap<&[u8], &[u8]> = BTreeMap::new();
+        for (k, v) in self.base_account_values.iter() {
+            if split_storage_key(k).is_some_and(|(lbl, _)| lbl == KEY_PACKAGE_LABEL) {
+                merged.insert(k.as_slice(), v.as_slice());
+            }
+        }
+        for (k, v) in self.overlay_account_values.iter() {
+            if split_storage_key(k).is_some_and(|(lbl, _)| lbl == KEY_PACKAGE_LABEL) {
+                match v {
+                    Some(val) => {
+                        merged.insert(k.as_slice(), val.as_slice());
+                    }
+                    None => {
+                        merged.remove(k.as_slice());
+                    }
+                }
+            }
+        }
+        merged
+            .into_iter()
+            .map(|(k, v)| (k.to_vec(), v.to_vec()))
+            .collect()
+    }
+
+    fn has_key_packages(&self) -> bool {
+        if self.overlay_account_values.iter().any(|(k, v)| {
+            v.is_some() && split_storage_key(k).is_some_and(|(lbl, _)| lbl == KEY_PACKAGE_LABEL)
+        }) {
+            return true;
+        }
+        self.base_account_values.keys().any(|k| {
+            split_storage_key(k).is_some_and(|(lbl, _)| lbl == KEY_PACKAGE_LABEL)
+                && !matches!(self.overlay_account_values.get(k), Some(None))
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -165,13 +223,14 @@ impl PartitionedOpenMlsStorage {
     }
 
     pub(super) fn new_isolated(
-        account_values: BTreeMap<Vec<u8>, Vec<u8>>,
+        base_account_values: Arc<BTreeMap<Vec<u8>, Vec<u8>>>,
         group_id: Vec<u8>,
         group_values: BTreeMap<Vec<u8>, Vec<u8>>,
     ) -> Self {
         Self {
             backing: StorageBacking::Isolated(Arc::new(Mutex::new(IsolatedOverlayState {
-                account_values,
+                base_account_values,
+                overlay_account_values: BTreeMap::new(),
                 group_id,
                 group_values,
             }))),
@@ -208,7 +267,7 @@ impl PartitionedOpenMlsStorage {
                         "marmot overlay mutex poisoned".into(),
                     ))
                 })?;
-                state.account_values.insert(storage_key, value);
+                state.insert_account(storage_key, value);
                 Ok(())
             }
         }
@@ -239,7 +298,7 @@ impl PartitionedOpenMlsStorage {
                         "marmot overlay mutex poisoned".into(),
                     ))
                 })?;
-                Ok(state.account_values.get(&storage_key).cloned())
+                Ok(state.get_account(&storage_key))
             }
         }
     }
@@ -276,7 +335,7 @@ impl PartitionedOpenMlsStorage {
                         "marmot overlay mutex poisoned".into(),
                     ))
                 })?;
-                state.account_values.remove(&storage_key);
+                state.remove_account(&storage_key);
                 Ok(())
             }
         }
@@ -551,14 +610,7 @@ impl PartitionedOpenMlsStorage {
                 let state = overlay
                     .lock()
                     .map_err(|_| StorageError::Backend("marmot overlay mutex poisoned".into()))?;
-                state
-                    .account_values
-                    .iter()
-                    .filter(|(k, _)| {
-                        split_storage_key(k).is_some_and(|(lbl, _)| lbl == KEY_PACKAGE_LABEL)
-                    })
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect()
+                state.key_package_rows()
             }
         };
 
@@ -590,9 +642,7 @@ impl PartitionedOpenMlsStorage {
                 let state = overlay
                     .lock()
                     .map_err(|_| StorageError::Backend("marmot overlay mutex poisoned".into()))?;
-                Ok(state.account_values.keys().any(|k| {
-                    split_storage_key(k).is_some_and(|(lbl, _)| lbl == KEY_PACKAGE_LABEL)
-                }))
+                Ok(state.has_key_packages())
             }
         }
     }
@@ -627,7 +677,7 @@ impl PartitionedOpenMlsStorage {
                 let mut state = overlay
                     .lock()
                     .map_err(|_| StorageError::Backend("marmot overlay mutex poisoned".into()))?;
-                state.account_values.remove(storage_key);
+                state.remove_account(storage_key);
                 Ok(())
             }
         }
@@ -1098,7 +1148,7 @@ impl OpenMlsStorageProvider<CURRENT_VERSION> for PartitionedOpenMlsStorage {
                         "marmot overlay mutex poisoned".into(),
                     ))
                 })?;
-                state.account_values.remove(&storage_key);
+                state.remove_account(&storage_key);
                 Ok(())
             }
         }

@@ -11,12 +11,13 @@
 //!   preserves a clear primary CTA to `/marmot/new`).
 
 use dioxus::prelude::*;
+use nostrblue_core::hooks::use_stale_guard;
 use nostrblue_core::lifecycle::{
     ACTIVE_MARMOT_WORKSPACE, MARMOT_GROUPS, MARMOT_KEY_PACKAGE_REF, MARMOT_PENDING_WELCOMES,
     UNIFIED_CHAT_INDEX, UNIFIED_CHAT_ROWS, marmot_ui_port, row_counts_for_badge,
 };
 use nostrblue_core::route_paths;
-use nostrblue_core::stores::auth_store;
+use nostrblue_core::stores::{auth_store, nostr_client, relay};
 use nostrblue_core::stores::entity_store::EntityStoreExt;
 use nostrblue_icons::{
     LockIcon, PlusIcon, QrCodeIcon, RefreshIcon, SearchIcon, SettingsIcon, ShieldIcon, SpinnerIcon,
@@ -62,23 +63,38 @@ pub fn MarmotHome(#[props(default)] initial_group_id: Option<String>) -> Element
         }
     }));
 
-    // Auto-initialize Marmot engine and publish/sync on mount when signed in.
-    use_effect(use_reactive(&is_auth, move |authed| {
-        if !authed {
-            return;
-        }
-        spawn(async move {
-            let Some(port) = marmot_ui_port() else {
+    // Auto-initialize Marmot engine and publish/sync on mount once BOTH signer
+    // and user NIP-65 relays are ready (never firing before `HAS_SIGNER` +
+    // `USER_RELAYS_APPLIED`).
+    let has_signer = *nostr_client::HAS_SIGNER.read();
+    let relays_applied = *relay::USER_RELAYS_APPLIED.read();
+    let mount_sync_guard = use_stale_guard();
+    use_effect(use_reactive(
+        (&is_auth, &has_signer, &relays_applied),
+        move |(authed, signer_ready, relays_ready)| {
+            if !authed || !signer_ready || !relays_ready {
                 return;
-            };
-            if port.ensure_initialized().await.is_ok() {
-                if MARMOT_KEY_PACKAGE_REF.peek().is_none() {
-                    let _ = port.publish_own_key_package().await;
-                }
-                let _ = port.sync_welcomes_and_messages().await;
             }
-        });
-    }));
+            let stamp = mount_sync_guard.bump();
+            spawn(async move {
+                let Some(port) = marmot_ui_port() else {
+                    return;
+                };
+                if port.ensure_initialized().await.is_ok() {
+                    if mount_sync_guard.is_stale(stamp) {
+                        return;
+                    }
+                    if MARMOT_KEY_PACKAGE_REF.peek().is_none() {
+                        let _ = port.publish_own_key_package().await;
+                    }
+                    if mount_sync_guard.is_stale(stamp) {
+                        return;
+                    }
+                    let _ = port.sync_welcomes_and_messages().await;
+                }
+            });
+        },
+    ));
 
     // Hoisted selection callback so `MarmotGroupListRow` props memoize cleanly
     // across tab switches without relying on child-owned `SetCompare` signals.
@@ -88,48 +104,56 @@ pub fn MarmotHome(#[props(default)] initial_group_id: Option<String>) -> Element
 
     let groups = MARMOT_GROUPS.read().clone();
     let welcomes = MARMOT_PENDING_WELCOMES.read().clone();
-    let index = UNIFIED_CHAT_INDEX.read().clone();
-    let rows_store = UNIFIED_CHAT_ROWS.resolve();
 
-    let query_lower = search_query.read().trim().to_ascii_lowercase();
-    let current_tab = *active_tab.read();
+    // Memoize tab counts & filtered visible group IDs so unrelated signal
+    // updates never rescan `UNIFIED_CHAT_INDEX` on every render.
+    let list_view = use_memo(move || {
+        let welcomes_len = MARMOT_PENDING_WELCOMES.read().len();
+        let index = UNIFIED_CHAT_INDEX.read();
+        let rows_store = UNIFIED_CHAT_ROWS.resolve();
+        let query_lower = search_query.read().trim().to_ascii_lowercase();
+        let current_tab = *active_tab.read();
 
-    let mut known_count = 0usize;
-    let mut requests_count = welcomes.len();
-    let mut archived_count = 0usize;
+        let mut known_count = 0usize;
+        let mut requests_count = welcomes_len;
+        let mut archived_count = 0usize;
+        let mut visible_group_ids: Vec<String> = Vec::new();
 
-    let mut visible_group_ids: Vec<String> = Vec::new();
-    for entry in &index {
-        if entry.protocol != ChatFeedType::Marmot {
-            continue;
-        }
-        let UnifiedChatId::Marmot(ref gid) = entry.id else {
-            continue;
-        };
-        if gid.starts_with("welcome:") {
-            continue;
-        }
-        match entry.bucket {
-            UnifiedChatBucket::Known => known_count += 1,
-            UnifiedChatBucket::Requests => requests_count += 1,
-            UnifiedChatBucket::Archived => archived_count += 1,
-        }
-        if entry.bucket != current_tab {
-            continue;
-        }
-        if !query_lower.is_empty() {
-            let matches_query = rows_store
-                .peek_entry(&entry.id)
-                .is_some_and(|r| {
+        for entry in index.iter() {
+            if entry.protocol != ChatFeedType::Marmot {
+                continue;
+            }
+            let UnifiedChatId::Marmot(ref gid) = entry.id else {
+                continue;
+            };
+            if gid.starts_with("welcome:") {
+                continue;
+            }
+            match entry.bucket {
+                UnifiedChatBucket::Known => known_count += 1,
+                UnifiedChatBucket::Requests => requests_count += 1,
+                UnifiedChatBucket::Archived => archived_count += 1,
+            }
+            if entry.bucket != current_tab {
+                continue;
+            }
+            if !query_lower.is_empty() {
+                let matches_query = rows_store.peek_entry(&entry.id).is_some_and(|r| {
                     r.title.to_ascii_lowercase().contains(&query_lower)
                         || r.preview.to_ascii_lowercase().contains(&query_lower)
                 });
-            if !matches_query {
-                continue;
+                if !matches_query {
+                    continue;
+                }
             }
+            visible_group_ids.push(gid.clone());
         }
-        visible_group_ids.push(gid.clone());
-    }
+        (known_count, requests_count, archived_count, visible_group_ids)
+    });
+
+    let (known_count, requests_count, archived_count, visible_group_ids) =
+        list_view.read().clone();
+    let current_tab = *active_tab.read();
 
     let selected = selected_group_id.read().clone();
     let kp_ready = MARMOT_KEY_PACKAGE_REF.read().is_some();

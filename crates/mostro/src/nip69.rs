@@ -461,7 +461,9 @@ pub fn parse_p2p_order(event: &Event) -> Result<P2POrder, String> {
         .unwrap_or(0);
     let fiat_amount =
         parse_fiat_amount(event).ok_or("Missing or invalid 'fa' tag (fiat amount)")?;
-    let premium = tag_value(event, "premium").and_then(|s| s.parse::<f64>().ok());
+    let premium = tag_value(event, "premium")
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| v.is_finite());
     let payment_methods = tag_list(event, "pm");
     let network = tag_value(event, "network")
         .and_then(|s| Network::from_str(&s))
@@ -473,7 +475,9 @@ pub fn parse_p2p_order(event: &Event) -> Result<P2POrder, String> {
     let maker_name = tag_value(event, "name");
     let rating = tag_value(event, "rating").and_then(|s| Rating::from_json(&s));
     let geohash = tag_value(event, "g");
-    let bond = tag_value(event, "bond").and_then(|s| s.parse::<f64>().ok());
+    let bond = tag_value(event, "bond")
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0);
     let expires_at = tag_value(event, "expires_at").and_then(|s| s.parse::<u64>().ok());
     let expiration = tag_value(event, "expiration").and_then(|s| s.parse::<u64>().ok());
     let published_at = tag_value(event, "published_at").and_then(|s| s.parse::<u64>().ok());
@@ -517,9 +521,15 @@ fn parse_fiat_amount(event: &Event) -> Option<FiatAmount> {
     if slice.len() >= 3 {
         let min = slice.get(1)?.parse::<f64>().ok()?;
         let max = slice.get(2)?.parse::<f64>().ok()?;
+        if !min.is_finite() || !max.is_finite() || min <= 0.0 || max <= 0.0 || min > max {
+            return None;
+        }
         Some(FiatAmount::Range { min, max })
     } else if slice.len() >= 2 {
         let amount = slice.get(1)?.parse::<f64>().ok()?;
+        if !amount.is_finite() || amount <= 0.0 {
+            return None;
+        }
         Some(FiatAmount::Fixed(amount))
     } else {
         None
@@ -723,5 +733,42 @@ mod tests {
             .unwrap();
         let parsed_unknown = parse_p2p_order(&unknown_status_event).unwrap();
         assert_eq!(parsed_unknown.status, OrderStatus::Unknown);
+    }
+
+    #[test]
+    fn test_parse_p2p_order_rejects_nan_infinity_and_reversed_ranges() {
+        use nostr::prelude::*;
+        let keys = Keys::generate();
+        let make = |fa: Vec<&str>, extra: Option<(&str, &str)>| {
+            let mut b = EventBuilder::new(Kind::Custom(38383), "").tags([
+                Tag::identifier("bad-ord"),
+                Tag::parse(["k", "sell"]).unwrap(),
+                Tag::parse(["f", "USD"]).unwrap(),
+                Tag::parse(["s", "pending"]).unwrap(),
+                Tag::parse(["z", "order"]).unwrap(),
+                Tag::parse(["y", "mostro"]).unwrap(),
+                Tag::parse(fa).unwrap(),
+                Tag::parse(["pm", "Strike"]).unwrap(),
+                Tag::parse(["amt", "0"]).unwrap(),
+            ]);
+            if let Some((k, v)) = extra {
+                b = b.tag(Tag::parse([k, v]).unwrap());
+            }
+            b.finalize(&keys).unwrap()
+        };
+
+        assert!(parse_p2p_order(&make(vec!["fa", "NaN"], None)).is_err());
+        assert!(parse_p2p_order(&make(vec!["fa", "inf"], None)).is_err());
+        assert!(parse_p2p_order(&make(vec!["fa", "-50"], None)).is_err());
+        assert!(parse_p2p_order(&make(vec!["fa", "200", "100"], None)).is_err());
+
+        // Non-finite premium / bond tags are dropped rather than poisoning sorts with NaN (`C8`).
+        let with_nan_prem = parse_p2p_order(&make(vec!["fa", "100"], Some(("premium", "NaN"))))
+            .expect("order with NaN premium tag parses with premium=None");
+        assert_eq!(with_nan_prem.premium, None);
+
+        let with_inf_bond = parse_p2p_order(&make(vec!["fa", "100"], Some(("bond", "inf"))))
+            .expect("order with inf bond tag parses with bond=None");
+        assert_eq!(with_inf_bond.bond, None);
     }
 }

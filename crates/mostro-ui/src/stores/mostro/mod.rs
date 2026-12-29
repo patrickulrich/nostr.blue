@@ -12,9 +12,15 @@ use dioxus::prelude::*;
 pub static TRADE_UNREAD: GlobalSignal<usize> = Signal::global(|| 0);
 
 /// Order ID currently open in `MostroTradeDetail` (prevents background
-/// session/chat listeners from incrementing `TRADE_UNREAD` or firing redundant
+/// session listeners from incrementing `TRADE_UNREAD` or firing redundant
 /// notifications for the trade the user is actively viewing).
 pub static ACTIVE_TRADE_VIEW_ID: GlobalSignal<Option<String>> = Signal::global(|| None);
+
+/// Specific `(order_id, channel)` (`chat_read_state::PEER` or `DISPUTE`)
+/// currently visible to the user in `MostroTradeDetail` (`M8`). Ensures
+/// viewing Peer chat never suppresses Solver dispute chat unreads (or vice versa).
+pub static ACTIVE_TRADE_CHAT_CHANNEL: GlobalSignal<Option<(String, &'static str)>> =
+    Signal::global(|| None);
 
 /// Phase 2.3 (M4/M8): toast queue populated by the background trade
 /// monitor when a Mostro action arrives while no trade-detail page is
@@ -187,10 +193,9 @@ pub use ratings::{
 #[allow(unused_imports)]
 pub use trade_store::{
     active_trades, active_trades_for_daemon, all_trades_for_daemon, apply_status,
-    apply_status_with_recovery, find_by_order_id, init_from_cache as init_trades_from_cache,
-    insert_range_child_placeholder,
-    is_status_transition_allowed,
-    publish as publish_trades, remove as remove_trade,
+    apply_status_for_action, apply_status_with_recovery, find_by_order_id,
+    init_from_cache as init_trades_from_cache, insert_range_child_placeholder,
+    is_status_transition_allowed, publish as publish_trades, remove as remove_trade,
     upsert as upsert_trade, Trade, TradeRole, TradeStatus, TRADES,
 };
 
@@ -205,6 +210,7 @@ pub fn reset_mostro_memory() {
     creation_ledger::reset();
     *TRADE_UNREAD.write() = 0;
     *ACTIVE_TRADE_VIEW_ID.write() = None;
+    *ACTIVE_TRADE_CHAT_CHANNEL.write() = None;
     *MOSTRO_BACKGROUND_TOASTS.write() = Vec::new();
     *MOSTRO_OVERLAY_OPEN_COUNT.write() = 0;
     *MOSTRO_OVERLAY_DISMISS_NONCE.write() = 0;
@@ -226,6 +232,7 @@ pub fn reset_mostro_memory() {
     chat_read_state::clear_memory();
     crate::services::payments::btc_price::clear_mostro_rates();
     crate::stores::social::p2p_store::clear_caches();
+    crate::stores::ui::p2p_settings::clear_memory();
 }
 
 /// The storage half of the Mostro reset: deletes every `{account_pubkey}`-scoped
@@ -237,7 +244,11 @@ pub fn reset_mostro_state(account_pubkey: Option<&str>) {
     reset_mostro_storage_inner(account_pubkey, true, false);
 }
 
-/// Reset the Mostro stores for the "Reset Mostro data" settings action.
+/// Reset the Mostro local session for the "Reset Mostro Session" settings action.
+///
+/// Funding-Key-safe: NEVER generates, alters, or deletes the Unified 24-Word
+/// Funding Key, and preserves the monotonic per-`(account, identity_pk)`
+/// `trade_index` floor so the next trade always steps forward down the index.
 pub async fn reset_mostro(publish_node_config: bool) -> Result<(), String> {
     let account_pubkey = crate::stores::auth_store::get_pubkey();
     client::unregister_monitors().await;
@@ -246,43 +257,57 @@ pub async fn reset_mostro(publish_node_config: bool) -> Result<(), String> {
     }
     reset_mostro_storage_inner(account_pubkey.as_deref(), !publish_node_config, true);
     reset_mostro_memory();
+    // Re-initialize from the preserved Unified Funding Key (if present) without
+    // generating any new mnemonic.
+    keys::init();
     Ok(())
 }
 
 /// Wipe only local identity-bound Mostro session caches (trades, chats, read
-/// states, notifications, attestations, solver inbox, ledger, dedup, restore)
-/// while preserving daemon selection (`MOSTRO_NODE_CONFIG`) and UI preferences
-/// (`MOSTRO_SETTINGS`). Used by `keys::replace_identity_session` on seed import.
+/// states, notifications, attestations, solver inbox, backfill cursors, ledger,
+/// dedup, restore, ratings, unread counters) while preserving daemon selection
+/// (`MOSTRO_NODE_CONFIG`) and UI preferences (`MOSTRO_SETTINGS`). Used by
+/// `keys::replace_identity_session` and `keys::switch_identity_epoch_session`.
 pub(crate) fn reset_identity_session_caches(account_pubkey: Option<&str>) {
     chat_read_state::reset_all_for_account(account_pubkey);
     chat_log::clear_all_for_account(account_pubkey);
+    client::clear_backfill_cursors_for_account(account_pubkey);
     reputation_portability::reset_for_account(account_pubkey);
     solver_dms::reset_for_account(account_pubkey);
     trade_store::clear_all_for_account(account_pubkey);
     notification_store::reset_for_account(account_pubkey);
     creation_ledger::reset();
     dispute_store::clear_all();
+    ratings::clear_ratings();
     waiter::clear_all();
     dedup::clear();
     pending_retry::clear();
-    restore::reset();
+    restore::reset_for_account(account_pubkey);
+    if dioxus::core::Runtime::try_current().is_some() {
+        *TRADE_UNREAD.write() = 0;
+        *ACTIVE_TRADE_VIEW_ID.write() = None;
+        *ACTIVE_TRADE_CHAT_CHANNEL.write() = None;
+        *MOSTRO_BACKGROUND_TOASTS.write() = Vec::new();
+    }
 }
 
 fn reset_mostro_storage_inner(
     account_pubkey: Option<&str>,
     reset_node_config: bool,
-    wipe_persisted_mnemonic: bool,
+    reset_session_keys: bool,
 ) {
-    // Clear chat transcripts and read state BEFORE `trade_store::clear_all_for_account()`
-    // so both indexed and trade-referenced storage keys are wiped cleanly.
+    // Clear chat transcripts, read state, and backfill cursors BEFORE
+    // `trade_store::clear_all_for_account()` so both indexed and
+    // trade-referenced storage keys are wiped cleanly.
     chat_read_state::reset_all_for_account(account_pubkey);
     chat_log::clear_all_for_account(account_pubkey);
+    client::clear_backfill_cursors_for_account(account_pubkey);
     reputation_portability::reset_for_account(account_pubkey);
     solver_dms::reset_for_account(account_pubkey);
     admin_keys::clear_for_account(account_pubkey);
     crate::stores::ui::p2p_settings::reset_for_account(account_pubkey);
-    if wipe_persisted_mnemonic {
-        keys::reset();
+    if reset_session_keys {
+        keys::reset_session();
     } else {
         keys::clear_memory();
     }

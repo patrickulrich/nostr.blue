@@ -369,8 +369,18 @@ pub fn MostroNodeInfo() -> Element {
                                                         "v{ver}"
                                                     }
                                                 }
-                                                span { class: "px-2 py-0.5 rounded-full text-[11px] font-medium bg-primary/10 text-primary",
-                                                    if cfg.protocol_version >= 2 { "Protocol v2 · NIP-44" } else { "Protocol v1" }
+                                                span {
+                                                    class: if cfg.protocol_version == 2 {
+                                                        "px-2 py-0.5 rounded-full text-[11px] font-medium bg-primary/10 text-primary"
+                                                    } else {
+                                                        "px-2 py-0.5 rounded-full text-[11px] font-medium bg-destructive/15 text-destructive"
+                                                    },
+                                                    match cfg.protocol_version {
+                                                        2 => "Protocol v2 · NIP-44".to_string(),
+                                                        1 => "Protocol v1 (Unsupported)".to_string(),
+                                                        0 => "Protocol Unknown".to_string(),
+                                                        v => format!("Protocol v{v} (Upgrade Required)"),
+                                                    }
                                                 }
                                             }
                                             div { class: "flex items-center gap-2 flex-wrap",

@@ -3,7 +3,7 @@
 
 use dioxus::prelude::*;
 use nostr::prelude::PublicKey;
-use nostrblue_core::hooks::{FileSpec, use_file_picker};
+use nostrblue_core::hooks::{FileSpec, use_file_picker, use_stale_guard};
 use nostrblue_core::lifecycle::{
     ACTIVE_MARMOT_WORKSPACE, MARMOT_GROUPS, marmot_ui_port,
 };
@@ -18,7 +18,7 @@ use nostrblue_protocol::format::truncate_pubkey;
 use nostrblue_protocol::marmot_types::{GroupLifecycle, MarmotDiagnosticsSnapshot};
 use nostrblue_protocol::messaging_types::ChatNotificationMode;
 use nostrblue_shared_ui::components::{
-    Sheet, SheetContent, SheetHeader, SheetSide, SheetTitle, UserAvatar,
+    ConfirmModal, Sheet, SheetContent, SheetHeader, SheetSide, SheetTitle, UserAvatar,
 };
 use nostrblue_ui::toast::{ToastOptions, consume_toast};
 
@@ -60,6 +60,73 @@ pub fn MarmotInfo(group_id: String) -> Element {
         .find(|g| g.mls_group_id_hex.eq_ignore_ascii_case(&group_id))
         .cloned();
 
+    // Declare all hooks unconditionally before any early return so hook slot
+    // order stays stable while `MARMOT_GROUPS` hydrates or switches groups.
+    let mut edit_name = use_signal(|| {
+        group_opt
+            .as_ref()
+            .map(|g| g.name.clone())
+            .unwrap_or_default()
+    });
+    let mut edit_desc = use_signal(|| {
+        group_opt
+            .as_ref()
+            .map(|g| g.description.clone())
+            .unwrap_or_default()
+    });
+    let mut edit_relays = use_signal(|| {
+        group_opt
+            .as_ref()
+            .map(|g| g.relays.join(", "))
+            .unwrap_or_default()
+    });
+    let mut invite_input = use_signal(String::new);
+    let mut busy = use_signal(|| false);
+
+    // Disappearing timer sheet state (with shortening consequence confirmation)
+    let mut show_timer_sheet = use_signal(|| false);
+    let mut pending_ttl_secs: Signal<Option<u64>> = use_signal(|| None);
+
+    // Developer MLS Diagnostics sheet (with stale guard against group switch)
+    let mut show_diag_sheet = use_signal(|| false);
+    let mut diag_snapshot: Signal<Option<MarmotDiagnosticsSnapshot>> = use_signal(|| None);
+    let mut diag_loading = use_signal(|| false);
+    let diag_stale = use_stale_guard();
+
+    // Confirmation modals (Disband, PQ Upgrade, Admin Depletion)
+    let mut show_disband_confirm = use_signal(|| false);
+    let mut show_pq_upgrade_confirm = use_signal(|| false);
+    let mut pending_demote_admins: Signal<Option<Vec<String>>> = use_signal(|| None);
+
+    let avatar_picker = use_file_picker();
+
+    // Resync editable metadata fields when switching groups or receiving a new remote epoch.
+    let sync_gid = group_opt
+        .as_ref()
+        .map(|g| g.mls_group_id_hex.clone())
+        .unwrap_or_default();
+    let sync_epoch = group_opt.as_ref().map(|g| g.epoch).unwrap_or(0);
+    let sync_name = group_opt
+        .as_ref()
+        .map(|g| g.name.clone())
+        .unwrap_or_default();
+    let sync_desc = group_opt
+        .as_ref()
+        .map(|g| g.description.clone())
+        .unwrap_or_default();
+    let sync_relays = group_opt
+        .as_ref()
+        .map(|g| g.relays.join(", "))
+        .unwrap_or_default();
+    use_effect(use_reactive(
+        (&sync_gid, &sync_epoch, &sync_name, &sync_desc, &sync_relays),
+        move |(_, _, name, desc, relays)| {
+            edit_name.set(name);
+            edit_desc.set(desc);
+            edit_relays.set(relays);
+        },
+    ));
+
     let Some(group) = group_opt else {
         return rsx! {
             div { class: "min-h-screen bg-background p-6 flex flex-col items-center justify-center gap-3",
@@ -83,23 +150,7 @@ pub fn MarmotInfo(group_id: String) -> Element {
     let is_last_admin = is_admin && group.admin_pubkeys.len() <= 1 && group.members.len() > 1;
     let is_solo = group.members.len() <= 1;
     let is_disbanded = group.lifecycle == GroupLifecycle::Disbanded || group.is_removed;
-
-    let mut edit_name = use_signal(|| group.name.clone());
-    let mut edit_desc = use_signal(|| group.description.clone());
-    let mut edit_relays = use_signal(|| group.relays.join(", "));
-    let mut invite_input = use_signal(String::new);
-    let mut busy = use_signal(|| false);
-
-    // Disappearing timer sheet state (with shortening consequence confirmation)
-    let mut show_timer_sheet = use_signal(|| false);
-    let mut pending_ttl_secs: Signal<Option<u64>> = use_signal(|| None);
-
-    // Developer MLS Diagnostics sheet
-    let mut show_diag_sheet = use_signal(|| false);
-    let mut diag_snapshot: Signal<Option<MarmotDiagnosticsSnapshot>> = use_signal(|| None);
-    let mut diag_loading = use_signal(|| false);
-
-    let avatar_picker = use_file_picker();
+    let has_device_group = MARMOT_GROUPS.read().iter().any(|g| g.is_device_group);
     let on_avatar_picked = {
         let gid_avatar = gid.clone();
         move |res: Result<nostrblue_core::hooks::PickedFile, String>| match res {
@@ -169,12 +220,18 @@ pub fn MarmotInfo(group_id: String) -> Element {
                         move |_| {
                             show_diag_sheet.set(true);
                             diag_loading.set(true);
+                            let stamp = diag_stale.bump();
                             let gid = gid_diag.clone();
                             spawn(async move {
                                 if let Some(port) = marmot_ui_port() {
-                                    diag_snapshot.set(port.get_group_diagnostics(gid).await.ok());
+                                    let snap = port.get_group_diagnostics(gid).await.ok();
+                                    if !diag_stale.is_stale(stamp) {
+                                        diag_snapshot.set(snap);
+                                    }
                                 }
-                                diag_loading.set(false);
+                                if !diag_stale.is_stale(stamp) {
+                                    diag_loading.set(false);
+                                }
                             });
                         }
                     },
@@ -508,6 +565,10 @@ pub fn MarmotInfo(group_id: String) -> Element {
                                                         let mut next_admins = admins_now.clone();
                                                         if member_is_admin {
                                                             next_admins.retain(|a| !a.eq_ignore_ascii_case(&pk_role));
+                                                            if next_admins.is_empty() {
+                                                                pending_demote_admins.set(Some(next_admins));
+                                                                return;
+                                                            }
                                                         } else {
                                                             next_admins.push(pk_role.clone());
                                                         }
@@ -563,6 +624,96 @@ pub fn MarmotInfo(group_id: String) -> Element {
                         KeyIcon { class: "w-4 h-4 text-primary".to_string() }
                         span { "Security & Membership" }
                     }
+                    if let Some(ref successor_id) = group.reinit_successor_group_id_hex {
+                        div { class: "rounded-xl bg-emerald-500/12 border border-emerald-500/30 p-3 flex items-center justify-between gap-2 text-xs text-emerald-700 dark:text-emerald-300",
+                            div { class: "flex items-center gap-2 min-w-0",
+                                ShieldIcon { class: "w-4 h-4 shrink-0".to_string() }
+                                span { "This group has been upgraded to Post-Quantum (0x0020)." }
+                            }
+                            Link {
+                                to: route_paths::marmot_group(successor_id),
+                                class: "px-3 py-1.5 rounded-lg bg-emerald-600 text-white font-semibold shrink-0",
+                                "Open Upgraded Chat"
+                            }
+                        }
+                    }
+
+                    if let Some(ref reason) = group.quarantined_reason {
+                        div { class: "rounded-xl bg-amber-500/12 border border-amber-500/30 p-3 flex items-center justify-between gap-2 text-xs text-amber-700 dark:text-amber-300",
+                            div { class: "flex items-center gap-2 min-w-0",
+                                AlertTriangleIcon { class: "w-4 h-4 shrink-0".to_string() }
+                                span { "Group quarantined: {reason}" }
+                            }
+                            button {
+                                r#type: "button",
+                                disabled: *busy.read(),
+                                class: "px-3 py-1.5 rounded-lg bg-amber-600 text-white font-semibold shrink-0 disabled:opacity-50 cursor-pointer",
+                                onclick: {
+                                    let gid_retry = gid.clone();
+                                    move |_| {
+                                        let gid = gid_retry.clone();
+                                        let toast = toast;
+                                        busy.set(true);
+                                        spawn(async move {
+                                            if let Some(port) = marmot_ui_port() {
+                                                match port.retry_group_hydration(gid).await {
+                                                    Ok(()) => toast.success("Group hydration recovered".to_string(), ToastOptions::new()),
+                                                    Err(e) => toast.error(format!("Retry failed: {e}"), ToastOptions::new()),
+                                                }
+                                            }
+                                            busy.set(false);
+                                        });
+                                    }
+                                },
+                                "Retry Hydration"
+                            }
+                        }
+                    }
+
+                    if !is_disbanded && is_admin && !group.is_post_quantum && group.reinit_successor_group_id_hex.is_none() {
+                        button {
+                            r#type: "button",
+                            disabled: *busy.read(),
+                            class: "w-full inline-flex items-center justify-center gap-2 py-2 px-3 rounded-xl bg-emerald-600 text-white hover:opacity-90 text-xs font-semibold disabled:opacity-50 cursor-pointer",
+                            onclick: move |_| show_pq_upgrade_confirm.set(true),
+                            ShieldIcon { class: "w-3.5 h-3.5".to_string() }
+                            "Upgrade Group to Post-Quantum (0x0020)"
+                        }
+                    }
+
+                    if !is_disbanded && !group.is_device_group && has_device_group {
+                        button {
+                            r#type: "button",
+                            disabled: *busy.read(),
+                            class: "w-full inline-flex items-center justify-center gap-2 py-2 px-3 rounded-xl border border-border bg-background hover:bg-accent text-xs font-medium text-foreground disabled:opacity-50 cursor-pointer",
+                            onclick: {
+                                let gid_sync = gid.clone();
+                                move |_| {
+                                    let gid = gid_sync.clone();
+                                    let toast = toast;
+                                    busy.set(true);
+                                    spawn(async move {
+                                        if let Some(port) = marmot_ui_port() {
+                                            match port.sync_own_devices_into_chat(gid).await {
+                                                Ok(_) => toast.success(
+                                                    "Synced linked devices into this chat".to_string(),
+                                                    ToastOptions::new(),
+                                                ),
+                                                Err(e) => toast.error(
+                                                    format!("Device sync failed: {e}"),
+                                                    ToastOptions::new(),
+                                                ),
+                                            }
+                                        }
+                                        busy.set(false);
+                                    });
+                                }
+                            },
+                            UsersIcon { class: "w-3.5 h-3.5".to_string() }
+                            "Sync My Linked Devices to Chat"
+                        }
+                    }
+
                     if !is_disbanded {
                         button {
                             r#type: "button",
@@ -635,23 +786,7 @@ pub fn MarmotInfo(group_id: String) -> Element {
                                 r#type: "button",
                                 disabled: *busy.read(),
                                 class: "flex-1 inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl bg-destructive text-destructive-foreground hover:opacity-90 text-xs font-semibold disabled:opacity-50 cursor-pointer",
-                                onclick: {
-                                    let gid_disband = gid.clone();
-                                    move |_| {
-                                        let gid = gid_disband.clone();
-                                        let toast = toast;
-                                        busy.set(true);
-                                        spawn(async move {
-                                            if let Some(port) = marmot_ui_port() {
-                                                match port.disband_group(gid).await {
-                                                    Ok(()) => toast.info("Group disbanded (banner kept)".to_string(), ToastOptions::new()),
-                                                    Err(e) => toast.error(format!("Disband failed: {e}"), ToastOptions::new()),
-                                                }
-                                            }
-                                            busy.set(false);
-                                        });
-                                    }
-                                },
+                                onclick: move |_| show_disband_confirm.set(true),
                                 TrashIcon { class: "w-3.5 h-3.5".to_string() }
                                 "Disband Group"
                             }
@@ -686,6 +821,101 @@ pub fn MarmotInfo(group_id: String) -> Element {
                             }
                         }
                     }
+                }
+            }
+
+            // Confirmation dialogs (`ConfirmModal`, `dismissible: !busy`)
+            if *show_disband_confirm.read() {
+                ConfirmModal {
+                    title: "Disband Encrypted Group?".to_string(),
+                    message: "Disbanding is irreversible. All members will see a disbanded banner and messaging will be permanently closed. Existing local history remains readable.".to_string(),
+                    confirm_text: Some("Disband Permanently".to_string()),
+                    destructive: true,
+                    busy: *busy.read(),
+                    on_cancel: move |_| show_disband_confirm.set(false),
+                    on_confirm: {
+                        let gid_disband = gid.clone();
+                        move |_| {
+                            let gid = gid_disband.clone();
+                            let toast = toast;
+                            busy.set(true);
+                            spawn(async move {
+                                if let Some(port) = marmot_ui_port() {
+                                    match port.disband_group(gid).await {
+                                        Ok(()) => {
+                                            show_disband_confirm.set(false);
+                                            toast.info("Group disbanded (banner kept)".to_string(), ToastOptions::new());
+                                        }
+                                        Err(e) => toast.error(format!("Disband failed: {e}"), ToastOptions::new()),
+                                    }
+                                }
+                                busy.set(false);
+                            });
+                        }
+                    },
+                }
+            }
+
+            if *show_pq_upgrade_confirm.read() {
+                ConfirmModal {
+                    title: "Upgrade to Post-Quantum (0x0020)?".to_string(),
+                    message: "This initiates an MLS ReInit (0x8010) from classical 0x0001 to X-Wing + ML-DSA-44 (0x0020). If any members have not yet offered post-quantum keys, a key request will be sent first; once all peers respond, a fresh post-quantum successor group opens automatically.".to_string(),
+                    confirm_text: Some("Start PQ Upgrade".to_string()),
+                    destructive: false,
+                    busy: *busy.read(),
+                    on_cancel: move |_| show_pq_upgrade_confirm.set(false),
+                    on_confirm: {
+                        let gid_pq = gid.clone();
+                        move |_| {
+                            let gid = gid_pq.clone();
+                            let toast = toast;
+                            busy.set(true);
+                            spawn(async move {
+                                if let Some(port) = marmot_ui_port() {
+                                    match port.upgrade_group_to_post_quantum(gid).await {
+                                        Ok(msg) => {
+                                            show_pq_upgrade_confirm.set(false);
+                                            toast.success(msg, ToastOptions::new());
+                                        }
+                                        Err(e) => toast.error(e, ToastOptions::new()),
+                                    }
+                                }
+                                busy.set(false);
+                            });
+                        }
+                    },
+                }
+            }
+
+            if let Some(next_admins) = pending_demote_admins.read().clone() {
+                ConfirmModal {
+                    title: "Remove Last Group Admin?".to_string(),
+                    message: "Leaving this group with zero admins prevents future membership changes, metadata updates, and disbandment. Are you sure you want to proceed?".to_string(),
+                    confirm_text: Some("Proceed Anyway".to_string()),
+                    destructive: true,
+                    busy: *busy.read(),
+                    on_cancel: move |_| pending_demote_admins.set(None),
+                    on_confirm: {
+                        let gid_role = gid.clone();
+                        move |_| {
+                            let gid = gid_role.clone();
+                            let admins = next_admins.clone();
+                            let toast = toast;
+                            busy.set(true);
+                            spawn(async move {
+                                if let Some(port) = marmot_ui_port() {
+                                    match port.set_admin_pubkeys(gid, admins).await {
+                                        Ok(_) => {
+                                            pending_demote_admins.set(None);
+                                            toast.success("Admin list updated".to_string(), ToastOptions::new());
+                                        }
+                                        Err(e) => toast.error(format!("Role change failed: {e}"), ToastOptions::new()),
+                                    }
+                                }
+                                busy.set(false);
+                            });
+                        }
+                    },
                 }
             }
 

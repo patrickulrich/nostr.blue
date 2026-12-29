@@ -200,7 +200,8 @@ pub fn MostroAdminDisputeDetail(dispute_id: String) -> Element {
         let trusted = solver_dms::trusted_assistant_pubkeys();
         let serbero_filter = if client_initialized && !trusted.is_empty() {
             admin_keys_opt.as_ref().map(|k| {
-                nostrblue_mostro::solver_dm::solver_dm_filter(&trusted, k.public_key()).limit(0)
+                nostrblue_mostro::solver_dm::solver_dm_filter(&trusted, k.public_key())
+                    .since(crate::stores::mostro::client::live_since_timestamp())
             })
         } else {
             None
@@ -431,29 +432,40 @@ pub fn MostroAdminDisputeDetail(dispute_id: String) -> Element {
     }
 
     // Auto-query live daemon ground truth (`Action::AdminOrderInfo`) once when
-    // `solver_info` is available so the solver immediately sees live escrow & bond state.
+    // `solver_info`, `admin_keys`, and daemon config are all ready so cold-start
+    // direct visits to `/mostro/admin/disputes/:id` hydrate automatically (`H20`).
     {
         let order_uuid_opt = info_snapshot.as_ref().map(|s| s.id);
         let keys_opt = admin_keys_opt.clone();
+        let admin_keys_loaded_dep = keys_opt.is_some();
         let node_opt = node.clone();
+        let daemon_pk_hex_dep = node_opt.as_ref().map(|n| n.pubkey.clone());
         let node_pk_opt = node_pk_res
             .as_ref()
             .and_then(|r| r.as_ref().ok().copied());
-        use_effect(use_reactive!(|(client_initialized, order_uuid_opt)| {
-            if !client_initialized {
-                return;
-            }
-            let Some(order_uuid) = order_uuid_opt else {
-                return;
-            };
-            if *auto_queried_order.peek() == Some(order_uuid) || live_order_info.peek().is_some() {
-                return;
-            }
-            let (Some(keys), Some(node), Some(node_pk)) =
-                (keys_opt.clone(), node_opt.clone(), node_pk_opt)
-            else {
-                return;
-            };
+        use_effect(use_reactive!(
+            |(
+                client_initialized,
+                order_uuid_opt,
+                admin_keys_loaded_dep,
+                daemon_pk_hex_dep
+            )| {
+                let _ = (admin_keys_loaded_dep, daemon_pk_hex_dep);
+                if !client_initialized {
+                    return;
+                }
+                let Some(order_uuid) = order_uuid_opt else {
+                    return;
+                };
+                if *auto_queried_order.peek() == Some(order_uuid) || live_order_info.peek().is_some()
+                {
+                    return;
+                }
+                let (Some(keys), Some(node), Some(node_pk)) =
+                    (keys_opt.clone(), node_opt.clone(), node_pk_opt)
+                else {
+                    return;
+                };
             auto_queried_order.set(Some(order_uuid));
             let seq = finalization_seq.peek().wrapping_add(1);
             finalization_seq.set(seq);
@@ -1217,6 +1229,7 @@ pub fn MostroAdminDisputeDetail(dispute_id: String) -> Element {
                             },
                             EncryptedChat {
                                 flavor: ChatFlavor::Dispute,
+                                peer_role_override: Some(crate::components::encrypted_chat::ChatSenderRole::Buyer),
                                 title_override: Some("Buyer Chat".to_string()),
                                 header_badge: Some("E2E Encrypted".to_string()),
                                 room_key: Some(format!("solver-buyer-{dispute_id}")),
@@ -1227,6 +1240,8 @@ pub fn MostroAdminDisputeDetail(dispute_id: String) -> Element {
                                 shared_key_hex: buyer_key_hex,
                                 uploading: *buyer_chat.uploading.read(),
                                 upload_error: buyer_chat.upload_error.read().clone(),
+                                has_pending_attachment: *buyer_chat.has_pending_attachment.read(),
+                                on_retry_attachment: Some(buyer_chat.retry_pending_attachment),
                             }
                         }
                     }
@@ -1239,6 +1254,7 @@ pub fn MostroAdminDisputeDetail(dispute_id: String) -> Element {
                             },
                             EncryptedChat {
                                 flavor: ChatFlavor::Dispute,
+                                peer_role_override: Some(crate::components::encrypted_chat::ChatSenderRole::Seller),
                                 title_override: Some("Seller Chat".to_string()),
                                 header_badge: Some("E2E Encrypted".to_string()),
                                 room_key: Some(format!("solver-seller-{dispute_id}")),
@@ -1249,6 +1265,8 @@ pub fn MostroAdminDisputeDetail(dispute_id: String) -> Element {
                                 shared_key_hex: seller_key_hex,
                                 uploading: *seller_chat.uploading.read(),
                                 upload_error: seller_chat.upload_error.read().clone(),
+                                has_pending_attachment: *seller_chat.has_pending_attachment.read(),
+                                on_retry_attachment: Some(seller_chat.retry_pending_attachment),
                             }
                         }
                     }
@@ -1281,6 +1299,7 @@ pub fn MostroAdminDisputeDetail(dispute_id: String) -> Element {
                         hints.addresses.into_iter().map(|a| a.bech32m).collect();
                     rsx! {
                         crate::components::mostro::scruple_settlement_panel::ScrupleSolverVerifier {
+                            key: "{dispute_id}",
                             expected_xsl,
                             detected_addresses,
                             detected_txids: hints.txids,

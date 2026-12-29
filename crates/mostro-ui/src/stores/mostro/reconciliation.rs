@@ -86,6 +86,9 @@ pub fn reconcile_order_event(event: &nostr::event::Event) -> bool {
 
     if new_status != trade.status {
         trade = trade_store::apply_status(&trade, new_status);
+        if new_status == TradeStatus::CanceledByAdmin && trade.cancel_initiator.is_none() {
+            trade.cancel_initiator = Some(trade_store::CancelInitiator::Admin);
+        }
         trade_store::upsert(trade);
         log::info!(
             "Reconciled trade {} from public event: {:?} → {:?}",

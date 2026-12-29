@@ -197,14 +197,24 @@ fn use_relay_subscription_inner(
     let generation_drop = generation.clone();
 
     // Track `NOSTR_CLIENT` + `client_generation()` so client rebuilds re-arm
-    // active subscriptions on the new pool.
+    // active subscriptions on the new pool, and include a `PartialEq` close-opts
+    // fingerprint so `SessionBacked` (EOSE-close) → `StandaloneLive` (`None`)
+    // transitions cleanly re-arm (`M7`).
     let client_ready = nostr_client::NOSTR_CLIENT.read().is_some();
     let client_gen = nostr_client::client_generation();
+    let close_opts_key = close_opts.as_ref().map(|opts| format!("{opts:?}"));
     let mut active_task: CopyValue<Option<dioxus::core::Task>> = use_hook(|| CopyValue::new(None));
 
     use_effect(use_reactive(
-        (&filter, &relay_urls, &per_relay_targets, &client_gen, &client_ready),
-        move |(filter, relay_urls, per_relay_targets, _client_gen, _client_ready)| {
+        (
+            &filter,
+            &close_opts_key,
+            &relay_urls,
+            &per_relay_targets,
+            &client_gen,
+            &client_ready,
+        ),
+        move |(filter, _close_opts_key, relay_urls, per_relay_targets, _client_gen, _client_ready)| {
             let on_event = on_event_slot.clone();
             let cancelled = cancelled.clone();
             let generation = generation.clone();

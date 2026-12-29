@@ -10,6 +10,8 @@
 //!   `addr_hash`, confirmations, and DSProof status directly via `scruple-electrum`.
 
 use crate::components::icons::{AlertTriangleIcon, CheckCircleIcon, ScrupleIcon};
+#[cfg(feature = "scruple")]
+use crate::components::ConfirmModal;
 use crate::components::{CopyButton, QrCodeSvg};
 use crate::stores::mostro::chat_log::ChatMsg;
 use crate::stores::mostro::trade_store::{Trade, TradeStatus};
@@ -175,9 +177,13 @@ pub fn ScrupleSettlementPanel(props: ScrupleSettlementPanelProps) -> Element {
     let poll_guard = crate::hooks::use_stale_guard();
     let verify_guard = crate::hooks::use_stale_guard();
     #[cfg(feature = "scruple")]
+    let send_guard = crate::hooks::use_stale_guard();
+    #[cfg(feature = "scruple")]
     let mut allocating_addr = use_signal(|| false);
     #[cfg(feature = "scruple")]
     let mut paying_builtin = use_signal(|| false);
+    #[cfg(feature = "scruple")]
+    let mut confirm_pay_target = use_signal(|| Option::<String>::None);
 
     {
         let oid = props.trade.order_id.clone();
@@ -200,6 +206,13 @@ pub fn ScrupleSettlementPanel(props: ScrupleSettlementPanelProps) -> Element {
                 last_order_id.set(oid);
                 poll_guard.bump();
                 verify_guard.bump();
+                #[cfg(feature = "scruple")]
+                {
+                    send_guard.bump();
+                    allocating_addr.set(false);
+                    paying_builtin.set(false);
+                    confirm_pay_target.set(None);
+                }
                 address_input.set(default_addr);
                 txid_input.set(default_txid);
                 checking.set(false);
@@ -522,6 +535,7 @@ pub fn ScrupleSettlementPanel(props: ScrupleSettlementPanelProps) -> Element {
                                             disabled: *allocating_addr.read(),
                                             onclick: move |_| {
                                                 let oid = oid.clone();
+                                                let stamp = send_guard.bump();
                                                 allocating_addr.set(true);
                                                 check_error.set(None);
                                                 spawn(async move {
@@ -531,15 +545,23 @@ pub fn ScrupleSettlementPanel(props: ScrupleSettlementPanelProps) -> Element {
                                                     };
                                                     match addr_res {
                                                         Ok(fresh) => {
-                                                            address_input.set(fresh.clone());
                                                             if let Some(mut t) = mostro::find_by_order_id(&oid) {
-                                                                t.scruple_receive_address = Some(fresh);
+                                                                t.scruple_receive_address = Some(fresh.clone());
                                                                 mostro::upsert_trade(t);
                                                             }
+                                                            if !send_guard.is_stale(stamp) {
+                                                                address_input.set(fresh);
+                                                            }
                                                         }
-                                                        Err(e) => check_error.set(Some(e)),
+                                                        Err(e) => {
+                                                            if !send_guard.is_stale(stamp) {
+                                                                check_error.set(Some(e));
+                                                            }
+                                                        }
                                                     }
-                                                    allocating_addr.set(false);
+                                                    if !send_guard.is_stale(stamp) {
+                                                        allocating_addr.set(false);
+                                                    }
                                                 });
                                             },
                                             if *allocating_addr.read() { "Generating…" } else { "Fresh Address" }
@@ -665,20 +687,53 @@ pub fn ScrupleSettlementPanel(props: ScrupleSettlementPanelProps) -> Element {
                                                 let on_share_pay = props.on_share_in_chat;
                                                 let on_sent_pay = props.on_mark_fiat_sent;
                                                 let is_active_pay = matches!(props.trade.status, TradeStatus::Active);
+                                                let already_paid = props.trade.scruple_txid.is_some();
+                                                let payer_decl_ok = !node_cfg
+                                                    .as_ref()
+                                                    .is_some_and(|c| c.payer_declaration_required == Some(true))
+                                                    || props.trade.payer_declared_by_me;
                                                 let net_matches = addr.matches_btc_network(&lnd_networks);
                                                 let wallet_ready = nostrblue_core::lifecycle::mostro_host_port()
                                                     .is_some_and(|p| p.scruple_is_wallet_ready());
+                                                let show_pay_confirm = confirm_pay_target
+                                                    .read()
+                                                    .as_deref()
+                                                    == Some(pay_addr.as_str());
                                                 rsx! {
-                                                    if wallet_ready && expected_grains >= 5_000 && net_matches {
+                                                    if wallet_ready && is_active_pay && !already_paid && payer_decl_ok && expected_grains >= 5_000 && net_matches {
                                                         button {
                                                             r#type: "button",
                                                             class: "px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white font-semibold disabled:opacity-50 cursor-pointer",
                                                             disabled: props.busy || *paying_builtin.read(),
-                                                            onclick: move |_| {
+                                                            onclick: {
+                                                                let target = pay_addr.clone();
+                                                                move |_| {
+                                                                    confirm_pay_target.set(Some(target.clone()));
+                                                                }
+                                                            },
+                                                            if *paying_builtin.read() {
+                                                                "Signing & Sending XSL…"
+                                                            } else {
+                                                                "Pay Exact XSL from Built-in Scruple Wallet"
+                                                            }
+                                                        }
+                                                    }
+                                                    if show_pay_confirm {
+                                                        ConfirmModal {
+                                                            title: "Confirm On-Chain Scruple (XSL) Payment".to_string(),
+                                                            message: format!(
+                                                                "You are about to broadcast an irreversible Scruple L1 transaction for {SCRUPLE_SYMBOL} {exp_disp_pay} XSL ({expected_grains} grains) to:\n\n{pay_addr}\n\nVerify this address matches the seller's message before continuing."
+                                                            ),
+                                                            confirm_text: Some(format!("Send {SCRUPLE_SYMBOL} {exp_disp_pay} XSL")),
+                                                            destructive: true,
+                                                            on_cancel: move |_| confirm_pay_target.set(None),
+                                                            on_confirm: move |_| {
+                                                                confirm_pay_target.set(None);
                                                                 let target = pay_addr.clone();
                                                                 let oid = oid_pay.clone();
                                                                 let exp_base = exp_base_pay.clone();
                                                                 let exp_disp = exp_disp_pay.clone();
+                                                                let stamp = send_guard.bump();
                                                                 paying_builtin.set(true);
                                                                 check_error.set(None);
                                                                 spawn(async move {
@@ -697,32 +752,37 @@ pub fn ScrupleSettlementPanel(props: ScrupleSettlementPanelProps) -> Element {
                                                                     match send_res
                                                                     {
                                                                         Ok(sent_txid) => {
-                                                                            txid_input.set(sent_txid.clone());
+                                                                            // Always persist the broadcast txid on its originating trade
+                                                                            // even if the user navigated away while sending (`H18`).
                                                                             if let Some(mut t) = mostro::find_by_order_id(&oid) {
                                                                                 t.scruple_txid = Some(sent_txid.clone());
                                                                                 mostro::upsert_trade(t);
                                                                             }
-                                                                            let link = tx_explorer_url(&exp_base, &sent_txid)
-                                                                                .map(|u| format!("\n{u}"))
-                                                                                .unwrap_or_default();
-                                                                            on_share_pay.call(format!(
-                                                                                "Sent {SCRUPLE_SYMBOL} {exp_disp} XSL on Scruple L1.\ntxid:{}{link}",
-                                                                                sent_txid
-                                                                            ));
-                                                                            if is_active_pay {
-                                                                                on_sent_pay.call(());
+                                                                            if !send_guard.is_stale(stamp) {
+                                                                                txid_input.set(sent_txid.clone());
+                                                                                let link = tx_explorer_url(&exp_base, &sent_txid)
+                                                                                    .map(|u| format!("\n{u}"))
+                                                                                    .unwrap_or_default();
+                                                                                on_share_pay.call(format!(
+                                                                                    "Sent {SCRUPLE_SYMBOL} {exp_disp} XSL on Scruple L1.\ntxid:{}{link}",
+                                                                                    sent_txid
+                                                                                ));
+                                                                                if is_active_pay {
+                                                                                    on_sent_pay.call(());
+                                                                                }
                                                                             }
                                                                         }
-                                                                        Err(e) => check_error.set(Some(e)),
+                                                                        Err(e) => {
+                                                                            if !send_guard.is_stale(stamp) {
+                                                                                check_error.set(Some(e));
+                                                                            }
+                                                                        }
                                                                     }
-                                                                    paying_builtin.set(false);
+                                                                    if !send_guard.is_stale(stamp) {
+                                                                        paying_builtin.set(false);
+                                                                    }
                                                                 });
                                                             },
-                                                            if *paying_builtin.read() {
-                                                                "Signing & Sending XSL…"
-                                                            } else {
-                                                                "Pay Exact XSL from Built-in Scruple Wallet"
-                                                            }
                                                         }
                                                     }
                                                 }
@@ -807,17 +867,29 @@ pub fn ScrupleSettlementPanel(props: ScrupleSettlementPanelProps) -> Element {
                         if matches!(props.trade.status, TradeStatus::Active) {
                             {
                                 let valid_tx = validate_scruple_txid(&txid_input.read()).ok();
+                                let payer_decl_ok = !node_cfg
+                                    .as_ref()
+                                    .is_some_and(|c| c.payer_declaration_required == Some(true))
+                                    || props.trade.payer_declared_by_me;
                                 let oid = props.trade.order_id.clone();
                                 let exp_base = explorer_url.clone();
                                 let on_share = props.on_share_in_chat;
                                 let on_sent = props.on_mark_fiat_sent;
                                 let exp_disp = expected_xsl_display.clone();
                                 rsx! {
+                                    if !payer_decl_ok {
+                                        p { class: "text-[11px] text-amber-700 dark:text-amber-300",
+                                            "This daemon requires a Payer Declaration before marking XSL sent. Complete the Payer Anti-Triangulation card first."
+                                        }
+                                    }
                                     button {
                                         r#type: "button",
                                         class: "w-full px-3 py-2 rounded-lg bg-teal-600 hover:bg-teal-700 text-white font-semibold disabled:opacity-50",
-                                        disabled: props.busy || valid_tx.is_none(),
+                                        disabled: props.busy || valid_tx.is_none() || !payer_decl_ok,
                                         onclick: move |_| {
+                                            if !payer_decl_ok {
+                                                return;
+                                            }
                                             let Some(txid) = valid_tx.clone() else { return };
                                             if let Some(mut t) = mostro::find_by_order_id(&oid) {
                                                 t.scruple_txid = Some(txid.clone());

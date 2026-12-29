@@ -32,6 +32,14 @@ use nostrblue_protocol::wallet_keys;
 /// 38383 = `NOSTR_ORDER_EVENT_KIND`, used as the "account" branch in derivation.
 pub const MOSTRO_ACCOUNT: u32 = 38383;
 
+/// Maximum unhardened BIP-32 child index permitted for trade keys (`2^31 - 2`,
+/// leaving room for `next = index + 1 <= 2^31 - 1` without tripping the
+/// BIP-32 hardened bit `0x8000_0000`).
+pub const MAX_TRADE_INDEX: u32 = 0x7FFF_FFFE;
+
+/// Maximum unhardened BIP-32 `change`/epoch branch index for `m/44'/1237'/38383'/{epoch}/{index}`.
+pub const MAX_IDENTITY_EPOCH: u32 = 0x7FFF_FFFE;
+
 /// Storage keys (legacy unscoped defaults; active sessions scope per Nostr account pubkey)
 const KEY_MNEMONIC: &str = "mostro_mnemonic";
 const KEY_TRADE_INDEX: &str = "mostro_trade_index";
@@ -63,8 +71,55 @@ fn active_privacy_mode_key() -> String {
     scoped_key(KEY_PRIVACY_MODE, active_account_scope().as_deref())
 }
 
+fn active_identity_epoch_key() -> String {
+    nostrblue_core::lifecycle::mostro_storage_keys::identity_epoch_key(
+        active_account_scope().as_deref(),
+    )
+}
+
+fn read_persisted_identity_epoch() -> u32 {
+    let key = active_identity_epoch_key();
+    storage::get::<u32>(&key)
+        .unwrap_or(0)
+        .min(MAX_IDENTITY_EPOCH)
+}
+
+fn read_index_floor(account_pk: Option<&str>, identity_pk_hex: &str) -> u32 {
+    let key = nostrblue_core::lifecycle::mostro_storage_keys::index_floor_key(
+        account_pk,
+        identity_pk_hex,
+    );
+    storage::get::<u32>(&key)
+        .unwrap_or(1)
+        .clamp(1, MAX_TRADE_INDEX.saturating_add(1))
+}
+
+fn persist_index_floor(account_pk: Option<&str>, identity_pk_hex: &str, candidate: u32) {
+    let clamped = candidate.clamp(1, MAX_TRADE_INDEX.saturating_add(1));
+    let key = nostrblue_core::lifecycle::mostro_storage_keys::index_floor_key(
+        account_pk,
+        identity_pk_hex,
+    );
+    let existing = storage::get::<u32>(&key).unwrap_or(1);
+    let next = existing.max(clamped);
+    let _ = storage::set(&key, &next);
+
+    let idx_key = nostrblue_core::lifecycle::mostro_storage_keys::index_floor_index_key(account_pk);
+    let mut tracked: Vec<String> = storage::get::<String>(&idx_key)
+        .ok()
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .unwrap_or_default();
+    if !tracked.iter().any(|k| k == &key) {
+        tracked.push(key);
+        if let Ok(json) = serde_json::to_string(&tracked) {
+            let _ = storage::set(&idx_key, &json);
+        }
+    }
+}
+
 /// State of the Mostro key store.
 #[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum MostroKeyState {
     /// No keys have been generated or loaded yet. `init` should be called.
     NotInitialized,
@@ -80,53 +135,59 @@ pub enum MostroKeyState {
 #[derive(Clone, Debug)]
 pub struct MostroKeys {
     /// 24-word (or imported legacy 12-word) BIP-39 mnemonic. Zeroized on drop to avoid lingering in
-    /// heap memory. Stored in `platform::storage` as **plaintext**, per the
-    /// design decision documented at the top of this module (localStorage on
-    /// web, SharedPreferences-equivalent on mobile — NOT encrypted at rest).
+    /// heap memory. Stored in `platform::secure_storage` (never overwritten by Reset Mostro).
     pub mnemonic: crate::utils::zeroize_string::ZeroizeString,
-    /// Next trade key index to derive. Monotonically increasing.
+    /// Next trade key index to derive. Monotonically increasing (`1..=MAX_TRADE_INDEX`).
     pub trade_index: u32,
-    /// Long-lived identity key at `m/44'/1237'/38383'/0/0`.
+    /// Active protocol identity key at `m/44'/1237'/38383'/{identity_epoch}/0`.
     pub identity_keys: Keys,
+    /// Stable epoch-0 storage encryption key at `m/44'/1237'/38383'/0/0` used for
+    /// `MostroPrefsBlob` and local encrypted caches so advancing `identity_epoch`
+    /// never breaks cross-device blob decryption.
+    pub storage_keys: Keys,
+    /// BIP-32 branch epoch (`m/44'/1237'/38383'/{identity_epoch}/{index}`).
+    /// Default `0` matches the standard cross-client NIP-06 path; advancing to `1+`
+    /// creates a fresh unlinked Mostro identity rooted in the same Funding Key.
+    pub identity_epoch: u32,
     /// When true, identity and trade keys are the same (privacy mode, no reputation).
     pub privacy_mode: bool,
 }
 
 impl MostroKeys {
-
     /// Derive a trade key at a specific index without mutating state.
     /// Used to re-derive keys for session restore and active trade routing.
     ///
-    /// Index `0` always maps to `identity_keys` (privacy mode / identity path
-    /// `m/44'/1237'/38383'/0/0`). Non-zero indices `>= 1` always derive the
-    /// NIP-06 per-trade key regardless of the current global `privacy_mode`
-    /// toggle, so enabling privacy mode later never breaks decryption for
-    /// existing normal-mode active trades.
+    /// Index `0` always maps to `identity_keys` (`m/44'/1237'/38383'/{epoch}/0`).
+    /// Non-zero indices `1..=MAX_TRADE_INDEX` always derive the NIP-06 per-trade
+    /// key regardless of the current global `privacy_mode` toggle.
     pub fn get_trade_key_by_index(&self, index: u32) -> Result<Keys, String> {
         if index == 0 {
             Ok(self.identity_keys.clone())
+        } else if index > MAX_TRADE_INDEX {
+            Err(format!(
+                "Trade index {index} exceeds unhardened BIP-32 ceiling ({MAX_TRADE_INDEX})"
+            ))
         } else {
-            wallet_keys::derive_nostr_hd_key(&self.mnemonic, None, MOSTRO_ACCOUNT, 0, index)
+            wallet_keys::derive_nostr_hd_key(
+                &self.mnemonic,
+                None,
+                MOSTRO_ACCOUNT,
+                self.identity_epoch,
+                index,
+            )
         }
     }
 
     /// Derive the trade key for a specific `Trade` record, honoring the
     /// trade's own `trade_index` snapshot rather than the mutable global
     /// privacy toggle.
-    ///
-    /// Both Reputation and Full Privacy trades allocate a fresh per-trade key
-    /// (`trade_index >= 1`) so Full Privacy trades are mutually unlinkable and
-    /// never expose the user's index-0 reputation identity on relays or in
-    /// `mostrod` (`is_user_present`). Legacy pre-upgrade Full Privacy records
-    /// stored with `trade_index: None` fall back to `identity_keys` so
-    /// in-flight trades remain decryptable across upgrades.
     pub fn get_trade_key_for_trade(
         &self,
         trade_index: Option<u32>,
         _trade_privacy_mode: bool,
     ) -> Result<Keys, String> {
         match trade_index {
-            Some(idx) if idx > 0 => wallet_keys::derive_nostr_hd_key(&self.mnemonic, None, MOSTRO_ACCOUNT, 0, idx),
+            Some(idx) if idx > 0 => self.get_trade_key_by_index(idx),
             _ => Ok(self.identity_keys.clone()),
         }
     }
@@ -159,43 +220,51 @@ impl MostroKeys {
         persist: impl FnOnce(u32) -> Result<(), String>,
     ) -> Result<Keys, String> {
         let n = self.trade_index.max(1);
+        if n > MAX_TRADE_INDEX {
+            return Err(format!(
+                "Mostro trade index limit ({MAX_TRADE_INDEX}) reached on this identity epoch. Advance to the next HD identity epoch in Mostro Settings."
+            ));
+        }
         let key = self.get_trade_key_by_index(n)?;
-        // saturating_add avoids a u32::MAX→0 wrap (which would collide with
-        // the index-0 derivation path); saturating pins at MAX instead.
-        let next = n.saturating_add(1);
+        let next = n + 1;
         persist(next)?;
         self.trade_index = next;
         Ok(key)
     }
 
     pub fn get_next_trade_key(&mut self) -> Result<Keys, String> {
+        let account_pk = active_account_scope();
+        let id_hex = self.identity_keys.public_key().to_hex();
         self.allocate_next_trade_key_with(|next| {
             storage::set(&active_trade_index_key(), &next)
-                .map_err(|e| format!("failed to persist trade index: {e}"))
+                .map_err(|e| format!("failed to persist trade index: {e}"))?;
+            persist_index_floor(account_pk.as_deref(), &id_hex, next);
+            Ok(())
         })
     }
 
     /// Get a fresh unique trade keypair for a new protocol action (create/take).
-    ///
-    /// Both Reputation mode and Full Privacy mode allocate a fresh per-trade
-    /// key (`index >= 1`) so Full Privacy trades are never linked together and
-    /// never reuse the user's index-0 reputation identity key (per upstream
-    /// `mostro/src/util.rs:259-271` and `mostrix/docs/KEY_MANAGEMENT.md:74-83`).
-    /// Full Privacy separation is enforced at send time by passing
-    /// `signing_identity_keys(trade_keys, true)` (`event.identity == event.sender`)
-    /// and omitting `trade_index` on the wire (`None`).
     pub fn next_protocol_trade_keys(&mut self) -> Result<Keys, String> {
         self.get_next_trade_key()
     }
 
     /// Mostro daemon's `users.last_trade_index` is monotonic. When a remote
     /// restore discovers a higher index, call this to advance the local counter
-    /// past the highest known index.
+    /// past the highest known index. Rejects values outside `0..=MAX_TRADE_INDEX`
+    /// so a malformed daemon reply can never poison local key allocation.
     pub fn sync_trade_index(&mut self, remote: u32) -> Result<(), String> {
+        if remote > MAX_TRADE_INDEX {
+            return Err(format!(
+                "Refusing out-of-range remote trade index {remote} (max {MAX_TRADE_INDEX})"
+            ));
+        }
         if remote >= self.trade_index {
-            let next = remote.saturating_add(1);
+            let next = remote + 1;
             storage::set(&active_trade_index_key(), &next)
                 .map_err(|e| format!("failed to persist trade index: {e}"))?;
+            let account_pk = active_account_scope();
+            let id_hex = self.identity_keys.public_key().to_hex();
+            persist_index_floor(account_pk.as_deref(), &id_hex, next);
             self.trade_index = next;
         }
         Ok(())
@@ -330,10 +399,20 @@ fn generate() -> Result<MostroKeys, String> {
 }
 
 /// Derive the full key set from a mnemonic string, reading the persisted
-/// per-account trade index + privacy mode from storage.
-fn materialize(mnemonic: &str) -> Result<MostroKeys, String> {
+/// per-account identity epoch, monotonic trade index floor, and privacy mode.
+fn materialize_with_epoch(mnemonic: &str, identity_epoch: u32) -> Result<MostroKeys, String> {
+    let epoch = identity_epoch.min(MAX_IDENTITY_EPOCH);
+    let storage_keys = wallet_keys::derive_nostr_hd_key(mnemonic, None, MOSTRO_ACCOUNT, 0, 0)?;
+    let identity_keys = if epoch == 0 {
+        storage_keys.clone()
+    } else {
+        wallet_keys::derive_nostr_hd_key(mnemonic, None, MOSTRO_ACCOUNT, epoch, 0)?
+    };
+    let id_hex = identity_keys.public_key().to_hex();
+    let account_pk = active_account_scope();
+
     let idx_key = active_trade_index_key();
-    let trade_index: u32 = match storage::get(&idx_key) {
+    let stored_trade_index: u32 = match storage::get(&idx_key) {
         Ok(idx) => idx,
         Err(_) if idx_key == KEY_TRADE_INDEX => 1u32,
         Err(_) => {
@@ -348,6 +427,15 @@ fn materialize(mnemonic: &str) -> Result<MostroKeys, String> {
             }
         }
     };
+    let floor = read_index_floor(account_pk.as_deref(), &id_hex);
+    let trade_index = stored_trade_index
+        .max(floor)
+        .clamp(1, MAX_TRADE_INDEX.saturating_add(1));
+    if trade_index != stored_trade_index {
+        let _ = storage::set(&idx_key, &trade_index);
+    }
+    persist_index_floor(account_pk.as_deref(), &id_hex, trade_index);
+
     let priv_key = active_privacy_mode_key();
     let privacy_mode: bool = match storage::get(&priv_key) {
         Ok(mode) => mode,
@@ -362,21 +450,125 @@ fn materialize(mnemonic: &str) -> Result<MostroKeys, String> {
             }
         }
     };
-    *MOSTRO_PRIVACY_MODE.write() = privacy_mode;
-
-    let identity_keys = wallet_keys::derive_nostr_hd_key(mnemonic, None, MOSTRO_ACCOUNT, 0, 0)?;
+    if dioxus::core::Runtime::try_current().is_some() {
+        *MOSTRO_PRIVACY_MODE.write() = privacy_mode;
+    }
 
     Ok(MostroKeys {
         mnemonic: crate::utils::zeroize_string::ZeroizeString(mnemonic.to_string()),
         trade_index,
         identity_keys,
+        storage_keys,
+        identity_epoch: epoch,
         privacy_mode,
     })
 }
 
+fn materialize(mnemonic: &str) -> Result<MostroKeys, String> {
+    let epoch = read_persisted_identity_epoch();
+    materialize_with_epoch(mnemonic, epoch)
+}
+
+/// Active BIP-32 Mostro identity epoch (`0` = standard `m/44'/1237'/38383'/0/{index}`).
+pub fn current_identity_epoch() -> u32 {
+    if dioxus::core::Runtime::try_current().is_some()
+        && let MostroKeyState::Ready(ref k) = *MOSTRO_KEYS.peek()
+    {
+        return k.identity_epoch;
+    }
+    read_persisted_identity_epoch()
+}
+
+/// Apply a synced `identity_epoch` from `MostroPrefsBlob` on another device.
+pub fn apply_epoch_from_blob(remote_epoch: u32) {
+    let clamped = remote_epoch.min(MAX_IDENTITY_EPOCH);
+    if clamped == current_identity_epoch() {
+        return;
+    }
+    if let Err(e) = set_identity_epoch(clamped) {
+        log::warn!("mostro: failed to apply synced identity_epoch {clamped}: {e}");
+    }
+}
+
+/// Switch the active account's Mostro BIP-32 identity branch to `target_epoch`
+/// (`m/44'/1237'/38383'/{target_epoch}/{index}`) using the SAME mnemonic (never
+/// generating or altering the Unified 24-Word Funding Key).
+pub fn set_identity_epoch(target_epoch: u32) -> Result<u32, String> {
+    if target_epoch > MAX_IDENTITY_EPOCH {
+        return Err(format!(
+            "Identity epoch {target_epoch} exceeds BIP-32 unhardened ceiling ({MAX_IDENTITY_EPOCH})"
+        ));
+    }
+    let _guard = trade_index_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mnemonic = stored_mnemonic().ok_or_else(|| "Mostro keys not initialized".to_string())?;
+    let new_id_keys =
+        wallet_keys::derive_nostr_hd_key(&mnemonic, None, MOSTRO_ACCOUNT, target_epoch, 0)?;
+    let new_id_hex = new_id_keys.public_key().to_hex();
+    let account_pk = active_account_scope();
+
+    // Save current identity's monotonic high-water floor BEFORE switching branches.
+    if dioxus::core::Runtime::try_current().is_some()
+        && let MostroKeyState::Ready(ref cur) = *MOSTRO_KEYS.peek()
+    {
+        persist_index_floor(
+            account_pk.as_deref(),
+            &cur.identity_keys.public_key().to_hex(),
+            cur.trade_index,
+        );
+    }
+
+    storage::set(&active_identity_epoch_key(), &target_epoch)
+        .map_err(|e| format!("failed to persist identity epoch: {e}"))?;
+    let next_index = read_index_floor(account_pk.as_deref(), &new_id_hex).max(1);
+    storage::set(&active_trade_index_key(), &next_index)
+        .map_err(|e| format!("failed to persist trade index for epoch {target_epoch}: {e}"))?;
+
+    let keys = materialize_with_epoch(&mnemonic, target_epoch)?;
+    if dioxus::core::Runtime::try_current().is_some() {
+        *MOSTRO_KEYS.write() = MostroKeyState::Ready(keys);
+        bump_version();
+    }
+    Ok(target_epoch)
+}
+
+/// Atomically advance to the next BIP-32 Mostro identity branch (`epoch + 1`)
+/// rooted in the exact same 24-word Funding Key, wipe prior identity-bound local
+/// session caches, sync `MostroPrefsBlob`, and restore any history on that branch.
+pub async fn advance_identity_epoch_session() -> Result<u32, String> {
+    let current = current_identity_epoch();
+    let next = current
+        .checked_add(1)
+        .filter(|&e| e <= MAX_IDENTITY_EPOCH)
+        .ok_or_else(|| "Maximum Mostro HD identity epoch reached".to_string())?;
+    switch_identity_epoch_session(next).await
+}
+
+/// Atomically switch to a specific BIP-32 Mostro identity epoch (`0` = standard
+/// cross-client path, `1+` = fresh identity branch from the same Funding Key).
+pub async fn switch_identity_epoch_session(target_epoch: u32) -> Result<u32, String> {
+    let applied = set_identity_epoch(target_epoch)?;
+    let account_pk = crate::stores::auth_store::get_pubkey();
+    super::reset_identity_session_caches(account_pk.as_deref());
+
+    if crate::stores::auth_store::is_authenticated()
+        && let Some(port) = nostrblue_core::lifecycle::mostro_host_port()
+    {
+        port.enqueue_mostro_prefs().await;
+    }
+    if super::node_config::try_get().is_some()
+        && let Err(e) = super::restore::request_restore().await
+    {
+        log::warn!("switch_identity_epoch_session: auto-restore deferred: {e}");
+    }
+    Ok(applied)
+}
+
 /// Convenience accessor. Returns `None` if keys are not yet ready.
 pub fn try_get() -> Option<MostroKeys> {
-    match &*MOSTRO_KEYS.read() {
+    dioxus::core::Runtime::try_current()?;
+    match &*MOSTRO_KEYS.peek() {
         MostroKeyState::Ready(k) => Some(k.clone()),
         _ => None,
     }
@@ -384,7 +576,10 @@ pub fn try_get() -> Option<MostroKeys> {
 
 /// Read whether full privacy mode is currently enabled.
 pub fn is_privacy_mode() -> bool {
-    *MOSTRO_PRIVACY_MODE.read()
+    if dioxus::core::Runtime::try_current().is_none() {
+        return false;
+    }
+    *MOSTRO_PRIVACY_MODE.peek()
 }
 
 /// Set privacy mode and persist. Idempotent.
@@ -416,58 +611,74 @@ pub fn import_mnemonic(words: &str) -> Result<(), String> {
     if word_count != 12 && word_count != 24 {
         return Err(format!("expected 12 or 24 words, got {word_count}"));
     }
-    // Validate by attempting to derive. Mostro uses the standard NIP-06 path.
-    let identity_keys = wallet_keys::derive_nostr_hd_key(trimmed, None, MOSTRO_ACCOUNT, 0, 0)?;
-    drop(identity_keys);
+    let _guard = trade_index_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    // Validate by attempting to derive on standard epoch 0 (`m/44'/1237'/38383'/0/0`).
+    let new_id_keys = wallet_keys::derive_nostr_hd_key(trimmed, None, MOSTRO_ACCOUNT, 0, 0)?;
+    let new_id_hex = new_id_keys.public_key().to_hex();
+    let account_pk = active_account_scope();
+
+    // Preserve previous identity's floor before replacing.
+    if dioxus::core::Runtime::try_current().is_some()
+        && let MostroKeyState::Ready(ref cur) = *MOSTRO_KEYS.peek()
+    {
+        persist_index_floor(
+            account_pk.as_deref(),
+            &cur.identity_keys.public_key().to_hex(),
+            cur.trade_index,
+        );
+    }
 
     crate::platform::secure_storage::set_secret(&active_mnemonic_key(), trimmed)
         .map_err(|e| format!("failed to persist mnemonic: {e}"))?;
-    storage::set(&active_trade_index_key(), &1u32)
-        .map_err(|e| format!("failed to reset trade index: {e}"))?;
+    let _ = storage::set(&active_identity_epoch_key(), &0u32);
+    let next_index = read_index_floor(account_pk.as_deref(), &new_id_hex).max(1);
+    storage::set(&active_trade_index_key(), &next_index)
+        .map_err(|e| format!("failed to set trade index: {e}"))?;
 
     // Reload the keys to refresh the global state.
-    let keys = materialize(trimmed)?;
-    *MOSTRO_KEYS.write() = MostroKeyState::Ready(keys);
-    // Bump so the app-shell watcher re-publishes the main blob with the new
-    // mnemonic (the user changed their Mostro identity).
-    bump_version();
+    let keys = materialize_with_epoch(trimmed, 0)?;
+    if dioxus::core::Runtime::try_current().is_some() {
+        *MOSTRO_KEYS.write() = MostroKeyState::Ready(keys);
+        // Bump so the app-shell watcher re-publishes the main blob with the new
+        // mnemonic (the user changed their Mostro identity).
+        bump_version();
+    }
     Ok(())
 }
 
-/// Atomic identity-phrase replacement modeled on reference session-wipe rules:
-/// validates the new 12/24-word BIP-39 phrase FIRST (leaving all state untouched
-/// on error), clears the previous identity's local Mostro session caches
-/// (trades, chats, read states, notifications, attestations, solver inbox,
-/// ledger, dedup, restore — preserving daemon config & UI settings), writes the
-/// new phrase, resets `trade_index = 1`, publishes updated blobs, and triggers
-/// `Action::RestoreSession` + `Action::LastTradeIndex` for the new identity.
+/// Atomic identity-phrase replacement: validates & persists the new 12/24-word
+/// BIP-39 phrase FIRST under `TRADE_INDEX_LOCK` (leaving all local caches
+/// untouched on error), then clears the previous identity's local Mostro
+/// session caches (trades, chats, read states, notifications, attestations,
+/// solver inbox, ledger, dedup, restore — preserving daemon config & UI
+/// settings), publishes updated blobs, and triggers a single sequential 4-stage
+/// restore (`RestoreSession` → `Orders` → `LastTradeIndex` → post-restore hydrate).
 pub async fn replace_identity_session(words: &str) -> Result<(), String> {
     let trimmed = words.trim();
     let word_count = trimmed.split_whitespace().count();
     if word_count != 12 && word_count != 24 {
         return Err(format!("expected 12 or 24 words, got {word_count}"));
     }
-    // Pre-validate derivation before touching any local state.
-    let _check = wallet_keys::derive_nostr_hd_key(trimmed, None, MOSTRO_ACCOUNT, 0, 0)?;
+    // Pre-validate & persist BEFORE wiping any local session caches so storage
+    // errors leave the existing session completely intact.
+    import_mnemonic(trimmed)?;
 
     let account_pk = crate::stores::auth_store::get_pubkey();
     super::reset_identity_session_caches(account_pk.as_deref());
-    import_mnemonic(trimmed)?;
 
-    // Persist the clean session state for the new identity, then restore active
-    // trades/disputes and trade index from the configured daemon.
+    // Persist the clean session state for the new identity, then run the single
+    // sequential 4-stage restore (which runs LastTradeIndex in Stage 3).
     if crate::stores::auth_store::is_authenticated()
         && let Some(port) = nostrblue_core::lifecycle::mostro_host_port()
     {
         port.enqueue_mostro_prefs().await;
     }
-    if super::node_config::try_get().is_some() {
-        if let Err(e) = super::restore::request_restore().await {
-            log::warn!("replace_identity_session: auto-restore deferred: {e}");
-        }
-        if let Err(e) = super::restore::request_last_trade_index().await {
-            log::warn!("replace_identity_session: last_trade_index sync deferred: {e}");
-        }
+    if super::node_config::try_get().is_some()
+        && let Err(e) = super::restore::request_restore().await
+    {
+        log::warn!("replace_identity_session: auto-restore deferred: {e}");
     }
     Ok(())
 }
@@ -476,9 +687,11 @@ pub async fn replace_identity_session(words: &str) -> Result<(), String> {
 /// keeping the account's scoped `mostro_mnemonic_{pk}` intact in secure
 /// storage so switching accounts offline never destroys active-trade seeds.
 pub fn clear_memory() {
-    *MOSTRO_KEYS.write() = MostroKeyState::NotInitialized;
-    *MOSTRO_PRIVACY_MODE.write() = false;
-    bump_version();
+    if dioxus::core::Runtime::try_current().is_some() {
+        *MOSTRO_KEYS.write() = MostroKeyState::NotInitialized;
+        *MOSTRO_PRIVACY_MODE.write() = false;
+        bump_version();
+    }
 }
 
 /// Permanently delete a specific account's scoped Mostro keys from secure
@@ -492,19 +705,74 @@ pub fn purge_account_storage(pubkey_hex: &str) {
     let _ = storage::delete(&scoped_key(KEY_MNEMONIC, Some(&pk)));
     let _ = storage::delete(&scoped_key(KEY_TRADE_INDEX, Some(&pk)));
     let _ = storage::delete(&scoped_key(KEY_PRIVACY_MODE, Some(&pk)));
+    let _ = storage::delete(&nostrblue_core::lifecycle::mostro_storage_keys::identity_epoch_key(Some(&pk)));
+    let floor_idx =
+        nostrblue_core::lifecycle::mostro_storage_keys::index_floor_index_key(Some(&pk));
+    if let Ok(json) = storage::get::<String>(&floor_idx)
+        && let Ok(keys) = serde_json::from_str::<Vec<String>>(&json)
+    {
+        for k in keys {
+            let _ = storage::delete(&k);
+        }
+    }
+    let _ = storage::delete(&floor_idx);
 }
 
-/// Wipe all Mostro state for the active account from disk and in-memory.
-/// Use for explicit "Reset Mostro" action only (NOT logout/account switch).
-pub fn reset() {
-    if let Some(pk) = active_account_scope() {
-        purge_account_storage(&pk);
+/// Funding-Key-Safe session reset for explicit "Reset Mostro Session":
+/// - NEVER generates, overwrites, or deletes the Unified 24-Word Funding Key.
+/// - Preserves the monotonic per-`(account, identity_pk)` `trade_index` floor
+///   so resetting local caches NEVER rewinds `trade_index` back to `1` on the
+///   same identity.
+/// - Removes any legacy dedicated `mostro_mnemonic_{pk}` override so the
+///   account cleanly resolves from its Unified Funding Key, and resets
+///   privacy mode to default.
+pub fn reset_session() {
+    let _guard = trade_index_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let account_pk = active_account_scope();
+
+    // Persist current monotonic high-water floor BEFORE clearing trade_index.
+    if dioxus::core::Runtime::try_current().is_some()
+        && let MostroKeyState::Ready(ref cur) = *MOSTRO_KEYS.peek()
+    {
+        persist_index_floor(
+            account_pk.as_deref(),
+            &cur.identity_keys.public_key().to_hex(),
+            cur.trade_index,
+        );
+    }
+
+    // Delete only dedicated legacy Mostro mnemonic override & ephemeral counters
+    // (NEVER the Unified Funding Key, and NEVER the monotonic index floor).
+    if let Some(ref pk) = account_pk {
+        let _ = crate::platform::secure_storage::delete_secret(&scoped_key(KEY_MNEMONIC, Some(pk)));
+        let _ = storage::delete(&scoped_key(KEY_MNEMONIC, Some(pk)));
+        let _ = storage::delete(&scoped_key(KEY_TRADE_INDEX, Some(pk)));
+        let _ = storage::delete(&scoped_key(KEY_PRIVACY_MODE, Some(pk)));
     }
     let _ = crate::platform::secure_storage::delete_secret(KEY_MNEMONIC);
     let _ = storage::delete(KEY_MNEMONIC);
     let _ = storage::delete(KEY_TRADE_INDEX);
     let _ = storage::delete(KEY_PRIVACY_MODE);
     clear_memory();
+
+    // Immediately re-materialize from the Unified Funding Key (if configured),
+    // honoring the preserved monotonic `trade_index` floor without generating
+    // any new key material.
+    if let Ok(Some(reloaded)) = load()
+        && dioxus::core::Runtime::try_current().is_some()
+    {
+        *MOSTRO_PRIVACY_MODE.write() = reloaded.privacy_mode;
+        *MOSTRO_KEYS.write() = MostroKeyState::Ready(reloaded);
+        bump_version();
+    }
+}
+
+/// Legacy alias retained for callers expecting `keys::reset()`: delegates to
+/// Funding-Key-safe [`reset_session`].
+pub fn reset() {
+    reset_session();
 }
 
 /// Whether the active account has its own dedicated Mostro mnemonic stored
@@ -569,13 +837,18 @@ pub fn restore_mnemonic(words: &str) -> Result<(), String> {
     if word_count != 12 && word_count != 24 {
         return Err("backed-up mnemonic has invalid word count".to_string());
     }
+    let _guard = trade_index_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     // Validate by deriving (also guards against garbage in the blob).
     let _ = wallet_keys::derive_nostr_hd_key(trimmed, None, MOSTRO_ACCOUNT, 0, 0)?;
     crate::platform::secure_storage::set_secret(&active_mnemonic_key(), trimmed)
         .map_err(|e| format!("failed to persist restored mnemonic: {e}"))?;
     let keys = materialize(trimmed)?;
-    *MOSTRO_KEYS.write() = MostroKeyState::Ready(keys);
-    bump_version();
+    if dioxus::core::Runtime::try_current().is_some() {
+        *MOSTRO_KEYS.write() = MostroKeyState::Ready(keys);
+        bump_version();
+    }
     Ok(())
 }
 
@@ -652,6 +925,8 @@ mod tests {
             mnemonic: crate::utils::zeroize_string::ZeroizeString(words.to_string()),
             trade_index: 5,
             identity_keys: id.clone(),
+            storage_keys: id.clone(),
+            identity_epoch: 0,
             privacy_mode: true,
         };
         // Index 0 returns identity key; explicit index >= 1 ALWAYS derives NIP-06
@@ -710,7 +985,9 @@ mod tests {
         let mk = MostroKeys {
             mnemonic: crate::utils::zeroize_string::ZeroizeString(words.to_string()),
             trade_index: 5,
-            identity_keys: id,
+            identity_keys: id.clone(),
+            storage_keys: id,
+            identity_epoch: 0,
             privacy_mode: false,
         };
         let next = mk.get_trade_key_by_index(5).unwrap();
@@ -774,5 +1051,70 @@ mod tests {
         let trade2 = wallet_keys::derive_nostr_hd_key(&words24, None, MOSTRO_ACCOUNT, 0, 2).unwrap();
         assert_ne!(id.public_key().to_hex(), trade1.public_key().to_hex());
         assert_ne!(trade1.public_key().to_hex(), trade2.public_key().to_hex());
+    }
+
+    #[test]
+    fn test_nip06_mostro_derivation_matches_standard_vectors() {
+        const SAMPLE_MNEMONIC: &str =
+            "leader monkey parrot ring guide accident before fence cannon height naive bean";
+        const VECTORS: &[(u32, &str, &str)] = &[
+            (
+                1,
+                "1c71f0a29c9d14198781f36897c6d6c08e2c4f905ba69fc5f8e67d375d705a8a",
+                "977b9da8056e6a83a991cb31ac507b0a618fbbee355e36e107e0e348686ab833",
+            ),
+            (
+                2,
+                "5011d0e7a57ae27627ab76962537072c6809ef3b9e24c2e3db4e672c61624eef",
+                "03c78114b80a2db782bb86be47c8062388d78a0585dfa79b8594e105740758c3",
+            ),
+            (
+                5,
+                "088bb3266bde36a0d7080b8ae655e86f5c12ac13ec59fa12754f277cdc2c970b",
+                "542fe37421c128dd421289d45f498cd99a06701706f33a1a74926e6d2d32182d",
+            ),
+        ];
+
+        for &(idx, expected_pk, expected_sk) in VECTORS {
+            let k = wallet_keys::derive_nostr_hd_key(SAMPLE_MNEMONIC, None, MOSTRO_ACCOUNT, 0, idx)
+                .unwrap();
+            assert_eq!(k.public_key().to_hex(), expected_pk, "index {idx} pubkey");
+            assert_eq!(
+                k.secret_key().to_secret_hex(),
+                expected_sk,
+                "index {idx} secret"
+            );
+        }
+    }
+
+    #[test]
+    fn test_max_trade_index_cap_and_identity_epoch_storage_invariance() {
+        let words = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+        let storage_k = wallet_keys::derive_nostr_hd_key(words, None, MOSTRO_ACCOUNT, 0, 0).unwrap();
+        let epoch1_id = wallet_keys::derive_nostr_hd_key(words, None, MOSTRO_ACCOUNT, 1, 0).unwrap();
+        let epoch1_t1 = wallet_keys::derive_nostr_hd_key(words, None, MOSTRO_ACCOUNT, 1, 1).unwrap();
+        let epoch0_t1 = wallet_keys::derive_nostr_hd_key(words, None, MOSTRO_ACCOUNT, 0, 1).unwrap();
+
+        assert_ne!(storage_k.public_key(), epoch1_id.public_key());
+        assert_ne!(epoch0_t1.public_key(), epoch1_t1.public_key());
+
+        let mut mk = MostroKeys {
+            mnemonic: crate::utils::zeroize_string::ZeroizeString(words.to_string()),
+            trade_index: MAX_TRADE_INDEX,
+            identity_keys: epoch1_id.clone(),
+            storage_keys: storage_k.clone(),
+            identity_epoch: 1,
+            privacy_mode: false,
+        };
+        assert_eq!(mk.storage_keys.public_key(), storage_k.public_key());
+        assert_eq!(
+            mk.get_trade_key_by_index(1).unwrap().public_key(),
+            epoch1_t1.public_key(),
+            "trade keys must derive under the active identity_epoch branch"
+        );
+        // Allocating at MAX_TRADE_INDEX succeeds once and advances to MAX_TRADE_INDEX + 1;
+        // the next allocation must fail closed before overflowing BIP-32 unhardened space.
+        assert!(mk.allocate_next_trade_key_with(|_| Ok(())).is_ok());
+        assert!(mk.allocate_next_trade_key_with(|_| Ok(())).is_err());
     }
 }

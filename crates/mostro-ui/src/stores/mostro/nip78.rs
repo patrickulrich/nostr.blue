@@ -110,6 +110,7 @@ fn evaluate_event(event: &NostrEvent, user_pubkey: &PublicKey) -> Option<u32> {
 /// The legacy event can only turn acceptance on — an account whose blob says
 /// accepted stays accepted though no standalone event exists.
 pub async fn check_p2p_terms_accepted() -> Result<bool, String> {
+    let generation = auth_store::session_generation();
     if nostrblue_core::lifecycle::mostro_host_port().is_some_and(|p| p.has_accepted_app_terms()) {
         *P2P_TERMS_VERSION_ACCEPTED.write() = Some(P2P_TERMS_VERSION);
         *P2P_TERMS_ACCEPTED.write() = Some(true);
@@ -127,6 +128,9 @@ pub async fn check_p2p_terms_accepted() -> Result<bool, String> {
         }
         None => cached || *P2P_TERMS_ACCEPTED.peek() == Some(true),
     };
+    if !auth_store::session_current(generation) {
+        return Ok(false);
+    }
     if accepted {
         let version = (*P2P_TERMS_VERSION_ACCEPTED.peek())
             .or(read_cache())
@@ -149,6 +153,7 @@ pub async fn check_p2p_terms_accepted() -> Result<bool, String> {
 /// version it finds, in the cache and in the signal the blob snapshot reads,
 /// so the next save of the blob carries it.
 async fn read_legacy_acceptance() -> Result<bool, String> {
+    let generation = auth_store::session_generation();
     let pubkey_str = auth_store::get_pubkey().ok_or("Not authenticated")?;
     let pubkey = PublicKey::parse(&pubkey_str).map_err(|e| format!("Invalid pubkey: {e}"))?;
     let client = nostr_client::get_client().ok_or("Client not initialized")?;
@@ -164,8 +169,10 @@ async fn read_legacy_acceptance() -> Result<bool, String> {
         "mostro::nip78::read_legacy_acceptance",
     )
     .await;
+    if !auth_store::session_current(generation) {
+        return Err("the session changed while the terms were being read".to_string());
+    }
     nostr_client::ensure_relays_ready(&client).await;
-    let generation = auth_store::session_generation();
     let fetched = fetch_newest_with_quorum(&client, filter, Duration::from_secs(6)).await;
     if !auth_store::session_current(generation) {
         return Err("the session changed while the terms were being read".to_string());

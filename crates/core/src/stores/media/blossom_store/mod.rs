@@ -35,15 +35,17 @@ pub use sync_queue::{
     BlossomSyncQueueStoreStoreExt, BLOSSOM_SYNC_QUEUE,
 };
 pub use transfer::{
-    build_blossom_uri, delete_file, delete_file_from_server, delete_files, dim_from_nip94,
-    download_blob_checked, download_blob_with_payment, extract_image_placeholder_meta,
-    import_blossom_uri, import_from_external_server, is_image_compressible, preflight_upload_check,
-    report_blob_dual, upload_audio, upload_encrypted_blob, upload_encrypted_blob_ephemeral,
-    upload_encrypted_blob_with_keys, upload_file_with_meta, upload_file_with_options, upload_image_with_meta, ExternalImportSummary,
-    PreflightCheckResult, PreflightStatus, UploadPath, UPLOAD_PROGRESS,
+    build_blossom_uri, delete_blob_with_keys, delete_file, delete_file_from_server, delete_files,
+    dim_from_nip94, download_blob_checked, download_blob_with_payment,
+    extract_image_placeholder_meta, import_blossom_uri, import_from_external_server,
+    is_image_compressible, preflight_upload_check, report_blob_dual, upload_audio,
+    upload_encrypted_blob, upload_encrypted_blob_ephemeral, upload_encrypted_blob_with_keys,
+    upload_file_with_meta, upload_file_with_options, upload_image_with_meta,
+    upload_raw_blob_with_signer, ExternalImportSummary, PreflightCheckResult, PreflightStatus,
+    UploadPath, UPLOAD_PROGRESS,
 };
 #[cfg(feature = "mostro")]
-pub use transfer::{download_blob, upload_raw_blob_with_signer};
+pub use transfer::download_blob;
 #[cfg(feature = "code_hosting")]
 pub use transfer::upload_file;
 

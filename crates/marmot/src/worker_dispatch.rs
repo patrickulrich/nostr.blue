@@ -85,12 +85,91 @@ pub fn dispatch_worker_request(
                 partition_ops,
             })
         }
+        MarmotWorkerRequest::CheckOwnKeyPackageHealth { now_secs } => {
+            let session = slot
+                .as_ref()
+                .ok_or_else(|| "Marmot session not initialized".to_string())?;
+            let health = session.check_own_key_package_health(now_secs);
+            Ok(MarmotWorkerResponse::KeyPackageHealth(Box::new(health)))
+        }
+        MarmotWorkerRequest::RecordKeyPackagePublished {
+            ciphersuite,
+            event_id_hex,
+            kp_ref_hex,
+            published_at,
+        } => {
+            let session = slot
+                .as_mut()
+                .ok_or_else(|| "Marmot session not initialized".to_string())?;
+            let partition_ops = session.record_key_package_published(
+                ciphersuite,
+                &event_id_hex,
+                &kp_ref_hex,
+                published_at,
+            )?;
+            Ok(MarmotWorkerResponse::Mutation(Box::new(
+                nostrblue_protocol::marmot_types::MarmotMutationResult {
+                    identity_pubkey_hex: session.identity_pubkey_hex().to_string(),
+                    groups: None,
+                    pending_welcomes: None,
+                    partition_ops,
+                    effects: MarmotDrainedEffects::default(),
+                },
+            )))
+        }
+        MarmotWorkerRequest::DeleteKeyPackage { kp_ref_hex } => {
+            let session = slot
+                .as_mut()
+                .ok_or_else(|| "Marmot session not initialized".to_string())?;
+            let partition_ops = session.delete_key_package(&kp_ref_hex)?;
+            Ok(MarmotWorkerResponse::Mutation(Box::new(
+                nostrblue_protocol::marmot_types::MarmotMutationResult {
+                    identity_pubkey_hex: session.identity_pubkey_hex().to_string(),
+                    groups: None,
+                    pending_welcomes: None,
+                    partition_ops,
+                    effects: MarmotDrainedEffects::default(),
+                },
+            )))
+        }
+        MarmotWorkerRequest::InspectPeerKeyPackages {
+            candidates,
+            deletion_events,
+            now_secs,
+        } => {
+            let summary = MdkAccountSession::inspect_peer_key_packages(
+                &candidates,
+                &deletion_events,
+                now_secs,
+            );
+            Ok(MarmotWorkerResponse::InspectedPeerKeyPackages(summary))
+        }
+        MarmotWorkerRequest::RewrapWelcomeWithPow {
+            recipient_pubkey_hex,
+            base_gift_wrap_json,
+            rewrap_material_b64,
+            pow_difficulty,
+            now_secs,
+        } => {
+            let session = slot
+                .as_ref()
+                .ok_or_else(|| "Marmot session not initialized".to_string())?;
+            let gift_wrap_event = session.rewrap_welcome_with_pow(
+                &recipient_pubkey_hex,
+                &base_gift_wrap_json,
+                &rewrap_material_b64,
+                pow_difficulty,
+                now_secs,
+            )?;
+            Ok(MarmotWorkerResponse::RewrappedWelcome { gift_wrap_event })
+        }
         MarmotWorkerRequest::CreateGroup {
             name,
             description,
             relays,
             extra_admins,
             founding_member_kps,
+            deletion_events,
             ciphersuite,
             retention_secs,
             blossom_endpoints,
@@ -105,6 +184,7 @@ pub fn dispatch_worker_request(
                 relays,
                 extra_admins,
                 founding_member_kps,
+                deletion_events,
                 ciphersuite,
                 retention_secs,
                 blossom_endpoints,
@@ -112,10 +192,78 @@ pub fn dispatch_worker_request(
             )?;
             Ok(MarmotWorkerResponse::GroupMutation(Box::new(res)))
         }
+        MarmotWorkerRequest::PrepareCreateGroupExternalTree {
+            name,
+            description,
+            relays,
+            extra_admins,
+            founding_member_kps,
+            deletion_events,
+            ciphersuite,
+            retention_secs,
+            blossom_endpoints,
+            now_secs,
+        } => {
+            let session = slot
+                .as_mut()
+                .ok_or_else(|| "Marmot session not initialized".to_string())?;
+            let (blob, partition_ops) = session.prepare_create_group_external_tree(
+                name,
+                description,
+                relays,
+                extra_admins,
+                founding_member_kps,
+                deletion_events,
+                ciphersuite,
+                retention_secs,
+                blossom_endpoints,
+                now_secs,
+            )?;
+            Ok(MarmotWorkerResponse::PreparedCreateGroupExternalTree {
+                blob: Box::new(blob),
+                partition_ops,
+            })
+        }
+        MarmotWorkerRequest::CommitCreateGroupExternalTree {
+            blob_sha256_hex,
+            uploaded_locators,
+            now_secs,
+        } => {
+            let session = slot
+                .as_mut()
+                .ok_or_else(|| "Marmot session not initialized".to_string())?;
+            let res = session.commit_create_group_external_tree(
+                &blob_sha256_hex,
+                uploaded_locators,
+                now_secs,
+            )?;
+            Ok(MarmotWorkerResponse::GroupMutation(Box::new(res)))
+        }
+        MarmotWorkerRequest::AbortCreateGroupExternalTree {
+            blob_sha256_hex,
+            reason,
+        } => {
+            let session = slot
+                .as_mut()
+                .ok_or_else(|| "Marmot session not initialized".to_string())?;
+            let partition_ops =
+                session.abort_create_group_external_tree(&blob_sha256_hex, &reason)?;
+            Ok(MarmotWorkerResponse::Mutation(Box::new(
+                nostrblue_protocol::marmot_types::MarmotMutationResult {
+                    identity_pubkey_hex: session.identity_pubkey_hex().to_string(),
+                    groups: None,
+                    pending_welcomes: None,
+                    partition_ops,
+                    effects: MarmotDrainedEffects::default(),
+                },
+            )))
+        }
         MarmotWorkerRequest::StageAddMember {
             mls_group_id_hex,
             candidates,
+            deletion_events,
             initial_admins,
+            use_external_ratchet_tree,
             now_secs,
         } => {
             let session = slot
@@ -124,7 +272,9 @@ pub fn dispatch_worker_request(
             let (bundle, group_relays, partition_ops, effects) = session.stage_add_member(
                 &mls_group_id_hex,
                 &candidates,
+                &deletion_events,
                 &initial_admins,
+                use_external_ratchet_tree,
                 now_secs,
             )?;
             Ok(MarmotWorkerResponse::StagedAddMember {
@@ -132,6 +282,29 @@ pub fn dispatch_worker_request(
                 group_relays,
                 partition_ops,
                 effects,
+            })
+        }
+        MarmotWorkerRequest::AttachRatchetTreeLocatorsAndFinalizeInvite {
+            mls_group_id_hex,
+            blob_sha256_hex,
+            uploaded_locators,
+            pending_ref,
+            now_secs,
+        } => {
+            let session = slot
+                .as_mut()
+                .ok_or_else(|| "Marmot session not initialized".to_string())?;
+            let (welcomes, partition_ops) = session
+                .attach_ratchet_tree_locators_and_finalize_invite(
+                    &mls_group_id_hex,
+                    &blob_sha256_hex,
+                    uploaded_locators,
+                    pending_ref,
+                    now_secs,
+                )?;
+            Ok(MarmotWorkerResponse::FinalizedExternalInvite {
+                welcomes,
+                partition_ops,
             })
         }
         MarmotWorkerRequest::ConfirmPublished {
@@ -309,12 +482,37 @@ pub fn dispatch_worker_request(
         MarmotWorkerRequest::AcceptPendingWelcome {
             welcome_id_hex,
             ratchet_tree_blob_b64,
+            rejoin_unwrapped,
         } => {
             let session = slot
                 .as_mut()
                 .ok_or_else(|| "Marmot session not initialized".to_string())?;
-            let res = session.accept_pending_welcome(&welcome_id_hex, ratchet_tree_blob_b64)?;
+            let res = session.accept_pending_welcome(
+                &welcome_id_hex,
+                ratchet_tree_blob_b64,
+                rejoin_unwrapped,
+            )?;
             Ok(MarmotWorkerResponse::GroupMutation(Box::new(res)))
+        }
+        MarmotWorkerRequest::LoadStoredRejoinWelcome { welcome_id_hex } => {
+            let session = slot
+                .as_ref()
+                .ok_or_else(|| "Marmot session not initialized".to_string())?;
+            let (welcome_id_hex, gift_wrap_json, local_state_token_b64) =
+                session.load_stored_rejoin_welcome(&welcome_id_hex)?;
+            Ok(MarmotWorkerResponse::StoredRejoinWelcome {
+                welcome_id_hex,
+                gift_wrap_json,
+                local_state_token_b64,
+            })
+        }
+        MarmotWorkerRequest::ListOwnedKeyPackageSlots => {
+            let session = slot
+                .as_ref()
+                .ok_or_else(|| "Marmot session not initialized".to_string())?;
+            Ok(MarmotWorkerResponse::OwnedKeyPackageSlots {
+                slot_ids: session.list_owned_key_package_slots(),
+            })
         }
         MarmotWorkerRequest::ProcessGroupEvent { event } => {
             let session = slot
@@ -340,6 +538,76 @@ pub fn dispatch_worker_request(
                 delay_ms,
                 partition_ops,
             })
+        }
+        MarmotWorkerRequest::RetryGroupHydration { mls_group_id_hex } => {
+            let session = slot
+                .as_mut()
+                .ok_or_else(|| "Marmot session not initialized".to_string())?;
+            let res = session.retry_group_hydration(&mls_group_id_hex)?;
+            Ok(MarmotWorkerResponse::Mutation(Box::new(res)))
+        }
+        MarmotWorkerRequest::RunMaintenancePass { now_secs } => {
+            let session = slot
+                .as_mut()
+                .ok_or_else(|| "Marmot session not initialized".to_string())?;
+            let plan = session.run_maintenance_pass(now_secs)?;
+            Ok(MarmotWorkerResponse::MaintenancePlan(Box::new(plan)))
+        }
+        MarmotWorkerRequest::MarkGroupMaintenanceRotated {
+            mls_group_id_hex,
+            now_secs,
+        } => {
+            let session = slot
+                .as_mut()
+                .ok_or_else(|| "Marmot session not initialized".to_string())?;
+            let partition_ops =
+                session.mark_group_maintenance_rotated(&mls_group_id_hex, now_secs)?;
+            Ok(MarmotWorkerResponse::Mutation(Box::new(
+                nostrblue_protocol::marmot_types::MarmotMutationResult {
+                    identity_pubkey_hex: session.identity_pubkey_hex().to_string(),
+                    groups: None,
+                    pending_welcomes: None,
+                    partition_ops,
+                    effects: MarmotDrainedEffects::default(),
+                },
+            )))
+        }
+        MarmotWorkerRequest::MarkRatchetTreeBlobDeleted { blob_sha256_hex } => {
+            let session = slot
+                .as_mut()
+                .ok_or_else(|| "Marmot session not initialized".to_string())?;
+            let partition_ops = session.mark_ratchet_tree_blob_deleted(&blob_sha256_hex)?;
+            Ok(MarmotWorkerResponse::Mutation(Box::new(
+                nostrblue_protocol::marmot_types::MarmotMutationResult {
+                    identity_pubkey_hex: session.identity_pubkey_hex().to_string(),
+                    groups: None,
+                    pending_welcomes: None,
+                    partition_ops,
+                    effects: MarmotDrainedEffects::default(),
+                },
+            )))
+        }
+        MarmotWorkerRequest::GetGroupSyncCursors => {
+            let session = slot
+                .as_ref()
+                .ok_or_else(|| "Marmot session not initialized".to_string())?;
+            let cursors = session.get_group_sync_cursors()?;
+            Ok(MarmotWorkerResponse::GroupSyncCursors { cursors })
+        }
+        MarmotWorkerRequest::UpdateGroupSyncCursors { updates } => {
+            let session = slot
+                .as_mut()
+                .ok_or_else(|| "Marmot session not initialized".to_string())?;
+            let partition_ops = session.update_group_sync_cursors(&updates)?;
+            Ok(MarmotWorkerResponse::Mutation(Box::new(
+                nostrblue_protocol::marmot_types::MarmotMutationResult {
+                    identity_pubkey_hex: session.identity_pubkey_hex().to_string(),
+                    groups: None,
+                    pending_welcomes: None,
+                    partition_ops,
+                    effects: MarmotDrainedEffects::default(),
+                },
+            )))
         }
         MarmotWorkerRequest::PrepareGroupAvatar {
             plaintext_b64,
@@ -384,12 +652,13 @@ pub fn dispatch_worker_request(
             let session = slot
                 .as_mut()
                 .ok_or_else(|| "Marmot session not initialized".to_string())?;
-            let (status, outbound_kind, outbound_content) =
+            let (status, outbound_kind, outbound_content, partition_ops) =
                 session.pairing_start_new_device(&kp_event_id_hex, &kp_ref_hex, now_secs)?;
             Ok(MarmotWorkerResponse::PairingStep {
                 status,
                 outbound_kind,
                 outbound_content,
+                partition_ops,
             })
         }
         MarmotWorkerRequest::PairingHandleMessage {
@@ -401,28 +670,36 @@ pub fn dispatch_worker_request(
             let session = slot
                 .as_mut()
                 .ok_or_else(|| "Marmot session not initialized".to_string())?;
-            let (status, outbound_kind, outbound_content) =
+            let (status, outbound_kind, outbound_content, partition_ops) =
                 session.pairing_handle_message(kind, &content, created_at, now_secs)?;
             Ok(MarmotWorkerResponse::PairingStep {
                 status,
                 outbound_kind,
                 outbound_content,
+                partition_ops,
             })
         }
         MarmotWorkerRequest::PairingAnswerExistingDevice {
             kp_event_id_hex,
             kp_ref_hex,
+            peer_kp_event,
             now_secs,
         } => {
             let session = slot
                 .as_mut()
                 .ok_or_else(|| "Marmot session not initialized".to_string())?;
-            let (status, outbound_kind, outbound_content) =
-                session.pairing_answer_existing_device(&kp_event_id_hex, &kp_ref_hex, now_secs)?;
+            let (status, outbound_kind, outbound_content, partition_ops) = session
+                .pairing_answer_existing_device(
+                    &kp_event_id_hex,
+                    &kp_ref_hex,
+                    peer_kp_event,
+                    now_secs,
+                )?;
             Ok(MarmotWorkerResponse::PairingStep {
                 status,
                 outbound_kind,
                 outbound_content,
+                partition_ops,
             })
         }
         MarmotWorkerRequest::PairingConfirmSas {
@@ -432,24 +709,122 @@ pub fn dispatch_worker_request(
             let session = slot
                 .as_mut()
                 .ok_or_else(|| "Marmot session not initialized".to_string())?;
-            let (status, outbound_kind, outbound_content) =
+            let (status, outbound_kind, outbound_content, partition_ops) =
                 session.pairing_confirm_sas(device_group_id_hex.as_deref(), now_secs)?;
             Ok(MarmotWorkerResponse::PairingStep {
                 status,
                 outbound_kind,
                 outbound_content,
+                partition_ops,
             })
         }
         MarmotWorkerRequest::PairingCancel => {
             let session = slot
                 .as_mut()
                 .ok_or_else(|| "Marmot session not initialized".to_string())?;
-            let (status, outbound_kind, outbound_content) = session.pairing_cancel()?;
+            let (status, outbound_kind, outbound_content, partition_ops) =
+                session.pairing_cancel()?;
             Ok(MarmotWorkerResponse::PairingStep {
                 status,
                 outbound_kind,
                 outbound_content,
+                partition_ops,
             })
+        }
+        MarmotWorkerRequest::PairingLinkDeviceCommit {
+            device_group_id_hex,
+            peer_kp_event,
+            peer_slot_hex,
+            relays,
+            now_secs,
+        } => {
+            let session = slot
+                .as_mut()
+                .ok_or_else(|| "Marmot session not initialized".to_string())?;
+            let res = session.pairing_link_device_commit(
+                &device_group_id_hex,
+                peer_kp_event,
+                &peer_slot_hex,
+                relays,
+                now_secs,
+            )?;
+            Ok(MarmotWorkerResponse::DeviceLink(Box::new(res)))
+        }
+        MarmotWorkerRequest::DeviceGroupRequestPrivateKeyPackages {
+            device_group_id_hex,
+            target_slot_hex,
+            ciphersuite,
+            want,
+            now_secs,
+        } => {
+            let session = slot
+                .as_mut()
+                .ok_or_else(|| "Marmot session not initialized".to_string())?;
+            let res = session.device_group_request_private_key_packages(
+                &device_group_id_hex,
+                &target_slot_hex,
+                ciphersuite,
+                want,
+                now_secs,
+            )?;
+            Ok(MarmotWorkerResponse::EncryptedApp(Box::new(res)))
+        }
+        MarmotWorkerRequest::DeviceGroupAddOwnDevicesToChat {
+            chat_group_id_hex,
+            now_secs,
+        } => {
+            let session = slot
+                .as_mut()
+                .ok_or_else(|| "Marmot session not initialized".to_string())?;
+            let res = session.device_group_add_own_devices_to_chat(&chat_group_id_hex, now_secs)?;
+            Ok(MarmotWorkerResponse::StagedCommit(Box::new(res)))
+        }
+        MarmotWorkerRequest::GetReinitReadiness {
+            mls_group_id_hex,
+            target_ciphersuite,
+        } => {
+            let session = slot
+                .as_ref()
+                .ok_or_else(|| "Marmot session not initialized".to_string())?;
+            let readiness = session.get_reinit_readiness(&mls_group_id_hex, target_ciphersuite)?;
+            Ok(MarmotWorkerResponse::ReinitReadiness(readiness))
+        }
+        MarmotWorkerRequest::RequestReinitKeyPackages {
+            mls_group_id_hex,
+            target_ciphersuite,
+            now_secs,
+        } => {
+            let session = slot
+                .as_mut()
+                .ok_or_else(|| "Marmot session not initialized".to_string())?;
+            let res = session.request_reinit_key_packages(
+                &mls_group_id_hex,
+                target_ciphersuite,
+                now_secs,
+            )?;
+            Ok(MarmotWorkerResponse::EncryptedApp(Box::new(res)))
+        }
+        MarmotWorkerRequest::StageReinitCommit {
+            mls_group_id_hex,
+            target_ciphersuite,
+            now_secs,
+        } => {
+            let session = slot
+                .as_mut()
+                .ok_or_else(|| "Marmot session not initialized".to_string())?;
+            let res =
+                session.stage_reinit_commit(&mls_group_id_hex, target_ciphersuite, now_secs)?;
+            Ok(MarmotWorkerResponse::StagedCommit(Box::new(res)))
+        }
+        MarmotWorkerRequest::CompleteReinitPhase2 {
+            old_group_id_hex,
+            now_secs,
+        } => {
+            let session = slot
+                .as_mut()
+                .ok_or_else(|| "Marmot session not initialized".to_string())?;
+            let res = session.complete_reinit_phase2(&old_group_id_hex, now_secs)?;
+            Ok(MarmotWorkerResponse::ReinitPhase2(Box::new(res)))
         }
     }
 }

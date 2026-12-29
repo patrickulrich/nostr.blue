@@ -35,12 +35,14 @@ pub fn ObserverChatPanel(props: ObserverChatPanelProps) -> Element {
     let mut error = use_signal(|| Option::<String>::None);
     let mut seen_ids = use_signal(HashSet::<EventId>::new);
     let mut last_dispute_id = use_signal(|| props.dispute_id.clone());
+    let observer_guard = crate::hooks::use_stale_guard();
 
     // Zeroize & reset on dispute navigation (via reactive effect, never in render body).
     let prop_dispute_id = props.dispute_id.clone();
     use_effect(use_reactive!(|prop_dispute_id| {
         if *last_dispute_id.peek() != prop_dispute_id {
             last_dispute_id.set(prop_dispute_id);
+            observer_guard.bump();
             {
                 let mut input_guard = key_input.write();
                 zeroize_secret_string(&mut input_guard);
@@ -107,11 +109,14 @@ pub fn ObserverChatPanel(props: ObserverChatPanelProps) -> Element {
                 return;
             };
             let relays = relays.clone();
+            let stamp = observer_guard.bump();
             loading.set(true);
             error.set(None);
             spawn(async move {
                 let Some(client) = crate::stores::nostr_client::get_client() else {
-                    loading.set(false);
+                    if !observer_guard.is_stale(stamp) {
+                        loading.set(false);
+                    }
                     return;
                 };
                 if !relays.is_empty() {
@@ -119,6 +124,9 @@ pub fn ObserverChatPanel(props: ObserverChatPanelProps) -> Element {
                         &client, &relays,
                     )
                     .await;
+                }
+                if observer_guard.is_stale(stamp) {
+                    return;
                 }
                 let mut filters = Vec::new();
                 if let Ok(f14) = observer_chat_filter(&observer_key) {
@@ -132,11 +140,17 @@ pub fn ObserverChatPanel(props: ObserverChatPanelProps) -> Element {
                     .filter_map(|u| nostr::types::RelayUrl::parse(u).ok())
                     .map(|url| (url, filters.clone()))
                     .collect();
-                let target = if targets.is_empty() {
-                    crate::stores::nostr_client::FetchTarget::Auto(filters)
-                } else {
-                    crate::stores::nostr_client::FetchTarget::Targeted(targets)
-                };
+                if targets.is_empty() {
+                    if !observer_guard.is_stale(stamp) {
+                        error.set(Some(
+                            "No daemon relays configured to fetch observer chat (fail-closed)."
+                                .to_string(),
+                        ));
+                        loading.set(false);
+                    }
+                    return;
+                }
+                let target = crate::stores::nostr_client::FetchTarget::Targeted(targets);
                 if let Ok(events) = crate::stores::nostr_client::fetch_with_client(
                     &client,
                     target,
@@ -144,14 +158,23 @@ pub fn ObserverChatPanel(props: ObserverChatPanelProps) -> Element {
                 )
                 .await
                 {
+                    if observer_guard.is_stale(stamp) {
+                        return;
+                    }
                     let mut decoded_msgs: Vec<ChatMsg> = Vec::new();
                     for ev in events.into_iter() {
+                        if observer_guard.is_stale(stamp) {
+                            return;
+                        }
                         if seen_ids.peek().contains(&ev.id) {
                             continue;
                         }
                         if let Ok(chat_msg) =
                             decode_observer_chat_event(&observer_key, &signers, &ev).await
                         {
+                            if observer_guard.is_stale(stamp) {
+                                return;
+                            }
                             seen_ids.write().insert(ev.id);
                             let sender_hex = chat_msg.sender.to_hex();
                             let (text, attachments) = decode_chat_content(&chat_msg.content);
@@ -164,7 +187,7 @@ pub fn ObserverChatPanel(props: ObserverChatPanelProps) -> Element {
                             });
                         }
                     }
-                    if !decoded_msgs.is_empty() {
+                    if !observer_guard.is_stale(stamp) && !decoded_msgs.is_empty() {
                         let mut current = messages.write();
                         for m in decoded_msgs {
                             if !current.iter().any(|e| {
@@ -178,7 +201,9 @@ pub fn ObserverChatPanel(props: ObserverChatPanelProps) -> Element {
                         current.sort_compact_by_key(|m| m.timestamp);
                     }
                 }
-                loading.set(false);
+                if !observer_guard.is_stale(stamp) {
+                    loading.set(false);
+                }
             });
         }));
     }
@@ -189,7 +214,7 @@ pub fn ObserverChatPanel(props: ObserverChatPanelProps) -> Element {
             active_observer_key
                 .as_ref()
                 .and_then(|k| observer_chat_filter(k).ok())
-                .map(|f| f.limit(0))
+                .map(|f| f.since(crate::stores::mostro::client::live_since_timestamp()))
         } else {
             None
         };
@@ -208,10 +233,14 @@ pub fn ObserverChatPanel(props: ObserverChatPanelProps) -> Element {
                 }
                 let ev = event.clone();
                 let signers = signers_cb.clone();
+                let live_stamp = observer_guard.current();
                 spawn(async move {
                     if let Ok(chat_msg) =
                         decode_observer_chat_event(&observer_key, &signers, &ev).await
                     {
+                        if observer_guard.is_stale(live_stamp) {
+                            return;
+                        }
                         seen_ids.write().insert(ev.id);
                         let sender_hex = chat_msg.sender.to_hex();
                         let (text, attachments) = decode_chat_content(&chat_msg.content);
@@ -239,6 +268,7 @@ pub fn ObserverChatPanel(props: ObserverChatPanelProps) -> Element {
 
     let mut load_key = move |raw: String| match parse_observer_key(&raw) {
         Ok(_) => {
+            observer_guard.bump();
             let normalized = raw.trim().to_string();
             {
                 let mut active = active_key_raw.write();
@@ -246,6 +276,10 @@ pub fn ObserverChatPanel(props: ObserverChatPanelProps) -> Element {
                     zeroize_secret_string(old);
                 }
                 *active = Some(normalized);
+            }
+            {
+                let mut input_guard = key_input.write();
+                zeroize_secret_string(&mut input_guard);
             }
             messages.set(Vec::new());
             seen_ids.write().clear();
@@ -255,6 +289,7 @@ pub fn ObserverChatPanel(props: ObserverChatPanelProps) -> Element {
     };
 
     let mut clear_all = move || {
+        observer_guard.bump();
         {
             let mut input_guard = key_input.write();
             zeroize_secret_string(&mut input_guard);
@@ -269,6 +304,7 @@ pub fn ObserverChatPanel(props: ObserverChatPanelProps) -> Element {
         messages.set(Vec::new());
         seen_ids.write().clear();
         error.set(None);
+        loading.set(false);
     };
 
     let has_active_key = active_observer_key.is_some();

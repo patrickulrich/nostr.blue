@@ -534,6 +534,7 @@ async fn interop_mdk_cli_creates_pq_group_with_retention_invites_nostrblue_and_e
                             .accept_pending_welcome(
                                 &info.welcome_id_hex,
                                 Some(BASE64_STD.encode(&blob)),
+                                None,
                             )
                             .expect("accept PQ Welcome with verified 0xF2E1 ratchet tree");
                         joined_summary = Some(accepted.summary);
@@ -701,6 +702,7 @@ async fn interop_nostrblue_creates_pq_and_classical_groups_invites_mdk_cli() {
                 vec![relay.url().to_string()],
                 vec![],
                 kps_now,
+                vec![],
                 Some(suite),
                 None,
                 vec![blossom.url.clone()],

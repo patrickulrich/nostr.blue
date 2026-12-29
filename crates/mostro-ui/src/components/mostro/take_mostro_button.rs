@@ -149,7 +149,13 @@ fn DaemonSwitchModal(
     let toast = consume_toast();
     let mut switching = use_signal(|| false);
     let mut switch_anyway = use_signal(|| false);
+    let now = crate::platform::timestamp::now_secs() as i64;
     let active_count = crate::stores::mostro::active_trades_for_daemon().len();
+    let unclaimed_bonds = crate::stores::mostro::all_trades_for_daemon()
+        .into_iter()
+        .filter(|t| t.has_unpaid_bond_claim(now))
+        .count();
+    let has_blockers = active_count > 0 || unclaimed_bonds > 0;
 
     use_mostro_back_dismiss(
         true,
@@ -161,7 +167,7 @@ fn DaemonSwitchModal(
     );
 
     let short_npub = crate::utils::format::format_npub_short(&new_cfg.pubkey);
-    let can_switch = !*switching.read() && (active_count == 0 || *switch_anyway.read());
+    let can_switch = !*switching.read() && (!has_blockers || *switch_anyway.read());
 
     rsx! {
         Modal {
@@ -177,12 +183,12 @@ fn DaemonSwitchModal(
             p { class: "text-xs text-muted-foreground leading-relaxed",
                 "This order belongs to a different Mostro escrow daemon. Switching makes it your active daemon for browsing and taking this order."
             }
-            if active_count > 0 {
+            if has_blockers {
                 div { class: "p-3 rounded-xl border border-amber-500/35 bg-amber-500/10 text-xs text-amber-800 dark:text-amber-300 space-y-2",
                     div { class: "flex items-start gap-2",
                         AlertTriangleIcon { class: "w-4 h-4 shrink-0 mt-0.5".to_string() }
                         span {
-                            "You have {active_count} active trade(s) on your current daemon. Multi-daemon background monitoring keeps them alive and routed to their original daemon while you trade here."
+                            "You have {active_count} active trade(s) and {unclaimed_bonds} unclaimed bond payout(s) on your current daemon. Multi-daemon background monitoring keeps them alive and routed to their original daemon while you trade here."
                         }
                     }
                     label { class: "flex items-center gap-2 pt-1 text-foreground font-medium cursor-pointer",
@@ -222,7 +228,7 @@ fn DaemonSwitchModal(
                         let new_cfg = new_cfg.clone();
                         move |_| {
                             let new_cfg = new_cfg.clone();
-                            let force = active_count > 0;
+                            let force = has_blockers;
                             switching.set(true);
                             spawn(async move {
                                 match mostro::discovery::switch_active_daemon(
@@ -249,7 +255,7 @@ fn DaemonSwitchModal(
                     },
                     if *switching.read() {
                         "Switching…"
-                    } else if active_count > 0 {
+                    } else if has_blockers {
                         "Switch Anyway"
                     } else {
                         "Switch & Continue"
@@ -310,13 +316,17 @@ fn PreTakeReviewModal(
         }),
     );
 
+    let range_raw_trimmed = range_input.read().trim().to_string();
+    let range_is_decimal = range_bounds.is_some()
+        && !range_raw_trimmed.is_empty()
+        && range_raw_trimmed.parse::<i64>().is_err()
+        && range_raw_trimmed.parse::<f64>().is_ok();
     let selected_fiat: Option<f64> = match &order.fiat_amount {
         FiatAmount::Fixed(amt) => Some(*amt),
-        FiatAmount::Range { min, max } => range_input
-            .read()
-            .trim()
-            .parse::<f64>()
+        FiatAmount::Range { min, max } => range_raw_trimmed
+            .parse::<i64>()
             .ok()
+            .map(|v| v as f64)
             .filter(|&v| v.is_finite() && v >= *min && v <= *max),
     };
 
@@ -367,7 +377,27 @@ fn PreTakeReviewModal(
     let can_submit = selected_fiat.is_some() && !is_busy && mostro_keys_ready;
     let is_fixed_sats_order = order.amount_sats > 0 && range_bounds.is_none();
     let is_cashu_order = order.layer == crate::utils::nip69::Layer::Cashu
+        || order.cashu_mint_url.is_some()
         || node_cfg.as_ref().is_some_and(|c| c.is_cashu_escrow());
+    let cashu_experimental =
+        is_cashu_order && node_cfg.as_ref().is_some_and(|c| c.is_cashu_experimental());
+    let cashu_mint_for_review = order.cashu_mint_url.clone().or_else(|| {
+        node_cfg
+            .as_ref()
+            .and_then(|c| c.all_cashu_mint_urls().into_iter().next())
+    });
+    #[cfg(feature = "cashu")]
+    let cashu_seller_mint_balance: Option<u64> = if !is_sell && is_cashu_order {
+        cashu_mint_for_review.as_deref().map(|mint| {
+            nostrblue_core::lifecycle::mostro_host_port()
+                .map(|p| p.cashu_mint_spendable_balance(mint))
+                .unwrap_or(0)
+        })
+    } else {
+        None
+    };
+    #[cfg(not(feature = "cashu"))]
+    let cashu_seller_mint_balance: Option<u64> = None;
 
     let mut submit_take = {
         let order = order.clone();
@@ -384,7 +414,7 @@ fn PreTakeReviewModal(
                 None
             };
             let inv = if is_sell && !is_cashu_order && include_invoice {
-                let raw = invoice_input.read().trim().to_string();
+                let raw = mostro::flow::normalize_payment_request(&invoice_input.read());
                 if raw.is_empty() {
                     None
                 } else {
@@ -641,7 +671,11 @@ fn PreTakeReviewModal(
                                 }
                                 if selected_fiat.is_none() {
                                     p { class: "text-xs text-destructive",
-                                        "Enter an amount between {min_fmt} and {max_fmt}."
+                                        if range_is_decimal {
+                                            "Mostro range orders require a whole integer amount (no decimals) between {min_fmt} and {max_fmt}."
+                                        } else {
+                                            "Enter a whole integer amount between {min_fmt} and {max_fmt}."
+                                        }
                                     }
                                 }
                             }
@@ -671,6 +705,40 @@ fn PreTakeReviewModal(
                         WalletIcon { class: "w-4 h-4 shrink-0 mt-0.5".to_string() }
                         span {
                             "Cashu 2-of-3 Escrow order: no Lightning invoice is needed — BTC settles via NUT-11 Cashu ecash."
+                        }
+                    }
+                } else if !is_sell && is_cashu_order {
+                    div { class: "p-3 rounded-xl border border-purple-500/30 bg-purple-500/10 text-xs text-purple-700 dark:text-purple-300 space-y-1.5",
+                        div { class: "flex items-start gap-2",
+                            WalletIcon { class: "w-4 h-4 shrink-0 mt-0.5".to_string() }
+                            span {
+                                "Cashu 2-of-3 Escrow order: as seller, you will lock a 2-of-3 P2PK Cashu token on this mint instead of paying a Lightning hold invoice."
+                            }
+                        }
+                        if let Some(ref mint) = cashu_mint_for_review {
+                            p { class: "font-mono text-[11px] text-muted-foreground truncate",
+                                "Mint: {mint}"
+                            }
+                        }
+                        if let Some(bal) = cashu_seller_mint_balance {
+                            p { class: "text-[11px] tabular-nums",
+                                "Your spendable balance on this mint: "
+                                span { class: "font-semibold", "{format_sats_with_separator(bal)} sats" }
+                                if estimated_sats.is_some_and(|req| req > 0 && bal < req) {
+                                    span { class: "text-destructive font-semibold", " (insufficient — top up before locking)" }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if cashu_experimental {
+                    div {
+                        role: "alert",
+                        class: "p-3 rounded-xl border border-amber-500/40 bg-amber-500/10 text-xs text-amber-800 dark:text-amber-300 flex items-start gap-2",
+                        AlertTriangleIcon { class: "w-4 h-4 shrink-0 mt-0.5".to_string() }
+                        span {
+                            "Experimental Cashu Escrow (mostrod < 0.21.0): post-lock daemon actions (FiatSent / Release / Cancel / Dispute) are not active on this daemon version. Complete trades via 2-of-3 P2PK E2E chat signatures or locktime recovery."
                         }
                     }
                 }

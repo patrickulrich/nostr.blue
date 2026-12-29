@@ -85,8 +85,22 @@ pub fn has_local_mostro_state() -> bool {
 /// active account has active Mostro trades or unclaimed slashed-bond payouts in
 /// local storage when the Mostro split chunk has not been mounted yet.
 pub fn has_mostro_blockers_lightweight() -> bool {
+    let pk = crate::stores::auth_store::get_pubkey();
+    let scoped_summary = lifecycle::mostro_storage_keys::has_blockers_key(pk.as_deref());
+    if let Ok(blocked) = crate::platform::storage::get::<bool>(&scoped_summary) {
+        return blocked;
+    }
+    if scoped_summary != lifecycle::mostro_storage_keys::LEGACY_HAS_BLOCKERS
+        && let Ok(blocked) = crate::platform::storage::get::<bool>(
+            lifecycle::mostro_storage_keys::LEGACY_HAS_BLOCKERS,
+        )
+    {
+        return blocked;
+    }
+
+    // Legacy plaintext fallback for pre-v2 trade caches.
     let mut keys = Vec::new();
-    if let Some(pk) = crate::stores::auth_store::get_pubkey() {
+    if let Some(pk) = pk {
         let pk_lower = pk.trim().to_ascii_lowercase();
         if !pk_lower.is_empty() {
             keys.push(format!("mostro_trades_v2_{pk_lower}"));
@@ -117,11 +131,11 @@ pub fn has_mostro_blockers_lightweight() -> bool {
                 .get("needs_bond_payout")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let accepted = trade
-                .get("bond_payout_accepted")
+            let completed = trade
+                .get("bond_payout_completed")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            if needs_payout && !accepted {
+            if needs_payout && !completed {
                 return true;
             }
         }
@@ -163,19 +177,31 @@ pub fn reset_mostro_storage_lightweight(account_pubkey: Option<&str>) {
 }
 
 /// Purge per-account Mostro storage keys directly without statically linking
-/// `nostrblue-mostro-ui` into `main.wasm`.
+/// `nostrblue-mostro-ui` into `main.wasm` (`H15`).
 pub fn purge_account_storage_lightweight(pubkey_hex: &str) {
     let pk = pubkey_hex.trim().to_ascii_lowercase();
     if pk.is_empty() {
         return;
     }
+    lifecycle::mostro_storage_keys::sweep_mostro_storage_for_account(Some(&pk));
     let mnemonic_key = format!("mostro_mnemonic_{pk}");
     let trade_idx_key = format!("mostro_trade_index_{pk}");
     let privacy_key = format!("mostro_privacy_mode_{pk}");
+    let epoch_key = lifecycle::mostro_storage_keys::identity_epoch_key(Some(&pk));
+    let floor_idx = lifecycle::mostro_storage_keys::index_floor_index_key(Some(&pk));
+    if let Ok(json) = crate::platform::storage::get::<String>(&floor_idx)
+        && let Ok(keys) = serde_json::from_str::<Vec<String>>(&json)
+    {
+        for k in keys {
+            let _ = crate::platform::storage::delete(&k);
+        }
+    }
+    let _ = crate::platform::storage::delete(&floor_idx);
     let _ = crate::platform::secure_storage::delete_secret(&mnemonic_key);
     let _ = crate::platform::storage::delete(&mnemonic_key);
     let _ = crate::platform::storage::delete(&trade_idx_key);
     let _ = crate::platform::storage::delete(&privacy_key);
+    let _ = crate::platform::storage::delete(&epoch_key);
 }
 
 struct MostroRuntimeImpl;
@@ -188,7 +214,7 @@ impl lifecycle::MostroRuntimePort for MostroRuntimeImpl {
     }
 
     fn on_vault_unlock(&self) {
-        nostrblue_mostro_ui::stores::mostro::init();
+        init_mostro_for_active_session();
     }
 
     fn on_login_post_lists(&self, generation: u64) -> lifecycle::LocalBoxFuture<'static, ()> {
@@ -208,12 +234,24 @@ impl lifecycle::MostroRuntimePort for MostroRuntimeImpl {
             );
             nostrblue_mostro_ui::stores::mostro::notification_store::init_from_cache();
             nostrblue_mostro_ui::stores::mostro::chat_read_state::hydrate_unread_counts();
-            crate::platform::spawn::spawn_forever_catch_unwind(
-                "mostro_notifications_refresh",
-                async move {
-                    let _ = nostrblue_mostro_ui::stores::mostro::notification_store::refresh_from_relays().await;
-                },
-            );
+            // One-time legacy migration fallback: only fetch the retired standalone
+            // `nostr.blue/p2p/notifications` NIP-78 event if `MostroPrefsBlob` has
+            // not populated notifications yet (`H14`).
+            let needs_legacy_notif_migration = nostrblue_mostro_ui::stores::mostro::notification_store::NOTIFICATIONS
+                .peek()
+                .is_empty()
+                && !matches!(
+                    *crate::stores::user_prefs::MOSTRO_SLOT.load_state.peek(),
+                    crate::stores::ui::sidebar_store::Nip78LoadState::Loaded
+                );
+            if needs_legacy_notif_migration {
+                crate::platform::spawn::spawn_forever_catch_unwind(
+                    "mostro_notifications_refresh",
+                    async move {
+                        let _ = nostrblue_mostro_ui::stores::mostro::notification_store::refresh_from_relays().await;
+                    },
+                );
+            }
         })
     }
 
@@ -376,23 +414,44 @@ impl lifecycle::MostroRuntimePort for MostroRuntimeImpl {
 }
 
 /// Per-session Mostro key & local-cache hydration. Safe to call repeatedly
-/// across logout → re-login and account switches (`C5`).
+/// across logout → re-login, Web Vault unlock, and account switches.
+///
+/// Keys MUST initialize before encrypted caches (`init_trades_from_cache`,
+/// `p2p_settings::init_from_cache`, `notification_store::init_from_cache`) so
+/// NIP-44 self-encrypted caches decrypt cleanly and legacy sensitive settings
+/// are never scrubbed prematurely.
 pub fn init_mostro_for_active_session() {
-    nostrblue_mostro_ui::stores::mostro::init_node_config_from_cache();
-    nostrblue_mostro_ui::stores::mostro::init_trades_from_cache();
-    nostrblue_mostro_ui::stores::mostro::init_restore_from_cache();
-    nostrblue_mostro_ui::stores::p2p_settings::init_from_cache();
     let vault_info = crate::platform::secure_storage::web_vault_info();
     if !(vault_info.supported && vault_info.initialized && vault_info.locked) {
         nostrblue_mostro_ui::stores::mostro::init();
         nostrblue_mostro_ui::stores::mostro::admin_keys::init();
     }
+    nostrblue_mostro_ui::stores::mostro::init_node_config_from_cache();
+    nostrblue_mostro_ui::stores::mostro::init_trades_from_cache();
+    nostrblue_mostro_ui::stores::mostro::init_restore_from_cache();
+    nostrblue_mostro_ui::stores::p2p_settings::init_from_cache();
+    nostrblue_mostro_ui::stores::mostro::notification_store::init_from_cache();
+    nostrblue_mostro_ui::stores::mostro::chat_read_state::hydrate_unread_counts();
 }
 
 fn ensure_mostro_chunk_initialized() {
     MOSTRO_HOOKS_INIT.call_once(|| {
         nostrblue_mostro_ui::init();
+        // Replay any cross-device synced Mostro mnemonic preserved by
+        // `UserPrefsBlob::apply` BEFORE initializing encrypted caches and
+        // spawning `load_and_migrate_prefs`, so `MostroPrefsBlob::open()` has
+        // the right decryption keys on first try.
+        if let Some(words) = crate::stores::user_prefs::blob::preserved_mostro_mnemonic()
+            && nostrblue_mostro_ui::stores::mostro::keys::stored_mnemonic().as_deref()
+                != Some(words.as_str())
+            && let Err(e) = nostrblue_mostro_ui::stores::mostro::keys::restore_mnemonic(&words)
+        {
+            log::warn!("mostro_split: failed to replay preserved Mostro mnemonic: {e}");
+        }
         init_mostro_for_active_session();
+        if let Some(version) = crate::stores::user_prefs::blob::preserved_p2p_terms_accepted() {
+            lifecycle::MostroRuntimePort::apply_p2p_terms(&MostroRuntimeImpl, version);
+        }
         lifecycle::register_mostro_overlay_dismiss_hook(
             nostrblue_mostro_ui::stores::mostro::dismiss_topmost_mostro_overlay,
         );
@@ -512,11 +571,11 @@ fn MostroShellRuntimeInner() -> Element {
         }
     });
     use_effect(move || {
-        let active = !nostrblue_mostro_ui::stores::mostro::active_trades().is_empty();
-        let unclaimed_bonds = nostrblue_mostro_ui::stores::mostro::all_trades_for_daemon()
-            .into_iter()
-            .any(|t| t.status.is_terminal() && t.needs_bond_payout && !t.bond_payout_accepted);
-        let blocked = active || unclaimed_bonds;
+        let now = crate::platform::timestamp::now_secs() as i64;
+        let all = nostrblue_mostro_ui::stores::mostro::trade_store::all_trades();
+        let blocked = all
+            .iter()
+            .any(|t| !t.status.is_terminal() || t.has_unpaid_bond_claim(now));
         if *lifecycle::MOSTRO_HAS_BLOCKERS.peek() != blocked {
             *lifecycle::MOSTRO_HAS_BLOCKERS.write() = blocked;
         }
@@ -603,7 +662,10 @@ pub enum MostroChunkArgs {
     Home,
     OrderDetail { naddr: String },
     TradeDetail { order_id: String },
-    CreateOrder { relist: Option<String> },
+    CreateOrder {
+        relist: Option<String>,
+        currency: Option<String>,
+    },
     MyTrades,
     NodeInfo,
     Notifications,
@@ -627,8 +689,8 @@ fn render_mostro_chunk(args: MostroChunkArgs) -> Element {
         MostroChunkArgs::TradeDetail { order_id } => {
             rsx! { nostrblue_mostro_ui::routes::mostro::MostroTradeDetail { order_id } }
         }
-        MostroChunkArgs::CreateOrder { relist } => {
-            rsx! { nostrblue_mostro_ui::routes::mostro::MostroCreateOrder { relist } }
+        MostroChunkArgs::CreateOrder { relist, currency } => {
+            rsx! { nostrblue_mostro_ui::routes::mostro::MostroCreateOrder { relist, currency } }
         }
         MostroChunkArgs::MyTrades => {
             rsx! { nostrblue_mostro_ui::routes::mostro::MostroMyTrades {} }
@@ -693,9 +755,12 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
     rsx! { LazyVerticalBoundary { loader: MOSTRO_LOADER, args: MostroChunkArgs::TradeDetail { order_id }, label: "P2P Trade".to_string() } }
 }
 #[component]
-pub fn MostroCreateOrder(#[props(default)] relist: Option<String>) -> Element {
+pub fn MostroCreateOrder(
+    #[props(default)] relist: Option<String>,
+    #[props(default)] currency: Option<String>,
+) -> Element {
     use_hook(lifecycle::activate_mostro);
-    rsx! { LazyVerticalBoundary { loader: MOSTRO_LOADER, args: MostroChunkArgs::CreateOrder { relist }, label: "Create P2P Order".to_string() } }
+    rsx! { LazyVerticalBoundary { loader: MOSTRO_LOADER, args: MostroChunkArgs::CreateOrder { relist, currency }, label: "Create P2P Order".to_string() } }
 }
 #[component]
 pub fn MostroMyTrades() -> Element {

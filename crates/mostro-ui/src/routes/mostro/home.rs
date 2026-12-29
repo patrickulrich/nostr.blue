@@ -117,6 +117,69 @@ pub fn MostroHome() -> Element {
     let mut show_discover_modal = use_signal(|| false);
     let mut show_terms_modal = use_signal(|| false);
     let mut view_mode = use_signal(|| OrderBookView::Table);
+    #[cfg_attr(any(test, feature = "mobile_platform"), allow(unused_mut))]
+    let mut is_desktop_lg = use_signal(|| {
+        #[cfg(feature = "mobile_platform")]
+        {
+            false
+        }
+        #[cfg(all(feature = "web", not(feature = "mobile_platform")))]
+        {
+            web_sys::window()
+                .and_then(|w| w.inner_width().ok())
+                .and_then(|v| v.as_f64())
+                .is_none_or(|w| w >= 1024.0)
+        }
+        #[cfg(not(any(feature = "web", feature = "mobile_platform")))]
+        {
+            true
+        }
+    });
+    // Track Tailwind's `lg` breakpoint (`1024px`) so `OrderBookView::Table` mounts
+    // EITHER the desktop table OR mobile cards — never both `.nb-virtual-item`
+    // subtrees simultaneously (`M19`).
+    #[cfg(not(any(test, feature = "mobile_platform")))]
+    {
+        use_future(move || async move {
+            let mut eval = document::eval(
+                r#"
+                if (typeof window.__nbMostroLgCleanup === "function") {
+                    window.__nbMostroLgCleanup();
+                }
+                const mq = typeof window.matchMedia === "function"
+                    ? window.matchMedia("(min-width: 1024px)")
+                    : null;
+                dioxus.send(Boolean(mq ? mq.matches : (window.innerWidth || 1024) >= 1024));
+                if (mq) {
+                    const onChange = (e) => dioxus.send(Boolean(e.matches));
+                    if (typeof mq.addEventListener === "function") {
+                        mq.addEventListener("change", onChange);
+                        window.__nbMostroLgCleanup = () => mq.removeEventListener("change", onChange);
+                    } else if (typeof mq.addListener === "function") {
+                        mq.addListener(onChange);
+                        window.__nbMostroLgCleanup = () => mq.removeListener(onChange);
+                    }
+                }
+                await new Promise(() => {});
+                "#,
+            );
+            while let Ok(matches) = eval.recv::<bool>().await {
+                if *is_desktop_lg.peek() != matches {
+                    is_desktop_lg.set(matches);
+                }
+            }
+        });
+        use_drop(move || {
+            let _ = document::eval(
+                r#"
+                if (typeof window.__nbMostroLgCleanup === "function") {
+                    window.__nbMostroLgCleanup();
+                    window.__nbMostroLgCleanup = null;
+                }
+                "#,
+            );
+        });
+    }
     let mut wot_only = use_signal(|| false);
     let mut retrying_index_order = use_signal(|| false);
     let mut switching_community = use_signal(|| Option::<String>::None);
@@ -328,7 +391,7 @@ pub fn MostroHome() -> Element {
             Filter::new()
                 .kind(Kind::PeerToPeerOrder)
                 .custom_tag(SingleLetterTag::from_char('z').unwrap(), "order")
-                .limit(0),
+                .since(crate::stores::mostro::client::live_since_timestamp()),
         );
         crate::hooks::use_relay_subscription_to(
             live_filter,
@@ -348,7 +411,7 @@ pub fn MostroHome() -> Element {
             Filter::new()
                 .kind(Kind::Custom(10002))
                 .author(pk)
-                .limit(0)
+                .since(crate::stores::mostro::client::live_since_timestamp())
         });
         crate::hooks::use_relay_subscription_to(
             nip65_filter,
@@ -477,6 +540,19 @@ pub fn MostroHome() -> Element {
         .currency
         .as_deref()
         .is_some_and(nostrblue_mostro::scruple::is_scruple_currency);
+    // Reactively hydrate Scruple Electrum health whenever XSL filter becomes active
+    // via pill, Filter Sheet, or direct state (`M18`).
+    use_effect(use_reactive!(|xsl_active| {
+        if xsl_active && !*scruple_health_fetched.peek() {
+            scruple_health_fetched.set(true);
+            let url = crate::stores::ui::p2p_settings::effective_scruple_electrum_url();
+            spawn(async move {
+                if let Ok(h) = nostrblue_services_api::scruple_electrum::get_health(&url).await {
+                    scruple_health.set(Some(h));
+                }
+            });
+        }
+    }));
     let daemon_accepts_xsl = node_cfg.as_ref().is_some_and(|c| {
         c.fiat_currencies_accepted
             .iter()
@@ -1074,7 +1150,7 @@ pub fn MostroHome() -> Element {
                                                     "px-2.5 py-1 rounded-full text-xs font-medium bg-muted/60 text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer"
                                                 },
                                                 onclick: move |_| {
-                                                    let cur_state = filters.read().currency.clone();
+                                                    let cur_state = filters.peek().currency.clone();
                                                     if cur_state.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(&cur_click)) {
                                                         filters.write().currency = None;
                                                     } else {
@@ -1102,15 +1178,6 @@ pub fn MostroHome() -> Element {
                                             filters.write().currency = None;
                                         } else {
                                             filters.write().currency = Some("XSL".to_string());
-                                            if !*scruple_health_fetched.peek() {
-                                                scruple_health_fetched.set(true);
-                                                let url = crate::stores::ui::p2p_settings::effective_scruple_electrum_url();
-                                                spawn(async move {
-                                                    if let Ok(h) = nostrblue_services_api::scruple_electrum::get_health(&url).await {
-                                                        scruple_health.set(Some(h));
-                                                    }
-                                                });
-                                            }
                                         }
                                     },
                                     ScrupleIcon { class: "w-3.5 h-3.5 shrink-0".to_string() }
@@ -1292,9 +1359,9 @@ pub fn MostroHome() -> Element {
                                         }
                                     }
                                 }
-                                if has_signer {
+                                if has_signer && !in_maintenance {
                                     Link {
-                                        to: crate::route_paths::mostro_create_order(None),
+                                        to: crate::route_paths::mostro_create_order_with_currency(None, Some("XSL")),
                                         class: "px-3 py-1.5 rounded-xl bg-teal-600 hover:bg-teal-700 text-white font-semibold shrink-0 transition",
                                         "Create XSL Order"
                                     }
@@ -1394,9 +1461,9 @@ pub fn MostroHome() -> Element {
                     }
                 } else {
                     div { id: "{list_id}",
-                        if *view_mode.read() == OrderBookView::Table {
-                            // Desktop order-book table (`>=lg` to avoid 768–960px overflow)
-                            div { class: "hidden lg:block rounded-2xl border border-border bg-card overflow-hidden",
+                        if *view_mode.read() == OrderBookView::Table && *is_desktop_lg.read() {
+                            // Desktop order-book table (`>=lg` only; avoids double-mounting `.nb-virtual-item` with mobile cards, `M19`)
+                            div { class: "rounded-2xl border border-border bg-card overflow-hidden",
                                 div { class: "overflow-x-auto",
                                     table { class: "w-full text-left border-collapse",
                                         thead { class: "border-b border-border bg-muted/40 text-[11px] uppercase tracking-wider text-muted-foreground",
@@ -1429,34 +1496,6 @@ pub fn MostroHome() -> Element {
                                                 }
                                             }
                                         }
-                                    }
-                                }
-                            }
-                            // Stacked cards below `lg` (`<1024px`)
-                            div { class: "lg:hidden grid grid-cols-1 md:grid-cols-2 gap-3",
-                                if book_window.top_spacer_px > 0.0 {
-                                    div {
-                                        class: "md:col-span-2",
-                                        aria_hidden: "true",
-                                        style: "height: {book_window.top_spacer_px:.0}px;",
-                                    }
-                                }
-                                for (offset, order) in visible_orders.iter().enumerate() {
-                                    div {
-                                        key: "{order.naddr}",
-                                        class: "nb-virtual-item",
-                                        "data-virtual-index": "{book_window.start + offset}",
-                                        P2POrderCard {
-                                            order: order.clone(),
-                                            show_network_meta,
-                                        }
-                                    }
-                                }
-                                if book_window.bottom_spacer_px > 0.0 {
-                                    div {
-                                        class: "md:col-span-2",
-                                        aria_hidden: "true",
-                                        style: "height: {book_window.bottom_spacer_px:.0}px;",
                                     }
                                 }
                             }
@@ -1591,6 +1630,10 @@ fn SideTabButton(
 fn OrderBookRow(order: P2POrder, virtual_index: usize, show_network_meta: bool) -> Element {
     let nav = use_navigator();
     let mut report_open = use_signal(|| false);
+    use_mostro_back_dismiss(
+        *report_open.read(),
+        EventHandler::new(move |_| report_open.set(false)),
+    );
     let is_xsl = nostrblue_mostro::scruple::is_scruple_currency(&order.currency);
     let is_taker_buying = order.order_type == OrderType::Sell;
     let amount_display = if is_xsl {
@@ -1616,8 +1659,26 @@ fn OrderBookRow(order: P2POrder, virtual_index: usize, show_network_meta: bool) 
     let sats_display = if order.amount_sats > 0 {
         format_sats_with_unit(order.amount_sats)
     } else if let Some(price) = btc_price::get_btc_price(&order.currency) {
-        let sats = order.calc_sats_at_rate(price);
-        format!("~{}", format_sats_with_unit(sats))
+        match order.fiat_amount {
+            crate::utils::nip69::FiatAmount::Range { min, max } => {
+                let prem = order.premium.unwrap_or(0.0);
+                match (
+                    nostrblue_mostro::sats_from_fiat_with_premium(min, price, prem),
+                    nostrblue_mostro::sats_from_fiat_with_premium(max, price, prem),
+                ) {
+                    (Some(min_s), Some(max_s)) => format!(
+                        "~{} – {}",
+                        format_sats_with_unit(min_s),
+                        format_sats_with_unit(max_s)
+                    ),
+                    _ => format!("~{}", format_sats_with_unit(order.calc_sats_at_rate(price))),
+                }
+            }
+            crate::utils::nip69::FiatAmount::Fixed(_) => {
+                let sats = order.calc_sats_at_rate(price);
+                format!("~{}", format_sats_with_unit(sats))
+            }
+        }
     } else {
         "Market".to_string()
     };
@@ -1721,11 +1782,14 @@ fn OrderBookRow(order: P2POrder, virtual_index: usize, show_network_meta: bool) 
                         }
                     }
                     if let Some(g) = valid_geohash {
-                        Link {
-                            to: crate::route_paths::maps_with_query(&(MapQuery::geohash(&g).with_label("F2F Trade Area"))),
-                            class: "inline-flex items-center gap-0.5 px-1.5 py-0.5 text-[11px] bg-muted hover:bg-accent rounded-lg font-mono text-foreground transition",
-                            MapPinIcon { class: "w-3 h-3 text-primary shrink-0".to_string() }
-                            "{g}"
+                        span {
+                            onclick: move |e| e.stop_propagation(),
+                            Link {
+                                to: crate::route_paths::maps_with_query(&(MapQuery::geohash(&g).with_label("F2F Trade Area"))),
+                                class: "inline-flex items-center gap-0.5 px-1.5 py-0.5 text-[11px] bg-muted hover:bg-accent rounded-lg font-mono text-foreground transition",
+                                MapPinIcon { class: "w-3 h-3 text-primary shrink-0".to_string() }
+                                "{g}"
+                            }
                         }
                     }
                 }
@@ -1753,7 +1817,10 @@ fn OrderBookRow(order: P2POrder, virtual_index: usize, show_network_meta: bool) 
                             class: "p-1.5 rounded-lg text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition cursor-pointer",
                             title: "Report suspicious order or daemon publisher (NIP-56)",
                             aria_label: "Report order publisher",
-                            onclick: move |_| report_open.set(true),
+                            onclick: move |e| {
+                                e.stop_propagation();
+                                report_open.set(true);
+                            },
                             FlagIcon { class: "w-3.5 h-3.5".to_string() }
                         }
                     }

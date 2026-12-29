@@ -59,17 +59,18 @@ pub fn encrypt_with_keys(
 /// field. Returns `Err` if Mostro keys are unavailable or NIP-44 fails.
 pub fn encrypt_to_self(plaintext: &str) -> Result<String, String> {
     let mostro_keys = keys::try_get().ok_or("Mostro keys not initialized")?;
-    let sk = mostro_keys.identity_keys.secret_key();
-    let pk = mostro_keys.identity_keys.public_key();
+    let sk = mostro_keys.storage_keys.secret_key();
+    let pk = mostro_keys.storage_keys.public_key();
     encrypt_with_keys(plaintext, sk, &pk)
 }
 
-/// Strictly decrypt a NIP-44 ciphertext string encrypted to self (the Mostro
-/// identity key), with no plaintext fallback.
+/// Strictly decrypt a NIP-44 ciphertext string encrypted to self (the epoch-0
+/// Mostro storage key, stable across HD identity-epoch advances), with no
+/// plaintext fallback.
 pub fn decrypt_from_self(ciphertext: &str) -> Result<String, String> {
     let mostro_keys = keys::try_get().ok_or("Mostro keys not initialized")?;
-    let sk = mostro_keys.identity_keys.secret_key();
-    let pk = mostro_keys.identity_keys.public_key();
+    let sk = mostro_keys.storage_keys.secret_key();
+    let pk = mostro_keys.storage_keys.public_key();
     nip44::decrypt(sk, &pk, ciphertext).map_err(|e| format!("NIP-44 decrypt: {e}"))
 }
 
@@ -125,8 +126,8 @@ pub fn decrypt_with_keys_or_legacy<T: DeserializeOwned>(
 /// for triggering a re-publish in encrypted form (see `looks_encrypted`).
 pub fn decrypt_from_self_or_legacy<T: DeserializeOwned>(content: &str) -> Result<T, String> {
     if let Some(mostro_keys) = keys::try_get() {
-        let sk = mostro_keys.identity_keys.secret_key();
-        let pk = mostro_keys.identity_keys.public_key();
+        let sk = mostro_keys.storage_keys.secret_key();
+        let pk = mostro_keys.storage_keys.public_key();
         return decrypt_with_keys_or_legacy(content, sk, &pk);
     }
     // No Mostro keys — only legacy plaintext path is available.

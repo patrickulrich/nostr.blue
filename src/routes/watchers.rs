@@ -651,102 +651,9 @@ pub(super) fn LayoutBackgroundWatchers() -> Element {
         },
     );
 
-    // Always-on live Marmot MLS `kind 445` subscription across all joined groups'
-    // `0x8004` relays, using a mount-pinned `since` cursor so incoming messages
-    // never tear down or churn the subscription.
-    //
-    // Group `0x8004` relays may not be in the user's NIP-65 READ pool, so we
-    // add & connect them as session-persistent `GOSSIP` relays first (avoiding
-    // `RelayNotFound` drops in `use_relay_subscription_to`).
-    let mls_live_since = use_hook(|| {
-        nostr::types::time::Timestamp::from(
-            crate::platform::timestamp::now_secs().saturating_sub(24 * 60 * 60),
-        )
-    });
-    let per_relay_mls_routes = if dm_our_pk.is_some() && want_marmot_feed {
-        crate::stores::social::marmot_store::active_subscription_targets_by_relay()
-    } else {
-        Vec::new()
-    };
-    let raw_mls_relays: Vec<String> = per_relay_mls_routes
-        .iter()
-        .map(|(url, _)| url.clone())
-        .collect();
-    let mut bg_mls_relays: Signal<Vec<nostr::types::url::RelayUrl>> = use_signal(Vec::new);
-    use_effect(use_reactive(
-        (
-            &*crate::stores::nostr_client::CLIENT_INITIALIZED.read(),
-            &crate::stores::auth_store::AUTH_STATE.read().is_authenticated,
-            &raw_mls_relays,
-        ),
-        move |(client_init, is_auth, target_urls)| {
-            if !client_init || !is_auth || target_urls.is_empty() {
-                if !bg_mls_relays.peek().is_empty() {
-                    bg_mls_relays.set(Vec::new());
-                }
-                return;
-            }
-            let session_gen = crate::stores::auth_store::session_generation();
-            spawn(async move {
-                let Some(client) = crate::stores::nostr_client::get_client() else {
-                    return;
-                };
-                let mut next = crate::stores::relay::coverage::ensure_gossip_relays_connected(
-                    &client,
-                    &target_urls,
-                )
-                .await;
-                if !crate::stores::auth_store::session_current(session_gen) {
-                    return;
-                }
-                next.sort();
-                next.dedup();
-                if *bg_mls_relays.peek() != next {
-                    bg_mls_relays.set(next);
-                }
-            });
-        },
-    ));
-    let connected_mls_set: std::collections::HashSet<nostr::types::url::RelayUrl> =
-        bg_mls_relays.read().iter().cloned().collect();
-    let bg_mls_targets: Vec<(String, Vec<nostr::filter::Filter>)> =
-        if dm_our_pk.is_some() && want_marmot_feed {
-        per_relay_mls_routes
-            .into_iter()
-            .filter(|(relay_url, h_tags)| {
-                !h_tags.is_empty()
-                    && nostr::types::url::RelayUrl::parse(relay_url)
-                        .ok()
-                        .is_some_and(|parsed| connected_mls_set.contains(&parsed))
-            })
-            .map(|(relay_url, h_tags)| {
-                let filters: Vec<nostr::filter::Filter> = h_tags
-                    .chunks(crate::stores::social::marmot_store::GROUP_BATCH_ROUTES)
-                    .map(|chunk| {
-                        nostr::filter::Filter::new()
-                            .kind(nostr::event::Kind::Custom(
-                                nostrblue_protocol::marmot_types::KIND_GROUP_MESSAGE,
-                            ))
-                            .custom_tags(
-                                nostr::filter::SingleLetterTag::from_char('h').expect("h is ASCII"),
-                                chunk.to_vec(),
-                            )
-                            .since(mls_live_since)
-                    })
-                    .collect();
-                (relay_url, filters)
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-    crate::hooks::use_relay_subscription_targets(
-        bg_mls_targets,
-        None,
-        move |event: &nostr::event::Event| {
-            crate::stores::social::marmot_store::process_live_group_event(event.clone());
-        },
-    );
+    // Live Marmot MLS `kind 445` subscription is isolated in child component
+    // `MarmotLiveWatcher` below so `MARMOT_GROUPS` updates never re-render
+    // `AppWatchers` and subscriptions stay gated on `HAS_SIGNER` + `USER_RELAYS_APPLIED`.
 
     // Immediately hydrate Kind-0 metadata for the active signed-in user AND
     // every saved roster account as soon as the Nostr client initializes (or
@@ -801,6 +708,7 @@ pub(super) fn LayoutBackgroundWatchers() -> Element {
     ));
 
     rsx! {
+        MarmotLiveWatcher { want_marmot_feed }
         {
             #[cfg(feature = "nests")]
             {
@@ -816,6 +724,110 @@ pub(super) fn LayoutBackgroundWatchers() -> Element {
             }
         }
     }
+}
+
+/// Isolated live Marmot MLS `kind 445` watcher extracted out of [`AppWatchers`]
+/// so `MARMOT_GROUPS` reactivity never triggers full-shell watcher re-renders.
+/// Strictly gated on `HAS_SIGNER` + `USER_RELAYS_APPLIED` + `use_stale_guard()`.
+#[component]
+fn MarmotLiveWatcher(want_marmot_feed: bool) -> Element {
+    let client_init = *crate::stores::nostr_client::CLIENT_INITIALIZED.read();
+    let has_signer = *crate::stores::nostr_client::HAS_SIGNER.read();
+    let relays_applied = *crate::stores::relay::USER_RELAYS_APPLIED.read();
+    let is_auth = crate::stores::auth_store::AUTH_STATE.read().is_authenticated;
+    let ready = client_init && has_signer && relays_applied && is_auth && want_marmot_feed;
+
+    let mls_live_since = use_hook(|| {
+        nostr::types::time::Timestamp::from(
+            crate::platform::timestamp::now_secs().saturating_sub(24 * 60 * 60),
+        )
+    });
+    let per_relay_mls_routes = if ready {
+        crate::stores::social::marmot_store::active_subscription_targets_by_relay()
+    } else {
+        Vec::new()
+    };
+    let raw_mls_relays: Vec<String> = per_relay_mls_routes
+        .iter()
+        .map(|(url, _)| url.clone())
+        .collect();
+    let mut bg_mls_relays: Signal<Vec<nostr::types::url::RelayUrl>> = use_signal(Vec::new);
+    let connect_guard = crate::hooks::use_stale_guard();
+
+    use_effect(use_reactive(
+        (&ready, &raw_mls_relays),
+        move |(is_ready, target_urls)| {
+            if !is_ready || target_urls.is_empty() {
+                if !bg_mls_relays.peek().is_empty() {
+                    bg_mls_relays.set(Vec::new());
+                }
+                return;
+            }
+            let session_gen = crate::stores::auth_store::session_generation();
+            let stamp = connect_guard.bump();
+            spawn(async move {
+                let Some(client) = crate::stores::nostr_client::get_client() else {
+                    return;
+                };
+                let mut next = crate::stores::relay::coverage::ensure_gossip_relays_connected(
+                    &client,
+                    &target_urls,
+                )
+                .await;
+                if connect_guard.is_stale(stamp)
+                    || !crate::stores::auth_store::session_current(session_gen)
+                {
+                    return;
+                }
+                next.sort();
+                next.dedup();
+                if *bg_mls_relays.peek() != next {
+                    bg_mls_relays.set(next);
+                }
+            });
+        },
+    ));
+
+    let connected_mls_set: std::collections::HashSet<nostr::types::url::RelayUrl> =
+        bg_mls_relays.read().iter().cloned().collect();
+    let bg_mls_targets: Vec<(String, Vec<nostr::filter::Filter>)> = if ready {
+        per_relay_mls_routes
+            .into_iter()
+            .filter(|(relay_url, h_tags)| {
+                !h_tags.is_empty()
+                    && nostr::types::url::RelayUrl::parse(relay_url)
+                        .ok()
+                        .is_some_and(|parsed| connected_mls_set.contains(&parsed))
+            })
+            .map(|(relay_url, h_tags)| {
+                let filters: Vec<nostr::filter::Filter> = h_tags
+                    .chunks(crate::stores::social::marmot_store::GROUP_BATCH_ROUTES)
+                    .map(|chunk| {
+                        nostr::filter::Filter::new()
+                            .kind(nostr::event::Kind::MlsGroupMessage)
+                            .custom_tags(
+                                nostr::filter::SingleLetterTag::LOWERCASE_H,
+                                chunk.to_vec(),
+                            )
+                            .since(mls_live_since)
+                    })
+                    .collect();
+                (relay_url, filters)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    crate::hooks::use_relay_subscription_targets(
+        bg_mls_targets,
+        None,
+        move |event: &nostr::event::Event| {
+            crate::stores::social::marmot_store::process_live_group_event(event.clone());
+        },
+    );
+
+    rsx! {}
 }
 
 #[cfg(feature = "mobile_platform")]

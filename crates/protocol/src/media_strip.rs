@@ -506,6 +506,147 @@ pub fn strip_id3_metadata(data: &[u8]) -> Vec<u8> {
     slice.to_vec()
 }
 
+/// Maximum width or height (pixels) accepted for encrypted Marmot `0x8002` group avatars.
+pub const MAX_AVATAR_DIMENSION_PX: u32 = 4_096;
+/// Maximum total pixel count (`4096 * 4096`) accepted for encrypted Marmot `0x8002` group avatars.
+pub const MAX_AVATAR_PIXELS: u64 = 16_777_216;
+
+/// Sniff actual image container magic bytes, verify they match `declared_mime`
+/// (`image/png`, `image/jpeg`, `image/gif`, or `image/webp`), parse header
+/// dimensions without decoding the full pixel buffer, and enforce
+/// `1..=4096` edge bounds and `<= 16.7M` total pixels.
+pub fn validate_and_sniff_avatar_image(
+    data: &[u8],
+    declared_mime: &str,
+) -> Result<(u32, u32, &'static str), String> {
+    let normalized = match declared_mime.trim().to_ascii_lowercase().as_str() {
+        "image/png" => "image/png",
+        "image/jpeg" | "image/jpg" => "image/jpeg",
+        "image/gif" => "image/gif",
+        "image/webp" => "image/webp",
+        other => return Err(format!("Unsupported avatar media type `{other}`")),
+    };
+
+    let (sniffed, width, height) = if data.len() >= 24
+        && data.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10])
+        && &data[12..16] == b"IHDR"
+    {
+        let w = u32::from_be_bytes([data[16], data[17], data[18], data[19]]);
+        let h = u32::from_be_bytes([data[20], data[21], data[22], data[23]]);
+        ("image/png", w, h)
+    } else if data.len() >= 10 && (data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a")) {
+        let w = u32::from(u16::from_le_bytes([data[6], data[7]]));
+        let h = u32::from(u16::from_le_bytes([data[8], data[9]]));
+        ("image/gif", w, h)
+    } else if data.len() >= 4 && data[0] == 0xFF && data[1] == 0xD8 {
+        let (w, h) = parse_jpeg_dimensions(data)
+            .ok_or_else(|| "Invalid or truncated JPEG header".to_string())?;
+        ("image/jpeg", w, h)
+    } else if data.len() >= 30 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        let (w, h) = parse_webp_dimensions(data)
+            .ok_or_else(|| "Invalid or truncated WebP header".to_string())?;
+        ("image/webp", w, h)
+    } else {
+        return Err("Avatar bytes do not match any supported image container magic bytes".into());
+    };
+
+    if sniffed != normalized {
+        return Err(format!(
+            "Avatar MIME mismatch: declared `{normalized}` but magic bytes are `{sniffed}`"
+        ));
+    }
+    if width == 0 || height == 0 {
+        return Err("Avatar image has zero width or height".to_string());
+    }
+    if width > MAX_AVATAR_DIMENSION_PX || height > MAX_AVATAR_DIMENSION_PX {
+        return Err(format!(
+            "Avatar image dimensions {width}x{height} exceed {MAX_AVATAR_DIMENSION_PX}px bound"
+        ));
+    }
+    let pixels = u64::from(width).saturating_mul(u64::from(height));
+    if pixels > MAX_AVATAR_PIXELS {
+        return Err(format!(
+            "Avatar image pixel count {pixels} exceeds {MAX_AVATAR_PIXELS} bound"
+        ));
+    }
+    Ok((width, height, sniffed))
+}
+
+fn parse_jpeg_dimensions(data: &[u8]) -> Option<(u32, u32)> {
+    let mut pos = 2usize;
+    while pos + 4 <= data.len() {
+        if data[pos] != 0xFF {
+            return None;
+        }
+        while pos < data.len() && data[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= data.len() {
+            return None;
+        }
+        let marker = data[pos];
+        pos += 1;
+        if marker == 0xD9 || marker == 0xDA {
+            break;
+        }
+        if (0xD0..=0xD7).contains(&marker) || marker == 0x01 {
+            continue;
+        }
+        if pos + 2 > data.len() {
+            return None;
+        }
+        let seg_len = u16::from_be_bytes([data[pos], data[pos + 1]]) as usize;
+        if seg_len < 2 || pos + seg_len > data.len() {
+            return None;
+        }
+        let is_sof = matches!(
+            marker,
+            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+        );
+        if is_sof {
+            if seg_len < 7 || pos + 7 > data.len() {
+                return None;
+            }
+            let h = u32::from(u16::from_be_bytes([data[pos + 3], data[pos + 4]]));
+            let w = u32::from(u16::from_be_bytes([data[pos + 5], data[pos + 6]]));
+            return Some((w, h));
+        }
+        pos += seg_len;
+    }
+    None
+}
+
+fn parse_webp_dimensions(data: &[u8]) -> Option<(u32, u32)> {
+    if data.len() < 30 {
+        return None;
+    }
+    match &data[12..16] {
+        b"VP8 " => {
+            if data[23..26] != [0x9D, 0x01, 0x2A] {
+                return None;
+            }
+            let w = u32::from(u16::from_le_bytes([data[26], data[27]]) & 0x3FFF);
+            let h = u32::from(u16::from_le_bytes([data[28], data[29]]) & 0x3FFF);
+            Some((w, h))
+        }
+        b"VP8L" => {
+            if data[20] != 0x2F {
+                return None;
+            }
+            let bits = u32::from_le_bytes([data[21], data[22], data[23], data[24]]);
+            let w = (bits & 0x3FFF) + 1;
+            let h = ((bits >> 14) & 0x3FFF) + 1;
+            Some((w, h))
+        }
+        b"VP8X" => {
+            let w = 1 + (u32::from(data[24]) | (u32::from(data[25]) << 8) | (u32::from(data[26]) << 16));
+            let h = 1 + (u32::from(data[27]) | (u32::from(data[28]) << 8) | (u32::from(data[29]) << 16));
+            Some((w, h))
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -760,5 +901,37 @@ mod tests {
 
         let stripped_webp = strip_media_metadata(&webp, "image/jpeg");
         assert!(!stripped_webp.windows(6).any(|w| w == b"GPS999"));
+    }
+
+    #[test]
+    fn avatar_sniff_validates_png_rejects_spoofed_mime_and_oversized_dimensions() {
+        let png = crate::media_placeholder::encode_rgba_png(4, 3, &[255; 48]).unwrap();
+        let (w, h, mime) = validate_and_sniff_avatar_image(&png, "image/png").expect("valid png");
+        assert_eq!((w, h, mime), (4, 3, "image/png"));
+
+        // Spoofed MIME (PNG bytes declared as JPEG) must fail.
+        assert!(validate_and_sniff_avatar_image(&png, "image/jpeg").is_err());
+        // SVG/HTML payloads must fail regardless of declared MIME.
+        assert!(validate_and_sniff_avatar_image(b"<svg xmlns='http://www.w3.org/2000/svg'/>", "image/png").is_err());
+        assert!(validate_and_sniff_avatar_image(b"<svg/>", "image/svg+xml").is_err());
+
+        // Oversized PNG header (> 4096px) must fail before full pixel decode.
+        let mut huge_png = png.clone();
+        huge_png[16..20].copy_from_slice(&5000u32.to_be_bytes());
+        assert!(validate_and_sniff_avatar_image(&huge_png, "image/png").is_err());
+
+        // Zero dimension must fail.
+        let mut zero_png = png;
+        zero_png[20..24].copy_from_slice(&0u32.to_be_bytes());
+        assert!(validate_and_sniff_avatar_image(&zero_png, "image/png").is_err());
+
+        // GIF header validation works cleanly.
+        let mut gif = b"GIF89a".to_vec();
+        gif.extend_from_slice(&16u16.to_le_bytes());
+        gif.extend_from_slice(&32u16.to_le_bytes());
+        assert_eq!(
+            validate_and_sniff_avatar_image(&gif, "image/gif").unwrap(),
+            (16, 32, "image/gif")
+        );
     }
 }

@@ -264,7 +264,7 @@ pub async fn export_reputation_from_active_daemon(
         .kind(Kind::PrivateDirectMessage)
         .author(daemon_pk)
         .pubkey(ephemeral_pk)
-        .limit(0);
+        .since(super::client::live_since_timestamp());
     let targets: Vec<_> = urls
         .iter()
         .map(|u| (u.clone(), vec![reply_filter.clone()]))
@@ -456,7 +456,7 @@ pub async fn import_reputation_to_active_daemon(attestation_json: &str) -> Resul
         .kind(Kind::PrivateDirectMessage)
         .author(daemon_pk)
         .pubkey(ephemeral_pk)
-        .limit(0);
+        .since(super::client::live_since_timestamp());
     let targets: Vec<_> = urls
         .iter()
         .map(|u| (u.clone(), vec![reply_filter.clone()]))

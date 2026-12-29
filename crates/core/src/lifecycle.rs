@@ -1392,6 +1392,11 @@ pub mod mostro_storage_keys {
     pub const LEGACY_PUSH_TOKEN: &str = "mostro_push_token";
     pub const LEGACY_PUSH_REGISTERED_KEYS: &str = "mostro_push_registered_keys";
     pub const LEGACY_KNOWN_DAEMONS: &str = "mostro_known_daemons_v1";
+    pub const LEGACY_HAS_BLOCKERS: &str = "mostro_has_blockers_v1";
+    pub const LEGACY_BACKFILL_CURSOR_INDEX: &str = "mostro/backfill_cursor_index";
+    pub const LEGACY_IDENTITY_EPOCH: &str = "mostro_identity_epoch";
+    pub const LEGACY_INDEX_FLOOR_INDEX: &str = "mostro/index_floor_index";
+    pub const LEGACY_PENDING_NEXT_TRADES: &str = "mostro_pending_next_trades_v1";
 
     pub fn normalize_account(account_pubkey: Option<&str>) -> Option<String> {
         account_pubkey
@@ -1420,6 +1425,40 @@ pub mod mostro_storage_keys {
 
     pub fn p2p_terms_version_key(account_pubkey: Option<&str>) -> String {
         scoped_key(LEGACY_P2P_TERMS_VERSION, account_pubkey)
+    }
+
+    pub fn has_blockers_key(account_pubkey: Option<&str>) -> String {
+        scoped_key(LEGACY_HAS_BLOCKERS, account_pubkey)
+    }
+
+    pub fn backfill_cursor_index_key(account_pubkey: Option<&str>) -> String {
+        match normalize_account(account_pubkey) {
+            Some(pk) => format!("{LEGACY_BACKFILL_CURSOR_INDEX}/{pk}"),
+            None => LEGACY_BACKFILL_CURSOR_INDEX.to_string(),
+        }
+    }
+
+    pub fn identity_epoch_key(account_pubkey: Option<&str>) -> String {
+        scoped_key(LEGACY_IDENTITY_EPOCH, account_pubkey)
+    }
+
+    pub fn pending_next_trades_key(account_pubkey: Option<&str>) -> String {
+        scoped_key(LEGACY_PENDING_NEXT_TRADES, account_pubkey)
+    }
+
+    pub fn index_floor_index_key(account_pubkey: Option<&str>) -> String {
+        match normalize_account(account_pubkey) {
+            Some(pk) => format!("{LEGACY_INDEX_FLOOR_INDEX}/{pk}"),
+            None => LEGACY_INDEX_FLOOR_INDEX.to_string(),
+        }
+    }
+
+    pub fn index_floor_key(account_pubkey: Option<&str>, identity_pubkey_hex: &str) -> String {
+        let id = identity_pubkey_hex.trim().to_ascii_lowercase();
+        match normalize_account(account_pubkey) {
+            Some(pk) => format!("mostro_index_floor_{pk}_{id}"),
+            None => format!("mostro_index_floor_{id}"),
+        }
     }
 
     /// Delete every persisted JSON-indexed child key stored under `index_key`,
@@ -1453,6 +1492,7 @@ pub mod mostro_storage_keys {
             delete_indexed_keys(&format!("{LEGACY_CHAT_INDEX}/{pk}"));
             delete_indexed_keys(&format!("{LEGACY_CHAT_READ_STATE_INDEX}/{pk}"));
             delete_indexed_keys(&format!("mostro_solver_cache_index_v1_{pk}"));
+            delete_indexed_keys(&format!("{LEGACY_BACKFILL_CURSOR_INDEX}/{pk}"));
 
             for scoped in [
                 format!("mostro_trades_v2_{pk}"),
@@ -1466,6 +1506,8 @@ pub mod mostro_storage_keys {
                 format!("{LEGACY_RESTORE_STATE}_{pk}"),
                 format!("{LEGACY_P2P_TERMS_VERSION}_{pk}"),
                 format!("{LEGACY_PUSH_REGISTERED_KEYS}_{pk}"),
+                format!("{LEGACY_HAS_BLOCKERS}_{pk}"),
+                format!("{LEGACY_PENDING_NEXT_TRADES}_{pk}"),
             ] {
                 let _ = storage::delete(&scoped);
             }
@@ -1473,6 +1515,7 @@ pub mod mostro_storage_keys {
 
         delete_indexed_keys(LEGACY_CHAT_INDEX);
         delete_indexed_keys(LEGACY_CHAT_READ_STATE_INDEX);
+        delete_indexed_keys(LEGACY_BACKFILL_CURSOR_INDEX);
 
         for legacy in [
             LEGACY_NODE_CONFIG,
@@ -1485,6 +1528,8 @@ pub mod mostro_storage_keys {
             LEGACY_PUSH_TOKEN,
             LEGACY_PUSH_REGISTERED_KEYS,
             LEGACY_KNOWN_DAEMONS,
+            LEGACY_HAS_BLOCKERS,
+            LEGACY_PENDING_NEXT_TRADES,
         ] {
             let _ = storage::delete(legacy);
         }
@@ -2114,9 +2159,9 @@ pub fn activate_mostro() {
 
 use nostrblue_protocol::marmot_media::MarmotMediaAttachment;
 use nostrblue_protocol::marmot_types::{
-    DecryptedMarmotMessage, MarmotDiagnosticsSnapshot,
+    DecryptedMarmotMessage, MarmotDiagnosticsSnapshot, MarmotGroupAlert,
     MarmotGroupSummary as ProtocolMarmotGroupSummary, MarmotPairingStatus,
-    MarmotPendingWelcomeInfo,
+    MarmotPendingWelcomeInfo, MarmotReinitReadiness,
 };
 use nostrblue_protocol::messaging_types::{
     ChatFeedType, ChatNotificationMode, UnifiedChatAvatar, UnifiedChatBucket, UnifiedChatId,
@@ -2243,8 +2288,57 @@ pub static ACTIVE_MLS_GROUP: GlobalSignal<Option<String>> = Signal::global(|| No
 /// `kind 445` subscriptions stay mounted even if Marmot is toggled off in `/dms`.
 pub static ACTIVE_MARMOT_WORKSPACE: GlobalSignal<bool> = Signal::global(|| false);
 
+/// Delivery state for an optimistic or queued outbound Marmot MLS message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MarmotPendingSendState {
+    /// Accepted into MDK's durable outbound intent queue (`SendResult::Queued`),
+    /// waiting for group convergence to publish cleanly.
+    AcceptedPending,
+    /// Relay delivery outcome was ambiguous (`CompletionUnknown`); user may
+    /// retry or wait for relay reconciliation.
+    CompletionUnknown,
+    /// Deterministic local or relay rejection; user may retry or discard.
+    Failed,
+}
+
+/// Per-group pending or uncertain outbound MLS send tracked for UI feedback.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarmotPendingSend {
+    pub id: String,
+    pub mls_group_id_hex: String,
+    pub kind: u16,
+    pub preview: String,
+    pub state: MarmotPendingSendState,
+    pub error: Option<String>,
+    pub queued_intent_id_hex: Option<String>,
+    pub created_at: u64,
+}
+
 /// Live status of any in-flight `marmot-pairing` SAS device-linking session.
 pub static MARMOT_PAIRING_STATUS: GlobalSignal<Option<MarmotPairingStatus>> = Signal::global(|| None);
+
+/// O(1) per-group reactive store of actionable MLS alerts (`quarantined`,
+/// `unrecoverable`, `pending_commit_recovered`, `queued_intent_refused`, etc.).
+pub static MARMOT_GROUP_ALERTS: GlobalEntityStore<String, Vec<MarmotGroupAlert>> =
+    Global::new(|| EntityMap::new(256));
+
+/// O(1) per-group reactive store of queued (`AcceptedPending`) or ambiguous
+/// (`CompletionUnknown`) outbound MLS sends.
+pub static MARMOT_PENDING_SENDS: GlobalEntityStore<String, Vec<MarmotPendingSend>> =
+    Global::new(|| EntityMap::new(256));
+
+/// Structured availability verdict for a peer's published Marmot KeyPackages.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PeerKpAvailability {
+    #[default]
+    Ready,
+    NotFound,
+    ObsoleteOnly,
+    Incompatible,
+    LookupIncomplete,
+}
 
 /// Summary of a peer's published Marmot KeyPackages (`kind 30443` / fallback `443`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -2253,6 +2347,9 @@ pub struct MarmotPeerKpStatus {
     pub valid_count: usize,
     pub has_post_quantum: bool,
     pub has_classical: bool,
+    pub device_count: usize,
+    pub all_devices_pq: bool,
+    pub availability: PeerKpAvailability,
 }
 
 /// Decrypted `0x8002` Marmot group avatar payload returned by `MarmotUiPort`.
@@ -2325,6 +2422,30 @@ pub trait MarmotUiPort: Send + Sync {
         &self,
         group_id: String,
     ) -> LocalBoxFuture<'static, Result<ProtocolMarmotGroupSummary, String>>;
+    fn get_reinit_readiness(
+        &self,
+        group_id: String,
+    ) -> LocalBoxFuture<'static, Result<MarmotReinitReadiness, String>>;
+    fn request_reinit_key_packages(
+        &self,
+        group_id: String,
+    ) -> LocalBoxFuture<'static, Result<(), String>>;
+    fn upgrade_group_to_post_quantum(
+        &self,
+        group_id: String,
+    ) -> LocalBoxFuture<'static, Result<String, String>>;
+    fn sync_own_devices_into_chat(
+        &self,
+        group_id: String,
+    ) -> LocalBoxFuture<'static, Result<ProtocolMarmotGroupSummary, String>>;
+    fn retry_group_hydration(&self, group_id: String) -> LocalBoxFuture<'static, Result<(), String>>;
+    fn dismiss_group_alert(&self, group_id: &str, index: usize);
+    fn retry_pending_send(
+        &self,
+        group_id: String,
+        send_id: String,
+    ) -> LocalBoxFuture<'static, Result<(), String>>;
+    fn discard_pending_send(&self, group_id: &str, send_id: &str);
     fn leave_group(&self, group_id: String) -> LocalBoxFuture<'static, Result<(), String>>;
     fn disband_group(&self, group_id: String) -> LocalBoxFuture<'static, Result<(), String>>;
     fn delete_solo_group(&self, group_id: String) -> LocalBoxFuture<'static, Result<(), String>>;

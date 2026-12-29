@@ -132,6 +132,7 @@ pub fn PayerVerificationPanel(props: PayerVerificationPanelProps) -> Element {
     let mut raw_verify = use_signal(String::new);
     let mut declaring = use_signal(|| false);
     let mut err_msg = use_signal(|| Option::<String>::None);
+    let declare_guard = crate::hooks::use_stale_guard();
     // Reset local PII fields cleanly via use_effect whenever navigating to a different trade.
     {
         let oid = t.order_id.clone();
@@ -141,6 +142,7 @@ pub fn PayerVerificationPanel(props: PayerVerificationPanelProps) -> Element {
         use_effect(use_reactive!(|(oid, default_method, auto_open)| {
             if *last_order_id.peek() != oid {
                 last_order_id.set(oid);
+                declare_guard.bump();
                 expanded.set(auto_open);
                 country.set(String::new());
                 method.set(default_method);
@@ -479,11 +481,15 @@ pub fn PayerVerificationPanel(props: PayerVerificationPanelProps) -> Element {
                                         move |_| {
                                             let Ok(canon) = canon_res.clone() else { return };
                                             let oid = oid.clone();
+                                            let stamp = declare_guard.bump();
                                             declaring.set(true);
                                             err_msg.set(None);
                                             spawn(async move {
                                                 match crate::stores::mostro::trade_actions::declare_payer_for_trade(&oid, &canon).await {
                                                     Ok(_) => {
+                                                        if declare_guard.is_stale(stamp) {
+                                                            return;
+                                                        }
                                                         toast.info(
                                                             "Payer commitment confirmed".to_string(),
                                                             ToastOptions::new()
@@ -491,9 +497,15 @@ pub fn PayerVerificationPanel(props: PayerVerificationPanelProps) -> Element {
                                                                 .duration(Duration::from_secs(4)),
                                                         );
                                                     }
-                                                    Err(e) => err_msg.set(Some(e)),
+                                                    Err(e) => {
+                                                        if !declare_guard.is_stale(stamp) {
+                                                            err_msg.set(Some(e));
+                                                        }
+                                                    }
                                                 }
-                                                declaring.set(false);
+                                                if !declare_guard.is_stale(stamp) {
+                                                    declaring.set(false);
+                                                }
                                             });
                                         }
                                     },

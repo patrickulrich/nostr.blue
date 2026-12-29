@@ -25,7 +25,7 @@ pub fn MostroOrderDetail(naddr: String) -> Element {
             n19.coordinate.public_key,
             &n19.coordinate.identifier,
         )
-        .limit(0)
+        .since(crate::stores::mostro::client::live_since_timestamp())
     });
     let live_relays: Vec<String> = {
         let mut urls = crate::stores::relay::specialty::resolve_p2p_relay_urls();

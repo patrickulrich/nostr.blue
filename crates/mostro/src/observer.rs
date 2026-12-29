@@ -308,6 +308,17 @@ pub async fn decode_observer_chat_event_at(
         if inner.kind != Kind::TextNote {
             return Err("inner event is not kind 1 TextNote".to_string());
         }
+        if inner.created_at.as_secs() > now_secs.saturating_add(CHAT_MAX_CLOCK_SKEW_SECS) {
+            return Err("inner event dated too far in the future".to_string());
+        }
+        if inner
+            .created_at
+            .as_secs()
+            .abs_diff(event.created_at.as_secs())
+            > CHAT_MAX_CLOCK_SKEW_SECS
+        {
+            return Err("inner/outer event clock skew exceeds limit".to_string());
+        }
         if !allowed_signers.contains(&inner.pubkey) {
             return Err("inner event signer is not an authorized trade party".to_string());
         }
@@ -503,5 +514,43 @@ mod tests {
         );
         // Manual paste rejects two distinct 64-hex keys.
         assert!(parse_observer_key(&format!("{txid} {other}")).is_err());
+    }
+
+    #[tokio::test]
+    async fn observer_rejects_excessive_inner_outer_clock_skew() {
+        let buyer = Keys::generate();
+        let seller = Keys::generate();
+        let shared = SharedKey::derive(buyer.secret_key(), &seller.public_key()).unwrap();
+        let (conv, sign) = shared.chat_keys().unwrap();
+        let imported = parse_observer_key(&conv.secret_key().to_secret_hex()).unwrap();
+        let allowed = [buyer.public_key(), seller.public_key()];
+
+        // Craft a kind-14 outer event whose inner kind-1 rumor timestamp is 1 hour off
+        // from the outer event's timestamp (> CHAT_MAX_CLOCK_SKEW_SECS = 900s, `M11`).
+        let now = Timestamp::now().as_secs();
+        let skewed_inner = EventBuilder::new(Kind::TextNote, "backdated message")
+            .custom_created_at(Timestamp::from(now.saturating_sub(3600)))
+            .finalize(&buyer)
+            .unwrap();
+        let ct = nostr::nips::nip44::encrypt(
+            conv.secret_key(),
+            &conv.public_key(),
+            skewed_inner.as_json(),
+            nostr::nips::nip44::Version::V2,
+        )
+        .unwrap();
+        let outer = EventBuilder::new(Kind::PrivateDirectMessage, ct)
+            .custom_created_at(Timestamp::from(now))
+            .tag(Tag::public_key(conv.public_key()))
+            .finalize(&sign)
+            .unwrap();
+
+        let err = decode_observer_chat_event(&imported, &allowed, &outer)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("clock skew"),
+            "expected clock skew rejection, got: {err}"
+        );
     }
 }

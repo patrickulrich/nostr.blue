@@ -15,16 +15,13 @@ use super::message_index::{EditEntry, ReactionEntry, format_event_inspector_json
 
 #[component]
 pub fn EventInspectorModal(
-    open: Signal<bool>,
-    message: Option<DecryptedMarmotMessage>,
+    message: DecryptedMarmotMessage,
     is_deleted: bool,
     on_close: EventHandler<()>,
 ) -> Element {
+    let open = use_signal(|| true);
     let mut copied = use_signal(|| false);
-    let json = message
-        .as_ref()
-        .map(|m| format_event_inspector_json(m, is_deleted))
-        .unwrap_or_default();
+    let json = format_event_inspector_json(&message, is_deleted);
     let json_copy = json.clone();
 
     rsx! {
@@ -36,11 +33,7 @@ pub fn EventInspectorModal(
             div { class: "p-4 space-y-3",
                 div { class: "flex items-center justify-between gap-2",
                     span { class: "text-xs text-muted-foreground",
-                        if let Some(ref m) = message {
-                            "Kind {m.kind} · Epoch {m.epoch}"
-                        } else {
-                            "Decrypted inner MLS rumor"
-                        }
+                        "Kind {message.kind} · Epoch {message.epoch}"
                     }
                     button {
                         r#type: "button",
@@ -74,12 +67,12 @@ pub fn EventInspectorModal(
 
 #[component]
 pub fn EditHistoryModal(
-    open: Signal<bool>,
     original_content: String,
     original_ts: u64,
     edits: Vec<EditEntry>,
     on_close: EventHandler<()>,
 ) -> Element {
+    let open = use_signal(|| true);
     rsx! {
         Modal {
             open,
@@ -116,10 +109,10 @@ pub fn EditHistoryModal(
 
 #[component]
 pub fn ReactionDetailsModal(
-    open: Signal<bool>,
     reactions: Vec<ReactionEntry>,
     on_close: EventHandler<()>,
 ) -> Element {
+    let open = use_signal(|| true);
     rsx! {
         Modal {
             open,

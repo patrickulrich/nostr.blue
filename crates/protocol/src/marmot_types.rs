@@ -88,6 +88,13 @@ pub enum StoragePartitionOp {
     DeleteGroup {
         group_id_hex: String,
     },
+    PutGroupAnchors {
+        group_id_hex: String,
+        bytes_b64: String,
+    },
+    DeleteGroupAnchors {
+        group_id_hex: String,
+    },
 }
 
 /// Hydrated encrypted partitions supplied to `MarmotWorkerRequest::Init`.
@@ -98,10 +105,16 @@ pub struct LoadedMarmotPartitions {
     /// Pairs of `(group_id_hex, bytes_b64)`.
     #[serde(default)]
     pub groups: Vec<(String, String)>,
+    /// Rarely-mutated per-group anchor partitions `(group_id_hex, bytes_b64)`
+    /// holding retained MLS snapshots and checkpoints independently of hot
+    /// group traffic.
+    #[serde(default)]
+    pub group_anchors: Vec<(String, String)>,
 }
 
 /// Public summary of a joined or created Marmot MLS group.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Secret avatar encryption keys/nonces are redacted in `Debug`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MarmotGroupSummary {
     pub mls_group_id_hex: String,
     pub nostr_group_id_hex: String,
@@ -165,6 +178,36 @@ pub struct MarmotGroupSummary {
     pub member_device_counts: Vec<(String, u32)>,
 }
 
+impl std::fmt::Debug for MarmotGroupSummary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MarmotGroupSummary")
+            .field("mls_group_id_hex", &self.mls_group_id_hex)
+            .field("nostr_group_id_hex", &self.nostr_group_id_hex)
+            .field("past_nostr_group_ids", &self.past_nostr_group_ids)
+            .field("name_len", &self.name.len())
+            .field("description_len", &self.description.len())
+            .field("epoch", &self.epoch)
+            .field("members_len", &self.members.len())
+            .field("lifecycle", &self.lifecycle)
+            .field("ciphersuite", &self.ciphersuite)
+            .field("is_post_quantum", &self.is_post_quantum)
+            .field("encrypted_avatar_hash_hex", &self.encrypted_avatar_hash_hex)
+            .field(
+                "encrypted_avatar_key_hex",
+                &self.encrypted_avatar_key_hex.as_ref().map(|_| "[redacted]"),
+            )
+            .field(
+                "encrypted_avatar_nonce_hex",
+                &self.encrypted_avatar_nonce_hex.as_ref().map(|_| "[redacted]"),
+            )
+            .field("is_removed", &self.is_removed)
+            .field("is_unrecoverable", &self.is_unrecoverable)
+            .field("quarantined_reason", &self.quarantined_reason)
+            .field("has_pending_commit", &self.has_pending_commit)
+            .finish()
+    }
+}
+
 /// Outbound Welcome delivery produced by MDK group creation or member addition.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "delivery", rename_all = "snake_case")]
@@ -175,6 +218,10 @@ pub enum MarmotOutboundWelcome {
         recipient_pubkey_hex: String,
         gift_wrap_event: Event,
         local_id_hex: String,
+        /// Optional MDK binary `PqWelcomeRewrapMaterial` (base64) so relays
+        /// demanding NIP-13 PoW can re-wrap off-UI-thread without re-sealing.
+        #[serde(default)]
+        rewrap_material_b64: Option<String>,
     },
     /// Classical `kind 444` Welcome rumor to be NIP-59 gift-wrapped by `BlueSigner`
     /// and published to `recipient_pubkey_hex`'s inbox relays.
@@ -217,6 +264,71 @@ pub struct AddMemberBundle {
     pub welcomes: Vec<MarmotOutboundWelcome>,
     pub invited_pubkey_hex: String,
     pub new_epoch: u64,
+    /// Present when Policy A selected out-of-band `0xF2E1` ratchet-tree
+    /// delivery: upload `ciphertext_b64` to Blossom before publishing the
+    /// Commit and sealing final Welcomes.
+    #[serde(default)]
+    pub external_ratchet_tree: Option<MarmotPreparedRatchetTreeBlob>,
+}
+
+/// Encrypted padded out-of-band `0xF2E1` ratchet-tree blob prepared by MDK for
+/// Blossom upload (Policy A).
+#[derive(Clone, Serialize, Deserialize)]
+pub struct MarmotPreparedRatchetTreeBlob {
+    pub group_id_hex: String,
+    pub blob_sha256_hex: String,
+    pub ciphertext_b64: String,
+    pub upload_secret_key_hex: String,
+    pub blob_size: u32,
+    pub endpoints: Vec<String>,
+    #[serde(default)]
+    pub pending_ref: Option<u64>,
+}
+
+impl std::fmt::Debug for MarmotPreparedRatchetTreeBlob {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MarmotPreparedRatchetTreeBlob")
+            .field("group_id_hex", &self.group_id_hex)
+            .field("blob_sha256_hex", &self.blob_sha256_hex)
+            .field("blob_size", &self.blob_size)
+            .field("endpoints", &self.endpoints)
+            .field("pending_ref", &self.pending_ref)
+            .field("upload_secret_key_hex", &"[redacted]")
+            .finish()
+    }
+}
+
+/// Health summary of this device's durably owned `kind 30443` KeyPackages
+/// derived from MDK `durably_owned_key_packages_with_validity` + `MaintenanceStorage`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarmotOwnedKeyPackageHealth {
+    #[serde(default)]
+    pub owned_packages: Vec<StagedKeyPackageData>,
+    #[serde(default)]
+    pub primary_kp_ref_hex: Option<String>,
+    #[serde(default)]
+    pub primary_published_event_id_hex: Option<String>,
+    #[serde(default)]
+    pub secondary_kp_ref_hex: Option<String>,
+    #[serde(default)]
+    pub needs_rotation: bool,
+    #[serde(default)]
+    pub soonest_expiry_secs: Option<u64>,
+    #[serde(default)]
+    pub last_published_at: Option<u64>,
+}
+
+/// Verified TLS-level inspection summary for one peer's published KeyPackages
+/// after NIP-09 `kind 5` deletion filtering and MLS `Lifetime` validation.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarmotInspectedPeerKpSummary {
+    pub valid_count: usize,
+    pub legacy_or_obsolete_count: usize,
+    pub incompatible_count: usize,
+    pub has_post_quantum: bool,
+    pub has_classical: bool,
+    pub device_count: usize,
+    pub all_devices_pq: bool,
 }
 
 /// Metadata for a pending unjoined Welcome held by MDK `WelcomeStorage`.
@@ -239,7 +351,8 @@ pub struct MarmotPendingWelcomeInfo {
 }
 
 /// Decrypted application or synthesized system event inside a Marmot MLS group.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Secret source-epoch `media_secret_hex` is redacted in `Debug`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DecryptedMarmotMessage {
     /// Canonical inner rumor ID (or deterministic kind-1210 system event ID).
     pub event_id: String,
@@ -276,6 +389,25 @@ pub struct DecryptedMarmotMessage {
     pub media_secret_hex: Option<String>,
 }
 
+impl std::fmt::Debug for DecryptedMarmotMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DecryptedMarmotMessage")
+            .field("event_id", &self.event_id)
+            .field("outer_event_id", &self.outer_event_id)
+            .field("mls_group_id_hex", &self.mls_group_id_hex)
+            .field("sender_pubkey_hex", &self.sender_pubkey_hex)
+            .field("kind", &self.kind)
+            .field("created_at", &self.created_at)
+            .field("epoch", &self.epoch)
+            .field("invalidated", &self.invalidated)
+            .field(
+                "media_secret_hex",
+                &self.media_secret_hex.as_ref().map(|_| "[redacted]"),
+            )
+            .finish()
+    }
+}
+
 fn default_inner_kind() -> u16 {
     KIND_INNER_CHAT_RUMOR
 }
@@ -297,7 +429,23 @@ pub enum MarmotProcessedEvent {
         mls_group_id_hex: String,
         nostr_group_id_hex: String,
     },
+    /// Event was temporarily refused due to a local resource limit or arrived
+    /// for a group whose Welcome has not yet been processed; must remain
+    /// eligible for exact-ID redelivery.
+    Retryable {
+        reason: String,
+    },
     Ignored,
+}
+
+/// Pre-decrypted NIP-59 rejoin Welcome envelope supplied by the main-thread
+/// `BlueSigner` when confirming a persisted rejoin offer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarmotRejoinUnwrapped {
+    pub gift_wrap_json: String,
+    pub seal_json: String,
+    pub rumor_json: String,
+    pub local_state_token_b64: String,
 }
 
 /// Auto-publish commit work drained from MDK after ingest/convergence.
@@ -335,6 +483,57 @@ pub struct MarmotSystemRowInvalidation {
     pub restored: bool,
 }
 
+/// Structured group-level alert emitted from MDK `GroupEvent` variants so the
+/// UI can surface actionable recovery/security notices.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarmotGroupAlert {
+    pub mls_group_id_hex: String,
+    /// Stable alert category: `unrecoverable`, `hydration_quarantined`,
+    /// `hydration_recovered`, `pending_commit_recovered`,
+    /// `queued_intent_refused`, `change_not_delivered`, `resource_refused`.
+    pub kind: String,
+    pub detail: String,
+    #[serde(default)]
+    pub reference_id_hex: Option<String>,
+    #[serde(default)]
+    pub created_at: u64,
+}
+
+/// Condemned outbound `0xF2E1` ratchet-tree blob whose remote Blossom copies
+/// should be deleted using its per-blob ephemeral `upload_secret_key_hex`.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct MarmotCondemnedRatchetTreeBlob {
+    pub blob_sha256_hex: String,
+    pub upload_secret_key_hex: String,
+    pub locator_urls: Vec<String>,
+}
+
+impl std::fmt::Debug for MarmotCondemnedRatchetTreeBlob {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MarmotCondemnedRatchetTreeBlob")
+            .field("blob_sha256_hex", &self.blob_sha256_hex)
+            .field("locator_urls", &self.locator_urls)
+            .field("upload_secret_key_hex", &"[redacted]")
+            .finish()
+    }
+}
+
+/// Work plan produced by MDK-aligned periodic maintenance (`RunMaintenancePass`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct MarmotMaintenancePlan {
+    /// Active groups whose post-join / 24–36d periodic PCS rotation is due now
+    /// (after honoring quiet window, post-EOSE grace, and group-size jitter).
+    #[serde(default)]
+    pub due_self_update_groups: Vec<String>,
+    /// Condemned outbound ratchet-tree blobs awaiting remote BUD-02 DELETE.
+    #[serde(default)]
+    pub condemned_ratchet_tree_blobs: Vec<MarmotCondemnedRatchetTreeBlob>,
+    #[serde(default)]
+    pub partition_ops: Vec<StoragePartitionOp>,
+    #[serde(default)]
+    pub effects: MarmotDrainedEffects,
+}
+
 /// Side effects drained atomically from MDK after any engine transition.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct MarmotDrainedEffects {
@@ -357,6 +556,26 @@ pub struct MarmotDrainedEffects {
     pub terminated_group_ids: Vec<(String, bool)>,
     #[serde(default)]
     pub restored_group_ids: Vec<String>,
+    /// Groups requiring immediate relay history resync (e.g. `PendingCommitRecovered`,
+    /// `GroupHydrationRecovered`, `TransportObjectResourceRefused`).
+    #[serde(default)]
+    pub needs_resync_group_ids: Vec<String>,
+    #[serde(default)]
+    pub unrecoverable_group_ids: Vec<String>,
+    /// `(mls_group_id_hex, reason)` for hydration-quarantined groups.
+    #[serde(default)]
+    pub quarantined_groups: Vec<(String, String)>,
+    #[serde(default)]
+    pub group_alerts: Vec<MarmotGroupAlert>,
+    /// Pre-encrypted protocol application messages (`kind 460` private KP hand-off,
+    /// `kind 461` sibling Welcome, `kind 463` ReInit KP offer) to publish onto
+    /// `group_relays` immediately.
+    #[serde(default)]
+    pub auto_app_messages: Vec<(Event, Vec<String>)>,
+    /// Settled `Reinitialized` predecessor group IDs whose Phase 2 (`G_new`
+    /// Epoch-1 creation & Welcome fanout) this device owes as `primary_creator`.
+    #[serde(default)]
+    pub owed_reinit_phase2_group_ids: Vec<String>,
 }
 
 /// Serializable representation of a staged kind-30443 KeyPackage event builder.
@@ -389,7 +608,8 @@ impl StagedKeyPackageData {
 }
 
 /// Epoch pin (`EpochPin`) returned by MDK so media uploads bind to an exact branch/epoch.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Secret `media_secret_hex` is redacted in `Debug`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MarmotEpochPin {
     pub epoch: u64,
     pub identity_hex: String,
@@ -398,8 +618,21 @@ pub struct MarmotEpochPin {
     pub encrypted_media_v2: bool,
 }
 
+impl std::fmt::Debug for MarmotEpochPin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MarmotEpochPin")
+            .field("epoch", &self.epoch)
+            .field("identity_hex", &self.identity_hex)
+            .field("member_count", &self.member_pubkeys.len())
+            .field("media_secret_hex", &"[redacted]")
+            .field("encrypted_media_v2", &self.encrypted_media_v2)
+            .finish()
+    }
+}
+
 /// Prepared encrypted `0x8002` group avatar upload ready for Blossom PUT.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// Secret encryption key, nonce, and ephemeral upload secret key are redacted in `Debug`.
+#[derive(Clone, Serialize, Deserialize)]
 pub struct MarmotPreparedGroupAvatar {
     pub ciphertext_b64: String,
     pub image_hash_hex: String,
@@ -407,6 +640,18 @@ pub struct MarmotPreparedGroupAvatar {
     pub image_nonce_hex: String,
     pub image_upload_key_hex: String,
     pub media_type: String,
+}
+
+impl std::fmt::Debug for MarmotPreparedGroupAvatar {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MarmotPreparedGroupAvatar")
+            .field("image_hash_hex", &self.image_hash_hex)
+            .field("media_type", &self.media_type)
+            .field("image_key_hex", &"[redacted]")
+            .field("image_nonce_hex", &"[redacted]")
+            .field("image_upload_key_hex", &"[redacted]")
+            .finish()
+    }
 }
 
 /// Developer MLS diagnostics snapshot for `/marmot/:group_id/info`.
@@ -477,6 +722,59 @@ pub struct MarmotPairingStatus {
     pub peer_key_package_ref_hex: Option<String>,
     pub peer_slot_hex: Option<String>,
     pub device_group_id_hex: Option<String>,
+    #[serde(default)]
+    pub competing_requests: bool,
+    #[serde(default)]
+    pub ready_to_link_group: bool,
+}
+
+/// Output of founding or linking a new device into the account's `0x800e`
+/// device group after SAS verification completes.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MarmotDeviceLinkResult {
+    pub is_founding: bool,
+    pub device_group_id_hex: String,
+    #[serde(default)]
+    pub commit_event_445: Option<Event>,
+    #[serde(default)]
+    pub pending_ref: Option<u64>,
+    #[serde(default)]
+    pub welcomes: Vec<MarmotOutboundWelcome>,
+    #[serde(default)]
+    pub group_relays: Vec<String>,
+    #[serde(default)]
+    pub groups: Vec<MarmotGroupSummary>,
+    #[serde(default)]
+    pub partition_ops: Vec<StoragePartitionOp>,
+    #[serde(default)]
+    pub effects: MarmotDrainedEffects,
+}
+
+/// Aggregate privacy-safe post-quantum `ReInit` (`0x8010`) readiness summary.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarmotReinitReadiness {
+    pub target_ciphersuite: u16,
+    pub total_leaves: usize,
+    pub capability_ready_leaves: usize,
+    pub offer_required_leaves: usize,
+    pub offer_ready_leaves: usize,
+    pub all_capabilities_ready: bool,
+    pub all_offers_ready: bool,
+}
+
+/// Output of `primary_creator`'s Phase-2 `ReInit` successor creation (`G_new`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MarmotReinitPhase2Result {
+    pub old_group_id_hex: String,
+    pub new_group: MarmotGroupSummary,
+    #[serde(default)]
+    pub welcomes: Vec<MarmotOutboundWelcome>,
+    #[serde(default)]
+    pub groups: Vec<MarmotGroupSummary>,
+    #[serde(default)]
+    pub partition_ops: Vec<StoragePartitionOp>,
+    #[serde(default)]
+    pub effects: MarmotDrainedEffects,
 }
 
 /// Validate a Nostr relay URL for `marmot.transport.nostr.routing.v1` (`0x8004`).
@@ -772,10 +1070,46 @@ pub enum MarmotWorkerRequest {
         now_secs: u64,
     },
     Reset,
-    /// Generate fresh `kind 30443` KeyPackages for all operated ciphersuites (`[0x0020, 0x0001]`)
-    /// or one specific ciphersuite (`Some(0x0020)` / `Some(0x0001)`).
+    /// Generate fresh `kind 30443` KeyPackages for all operated ciphersuites (`[0x0001, 0x0020]`)
+    /// or one specific ciphersuite (`Some(0x0001)` / `Some(0x0020)`).
     GenerateKeyPackages {
         ciphersuite: Option<u16>,
+        now_secs: u64,
+    },
+    /// Inspect durably owned KeyPackage validity & `KeyPackageLifecycleState`
+    /// to decide whether startup/post-Welcome can reuse/republish existing KPs
+    /// or needs a fresh rotation.
+    CheckOwnKeyPackageHealth {
+        now_secs: u64,
+    },
+    /// Record relay-confirmed publication of one ciphersuite's `kind 30443`
+    /// KeyPackage in `MaintenanceStorage` (`KeyPackageLifecycleState`).
+    RecordKeyPackagePublished {
+        ciphersuite: u16,
+        event_id_hex: String,
+        kp_ref_hex: String,
+        published_at: u64,
+    },
+    /// Delete an unexposed private KeyPackage bundle after definite relay rejection.
+    DeleteKeyPackage {
+        kp_ref_hex: String,
+    },
+    /// Parse & validate a peer's fetched KeyPackage events (with NIP-09 `kind 5`
+    /// deletion filtering + TLS `Lifetime` validation) inside MDK.
+    InspectPeerKeyPackages {
+        candidates: Vec<Event>,
+        #[serde(default)]
+        deletion_events: Vec<Event>,
+        now_secs: u64,
+    },
+    /// Re-wrap an outbound PQ (`442`) or classical (`444`) Welcome with NIP-13
+    /// PoW inside the worker / blocking thread using MDK's `rewrap_welcome_with_pow`
+    /// without re-prompting `BlueSigner`.
+    RewrapWelcomeWithPow {
+        recipient_pubkey_hex: String,
+        base_gift_wrap_json: String,
+        rewrap_material_b64: String,
+        pow_difficulty: u8,
         now_secs: u64,
     },
     /// Create a new Marmot MLS group (optionally inviting founding peers from `candidates`).
@@ -787,6 +1121,8 @@ pub enum MarmotWorkerRequest {
         #[serde(default)]
         founding_member_kps: Vec<Event>,
         #[serde(default)]
+        deletion_events: Vec<Event>,
+        #[serde(default)]
         ciphersuite: Option<u16>,
         #[serde(default)]
         retention_secs: Option<u64>,
@@ -794,12 +1130,56 @@ pub enum MarmotWorkerRequest {
         blossom_endpoints: Vec<String>,
         now_secs: u64,
     },
+    /// Phase 1 of Policy A `0xF2E1` founding group create: prepare encrypted
+    /// ratchet-tree blob for Blossom upload before committing the group.
+    PrepareCreateGroupExternalTree {
+        name: String,
+        description: String,
+        relays: Vec<String>,
+        extra_admins: Vec<String>,
+        #[serde(default)]
+        founding_member_kps: Vec<Event>,
+        #[serde(default)]
+        deletion_events: Vec<Event>,
+        #[serde(default)]
+        ciphersuite: Option<u16>,
+        #[serde(default)]
+        retention_secs: Option<u64>,
+        #[serde(default)]
+        blossom_endpoints: Vec<String>,
+        now_secs: u64,
+    },
+    /// Phase 2 of Policy A `0xF2E1` founding group create: attach uploaded
+    /// Blossom locators and commit the founding group + external-tree Welcomes.
+    CommitCreateGroupExternalTree {
+        blob_sha256_hex: String,
+        uploaded_locators: Vec<String>,
+        now_secs: u64,
+    },
+    /// Abort a prepared `0xF2E1` founding create if Blossom upload failed.
+    AbortCreateGroupExternalTree {
+        blob_sha256_hex: String,
+        reason: String,
+    },
     /// Stage adding peer device KeyPackage events (`kind 30443` / `443`) to an existing group.
     StageAddMember {
         mls_group_id_hex: String,
         candidates: Vec<Event>,
         #[serde(default)]
+        deletion_events: Vec<Event>,
+        #[serde(default)]
         initial_admins: Vec<String>,
+        #[serde(default)]
+        use_external_ratchet_tree: bool,
+        now_secs: u64,
+    },
+    /// Attach uploaded Blossom locators to a staged `ExternalReference` invite
+    /// commit and return final Welcomes carrying the `0xF2E1` `ratchet_tree` tag.
+    AttachRatchetTreeLocatorsAndFinalizeInvite {
+        mls_group_id_hex: String,
+        blob_sha256_hex: String,
+        uploaded_locators: Vec<String>,
+        pending_ref: u64,
         now_secs: u64,
     },
     /// Confirm that a staged commit (`pending_ref`) was accepted by relays.
@@ -898,12 +1278,25 @@ pub enum MarmotWorkerRequest {
         now_secs: u64,
     },
     /// Join a pending Welcome stored by `IngestInboxGiftWrap` (optionally supplying
-    /// externally downloaded ratchet-tree blob bytes for `0xF2E1`).
+    /// externally downloaded ratchet-tree blob bytes for `0xF2E1` or pre-decrypted
+    /// rejoin gift-wrap material for persisted rejoin offers).
     AcceptPendingWelcome {
         welcome_id_hex: String,
         #[serde(default)]
         ratchet_tree_blob_b64: Option<String>,
+        #[serde(default)]
+        rejoin_unwrapped: Option<MarmotRejoinUnwrapped>,
     },
+    /// Fetch the stored sealed rejoin Welcome gift wrap + branch-binding token
+    /// so the main thread can unseal it once with `BlueSigner` before calling
+    /// `AcceptPendingWelcome`.
+    LoadStoredRejoinWelcome {
+        welcome_id_hex: String,
+    },
+    /// List deterministic `d`-tag slot IDs for all durably owned `kind 30443`
+    /// KeyPackages on this device (used for NIP-09 `kind 5` slot cleanup on
+    /// account wipe).
+    ListOwnedKeyPackageSlots,
     /// Process one incoming `kind 445` group event through MDK `Engine::ingest`.
     ProcessGroupEvent {
         event: Event,
@@ -916,6 +1309,31 @@ pub enum MarmotWorkerRequest {
     /// Query the remaining convergence cutoff delay for a group.
     PrepareConvergenceDelay {
         mls_group_id_hex: String,
+    },
+    /// Attempt to recover a hydration-quarantined group via MDK `retry_hydrate_quarantined_group`.
+    RetryGroupHydration {
+        mls_group_id_hex: String,
+    },
+    /// Evaluate MDK-aligned periodic maintenance (`GroupMaintenanceState` +
+    /// quiet window + group-size-scaled jitter + 24–36d PCS rotation + condemned
+    /// `0xF2E1` ratchet-tree blob reconciliation).
+    RunMaintenancePass {
+        now_secs: u64,
+    },
+    /// Record that a periodic/post-join PCS rotation succeeded for a group.
+    MarkGroupMaintenanceRotated {
+        mls_group_id_hex: String,
+        now_secs: u64,
+    },
+    /// Mark a condemned outbound ratchet-tree blob deleted locally after BUD-02 DELETE.
+    MarkRatchetTreeBlobDeleted {
+        blob_sha256_hex: String,
+    },
+    /// Read persisted per-`(mls_group_id_hex, relay_url)` high-water sync cursors.
+    GetGroupSyncCursors,
+    /// Monotonically advance persisted `(mls_group_id_hex, relay_url)` high-water sync cursors.
+    UpdateGroupSyncCursors {
+        updates: Vec<(String, String, u64)>,
     },
     /// Encrypt a group avatar image under `0x8002` (`marmot-group-image-v1\0<mime>`).
     PrepareGroupAvatar {
@@ -952,6 +1370,8 @@ pub enum MarmotWorkerRequest {
     PairingAnswerExistingDevice {
         kp_event_id_hex: String,
         kp_ref_hex: String,
+        #[serde(default)]
+        peer_kp_event: Option<Event>,
         now_secs: u64,
     },
     /// Confirm the displayed 7-emoji SAS code on the active pairing session.
@@ -961,6 +1381,55 @@ pub enum MarmotWorkerRequest {
     },
     /// Cancel any active pairing session.
     PairingCancel,
+    /// Found a new `0x800e` device group (with `FoundingLink`) or stage
+    /// `SendIntent::LinkDevice` into an existing device group once SAS pairing
+    /// reaches `Linked`.
+    PairingLinkDeviceCommit {
+        device_group_id_hex: String,
+        peer_kp_event: Event,
+        peer_slot_hex: String,
+        relays: Vec<String>,
+        now_secs: u64,
+    },
+    /// Send an inner `kind 459` private KeyPackage request inside the trusted
+    /// device group to replenish stock from a linked sibling device.
+    DeviceGroupRequestPrivateKeyPackages {
+        device_group_id_hex: String,
+        target_slot_hex: String,
+        ciphersuite: u16,
+        want: u32,
+        now_secs: u64,
+    },
+    /// Stage `SendIntent::AddOwnAccountDevices` on an existing `0x800d` chat
+    /// group using validated single-use sibling KeyPackages received over
+    /// inner `kind 460` hand-offs.
+    DeviceGroupAddOwnDevicesToChat {
+        chat_group_id_hex: String,
+        now_secs: u64,
+    },
+    /// Inspect aggregate post-quantum `ReInit` (`0x8010`) readiness for a group.
+    GetReinitReadiness {
+        mls_group_id_hex: String,
+        target_ciphersuite: u16,
+    },
+    /// Broadcast an inner `kind 462` ReInit KeyPackage request inside `G_old`.
+    RequestReinitKeyPackages {
+        mls_group_id_hex: String,
+        target_ciphersuite: u16,
+        now_secs: u64,
+    },
+    /// Stage a Phase-1 sole-proposal `ReInit` Commit (`0x0001 -> target_ciphersuite`) on `G_old`.
+    StageReinitCommit {
+        mls_group_id_hex: String,
+        target_ciphersuite: u16,
+        now_secs: u64,
+    },
+    /// Execute Phase 2 as `primary_creator` after `G_old` settles into
+    /// `Reinitialized`, founding Epoch-1 `G_new` and producing Epoch-1 Welcomes.
+    CompleteReinitPhase2 {
+        old_group_id_hex: String,
+        now_secs: u64,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -974,6 +1443,19 @@ pub enum MarmotWorkerResponse {
     Mutation(Box<MarmotMutationResult>),
     KeyPackages {
         packages: Vec<StagedKeyPackageData>,
+        partition_ops: Vec<StoragePartitionOp>,
+    },
+    KeyPackageHealth(Box<MarmotOwnedKeyPackageHealth>),
+    InspectedPeerKeyPackages(MarmotInspectedPeerKpSummary),
+    RewrappedWelcome {
+        gift_wrap_event: Event,
+    },
+    PreparedCreateGroupExternalTree {
+        blob: Box<MarmotPreparedRatchetTreeBlob>,
+        partition_ops: Vec<StoragePartitionOp>,
+    },
+    FinalizedExternalInvite {
+        welcomes: Vec<MarmotOutboundWelcome>,
         partition_ops: Vec<StoragePartitionOp>,
     },
     GroupMutation(Box<MarmotGroupMutationResult>),
@@ -991,10 +1473,22 @@ pub enum MarmotWorkerResponse {
     StagedCommit(Box<MarmotStagedCommitResult>),
     ProcessedEvent(Box<MarmotProcessEventOutcome>),
     InboxIngest(Box<MarmotInboxIngestResult>),
+    StoredRejoinWelcome {
+        welcome_id_hex: String,
+        gift_wrap_json: String,
+        local_state_token_b64: String,
+    },
+    OwnedKeyPackageSlots {
+        slot_ids: Vec<String>,
+    },
     Convergence(Box<MarmotConvergenceResult>),
     ConvergenceDelay {
         delay_ms: Option<u64>,
         partition_ops: Vec<StoragePartitionOp>,
+    },
+    MaintenancePlan(Box<MarmotMaintenancePlan>),
+    GroupSyncCursors {
+        cursors: Vec<(String, String, u64)>,
     },
     PreparedGroupAvatar(MarmotPreparedGroupAvatar),
     DecryptedGroupAvatar {
@@ -1006,7 +1500,12 @@ pub enum MarmotWorkerResponse {
         status: Option<MarmotPairingStatus>,
         outbound_kind: Option<u16>,
         outbound_content: Option<String>,
+        #[serde(default)]
+        partition_ops: Vec<StoragePartitionOp>,
     },
+    DeviceLink(Box<MarmotDeviceLinkResult>),
+    ReinitReadiness(MarmotReinitReadiness),
+    ReinitPhase2(Box<MarmotReinitPhase2Result>),
 }
 
 #[cfg(test)]

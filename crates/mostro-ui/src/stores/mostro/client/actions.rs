@@ -122,36 +122,55 @@ pub fn apply_mostro_action_from(
         A::AddInvoice => {
             match kind {
                 P::Order(small_order) => {
-                    // MOSTRO-078: sanity-check daemon-quoted net sats against our
-                    // locally expected buyer net payout before storing.
-                    // Per `mostro/src/util.rs::set_waiting_invoice_status`,
-                    // `mostro/src/flow.rs:137-138`, and `mostro/src/app/release.rs:543`,
-                    // `SmallOrder.amount` on `Action::AddInvoice` is ALREADY net
-                    // (`order.amount - order.fee`), so store it in `buyer_net_sats`
-                    // without clobbering gross `trade.sats_amount`.
-                    if small_order.amount > 0 {
-                        let node_fee = super::super::node_config::resolve_daemon_for_trade(trade)
-                            .ok()
-                            .and_then(|r| r.config.fee)
-                            .or_else(|| {
-                                dioxus::core::Runtime::try_current()
-                                    .and_then(|_| super::super::node_config::try_get())
-                                    .and_then(|n| n.fee)
-                            });
-                        if let Some(expected_net) = trade
-                            .effective_buyer_payout_sats(node_fee)
-                            .and_then(|v| i64::try_from(v).ok())
-                            && expected_net > 0
-                            && let Some(warning) =
-                                check_add_invoice_amount_drift(expected_net, small_order.amount)
-                        {
-                            toasts.push(
-                                MostroToast::warning("Check payout amount")
-                                    .body(warning)
-                                    .duration(std::time::Duration::from_secs(10)),
-                            );
+                    // MOSTRO-078: cross-check daemon-quoted AddInvoice payload
+                    // against the local trade record before persisting `buyer_net_sats`.
+                    let node_fee = trade
+                        .daemon_fee_rate
+                        .or_else(|| {
+                            super::super::node_config::resolve_daemon_for_trade(trade)
+                                .ok()
+                                .and_then(|r| r.config.fee)
+                        })
+                        .or_else(|| {
+                            dioxus::core::Runtime::try_current()
+                                .and_then(|_| super::super::node_config::try_get())
+                                .and_then(|n| n.fee)
+                        });
+                    match validate_add_invoice_for_trade(
+                        trade,
+                        small_order,
+                        node_fee,
+                        AddInvoiceFeeCheck::ExactOrUpperBound,
+                    ) {
+                        Ok((trusted_net, drift_warning)) => {
+                            if trusted_net > 0 {
+                                trade.buyer_net_sats = Some(trusted_net);
+                            }
+                            if let Some(warning) = drift_warning {
+                                trade.add_invoice_drift_warning = Some(warning.clone());
+                                toasts.push(
+                                    MostroToast::warning("Check payout amount")
+                                        .body(warning)
+                                        .duration(std::time::Duration::from_secs(10)),
+                                );
+                            } else {
+                                trade.add_invoice_drift_warning = None;
+                            }
                         }
-                        trade.buyer_net_sats = Some(small_order.amount);
+                        Err(reason) => {
+                            log::warn!(
+                                "mostro MOSTRO-078: rejected AddInvoice reply on trade {}: {reason}",
+                                trade.order_id
+                            );
+                            *trade = snapshot;
+                            trade.add_invoice_drift_warning = Some(reason.clone());
+                            toasts.push(
+                                MostroToast::error("Payout quote mismatch")
+                                    .body(reason)
+                                    .duration(std::time::Duration::from_secs(12)),
+                            );
+                            return (None, toasts);
+                        }
                     }
                     if trade.status == S::PaymentFailed {
                         None
@@ -168,9 +187,7 @@ pub fn apply_mostro_action_from(
                 }
                 P::PaymentRequest(maybe_order, _, _) => {
                     // Buyer `AddInvoice` is a request for the buyer's payout invoice,
-                    // NEVER a seller hold invoice — do not clobber `pending_hold_invoice` (`H2`).
-                    // Daemon post-retry `PaymentFailed` recovery always sends `Payload::Order`
-                    // (`mostro/src/app/release.rs`), never `Payload::PaymentRequest`.
+                    // NEVER a seller hold invoice — do not clobber `pending_hold_invoice`.
                     if let Some(small_order) = maybe_order
                         && small_order.amount > 0
                     {
@@ -287,8 +304,10 @@ pub fn apply_mostro_action_from(
                             order.seller_trade_pubkey.as_deref(),
                         ];
                         for pk in candidates.iter().flatten() {
-                            if !pk.is_empty() && !my_pk_hex.eq_ignore_ascii_case(pk) {
-                                trade.counterparty_pubkey = Some(pk.to_string());
+                            if let Some(norm) = normalize_pubkey_hex(pk)
+                                && !my_pk_hex.eq_ignore_ascii_case(&norm)
+                            {
+                                trade.counterparty_pubkey = Some(norm);
                                 break;
                             }
                         }
@@ -322,8 +341,10 @@ pub fn apply_mostro_action_from(
                             order.seller_trade_pubkey.as_deref(),
                         ];
                         for pk in candidates.iter().flatten() {
-                            if my_pk_hex != *pk && !pk.is_empty() {
-                                trade.counterparty_pubkey = Some(pk.to_string());
+                            if let Some(norm) = normalize_pubkey_hex(pk)
+                                && !my_pk_hex.eq_ignore_ascii_case(&norm)
+                            {
+                                trade.counterparty_pubkey = Some(norm);
                                 break;
                             }
                         }
@@ -352,8 +373,10 @@ pub fn apply_mostro_action_from(
                     }
                     if let Some(buyer_pk) = &order.buyer_trade_pubkey
                         && trade.counterparty_pubkey.is_none()
+                        && let Some(norm) = normalize_pubkey_hex(buyer_pk)
+                        && !my_pk_hex.eq_ignore_ascii_case(&norm)
                     {
-                        trade.counterparty_pubkey = Some(buyer_pk.clone());
+                        trade.counterparty_pubkey = Some(norm);
                     }
                 }
                 P::Peer(peer) => {
@@ -372,6 +395,7 @@ pub fn apply_mostro_action_from(
                 record_counterparty_peer_on_trade(trade, peer);
                 side_effects.push(ActionSideEffect::RecordPeerReputation(peer.clone()));
             }
+            trade.cancel_initiator = None;
             trade.fiat_was_sent = true;
             Some(S::FiatSent)
         }
@@ -397,7 +421,7 @@ pub fn apply_mostro_action_from(
             trade.payment_failed_reason = None;
             Some(S::Success)
         }
-        A::Canceled | A::HoldInvoicePaymentCanceled => {
+        A::Canceled => {
             if let Some(ref did) = trade.dispute_id {
                 side_effects.push(ActionSideEffect::AutoCloseByCancel(did.clone()));
             }
@@ -405,6 +429,27 @@ pub fn apply_mostro_action_from(
                 trade.cancel_initiator = Some(super::super::trade_store::CancelInitiator::Daemon);
             }
             Some(S::Canceled)
+        }
+        A::HoldInvoicePaymentCanceled => {
+            // `mostrod` emits `HoldInvoicePaymentCanceled` when the Lightning
+            // hold invoice expires or is canceled at LND. If the buyer already
+            // marked fiat sent or a dispute is open, NEVER mark the trade
+            // `Canceled` or auto-close the dispute — the trade remains in
+            // `FiatSent`/`Dispute` until resolved by the parties or a solver.
+            if matches!(trade.status, S::FiatSent | S::Dispute) {
+                toasts.push(
+                    MostroToast::error("Hold invoice canceled during active dispute/fiat phase")
+                        .body("The Lightning hold invoice expired or was canceled while fiat was already sent or disputed. Your trade and dispute remain open — contact the solver in Dispute Chat.")
+                        .duration(std::time::Duration::from_secs(12)),
+                );
+                None
+            } else {
+                if trade.cancel_initiator.is_none() {
+                    trade.cancel_initiator =
+                        Some(super::super::trade_store::CancelInitiator::Daemon);
+                }
+                Some(S::Canceled)
+            }
         }
         A::CooperativeCancelInitiatedByYou => {
             if trade.cancel_initiator.is_none() {
@@ -563,7 +608,11 @@ pub fn apply_mostro_action_from(
         }
         A::BondInvoiceAccepted => {
             trade.needs_bond_invoice = false;
-            trade.needs_bond_payout = false;
+            // Keep `needs_bond_payout = true` until `BondPayoutCompleted` arrives so
+            // `has_unpaid_bond_claim` keeps monitoring/GC/key-rotation protection active
+            // in case LND retries exhaust and the daemon re-prompts for a fresh invoice.
+            // UI components gate the submit-invoice prompt on `!bond_payout_accepted`.
+            trade.needs_bond_payout = true;
             trade.bond_payout_accepted = true;
             toasts.push(
                 MostroToast::info("Bond payout accepted")
@@ -573,21 +622,65 @@ pub fn apply_mostro_action_from(
             None
         }
         A::InvoiceUpdated => {
-            if let P::PaymentRequest(_, bolt11, _) = kind {
-                trade.pending_hold_invoice = Some(bolt11.clone());
+            // `InvoiceUpdated` confirms the buyer's replacement payout invoice on
+            // `SettledHoldInvoice` (`mostro/src/app/add_invoice.rs:25-60`) — NEVER
+            // touch `pending_hold_invoice` (which holds seller hold/bond invoices).
+            if let Some(pending) = trade.pending_payout_invoice.take() {
+                trade.my_payout_invoice = Some(pending);
+            } else if let P::PaymentRequest(_, bolt11, _) = kind {
+                trade.my_payout_invoice = Some(bolt11.clone());
+            } else if let P::Order(ord) = kind
+                && let Some(ref inv) = ord.buyer_invoice
+                && !inv.trim().is_empty()
+            {
+                trade.my_payout_invoice = Some(inv.trim().to_string());
             }
+            trade.payment_failed_reason = None;
+            trade.payment_failed_attempts = None;
+            trade.payment_failed_retries_interval = None;
             toasts.push(
                 MostroToast::info("Invoice updated")
-                    .body("The payment invoice has been updated.")
+                    .body("Your replacement payout invoice was accepted — payout retry is in progress.")
                     .duration(std::time::Duration::from_secs(5)),
             );
-            None
+            if trade.status == S::PaymentFailed {
+                Some(S::Settled)
+            } else {
+                None
+            }
         }
         A::NewOrder => {
             let mut republished_to_pending = false;
             if let P::Order(order) = kind {
                 if let Some(real_id) = order.id {
-                    trade.order_id = real_id.to_string();
+                    let real_str = real_id.to_string();
+                    trade.order_id = real_str.clone();
+                    if trade.d_tag.is_empty() {
+                        trade.d_tag = real_str;
+                    }
+                }
+                if order.amount > 0 {
+                    trade.sats_amount = Some(order.amount);
+                }
+                if order.fiat_amount > 0 && trade.fiat_amount.is_empty() {
+                    trade.fiat_amount = order.fiat_amount.to_string();
+                }
+                if !order.fiat_code.is_empty() && trade.fiat_code.is_empty() {
+                    trade.fiat_code = order.fiat_code.clone();
+                }
+                if order.min_amount.is_some() {
+                    trade.min_fiat = order.min_amount.map(|v| v as f64);
+                }
+                if order.max_amount.is_some() {
+                    trade.max_fiat = order.max_amount.map(|v| v as f64);
+                }
+                if let Some(exp) = order.expires_at
+                    && exp > 0
+                {
+                    trade.expires_at = Some(exp);
+                }
+                if order.cashu_mint_url.is_some() {
+                    trade.cashu_mint_url = order.cashu_mint_url.clone();
                 }
                 // Maker book republish / post-maker-bond completion: the daemon
                 // returns the maker's order to `Pending` on the book when a
@@ -728,8 +821,10 @@ pub fn apply_mostro_action_from(
         }
         A::TradePubkey => {
             if let P::Peer(peer) = kind {
-                if !peer.pubkey.trim().is_empty() {
-                    trade.counterparty_pubkey = Some(peer.pubkey.clone());
+                if let Some(norm) = normalize_pubkey_hex(&peer.pubkey)
+                    && !my_pk_hex.eq_ignore_ascii_case(&norm)
+                {
+                    trade.counterparty_pubkey = Some(norm);
                 }
                 record_counterparty_peer_on_trade(trade, peer);
                 side_effects.push(ActionSideEffect::RecordPeerReputation(peer.clone()));
@@ -847,13 +942,15 @@ pub fn apply_mostro_action_from(
     };
 
     let allow_payment_failed_recovery = action == A::AddInvoice;
+    let allow_invoice_updated_recovery = action == A::InvoiceUpdated;
     if let Some(ref new_status) = status
-        && !super::super::trade_store::is_status_transition_allowed_for_trade_with_recovery(
+        && !super::super::trade_store::is_status_transition_allowed_for_trade_with_options(
             trade.role,
             &trade.kind,
             &trade.status,
             new_status,
             allow_payment_failed_recovery,
+            allow_invoice_updated_recovery,
         )
     {
         log::debug!(
@@ -891,12 +988,15 @@ pub fn apply_mostro_action_from(
                     if count > 0 {
                         log::info!("Action::Orders enriched {count} trades");
                         let order_id_for_publish = trade.order_id.clone();
-                        dioxus::prelude::spawn(async move {
-                            let _ = super::super::trade_store::publish().await;
-                            log::debug!(
-                                "Published trades after Orders merge for {order_id_for_publish}"
-                            );
-                        });
+                        crate::platform::spawn::spawn_forever_catch_unwind(
+                            "mostro_merge_orders_publish",
+                            async move {
+                                let _ = super::super::trade_store::publish().await;
+                                log::debug!(
+                                    "Published trades after Orders merge for {order_id_for_publish}"
+                                );
+                            },
+                        );
                     }
                 }
             }
@@ -927,14 +1027,25 @@ pub fn format_future_deadline(deadline_secs: i64) -> String {
     }
 }
 
+/// Parse a Nostr pubkey (64-hex or `npub1...`) into canonical lowercase 64-hex.
+pub(crate) fn normalize_pubkey_hex(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    PublicKey::parse(trimmed).ok().map(|pk| pk.to_hex())
+}
+
 /// Record counterparty pubkey + inline reputation snapshot on `Trade` only
 /// (global `ratings` side effect is deferred past monotonicity verification).
 fn record_counterparty_peer_on_trade(
     trade: &mut super::super::trade_store::Trade,
     peer: &mostro_core::prelude::Peer,
 ) {
-    if !peer.pubkey.is_empty() && trade.counterparty_pubkey.is_none() {
-        trade.counterparty_pubkey = Some(peer.pubkey.clone());
+    if trade.counterparty_pubkey.is_none()
+        && let Some(norm) = normalize_pubkey_hex(&peer.pubkey)
+    {
+        trade.counterparty_pubkey = Some(norm);
     }
     if let Some(rep) = peer.reputation.as_ref() {
         trade.counterparty_reputation = Some(super::super::trade_store::CounterpartyReputation {
@@ -943,6 +1054,273 @@ fn record_counterparty_peer_on_trade(
             days: rep.operating_days,
         });
     }
+}
+
+/// Fee verification strictness for `MOSTRO-078` `AddInvoice` checks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AddInvoiceFeeCheck {
+    /// Sync `TakeSell` path: daemon `fee` is required for fixed-price orders.
+    ExactRequired,
+    /// Async DM path (e.g., post-bond): exact match if `fee` is known; otherwise
+    /// require `0 < returned.amount <= book_amount`.
+    ExactOrUpperBound,
+}
+
+/// Mostro split fee charged to each side (`(fee_rate * amount / 2.0).round()`),
+/// matching `mostro::util::get_fee`.
+pub fn mostro_split_fee(amount: i64, fee_rate: f64) -> i64 {
+    if amount <= 0 || !fee_rate.is_finite() || fee_rate <= 0.0 {
+        return 0;
+    }
+    ((fee_rate * amount as f64) / 2.0).round() as i64
+}
+
+/// Expected buyer payout invoice sats for a fixed-price order (`book_amount - split_fee`).
+pub fn expected_buyer_invoice_sats(book_amount: i64, fee_rate: f64) -> i64 {
+    book_amount.saturating_sub(mostro_split_fee(book_amount, fee_rate))
+}
+
+/// Strict `MOSTRO-078` validation for a sync `TakeSell` `Action::AddInvoice` reply
+/// against the NIP-69 book order the user explicitly took.
+pub fn validate_take_sell_add_invoice_reply(
+    requested: &crate::utils::nip69::P2POrder,
+    returned: &mostro_core::prelude::SmallOrder,
+    take_fiat_amount: Option<i64>,
+    fee_rate: Option<f64>,
+    fee_check: AddInvoiceFeeCheck,
+) -> Result<(i64, Option<String>), String> {
+    let req_uuid = uuid::Uuid::parse_str(&requested.order_id)
+        .map_err(|_| "Taken order is missing a valid UUID".to_string())?;
+    let ret_uuid = returned
+        .id
+        .ok_or_else(|| "AddInvoice reply missing order id".to_string())?;
+    if ret_uuid != req_uuid {
+        return Err(format!(
+            "AddInvoice order id mismatch: took {req_uuid}, daemon sent {ret_uuid}"
+        ));
+    }
+
+    let kind = returned
+        .kind
+        .ok_or_else(|| "AddInvoice reply missing order kind".to_string())?;
+    if kind != mostro_core::order::Kind::Sell {
+        return Err(format!(
+            "AddInvoice after take-sell must be a sell order, got {kind:?}"
+        ));
+    }
+
+    let status = returned
+        .status
+        .ok_or_else(|| "AddInvoice reply missing order status".to_string())?;
+    if status != mostro_core::order::Status::WaitingBuyerInvoice {
+        return Err(format!(
+            "AddInvoice status mismatch: expected waiting-buyer-invoice, got {status:?}"
+        ));
+    }
+
+    if returned.fiat_code.trim().is_empty() {
+        return Err("AddInvoice reply missing fiat currency".to_string());
+    }
+    if !returned.fiat_code.eq_ignore_ascii_case(&requested.currency) {
+        return Err(format!(
+            "AddInvoice currency mismatch: expected {}, got {}",
+            requested.currency, returned.fiat_code
+        ));
+    }
+
+    let expected_fiat = take_fiat_amount.or(match requested.fiat_amount {
+        crate::utils::nip69::FiatAmount::Fixed(v) if v.is_finite() && v > 0.0 => {
+            Some(v.round() as i64)
+        }
+        _ => None,
+    });
+    let expected_fiat = expected_fiat
+        .filter(|&f| f > 0)
+        .ok_or_else(|| "Taken order is missing a valid fiat amount".to_string())?;
+    if returned.fiat_amount != expected_fiat {
+        return Err(format!(
+            "AddInvoice fiat amount mismatch: expected {expected_fiat}, got {}",
+            returned.fiat_amount
+        ));
+    }
+
+    if returned.amount <= 0 {
+        return Err(format!(
+            "AddInvoice quoted non-positive satoshis ({})",
+            returned.amount
+        ));
+    }
+
+    // Fixed-price book order (no range override): enforce exact net sats.
+    if requested.amount_sats > 0 && take_fiat_amount.is_none() {
+        let book_sats = i64::try_from(requested.amount_sats)
+            .map_err(|_| "Book order satoshi amount out of range".to_string())?;
+        if let Some(rate) = fee_rate {
+            let expected = expected_buyer_invoice_sats(book_sats, rate);
+            if returned.amount != expected {
+                return Err(format!(
+                    "AddInvoice sats mismatch: expected {expected} sats (book {book_sats} minus split fee), daemon quoted {} sats",
+                    returned.amount
+                ));
+            }
+            return Ok((expected, None));
+        }
+        return match fee_check {
+            AddInvoiceFeeCheck::ExactRequired => Err(
+                "Cannot verify fixed-price AddInvoice sats without daemon fee rate from kind-38385 info."
+                    .to_string(),
+            ),
+            AddInvoiceFeeCheck::ExactOrUpperBound => {
+                if returned.amount > book_sats {
+                    Err(format!(
+                        "AddInvoice sats ({}) exceeds fixed book order amount ({book_sats})",
+                        returned.amount
+                    ))
+                } else {
+                    Ok((returned.amount, None))
+                }
+            }
+        };
+    }
+
+    // Market-price / range order: positive sats required; warn if >15% drift from local rate.
+    let premium_factor = 1.0 - requested.premium.unwrap_or(0.0) / 100.0;
+    let drift_warning = crate::services::btc_price::get_btc_price(&requested.currency)
+        .and_then(|btc_price| {
+            let raw = (expected_fiat as f64 / btc_price) * 100_000_000.0 * premium_factor;
+            if raw.is_finite() && raw > 0.0 {
+                let gross = raw.round() as i64;
+                let expected_net = fee_rate
+                    .map(|r| expected_buyer_invoice_sats(gross, r))
+                    .unwrap_or(gross);
+                check_add_invoice_amount_drift(expected_net, returned.amount)
+            } else {
+                None
+            }
+        });
+    Ok((returned.amount, drift_warning))
+}
+
+/// `MOSTRO-078` validation for inbound async `Action::AddInvoice(Payload::Order)`
+/// against an existing local `Trade` record.
+pub fn validate_add_invoice_for_trade(
+    trade: &super::super::trade_store::Trade,
+    returned: &mostro_core::prelude::SmallOrder,
+    fee_rate: Option<f64>,
+    fee_check: AddInvoiceFeeCheck,
+) -> Result<(i64, Option<String>), String> {
+    if let Ok(trade_uuid) = uuid::Uuid::parse_str(&trade.order_id) {
+        if let Some(ret_uuid) = returned.id {
+            if ret_uuid != trade_uuid {
+                return Err(format!(
+                    "AddInvoice order id mismatch: expected {trade_uuid}, got {ret_uuid}"
+                ));
+            }
+        } else if trade.fixed_price_sats.is_some() {
+            return Err("AddInvoice reply missing order id".to_string());
+        }
+    }
+
+    if let Some(ret_kind) = returned.kind
+        && !trade.kind.is_empty()
+        && !ret_kind.to_string().eq_ignore_ascii_case(&trade.kind)
+    {
+        return Err(format!(
+            "AddInvoice order kind mismatch: expected {}, got {ret_kind}",
+            trade.kind
+        ));
+    }
+
+    if let Some(ret_status) = returned.status {
+        let valid_status = if matches!(
+            trade.status,
+            super::super::trade_store::TradeStatus::Settled
+                | super::super::trade_store::TradeStatus::Success
+                | super::super::trade_store::TradeStatus::PaymentFailed
+        ) {
+            matches!(
+                ret_status,
+                mostro_core::order::Status::SettledHoldInvoice
+                    | mostro_core::order::Status::WaitingBuyerInvoice
+            )
+        } else {
+            ret_status == mostro_core::order::Status::WaitingBuyerInvoice
+        };
+        if !valid_status {
+            return Err(format!(
+                "AddInvoice status mismatch: unexpected daemon status {ret_status:?}"
+            ));
+        }
+    }
+
+    if !returned.fiat_code.trim().is_empty()
+        && !trade.fiat_code.is_empty()
+        && !returned.fiat_code.eq_ignore_ascii_case(&trade.fiat_code)
+    {
+        return Err(format!(
+            "AddInvoice currency mismatch: expected {}, got {}",
+            trade.fiat_code, returned.fiat_code
+        ));
+    }
+
+    if returned.fiat_amount > 0
+        && let Ok(expected_fiat) = trade.fiat_amount.trim().parse::<i64>()
+        && expected_fiat > 0
+        && returned.fiat_amount != expected_fiat
+    {
+        return Err(format!(
+            "AddInvoice fiat amount mismatch: expected {expected_fiat}, got {}",
+            returned.fiat_amount
+        ));
+    }
+
+    if returned.amount <= 0 {
+        // Legacy synthetic or metadata-only orders with amount == 0 on non-fixed trades
+        // keep buyer_net_sats untouched, while fixed-price orders fail closed.
+        if trade.fixed_price_sats.is_some() {
+            return Err(format!(
+                "AddInvoice quoted non-positive satoshis ({})",
+                returned.amount
+            ));
+        }
+        return Ok((0, None));
+    }
+
+    if let Some(book_sats) = trade.fixed_price_sats.filter(|&s| s > 0) {
+        if let Some(rate) = fee_rate {
+            let expected = expected_buyer_invoice_sats(book_sats, rate);
+            if returned.amount != expected {
+                return Err(format!(
+                    "AddInvoice sats mismatch: expected {expected} sats (book {book_sats} minus split fee), daemon quoted {} sats",
+                    returned.amount
+                ));
+            }
+            return Ok((expected, None));
+        }
+        return match fee_check {
+            AddInvoiceFeeCheck::ExactRequired => Err(
+                "Cannot verify fixed-price AddInvoice sats without daemon fee rate.".to_string(),
+            ),
+            AddInvoiceFeeCheck::ExactOrUpperBound => {
+                if returned.amount > book_sats {
+                    Err(format!(
+                        "AddInvoice sats ({}) exceeds fixed book order amount ({book_sats})",
+                        returned.amount
+                    ))
+                } else {
+                    Ok((returned.amount, None))
+                }
+            }
+        };
+    }
+
+    // Market-price / estimated order: warn inline if >15% drift from expected net sats.
+    let drift_warning = trade
+        .effective_buyer_payout_sats(fee_rate)
+        .and_then(|v| i64::try_from(v).ok())
+        .filter(|&expected_net| expected_net > 0)
+        .and_then(|expected_net| check_add_invoice_amount_drift(expected_net, returned.amount));
+    Ok((returned.amount, drift_warning))
 }
 
 /// MOSTRO-078: verify that a daemon-provided `AddInvoice` sats quote does not

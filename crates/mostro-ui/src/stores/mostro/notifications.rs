@@ -74,10 +74,29 @@ pub fn map_action_to_notification(
             "Trade completed".into(),
             format!("Your {kind_label} order is complete ({short_id})"),
         ),
-        A::Canceled | A::HoldInvoicePaymentCanceled => (
+        A::Canceled => (
             "Order canceled".into(),
             format!("Order {short_id} was canceled"),
         ),
+        A::HoldInvoicePaymentCanceled => {
+            if matches!(
+                trade.status,
+                crate::stores::mostro::trade_store::TradeStatus::FiatSent
+                    | crate::stores::mostro::trade_store::TradeStatus::Dispute
+            ) {
+                (
+                    "Urgent: Hold invoice canceled".into(),
+                    format!(
+                        "The hold invoice for order {short_id} expired or was canceled while fiat was sent or disputed. Open the trade to follow up with the solver."
+                    ),
+                )
+            } else {
+                (
+                    "Hold invoice canceled".into(),
+                    format!("Hold invoice for order {short_id} was canceled"),
+                )
+            }
+        }
         A::CooperativeCancelInitiatedByYou => (
             "Cancel requested".into(),
             format!("Waiting for counterparty to accept your cancel ({short_id})"),
@@ -312,12 +331,70 @@ fn to_kebab_case(s: &str) -> String {
     out
 }
 
+/// Sanitize untrusted counterparty/daemon strings before passing them to OS
+/// notification APIs (`M22`): strips ASCII control characters and Unicode
+/// bidi/invisible/tag spoofing characters, collapses whitespace, caps length,
+/// and escapes Pango/HTML markup characters on desktop (`libnotify`).
+pub fn sanitize_os_notification_text(raw: &str, max_chars: usize) -> String {
+    let mut cleaned = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
+    let mut prev_ws = true;
+    for ch in raw.chars() {
+        let is_bidi_or_invisible = matches!(
+            ch,
+            '\u{061C}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{2069}'
+                | '\u{FEFF}'
+                | '\u{FFF9}'..='\u{FFFB}'
+                | '\u{E0000}'..='\u{E007F}'
+        );
+        if is_bidi_or_invisible {
+            continue;
+        }
+        if ch.is_control() || ch.is_whitespace() {
+            if !prev_ws {
+                cleaned.push(' ');
+                prev_ws = true;
+            }
+            continue;
+        }
+        cleaned.push(ch);
+        prev_ws = false;
+    }
+    let trimmed = cleaned.trim();
+    let truncated: String = if max_chars == 0 {
+        String::new()
+    } else {
+        let mut chars = trimmed.chars();
+        let head: String = chars.by_ref().take(max_chars).collect();
+        if chars.next().is_some() {
+            let prefix: String = head.chars().take(max_chars.saturating_sub(1)).collect();
+            format!("{prefix}…")
+        } else {
+            head
+        }
+    };
+    #[cfg(feature = "desktop")]
+    {
+        truncated
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+    }
+    #[cfg(not(feature = "desktop"))]
+    {
+        truncated
+    }
+}
+
 /// Dispatch a local notification via the shared platform notification bridge.
 ///
 /// Honors `MOSTRO_SETTINGS.hide_notification_previews` so sensitive fiat amounts,
 /// payment methods, and order IDs are never leaked on lock screens when enabled.
 pub fn show_notification(title: &str, body: &str) {
-    let (os_title, os_body) = if crate::stores::ui::p2p_settings::hide_notification_previews() {
+    let (raw_title, raw_body) = if crate::stores::ui::p2p_settings::hide_notification_previews() {
         (
             "Mostro Trade Update",
             "Open nostr.blue to view your trade activity.",
@@ -325,9 +402,11 @@ pub fn show_notification(title: &str, body: &str) {
     } else {
         (title, body)
     };
+    let os_title = sanitize_os_notification_text(raw_title, 80);
+    let os_body = sanitize_os_notification_text(raw_body, 240);
     let now_ts = crate::platform::timestamp::now_secs();
     if let Some(port) = nostrblue_core::lifecycle::mostro_host_port() {
-        port.dispatch_trade_os_alert(os_title, os_body, now_ts);
+        port.dispatch_trade_os_alert(&os_title, &os_body, now_ts);
     }
 }
 
@@ -438,5 +517,21 @@ mod tests {
         assert_eq!(trade_short_id("short"), "short");
         assert_eq!(trade_short_id("123456789012"), "123456789012");
         assert_eq!(trade_short_id("1234567890123"), "12345678…0123");
+    }
+
+    #[test]
+    fn test_sanitize_os_notification_text_strips_bidi_controls_and_caps() {
+        let dirty = "Hello\u{202E}World\u{200B}\n\t<b>evil</b> & more";
+        let clean = sanitize_os_notification_text(dirty, 80);
+        assert!(!clean.contains('\u{202E}'));
+        assert!(!clean.contains('\u{200B}'));
+        assert!(!clean.contains('\n'));
+        #[cfg(feature = "desktop")]
+        {
+            assert!(clean.contains("&lt;b&gt;evil&lt;/b&gt; &amp; more"), "got: {clean}");
+        }
+        let long_in = "x".repeat(300);
+        let capped = sanitize_os_notification_text(&long_in, 80);
+        assert!(capped.chars().count() <= 80);
     }
 }

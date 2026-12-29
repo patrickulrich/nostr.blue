@@ -289,25 +289,28 @@ fn enforce_cap_at(list: &mut Vec<MostroNotification>, now: i64) {
     if list.len() <= CAP {
         return;
     }
-    let mut kept: Vec<MostroNotification> = Vec::with_capacity(CAP);
-    for (i, n) in list.drain(..).enumerate() {
-        if i < CAP {
-            kept.push(n);
-            continue;
-        }
-        // Beyond cap: preserve if unread and fresh.
-        let is_fresh_unread = n.read_at.is_none()
-            && (now - n.created_at) < EVICTION_GRACE_SECS;
+    // Prioritize unread entries within the grace window over read/stale entries
+    // so fresh unread notifications are never evicted ahead of old read items (`M14`).
+    let mut fresh_unread: Vec<MostroNotification> = Vec::new();
+    let mut rest: Vec<MostroNotification> = Vec::new();
+    for n in list.drain(..) {
+        let is_fresh_unread =
+            n.read_at.is_none() && (now - n.created_at) < EVICTION_GRACE_SECS;
         if is_fresh_unread {
-            kept.push(n);
+            fresh_unread.push(n);
+        } else {
+            rest.push(n);
         }
     }
-    // If we kept extra (fresh unread) past CAP, sort by created_at desc and
-    // trim the oldest non-fresh entries.
-    if kept.len() > CAP {
-        kept.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
-        kept.truncate(CAP);
+    fresh_unread.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
+    rest.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
+    let mut kept: Vec<MostroNotification> = Vec::with_capacity(CAP);
+    kept.extend(fresh_unread.into_iter().take(CAP));
+    if kept.len() < CAP {
+        let remaining = CAP - kept.len();
+        kept.extend(rest.into_iter().take(remaining));
     }
+    kept.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
     *list = kept;
 }
 
@@ -335,6 +338,7 @@ fn evaluate_event(event: &NostrEvent, user_pubkey: &PublicKey) -> Option<Vec<Mos
 /// Merge semantics: union by `id`, preserve local `read_at` if remote lacks
 /// it (or take the later of the two if both present).
 pub async fn refresh_from_relays() -> Result<usize, String> {
+    let generation = auth_store::session_generation();
     let pubkey_str = auth_store::get_pubkey().ok_or("Not authenticated")?;
     let pubkey = PublicKey::parse(&pubkey_str).map_err(|e| format!("Invalid pubkey: {e}"))?;
     let client = nostr_client::NOSTR_CLIENT
@@ -347,17 +351,28 @@ pub async fn refresh_from_relays() -> Result<usize, String> {
         .kind(Kind::from(30078))
         .identifier(NOTIFICATIONS_D_TAG)
         .limit(1);
+    crate::stores::relay::wait_for_user_relays(
+        std::time::Duration::from_secs(5),
+        "mostro::notification_store::refresh_from_relays",
+    )
+    .await;
+    if !auth_store::session_current(generation) {
+        return Ok(0);
+    }
     nostr_client::ensure_relays_ready(&client).await;
 
-    match nostr_client::fetch_with_client(
+    match nostr_client::fetch_newest_with_quorum(
         &client,
-        nostr_client::FetchTarget::Auto(vec![filter]),
-        nostr_client::FetchProfile::Ui,
+        filter,
+        std::time::Duration::from_secs(6),
     )
     .await
     {
-        Ok(events) => {
-            let fresh = events.iter().find_map(|e| evaluate_event(e, &pubkey));
+        Ok(maybe_event) => {
+            if !auth_store::session_current(generation) {
+                return Ok(0);
+            }
+            let fresh = maybe_event.as_ref().and_then(|e| evaluate_event(e, &pubkey));
             if let Some(remote_list) = fresh {
                 let count = merge_remote(remote_list);
                 Ok(count)
@@ -649,5 +664,22 @@ mod tests {
         assert_eq!(kebab("BuyerTookOrder"), "buyer-took-order");
         assert_eq!(kebab("Rate"), "rate");
         assert_eq!(kebab("A"), "a");
+    }
+
+    #[test]
+    fn enforce_cap_prioritizes_fresh_unread_over_newer_read_entries() {
+        let now: i64 = 1_700_000_000;
+        // Fill with CAP + 10 read entries (all very recent) PLUS 5 fresh unread entries
+        // slightly older (still within grace window). ALL 5 fresh unread entries must survive (`M14`).
+        let mut list: Vec<MostroNotification> = (0..(CAP + 10))
+            .map(|i| n(&format!("read-{i}"), now - i as i64, Some(now)))
+            .collect();
+        for i in 0..5 {
+            list.push(n(&format!("unread-{i}"), now - 10_000 - i as i64, None));
+        }
+        enforce_cap_at(&mut list, now);
+        assert_eq!(list.len(), CAP);
+        let unread_kept = list.iter().filter(|e| e.id.starts_with("unread-")).count();
+        assert_eq!(unread_kept, 5, "all fresh unread entries must survive cap eviction");
     }
 }
