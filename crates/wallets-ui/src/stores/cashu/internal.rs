@@ -40,9 +40,29 @@ impl std::ops::Deref for ZeroizedSeed {
     }
 }
 
-static CACHED_SEED: OnceLock<Mutex<Option<ZeroizedSeed>>> = OnceLock::new();
+struct OwnedSeed {
+    owner_pubkey_hex: Option<String>,
+    seed: ZeroizedSeed,
+}
 
-fn get_seed_cache() -> &'static Mutex<Option<ZeroizedSeed>> {
+static CACHED_SEED: OnceLock<Mutex<Option<OwnedSeed>>> = OnceLock::new();
+
+fn active_owner_pubkey_hex() -> Option<String> {
+    auth_store::mirrored_pubkey().and_then(|pk| {
+        crate::utils::nips::nip19::normalize_pubkey(&pk)
+            .ok()
+            .or_else(|| {
+                let t = pk.trim();
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(t.to_ascii_lowercase())
+                }
+            })
+    })
+}
+
+fn get_seed_cache() -> &'static Mutex<Option<OwnedSeed>> {
     CACHED_SEED.get_or_init(|| Mutex::new(None))
 }
 
@@ -50,27 +70,41 @@ fn get_seed_cache() -> &'static Mutex<Option<ZeroizedSeed>> {
 /// database key and the backup phrase derive from it instead of a
 /// per-session challenge (see `init::WalletEvent`).
 pub(crate) fn remember_wallet_seed(seed: &[u8; 64]) {
+    let owner = active_owner_pubkey_hex();
     let mut guard = get_seed_cache().lock().unwrap_or_else(|e| e.into_inner());
-    if guard.as_ref().map(|cached| cached.0 != *seed).unwrap_or(true) {
+    if guard
+        .as_ref()
+        .map(|cached| cached.owner_pubkey_hex != owner || cached.seed.0 != *seed)
+        .unwrap_or(true)
+    {
         log::info!("Using wallet seed persisted in the wallet event");
     }
-    *guard = Some(ZeroizedSeed(*seed));
+    *guard = Some(OwnedSeed {
+        owner_pubkey_hex: owner,
+        seed: ZeroizedSeed(*seed),
+    });
 }
 
-/// Return a copy of the cached 64-byte Cashu wallet seed (from `kind:17375`), if loaded.
+/// Return a copy of the cached 64-byte Cashu wallet seed (from `kind:17375`), if loaded
+/// and stamped for the currently active account.
 pub(crate) fn cached_wallet_seed() -> Option<zeroize::Zeroizing<[u8; 64]>> {
-    get_seed_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .map(|cached| zeroize::Zeroizing::new(cached.0))
+    let active_owner = active_owner_pubkey_hex();
+    let mut guard = get_seed_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(cached) = guard.as_ref() {
+        if cached.owner_pubkey_hex == active_owner {
+            return Some(zeroize::Zeroizing::new(cached.seed.0));
+        }
+        log::warn!("Evicting stale Cashu cached wallet seed after account mismatch");
+        *guard = None;
+    }
+    None
 }
 
 pub fn clear_seed_cache() {
     let cache = get_seed_cache();
     let mut guard = cache
         .lock()
-        .unwrap_or_else(|e: std::sync::PoisonError<std::sync::MutexGuard<Option<ZeroizedSeed>>>| {
+        .unwrap_or_else(|e: std::sync::PoisonError<std::sync::MutexGuard<Option<OwnedSeed>>>| {
             e.into_inner()
         });
     *guard = None;
@@ -142,16 +176,13 @@ pub(crate) fn active_seed_db_tag() -> Option<String> {
     let unified_seed = crate::stores::onboarding::load_funds_mnemonic()
         .and_then(|m| crate::stores::onboarding::derive_cashu_nut13_seed(&m).ok())
         .map(zeroize::Zeroizing::new);
-    {
-        let guard = get_seed_cache().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(cached) = guard.as_ref() {
-            if let Some(ref unified) = unified_seed
-                && cached.0 != **unified
-            {
-                return None;
-            }
-            return Some(crate::stores::onboarding::seed_fingerprint_8hex(&cached.0));
+    if let Some(cached) = cached_wallet_seed() {
+        if let Some(ref unified) = unified_seed
+            && *cached != **unified
+        {
+            return None;
         }
+        return Some(crate::stores::onboarding::seed_fingerprint_8hex(&cached));
     }
     unified_seed.map(|seed| crate::stores::onboarding::seed_fingerprint_8hex(&seed))
 }
@@ -164,12 +195,9 @@ pub(crate) fn active_seed_db_tag() -> Option<String> {
 /// 4. External signers without a kind-`17375` seed or unified Funds Phrase
 ///    receive a deterministic `FUNDS_KEY_REQUIRED` error.
 pub(crate) async fn derive_wallet_seed() -> Result<[u8; 64], String> {
-    {
-        let guard = get_seed_cache().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(cached) = &*guard {
-            log::debug!("Using cached wallet seed");
-            return Ok(cached.0);
-        }
+    if let Some(cached) = cached_wallet_seed() {
+        log::debug!("Using cached wallet seed");
+        return Ok(*cached);
     }
     use sha2::{Digest, Sha256};
     let mut seed = if let Some(funds_mnemonic) = crate::stores::onboarding::load_funds_mnemonic() {
@@ -198,9 +226,13 @@ pub(crate) async fn derive_wallet_seed() -> Result<[u8; 64], String> {
         );
     };
     let result = seed;
+    let owner = active_owner_pubkey_hex();
     {
         let mut guard = get_seed_cache().lock().unwrap_or_else(|e| e.into_inner());
-        *guard = Some(ZeroizedSeed(seed));
+        *guard = Some(OwnedSeed {
+            owner_pubkey_hex: owner,
+            seed: ZeroizedSeed(seed),
+        });
     }
     seed.zeroize();
     Ok(result)
@@ -1141,5 +1173,29 @@ mod cleanup_selection_tests {
     fn nothing_spent_means_no_deletions() {
         let events = vec![("e".to_string(), secrets(&["a"]))];
         assert!(fully_spent_event_ids(&events, &Default::default()).is_empty());
+    }
+
+    #[test]
+    fn cached_seed_evicts_on_owner_pubkey_mismatch() {
+        let seed = [0xABu8; 64];
+        {
+            let mut guard = get_seed_cache().lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some(OwnedSeed {
+                owner_pubkey_hex: Some("aa".repeat(32)),
+                seed: ZeroizedSeed(seed),
+            });
+        }
+        // Without a matching logged-in pubkey, `cached_wallet_seed` must evict and return None.
+        assert!(
+            cached_wallet_seed().is_none(),
+            "seed stamped for a different account must be evicted on read"
+        );
+        assert!(
+            get_seed_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none(),
+            "stale seed must be cleared from cache after mismatch"
+        );
     }
 }

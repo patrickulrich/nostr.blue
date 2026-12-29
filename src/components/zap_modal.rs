@@ -1646,7 +1646,11 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
 
                                     if is_self_tip {
                                         div { class: "rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-300",
-                                            "You cannot send a BCH tip to your own account from this modal. Use Wallet → Bitcoin Cash to manage your own UTXOs."
+                                            if cfg!(feature = "bch") {
+                                                "You cannot send a BCH tip to your own account from this modal. Use Wallet → Bitcoin Cash to manage your own UTXOs."
+                                            } else {
+                                                "You cannot send a tip to your own account from this modal."
+                                            }
                                         }
                                     }
 

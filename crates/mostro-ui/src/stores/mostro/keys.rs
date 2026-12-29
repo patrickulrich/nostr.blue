@@ -149,6 +149,10 @@ pub struct MostroKeys {
     /// Default `0` matches the standard cross-client NIP-06 path; advancing to `1+`
     /// creates a fresh unlinked Mostro identity rooted in the same Funding Key.
     pub identity_epoch: u32,
+    /// Normalized active Nostr account pubkey that owns these Mostro keys.
+    /// Verified on every read/init so keys from a previous account can never
+    /// leak across logout or account switch.
+    pub owner_pubkey_hex: Option<String>,
     /// When true, identity and trade keys are the same (privacy mode, no reputation).
     pub privacy_mode: bool,
 }
@@ -340,7 +344,12 @@ fn bump_version() {
 /// brand-new user has no keys until they accept the Mostro ToS (see
 /// [`ensure_generated`]). Safe to call multiple times.
 pub fn init() {
-    if matches!(*MOSTRO_KEYS.peek(), MostroKeyState::Ready(_)) {
+    let active_scope = active_account_scope();
+    let ready_matches_active = match &*MOSTRO_KEYS.peek() {
+        MostroKeyState::Ready(k) => k.owner_pubkey_hex == active_scope,
+        _ => false,
+    };
+    if ready_matches_active {
         return;
     }
     *MOSTRO_KEYS.write() = MostroKeyState::Loading;
@@ -352,7 +361,10 @@ pub fn init() {
         }
         // No persisted mnemonic yet — stay NotInitialized until ToS
         // acceptance calls `ensure_generated`.
-        Ok(None) => *MOSTRO_KEYS.write() = MostroKeyState::NotInitialized,
+        Ok(None) => {
+            *MOSTRO_PRIVACY_MODE.write() = false;
+            *MOSTRO_KEYS.write() = MostroKeyState::NotInitialized;
+        }
         Err(e) => *MOSTRO_KEYS.write() = MostroKeyState::Error(e),
     }
 }
@@ -362,7 +374,12 @@ pub fn init() {
 /// signal to `Ready`. Idempotent. This is the entry point that creates the
 /// Mostro identity for a new user — called from `accept_p2p_terms`.
 pub fn ensure_generated() {
-    if matches!(*MOSTRO_KEYS.peek(), MostroKeyState::Ready(_)) {
+    let active_scope = active_account_scope();
+    let ready_matches_active = match &*MOSTRO_KEYS.peek() {
+        MostroKeyState::Ready(k) => k.owner_pubkey_hex == active_scope,
+        _ => false,
+    };
+    if ready_matches_active {
         return;
     }
     *MOSTRO_KEYS.write() = MostroKeyState::Loading;
@@ -460,6 +477,7 @@ fn materialize_with_epoch(mnemonic: &str, identity_epoch: u32) -> Result<MostroK
         identity_keys,
         storage_keys,
         identity_epoch: epoch,
+        owner_pubkey_hex: account_pk,
         privacy_mode,
     })
 }
@@ -473,6 +491,7 @@ fn materialize(mnemonic: &str) -> Result<MostroKeys, String> {
 pub fn current_identity_epoch() -> u32 {
     if dioxus::core::Runtime::try_current().is_some()
         && let MostroKeyState::Ready(ref k) = *MOSTRO_KEYS.peek()
+        && k.owner_pubkey_hex == active_account_scope()
     {
         return k.identity_epoch;
     }
@@ -565,13 +584,22 @@ pub async fn switch_identity_epoch_session(target_epoch: u32) -> Result<u32, Str
     Ok(applied)
 }
 
-/// Convenience accessor. Returns `None` if keys are not yet ready.
+/// Convenience accessor. Returns `None` if keys are not yet ready or belong to
+/// a different Nostr account (evicting stale in-memory state on mismatch).
 pub fn try_get() -> Option<MostroKeys> {
     dioxus::core::Runtime::try_current()?;
-    match &*MOSTRO_KEYS.peek() {
-        MostroKeyState::Ready(k) => Some(k.clone()),
-        _ => None,
+    let active_scope = active_account_scope();
+    let (matched, mismatch) = match &*MOSTRO_KEYS.peek() {
+        MostroKeyState::Ready(k) if k.owner_pubkey_hex == active_scope => (Some(k.clone()), false),
+        MostroKeyState::Ready(_) => (None, true),
+        _ => (None, false),
+    };
+    if mismatch {
+        log::warn!("MostroKeys owner mismatch; evicting stale in-memory keys");
+        *MOSTRO_KEYS.write() = MostroKeyState::NotInitialized;
+        *MOSTRO_PRIVACY_MODE.write() = false;
     }
+    matched
 }
 
 /// Read whether full privacy mode is currently enabled.
@@ -927,6 +955,7 @@ mod tests {
             identity_keys: id.clone(),
             storage_keys: id.clone(),
             identity_epoch: 0,
+            owner_pubkey_hex: None,
             privacy_mode: true,
         };
         // Index 0 returns identity key; explicit index >= 1 ALWAYS derives NIP-06
@@ -988,6 +1017,7 @@ mod tests {
             identity_keys: id.clone(),
             storage_keys: id,
             identity_epoch: 0,
+            owner_pubkey_hex: None,
             privacy_mode: false,
         };
         let next = mk.get_trade_key_by_index(5).unwrap();
@@ -1104,6 +1134,7 @@ mod tests {
             identity_keys: epoch1_id.clone(),
             storage_keys: storage_k.clone(),
             identity_epoch: 1,
+            owner_pubkey_hex: None,
             privacy_mode: false,
         };
         assert_eq!(mk.storage_keys.public_key(), storage_k.public_key());

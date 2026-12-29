@@ -50,7 +50,8 @@ if not isinstance(data, list) or not data:
     raise SystemExit(f"FAIL: {path} must be a non-empty JSON array")
 
 sha256_re = re.compile(r"^([0-9A-F]{2}:){31}[0-9A-F]{2}$")
-expected_packages = {"com.nostr.blue", "com.nostr.blue.foss"}
+required_packages = {"com.nostr.blue.foss"}
+optional_packages = {"com.nostr.blue"}
 seen_packages = set()
 placeholders = []
 
@@ -85,21 +86,25 @@ for idx, entry in enumerate(data):
                 f"FAIL: entry {idx} ({pkg}) fingerprint {fp!r} is not uppercase colon-separated 32-byte SHA-256"
             )
 
-missing_packages = sorted(expected_packages - seen_packages)
-if missing_packages:
+missing_required = sorted(required_packages - seen_packages)
+if missing_required:
     raise SystemExit(
-        f"FAIL: {path} missing required Android package entries: {', '.join(missing_packages)}"
+        f"FAIL: {path} missing required Android package entries: {', '.join(missing_required)}"
     )
+
+missing_optional = sorted(optional_packages - seen_packages)
+if missing_optional:
+    print(f"INFO: {path} omits optional Android package entries ({', '.join(missing_optional)}); add real Play App Signing SHA-256 when enabling Play Store App Links.")
 
 if placeholders:
     msg = ", ".join(f"{pkg}={fp}" for pkg, fp in placeholders)
     if strict:
         raise SystemExit(
             f"FAIL: {path} still contains placeholder SHA-256 fingerprints ({msg}). "
-            "Populate the Google Play App Signing cert SHA-256 (com.nostr.blue) and "
-            "FOSS release keystore SHA-256 (com.nostr.blue.foss) before releasing."
+            "Remove placeholder entries or populate real release signing SHA-256 fingerprints before releasing."
         )
     print(f"WARN: {path} contains placeholder SHA-256 fingerprints ({msg}) — strict release gate will block main/release merges until populated.")
 else:
-    print(f"PASS: {path} verified with valid SHA-256 fingerprints for both Android flavors.")
+    pkgs = ", ".join(sorted(seen_packages))
+    print(f"PASS: {path} verified with valid SHA-256 fingerprints ({pkgs}).")
 PY

@@ -10,6 +10,7 @@ pub use nips::nip53;
 pub use nips::nip54;
 pub use nips::nip58;
 #[cfg(feature = "mostro")]
+#[allow(unused_imports)]
 pub use nips::nip69;
 pub use nips::nip73;
 pub use nips::nip84;

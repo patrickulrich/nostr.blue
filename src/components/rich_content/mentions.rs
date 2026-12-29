@@ -3,8 +3,6 @@ use crate::components::code::repo_card::CodeRepoCardCompact;
 #[cfg(feature = "code_hosting")]
 use crate::components::code::CodeSnippetEmbed;
 use crate::components::live::stream_card::LiveStreamCard;
-#[cfg(feature = "mostro")]
-use crate::components::P2POrderCard;
 use crate::components::calendar::{
     AvailabilityEmbedCard, CalendarCollectionCard, CalendarEventEmbedCard, CalendarRsvpCard,
     MeetingEmbedCard,
@@ -26,8 +24,6 @@ use crate::utils::nip52::{
 use crate::utils::nip53::{parse_meeting_room_event, parse_meeting_space, LiveActivityEvent};
 use crate::utils::nip54::parse_wiki_article;
 use crate::utils::nip58::parse_badge_definition;
-#[cfg(feature = "mostro")]
-use crate::utils::nip69::parse_p2p_order;
 use crate::utils::nip99::{parse_collection, parse_product, parse_review};
 use crate::utils::nkbip03::parse_citation;
 use crate::utils::podcast::parse_any_episode;
@@ -1576,16 +1572,8 @@ pub fn NaddrMentionRenderer(mention: String) -> Element {
                 }
                 #[cfg(feature = "mostro")]
                 P2P_ORDER => {
-                    if let Ok(order) = parse_p2p_order(&event) {
-                        rsx! {
-                            div { onclick: move |e: MouseEvent| e.stop_propagation(),
-                                P2POrderCard { order }
-                            }
-                        }
-                    } else {
-                        rsx! {
-                            {render_embedded_article(&event, metadata_clone.as_ref(), &naddr_for_link)}
-                        }
+                    rsx! {
+                        crate::routes::mostro_split::P2POrderEmbedLazy { event: event.clone() }
                     }
                 }
                 WIKI_ARTICLE => {

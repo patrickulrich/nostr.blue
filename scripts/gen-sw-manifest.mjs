@@ -70,12 +70,25 @@ const indexPath = path.join(publicDir, 'index.html');
 const assetRegex = /(?:\/\.)?\/assets\/[^"'\s)]+\.(css|js|mjs|wasm)/g;
 const relWasmRegex = /["'`]\.?\/?([^"'`\s/)]+\.wasm)["'`]/g;
 const normalizeAssetPath = (p) => (p.startsWith('/./') ? p.slice(2) : p);
+const publicAssetExists = (urlPath) => {
+  const rel = urlPath.replace(/^\/+/, '');
+  if (!rel || rel.includes('..')) return false;
+  try {
+    return fs.statSync(path.join(publicDir, rel)).isFile();
+  } catch {
+    return false;
+  }
+};
 
 if (fs.existsSync(indexPath)) {
   const html = fs.readFileSync(indexPath, 'utf8');
   const entryJs = [];
   for (const m of html.match(assetRegex) || []) {
     const norm = normalizeAssetPath(m);
+    if (!publicAssetExists(norm)) {
+      console.warn(`[gen-sw-manifest] Skipping missing asset referenced by index.html: ${norm}`);
+      continue;
+    }
     retain.add(norm);
     precache.add(norm);
     if (norm.endsWith('.js') || norm.endsWith('.mjs')) {
@@ -88,6 +101,9 @@ if (fs.existsSync(indexPath)) {
     const jsText = fs.readFileSync(jsDisk, 'utf8');
     for (const m of jsText.match(assetRegex) || []) {
       const norm = normalizeAssetPath(m);
+      if (!publicAssetExists(norm)) {
+        continue;
+      }
       retain.add(norm);
       const base = path.basename(norm);
       // Never eagerly precache deferred wasm-split chunks; keep only in retain.
@@ -99,6 +115,11 @@ if (fs.existsSync(indexPath)) {
     relWasmRegex.lastIndex = 0;
     while ((relMatch = relWasmRegex.exec(jsText)) !== null) {
       const norm = `/assets/${relMatch[1]}`;
+      // Skip non-existent wasm-bindgen default filenames (e.g. `nostrblue_bg.wasm`)
+      // when Dioxus bundles a hashed filename like `nostrblue_bg-dxh*.wasm`.
+      if (!publicAssetExists(norm)) {
+        continue;
+      }
       retain.add(norm);
       const base = relMatch[1];
       if (!base.startsWith('module_') && !base.startsWith('chunk_')) {
@@ -106,6 +127,21 @@ if (fs.existsSync(indexPath)) {
       }
     }
   }
+}
+
+// 2b. Verify every emitted precache and retain path actually exists on disk
+//     so `cache.addAll(manifest.precache)` can never abort SW installation.
+const missingEmitted = [];
+for (const urlPath of new Set([...precache, ...retain])) {
+  if (!publicAssetExists(urlPath)) {
+    missingEmitted.push(urlPath);
+  }
+}
+if (missingEmitted.length > 0) {
+  console.error(
+    `[gen-sw-manifest] Refusing to write manifest with missing files on disk: ${missingEmitted.join(', ')}`,
+  );
+  process.exit(1);
 }
 
 // 3. Record active sidecar version hashes from `public/*-sdk/version.json`.

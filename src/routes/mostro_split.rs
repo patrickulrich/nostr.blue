@@ -674,6 +674,7 @@ pub enum MostroChunkArgs {
     AdminDisputeDetail { dispute_id: String },
     SettingsMostro,
     P2POrderViewer { naddr: String },
+    P2POrderEmbed { event: nostr_sdk::prelude::Event },
     ShellRuntime,
     UrgentTradeBanner,
 }
@@ -715,6 +716,17 @@ fn render_mostro_chunk(args: MostroChunkArgs) -> Element {
         }
         MostroChunkArgs::P2POrderViewer { naddr } => {
             rsx! { nostrblue_mostro_ui::components::viewers::p2p_order_viewer::P2POrderViewer { naddr } }
+        }
+        MostroChunkArgs::P2POrderEmbed { event } => {
+            if let Ok(order) = nostrblue_mostro_ui::utils::nip69::parse_p2p_order(&event) {
+                rsx! {
+                    div { onclick: move |e: MouseEvent| e.stop_propagation(),
+                        nostrblue_mostro_ui::components::mostro::P2POrderCard { order }
+                    }
+                }
+            } else {
+                rsx! {}
+            }
         }
         MostroChunkArgs::ShellRuntime => rsx! { MostroShellRuntimeInner {} },
         MostroChunkArgs::UrgentTradeBanner => {
@@ -801,6 +813,18 @@ pub fn SettingsMostro() -> Element {
 pub fn P2POrderViewerLazy(naddr: String) -> Element {
     use_hook(lifecycle::activate_mostro);
     rsx! { LazyVerticalBoundary { loader: MOSTRO_LOADER, args: MostroChunkArgs::P2POrderViewer { naddr }, label: "P2P Order".to_string() } }
+}
+#[component]
+pub fn P2POrderEmbedLazy(event: nostr_sdk::prelude::Event) -> Element {
+    use_hook(lifecycle::activate_mostro);
+    rsx! {
+        LazyVerticalBoundary {
+            loader: MOSTRO_LOADER,
+            args: MostroChunkArgs::P2POrderEmbed { event },
+            label: "P2P Order".to_string(),
+            compact: true,
+        }
+    }
 }
 #[component]
 pub fn MostroShellRuntimeLazy() -> Element {

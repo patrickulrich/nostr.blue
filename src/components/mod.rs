@@ -47,6 +47,13 @@ pub use blossom_payment_modal::BlossomPaymentModal;
 pub use nostrblue_shared_ui::components::blossom_server_manager;
 pub use blossom_server_manager::BlossomServerManager;
 pub mod followers_modal;
+#[cfg(any(
+    feature = "cashu",
+    feature = "mostro",
+    feature = "scruple",
+    feature = "bch",
+    feature = "spark"
+))]
 pub mod funds_key_modal;
 #[allow(unused_imports)]
 pub use nostrblue_knowledge_base::components::book_picker_modal;
@@ -269,6 +276,13 @@ pub use article_card::{
 pub use article_content::ArticleContent;
 pub use client_initializing::ClientInitializing;
 pub use followers_modal::{FollowersModal, FollowersTab};
+#[cfg(any(
+    feature = "cashu",
+    feature = "mostro",
+    feature = "scruple",
+    feature = "bch",
+    feature = "spark"
+))]
 pub use funds_key_modal::FundsKeyModal;
 #[allow(unused_imports)]
 pub use shared_states::{ApiAuthRequiredState, ApiInitializingState};

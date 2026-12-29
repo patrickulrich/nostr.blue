@@ -116,6 +116,10 @@ mod imp {
         }
     }
 
+    fn active_owner_pubkey_hex() -> Option<String> {
+        crate::stores::auth_store::mirrored_pubkey().map(|s| s.trim().to_ascii_lowercase())
+    }
+
     pub async fn call(req: ScrupleWorkerRequest) -> ScrupleWorkerOutcome {
         if let ScrupleWorkerRequest::Init { ref owner_pubkey, .. } = req {
             if let Err(msg) = acquire_native_vault_lock(owner_pubkey) {
@@ -127,6 +131,22 @@ mod imp {
             HOST_GEN.fetch_add(1, Ordering::SeqCst);
         }
         let mut guard = HOST.lock().await;
+        if !matches!(
+            req,
+            ScrupleWorkerRequest::Init { .. }
+                | ScrupleWorkerRequest::Shutdown
+                | ScrupleWorkerRequest::Warmup
+        ) && let Some(owner) = guard.active_owner_pubkey()
+        {
+            let active = active_owner_pubkey_hex();
+            if active.as_deref() != Some(owner.trim().to_ascii_lowercase().as_str()) {
+                log::warn!("Scruple native host owner mismatch; clearing stale engines");
+                guard.clear_active();
+                if let Ok(mut lock_guard) = ACTIVE_VAULT_LOCK.lock() {
+                    *lock_guard = None;
+                }
+            }
+        }
         guard
             .dispatch(req, |label| update_operation_label(label))
             .await
@@ -158,10 +178,15 @@ mod imp {
 
     struct WorkerState {
         worker: Worker,
+        owner_pubkey: Option<String>,
         next_id: u64,
         pending: HashMap<u64, oneshot::Sender<Result<String, String>>>,
         _on_message: Closure<dyn FnMut(MessageEvent)>,
         _on_error: Closure<dyn FnMut(ErrorEvent)>,
+    }
+
+    fn active_owner_pubkey_hex() -> Option<String> {
+        crate::stores::auth_store::mirrored_pubkey().map(|s| s.trim().to_ascii_lowercase())
     }
 
     thread_local! {
@@ -266,6 +291,7 @@ mod imp {
 
             *cell.borrow_mut() = Some(WorkerState {
                 worker,
+                owner_pubkey: None,
                 next_id: 1,
                 pending: HashMap::new(),
                 _on_message: on_message,
@@ -315,6 +341,30 @@ mod imp {
             };
         }
 
+        let init_owner = match &req {
+            ScrupleWorkerRequest::Init { owner_pubkey, .. } => {
+                Some(owner_pubkey.trim().to_ascii_lowercase())
+            }
+            _ => None,
+        };
+        let owner_mismatch = SCRUPLE_WORKER.with(|cell| {
+            let slot = cell.borrow();
+            let Some(st) = slot.as_ref() else {
+                return false;
+            };
+            let Some(worker_owner) = st.owner_pubkey.as_deref() else {
+                return false;
+            };
+            match &init_owner {
+                Some(new_owner) => new_owner.as_str() != worker_owner,
+                None => active_owner_pubkey_hex().as_deref() != Some(worker_owner),
+            }
+        });
+        if owner_mismatch {
+            log::warn!("Scruple Web Worker owner mismatch; terminating stale worker");
+            terminate_and_reset_worker("Scruple worker reset after account change");
+        }
+
         let timeout_secs = match req {
             ScrupleWorkerRequest::FullWalletRestore { .. }
             | ScrupleWorkerRequest::RestoreEcashFederation { .. }
@@ -327,6 +377,13 @@ mod imp {
                 error,
                 snapshot: None,
             };
+        }
+        if let Some(new_owner) = init_owner {
+            SCRUPLE_WORKER.with(|cell| {
+                if let Some(st) = cell.borrow_mut().as_mut() {
+                    st.owner_pubkey = Some(new_owner);
+                }
+            });
         }
         let payload_json = match serde_json::to_string(&req) {
             Ok(s) => s,

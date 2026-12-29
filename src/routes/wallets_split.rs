@@ -5,74 +5,26 @@
 //! Excluded 100% from Google Play (`playstore`) builds (gated on
 //! `any(feature = "cashu", feature = "scruple", feature = "bch", feature = "spark")`).
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Once;
 
 use dioxus::prelude::*;
-use nostrblue_core::lifecycle;
-use nostrblue_core::stores::memory_trim::TrimLevel;
 
 use crate::components::lazy_vertical::LazyVerticalBoundary;
 use crate::components::zap_modal::ZapModalProps;
 
 static WALLETS_CHUNK_INIT: Once = Once::new();
-static WALLETS_CHUNK_INITIALIZED: AtomicBool = AtomicBool::new(false);
-
-pub fn is_wallets_chunk_initialized() -> bool {
-    WALLETS_CHUNK_INITIALIZED.load(Ordering::Acquire)
-}
 
 fn ensure_wallets_chunk_initialized() {
     WALLETS_CHUNK_INIT.call_once(|| {
+        // Store resets, trim hooks, and runtime store ports are registered
+        // unconditionally at boot (`account_reset.rs` / `lifecycle_wiring.rs`).
+        // The lazy chunk only registers UI embed/modal renderers on mount.
         nostrblue_wallets_ui::init();
-        WALLETS_CHUNK_INITIALIZED.store(true, Ordering::Release);
-        lifecycle::register_vertical_signal_reset_hook(|| {
-            #[cfg(feature = "cashu")]
-            {
-                nostrblue_wallets_ui::stores::cashu_cdk_bridge::clear_multi_wallet();
-                nostrblue_wallets_ui::stores::cashu::internal::clear_seed_cache();
-                nostrblue_wallets_ui::stores::cashu::internal::clear_nip44_decrypt_cache();
-                nostrblue_wallets_ui::stores::cashu::offline_receive::clear_pending_offline_tokens();
-                nostrblue_wallets_ui::stores::cashu::signals::reset_wallet_state();
-            }
-            #[cfg(feature = "scruple")]
-            nostrblue_wallets_ui::stores::scruple::reset_scruple_state();
-            #[cfg(feature = "bch")]
-            nostrblue_wallets_ui::stores::bch::reset_bch_state();
-            #[cfg(feature = "spark")]
-            nostrblue_wallets_ui::stores::spark::reset_spark_state();
-        });
-        lifecycle::register_vertical_trim_hook(|level| match level {
-            TrimLevel::Moderate => {
-                #[cfg(feature = "cashu")]
-                nostrblue_wallets_ui::stores::cashu::nutzap_signals::trim_nutzap_info_cache(500);
-                #[cfg(feature = "scruple")]
-                nostrblue_wallets_ui::stores::scruple::trim_tip_config_cache(500);
-                #[cfg(feature = "bch")]
-                nostrblue_wallets_ui::stores::bch::trim_address_cache(500);
-                nostrblue_core::stores::clink_store::trim_nip05_offer_cache(128);
-            }
-            TrimLevel::Critical => {
-                #[cfg(feature = "cashu")]
-                nostrblue_wallets_ui::stores::cashu::nutzap_signals::trim_nutzap_info_cache(0);
-                #[cfg(feature = "scruple")]
-                nostrblue_wallets_ui::stores::scruple::trim_tip_config_cache(0);
-                #[cfg(feature = "bch")]
-                nostrblue_wallets_ui::stores::bch::trim_address_cache(0);
-                nostrblue_core::stores::clink_store::trim_nip05_offer_cache(0);
-            }
-        });
     });
-}
-
-#[cfg(test)]
-pub fn ensure_wallets_chunk_initialized_for_test() {
-    ensure_wallets_chunk_initialized();
 }
 
 #[derive(Clone, PartialEq)]
 pub enum WalletsChunkArgs {
-    EnsureInit,
     WalletHub {
         asset: Option<String>,
         wallet: Option<String>,
@@ -107,7 +59,6 @@ pub enum WalletsChunkArgs {
 fn render_wallets_chunk(args: WalletsChunkArgs) -> Element {
     ensure_wallets_chunk_initialized();
     match args {
-        WalletsChunkArgs::EnsureInit => rsx! {},
         WalletsChunkArgs::WalletHub {
             asset,
             wallet,
@@ -186,15 +137,6 @@ crate::define_vertical_loader!(
     module = "wallets",
     entry = render_wallets_chunk
 );
-
-/// Ensure the `wallets` split chunk is loaded and has registered wallet ports/hooks.
-pub async fn ensure_wallets_loaded() -> bool {
-    if !WALLETS_LOADER.load().await {
-        return false;
-    }
-    let _ = WALLETS_LOADER.try_call(WalletsChunkArgs::EnsureInit);
-    true
-}
 
 #[component]
 pub fn WalletHub(

@@ -136,6 +136,37 @@ PY
         done
         pass "playstore Cargo dependency graph excludes Cashu, Mostro, BCH, Scruple, and Spark crates"
     fi
+
+    # 4. Verify Play Store UI excludes ungated FundsKeyModal / self-custodial seed UI
+    python3 - <<'PY'
+from pathlib import Path
+
+main_rs = Path("src/main.rs").read_text(encoding="utf-8")
+if "components::FundsKeyModal {}" in main_rs:
+    idx = main_rs.index("components::FundsKeyModal {}")
+    window = main_rs[max(0, idx - 350):idx]
+    if 'cfg(any(' not in window or 'feature = "cashu"' not in window:
+        raise SystemExit("src/main.rs mounts components::FundsKeyModal without wallet feature cfg guard")
+
+sections_rs = Path("src/routes/settings/sections_views.rs").read_text(encoding="utf-8")
+if "Unified Funds Recovery Phrase" in sections_rs:
+    idx = sections_rs.index("Unified Funds Recovery Phrase")
+    window = sections_rs[max(0, idx - 450):idx]
+    if 'cfg(any(' not in window or 'feature = "cashu"' not in window:
+        raise SystemExit("src/routes/settings/sections_views.rs renders Unified Funds Recovery Phrase without wallet feature cfg guard")
+
+login_rs = Path("src/components/login_section.rs").read_text(encoding="utf-8")
+for forbidden_ungated in (
+    "self-custodial Cashu / P2P keys",
+    "self-custodial disclaimers for Cashu ecash",
+):
+    if forbidden_ungated in login_rs:
+        idx = login_rs.index(forbidden_ungated)
+        window = login_rs[max(0, idx - 250):idx]
+        if 'cfg!(any(feature = "cashu"' not in window:
+            raise SystemExit(f"src/components/login_section.rs exposes {forbidden_ungated!r} without cfg! guard")
+PY
+    pass "Play Store UI excludes ungated FundsKeyModal and self-custodial Cashu/Mostro copy"
 }
 
 verify_apk() {

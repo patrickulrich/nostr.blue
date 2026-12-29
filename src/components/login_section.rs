@@ -835,8 +835,10 @@ pub fn AuthSignInCard(
                     p { class: "text-sm text-muted-foreground",
                         if add_account_mode {
                             "Your active account stays saved in the switcher. Close anytime to cancel without signing out."
-                        } else {
+                        } else if cfg!(any(feature = "cashu", feature = "mostro")) {
                             "Own your social graph, encrypted DMs, and self-custodial Cashu / P2P keys across Web, Desktop, and Android."
+                        } else {
+                            "Own your Nostr identity, social graph, encrypted DMs, and relays across Web, Desktop, and Android."
                         }
                     }
                 }
@@ -949,7 +951,11 @@ pub fn AuthSignInCard(
                     span {
                         "I agree to the "
                         strong { "nostr.blue Terms of Use" }
-                        ", decentralized relay moderation policy, and self-custodial disclaimers for Cashu ecash, Lightning zaps, and Mostro P2P."
+                        if cfg!(any(feature = "cashu", feature = "mostro")) {
+                            ", decentralized relay moderation policy, and self-custodial disclaimers for Cashu ecash, Lightning zaps, and Mostro P2P."
+                        } else {
+                            " and decentralized relay moderation policy."
+                        }
                     }
                 }
                 div { class: "flex flex-wrap items-center gap-3 pl-6 text-[11px]",

@@ -21,6 +21,7 @@ pub mod routes;
 pub mod services;
 pub mod stores;
 
+static STORE_PORTS_INIT: Once = Once::new();
 static INIT: Once = Once::new();
 
 #[cfg(feature = "cashu")]
@@ -103,17 +104,22 @@ fn cashu_blossom_pay(
     })
 }
 
-/// Idempotently register all built-in wallet runtime ports, embed renderers,
-/// Blossom Cashu hooks, and app-wide terms propagation into `nostrblue-core` /
-/// `nostrblue-shared-ui`.
-pub fn init() {
-    INIT.call_once(|| {
+/// Idempotently register lightweight wallet runtime store ports, Blossom Cashu
+/// pay/reclaim hooks, and app-wide terms propagation into `nostrblue-core`.
+///
+/// Safe to invoke unconditionally at boot without pulling `/wallet` UI
+/// components into `main.wasm` (`stores/*` are already statically linked for
+/// login auto-load, settlement ports, and notification cards).
+pub fn register_store_ports() {
+    STORE_PORTS_INIT.call_once(|| {
         lifecycle::register_app_terms_accepted_hook(|pk| {
             #[cfg(not(any(feature = "cashu", feature = "bch", feature = "spark")))]
             let _ = pk;
             #[cfg(feature = "cashu")]
             {
-                *stores::cashu::TERMS_ACCEPTED.write() = Some(true);
+                if dioxus::core::Runtime::try_current().is_some() {
+                    *stores::cashu::TERMS_ACCEPTED.write() = Some(true);
+                }
                 if let Some(pk_str) = pk {
                     let _ = platform::storage::set(&format!("cashu_terms_accepted/{pk_str}"), &true);
                 }
@@ -121,10 +127,12 @@ pub fn init() {
             #[cfg(feature = "bch")]
             {
                 use stores::bch::BchWalletStoreStoreExt;
-                stores::bch::BCH_WALLET
-                    .resolve()
-                    .terms_accepted()
-                    .set(Some(true));
+                if dioxus::core::Runtime::try_current().is_some() {
+                    stores::bch::BCH_WALLET
+                        .resolve()
+                        .terms_accepted()
+                        .set(Some(true));
+                }
                 if let Some(pk_str) = pk {
                     let _ = platform::storage::set(&format!("bch_terms_accepted/{pk_str}"), &true);
                 }
@@ -132,10 +140,12 @@ pub fn init() {
             #[cfg(feature = "spark")]
             {
                 use stores::spark::SparkWalletStoreStoreExt;
-                stores::spark::SPARK_WALLET
-                    .resolve()
-                    .terms_accepted()
-                    .set(Some(true));
+                if dioxus::core::Runtime::try_current().is_some() {
+                    stores::spark::SPARK_WALLET
+                        .resolve()
+                        .terms_accepted()
+                        .set(Some(true));
+                }
                 if let Some(pk_str) = pk {
                     let _ = platform::storage::set(&format!("spark_terms_accepted/{pk_str}"), &true);
                 }
@@ -147,6 +157,17 @@ pub fn init() {
             lifecycle::register_cashu_ecash_port(Arc::new(WalletsCashuEcashPort));
             lifecycle::register_cashu_reclaim_hook(cashu_reclaim_proof);
             lifecycle::register_cashu_blossom_pay_hook(cashu_blossom_pay);
+        }
+    });
+}
+
+/// Idempotently register all built-in wallet runtime ports and UI embed
+/// renderers into `nostrblue-core` / `nostrblue-shared-ui`.
+pub fn init() {
+    register_store_ports();
+    INIT.call_once(|| {
+        #[cfg(feature = "cashu")]
+        {
             nostrblue_shared_ui::register_cashu_send_lightning_modal_renderer(|props| {
                 rsx! {
                     components::cashu::CashuSendLightningModal {

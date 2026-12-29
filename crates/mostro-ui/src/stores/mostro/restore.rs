@@ -2650,6 +2650,7 @@ mod tests {
             identity_keys: id.clone(),
             storage_keys: id,
             identity_epoch: 0,
+            owner_pubkey_hex: None,
             privacy_mode,
         }
     }

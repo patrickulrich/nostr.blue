@@ -417,6 +417,9 @@ fn App() -> Element {
                 );
             }
         });
+        // Always hydrate device-local Tor / SOCKS5 proxy BEFORE cached prefs
+        // hydration or client creation so returning users never bypass proxy.
+        settings_store::init_device_proxy_from_storage();
         if !stores::user_prefs::blob::init_main_prefs_from_cache() {
             sidebar_store::init_sidebar_from_cache();
             reactions_store::init_reactions_from_cache();
@@ -530,7 +533,28 @@ fn App() -> Element {
             Router::<routes::Route> {}
             components::password_modal::PasswordModal {}
             components::web_vault_modal::WebVaultUnlockModal {}
-            components::FundsKeyModal {}
+            {
+                #[cfg(any(
+                    feature = "cashu",
+                    feature = "mostro",
+                    feature = "scruple",
+                    feature = "bch",
+                    feature = "spark"
+                ))]
+                {
+                    rsx! { components::FundsKeyModal {} }
+                }
+                #[cfg(not(any(
+                    feature = "cashu",
+                    feature = "mostro",
+                    feature = "scruple",
+                    feature = "bch",
+                    feature = "spark"
+                )))]
+                {
+                    rsx! {}
+                }
+            }
             components::nip46_overlay::Nip46Overlay {}
             components::MediaLightbox {}
             components::GlobalToastDrainer {}

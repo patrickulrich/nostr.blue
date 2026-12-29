@@ -1324,7 +1324,11 @@ pub fn Welcome() -> Element {
                                                                 "Multi-Asset Payment Targets (NIP-A3 PayTo)"
                                                             }
                                                             span { class: "text-[11px] text-muted-foreground block",
-                                                                "Display merchants' published Lightning, Bitcoin, Bitcoin Cash, Scruple & BIP-353 payto targets."
+                                                                if cfg!(any(feature = "bch", feature = "scruple")) {
+                                                                    "Display merchants' published Lightning, Bitcoin, Bitcoin Cash, Scruple & BIP-353 payto targets."
+                                                                } else {
+                                                                    "Display merchants' published Lightning, Bitcoin & BIP-353 payment targets."
+                                                                }
                                                             }
                                                         }
                                                     }
@@ -1498,10 +1502,21 @@ pub fn Welcome() -> Element {
                                     }
                                 } else {
                                     div { class: "p-3 rounded-xl bg-muted/40 border border-border/70 text-xs text-muted-foreground",
-                                        if payments_on {
-                                            "External / BYO providers don't require a built-in recovery phrase. You can adjust currencies and providers anytime in Settings → Payments & Wallets."
+                                        if cfg!(any(
+                                            feature = "cashu",
+                                            feature = "scruple",
+                                            feature = "bch",
+                                            feature = "spark"
+                                        )) {
+                                            if payments_on {
+                                                "External / BYO providers don't require a built-in recovery phrase. You can adjust currencies and providers anytime in Settings → Payments & Wallets."
+                                            } else {
+                                                "Payments are off. You can browse freely and enable Bitcoin or Scruple providers anytime in Settings → Payments & Wallets."
+                                            }
+                                        } else if payments_on {
+                                            "External NWC connections and QR codes don't store funds in the app. You can adjust payment preferences anytime in Settings → Payments."
                                         } else {
-                                            "Payments are off. You can browse freely and enable Bitcoin or Scruple providers anytime in Settings → Payments & Wallets."
+                                            "Payments are off. You can browse freely and configure NWC or QR payment options anytime in Settings → Payments."
                                         }
                                     }
                                 }

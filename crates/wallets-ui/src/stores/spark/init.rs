@@ -310,11 +310,26 @@ pub fn shutdown_runtime() {
 }
 
 async fn get_active_engine() -> Result<SparkEngineClient, String> {
-    let guard = SPARK_ENGINE.lock().await;
-    guard
-        .as_ref()
-        .map(|h| h.engine.clone())
-        .ok_or_else(|| "Spark wallet is not connected".to_string())
+    let active_pk = auth_store::mirrored_pubkey().map(|s| s.trim().to_ascii_lowercase());
+    let mut guard = SPARK_ENGINE.lock().await;
+    if let Some(holder) = guard.as_ref() {
+        if active_pk.as_deref() != Some(holder.owner_pubkey.as_str()) {
+            log::warn!("Spark engine owner mismatch; disconnecting stale engine");
+            if let Some(stale) = guard.take() {
+                drop(guard);
+                stop_receive_poll();
+                crate::platform::spawn::spawn_cleanup_catch_unwind(
+                    "spark_disconnect_owner_mismatch",
+                    async move {
+                        let _ = stale.engine.disconnect(stale.listener_id.as_deref()).await;
+                    },
+                );
+            }
+            return Err("Spark wallet is not connected".to_string());
+        }
+        return Ok(holder.engine.clone());
+    }
+    Err("Spark wallet is not connected".to_string())
 }
 
 fn project_current_snapshot(snapshot: &nostrblue_spark::SparkWalletSnapshot, source: SparkKeySource) {

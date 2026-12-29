@@ -270,8 +270,31 @@ fn reset_nip78_preference_signals() {
     crate::stores::notification_event_cache::clear_notification_event_cache();
     *crate::stores::ui::sync_store::SYNC_SERVICE_STATE.write() =
         crate::stores::ui::sync_store::SyncServiceState::default();
+    // Unconditionally clear lightweight self-custodial wallet stores and engine
+    // caches even when the lazy `/wallet` UI chunk has never mounted.
+    reset_wallet_stores();
     // Run in-memory resets registered lazily by loaded vertical chunks (weather, faith, ...).
     nostrblue_core::lifecycle::run_vertical_signal_reset_hooks();
+}
+
+/// Unconditionally reset all compiled self-custodial wallet stores, seed
+/// caches, and background engines on logout and Web Vault lock regardless of
+/// whether the lazy `/wallet` UI chunk was ever mounted.
+fn reset_wallet_stores() {
+    #[cfg(feature = "cashu")]
+    {
+        nostrblue_wallets_ui::stores::cashu_cdk_bridge::clear_multi_wallet();
+        nostrblue_wallets_ui::stores::cashu::internal::clear_seed_cache();
+        nostrblue_wallets_ui::stores::cashu::internal::clear_nip44_decrypt_cache();
+        nostrblue_wallets_ui::stores::cashu::offline_receive::clear_pending_offline_tokens();
+        nostrblue_wallets_ui::stores::cashu::signals::reset_wallet_state();
+    }
+    #[cfg(feature = "scruple")]
+    nostrblue_wallets_ui::stores::scruple::reset_scruple_state();
+    #[cfg(feature = "bch")]
+    nostrblue_wallets_ui::stores::bch::reset_bch_state();
+    #[cfg(feature = "spark")]
+    nostrblue_wallets_ui::stores::spark::reset_spark_state();
 }
 
 /// The unified preference blobs' markers: the applied and the self-published
@@ -2993,13 +3016,8 @@ mod tests {
             crate::routes::extras_split::ensure_extras_chunk_initialized_for_test();
             #[cfg(feature = "mostro")]
             crate::routes::mostro_split::ensure_mostro_chunk_initialized_for_test();
-            #[cfg(any(
-                feature = "cashu",
-                feature = "scruple",
-                feature = "bch",
-                feature = "spark"
-            ))]
-            crate::routes::wallets_split::ensure_wallets_chunk_initialized_for_test();
+            // Intentionally do NOT initialize `wallets_split`: wallet store
+            // resets must run unconditionally even when `/wallet` UI never mounted.
             for (name, seed, cleared) in listed() {
                 seed();
                 assert!(

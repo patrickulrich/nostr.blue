@@ -1007,7 +1007,11 @@ pub fn cache_main_prefs_snapshot() {
     if active_cache_pubkey().is_none() {
         return;
     }
-    let snapshot = UserPrefsBlob::snapshot();
+    // Local cache strips all secret credentials anyway (`sanitized_for_local_cache`),
+    // so never touch `secure_storage` here; remote NIP-78 publishing uses
+    // fail-closed `UserPrefsBlob::try_snapshot()` exclusively.
+    let snapshot =
+        UserPrefsBlob::snapshot_with_secrets(None, Vec::new(), Vec::new(), Vec::new(), None, Vec::new());
     cache_main_prefs_blob(&snapshot);
 }
 

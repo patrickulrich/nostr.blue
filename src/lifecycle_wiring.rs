@@ -53,9 +53,7 @@ pub fn register_all() {
         });
         lifecycle::register_prefs_publish_now_hook(|| {
             Box::pin(async {
-                use crate::stores::user_prefs::PrefsBlob;
-                let snapshot = crate::stores::user_prefs::blob::UserPrefsBlob::snapshot();
-                crate::stores::user_prefs::save::publish_now(snapshot).await
+                crate::stores::user_prefs::sidecar::publish_main_now().await
             })
         });
 
@@ -555,28 +553,16 @@ pub fn register_all() {
 
         lifecycle::register_group_query_port(Arc::new(LazyGroupQueryPort));
 
-        #[cfg(any(feature = "cashu", feature = "bch", feature = "spark"))]
-        lifecycle::register_app_terms_accepted_hook(|pk| {
-            if let Some(pk_str) = pk {
-                #[cfg(feature = "cashu")]
-                let _ = crate::platform::storage::set(
-                    &format!("cashu_terms_accepted/{pk_str}"),
-                    &true,
-                );
-                #[cfg(feature = "bch")]
-                let _ =
-                    crate::platform::storage::set(&format!("bch_terms_accepted/{pk_str}"), &true);
-                #[cfg(feature = "spark")]
-                let _ =
-                    crate::platform::storage::set(&format!("spark_terms_accepted/{pk_str}"), &true);
-            }
-        });
+        #[cfg(any(
+            feature = "cashu",
+            feature = "scruple",
+            feature = "bch",
+            feature = "spark"
+        ))]
+        nostrblue_wallets_ui::register_store_ports();
 
         #[cfg(feature = "cashu")]
         {
-            lifecycle::register_cashu_ecash_port(Arc::new(LazyCashuEcashPort));
-            lifecycle::register_cashu_reclaim_hook(lazy_cashu_reclaim_proof);
-            lifecycle::register_cashu_blossom_pay_hook(lazy_cashu_blossom_pay);
             nostrblue_shared_ui::register_cashu_send_lightning_modal_renderer(|props| {
                 rsx! {
                     crate::routes::wallets_split::CashuSendLightningModalLazy {
@@ -811,6 +797,38 @@ fn account_purge_async(pk: String) -> lifecycle::SendBoxFuture<'static, ()> {
 
 fn memory_trim(level: TrimLevel) {
     crate::stores::ui::search_results_cache::invalidate_all();
+    match level {
+        TrimLevel::Moderate => {
+            #[cfg(feature = "cashu")]
+            nostrblue_wallets_ui::stores::cashu::nutzap_signals::trim_nutzap_info_cache(500);
+            #[cfg(feature = "scruple")]
+            nostrblue_wallets_ui::stores::scruple::trim_tip_config_cache(500);
+            #[cfg(feature = "bch")]
+            nostrblue_wallets_ui::stores::bch::trim_address_cache(500);
+            #[cfg(any(
+                feature = "cashu",
+                feature = "scruple",
+                feature = "bch",
+                feature = "spark"
+            ))]
+            nostrblue_core::stores::clink_store::trim_nip05_offer_cache(128);
+        }
+        TrimLevel::Critical => {
+            #[cfg(feature = "cashu")]
+            nostrblue_wallets_ui::stores::cashu::nutzap_signals::trim_nutzap_info_cache(0);
+            #[cfg(feature = "scruple")]
+            nostrblue_wallets_ui::stores::scruple::trim_tip_config_cache(0);
+            #[cfg(feature = "bch")]
+            nostrblue_wallets_ui::stores::bch::trim_address_cache(0);
+            #[cfg(any(
+                feature = "cashu",
+                feature = "scruple",
+                feature = "bch",
+                feature = "spark"
+            ))]
+            nostrblue_core::stores::clink_store::trim_nip05_offer_cache(0);
+        }
+    }
     lifecycle::run_vertical_trim_hooks(level);
     if matches!(level, TrimLevel::Critical) {
         crate::services::aggregation::clear_interaction_counts_cache();
@@ -839,79 +857,6 @@ fn proxy_change() -> lifecycle::LocalBoxFuture<'static, ()> {
         if crate::platform::http::is_full_proxy_active() {
             crate::services::nests_audio::reconnect::disconnect_all_for_proxy().await;
         }
-    })
-}
-
-#[cfg(feature = "cashu")]
-struct LazyCashuEcashPort;
-
-#[cfg(feature = "cashu")]
-impl lifecycle::CashuEcashPort for LazyCashuEcashPort {
-    fn get_mints_with_balances(&self) -> Vec<(String, u64)> {
-        Vec::new()
-    }
-
-    fn send_tokens(
-        &self,
-        mint: String,
-        amount: u64,
-    ) -> lifecycle::LocalBoxFuture<'static, Result<String, String>> {
-        Box::pin(async move {
-            if !crate::routes::wallets_split::is_wallets_chunk_initialized()
-                && crate::routes::wallets_split::ensure_wallets_loaded().await
-                && crate::routes::wallets_split::is_wallets_chunk_initialized()
-                && let Some(port) = lifecycle::cashu_ecash_port()
-            {
-                return port.send_tokens(mint, amount).await;
-            }
-            Err("Cashu wallet module failed to load".to_string())
-        })
-    }
-
-    fn receive_tokens(
-        &self,
-        token: String,
-    ) -> lifecycle::LocalBoxFuture<'static, Result<u64, String>> {
-        Box::pin(async move {
-            if !crate::routes::wallets_split::is_wallets_chunk_initialized()
-                && crate::routes::wallets_split::ensure_wallets_loaded().await
-                && crate::routes::wallets_split::is_wallets_chunk_initialized()
-                && let Some(port) = lifecycle::cashu_ecash_port()
-            {
-                return port.receive_tokens(token).await;
-            }
-            Err("Cashu wallet module failed to load".to_string())
-        })
-    }
-}
-
-#[cfg(feature = "cashu")]
-fn lazy_cashu_reclaim_proof(
-    proof: nostr_blossom::client::BlossomPaymentProof,
-) -> lifecycle::LocalBoxFuture<'static, ()> {
-    Box::pin(async move {
-        if !crate::routes::wallets_split::is_wallets_chunk_initialized()
-            && crate::routes::wallets_split::ensure_wallets_loaded().await
-            && crate::routes::wallets_split::is_wallets_chunk_initialized()
-        {
-            lifecycle::reclaim_cashu_proof(proof).await;
-        }
-    })
-}
-
-#[cfg(feature = "cashu")]
-fn lazy_cashu_blossom_pay(
-    mints: Vec<String>,
-    amount: u64,
-) -> lifecycle::LocalBoxFuture<'static, Result<nostr_blossom::client::BlossomPaymentProof, String>> {
-    Box::pin(async move {
-        if !crate::routes::wallets_split::is_wallets_chunk_initialized()
-            && crate::routes::wallets_split::ensure_wallets_loaded().await
-            && crate::routes::wallets_split::is_wallets_chunk_initialized()
-        {
-            return lifecycle::pay_blossom_cashu(mints, amount).await;
-        }
-        Err("Cashu wallet module failed to load".to_string())
     })
 }
 
@@ -1965,6 +1910,16 @@ impl lifecycle::PinboardQueryPort for RootPinboardQueryPort {
     }
 }
 
+/// Drop guard that clears a static `AtomicBool` loading flag even if the
+/// owning future is cancelled or panics across an `.await` point.
+struct ResetOnDrop(&'static std::sync::atomic::AtomicBool);
+
+impl Drop for ResetOnDrop {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 #[cfg(feature = "scripture")]
 struct LazyScripturePlacesPort;
 
@@ -1982,8 +1937,9 @@ impl lifecycle::ScripturePlacesPort for LazyScripturePlacesPort {
             if LOADING_GUARD.swap(true, std::sync::atomic::Ordering::SeqCst) {
                 return Err("Scripture places port is still initializing".to_string());
             }
+            let _reset = ResetOnDrop(&LOADING_GUARD);
             let loaded = crate::routes::faith_split::ensure_faith_loaded().await;
-            LOADING_GUARD.store(false, std::sync::atomic::Ordering::SeqCst);
+            drop(_reset);
             if !loaded {
                 return Err("Failed to load Faith & Scripture module".to_string());
             }
@@ -2000,36 +1956,51 @@ impl lifecycle::ScripturePlacesPort for LazyScripturePlacesPort {
 struct LazyAiClientPort;
 
 #[cfg(feature = "ai_chat")]
+fn ai_credentials_value_is_configured(val: &serde_json::Value) -> bool {
+    let has_nonempty_str = |v: Option<&serde_json::Value>| {
+        v.and_then(|x| x.as_str())
+            .is_some_and(|s| !s.trim().is_empty())
+    };
+    let has_ppq = has_nonempty_str(val.get("ppq_api_key"))
+        || val.get("ppq_account").is_some_and(|acct| {
+            has_nonempty_str(acct.get("api_key"))
+                || has_nonempty_str(acct.get("managed_api_key"))
+        });
+    let has_routstr = has_nonempty_str(val.get("routstr_api_key"));
+    let has_custom = val
+        .get("custom_providers")
+        .and_then(|v| v.as_array())
+        .is_some_and(|arr| {
+            arr.iter()
+                .any(|p| has_nonempty_str(p.get("api_key")) && has_nonempty_str(p.get("base_url")))
+        });
+    has_ppq || has_routstr || has_custom
+}
+
+#[cfg(feature = "ai_chat")]
 impl lifecycle::AiClientPort for LazyAiClientPort {
     fn is_configured(&self) -> bool {
-        // Lightweight presence check against local/secure cache without
-        // statically linking `nostrblue-ai-chat` into `main.wasm`.
+        // Lightweight presence check against pending vertical prefs and
+        // local/secure cache without statically linking `nostrblue-ai-chat`
+        // into `main.wasm`.
+        if let Some(pending_val) = lifecycle::snapshot_vertical_prefs_json("ai_credentials")
+            && ai_credentials_value_is_configured(&pending_val)
+        {
+            return true;
+        }
         const KEY: &str = "nostr_blue_ai_provider_state";
-        let raw = crate::platform::secure_storage::get_secret(KEY)
-            .or_else(|| {
-                crate::platform::storage::get::<serde_json::Value>(KEY)
-                    .ok()
-                    .and_then(|v| serde_json::to_string(&v).ok())
-            });
+        let raw = crate::platform::secure_storage::get_secret(KEY).or_else(|| {
+            crate::platform::storage::get::<serde_json::Value>(KEY)
+                .ok()
+                .and_then(|v| serde_json::to_string(&v).ok())
+        });
         let Some(json) = raw else {
             return false;
         };
         let Ok(val) = serde_json::from_str::<serde_json::Value>(&json) else {
             return false;
         };
-        let has_ppq = val
-            .get("ppq_api_key")
-            .and_then(|v| v.as_str())
-            .is_some_and(|s| !s.trim().is_empty());
-        let has_routstr = val
-            .get("routstr_api_key")
-            .and_then(|v| v.as_str())
-            .is_some_and(|s| !s.trim().is_empty());
-        let has_custom = val
-            .get("custom_providers")
-            .and_then(|v| v.as_array())
-            .is_some_and(|arr| !arr.is_empty());
-        has_ppq || has_routstr || has_custom
+        ai_credentials_value_is_configured(&val)
     }
 
     fn complete(
@@ -2042,8 +2013,9 @@ impl lifecycle::AiClientPort for LazyAiClientPort {
             if LOADING_GUARD.swap(true, std::sync::atomic::Ordering::SeqCst) {
                 return Err("AI module is still initializing".to_string());
             }
+            let _reset = ResetOnDrop(&LOADING_GUARD);
             let loaded = crate::routes::ai_chat_split::ensure_ai_chat_loaded().await;
-            LOADING_GUARD.store(false, std::sync::atomic::Ordering::SeqCst);
+            drop(_reset);
             if !loaded {
                 return Err("Failed to load AI Chat module".to_string());
             }
@@ -2080,8 +2052,9 @@ impl lifecycle::GroupQueryPort for LazyGroupQueryPort {
             if LOADING_GUARD.swap(true, std::sync::atomic::Ordering::SeqCst) {
                 return Err("Groups module is still initializing".to_string());
             }
+            let _reset = ResetOnDrop(&LOADING_GUARD);
             let loaded = crate::routes::social_spaces_split::ensure_social_spaces_loaded().await;
-            LOADING_GUARD.store(false, std::sync::atomic::Ordering::SeqCst);
+            drop(_reset);
             if !loaded {
                 return Err("Failed to load Social Spaces module".to_string());
             }
@@ -3346,5 +3319,61 @@ mod tests {
 
         // Duplicate keys must be rejected
         assert!(build_2of3_escrow_conditions(&buyer, &buyer, &daemon, locktime).is_err());
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_wiring_tests {
+    use super::*;
+
+    #[test]
+    fn reset_on_drop_clears_loading_guard_on_early_drop_or_unwind() {
+        static GUARD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        GUARD.store(true, std::sync::atomic::Ordering::SeqCst);
+        {
+            let _reset = ResetOnDrop(&GUARD);
+            assert!(GUARD.load(std::sync::atomic::Ordering::SeqCst));
+        }
+        assert!(
+            !GUARD.load(std::sync::atomic::Ordering::SeqCst),
+            "ResetOnDrop must release LOADING_GUARD on normal scope exit/future drop"
+        );
+
+        GUARD.store(true, std::sync::atomic::Ordering::SeqCst);
+        let panicked = std::panic::catch_unwind(|| {
+            let _reset = ResetOnDrop(&GUARD);
+            panic!("simulated panic during chunk load");
+        });
+        assert!(panicked.is_err());
+        assert!(
+            !GUARD.load(std::sync::atomic::Ordering::SeqCst),
+            "ResetOnDrop must release LOADING_GUARD on unwind"
+        );
+    }
+
+    #[cfg(feature = "ai_chat")]
+    #[test]
+    fn lazy_ai_client_port_detects_ppq_account_and_custom_providers() {
+        let empty = serde_json::json!({
+            "ppq_account": { "credit_id": "abc", "api_key": "", "managed_api_key": null },
+            "routstr_api_key": "   ",
+            "custom_providers": [{ "api_key": "", "base_url": "https://example.com" }]
+        });
+        assert!(!ai_credentials_value_is_configured(&empty));
+
+        let ppq_nested = serde_json::json!({
+            "ppq_account": { "credit_id": "abc", "api_key": "sk-ppq-live", "managed_api_key": null }
+        });
+        assert!(ai_credentials_value_is_configured(&ppq_nested));
+
+        let ppq_managed = serde_json::json!({
+            "ppq_account": { "credit_id": "abc", "api_key": "", "managed_api_key": "sk-managed" }
+        });
+        assert!(ai_credentials_value_is_configured(&ppq_managed));
+
+        let custom_valid = serde_json::json!({
+            "custom_providers": [{ "api_key": "sk-custom", "base_url": "https://api.example.com/v1" }]
+        });
+        assert!(ai_credentials_value_is_configured(&custom_valid));
     }
 }

@@ -1324,6 +1324,12 @@ pub fn apply_settings_granular(next: &AppSettings) {
     }
     if cur.proxy_url != next.proxy_url {
         store.proxy_url().set(next.proxy_url.clone());
+        // Defense-in-depth: keep runtime HTTP + Nostr proxy mirrors synchronized
+        // whenever settings hydration mutates `proxy_url`.
+        if let Err(e) = crate::platform::http::set_http_proxy(next.proxy_url.as_deref()) {
+            log::error!("Failed to synchronize HTTP proxy during settings apply (failing closed): {e}");
+        }
+        crate::stores::nostr_client::set_proxy_mirror(next.proxy_url.clone());
     }
     if cur.story_view_receipts != next.story_view_receipts {
         store.story_view_receipts().set(next.story_view_receipts);
@@ -1436,25 +1442,43 @@ fn detect_legacy_faith_traditions() -> Vec<FaithTradition> {
     detected
 }
 
+/// Synchronously initialize the device-local Tor / SOCKS5 proxy BEFORE any
+/// cached preference blob is applied or any Nostr/HTTP client is created.
+///
+/// Performs a one-time migration from legacy `nostr_blue_settings.proxy_url`
+/// into `DEVICE_PROXY_URL_KEY` so `UserPrefsBlob::apply()` (which rewrites
+/// `nostr_blue_settings` from `load_device_proxy_url()`) can never wipe an
+/// unmigrated proxy setting on cold boot.
+pub fn init_device_proxy_from_storage() {
+    let mut device_proxy = load_device_proxy_url();
+    if device_proxy.is_none()
+        && let Some(cached) = load_cached_settings()
+        && let Some(legacy_proxy) = cached
+            .proxy_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        save_device_proxy_url(Some(legacy_proxy));
+        device_proxy = Some(legacy_proxy.to_string());
+    }
+    if let Err(e) = crate::platform::http::set_http_proxy(device_proxy.as_deref()) {
+        log::error!("Failed to initialize HTTP proxy on boot (failing closed): {e}");
+    }
+    crate::stores::nostr_client::set_proxy_mirror(device_proxy.clone());
+    if dioxus::core::Runtime::try_current().is_some() {
+        SETTINGS.resolve().proxy_url().set(device_proxy);
+    }
+}
+
 /// Initialize settings from localStorage cache (synchronous, for instant UI)
 /// Call this during app init BEFORE async client initialization
 pub fn init_settings_from_cache() {
-    let mut device_proxy = load_device_proxy_url();
+    init_device_proxy_from_storage();
+    let device_proxy = load_device_proxy_url();
     match load_cached_settings() {
         Some(mut cached) => {
             log::info!("Initialized settings from localStorage cache");
-            // One-time migration: promote legacy proxy_url stored inside the
-            // account settings blob into the dedicated device-local key.
-            if device_proxy.is_none()
-                && let Some(legacy_proxy) = cached
-                    .proxy_url
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            {
-                save_device_proxy_url(Some(legacy_proxy));
-                device_proxy = Some(legacy_proxy.to_string());
-            }
             if !cached.faith.configured && !cached.faith.enabled {
                 let legacy = detect_legacy_faith_traditions();
                 if !legacy.is_empty() {
@@ -1466,22 +1490,11 @@ pub fn init_settings_from_cache() {
                 }
             }
             cached.proxy_url = device_proxy.clone();
-            if let Err(e) = crate::platform::http::set_http_proxy(device_proxy.as_deref()) {
-                log::error!("Failed to initialize HTTP proxy (failing closed): {e}");
-            }
-            crate::stores::nostr_client::set_proxy_mirror(device_proxy);
             apply_settings_granular(&cached);
             *SETTINGS_STATE.write() = Nip78LoadState::LoadedDefaults;
         }
         None => {
             log::debug!("No settings cache found or failed to parse");
-            if device_proxy.is_some() {
-                if let Err(e) = crate::platform::http::set_http_proxy(device_proxy.as_deref()) {
-                    log::error!("Failed to initialize HTTP proxy (failing closed): {e}");
-                }
-                crate::stores::nostr_client::set_proxy_mirror(device_proxy.clone());
-                SETTINGS.resolve().proxy_url().set(device_proxy);
-            }
             let legacy = detect_legacy_faith_traditions();
             if !legacy.is_empty() {
                 let mut migrated = SETTINGS.peek().clone();
@@ -2457,5 +2470,35 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(prefs.derive_legacy_payment_method_preference(), "cashu_first");
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn init_device_proxy_restores_and_migrates_legacy_proxy_url() {
+        let _ = crate::platform::storage::delete(super::DEVICE_PROXY_URL_KEY);
+        let legacy = super::AppSettings {
+            proxy_url: Some("socks5h://127.0.0.1:9050".to_string()),
+            ..Default::default()
+        };
+        let _ = crate::platform::storage::set(super::SETTINGS_LOCAL_STORAGE_KEY, &legacy);
+
+        super::init_device_proxy_from_storage();
+
+        assert_eq!(
+            super::load_device_proxy_url().as_deref(),
+            Some("socks5h://127.0.0.1:9050"),
+            "legacy proxy_url must be migrated into DEVICE_PROXY_URL_KEY before prefs hydration"
+        );
+        #[cfg(not(target_arch = "wasm32"))]
+        assert!(
+            crate::stores::nostr_client::is_native_proxy_configured(),
+            "nostr_client proxy mirror must be primed synchronously on cold boot"
+        );
+
+        // Cleanup shared storage state for subsequent tests.
+        let _ = crate::platform::storage::delete(super::DEVICE_PROXY_URL_KEY);
+        let _ = crate::platform::storage::delete(super::SETTINGS_LOCAL_STORAGE_KEY);
+        let _ = crate::platform::http::set_http_proxy(None);
+        crate::stores::nostr_client::set_proxy_mirror(None);
     }
 }

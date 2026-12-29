@@ -116,11 +116,35 @@ mod imp {
         }
     }
 
+    fn active_owner_pubkey_hex() -> Option<String> {
+        crate::stores::auth_store::mirrored_pubkey().and_then(|pk| {
+            crate::utils::nips::nip19::normalize_pubkey(&pk)
+                .ok()
+                .or_else(|| {
+                    let t = pk.trim();
+                    if t.is_empty() {
+                        None
+                    } else {
+                        Some(t.to_ascii_lowercase())
+                    }
+                })
+        })
+    }
+
     pub async fn call(req: CashuWorkerRequest) -> CashuWorkerOutcome {
         if matches!(req, CashuWorkerRequest::Init { .. }) {
             HOST_GEN.fetch_add(1, Ordering::SeqCst);
         }
         let mut guard = HOST.lock().await;
+        if !matches!(req, CashuWorkerRequest::Init { .. } | CashuWorkerRequest::Close)
+            && let Some(owner) = guard.owner_pubkey()
+        {
+            let active = active_owner_pubkey_hex();
+            if active.as_deref() != Some(owner) {
+                log::warn!("Cashu engine owner mismatch; tearing down stale native host");
+                *guard = CashuEngineHost::new();
+            }
+        }
         guard.dispatch(req).await
     }
 
@@ -181,10 +205,26 @@ mod imp {
 
     struct WorkerState {
         worker: Worker,
+        owner_pubkey: Option<String>,
         next_id: u64,
         pending: HashMap<u64, oneshot::Sender<Result<String, String>>>,
         _on_message: Closure<dyn FnMut(MessageEvent)>,
         _on_error: Closure<dyn FnMut(ErrorEvent)>,
+    }
+
+    fn active_owner_pubkey_hex() -> Option<String> {
+        crate::stores::auth_store::mirrored_pubkey().and_then(|pk| {
+            crate::utils::nips::nip19::normalize_pubkey(&pk)
+                .ok()
+                .or_else(|| {
+                    let t = pk.trim();
+                    if t.is_empty() {
+                        None
+                    } else {
+                        Some(t.to_ascii_lowercase())
+                    }
+                })
+        })
     }
 
     thread_local! {
@@ -263,6 +303,7 @@ mod imp {
 
             *cell.borrow_mut() = Some(WorkerState {
                 worker,
+                owner_pubkey: None,
                 next_id: 1,
                 pending: HashMap::new(),
                 _on_message: on_message,
@@ -306,6 +347,36 @@ mod imp {
             };
         }
 
+        // Defense-in-depth: terminate any worker stamped for a different account.
+        let init_owner = match &req {
+            CashuWorkerRequest::Init {
+                account_pubkey_hex, ..
+            } => Some(
+                account_pubkey_hex
+                    .as_deref()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty()),
+            ),
+            _ => None,
+        };
+        let owner_mismatch = CASHU_WORKER.with(|cell| {
+            let slot = cell.borrow();
+            let Some(st) = slot.as_ref() else {
+                return false;
+            };
+            let Some(worker_owner) = st.owner_pubkey.as_deref() else {
+                return false;
+            };
+            match &init_owner {
+                Some(new_owner) => new_owner.as_deref() != Some(worker_owner),
+                None => active_owner_pubkey_hex().as_deref() != Some(worker_owner),
+            }
+        });
+        if owner_mismatch {
+            log::warn!("Cashu Web Worker owner mismatch; terminating stale worker");
+            terminate_and_reset_worker("Cashu worker reset after account change");
+        }
+
         let timeout_secs = match req {
             CashuWorkerRequest::RestoreWalletProofs { .. }
             | CashuWorkerRequest::Init { .. } => RESTORE_WORKER_TIMEOUT_SECS,
@@ -314,6 +385,13 @@ mod imp {
 
         if let Err(error) = ensure_worker() {
             return CashuWorkerOutcome::Err { error };
+        }
+        if let Some(new_owner) = init_owner {
+            CASHU_WORKER.with(|cell| {
+                if let Some(st) = cell.borrow_mut().as_mut() {
+                    st.owner_pubkey = new_owner;
+                }
+            });
         }
         let payload_json = match serde_json::to_string(&req) {
             Ok(s) => s,

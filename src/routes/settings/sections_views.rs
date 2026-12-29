@@ -16,8 +16,16 @@ use super::shell::SettingsShell;
 use super::vanish_modal::DangerZoneSection;
 use crate::components::icons::{
     AlertTriangleIcon, CheckCircleIcon, CpuIcon, EditIcon, ExternalLinkIcon, HeartIcon,
-    InfoIcon, KeyIcon, LockIcon, ShieldIcon, SparklesIcon, SunIcon, TagIcon, UserIcon,
+    InfoIcon, LockIcon, ShieldIcon, SparklesIcon, SunIcon, TagIcon, UserIcon,
 };
+#[cfg(any(
+    feature = "cashu",
+    feature = "mostro",
+    feature = "scruple",
+    feature = "bch",
+    feature = "spark"
+))]
+use crate::components::icons::KeyIcon;
 #[cfg(feature = "scripture")]
 use crate::components::icons::GlobeIcon;
 #[cfg(feature = "native")]
@@ -49,6 +57,13 @@ use dioxus::prelude::*;
 #[component]
 pub(super) fn AccountCategoryContent() -> Element {
     let auth = auth_store::AUTH_STATE.read();
+    #[cfg(any(
+        feature = "cashu",
+        feature = "mostro",
+        feature = "scruple",
+        feature = "bch",
+        feature = "spark"
+    ))]
     let funds_ready = *crate::stores::onboarding::FUNDS_KEY_READY.read();
 
     rsx! {
@@ -85,45 +100,70 @@ pub(super) fn AccountCategoryContent() -> Element {
             }
         }
 
-        // 2. Unified BIP-39 Funds Recovery Phrase
-        if auth.is_authenticated {
-            SettingsSectionCard {
-                title: "Unified Funds Recovery Phrase".to_string(),
-                description: Some(if funds_ready {
-                    let count = crate::stores::onboarding::funds_mnemonic_word_count().unwrap_or(24);
-                    format!("Your {count}-word BIP-39 Funds Phrase is configured and synced encrypted to your relays.")
-                } else {
-                    "Configure a 24-word post-quantum BIP-39 phrase to deterministically back up your built-in wallets.".to_string()
-                }),
-                protocol_tag: Some("BIP-39 · Encrypted".to_string()),
-                icon: Some(rsx! { KeyIcon { class: "w-5 h-5".to_string() } }),
-                tone: if funds_ready { SettingsTone::Emerald } else { SettingsTone::Amber },
-                header_action: Some(rsx! {
-                    SettingsStatusPill {
-                        label: if funds_ready { "Configured".to_string() } else { "Not set".to_string() },
-                        tone: if funds_ready { SettingsTone::Emerald } else { SettingsTone::Amber },
-                    }
-                }),
+        // 2. Unified BIP-39 Funds Recovery Phrase (excluded in Play Store builds)
+        {
+            #[cfg(any(
+                feature = "cashu",
+                feature = "mostro",
+                feature = "scruple",
+                feature = "bch",
+                feature = "spark"
+            ))]
+            {
+                if auth.is_authenticated {
+                    rsx! {
+                        SettingsSectionCard {
+                            title: "Unified Funds Recovery Phrase".to_string(),
+                            description: Some(if funds_ready {
+                                let count = crate::stores::onboarding::funds_mnemonic_word_count().unwrap_or(24);
+                                format!("Your {count}-word BIP-39 Funds Phrase is configured and synced encrypted to your relays.")
+                            } else {
+                                "Configure a 24-word post-quantum BIP-39 phrase to deterministically back up your built-in wallets.".to_string()
+                            }),
+                            protocol_tag: Some("BIP-39 · Encrypted".to_string()),
+                            icon: Some(rsx! { KeyIcon { class: "w-5 h-5".to_string() } }),
+                            tone: if funds_ready { SettingsTone::Emerald } else { SettingsTone::Amber },
+                            header_action: Some(rsx! {
+                                SettingsStatusPill {
+                                    label: if funds_ready { "Configured".to_string() } else { "Not set".to_string() },
+                                    tone: if funds_ready { SettingsTone::Emerald } else { SettingsTone::Amber },
+                                }
+                            }),
 
-                div { class: "flex items-center gap-2 flex-wrap",
-                    button {
-                        r#type: "button",
-                        class: "px-3.5 py-2 rounded-xl border border-border bg-background hover:bg-accent text-xs font-medium text-foreground transition cursor-pointer",
-                        onclick: move |_| {
-                            *crate::stores::onboarding::FUNDS_KEY_MODAL_OPEN.write() = true;
-                        },
-                        if funds_ready {
-                            "Update / Import Phrase"
-                        } else {
-                            "Set Up Funds Phrase"
+                            div { class: "flex items-center gap-2 flex-wrap",
+                                button {
+                                    r#type: "button",
+                                    class: "px-3.5 py-2 rounded-xl border border-border bg-background hover:bg-accent text-xs font-medium text-foreground transition cursor-pointer",
+                                    onclick: move |_| {
+                                        *crate::stores::onboarding::FUNDS_KEY_MODAL_OPEN.write() = true;
+                                    },
+                                    if funds_ready {
+                                        "Update / Import Phrase"
+                                    } else {
+                                        "Set Up Funds Phrase"
+                                    }
+                                }
+                                Link {
+                                    to: Route::Welcome {},
+                                    class: "px-3.5 py-2 rounded-xl bg-blue-500 hover:bg-blue-600 text-white text-xs font-semibold transition",
+                                    "Guided Setup"
+                                }
+                            }
                         }
                     }
-                    Link {
-                        to: Route::Welcome {},
-                        class: "px-3.5 py-2 rounded-xl bg-blue-500 hover:bg-blue-600 text-white text-xs font-semibold transition",
-                        "Guided Setup"
-                    }
+                } else {
+                    rsx! {}
                 }
+            }
+            #[cfg(not(any(
+                feature = "cashu",
+                feature = "mostro",
+                feature = "scruple",
+                feature = "bch",
+                feature = "spark"
+            )))]
+            {
+                rsx! {}
             }
         }
 

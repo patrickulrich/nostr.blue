@@ -88,7 +88,30 @@ mod imp {
         }
     }
 
+    fn active_owner_pubkey_hex() -> Option<String> {
+        crate::stores::auth_store::mirrored_pubkey().map(|s| s.trim().to_ascii_lowercase())
+    }
+
     pub async fn call(req: BchWorkerRequest) -> Result<BchWorkerResponse, String> {
+        if !matches!(
+            req,
+            BchWorkerRequest::Init { .. }
+                | BchWorkerRequest::Shutdown
+                | BchWorkerRequest::PurgeAccountBlobs { .. }
+                | BchWorkerRequest::DisconnectFulcrum
+        ) {
+            let mut guard = ENGINE.lock().await;
+            if let Some(holder) = guard.as_ref() {
+                let active = active_owner_pubkey_hex();
+                if active.as_deref() != Some(holder.owner_pubkey.trim().to_ascii_lowercase().as_str())
+                {
+                    log::warn!("BCH native engine owner mismatch; tearing down stale engine");
+                    *guard = None;
+                    drop(guard);
+                    stop_fulcrum_ws();
+                }
+            }
+        }
         match req {
             BchWorkerRequest::Init {
                 owner_pubkey,
@@ -639,10 +662,15 @@ mod imp {
 
     struct WorkerState {
         worker: Worker,
+        owner_pubkey: Option<String>,
         next_id: u64,
         pending: HashMap<u64, oneshot::Sender<Result<String, String>>>,
         _on_message: Closure<dyn FnMut(MessageEvent)>,
         _on_error: Closure<dyn FnMut(ErrorEvent)>,
+    }
+
+    fn active_owner_pubkey_hex() -> Option<String> {
+        crate::stores::auth_store::mirrored_pubkey().map(|s| s.trim().to_ascii_lowercase())
     }
 
     thread_local! {
@@ -771,6 +799,7 @@ mod imp {
 
             *cell.borrow_mut() = Some(WorkerState {
                 worker,
+                owner_pubkey: None,
                 next_id: 1,
                 pending: HashMap::new(),
                 _on_message: on_message,
@@ -785,7 +814,37 @@ mod imp {
             shutdown_sync();
             return Ok(BchWorkerResponse::Ok);
         }
+        let init_owner = match &req {
+            BchWorkerRequest::Init { owner_pubkey, .. } => {
+                Some(owner_pubkey.trim().to_ascii_lowercase())
+            }
+            _ => None,
+        };
+        let owner_mismatch = WORKER.with(|cell| {
+            let slot = cell.borrow();
+            let Some(st) = slot.as_ref() else {
+                return false;
+            };
+            let Some(worker_owner) = st.owner_pubkey.as_deref() else {
+                return false;
+            };
+            match &init_owner {
+                Some(new_owner) => new_owner.as_str() != worker_owner,
+                None => active_owner_pubkey_hex().as_deref() != Some(worker_owner),
+            }
+        });
+        if owner_mismatch {
+            log::warn!("BCH Web Worker owner mismatch; terminating stale worker");
+            terminate_and_reset_worker("BCH worker reset after account change");
+        }
         ensure_worker()?;
+        if let Some(new_owner) = init_owner {
+            WORKER.with(|cell| {
+                if let Some(st) = cell.borrow_mut().as_mut() {
+                    st.owner_pubkey = Some(new_owner);
+                }
+            });
+        }
         let payload_json = serde_json::to_string(&req)
             .map_err(|e| format!("Failed serializing BCH worker request: {e}"))?;
 

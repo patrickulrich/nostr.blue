@@ -45,12 +45,20 @@ use crate::localstore::EngineLocalstore;
 
 const MELT_INPUT_FEE_FIXED_POINT_LIMIT: usize = 16;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LocalstoreIdentity {
+    account_pubkey_hex: Option<String>,
+    seed_tag: Option<String>,
+    data_dir: Option<String>,
+}
+
 /// Stateful Cashu CDK engine host owning the active `WalletRepository` and
 /// `EngineLocalstore`.
 #[derive(Default)]
 pub struct CashuEngineHost {
     repo: Option<Arc<WalletRepository>>,
     localstore: Option<EngineLocalstore>,
+    localstore_identity: Option<LocalstoreIdentity>,
     proxy_url: Option<String>,
 }
 
@@ -61,6 +69,12 @@ impl CashuEngineHost {
 
     pub fn is_initialized(&self) -> bool {
         self.repo.is_some()
+    }
+
+    pub fn owner_pubkey(&self) -> Option<&str> {
+        self.localstore_identity
+            .as_ref()
+            .and_then(|id| id.account_pubkey_hex.as_deref())
     }
 
     #[cfg(feature = "native")]
@@ -108,6 +122,7 @@ impl CashuEngineHost {
                 if let Some(ls) = self.localstore.take() {
                     ls.close();
                 }
+                self.localstore_identity = None;
                 self.proxy_url = None;
                 Ok(CashuWorkerResponse::Unit)
             }
@@ -797,10 +812,32 @@ impl CashuEngineHost {
         seed.copy_from_slice(&seed_bytes);
         seed_bytes.zeroize();
 
-        // Reuse existing localstore if already open; otherwise open it now.
+        let norm_account = account_pubkey_hex
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let desired_identity = LocalstoreIdentity {
+            account_pubkey_hex: norm_account.clone(),
+            seed_tag: seed_tag.clone(),
+            data_dir: data_dir.clone(),
+        };
+
+        // Close and reopen localstore whenever the account, seed tag, or data_dir changes
+        // (e.g. account switch or 12->24 Funding Key rotation without an intermediate Close).
+        if self.localstore.is_some()
+            && self.localstore_identity.as_ref() != Some(&desired_identity)
+        {
+            self.repo = None;
+            if let Some(ls) = self.localstore.take() {
+                ls.close();
+            }
+            self.localstore_identity = None;
+        }
+
+        // Reuse existing localstore only when identity matches; otherwise open it now.
         let legacy_claim_stamp = if self.localstore.is_none() {
             let (ls, stamp) = EngineLocalstore::open(
-                account_pubkey_hex.as_deref(),
+                norm_account.as_deref(),
                 seed_tag.as_deref(),
                 data_dir.as_deref(),
                 legacy_claimed_on_host,
@@ -809,6 +846,7 @@ impl CashuEngineHost {
             .await
             .map_err(|e| CashuEngineError::new(CashuErrorKind::Database, e))?;
             self.localstore = Some(ls);
+            self.localstore_identity = Some(desired_identity);
             stamp
         } else {
             None

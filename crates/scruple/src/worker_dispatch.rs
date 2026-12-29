@@ -669,6 +669,10 @@ where
         self.observer.clear();
     }
 
+    pub fn active_owner_pubkey(&self) -> Option<&str> {
+        self.active.as_ref().map(|a| a.owner_pubkey.as_str())
+    }
+
     fn require_active(&self) -> Result<&ActiveEngines<T, S, P, C>, proto::ScrupleError> {
         self.active
             .as_ref()
