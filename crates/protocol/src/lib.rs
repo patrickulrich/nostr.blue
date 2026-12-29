@@ -28,6 +28,7 @@ pub mod list_kinds;
 pub mod local_blob;
 pub mod marmot_media;
 pub mod marmot_types;
+pub mod messaging_types;
 pub mod private_lists;
 pub mod media;
 pub mod media_placeholder;

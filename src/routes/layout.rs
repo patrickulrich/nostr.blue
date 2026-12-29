@@ -68,6 +68,7 @@ fn mobile_header_title(route: &Route) -> &'static str {
         Section::Dvm => "DVMs",
         Section::AIChat => "AI Chat",
         Section::DMs => "Messages",
+        Section::Marmot => "Marmot",
         Section::Photos => "Photos",
         Section::VoiceMessages => "Voice",
         Section::Polls => "Polls",

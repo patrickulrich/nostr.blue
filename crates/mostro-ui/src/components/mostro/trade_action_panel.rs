@@ -279,8 +279,7 @@ pub fn TradeActionPanel(props: TradeActionPanelProps) -> Element {
         .map(|r| r.config)
         .or_else(crate::stores::mostro::node_config::try_get);
     let node_fee = node_cfg.as_ref().and_then(|n| n.fee);
-    let book_sats = t.sats_amount.unwrap_or(0).max(0) as u64;
-    let sats_for_gen = crate::stores::mostro::flow::expected_buyer_net_sats(book_sats, node_fee);
+    let sats_for_gen = t.effective_buyer_payout_sats(node_fee).unwrap_or(0);
     let bond_payout_sats = t.bond_payout_amount_sats.unwrap_or(0).max(0) as u64;
 
     rsx! {
@@ -328,6 +327,8 @@ pub fn TradeActionPanel(props: TradeActionPanelProps) -> Element {
                         value: payout_invoice_input,
                         expected_sats: (sats_for_gen > 0).then_some(sats_for_gen),
                         is_fixed_sats: sats_for_gen > 0,
+                        daemon_config: node_cfg.clone(),
+                        enforce_min_order: true,
                         label: i18n::tr("mostro.payout_invoice").to_string(),
                         disabled: props.busy,
                     }
@@ -374,6 +375,8 @@ pub fn TradeActionPanel(props: TradeActionPanelProps) -> Element {
                         value: bond_invoice_input,
                         expected_sats: (bond_payout_sats > 0).then_some(bond_payout_sats),
                         is_fixed_sats: bond_payout_sats > 0,
+                        daemon_config: node_cfg.clone(),
+                        enforce_min_order: false,
                         label: "Bond Payout Invoice or Lightning Address".to_string(),
                         disabled: props.busy || bond_claim_expired,
                     }

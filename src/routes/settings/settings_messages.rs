@@ -1,0 +1,200 @@
+//! Dedicated Messaging & Protocol Feeds Settings Page (`/settings/messages`).
+//!
+//! Controls:
+//! - Enabled messaging protocols in the unified `/dms` inbox & background watchers
+//!   (`NIP-17`, `NIP-04`, `Marmot MLS` ON by default; `NIP-29`, `NIP-28` opt-in)
+//! - NIP-29 relay-group inbox layout (`Inline` vs. `GroupedByRelay`)
+//! - Marmot default disappearing message timer (`Off` / `1h` / `24h` / `7d` / `30d` / `90d`)
+//! - Privacy-safe link previews toggle for Marmot chats (default Off)
+//! - NIP-17 Known conversation media auto-decryption toggle
+
+use super::catalog::SettingsCategory;
+use super::shell::SettingsShell;
+use crate::components::icons::{ClockIcon, LockIcon, MessageCircleIcon, ShieldIcon};
+use crate::components::{
+    SegmentedChoice, SettingsNavRow, SettingsSectionCard, SettingsSegmentedRow, SettingsStatusPill,
+    SettingsToggleRow, SettingsTone,
+};
+use crate::routes::Route;
+use crate::stores::dms;
+use dioxus::prelude::*;
+use nostrblue_protocol::messaging_types::{ChatFeedType, Nip29InboxMode};
+
+const DISAPPEARING_PRESETS: &[(u64, &str)] = &[
+    (0, "Off"),
+    (3_600, "1h"),
+    (86_400, "24h"),
+    (7 * 86_400, "7d"),
+    (30 * 86_400, "30d"),
+    (90 * 86_400, "90d"),
+];
+
+fn nip29_mode_to_value(mode: Nip29InboxMode) -> &'static str {
+    match mode {
+        Nip29InboxMode::Inline => "inline",
+        Nip29InboxMode::GroupedByRelay => "grouped_by_relay",
+    }
+}
+
+fn nip29_mode_from_value(val: &str) -> Nip29InboxMode {
+    match val {
+        "grouped_by_relay" => Nip29InboxMode::GroupedByRelay,
+        _ => Nip29InboxMode::Inline,
+    }
+}
+
+#[component]
+pub fn SettingsMessages() -> Element {
+    let prefs = dms::DM_PREFS.read().clone();
+    let nip29_enabled = prefs.enabled_chat_feeds.contains(&ChatFeedType::Nip29);
+    let enabled_count = prefs.enabled_chat_feeds.len();
+    let kp_ready = nostrblue_core::lifecycle::MARMOT_KEY_PACKAGE_REF
+        .read()
+        .is_some();
+
+    rsx! {
+        SettingsShell {
+            active_category: SettingsCategory::Notifications,
+            page_title: "Messages & Protocols".to_string(),
+            page_subtitle: Some("Choose which protocols appear in /dms, NIP-29 layout, and Marmot defaults".to_string()),
+
+            // 1. Unified Inbox Protocols
+            SettingsSectionCard {
+                title: "Unified Inbox Protocols".to_string(),
+                description: Some("Select which messaging protocols appear in /dms and run background watchers. Standalone workspaces (/marmot, /groups, /chats) remain available even when toggled off here.".to_string()),
+                protocol_tag: Some("Synced · NIP-78".to_string()),
+                icon: Some(rsx! { MessageCircleIcon { class: "w-5 h-5".to_string() } }),
+                tone: SettingsTone::Primary,
+                header_action: Some(rsx! {
+                    SettingsStatusPill {
+                        label: format!("{enabled_count} active"),
+                        tone: SettingsTone::Primary,
+                    }
+                }),
+
+                div { class: "space-y-2.5",
+                    for feed in ChatFeedType::ALL {
+                        {
+                            let checked = prefs.enabled_chat_feeds.contains(&feed);
+                            rsx! {
+                                SettingsToggleRow {
+                                    key: "{feed.short_label()}",
+                                    title: feed.label().to_string(),
+                                    description: Some(feed.description().to_string()),
+                                    checked,
+                                    on_change: move |next| {
+                                        dms::set_feed_enabled(feed, next);
+                                    },
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if nip29_enabled {
+                    div { class: "pt-3 border-t border-border/60",
+                        SettingsSegmentedRow {
+                            title: "NIP-29 Relay Groups Layout".to_string(),
+                            description: Some("Show joined NIP-29 relay groups inline alongside DMs, or collapse them into one folder row per relay.".to_string()),
+                            options: vec![
+                                SegmentedChoice::new("inline", "Inline"),
+                                SegmentedChoice::new("grouped_by_relay", "Grouped by relay"),
+                            ],
+                            selected: nip29_mode_to_value(prefs.nip29_inbox_mode).to_string(),
+                            on_select: move |val: String| {
+                                dms::set_nip29_inbox_mode(nip29_mode_from_value(&val));
+                            },
+                        }
+                    }
+                }
+            }
+
+            // 2. Marmot (MLS) Privacy & Retention Defaults
+            SettingsSectionCard {
+                title: "Marmot (MLS) Defaults".to_string(),
+                description: Some("End-to-end encrypted MLS messaging preferences, default disappearing timer, and KeyPackage status.".to_string()),
+                protocol_tag: Some("RFC 9420 · MDK".to_string()),
+                icon: Some(rsx! { LockIcon { class: "w-5 h-5".to_string() } }),
+                tone: SettingsTone::Emerald,
+                header_action: Some(rsx! {
+                    SettingsStatusPill {
+                        label: if kp_ready { "KeyPackage active".to_string() } else { "Not published".to_string() },
+                        tone: if kp_ready { SettingsTone::Emerald } else { SettingsTone::Neutral },
+                    }
+                }),
+
+                div { class: "space-y-3",
+                    div { class: "space-y-2",
+                        div { class: "flex items-center gap-2",
+                            ClockIcon { class: "w-4 h-4 text-muted-foreground".to_string() }
+                            span { class: "text-sm font-medium text-foreground",
+                                "Default Disappearing Timer for New Chats"
+                            }
+                        }
+                        p { class: "text-xs text-muted-foreground",
+                            "Pre-selects the 0x8005 retention period when creating a new Marmot chat or group. Existing groups keep their own epoch timer."
+                        }
+                        div { class: "flex flex-wrap gap-1.5 pt-0.5",
+                            for &(secs, label) in DISAPPEARING_PRESETS {
+                                {
+                                    let active = prefs.marmot_default_disappearing_secs == secs;
+                                    rsx! {
+                                        button {
+                                            key: "marmot-ttl-{secs}",
+                                            r#type: "button",
+                                            class: if active {
+                                                "px-3 py-1.5 rounded-lg text-xs font-semibold bg-primary text-primary-foreground transition cursor-pointer"
+                                            } else {
+                                                "px-3 py-1.5 rounded-lg text-xs font-medium bg-muted/60 text-muted-foreground hover:text-foreground hover:bg-accent transition cursor-pointer"
+                                            },
+                                            onclick: move |_| {
+                                                dms::set_marmot_default_disappearing_secs(secs);
+                                            },
+                                            "{label}"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    div { class: "pt-2 border-t border-border/60 space-y-2.5",
+                        SettingsToggleRow {
+                            title: "Fetch link previews in Marmot chats".to_string(),
+                            description: Some("Off by default to prevent third-party servers from seeing URLs shared inside encrypted MLS groups.".to_string()),
+                            checked: prefs.marmot_link_previews_enabled,
+                            on_change: move |checked| {
+                                dms::set_marmot_link_previews_enabled(checked);
+                            },
+                        }
+                        SettingsNavRow {
+                            to: Route::MarmotDevices {},
+                            title: "Linked Devices & KeyPackages".to_string(),
+                            subtitle: Some("Inspect active post-quantum & classical KeyPackages, rotate keys, and pair sibling devices via SAS emojis.".to_string()),
+                            icon: Some(rsx! { LockIcon { class: "w-4 h-4".to_string() } }),
+                            tone: SettingsTone::Emerald,
+                        }
+                    }
+                }
+            }
+
+            // 3. Direct Message Media Privacy
+            SettingsSectionCard {
+                title: "Direct Message Media Privacy".to_string(),
+                description: Some("Control automatic encrypted attachment decryption for NIP-17 conversations.".to_string()),
+                protocol_tag: Some("NIP-17".to_string()),
+                icon: Some(rsx! { ShieldIcon { class: "w-5 h-5".to_string() } }),
+                tone: SettingsTone::Cyan,
+
+                SettingsToggleRow {
+                    title: "Auto-decrypt media in Known conversations".to_string(),
+                    description: Some("Automatically download and decrypt kind-15 encrypted attachments from known contacts. Message Requests always remain click-to-decrypt.".to_string()),
+                    checked: prefs.auto_decrypt_known_media,
+                    on_change: move |checked| {
+                        dms::set_auto_decrypt_known_media(checked);
+                    },
+                }
+            }
+        }
+    }
+}

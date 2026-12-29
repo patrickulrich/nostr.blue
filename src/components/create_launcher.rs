@@ -58,6 +58,7 @@ pub fn render_create_action_icon(action: CreateAction, class: &str) -> Element {
         CreateAction::Site => rsx! { GlobeIcon { class: cls } },
         CreateAction::WebBookmark => rsx! { LinkIcon { class: cls } },
         CreateAction::DirectMessage => rsx! { MailIcon { class: cls } },
+        CreateAction::MarmotGroup => rsx! { LockIcon { class: cls } },
     }
 }
 

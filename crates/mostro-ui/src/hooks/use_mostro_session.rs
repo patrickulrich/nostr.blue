@@ -358,7 +358,7 @@ pub fn use_mostro_session() {
 
                 let trade_changed = trade.status != old_status || trade != trade_before;
                 let viewing_this_trade = ACTIVE_TRADE_VIEW_ID
-                    .read()
+                    .peek()
                     .as_deref()
                     .is_some_and(|open_id| {
                         open_id == trade.order_id || open_id == original_order_id
@@ -407,7 +407,7 @@ pub fn use_mostro_session() {
                         }
 
                         // Schedule a delayed own-reputation refresh so newly received ratings reflect.
-                        if !*crate::stores::mostro::MOSTRO_PRIVACY_MODE.read() {
+                        if !*crate::stores::mostro::MOSTRO_PRIVACY_MODE.peek() {
                             let rep_session = session;
                             crate::platform::spawn::spawn_forever_catch_unwind(
                                 "mostro_rep_refresh",
@@ -525,8 +525,21 @@ pub fn use_mostro_session() {
 
                 let is_me = decoded.sender == route.my_trade_pubkey;
                 let (content, attachments) = chat_log::decode_chat_content(&decoded.content);
+                // M3: If a solver DM arrives before `trade.dispute_id` is hydrated,
+                // persist under `order-{order_id}` fallback instead of dropping.
+                // Once `dispute_id` is known, migrate any early fallback entries cleanly.
+                let effective_dispute_id = if route.is_solver {
+                    if let Some(ref did) = route.dispute_id {
+                        chat_log::migrate_dispute_fallback_key(&route.order_id, did);
+                        Some(did.clone())
+                    } else {
+                        Some(format!("order-{}", route.order_id))
+                    }
+                } else {
+                    None
+                };
                 let history_key = if route.is_solver {
-                    chat_log::ChatHistory::Dispute(route.dispute_id.clone())
+                    chat_log::ChatHistory::Dispute(effective_dispute_id.clone())
                 } else {
                     chat_log::ChatHistory::Trade(route.order_id.clone())
                 };
@@ -540,6 +553,8 @@ pub fn use_mostro_session() {
                 };
                 let newly_saved = if !chat_log::ChatMsg::is_in(&existing, &msg) {
                     existing.push(msg);
+                    // `history_key.save(...)` already bumps `CHAT_UNREAD_VERSION` once (`M2`),
+                    // avoiding redundant 2x/3x re-render storms per incoming message.
                     history_key.save(&existing);
                     true
                 } else {
@@ -550,26 +565,20 @@ pub fn use_mostro_session() {
                 // unread counters & OS alerts so open panes immediately reflect
                 // messages sent from another device.
                 if is_me {
-                    if newly_saved {
-                        chat_read_state::bump_unread_version();
-                    }
                     return;
                 }
 
                 let viewing_this_trade = ACTIVE_TRADE_VIEW_ID
-                    .read()
+                    .peek()
                     .as_deref()
                     .is_some_and(|open_id| open_id == route.order_id);
                 if viewing_this_trade {
-                    if newly_saved {
-                        chat_read_state::bump_unread_version();
-                    }
                     return;
                 }
 
                 if newly_saved {
                     if route.is_solver {
-                        if let Some(ref did) = route.dispute_id {
+                        if let Some(ref did) = effective_dispute_id {
                             chat_read_state::record_incoming_unread(did, chat_read_state::DISPUTE);
                         }
                     } else {

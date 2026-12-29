@@ -71,6 +71,61 @@ pub fn extract_peer_escrow_bundle(text: &str) -> Option<CashuPeerEscrowBundle> {
     serde_json::from_str::<CashuPeerEscrowBundle>(raw).ok()
 }
 
+/// Decode `token` offline and verify its sum of proof amounts matches
+/// `expected_sats` **exactly** when `expected_sats > 0` (`mostrod` rejects
+/// fee-inflated or short 2-of-3 tokens with `CantDo(InvalidCashuToken)`).
+pub fn validate_escrow_token_exact_amount(token: &str, expected_sats: u64) -> Result<u64, String> {
+    let decoded = nostrblue_protocol::cashu_types::decode_cashu_token_offline(token.trim())
+        .map_err(|e| format!("Invalid Cashu escrow token: {e}"))?;
+    if decoded.secrets.is_empty() {
+        return Err("Cashu escrow token contains no proofs.".to_string());
+    }
+    if expected_sats > 0 && decoded.total_amount != expected_sats {
+        return Err(format!(
+            "Cashu escrow token amount ({} sats) does not match order amount ({expected_sats} sats). Mostro requires the locked 2-of-3 token to equal the exact order amount.",
+            decoded.total_amount
+        ));
+    }
+    Ok(decoded.total_amount)
+}
+
+/// Extract the effective NUT-11 `locktime` unix timestamp from a Cashu 2-of-3
+/// escrow token's proof secrets (taking the maximum locktime across all proofs,
+/// since solo refund requires every proof's locktime to have elapsed).
+pub fn extract_token_locktime(token: &str) -> Option<i64> {
+    let decoded = nostrblue_protocol::cashu_types::decode_cashu_token_offline(token.trim()).ok()?;
+    let mut max_locktime: Option<i64> = None;
+    for secret in &decoded.secrets {
+        let Ok(json) = serde_json::from_str::<serde_json::Value>(secret) else {
+            continue;
+        };
+        let Some(tags) = json
+            .as_array()
+            .and_then(|arr| arr.get(1))
+            .and_then(|obj| obj.get("tags"))
+            .and_then(|t| t.as_array())
+        else {
+            continue;
+        };
+        for tag in tags {
+            let Some(parts) = tag.as_array() else {
+                continue;
+            };
+            if parts.first().and_then(|v| v.as_str()) == Some("locktime")
+                && let Some(raw_lt) = parts.get(1)
+            {
+                let parsed = raw_lt
+                    .as_i64()
+                    .or_else(|| raw_lt.as_str().and_then(|s| s.trim().parse::<i64>().ok()));
+                if let Some(lt) = parsed.filter(|&v| v > 0) {
+                    max_locktime = Some(max_locktime.map_or(lt, |prev| prev.max(lt)));
+                }
+            }
+        }
+    }
+    max_locktime
+}
+
 /// Submit an externally created (or locally locked) 2-of-3 Cashu token to the
 /// Mostro daemon via `Action::AddCashuEscrow(Payload::CashuLockProof)`.
 /// Works on ALL targets including `playstore`.
@@ -90,6 +145,11 @@ pub async fn submit_cashu_escrow_proof(
     }
     let mut trade =
         trade_store::find_by_order_id(order_id).ok_or("Trade not found locally.")?;
+    let expected_sats = trade
+        .sats_amount
+        .and_then(|s| u64::try_from(s).ok())
+        .unwrap_or(0);
+    validate_escrow_token_exact_amount(&token, expected_sats)?;
     let order_uuid = Uuid::parse_str(&trade.order_id)
         .map_err(|_| "Wait for daemon confirmation before locking Cashu escrow.".to_string())?;
     let buyer_pubkey = trade
@@ -333,5 +393,52 @@ mod tests {
         let encoded = format_peer_escrow_bundle(&bundle).unwrap();
         let decoded = extract_peer_escrow_bundle(&encoded).expect("must extract");
         assert_eq!(decoded, bundle);
+    }
+
+    fn make_cashu_a_token(amount: u64, locktime: Option<i64>) -> String {
+        use base64::Engine;
+        let secret = match locktime {
+            Some(lt) => serde_json::json!([
+                "P2PK",
+                {
+                    "nonce": "abcd",
+                    "data": "02".to_string() + &"11".repeat(32),
+                    "tags": [["n_sigs", "2"], ["locktime", lt.to_string()]]
+                }
+            ])
+            .to_string(),
+            None => "plain-secret".to_string(),
+        };
+        let body = serde_json::json!({
+            "token": [{
+                "mint": "https://mint.example.com",
+                "proofs": [{
+                    "id": "009a1f293253e41e",
+                    "amount": amount,
+                    "secret": secret,
+                    "C": "02".to_string() + &"22".repeat(32)
+                }]
+            }],
+            "unit": "sat"
+        });
+        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(&body).unwrap());
+        format!("cashuA{b64}")
+    }
+
+    #[test]
+    fn escrow_token_exact_amount_and_locktime_validation() {
+        let exact = make_cashu_a_token(10_000, Some(1_750_000_000));
+        assert_eq!(validate_escrow_token_exact_amount(&exact, 10_000).unwrap(), 10_000);
+        // Fee-inflated token (10,002 instead of 10,000) must be rejected before submission.
+        let inflated = make_cashu_a_token(10_002, Some(1_750_000_000));
+        assert!(validate_escrow_token_exact_amount(&inflated, 10_000).is_err());
+        // Short token must also be rejected.
+        let short = make_cashu_a_token(9_999, Some(1_750_000_000));
+        assert!(validate_escrow_token_exact_amount(&short, 10_000).is_err());
+        // NUT-11 locktime is parsed directly from proof secrets.
+        assert_eq!(extract_token_locktime(&exact), Some(1_750_000_000));
+        let no_lt = make_cashu_a_token(10_000, None);
+        assert_eq!(extract_token_locktime(&no_lt), None);
     }
 }

@@ -205,13 +205,18 @@ pub fn clear_all_for_account(account_pubkey: Option<&str>) {
 
     // Also sweep legacy unscoped and scoped keys referenced by cached trades.
     if dioxus::core::Runtime::try_current().is_some() {
-        let trades = super::trade_store::TRADES.read().clone();
+        let trades = super::trade_store::TRADES.peek().clone();
         for trade in &trades {
             let _ = crate::platform::storage::delete(&chat_storage_key_for(
                 account_pubkey,
                 &trade.order_id,
             ));
             let _ = crate::platform::storage::delete(&legacy_chat_storage_key(&trade.order_id));
+            let fallback_dispute = format!("order-{}", trade.order_id);
+            let _ = crate::platform::storage::delete(&dispute_chat_storage_key_for(
+                account_pubkey,
+                &fallback_dispute,
+            ));
             if let Some(ref did) = trade.dispute_id {
                 let _ = crate::platform::storage::delete(&dispute_chat_storage_key_for(
                     account_pubkey,
@@ -221,6 +226,33 @@ pub fn clear_all_for_account(account_pubkey: Option<&str>) {
             }
         }
     }
+}
+
+/// Migrate any early solver DMs persisted under the `order-{order_id}` fallback
+/// key before `trade.dispute_id` arrived into the canonical `dispute_id` log (`M3`).
+pub fn migrate_dispute_fallback_key(order_id: &str, dispute_id: &str) {
+    let fallback_id = format!("order-{order_id}");
+    if fallback_id == dispute_id {
+        return;
+    }
+    let fallback_msgs = load_dispute_chat_messages(&fallback_id);
+    if fallback_msgs.is_empty() {
+        return;
+    }
+    let mut target = load_dispute_chat_messages(dispute_id);
+    let mut changed = false;
+    for m in fallback_msgs {
+        if !DisputeChatMsg::is_in(&target, &m) {
+            target.push(m);
+            changed = true;
+        }
+    }
+    if changed {
+        use nostrblue_protocol::CompactSortExt;
+        target.sort_compact_by_key(|m| m.timestamp);
+        save_dispute_chat_messages(dispute_id, &target);
+    }
+    let _ = crate::platform::storage::delete(&dispute_chat_storage_key(&fallback_id));
 }
 
 impl ChatMsg {
@@ -386,6 +418,17 @@ impl From<ChatMsg> for DisputeChatMsg {
 }
 
 impl DisputeChatMsg {
+    /// Whether `msg` is already in `messages`: same sender, timestamp, content,
+    /// and attachment.
+    pub fn is_in(messages: &[DisputeChatMsg], msg: &DisputeChatMsg) -> bool {
+        messages.iter().any(|m| {
+            m.sender_hex == msg.sender_hex
+                && m.timestamp == msg.timestamp
+                && m.content == msg.content
+                && m.attachment == msg.attachment
+        })
+    }
+
     /// The same message as the trade chat's shape, for showing: its one
     /// attachment is the list.
     pub fn into_chat_msg(self) -> ChatMsg {

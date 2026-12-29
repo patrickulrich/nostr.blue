@@ -86,7 +86,7 @@ fn write_cache(list: &[SavedAttestation]) {
 }
 
 pub fn init_from_cache() {
-    if SAVED_ATTESTATIONS.read().is_empty() {
+    if SAVED_ATTESTATIONS.peek().is_empty() {
         let cached = read_cache();
         if !cached.is_empty() {
             *SAVED_ATTESTATIONS.write() = cached;

@@ -100,7 +100,7 @@ pub async fn send_tokens(mint_url: String, amount: u64) -> Result<String, String
     let result = super::internal::try_operation_or_recover(
         &mint_url,
         all_proofs.clone(),
-        execute_send_with_retry(&mint_url, amount, all_proofs, None, false),
+        execute_send_with_retry(&mint_url, amount, all_proofs, None, false, true),
     )
     .await;
     let (token_string, keep_proofs, non_unspent_proofs, protected_secrets) = match result {
@@ -233,12 +233,38 @@ pub async fn send_tokens_p2pk(
 }
 
 /// Send ecash tokens locked under custom NUT-10/11 spending conditions
-/// (e.g. 2-of-3 P2PK multisig with seller-recovery locktime for Mostro Cashu escrow).
+/// (e.g. P2PK nutzaps where the recipient's swap fee is included in the token).
 pub async fn send_tokens_with_conditions(
     mint_url: String,
     amount: u64,
     spending_conditions: CashuSpendingConditionsSpec,
     use_p2bk: bool,
+) -> Result<String, String> {
+    send_tokens_with_conditions_inner(mint_url, amount, spending_conditions, use_p2bk, true).await
+}
+
+/// Send ecash tokens locked under custom NUT-10/11 spending conditions with
+/// **exact** output value (`include_fee: false, exact_amount: true`).
+///
+/// Used for Mostro 2-of-3 Cashu escrow (`mostro` requires `sum(proofs) == order.amount`
+/// exactly and rejects fee-inflated tokens with `CantDo(InvalidCashuToken)`). Mint
+/// swap input fees are paid from the sender's wallet balance/change instead of
+/// being added onto the locked escrow token.
+pub async fn send_exact_escrow_tokens_with_conditions(
+    mint_url: String,
+    amount: u64,
+    spending_conditions: CashuSpendingConditionsSpec,
+    use_p2bk: bool,
+) -> Result<String, String> {
+    send_tokens_with_conditions_inner(mint_url, amount, spending_conditions, use_p2bk, false).await
+}
+
+async fn send_tokens_with_conditions_inner(
+    mint_url: String,
+    amount: u64,
+    spending_conditions: CashuSpendingConditionsSpec,
+    use_p2bk: bool,
+    include_fee: bool,
 ) -> Result<String, String> {
     let mint_url = normalize_mint_url(&mint_url);
     let _lock_guard = try_acquire_mint_lock(&mint_url)
@@ -279,6 +305,7 @@ pub async fn send_tokens_with_conditions(
             all_proofs,
             Some(spending_conditions),
             use_p2bk,
+            include_fee,
         ),
     )
     .await;
@@ -398,6 +425,7 @@ async fn call_send_once(
     proofs: &[ProofData],
     spending_conditions: Option<CashuSpendingConditionsSpec>,
     use_p2bk: bool,
+    include_fee: bool,
     signing_keys_hex: Vec<String>,
 ) -> Result<SendExecutionResult, String> {
     let exact_amount = spending_conditions.is_some();
@@ -414,7 +442,7 @@ async fn call_send_once(
         conditions: spending_conditions,
         signing_keys_hex,
         use_p2bk,
-        include_fee: true,
+        include_fee,
         exact_amount,
         memo: None,
         rebind_saga_operation: true,
@@ -471,6 +499,7 @@ async fn execute_send_with_retry(
     all_proofs: Vec<ProofData>,
     spending_conditions: Option<CashuSpendingConditionsSpec>,
     use_p2bk: bool,
+    include_fee: bool,
 ) -> Result<SendExecutionResult, String> {
     let signing_keys_hex = collect_p2pk_signing_keys_hex();
     match call_send_once(
@@ -479,6 +508,7 @@ async fn execute_send_with_retry(
         &all_proofs,
         spending_conditions.clone(),
         use_p2bk,
+        include_fee,
         signing_keys_hex.clone(),
     )
     .await
@@ -512,6 +542,7 @@ async fn execute_send_with_retry(
                     &fresh_proofs,
                     spending_conditions,
                     use_p2bk,
+                    include_fee,
                     signing_keys_hex,
                 )
                 .await

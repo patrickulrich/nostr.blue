@@ -395,6 +395,11 @@ fn render_sidebar_icon(item: &SidebarItem, class: &str) -> Element {
                 MailIcon { class: class.to_string() }
             }
         }
+        SidebarItem::Marmot => {
+            rsx! {
+                icons::LockIcon { class: class.to_string() }
+            }
+        }
         SidebarItem::Bookmarks => {
             rsx! {
                 BookmarkIcon { class: class.to_string() }

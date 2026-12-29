@@ -12,6 +12,7 @@ pub mod settings_ai;
 pub mod settings_blocklist;
 pub mod settings_downloads;
 pub mod settings_media;
+pub mod settings_messages;
 pub mod settings_muted;
 pub mod settings_notifications;
 pub mod settings_payments;
@@ -27,6 +28,7 @@ pub use sections_views::{
 #[cfg(feature = "ai_chat")]
 pub use settings_ai::SettingsAi;
 pub use settings_blocklist::SettingsBlocklist;
+pub use settings_messages::SettingsMessages;
 pub use settings_muted::SettingsMuted;
 pub use settings_notifications::SettingsNotifications;
 #[cfg(not(any(

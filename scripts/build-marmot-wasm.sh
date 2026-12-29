@@ -11,6 +11,7 @@ OUT_DIR="$REPO_ROOT/public/marmot-sdk"
 mkdir -p "$OUT_DIR"
 
 echo "==> Building nostrblue-marmot-wasm (wasm32-unknown-unknown, release)..."
+export CC_wasm32_unknown_unknown="${CC_wasm32_unknown_unknown:-clang}"
 cargo build \
   --manifest-path "$MARMOT_WASM_DIR/Cargo.toml" \
   --target wasm32-unknown-unknown \

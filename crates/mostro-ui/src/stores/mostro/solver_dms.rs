@@ -316,7 +316,7 @@ pub fn get_solver_dispute_info(dispute_id: &str) -> Option<SolverDisputeInfo> {
 pub fn trusted_assistant_pubkeys() -> Vec<PublicKey> {
     let mut out = Vec::new();
     let serbero_str = super::node_config::MOSTRO_NODE_INFO
-        .read()
+        .peek()
         .as_ref()
         .and_then(|i| i.serbero.clone())
         .or_else(|| super::node_config::try_get().and_then(|c| c.serbero));

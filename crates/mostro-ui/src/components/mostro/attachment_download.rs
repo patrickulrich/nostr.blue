@@ -46,8 +46,79 @@ async fn acquire_inline_decrypt_permit() -> InlineDecryptPermit {
     }
 }
 
+/// Download an encrypted attachment blob from either a direct HTTPS URL or a
+/// `blossom://` / `blossom:` content-addressed URI (`H3`).
+async fn download_attachment_blob(raw_url: &str) -> Result<Vec<u8>, String> {
+    let trimmed = raw_url.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix("blossom://")
+        .or_else(|| trimmed.strip_prefix("blossom:"))
+    {
+        let (path_part, query_part) = rest.split_once('?').unwrap_or((rest, ""));
+        let hash_candidate = path_part
+            .trim_start_matches('/')
+            .split('.')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if hash_candidate.len() != 64
+            || !hash_candidate.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err("Invalid blossom:// URI (expected 64-char SHA-256 hash).".to_string());
+        }
+        let mut servers: Vec<String> = Vec::new();
+        let mut push_server = |raw: String| {
+            let normalized = if raw.starts_with("http://") || raw.starts_with("https://") {
+                raw
+            } else {
+                format!("https://{raw}")
+            };
+            if let Ok(valid) = crate::utils::validation::validate_blossom_server_url(&normalized)
+                && !servers.contains(&valid)
+            {
+                servers.push(valid);
+            }
+        };
+        for pair in query_part.split('&') {
+            if let Some((k, v)) = pair.split_once('=')
+                && k == "xs"
+                && !v.is_empty()
+            {
+                let decoded = urlencoding::decode(v)
+                    .map(|c| c.into_owned())
+                    .unwrap_or_else(|_| v.to_string());
+                push_server(decoded);
+            }
+        }
+        for s in crate::stores::media::blossom_store::get_servers() {
+            push_server(s);
+        }
+        for s in crate::stores::media::blossom_store::RECOMMENDED_DEFAULT_SERVERS {
+            push_server((*s).to_string());
+        }
+        push_server(crate::stores::media::blossom_store::DEFAULT_SERVER.to_string());
+
+        let mut last_err = "no Blossom servers available".to_string();
+        for server in servers {
+            let candidate_url = format!("{}/{hash_candidate}", server.trim_end_matches('/'));
+            match crate::stores::media::blossom_store::download_blob_checked(
+                &candidate_url,
+                Some(&hash_candidate),
+            )
+            .await
+            {
+                Ok(bytes) => return Ok(bytes),
+                Err(e) => last_err = e,
+            }
+        }
+        return Err(format!("Failed to resolve blossom:// attachment: {last_err}"));
+    }
+    crate::stores::media::blossom_store::download_blob(trimmed).await
+}
+
 /// Download a Blossom blob (bounded to `MAX_ENCRYPTED_BLOB_BYTES`) and decrypt
-/// it into plaintext bytes with the trade/dispute ECDH `shared_key_hex`.
+/// it into plaintext bytes using the per-attachment `"key"` override (if
+/// present) or the trade/dispute ECDH `shared_key_hex`.
 pub async fn fetch_and_decrypt_attachment_bytes(
     att: &AttachmentMeta,
     shared_key_hex: &str,
@@ -68,18 +139,23 @@ pub async fn fetch_and_decrypt_attachment_bytes(
         ));
     }
 
-    let key_bytes =
-        hex::decode(shared_key_hex).map_err(|e| format!("invalid shared key hex: {e}"))?;
-    if key_bytes.len() != 32 {
-        return Err(format!(
-            "shared key must be 32 bytes, got {}",
-            key_bytes.len()
-        ));
-    }
-    let mut key = [0u8; 32];
-    key.copy_from_slice(&key_bytes);
+    let key: [u8; 32] = if let Some(override_key) = att.parse_key_override()? {
+        override_key
+    } else {
+        let key_bytes =
+            hex::decode(shared_key_hex).map_err(|e| format!("invalid shared key hex: {e}"))?;
+        if key_bytes.len() != 32 {
+            return Err(format!(
+                "shared key must be 32 bytes, got {}",
+                key_bytes.len()
+            ));
+        }
+        let mut arr = [0u8; 32];
+        arr.copy_from_slice(&key_bytes);
+        arr
+    };
 
-    let blob = crate::stores::media::blossom_store::download_blob(&att.blossom_url).await?;
+    let blob = download_attachment_blob(&att.blossom_url).await?;
     if blob.len() > MAX_ENCRYPTED_BLOB_BYTES {
         return Err(format!(
             "Downloaded attachment too large ({} bytes; max {} bytes)",
@@ -342,6 +418,7 @@ pub struct AttachmentDownloadButtonProps {
 
 #[component]
 pub fn AttachmentDownloadButton(props: AttachmentDownloadButtonProps) -> Element {
+    let toast = nostrblue_ui::toast::consume_toast();
     let mut downloading = use_signal(|| false);
     let btn_cls = if props.inverted {
         "inline-flex items-center gap-1 text-[11px] font-semibold underline-offset-2 hover:underline shrink-0 cursor-pointer disabled:opacity-50 text-primary-foreground"
@@ -360,7 +437,6 @@ pub fn AttachmentDownloadButton(props: AttachmentDownloadButtonProps) -> Element
                     downloading.set(true);
                     match download_and_decrypt_attachment(&att, &key).await {
                         Ok(filename) => {
-                            let toast = nostrblue_ui::toast::consume_toast();
                             toast.info(
                                 "Downloaded".to_string(),
                                 nostrblue_ui::toast::ToastOptions::new()
@@ -370,7 +446,6 @@ pub fn AttachmentDownloadButton(props: AttachmentDownloadButtonProps) -> Element
                         }
                         Err(e) => {
                             log::warn!("attachment download failed: {e}");
-                            let toast = nostrblue_ui::toast::consume_toast();
                             toast.error(
                                 "Download failed".to_string(),
                                 nostrblue_ui::toast::ToastOptions::new()

@@ -1,0 +1,502 @@
+//! Standalone Marmot / MLS Encrypted Messaging Hub (`/marmot` & desktop
+//! hydration for `/marmot/:group_id`).
+//!
+//! - Uses shared [`ChatListDetailShell`] with prop-memoized `is_active` and
+//!   hoisted `use_callback` selection (safe across tab unmount/remount).
+//! - Desktop (`md:`+): selecting a group updates in-place selection so list
+//!   scroll offset, search query, and active tab never unmount.
+//! - Mobile (`< md`): tapping a group navigates to `/marmot/:group_id`.
+//! - No redundant `+ New` button in the hub header (the global `+` launcher
+//!   maps `/marmot` to `CreateAction::MarmotGroup`, while the empty state
+//!   preserves a clear primary CTA to `/marmot/new`).
+
+use dioxus::prelude::*;
+use nostrblue_core::lifecycle::{
+    ACTIVE_MARMOT_WORKSPACE, MARMOT_GROUPS, MARMOT_KEY_PACKAGE_REF, MARMOT_PENDING_WELCOMES,
+    UNIFIED_CHAT_INDEX, UNIFIED_CHAT_ROWS, marmot_ui_port, row_counts_for_badge,
+};
+use nostrblue_core::route_paths;
+use nostrblue_core::stores::auth_store;
+use nostrblue_core::stores::entity_store::EntityStoreExt;
+use nostrblue_icons::{
+    LockIcon, PlusIcon, QrCodeIcon, RefreshIcon, SearchIcon, SettingsIcon, ShieldIcon, SpinnerIcon,
+    XIcon,
+};
+use nostrblue_protocol::marmot_types::GroupLifecycle;
+use nostrblue_protocol::messaging_types::{ChatFeedType, UnifiedChatBucket, UnifiedChatId};
+use nostrblue_shared_ui::components::ChatListDetailShell;
+use nostrblue_shared_ui::MobileMenuAvatarTrigger;
+use nostrblue_ui::toast::{ToastOptions, consume_toast};
+
+use crate::components::group_avatar::MarmotGroupAvatar;
+use crate::components::message_index::{format_retention_label, resolve_group_display_title};
+use crate::components::welcome_card::WelcomeInviteCard;
+use crate::routes::marmot_chat::MarmotChatWorkspace;
+
+#[component]
+pub fn MarmotHome(#[props(default)] initial_group_id: Option<String>) -> Element {
+    let nav = use_navigator();
+    let toast = consume_toast();
+    let auth = auth_store::AUTH_STATE.read();
+    let is_auth = auth.is_authenticated;
+    let our_pk = auth.pubkey.clone().unwrap_or_default().to_ascii_lowercase();
+
+    let mut active_tab = use_signal(|| UnifiedChatBucket::Known);
+    let mut search_query = use_signal(String::new);
+    let mut selected_group_id: Signal<Option<String>> = use_signal(|| initial_group_id.clone());
+    let mut syncing = use_signal(|| false);
+
+    // Keep live `kind 445` subscriptions active while inside `/marmot/*` even if
+    // the user hid Marmot from the combined `/dms` inbox.
+    use_effect(move || {
+        *ACTIVE_MARMOT_WORKSPACE.write() = true;
+    });
+    use_drop(move || {
+        *ACTIVE_MARMOT_WORKSPACE.write() = false;
+    });
+
+    // Hydrate selection when arriving via `/marmot/:group_id` on desktop.
+    use_effect(use_reactive(&initial_group_id, move |gid| {
+        if gid.is_some() {
+            selected_group_id.set(gid);
+        }
+    }));
+
+    // Auto-initialize Marmot engine and publish/sync on mount when signed in.
+    use_effect(use_reactive(&is_auth, move |authed| {
+        if !authed {
+            return;
+        }
+        spawn(async move {
+            let Some(port) = marmot_ui_port() else {
+                return;
+            };
+            if port.ensure_initialized().await.is_ok() {
+                if MARMOT_KEY_PACKAGE_REF.peek().is_none() {
+                    let _ = port.publish_own_key_package().await;
+                }
+                let _ = port.sync_welcomes_and_messages().await;
+            }
+        });
+    }));
+
+    // Hoisted selection callback so `MarmotGroupListRow` props memoize cleanly
+    // across tab switches without relying on child-owned `SetCompare` signals.
+    let on_select_group = use_callback(move |chosen: String| {
+        selected_group_id.set(Some(chosen));
+    });
+
+    let groups = MARMOT_GROUPS.read().clone();
+    let welcomes = MARMOT_PENDING_WELCOMES.read().clone();
+    let index = UNIFIED_CHAT_INDEX.read().clone();
+    let rows_store = UNIFIED_CHAT_ROWS.resolve();
+
+    let query_lower = search_query.read().trim().to_ascii_lowercase();
+    let current_tab = *active_tab.read();
+
+    let mut known_count = 0usize;
+    let mut requests_count = welcomes.len();
+    let mut archived_count = 0usize;
+
+    let mut visible_group_ids: Vec<String> = Vec::new();
+    for entry in &index {
+        if entry.protocol != ChatFeedType::Marmot {
+            continue;
+        }
+        let UnifiedChatId::Marmot(ref gid) = entry.id else {
+            continue;
+        };
+        if gid.starts_with("welcome:") {
+            continue;
+        }
+        match entry.bucket {
+            UnifiedChatBucket::Known => known_count += 1,
+            UnifiedChatBucket::Requests => requests_count += 1,
+            UnifiedChatBucket::Archived => archived_count += 1,
+        }
+        if entry.bucket != current_tab {
+            continue;
+        }
+        if !query_lower.is_empty() {
+            let matches_query = rows_store
+                .peek_entry(&entry.id)
+                .is_some_and(|r| {
+                    r.title.to_ascii_lowercase().contains(&query_lower)
+                        || r.preview.to_ascii_lowercase().contains(&query_lower)
+                });
+            if !matches_query {
+                continue;
+            }
+        }
+        visible_group_ids.push(gid.clone());
+    }
+
+    let selected = selected_group_id.read().clone();
+    let kp_ready = MARMOT_KEY_PACKAGE_REF.read().is_some();
+
+    let header = rsx! {
+        header { class: "sticky top-0 z-20 h-[52px] px-3 sm:px-4 bg-background/85 backdrop-blur-md border-b border-border/70 flex items-center justify-between gap-2",
+            div { class: "flex items-center gap-2.5 min-w-0",
+                div { class: "md:hidden shrink-0",
+                    MobileMenuAvatarTrigger {}
+                }
+                div { class: "w-7 h-7 rounded-lg bg-emerald-500/12 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0",
+                    LockIcon { class: "w-4 h-4".to_string() }
+                }
+                div { class: "min-w-0",
+                    h1 { class: "text-base font-bold tracking-tight text-foreground truncate",
+                        "Marmot"
+                    }
+                }
+                if kp_ready {
+                    span { class: "hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/12 text-emerald-600 dark:text-emerald-400 text-[10px] font-semibold",
+                        ShieldIcon { class: "w-3 h-3".to_string() }
+                        "PQ Ready"
+                    }
+                }
+            }
+            div { class: "flex items-center gap-1.5 shrink-0",
+                if is_auth {
+                    button {
+                        r#type: "button",
+                        title: "Sync encrypted chats",
+                        disabled: *syncing.read(),
+                        class: "p-2 rounded-xl hover:bg-accent text-muted-foreground hover:text-foreground transition cursor-pointer disabled:opacity-50",
+                        onclick: move |_| {
+                            if *syncing.peek() {
+                                return;
+                            }
+                            syncing.set(true);
+                            let toast = toast;
+                            spawn(async move {
+                                if let Some(port) = marmot_ui_port() {
+                                    match port.sync_welcomes_and_messages().await {
+                                        Ok(n) if n > 0 => toast.success(
+                                            format!("Synced {n} encrypted updates"),
+                                            ToastOptions::new(),
+                                        ),
+                                        Ok(_) => toast.info(
+                                            "Encrypted chats up to date".to_string(),
+                                            ToastOptions::new(),
+                                        ),
+                                        Err(e) => toast.error(
+                                            format!("Sync failed: {e}"),
+                                            ToastOptions::new(),
+                                        ),
+                                    }
+                                }
+                                syncing.set(false);
+                            });
+                        },
+                        if *syncing.read() {
+                            SpinnerIcon { class: "w-4 h-4 animate-spin".to_string() }
+                        } else {
+                            RefreshIcon { class: "w-4 h-4".to_string() }
+                        }
+                    }
+                    Link {
+                        to: route_paths::marmot_devices(),
+                        title: "Linked Devices & KeyPackages",
+                        class: "p-2 rounded-xl hover:bg-accent text-muted-foreground hover:text-foreground transition",
+                        QrCodeIcon { class: "w-4 h-4".to_string() }
+                    }
+                }
+                Link {
+                    to: route_paths::settings_messages(),
+                    title: "Message Settings",
+                    class: "p-2 rounded-xl hover:bg-accent text-muted-foreground hover:text-foreground transition",
+                    SettingsIcon { class: "w-4 h-4".to_string() }
+                }
+            }
+        }
+    };
+
+    if !is_auth {
+        return rsx! {
+            div { class: "h-dynamic-screen flex flex-col bg-background",
+                {header}
+                div { class: "flex-1 flex flex-col items-center justify-center p-6 text-center space-y-3",
+                    div { class: "w-14 h-14 rounded-2xl bg-emerald-500/12 text-emerald-600 dark:text-emerald-400 flex items-center justify-center",
+                        LockIcon { class: "w-7 h-7".to_string() }
+                    }
+                    h2 { class: "text-lg font-bold text-foreground", "Sign in for Marmot MLS" }
+                    p { class: "text-sm text-muted-foreground max-w-sm",
+                        "Sign in to create forward-secret, post-quantum encrypted 1:1 and group chats interoperable across MDK clients."
+                    }
+                }
+            }
+        };
+    }
+
+    let list_pane = rsx! {
+        div { class: "flex flex-col flex-1 min-h-0",
+            // Search input
+            div { class: "p-3 border-b border-border/60 space-y-2.5 shrink-0",
+                div { class: "relative",
+                    SearchIcon { class: "w-4 h-4 text-muted-foreground absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none".to_string() }
+                    input {
+                        r#type: "search",
+                        value: "{search_query}",
+                        placeholder: "Search encrypted chats…",
+                        class: "w-full pl-9 pr-8 py-2 rounded-xl bg-muted/60 border border-border/70 text-xs text-foreground placeholder:text-muted-foreground focus:outline-hidden focus:ring-2 focus:ring-primary/40",
+                        oninput: move |e| search_query.set(e.value()),
+                    }
+                    if !search_query.read().is_empty() {
+                        button {
+                            r#type: "button",
+                            class: "absolute right-2.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground cursor-pointer",
+                            onclick: move |_| search_query.set(String::new()),
+                            XIcon { class: "w-3.5 h-3.5".to_string() }
+                        }
+                    }
+                }
+
+                // Known | Requests | Archived tabs
+                div { class: "grid grid-cols-3 gap-1 p-1 rounded-xl bg-muted/60",
+                    for (bucket, label, count) in [
+                        (UnifiedChatBucket::Known, "Known", known_count),
+                        (UnifiedChatBucket::Requests, "Requests", requests_count),
+                        (UnifiedChatBucket::Archived, "Archived", archived_count),
+                    ] {
+                        {
+                            let is_active = current_tab == bucket;
+                            rsx! {
+                                button {
+                                    key: "marmot-tab-{label}",
+                                    r#type: "button",
+                                    class: if is_active {
+                                        "px-2 py-1.5 rounded-lg bg-background text-foreground shadow-xs text-xs font-semibold flex items-center justify-center gap-1.5 transition cursor-pointer"
+                                    } else {
+                                        "px-2 py-1.5 rounded-lg text-muted-foreground hover:text-foreground text-xs font-medium flex items-center justify-center gap-1.5 transition cursor-pointer"
+                                    },
+                                    onclick: move |_| active_tab.set(bucket),
+                                    span { "{label}" }
+                                    if count > 0 {
+                                        span { class: "px-1.5 py-0.5 rounded-full bg-primary/12 text-primary text-[10px] font-bold leading-none",
+                                            "{count}"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Scrollable group / invite list
+            div { class: "flex-1 min-h-0 overflow-y-auto divide-y divide-border/50 scrollbar-minimal",
+                if current_tab == UnifiedChatBucket::Requests {
+                    if welcomes.is_empty() {
+                        div { class: "p-8 text-center space-y-2",
+                            p { class: "text-sm font-medium text-foreground", "No pending invitations" }
+                            p { class: "text-xs text-muted-foreground",
+                                "Encrypted group invitations from other MDK clients appear here."
+                            }
+                        }
+                    } else {
+                        div { class: "p-3 space-y-2.5",
+                            for w in welcomes {
+                                WelcomeInviteCard {
+                                    key: "welcome-{w.wrap_event_id}",
+                                    welcome: w,
+                                    on_accepted: move |gid: String| {
+                                        active_tab.set(UnifiedChatBucket::Known);
+                                        selected_group_id.set(Some(gid));
+                                    },
+                                }
+                            }
+                        }
+                    }
+                } else if visible_group_ids.is_empty() {
+                    div { class: "p-8 text-center space-y-3",
+                        div { class: "w-12 h-12 mx-auto rounded-2xl bg-emerald-500/12 text-emerald-600 dark:text-emerald-400 flex items-center justify-center",
+                            LockIcon { class: "w-6 h-6".to_string() }
+                        }
+                        div { class: "space-y-1",
+                            p { class: "text-sm font-semibold text-foreground",
+                                if current_tab == UnifiedChatBucket::Archived {
+                                    "No archived encrypted chats"
+                                } else {
+                                    "No Marmot chats yet"
+                                }
+                            }
+                            p { class: "text-xs text-muted-foreground",
+                                "Start a post-quantum encrypted 1:1 chat or group, or use the + button anywhere."
+                            }
+                        }
+                        if current_tab == UnifiedChatBucket::Known {
+                            Link {
+                                to: route_paths::marmot_new(),
+                                class: "inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-primary text-primary-foreground text-xs font-semibold hover:opacity-90 transition",
+                                PlusIcon { class: "w-3.5 h-3.5".to_string() }
+                                "New Encrypted Chat"
+                            }
+                        }
+                    }
+                } else {
+                    for gid in visible_group_ids {
+                        {
+                            let group_opt = groups
+                                .iter()
+                                .find(|g| g.mls_group_id_hex.eq_ignore_ascii_case(&gid))
+                                .cloned();
+                            if let Some(group) = group_opt {
+                                let is_active = selected
+                                    .as_deref()
+                                    .is_some_and(|s| s.eq_ignore_ascii_case(&gid));
+                                rsx! {
+                                    MarmotGroupListRow {
+                                        key: "marmot-row-{gid}",
+                                        group,
+                                        our_pubkey_hex: our_pk.clone(),
+                                        is_active,
+                                        on_select: on_select_group,
+                                    }
+                                }
+                            } else {
+                                rsx! {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    let detail_key = selected.as_ref().map(|g| format!("marmot:{g}"));
+    let detail_pane = match selected {
+        Some(gid) => rsx! {
+            MarmotChatWorkspace {
+                group_id: gid,
+                embedded: false,
+                on_back: move |_| {
+                    selected_group_id.set(None);
+                    let _ = nav.replace(route_paths::marmot());
+                },
+            }
+        },
+        None => rsx! {},
+    };
+
+    let empty_detail = rsx! {
+        div { class: "max-w-sm text-center space-y-3",
+            div { class: "w-14 h-14 mx-auto rounded-2xl bg-emerald-500/12 text-emerald-600 dark:text-emerald-400 flex items-center justify-center",
+                LockIcon { class: "w-7 h-7".to_string() }
+            }
+            h2 { class: "text-base font-bold text-foreground", "Marmot Encrypted Workspace" }
+            p { class: "text-xs text-muted-foreground",
+                "Select a conversation on the left or start a new MLS 1:1 or group chat with forward secrecy and post-quantum protection."
+            }
+            div { class: "flex items-center justify-center gap-2 pt-1",
+                Link {
+                    to: route_paths::marmot_new(),
+                    class: "inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-primary text-primary-foreground text-xs font-semibold hover:opacity-90 transition",
+                    PlusIcon { class: "w-3.5 h-3.5".to_string() }
+                    "New Encrypted Chat"
+                }
+                Link {
+                    to: route_paths::marmot_devices(),
+                    class: "inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-border bg-card hover:bg-accent text-xs font-medium text-foreground transition",
+                    QrCodeIcon { class: "w-3.5 h-3.5".to_string() }
+                    "Devices"
+                }
+            }
+        }
+    };
+
+    rsx! {
+        ChatListDetailShell {
+            has_selection: detail_key.is_some(),
+            detail_key,
+            header: Some(header),
+            list_pane,
+            detail_pane,
+            empty_detail: Some(empty_detail),
+        }
+    }
+}
+
+#[component]
+fn MarmotGroupListRow(
+    group: nostrblue_protocol::marmot_types::MarmotGroupSummary,
+    our_pubkey_hex: String,
+    is_active: bool,
+    on_select: EventHandler<String>,
+) -> Element {
+    let gid = group.mls_group_id_hex.to_ascii_lowercase();
+    let row = UNIFIED_CHAT_ROWS
+        .resolve()
+        .get_tracked(&UnifiedChatId::Marmot(gid.clone()));
+    let title = row
+        .as_ref()
+        .map(|r| r.title.clone())
+        .unwrap_or_else(|| resolve_group_display_title(&group, &our_pubkey_hex));
+    let preview = row
+        .as_ref()
+        .map(|r| {
+            if r.has_draft {
+                "Draft…".to_string()
+            } else {
+                r.preview.clone()
+            }
+        })
+        .unwrap_or_else(|| "End-to-end encrypted".to_string());
+    let badge_count = row.as_ref().map(row_counts_for_badge).unwrap_or(0);
+    let is_pinned = row.as_ref().is_some_and(|r| r.is_pinned);
+    let gid_click = gid.clone();
+
+    rsx! {
+        button {
+            r#type: "button",
+            class: if is_active {
+                "w-full text-left px-3 py-3 flex items-center gap-3 bg-primary/10 transition cursor-pointer"
+            } else {
+                "w-full text-left px-3 py-3 flex items-center gap-3 hover:bg-accent/55 transition cursor-pointer"
+            },
+            onclick: move |_| on_select.call(gid_click.clone()),
+            MarmotGroupAvatar {
+                group: group.clone(),
+                our_pubkey_hex: our_pubkey_hex.clone(),
+                size_class: "w-10 h-10".to_string(),
+            }
+            div { class: "min-w-0 flex-1 space-y-0.5",
+                div { class: "flex items-center justify-between gap-2",
+                    div { class: "flex items-center gap-1.5 min-w-0",
+                        span { class: "text-sm font-semibold text-foreground truncate", "{title}" }
+                        if group.is_post_quantum {
+                            span {
+                                title: "Post-Quantum MLS (0x0020)",
+                                class: "px-1 py-0.2 rounded bg-emerald-500/12 text-emerald-600 dark:text-emerald-400 text-[9px] font-bold shrink-0",
+                                "PQ"
+                            }
+                        }
+                        if group.retention_secs > 0 {
+                            span {
+                                title: "Disappearing messages enabled",
+                                class: "px-1 py-0.2 rounded bg-amber-500/12 text-amber-600 dark:text-amber-400 text-[9px] font-semibold shrink-0",
+                                "{format_retention_label(group.retention_secs)}"
+                            }
+                        }
+                        if is_pinned {
+                            span { class: "text-[10px] text-primary shrink-0", "•" }
+                        }
+                    }
+                    if badge_count > 0 {
+                        span { class: "min-w-[18px] h-[18px] px-1 rounded-full bg-primary text-primary-foreground text-[10px] font-bold flex items-center justify-center shrink-0",
+                            if badge_count > 99 { "99+" } else { "{badge_count}" }
+                        }
+                    }
+                }
+                div { class: "flex items-center justify-between gap-2",
+                    p { class: "text-xs text-muted-foreground truncate",
+                        if group.lifecycle == GroupLifecycle::Disbanded {
+                            "Disbanded"
+                        } else {
+                            "{preview}"
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

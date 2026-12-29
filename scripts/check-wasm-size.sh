@@ -134,6 +134,7 @@ expected_floors = [
     ("faith",          500_000),
     ("games_chess",    200_000),
     ("kb",           1_000_000),
+    ("marmot",          60_000),
     ("mostro",       1_000_000),
     ("nests_sites_dvm", 250_000),
     ("recipes_tools",  800_000),
@@ -171,6 +172,7 @@ forbidden_in_main = [
     ("events_places",  b"deflock.me"),
     ("knowledge_base", b"NKBIP-01"),
     ("extras/chess",   b"rnbqkbnr/pppppppp"),
+    ("marmot",         b"marmot-mls-diagnostics-sentinel-v1"),
     ("wallets",        b"Mint Quote"),
 ]
 for vert, needle in forbidden_in_main:

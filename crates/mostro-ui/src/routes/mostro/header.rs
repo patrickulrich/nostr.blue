@@ -56,6 +56,7 @@ pub fn MostroHeader(
     #[props(default)] right_extra: Option<Element>,
 ) -> Element {
     let nav = use_navigator();
+    let toast = consume_toast();
     let mut overflow_open = use_signal(|| false);
     let mut show_discovery = use_signal(|| false);
     let mut restoring = use_signal(|| false);
@@ -172,7 +173,6 @@ pub fn MostroHeader(
         }
         restoring.set(true);
         spawn(async move {
-            let toast = consume_toast();
             match mostro::request_restore().await {
                 Ok(()) => {
                     toast.info(

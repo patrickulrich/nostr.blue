@@ -52,6 +52,7 @@ pub fn SettingsMostro() -> Element {
         },
     };
     let privacy = *MOSTRO_PRIVACY_MODE.read();
+    let toast = consume_toast();
     let node_cfg = MOSTRO_NODE_CONFIG.read().clone();
     let admin_npub_snapshot = ADMIN_KEYS
         .read()
@@ -185,7 +186,6 @@ pub fn SettingsMostro() -> Element {
             match mostro::keys::replace_identity_session(&text).await {
                 Ok(()) => {
                     import_text.set(String::new());
-                    let toast = consume_toast();
                     toast.info(
                         "Recovery phrase imported".to_string(),
                         ToastOptions::new()
@@ -266,7 +266,6 @@ pub fn SettingsMostro() -> Element {
 
                     match mostro::discovery::switch_active_daemon(cfg, None, force_switch).await {
                         Ok(()) => {
-                            let toast = consume_toast();
                             toast.info(
                                 "Node saved".to_string(),
                                 ToastOptions::new().duration(Duration::from_secs(2)),
@@ -291,7 +290,6 @@ pub fn SettingsMostro() -> Element {
         spawn(async move {
             match mostro::request_restore().await {
                 Ok(()) => {
-                    let toast = consume_toast();
                     toast.info(
                         "Session restore requested".to_string(),
                         ToastOptions::new()
@@ -313,7 +311,6 @@ pub fn SettingsMostro() -> Element {
         spawn(async move {
             match mostro::request_last_trade_index().await {
                 Ok(()) => {
-                    let toast = consume_toast();
                     toast.info(
                         "Trade index synced".to_string(),
                         ToastOptions::new().duration(Duration::from_secs(2)),
@@ -338,7 +335,6 @@ pub fn SettingsMostro() -> Element {
                 node_relays.set(String::new());
                 node_label.set(String::new());
                 manual_daemon_open.set(true);
-                let toast = consume_toast();
                 toast.info(
                     "Daemon cleared".to_string(),
                     ToastOptions::new().duration(Duration::from_secs(2)),

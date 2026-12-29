@@ -1232,23 +1232,15 @@ impl CashuEngineHost {
             .map(spec_to_spending_conditions)
             .transpose()?;
         let p2pk_signing_keys = parse_signing_keys(signing_keys_hex);
-        let send_kind = if exact_amount || spending_conditions.is_some() {
-            SendKind::OnlineExact
-        } else {
-            SendKind::OnlineTolerance(Amount::from(1))
-        };
+        let send_options = build_send_options(
+            spending_conditions,
+            include_fee,
+            exact_amount,
+            use_p2bk,
+            p2pk_signing_keys,
+        );
         let prepared = wallet
-            .prepare_send(
-                Amount::from(amount),
-                SendOptions {
-                    conditions: spending_conditions,
-                    include_fee,
-                    send_kind,
-                    use_p2bk,
-                    p2pk_signing_keys,
-                    ..Default::default()
-                },
-            )
+            .prepare_send(Amount::from(amount), send_options)
             .await
             .map_err(|e| cdk_err_to_engine("Failed to prepare send", e))?;
         let operation_id = prepared.operation_id();
@@ -3218,6 +3210,31 @@ pub fn is_send_saga_bearer(reserved_proofs: &[ProofInfo], saga_proofs: Option<&[
     true
 }
 
+/// Build CDK `SendOptions` preserving exact-amount escrow semantics (`include_fee: false`
+/// keeps the output token equal to `amount` on fee-charging mints, paying input swap fees
+/// from the sender's wallet change instead of inflating the locked token).
+pub fn build_send_options(
+    conditions: Option<SpendingConditions>,
+    include_fee: bool,
+    exact_amount: bool,
+    use_p2bk: bool,
+    p2pk_signing_keys: Vec<CdkSecretKey>,
+) -> SendOptions {
+    let send_kind = if exact_amount || conditions.is_some() {
+        SendKind::OnlineExact
+    } else {
+        SendKind::OnlineTolerance(Amount::from(1))
+    };
+    SendOptions {
+        conditions,
+        include_fee,
+        send_kind,
+        use_p2bk,
+        p2pk_signing_keys,
+        ..Default::default()
+    }
+}
+
 /// Match a re-fetched NUT-30 on-chain melt quote against the user-selected fee
 /// option by `(fee_index, fee_reserve, estimated_blocks)` (ignoring stale quote_id).
 pub fn fresh_quote_matches_fee_option(
@@ -3309,5 +3326,18 @@ mod tests {
         let p2pk_info =
             ProofInfo::new(p2pk.clone(), mint, State::PendingSpent, CurrencyUnit::Sat).unwrap();
         assert!(!is_send_saga_bearer(&[p2pk_info], Some(&[p2pk])));
+    }
+
+    #[test]
+    fn exact_escrow_send_options_disables_receiver_fee_inflation() {
+        let p2pk_cond = SpendingConditions::new_p2pk(CdkSecretKey::generate().public_key(), None);
+        let opts = build_send_options(Some(p2pk_cond), false, true, false, Vec::new());
+        assert!(!opts.include_fee, "escrow lock must never inflate token with receiver fee");
+        assert!(matches!(opts.send_kind, SendKind::OnlineExact));
+        assert!(opts.conditions.is_some());
+
+        let bearer_opts = build_send_options(None, true, false, false, Vec::new());
+        assert!(bearer_opts.include_fee);
+        assert!(matches!(bearer_opts.send_kind, SendKind::OnlineTolerance(_)));
     }
 }

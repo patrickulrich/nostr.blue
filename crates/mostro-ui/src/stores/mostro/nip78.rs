@@ -50,13 +50,30 @@ pub struct P2PTermsAcceptance {
     pub version: u32,
 }
 
-/// Read the local cache. Returns the cached version if present.
+fn active_terms_cache_key() -> String {
+    let pk = dioxus::core::Runtime::try_current().and_then(|_| auth_store::get_pubkey());
+    nostrblue_core::lifecycle::mostro_storage_keys::p2p_terms_version_key(pk.as_deref())
+}
+
+/// Read the local cache (per-account scoped with one-time migration from legacy unscoped key).
 fn read_cache() -> Option<u32> {
-    storage::get::<u32>(CACHE_KEY_VERSION).ok()
+    let scoped = active_terms_cache_key();
+    if let Ok(v) = storage::get::<u32>(&scoped) {
+        return Some(v);
+    }
+    if scoped != CACHE_KEY_VERSION
+        && let Ok(v) = storage::get::<u32>(CACHE_KEY_VERSION)
+    {
+        let _ = storage::set(&scoped, &v);
+        let _ = storage::delete(CACHE_KEY_VERSION);
+        return Some(v);
+    }
+    None
 }
 
 fn write_cache(version: u32) -> Result<(), String> {
-    storage::set(CACHE_KEY_VERSION, &version)
+    let scoped = active_terms_cache_key();
+    storage::set(&scoped, &version)
         .map_err(|e| format!("failed to persist terms cache: {e}"))
 }
 
@@ -220,9 +237,19 @@ pub fn clear_memory() {
 }
 
 /// Reset the local cache and in-memory signals. Used when logging out.
-pub fn reset() {
+/// Wipe local terms cache + in-memory signals for a specific account (used on logout).
+pub fn reset_for_account(account_pubkey: Option<&str>) {
+    let scoped =
+        nostrblue_core::lifecycle::mostro_storage_keys::p2p_terms_version_key(account_pubkey);
+    let _ = storage::delete(&scoped);
     let _ = storage::delete(CACHE_KEY_VERSION);
     clear_memory();
+}
+
+/// Wipe local terms cache + in-memory signals.
+pub fn reset() {
+    let pk = dioxus::core::Runtime::try_current().and_then(|_| auth_store::get_pubkey());
+    reset_for_account(pk.as_deref());
 }
 
 #[cfg(test)]

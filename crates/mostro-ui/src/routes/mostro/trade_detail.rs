@@ -297,6 +297,9 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
     });
     let mut mobile_pane = use_signal(|| MobilePane::Trade);
     let mut active_chat_tab = use_signal(|| ChatTab::Peer);
+    // Hoist toast handle to component render scope — never call `consume_toast()`
+    // inside async `spawn(...)` tasks after `.await` (`H8`).
+    let toast = consume_toast();
 
     use_mostro_back_dismiss(
         *show_share_chat_confirm.read(),
@@ -519,13 +522,23 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
         true,
         chat_mode,
     );
+    // M3: Migrate any early solver DMs saved under `order-{order_id}` once `dispute_id` arrives,
+    // and fall back to `order-{order_id}` while a solver is assigned before `dispute_id` hydrates.
+    let effective_dispute_chat_id = if let Some(ref did) = dispute_id {
+        mostro::chat_log::migrate_dispute_fallback_key(&order_id, did);
+        Some(did.clone())
+    } else if solver_pubkey.is_some() {
+        Some(format!("order-{order_id}"))
+    } else {
+        None
+    };
     let dispute_chat = use_mostro_chat_channel_with_mode(
         trade_keys.clone(),
         admin_shared_key.clone(),
         solver_pubkey.clone(),
         my_pubkey_hex,
         node_relays.clone(),
-        ChatHistory::Dispute(dispute_id.clone()),
+        ChatHistory::Dispute(effective_dispute_chat_id),
         false,
         chat_mode,
     );
@@ -699,7 +712,6 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
                 if t.is_placeholder()
                     && !matches!(action, TradeAction::Cancel | TradeAction::Discard)
                 {
-                    let toast = consume_toast();
                     toast.warning(
                         "Order not yet confirmed".to_string(),
                         ToastOptions::new()
@@ -718,7 +730,6 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
                 {
                     mostro::remove_trade(&t.order_id);
                     let _ = mostro::publish_trades().await;
-                    let toast = consume_toast();
                     toast.info(
                         "Trade discarded".to_string(),
                         ToastOptions::new().duration(Duration::from_secs(3)),
@@ -800,15 +811,27 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
                             action_busy.set(false);
                             return;
                         }
-                        if let Err(e) = mostro::flow::validate_invoice_for_node_full(
-                            &trimmed,
-                            t.sats_amount.map(|s| s as u64),
-                            node.fee,
-                            &node.lnd_networks,
-                            node.invoice_expiration_window,
-                            node.min_order_amount,
-                            now_secs,
-                        ) {
+                        let validation = if t.has_authoritative_buyer_net_sats() {
+                            mostro::flow::validate_invoice_for_node_exact_net(
+                                &trimmed,
+                                t.effective_buyer_payout_sats(node.fee),
+                                &node.lnd_networks,
+                                node.invoice_expiration_window,
+                                node.min_order_amount,
+                                now_secs,
+                            )
+                        } else {
+                            mostro::flow::validate_invoice_for_node_full(
+                                &trimmed,
+                                t.sats_amount.and_then(|s| u64::try_from(s).ok()),
+                                node.fee,
+                                &node.lnd_networks,
+                                node.invoice_expiration_window,
+                                node.min_order_amount,
+                                now_secs,
+                            )
+                        };
+                        if let Err(e) = validation {
                             action_error.set(Some(e));
                             action_busy.set(false);
                             return;
@@ -945,9 +968,10 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
                     return;
                 }
 
-                // Step 4: Now that send succeeded, start the 15s reply timeout.
+                // Step 4: Now that send succeeded, start the 15s reply timeout (`H2`).
                 if let Some((rid, rx)) = waiter_rx {
                     let mut busy_signal = action_busy;
+                    let mut err_signal = action_error;
                     let log_oid = oid.clone();
                     spawn(async move {
                         use futures::future::{select, Either};
@@ -962,13 +986,17 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
                                     "mostro: timed out after 15s waiting for ack on {log_oid} (request_id {rid})"
                                 );
                                 mostro::waiter::prune_waiter(&log_oid, rid);
+                                err_signal.set(Some(
+                                    "No confirmation received from the Mostro daemon within 15s. Tap Sync above to check live trade status before retrying."
+                                        .to_string(),
+                                ));
                                 busy_signal.set(false);
                             }
                         }
                     });
                 }
 
-                // Mark trade rated immediately once the RateUser DM is sent,
+                // Mark trade rated once the RateUser DM is accepted by target relays,
                 // persisting the submitted star score (`my_rating`).
                 if let TradeAction::Rate(r) = action
                     && let Some(mut updated) = mostro::find_by_order_id(&order_uuid.to_string())
@@ -979,22 +1007,45 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
                     let _ = mostro::publish_trades().await;
                 }
 
-                let toast = consume_toast();
-                let label = match &action {
-                    TradeAction::AddInvoice(_) => "Invoice submitted",
-                    TradeAction::AddBondInvoice(_) => "Bond invoice submitted",
-                    TradeAction::FiatSent => "Fiat marked as sent",
-                    TradeAction::Release => "Sats released",
-                    TradeAction::Cancel => "Cancel requested",
-                    TradeAction::AcceptCancel => "Cancel accepted",
-                    TradeAction::Dispute => "Dispute opened",
-                    TradeAction::Rate(_) => "Rating submitted",
-                    TradeAction::Discard => "Trade discarded",
+                // Emit neutral "Sent — awaiting daemon confirmation" feedback until the
+                // daemon replies (`H2`).
+                let (label, desc) = match &action {
+                    TradeAction::AddInvoice(_) => (
+                        "Invoice sent",
+                        Some("Waiting for daemon confirmation…"),
+                    ),
+                    TradeAction::AddBondInvoice(_) => (
+                        "Bond invoice sent",
+                        Some("Waiting for daemon confirmation…"),
+                    ),
+                    TradeAction::FiatSent => (
+                        "Fiat-sent notice sent",
+                        Some("Waiting for daemon confirmation…"),
+                    ),
+                    TradeAction::Release => (
+                        "Release command sent",
+                        Some("Waiting for daemon settlement confirmation…"),
+                    ),
+                    TradeAction::Cancel => (
+                        "Cancel request sent",
+                        Some("Waiting for daemon confirmation…"),
+                    ),
+                    TradeAction::AcceptCancel => (
+                        "Cancel acceptance sent",
+                        Some("Waiting for daemon confirmation…"),
+                    ),
+                    TradeAction::Dispute => (
+                        "Dispute request sent",
+                        Some("Waiting for daemon confirmation…"),
+                    ),
+                    TradeAction::Rate(_) => ("Rating sent", None),
+                    TradeAction::Discard => ("Trade discarded", None),
                 };
-                toast.info(
-                    label.to_string(),
-                    ToastOptions::new().duration(Duration::from_secs(2)),
-                );
+                let mut opts = ToastOptions::new().duration(Duration::from_secs(3));
+                if let Some(d) = desc {
+                    opts = opts.description(d.to_string());
+                }
+                toast.info(label.to_string(), opts);
                 if !waiter_registered {
                     action_busy.set(false);
                 }
@@ -1041,7 +1092,6 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
                         {
                             let _ = mostro::recover_order_by_id(uuid).await;
                         }
-                        let toast = consume_toast();
                         toast.info(
                             "Trade state synced".to_string(),
                             ToastOptions::new().duration(Duration::from_secs(2)),
@@ -1235,7 +1285,7 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
                                         div {
                                             p { class: "text-[11px] uppercase tracking-wider text-muted-foreground", "Bitcoin" }
                                             p { class: "font-semibold mt-0.5",
-                                                if let Some(sats) = t.sats_amount {
+                                                if let Some(sats) = t.display_sats() {
                                                     "{crate::utils::format::format_sats_with_separator(sats.max(0) as u64)} sats"
                                                 } else {
                                                     "Market quote"
@@ -1372,7 +1422,6 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
                                                                     if let Err(e) = mostro::switch_active_daemon(cfg, None, true).await {
                                                                         action_error.set(Some(format!("Failed to switch daemon: {e}")));
                                                                     } else {
-                                                                        let toast = consume_toast();
                                                                         toast.info(
                                                                             "Switched daemon".to_string(),
                                                                             ToastOptions::new().duration(Duration::from_secs(2)),
@@ -1514,6 +1563,7 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
                                             )),
                                             expected_order_sats: t
                                                 .sats_amount
+                                                .or(t.seller_total_sats)
                                                 .and_then(|s| u64::try_from(s).ok())
                                                 .filter(|&s| s > 0),
                                             max_order_notional_sats: t
@@ -1589,7 +1639,6 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
                                                     spawn(async move {
                                                         match mostro::trade_actions::rotate_maker_trade_pubkey(&oid).await {
                                                             Ok(new_pk) => {
-                                                                let toast = consume_toast();
                                                                 toast.info(
                                                                     "Trade key rotated".to_string(),
                                                                     ToastOptions::new()
@@ -1629,17 +1678,9 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
                                             let fee_rate = trade_daemon_cfg
                                                 .as_ref()
                                                 .and_then(|c| c.fee)
-                                                .filter(|f| f.is_finite() && *f >= 0.0 && *f <= 0.5)
-                                                .unwrap_or(0.0);
-                                            let expected_net_sats = t
-                                                .sats_amount
-                                                .and_then(|s| u64::try_from(s).ok())
-                                                .filter(|&s| s > 0)
-                                                .map(|gross| {
-                                                    let half_fee =
-                                                        ((gross as f64) * (fee_rate / 2.0)).round() as u64;
-                                                    gross.saturating_sub(half_fee)
-                                                });
+                                                .filter(|f| f.is_finite() && *f >= 0.0 && *f <= 0.5);
+                                            let expected_net_sats =
+                                                t.effective_buyer_payout_sats(fee_rate);
                                             rsx! {
                                                 PayoutProofCard {
                                                     proof: proof.clone(),
@@ -1770,22 +1811,21 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
                                             if *show_share_chat_confirm.read() {
                                                 if let Some(ref peer_sk) = shared_key {
                                                     {
-                                                        let peer_hex = peer_sk.to_hex();
+                                                        let share_payload = nostrblue_mostro::observer::format_observer_key_share_from_shared(peer_sk);
                                                         let send_to_solver = dispute_chat.send;
                                                         rsx! {
                                                             ConfirmModal {
                                                                 title: "Share Trade Chat With Solver?".to_string(),
-                                                                message: "This sends your trade's E2E shared chat key over your encrypted solver chat so the solver can read your counterparty messages and attachments in Observer Mode. They cannot send messages as you, and you should only share this with a trusted assigned solver.".to_string(),
+                                                                message: "This sends your trade's read-only conversation key (K_conv) over your encrypted solver chat so the solver can decrypt your buyer↔seller messages in Observer Mode. They cannot derive your signing key or send messages into the trade chat, and you should only share this with a trusted assigned solver.".to_string(),
                                                                 confirm_text: Some("Share Read-Only Key".to_string()),
                                                                 destructive: false,
                                                                 on_confirm: move |_| {
-                                                                    if let Ok(payload) = nostrblue_mostro::observer::format_observer_key_share(&peer_hex) {
-                                                                        send_to_solver.call(payload);
-                                                                        let toast = consume_toast();
+                                                                    if let Ok(ref payload) = share_payload {
+                                                                        send_to_solver.call(payload.clone());
                                                                         toast.info(
-                                                                            "Shared trade chat key".to_string(),
+                                                                            "Shared read-only chat key".to_string(),
                                                                             ToastOptions::new()
-                                                                                .description("Sent read-only observer key to the assigned solver.")
+                                                                                .description("Sent read-only K_conv observer key to the assigned solver.")
                                                                                 .duration(Duration::from_secs(4)),
                                                                         );
                                                                     }
@@ -1823,7 +1863,6 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
                                                     let uuid = match uuid::Uuid::parse_str(&oid) {
                                                         Ok(u) => u,
                                                         Err(_) => {
-                                                            let toast = consume_toast();
                                                             toast.error(
                                                                 "Cannot recover".to_string(),
                                                                 ToastOptions::new()
@@ -1836,7 +1875,6 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
                                                     recovering.set(true);
                                                     match mostro::recover_order_by_id(uuid).await {
                                                         Ok(1) => {
-                                                            let toast = consume_toast();
                                                             toast.success(
                                                                 "Order recovered".to_string(),
                                                                 ToastOptions::new()
@@ -1845,7 +1883,6 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
                                                             );
                                                         }
                                                         Ok(_) => {
-                                                            let toast = consume_toast();
                                                             toast.error(
                                                                 "Not found".to_string(),
                                                                 ToastOptions::new()
@@ -1854,7 +1891,6 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
                                                             );
                                                         }
                                                         Err(e) => {
-                                                            let toast = consume_toast();
                                                             toast.error(
                                                                 "Recovery failed".to_string(),
                                                                 ToastOptions::new()

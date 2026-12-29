@@ -476,7 +476,11 @@ pub fn parse_imeta_tag(tag: &[String]) -> Option<MarmotMediaAttachment> {
     let mut saw_blurhash = false;
 
     for entry in tag.iter().skip(1) {
-        let (key, raw_value) = entry.split_once(' ')?;
+        let Some((key, raw_value)) = entry.split_once(' ') else {
+            // Tolerate unknown space-less extension flags instead of failing
+            // the entire `imeta` attachment.
+            continue;
+        };
         match key {
             "v" => {
                 if version.is_some() {
@@ -729,5 +733,10 @@ mod tests {
 
         // - Reject control bytes in v1 MIME
         assert!(canonicalize_marmot_mime_v1("image/png\0").is_err());
+
+        // - Tolerate unknown space-less extension entries without failing parse
+        let mut with_flag = att.build_imeta_tag();
+        with_flag.push("experimental_flag".to_string());
+        assert_eq!(parse_imeta_tag(&with_flag), Some(att));
     }
 }

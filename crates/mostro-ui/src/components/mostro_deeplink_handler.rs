@@ -21,6 +21,7 @@ use crate::utils::format::truncate_pubkey;
 #[component]
 pub fn MostroDeepLinkHandler() -> Element {
     let mut switching = use_signal(|| false);
+    let mut switch_anyway = use_signal(|| false);
     let mut switch_error = use_signal(|| None::<String>);
     let open = use_signal(|| true);
 
@@ -94,6 +95,7 @@ pub fn MostroDeepLinkHandler() -> Element {
     let on_close_prompt = use_callback(move |()| {
         if !*switching.read() {
             switch_error.set(None);
+            switch_anyway.set(false);
             crate::stores::mostro::deeplink::clear_pending_daemon_switch_prompt();
         }
     });
@@ -103,6 +105,14 @@ pub fn MostroDeepLinkHandler() -> Element {
     let Some(prompt) = prompt else {
         return rsx! {};
     };
+
+    let active_count = crate::stores::mostro::trade_store::active_trades_for_daemon().len();
+    let unclaimed_bonds = crate::stores::mostro::trade_store::all_trades_for_daemon()
+        .into_iter()
+        .filter(|t| t.status.is_terminal() && t.needs_bond_payout && !t.bond_payout_accepted)
+        .count();
+    let has_blockers = active_count > 0 || unclaimed_bonds > 0;
+    let can_switch = !*switching.read() && (!has_blockers || *switch_anyway.read());
 
     let prompt_for_confirm = prompt.clone();
     let prompt_for_view_only = prompt.clone();
@@ -138,6 +148,22 @@ pub fn MostroDeepLinkHandler() -> Element {
                     }
                 }
             }
+            if has_blockers {
+                div { class: "rounded-lg border border-amber-500/35 bg-amber-500/10 p-3 text-xs text-amber-800 dark:text-amber-300 space-y-2",
+                    p {
+                        "You currently have {active_count} active trade(s) and {unclaimed_bonds} unclaimed bond payout(s) on your current daemon. Multi-daemon background monitoring keeps them alive and routed to their original daemon while you switch."
+                    }
+                    label { class: "flex items-center gap-2 pt-1 text-foreground font-medium cursor-pointer",
+                        input {
+                            r#type: "checkbox",
+                            class: "rounded border-border accent-primary h-4 w-4 cursor-pointer",
+                            checked: *switch_anyway.read(),
+                            onchange: move |e| switch_anyway.set(e.checked()),
+                        }
+                        span { "Switch anyway (keep monitoring existing trades in background)" }
+                    }
+                }
+            }
             if let Some(err) = switch_error.read().as_ref() {
                 div { class: "rounded-lg border border-destructive/50 bg-destructive/10 p-3 text-xs text-destructive",
                     "{err}"
@@ -147,9 +173,10 @@ pub fn MostroDeepLinkHandler() -> Element {
                 button {
                     r#type: "button",
                     class: "w-full rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-foreground hover:bg-primary/90 transition disabled:opacity-50 cursor-pointer",
-                    disabled: *switching.read(),
+                    disabled: !can_switch,
                     onclick: move |_| {
                         let p = prompt_for_confirm.clone();
+                        let force = has_blockers;
                         switching.set(true);
                         switch_error.set(None);
                         spawn(async move {
@@ -166,11 +193,12 @@ pub fn MostroDeepLinkHandler() -> Element {
                                 }
                             };
                             match crate::stores::mostro::discovery::switch_active_daemon(
-                                cfg, None, false,
+                                cfg, None, force,
                             )
                             .await
                             {
                                 Ok(()) => {
+                                    switch_anyway.set(false);
                                     crate::stores::mostro::deeplink::clear_pending_daemon_switch_prompt();
                                     crate::stores::mostro::deeplink::set_pending_deep_link(p.naddr);
                                 }
@@ -183,6 +211,8 @@ pub fn MostroDeepLinkHandler() -> Element {
                     },
                     if *switching.read() {
                         "Switching Daemon..."
+                    } else if has_blockers {
+                        "Switch Anyway & Open Order"
                     } else {
                         "Switch Daemon & Open Order"
                     }

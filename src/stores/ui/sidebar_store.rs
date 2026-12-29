@@ -26,6 +26,8 @@ pub enum SidebarItem {
     Verts,
     Notifications,
     Messages,
+    #[serde(alias = "mls")]
+    Marmot,
     Bookmarks,
     Profile,
     Settings,
@@ -115,6 +117,7 @@ impl SidebarItem {
             Self::Verts => "verts",
             Self::Notifications => "notifications",
             Self::Messages => "messages",
+            Self::Marmot => "marmot",
             Self::Bookmarks => "bookmarks",
             Self::Profile => "profile",
             Self::Settings => "settings",
@@ -172,6 +175,7 @@ impl SidebarItem {
             "verts" => Some(Self::Verts),
             "notifications" => Some(Self::Notifications),
             "messages" => Some(Self::Messages),
+            "marmot" | "mls" => Some(Self::Marmot),
             "bookmarks" => Some(Self::Bookmarks),
             "profile" => Some(Self::Profile),
             "settings" => Some(Self::Settings),
@@ -240,7 +244,7 @@ impl SidebarItem {
             Self::VoiceMessages | Self::PinBoards | Self::Mostro | Self::Blossom => "text-amber-500",
             Self::Radio | Self::Workouts => "text-teal-500",
             Self::Articles | Self::Communities | Self::Groups | Self::Maps | Self::Weather => "text-sky-500",
-            Self::Polls => "text-emerald-500",
+            Self::Polls | Self::Marmot => "text-emerald-500",
             Self::Recipes => "text-lime-600 dark:text-lime-400",
             Self::Calendar | Self::Events | Self::Places | Self::Sites | Self::WebBookmarks => "text-cyan-500",
             Self::Wiki | Self::Publications | Self::Attestations | Self::Faith => "text-indigo-500",
@@ -276,6 +280,7 @@ impl SidebarItem {
             | Self::Groups
             | Self::Topics
             | Self::Chats
+            | Self::Marmot
             | Self::Lists
             | Self::Packs
             | Self::Bookmarks
@@ -321,6 +326,7 @@ impl SidebarItem {
         Self::Verts,
         Self::Notifications,
         Self::Messages,
+        Self::Marmot,
         Self::Bookmarks,
         Self::Profile,
         Self::Settings,
@@ -378,6 +384,7 @@ impl SidebarItem {
                 | SidebarItem::Profile
                 | SidebarItem::Notifications
                 | SidebarItem::Messages
+                | SidebarItem::Marmot
                 | SidebarItem::Bookmarks
                 | SidebarItem::Settings
                 | SidebarItem::VoiceMessages
@@ -444,6 +451,7 @@ impl SidebarItem {
             SidebarItem::Verts => tr("nav.verts"),
             SidebarItem::Notifications => tr("nav.notifications"),
             SidebarItem::Messages => tr("nav.messages"),
+            SidebarItem::Marmot => tr("nav.marmot"),
             SidebarItem::Bookmarks => tr("nav.bookmarks"),
             SidebarItem::Profile => tr("nav.profile"),
             SidebarItem::Settings => tr("nav.settings"),
@@ -530,6 +538,7 @@ impl SidebarItem {
             SidebarItem::Verts => Some(Route::VideosVerts {}),
             SidebarItem::Notifications => Some(Route::Notifications {}),
             SidebarItem::Messages => Some(Route::DMs {}),
+            SidebarItem::Marmot => Some(Route::MarmotHome {}),
             SidebarItem::Bookmarks => Some(Route::Bookmarks {}),
             SidebarItem::Profile => pubkey.map(|pk| Route::AddressViewer {
                 address: crate::utils::nips::nip19_urls::profile_route_id(pk),
@@ -940,6 +949,7 @@ pub fn default_sidebar_items() -> Vec<SidebarItem> {
         SidebarItem::PinBoards,
         SidebarItem::Communities,
         SidebarItem::Groups,
+        SidebarItem::Marmot,
         SidebarItem::Topics,
         SidebarItem::Chats,
         SidebarItem::AIChat,
@@ -1439,6 +1449,7 @@ mod tests {
                 | SidebarItem::Verts
                 | SidebarItem::Notifications
                 | SidebarItem::Messages
+                | SidebarItem::Marmot
                 | SidebarItem::Bookmarks
                 | SidebarItem::Profile
                 | SidebarItem::Settings
@@ -1483,7 +1494,7 @@ mod tests {
             }
         }
         assert_eq!(seen.len(), SidebarItem::ALL.len());
-        assert_eq!(SidebarItem::ALL.len(), 51);
+        assert_eq!(SidebarItem::ALL.len(), 52);
     }
 
     #[test]

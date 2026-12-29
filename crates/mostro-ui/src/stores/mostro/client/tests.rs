@@ -245,10 +245,9 @@ fn test_post_retry_add_invoice_recovers_from_settled_or_success_and_pay_bond_mig
     assert_eq!(placeholder.d_tag, real_uuid.to_string());
 }
 
-/// `AddInvoice` (server-push) should still transition to
-/// `WaitingBuyerInvoice` and stash the bolt11 for the buyer to act on.
-/// Starting from `Pending` since `Active → WaitingBuyerInvoice` would
-/// be a status regression blocked by the monotonicity guard.
+/// `AddInvoice` (server-push) should transition to `WaitingBuyerInvoice`
+/// without clobbering `pending_hold_invoice` (which is reserved for seller
+/// hold/bond invoices).
 #[test]
 fn test_add_invoice_still_transitions() {
     let mut trade = default_test_trade(TradeStatus::Pending);
@@ -265,7 +264,10 @@ fn test_add_invoice_still_transitions() {
             &my_pk,
         );
     assert_eq!(status, Some(TradeStatus::WaitingBuyerInvoice));
-    assert_eq!(trade.pending_hold_invoice.as_deref(), Some("lnbc1stub"));
+    assert!(
+        trade.pending_hold_invoice.is_none(),
+        "AddInvoice must not overwrite seller pending_hold_invoice"
+    );
 }
 
 /// Phase 1.1 (C1) regression: `AdminTookDispute` must source the solver
@@ -524,6 +526,34 @@ fn rejected_addinvoice_on_terminal_restores_pending_hold_invoice() {
     );
 }
 
+/// Regression (`H2`): even an accepted `AddInvoice(PaymentRequest)` must NEVER
+/// clobber `pending_hold_invoice` (which holds the seller's hold invoice).
+#[test]
+fn accepted_addinvoice_payment_request_does_not_overwrite_pending_hold_invoice() {
+    let mut trade = default_test_trade(TradeStatus::Pending);
+    trade.pending_hold_invoice = Some("lnbc1existing_hold".to_string());
+
+    let mut order = mostro_core::order::SmallOrder::default();
+    order.amount = 49_700;
+    let payload = Some(P::PaymentRequest(Some(order), "lnbc1buyer_req".to_string(), None));
+    let (status, _) = apply_mostro_action_from(
+        &mut trade,
+        A::AddInvoice,
+        &payload,
+        test_sender(),
+        &test_sender(),
+        "deadbeef",
+    );
+
+    assert_eq!(status, Some(TradeStatus::WaitingBuyerInvoice));
+    assert_eq!(trade.buyer_net_sats, Some(49_700));
+    assert_eq!(
+        trade.pending_hold_invoice.as_deref(),
+        Some("lnbc1existing_hold"),
+        "AddInvoice must never clobber pending_hold_invoice"
+    );
+}
+
 /// Regression: `PayInvoice` arriving on a terminal trade must NOT
 /// stash `pending_hold_invoice`.
 #[test]
@@ -553,26 +583,66 @@ fn rejected_payinvoice_on_terminal_restores_pending_hold_invoice() {
 /// counterpart to the rollback tests — ensuring the snapshot
 /// mechanism doesn't suppress valid mutations.
 #[test]
-fn accepted_addinvoice_preserves_pending_hold_invoice() {
-    let mut trade = default_test_trade(TradeStatus::WaitingBuyerInvoice);
+fn accepted_payinvoice_preserves_pending_hold_invoice() {
+    let mut trade = default_test_trade(TradeStatus::Pending);
     let payload = Some(P::PaymentRequest(None, "lnbc1valid".to_string(), None));
 
     let (status, _) =
         apply_mostro_action_from(
             &mut trade,
-            A::AddInvoice,
+            A::PayInvoice,
             &payload,
             test_sender(),
             &test_sender(),
             "deadbeef",
         );
 
-    assert_eq!(status, Some(TradeStatus::WaitingBuyerInvoice));
+    assert_eq!(status, Some(TradeStatus::WaitingSellerToPay));
     assert_eq!(
         trade.pending_hold_invoice.as_deref(),
         Some("lnbc1valid"),
-        "accepted transition must preserve the mutation"
+        "accepted PayInvoice transition must preserve pending_hold_invoice"
     );
+}
+
+#[test]
+fn test_seller_rate_advances_fiat_sent_to_success_and_settled_blocks_dispute_regression() {
+    // Seller whose `HoldInvoicePaymentSettled` was reordered behind `Rate`.
+    let mut seller = default_test_trade(TradeStatus::FiatSent);
+    seller.kind = "sell".to_string();
+    seller.role = super::super::trade_store::TradeRole::Maker;
+    assert!(seller.is_seller());
+    let (st, _) = apply_mostro_action_from(
+        &mut seller,
+        A::Rate,
+        &None,
+        test_sender(),
+        &test_sender(),
+        "deadbeef",
+    );
+    assert_eq!(st, Some(TradeStatus::Success));
+
+    // Buyer in FiatSent should NOT jump straight to Success on Rate alone.
+    let mut buyer = default_test_trade(TradeStatus::FiatSent);
+    buyer.kind = "sell".to_string();
+    buyer.role = super::super::trade_store::TradeRole::Taker;
+    assert!(!buyer.is_seller());
+    let (bst, _) = apply_mostro_action_from(
+        &mut buyer,
+        A::Rate,
+        &None,
+        test_sender(),
+        &test_sender(),
+        "deadbeef",
+    );
+    assert_eq!(bst, None);
+
+    // Settled and PaymentFailed must not regress to Dispute or CancelPending.
+    use super::super::trade_store::is_status_transition_allowed;
+    assert!(!is_status_transition_allowed(&TradeStatus::Settled, &TradeStatus::Dispute));
+    assert!(!is_status_transition_allowed(&TradeStatus::Settled, &TradeStatus::CancelPending));
+    assert!(!is_status_transition_allowed(&TradeStatus::PaymentFailed, &TradeStatus::Dispute));
+    assert!(!is_status_transition_allowed(&TradeStatus::PaymentFailed, &TradeStatus::CancelPending));
 }
 
 /// Regression: `FiatSentOk` arriving on a terminal trade must NOT
@@ -1197,4 +1267,133 @@ fn test_maker_new_order_pending_republish_clears_stale_taker_state() {
     assert_eq!(status, Some(TradeStatus::Pending));
     assert!(trade.counterparty_pubkey.is_none());
     assert!(trade.pending_hold_invoice.is_none());
+}
+
+#[test]
+fn test_buyer_and_seller_fee_lifecycle_separates_gross_from_net_and_total_sats() {
+    let mut buyer_trade = default_test_trade(TradeStatus::Pending);
+    buyer_trade.sats_amount = Some(100_000);
+    assert!(!buyer_trade.has_authoritative_buyer_net_sats());
+    // Before daemon AddInvoice arrives, effective buyer payout deducts half-fee once from gross.
+    assert_eq!(buyer_trade.effective_buyer_payout_sats(Some(0.006)), Some(99_700));
+    assert_eq!(buyer_trade.display_sats(), Some(100_000));
+
+    // Daemon sends AddInvoice with SmallOrder.amount = order.amount - order.fee (99,700 net).
+    let add_inv_order = mostro_core::order::SmallOrder {
+        amount: 99_700,
+        ..Default::default()
+    };
+    let (status, _) = apply_mostro_action_from(
+        &mut buyer_trade,
+        A::AddInvoice,
+        &Some(P::Order(add_inv_order)),
+        test_sender(),
+        &test_sender(),
+        "deadbeef",
+    );
+    assert_eq!(status, Some(TradeStatus::WaitingBuyerInvoice));
+    assert_eq!(buyer_trade.sats_amount, Some(100_000), "gross sats_amount must not be clobbered");
+    assert_eq!(buyer_trade.buyer_net_sats, Some(99_700));
+    assert!(buyer_trade.has_authoritative_buyer_net_sats());
+    // Crucial: must NOT subtract half-fee a second time (no 99,401 double deduction).
+    assert_eq!(buyer_trade.effective_buyer_payout_sats(Some(0.006)), Some(99_700));
+
+    // Daemon sends HoldInvoicePaymentAccepted with buyer net amount (99,700).
+    let hipa_order = mostro_core::order::SmallOrder {
+        amount: 99_700,
+        ..Default::default()
+    };
+    let (status2, _) = apply_mostro_action_from(
+        &mut buyer_trade,
+        A::HoldInvoicePaymentAccepted,
+        &Some(P::Order(hipa_order)),
+        test_sender(),
+        &test_sender(),
+        "deadbeef",
+    );
+    assert_eq!(status2, Some(TradeStatus::Active));
+    assert_eq!(buyer_trade.sats_amount, Some(100_000));
+    assert_eq!(buyer_trade.buyer_net_sats, Some(99_700));
+
+    // Daemon sends PurchaseCompleted with net PayoutProof.amount (99,700).
+    buyer_trade.status = TradeStatus::Settled;
+    let proof = mostro_core::message::PayoutProof {
+        payment_request: "lnbc1proof".to_string(),
+        preimage: "aa".repeat(32),
+        amount: 99_700,
+    };
+    let (status3, _) = apply_mostro_action_from(
+        &mut buyer_trade,
+        A::PurchaseCompleted,
+        &Some(P::PayoutProof(proof)),
+        test_sender(),
+        &test_sender(),
+        "deadbeef",
+    );
+    assert_eq!(status3, Some(TradeStatus::Success));
+    assert_eq!(buyer_trade.sats_amount, Some(100_000));
+    assert_eq!(buyer_trade.buyer_net_sats, Some(99_700));
+    assert_eq!(buyer_trade.effective_buyer_payout_sats(Some(0.006)), Some(99_700));
+
+    // Market-price trade starting with sats_amount = None still displays and computes buyer_net_sats.
+    let mut market_buyer = default_test_trade(TradeStatus::Pending);
+    market_buyer.sats_amount = None;
+    let market_order = mostro_core::order::SmallOrder {
+        amount: 99_700,
+        ..Default::default()
+    };
+    let _ = apply_mostro_action_from(
+        &mut market_buyer,
+        A::AddInvoice,
+        &Some(P::Order(market_order)),
+        test_sender(),
+        &test_sender(),
+        "deadbeef",
+    );
+    assert_eq!(market_buyer.sats_amount, None);
+    assert_eq!(market_buyer.buyer_net_sats, Some(99_700));
+    assert_eq!(market_buyer.display_sats(), Some(99_700));
+    assert_eq!(market_buyer.effective_buyer_payout_sats(Some(0.006)), Some(99_700));
+
+    // Seller path: PayInvoice carries order.amount + order.fee (100,300) into seller_total_sats.
+    let mut seller_trade = default_test_trade(TradeStatus::Pending);
+    seller_trade.sats_amount = Some(100_000);
+    let pay_inv_order = mostro_core::order::SmallOrder {
+        amount: 100_300,
+        ..Default::default()
+    };
+    let (s_status, _) = apply_mostro_action_from(
+        &mut seller_trade,
+        A::PayInvoice,
+        &Some(P::PaymentRequest(
+            Some(pay_inv_order),
+            "lnbc1hold".to_string(),
+            None,
+        )),
+        test_sender(),
+        &test_sender(),
+        "deadbeef",
+    );
+    assert_eq!(s_status, Some(TradeStatus::WaitingSellerToPay));
+    assert_eq!(seller_trade.sats_amount, Some(100_000), "gross sats_amount must stay gross");
+    assert_eq!(seller_trade.seller_total_sats, Some(100_300));
+    assert_eq!(seller_trade.display_sats(), Some(100_000));
+
+    // BuyerTookOrder also updates seller_total_sats without clobbering gross sats_amount.
+    let mut maker_seller = default_test_trade(TradeStatus::Pending);
+    maker_seller.sats_amount = Some(100_000);
+    let bto_order = mostro_core::order::SmallOrder {
+        amount: 100_300,
+        ..Default::default()
+    };
+    let _ = apply_mostro_action_from(
+        &mut maker_seller,
+        A::BuyerTookOrder,
+        &Some(P::Order(bto_order)),
+        test_sender(),
+        &test_sender(),
+        "deadbeef",
+    );
+    assert_eq!(maker_seller.sats_amount, Some(100_000));
+    assert_eq!(maker_seller.seller_total_sats, Some(100_300));
 }

@@ -62,7 +62,7 @@ pub static CREATION_LEDGER: GlobalSignal<Vec<CreationLedgerEntry>> = Signal::glo
 pub static CREATION_LEDGER_VERSION: GlobalSignal<u64> = Signal::global(|| 0);
 
 fn bump_version() {
-    let current = *CREATION_LEDGER_VERSION.read();
+    let current = *CREATION_LEDGER_VERSION.peek();
     *CREATION_LEDGER_VERSION.write() = current.wrapping_add(1);
 }
 

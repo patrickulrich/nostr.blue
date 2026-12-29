@@ -24,10 +24,22 @@ pub fn is_never_mine_kind(kind: Kind) -> bool {
             | 5
             | 13
             | 62
+            | 442
             | 443
             | 444
             | 445
+            | 450
+            | 452
+            | 453
+            | 454
+            | 455
+            | 456
+            | 459
+            | 460
+            | 461
+            | 490
             | 1059
+            | 1159
             | 7374
             | 7375
             | 7376
@@ -42,6 +54,7 @@ pub fn is_never_mine_kind(kind: Kind) -> bool {
             | 24242
             | 27235
             | 30078
+            | 30443
             | 31234
     ) || (9_000..=9_022).contains(&k)
         || (10_000..=19_999).contains(&k)
@@ -98,6 +111,15 @@ mod tests {
         assert!(is_never_mine_kind(Kind::WalletConnectRequest)); // 23194
         assert!(is_never_mine_kind(Kind::Custom(31234))); // NIP-37 Draft
         assert!(is_never_mine_kind(Kind::RelayList)); // 10002
+        for marmot_kind in [
+            442, 443, 444, 445, 450, 452, 453, 454, 455, 456, 459, 460, 461, 490, 1059, 1159, 30443,
+        ] {
+            assert!(
+                is_never_mine_kind(Kind::Custom(marmot_kind)),
+                "Marmot protocol kind {marmot_kind} must never be NIP-13 PoW mined"
+            );
+            assert_eq!(clamp_difficulty(20, Kind::Custom(marmot_kind)), 0);
+        }
         assert_eq!(clamp_difficulty(20, Kind::Authentication), 0);
         assert_eq!(clamp_difficulty(99, Kind::TextNote), MAX_POW_DIFFICULTY);
         assert_eq!(clamp_difficulty(16, Kind::TextNote), 16);

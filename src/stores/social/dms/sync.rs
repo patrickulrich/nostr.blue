@@ -27,21 +27,52 @@ enum ClassifiedGiftWrap {
 }
 
 /// Unified NIP-59 gift-wrap demuxer shared by live (`upsert_raw_event`) and
-/// batch (`ingest_dm_events_batch`) paths so Marmot Welcomes, Close Friends,
-/// Story view receipts, NIP-99 commerce rumors, and NIP-17 DMs are classified
-/// identically on both live and historical syncs.
+/// batch (`ingest_dm_events_batch`) paths so Marmot inbox payloads
+/// (`442`/`444`/`461`/`1159`), Close Friends, Story view receipts, NIP-99
+/// commerce rumors, and NIP-17 DMs are classified identically on both live and
+/// historical syncs.
 fn classify_unwrapped_gift_wrap(
     event: Event,
-    unwrapped: nostr::nips::nip59::UnwrappedGift,
+    raw: crate::stores::signer::UnwrappedGiftWithRaw,
     our_pubkey: &str,
 ) -> ClassifiedGiftWrap {
-    // Route Marmot MLS kind-444 Welcomes directly to marmot_store so both
-    // DMs and MLS invites share one live kind-1059 stream & unwrap cache.
-    if unwrapped.rumor.kind.as_u16() == nostrblue_protocol::marmot_types::KIND_WELCOME_RUMOR {
-        crate::stores::social::marmot_store::ingest_unwrapped_welcome(
+    let unwrapped = raw.unwrapped;
+    let rumor_kind = unwrapped.rumor.kind.as_u16();
+    // Route Marmot MLS account-inbox rumors (442 PQ Welcome, 444 classical
+    // Welcome, 461 sibling Welcome, 1159 group recovery) directly to
+    // marmot_store with the pre-decrypted seal+rumor JSON so MDK's
+    // NostrInboxSealer runs full validation with zero double signer prompts.
+    if matches!(
+        rumor_kind,
+        nostrblue_protocol::marmot_types::KIND_PQ_WELCOME_RUMOR
+            | nostrblue_protocol::marmot_types::KIND_WELCOME_RUMOR
+            | nostrblue_protocol::marmot_types::KIND_SIBLING_WELCOME
+            | nostrblue_protocol::marmot_types::KIND_GROUP_RECOVERY_RUMOR
+    ) {
+        crate::stores::social::marmot_store::ingest_unwrapped_inbox_gift_wrap(
+            event.as_json(),
+            raw.seal_json,
+            raw.rumor_json,
             event.id.to_hex(),
-            &unwrapped,
         );
+        return ClassifiedGiftWrap::RoutedElsewhere;
+    }
+
+    // Route Marmot device-pairing SAS rumors (kinds 452..=456) out of NIP-17 DMs.
+    if (452..=456).contains(&rumor_kind) {
+        if unwrapped.sender.to_hex().eq_ignore_ascii_case(our_pubkey) {
+            let content = unwrapped.rumor.content.clone();
+            let created_at = unwrapped.rumor.created_at.as_secs();
+            crate::platform::spawn::spawn_forever_catch_unwind(
+                "marmot_pairing_rx",
+                async move {
+                    let _ = crate::stores::social::marmot_store::pairing_handle_message(
+                        rumor_kind, content, created_at,
+                    )
+                    .await;
+                },
+            );
+        }
         return ClassifiedGiftWrap::RoutedElsewhere;
     }
 
@@ -144,11 +175,11 @@ pub async fn upsert_raw_event(
         let signer = crate::stores::signer::get_signer()
             .ok_or("No signer available")?
             .as_nostr_signer();
-        let unwrapped = unwrap_gift_wrap_cached(&*signer, &event)
+        let raw = unwrap_gift_wrap_cached_with_raw(&*signer, &event)
             .await
             .map_err(|e| format!("unwrap_gift_wrap: {}", e))?;
 
-        match classify_unwrapped_gift_wrap(event, unwrapped, our_pubkey) {
+        match classify_unwrapped_gift_wrap(event, raw, our_pubkey) {
             ClassifiedGiftWrap::RoutedElsewhere => Ok(None),
             ClassifiedGiftWrap::Reaction {
                 convo_key,
@@ -235,23 +266,45 @@ pub async fn handle_live_dm_event(
             }
             upsert_decrypted(partner.clone(), upserted_msg.clone(), content);
         }
-    } else if is_inbound && !is_room_muted_peek(&partner) && !is_room_archived_peek(&partner) {
-        let sender_hex = upserted_msg.sender().to_hex();
-        crate::stores::ui::notifications::dispatch_category_os_alert(
-            nostrblue_protocol::notification_policy::AlertCategory::DirectMessage,
-            crate::platform::os_notify::NotifyKind::DirectMessage,
-            &upserted_msg.id().to_hex(),
-            Some(&sender_hex),
-            Some(&partner),
-            upserted_msg.created_at().as_secs(),
-            None,
-            "New direct message",
-            "You received an encrypted message",
-            Some("/dms"),
-            false,
-            false,
-            false,
-        );
+    } else if is_inbound && !is_room_archived_peek(&partner) {
+        let feed_type = match upserted_msg {
+            ConversationMessage::Nip04 { .. } => nostrblue_protocol::messaging_types::ChatFeedType::Nip04,
+            ConversationMessage::Nip17 { .. } => nostrblue_protocol::messaging_types::ChatFeedType::Nip17,
+        };
+        let feed_enabled = is_feed_enabled_peek(feed_type);
+        let notif_mode = room_notification_mode_peek(&partner);
+        let allow_alert = feed_enabled
+            && match notif_mode {
+                nostrblue_protocol::messaging_types::ChatNotificationMode::All => true,
+                nostrblue_protocol::messaging_types::ChatNotificationMode::MentionsOnly => {
+                    // Direct 1:1 DMs are inherently addressed to the user; multi-party
+                    // group DMs notify under MentionsOnly only if our pubkey is tagged.
+                    let is_group = CONVERSATIONS
+                        .resolve()
+                        .peek_entry(&partner)
+                        .is_some_and(|c| c.is_group());
+                    !is_group
+                }
+                nostrblue_protocol::messaging_types::ChatNotificationMode::Muted => false,
+            };
+        if allow_alert {
+            let sender_hex = upserted_msg.sender().to_hex();
+            crate::stores::ui::notifications::dispatch_category_os_alert(
+                nostrblue_protocol::notification_policy::AlertCategory::DirectMessage,
+                crate::platform::os_notify::NotifyKind::DirectMessage,
+                &upserted_msg.id().to_hex(),
+                Some(&sender_hex),
+                Some(&partner),
+                upserted_msg.created_at().as_secs(),
+                None,
+                "New direct message",
+                "You received an encrypted message",
+                Some("/dms"),
+                false,
+                false,
+                false,
+            );
+        }
     }
 
     if !auth_store::session_current(session_gen) {
@@ -1093,12 +1146,12 @@ async fn ingest_dm_events_batch(
                 log::error!("Failed to unwrap gift wrap: no signer available");
                 continue;
             };
-            match unwrap_gift_wrap_cached(&**signer, &msg).await {
-                Ok(unwrapped) => {
+            match unwrap_gift_wrap_cached_with_raw(&**signer, &msg).await {
+                Ok(raw) => {
                     if !auth_store::session_current(session_gen) {
                         return 0;
                     }
-                    match classify_unwrapped_gift_wrap(msg, unwrapped, our_hex) {
+                    match classify_unwrapped_gift_wrap(msg, raw, our_hex) {
                         ClassifiedGiftWrap::RoutedElsewhere => {}
                         ClassifiedGiftWrap::Reaction {
                             convo_key,

@@ -287,13 +287,18 @@ fn reset_mostro_storage_inner(
         keys::clear_memory();
     }
     if reset_node_config {
-        node_config::reset();
+        node_config::reset_for_account(account_pubkey);
     }
     trade_store::clear_all_for_account(account_pubkey);
     crate::services::mostro_push::clear_for_account(account_pubkey);
-    nip78::reset();
+    nip78::reset_for_account(account_pubkey);
     notification_store::reset_for_account(account_pubkey);
-    restore::reset();
+    restore::reset_for_account(account_pubkey);
+    if reset_node_config {
+        nostrblue_core::lifecycle::mostro_storage_keys::sweep_mostro_storage_for_account(
+            account_pubkey,
+        );
+    }
 }
 
 

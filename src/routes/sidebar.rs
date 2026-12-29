@@ -502,6 +502,8 @@ pub(super) fn SidebarNav() -> Element {
     let auth = auth_store::AUTH_STATE.read();
     let notif_count = use_memo(notif_store::get_unread_count);
     let dm_unread = use_memo(crate::stores::dms::total_unread_count);
+    let marmot_unread =
+        use_memo(|| crate::stores::social::unified_messages::total_marmot_badge_count() as usize);
     let navigator = navigator();
     let current_route = use_route::<Route>();
     let sidebar_items = sidebar_store::SIDEBAR_ITEMS.read();
@@ -600,6 +602,22 @@ pub(super) fn SidebarNav() -> Element {
                                         label: SidebarItem::Messages.label(),
                                         badge: if unread > 0 { Some(unread) } else { None },
                                         badge_class: "bg-blue-500 text-white",
+                                    }
+                                }
+                            }
+                        }
+                        SidebarItem::Marmot => {
+                            let unread = *marmot_unread.read();
+                            rsx! {
+                                div {
+                                    key: "{item:?}",
+                                    onclick: move |_| *ALL_APPS_OPEN.write() = false,
+                                    NavLink {
+                                        to: Route::MarmotHome {},
+                                        icon: render_sidebar_icon(&SidebarItem::Marmot, "w-5 h-5"),
+                                        label: SidebarItem::Marmot.label(),
+                                        badge: if unread > 0 { Some(unread) } else { None },
+                                        badge_class: "bg-emerald-500 text-white",
                                     }
                                 }
                             }

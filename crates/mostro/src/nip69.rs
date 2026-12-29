@@ -184,13 +184,35 @@ pub enum FiatAmount {
     Fixed(f64),
     Range { min: f64, max: f64 },
 }
+/// Format a numeric fiat/XSL amount without discarding meaningful fractional digits (`L1`):
+/// whole numbers render cleanly (`100`), while fractional values preserve up to 4
+/// significant decimal places with trailing zeros stripped (`12.5`, `0.0025`).
+fn format_fiat_number(amt: f64) -> String {
+    if !amt.is_finite() {
+        return "0".to_string();
+    }
+    if (amt - amt.round()).abs() < 1e-6 {
+        return format!("{:.0}", amt.round());
+    }
+    let formatted = format!("{amt:.4}");
+    formatted
+        .trim_end_matches('0')
+        .trim_end_matches('.')
+        .to_string()
+}
+
 impl FiatAmount {
     /// Display the fiat amount with currency
     pub fn display(&self, currency: &str) -> String {
         match self {
-            FiatAmount::Fixed(amt) => format!("{:.0} {}", amt, currency),
+            FiatAmount::Fixed(amt) => format!("{} {}", format_fiat_number(*amt), currency),
             FiatAmount::Range { min, max } => {
-                format!("{:.0}-{:.0} {}", min, max, currency)
+                format!(
+                    "{}-{} {}",
+                    format_fiat_number(*min),
+                    format_fiat_number(*max),
+                    currency
+                )
             }
         }
     }
@@ -528,11 +550,20 @@ mod tests {
     fn test_fiat_amount_display() {
         let fixed = FiatAmount::Fixed(100.0);
         assert_eq!(fixed.display("USD"), "100 USD");
+        let fractional = FiatAmount::Fixed(12.50);
+        assert_eq!(fractional.display("XSL"), "12.5 XSL");
+        let small_xsl = FiatAmount::Fixed(0.0025);
+        assert_eq!(small_xsl.display("XSL"), "0.0025 XSL");
         let range = FiatAmount::Range {
             min: 50.0,
             max: 200.0,
         };
         assert_eq!(range.display("EUR"), "50-200 EUR");
+        let frac_range = FiatAmount::Range {
+            min: 1.25,
+            max: 5.5,
+        };
+        assert_eq!(frac_range.display("XSL"), "1.25-5.5 XSL");
     }
     #[test]
     fn test_fiat_amount_overlaps() {

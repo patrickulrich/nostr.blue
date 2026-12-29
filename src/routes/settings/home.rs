@@ -242,6 +242,11 @@ pub fn Settings() -> Element {
                             }
                             div { class: "flex flex-wrap gap-2",
                                 Link {
+                                    to: Route::SettingsMessages {},
+                                    class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-border/70 bg-card hover:bg-accent text-xs font-medium text-foreground transition",
+                                    "Messages & Protocols"
+                                }
+                                Link {
                                     to: Route::SettingsSafety {},
                                     class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-border/70 bg-card hover:bg-accent text-xs font-medium text-foreground transition",
                                     ShieldIcon { class: "w-3.5 h-3.5 text-emerald-500".to_string() }

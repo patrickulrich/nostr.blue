@@ -6,8 +6,8 @@
 
 use crate::components::composer::ComposerTagChips;
 use crate::components::icons::{
-    ArrowLeftIcon, CheckIcon, EditIcon, GlobeIcon, HashIcon, InfoIcon, PlusIcon, ShareIcon,
-    ShieldIcon,
+    ArrowLeftIcon, CheckIcon, EditIcon, ExternalLinkIcon, GlobeIcon, HashIcon, InfoIcon, PlusIcon,
+    ShareIcon, ShieldIcon,
 };
 use crate::components::live::channel_chat::ChannelChat;
 use crate::components::{
@@ -31,6 +31,22 @@ use std::time::Duration;
 
 #[component]
 pub fn ChatDetail(channel_id: String) -> Element {
+    rsx! {
+        ChatWorkspace {
+            key: "{channel_id}",
+            channel_id,
+            embedded: false,
+        }
+    }
+}
+
+/// Reusable NIP-28 public channel workspace hosted either full-screen (`ChatDetail`)
+/// or embedded inside the unified `/dms` inbox (`ChatWorkspaceEmbedded`).
+#[component]
+pub fn ChatWorkspace(
+    channel_id: String,
+    #[props(default = false)] embedded: bool,
+) -> Element {
     let toast = consume_toast();
     let mut channel_info: Signal<Option<Channel>> = use_signal(|| None);
     let mut loading = use_signal(|| true);
@@ -222,18 +238,26 @@ pub fn ChatDetail(channel_id: String) -> Element {
     let hex_for_join = hex_channel_id.clone();
     let relay_hint_join = ch_relays.first().cloned();
 
+    let root_height_cls = if embedded {
+        "flex flex-col flex-1 min-h-0 bg-background"
+    } else {
+        "flex flex-col h-dynamic-screen pb-mobile-shell lg:pb-0 bg-background"
+    };
+
     rsx! {
-        div { class: "flex flex-col h-dynamic-screen pb-mobile-shell lg:pb-0 bg-background",
+        div { class: "{root_height_cls}",
             // Single unified 52px frosted header (Design System §8A)
             header { class: "shrink-0 sticky top-0 z-20 bg-background/85 backdrop-blur-md border-b border-border/70 pt-safe-top lg:pt-0",
                 div { class: "px-3 sm:px-4 h-[52px] flex items-center justify-between gap-2",
-                    // Left: back button + channel avatar + name
+                    // Left: back button (full screen) + channel avatar + name
                     div { class: "flex items-center gap-2.5 min-w-0 flex-1",
-                        Link {
-                            to: crate::route_paths::chats(),
-                            aria_label: "Back to Chats",
-                            class: "p-2 -ml-1 rounded-xl text-muted-foreground hover:text-foreground hover:bg-accent transition shrink-0",
-                            ArrowLeftIcon { class: "w-4 h-4".to_string() }
+                        if !embedded {
+                            Link {
+                                to: crate::route_paths::chats(),
+                                aria_label: "Back to Chats",
+                                class: "p-2 -ml-1 rounded-xl text-muted-foreground hover:text-foreground hover:bg-accent transition shrink-0",
+                                ArrowLeftIcon { class: "w-4 h-4".to_string() }
+                            }
                         }
                         if let Some(ref pic) = valid_pic {
                             img {
@@ -259,8 +283,17 @@ pub fn ChatDetail(channel_id: String) -> Element {
                         }
                     }
 
-                    // Right: Join/Leave, WoT filter, Share, Info
+                    // Right: Open full view (embedded), Join/Leave, WoT filter, Share, Info
                     div { class: "flex items-center gap-1 shrink-0",
+                        if embedded {
+                            Link {
+                                to: crate::route_paths::chat_detail(&channel_id),
+                                title: "Open full view",
+                                aria_label: "Open channel full screen",
+                                class: "p-2 rounded-lg text-muted-foreground hover:text-foreground hover:bg-accent transition",
+                                ExternalLinkIcon { class: "w-4 h-4".to_string() }
+                            }
+                        }
                         if has_signer && hex_channel_id.is_some() {
                             button {
                                 r#type: "button",

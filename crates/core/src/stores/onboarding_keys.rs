@@ -518,15 +518,20 @@ pub fn store_funds_mnemonic_with_options(words: &str, rotate_mostro: bool) -> Re
         }
 
         // Preserve any existing Mostro identity derived from an older funds_mnemonic
-        // before replacing `funds_mnemonic_{pk}` (audit §1.4).
+        // before replacing `funds_mnemonic_{pk}` (`C6a`). Works both when the Mostro
+        // split chunk is loaded AND when the user upgrades their Funding Key in
+        // `/wallet` before visiting `/mostro`.
         #[cfg(feature = "mostro")]
-        if !rotate_mostro
-            && let Some(port) = crate::lifecycle::mostro_key_sync_port()
-            && !port.has_dedicated_mostro_mnemonic()
-        {
-            port.restore_mnemonic(prev).map_err(|e| {
-                format!("Refusing to replace funds phrase: failed to preserve prior Mostro identity: {e}")
-            })?;
+        if !rotate_mostro {
+            if let Some(port) = crate::lifecycle::mostro_key_sync_port() {
+                if !port.has_dedicated_mostro_mnemonic() {
+                    port.restore_mnemonic(prev).map_err(|e| {
+                        format!("Refusing to replace funds phrase: failed to preserve prior Mostro identity: {e}")
+                    })?;
+                }
+            } else {
+                preserve_mostro_mnemonic_pre_chunk(&pk, prev)?;
+            }
         }
     }
 
@@ -546,8 +551,67 @@ pub fn store_funds_mnemonic_with_options(words: &str, rotate_mostro: bool) -> Re
         {
             log::warn!("store_funds_mnemonic: failed to seed Mostro keys: {e}");
         }
+    } else if rotate_mostro {
+        rotate_mostro_mnemonic_pre_chunk(&pk, &valid)?;
     }
     Ok(())
+}
+
+/// Fail-closed pre-chunk archival of the previous `funds_mnemonic` into the
+/// dedicated `mostro_mnemonic_{pk}` slot whenever the Mostro split chunk hasn't
+/// registered `MostroKeySyncPort` yet.
+#[cfg(feature = "mostro")]
+pub(crate) fn preserve_mostro_mnemonic_pre_chunk(pk: &str, prev: &str) -> Result<(), String> {
+    let scoped_mostro = scoped_key("mostro_mnemonic", Some(pk));
+    match secure_storage::lookup_secret(&scoped_mostro) {
+        secure_storage::SecretLookup::Found(existing) if !existing.trim().is_empty() => {
+            return Ok(());
+        }
+        secure_storage::SecretLookup::Found(_) | secure_storage::SecretLookup::NotFound => {}
+        secure_storage::SecretLookup::Error(e) => {
+            return Err(format!(
+                "Refusing to replace funds phrase: failed to inspect existing Mostro identity: {e}"
+            ));
+        }
+    }
+    if storage::get::<String>(&scoped_mostro)
+        .ok()
+        .is_some_and(|m| !m.trim().is_empty())
+    {
+        return Ok(());
+    }
+    match secure_storage::lookup_secret("mostro_mnemonic") {
+        secure_storage::SecretLookup::Found(existing) if !existing.trim().is_empty() => {
+            return Ok(());
+        }
+        secure_storage::SecretLookup::Found(_) | secure_storage::SecretLookup::NotFound => {}
+        secure_storage::SecretLookup::Error(e) => {
+            return Err(format!(
+                "Refusing to replace funds phrase: failed to inspect legacy Mostro identity: {e}"
+            ));
+        }
+    }
+    if storage::get::<String>("mostro_mnemonic")
+        .ok()
+        .is_some_and(|m| !m.trim().is_empty())
+    {
+        return Ok(());
+    }
+    secure_storage::set_secret(&scoped_mostro, prev).map_err(|e| {
+        format!("Refusing to replace funds phrase: failed to preserve prior Mostro identity: {e}")
+    })
+}
+
+/// Pre-chunk Mostro identity rotation when the user explicitly opted to rotate
+/// Mostro alongside a Funding Key replacement before mounting the Mostro chunk.
+#[cfg(feature = "mostro")]
+fn rotate_mostro_mnemonic_pre_chunk(pk: &str, valid: &str) -> Result<(), String> {
+    let scoped_mostro = scoped_key("mostro_mnemonic", Some(pk));
+    let scoped_idx = scoped_key("mostro_trade_index", Some(pk));
+    secure_storage::set_secret(&scoped_mostro, valid)
+        .map_err(|e| format!("Failed to rotate Mostro mnemonic: {e}"))?;
+    storage::set(&scoped_idx, &1u32)
+        .map_err(|e| format!("Failed to reset Mostro trade index: {e}"))
 }
 
 /// Load the unified BIP-39 Funds Recovery Phrase for the active account from

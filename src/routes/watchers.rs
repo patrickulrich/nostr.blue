@@ -428,12 +428,21 @@ pub(super) fn LayoutBackgroundWatchers() -> Element {
         }
     });
 
+    // Keep the unified multi-protocol inbox projection (`UNIFIED_CHAT_INDEX` +
+    // `UNIFIED_CHAT_ROWS`) synchronized in this zero-DOM sibling watcher so
+    // `Layout` and `<Outlet />` never re-render when messages arrive.
+    use_effect(move || {
+        crate::stores::social::unified_messages::track_unified_inbox_sources();
+        crate::stores::social::unified_messages::sync_unified_inbox();
+    });
+
     // Always-on DM & Marmot Welcome background watcher:
     // connects DM inbox relays once authenticated, loads persisted read cursors,
     // runs an initial full DM history sync BEFORE starting the live subscription
     // (so live EOSE cursors never truncate full history), reacts to mid-session
     // kind-10050 DM relay list edits without churning on kind-10002 edits, and
-    // maintains a non-churning live subscription across every route.
+    // maintains a non-churning live subscription across every route gated by
+    // the user's Settings -> Messages enabled feeds.
     let mut bg_dm_relays: Signal<Vec<String>> = use_signal(Vec::new);
     let dm_metadata_key: Vec<String> = {
         let mut list = crate::stores::relay::USER_RELAY_METADATA
@@ -446,6 +455,47 @@ pub(super) fn LayoutBackgroundWatchers() -> Element {
         list
     };
     let active_auth_pk = crate::stores::auth_store::AUTH_STATE.read().pubkey.clone();
+    let want_nip17_feed =
+        crate::stores::dms::is_feed_enabled(nostrblue_protocol::messaging_types::ChatFeedType::Nip17);
+    let want_nip04_feed =
+        crate::stores::dms::is_feed_enabled(nostrblue_protocol::messaging_types::ChatFeedType::Nip04);
+    let want_marmot_feed = crate::stores::dms::is_feed_enabled(
+        nostrblue_protocol::messaging_types::ChatFeedType::Marmot,
+    ) || *nostrblue_core::lifecycle::ACTIVE_MARMOT_WORKSPACE.read();
+    let want_nip29_feed = crate::stores::dms::is_feed_enabled(
+        nostrblue_protocol::messaging_types::ChatFeedType::Nip29,
+    );
+    let want_nip28_feed = crate::stores::dms::is_feed_enabled(
+        nostrblue_protocol::messaging_types::ChatFeedType::Nip28,
+    );
+    let any_dm_or_marmot_enabled = want_nip17_feed || want_nip04_feed || want_marmot_feed;
+
+    // Opt-in NIP-29 (`kind 10009`) & NIP-28 (`kind 10005`) unified inbox bridge.
+    // Fires ONLY when signed in, user relays are applied, and the user explicitly
+    // toggled at least one of those protocols ON in `/settings/messages`.
+    use_effect(use_reactive(
+        (
+            &*crate::stores::nostr_client::HAS_SIGNER.read(),
+            &*crate::stores::relay::USER_RELAYS_APPLIED.read(),
+            &want_nip29_feed,
+            &want_nip28_feed,
+            &active_auth_pk,
+        ),
+        move |(has_signer, relays_ready, nip29_on, nip28_on, _pk)| {
+            if !has_signer || !relays_ready {
+                return;
+            }
+            if !nip29_on && !nip28_on {
+                spawn(async {
+                    crate::stores::social::spaces_inbox_bridge::sync_enabled_spaces().await;
+                });
+                return;
+            }
+            spawn(async {
+                crate::stores::social::spaces_inbox_bridge::sync_enabled_spaces().await;
+            });
+        },
+    ));
     use_effect(use_reactive(
         (
             &*crate::stores::nostr_client::CLIENT_INITIALIZED.read(),
@@ -453,9 +503,11 @@ pub(super) fn LayoutBackgroundWatchers() -> Element {
             &*crate::stores::relay::USER_RELAYS_APPLIED.read(),
             &dm_metadata_key,
             &active_auth_pk,
+            &want_marmot_feed,
+            &any_dm_or_marmot_enabled,
         ),
-        move |(client_init, is_auth, relays_ready, _dm_meta, _pk)| {
-            if !client_init || !is_auth {
+        move |(client_init, is_auth, relays_ready, _dm_meta, _pk, marmot_on, any_enabled)| {
+            if !client_init || !is_auth || !any_enabled {
                 if !bg_dm_relays.peek().is_empty() {
                     bg_dm_relays.set(Vec::new());
                 }
@@ -469,7 +521,9 @@ pub(super) fn LayoutBackgroundWatchers() -> Element {
                 if let Some(pk) = crate::stores::auth_store::get_pubkey() {
                     crate::stores::dms::load_read_state(&pk);
                 }
-                if let Err(e) = crate::stores::social::marmot_store::ensure_initialized_async().await {
+                if marmot_on
+                    && let Err(e) = crate::stores::social::marmot_store::ensure_initialized_async().await
+                {
                     log::debug!("Background MLS vault init skipped/failed: {e}");
                 }
                 if !crate::stores::auth_store::session_current(session_gen) {
@@ -511,7 +565,9 @@ pub(super) fn LayoutBackgroundWatchers() -> Element {
                         bg_dm_relays.set(urls);
                     }
                 }
-                if !crate::stores::social::marmot_store::MARMOT_GROUPS.peek().is_empty() {
+                if marmot_on
+                    && !crate::stores::social::marmot_store::MARMOT_GROUPS.peek().is_empty()
+                {
                     let _ = crate::stores::social::marmot_store::sync_welcomes_and_messages().await;
                 }
             });
@@ -533,23 +589,28 @@ pub(super) fn LayoutBackgroundWatchers() -> Element {
         None
     };
     let (bg_dm_filter_a, bg_dm_filter_b) = match dm_our_pk {
-        Some(our_pk) => (
-            Some(
+        Some(our_pk) => {
+            let mut inbox_kinds: Vec<nostr::event::Kind> = Vec::with_capacity(2);
+            if want_nip17_feed || want_marmot_feed {
+                inbox_kinds.push(nostr::event::Kind::GiftWrap);
+            }
+            if want_nip04_feed {
+                inbox_kinds.push(nostr::event::Kind::EncryptedDirectMessage);
+            }
+            let filter_a = (!inbox_kinds.is_empty()).then(|| {
                 nostr::filter::Filter::new()
-                    .kinds([
-                        nostr::event::Kind::GiftWrap,
-                        nostr::event::Kind::EncryptedDirectMessage,
-                    ])
+                    .kinds(inbox_kinds)
                     .pubkey(our_pk)
-                    .since(dm_live_two_days_ago),
-            ),
-            Some(
+                    .since(dm_live_two_days_ago)
+            });
+            let filter_b = want_nip04_feed.then(|| {
                 nostr::filter::Filter::new()
                     .kind(nostr::event::Kind::EncryptedDirectMessage)
                     .author(our_pk)
-                    .since(dm_live_mount_now),
-            ),
-        ),
+                    .since(dm_live_mount_now)
+            });
+            (filter_a, filter_b)
+        }
         None => (None, None),
     };
     let bg_dm_urls = bg_dm_relays.read().clone();
@@ -602,7 +663,7 @@ pub(super) fn LayoutBackgroundWatchers() -> Element {
             crate::platform::timestamp::now_secs().saturating_sub(24 * 60 * 60),
         )
     });
-    let per_relay_mls_routes = if dm_our_pk.is_some() {
+    let per_relay_mls_routes = if dm_our_pk.is_some() && want_marmot_feed {
         crate::stores::social::marmot_store::active_subscription_targets_by_relay()
     } else {
         Vec::new()
@@ -611,7 +672,7 @@ pub(super) fn LayoutBackgroundWatchers() -> Element {
         .iter()
         .map(|(url, _)| url.clone())
         .collect();
-    let mut bg_mls_relays: Signal<Vec<String>> = use_signal(Vec::new);
+    let mut bg_mls_relays: Signal<Vec<nostr::types::url::RelayUrl>> = use_signal(Vec::new);
     use_effect(use_reactive(
         (
             &*crate::stores::nostr_client::CLIENT_INITIALIZED.read(),
@@ -630,7 +691,7 @@ pub(super) fn LayoutBackgroundWatchers() -> Element {
                 let Some(client) = crate::stores::nostr_client::get_client() else {
                     return;
                 };
-                let connected = crate::stores::relay::coverage::ensure_gossip_relays_connected(
+                let mut next = crate::stores::relay::coverage::ensure_gossip_relays_connected(
                     &client,
                     &target_urls,
                 )
@@ -638,7 +699,6 @@ pub(super) fn LayoutBackgroundWatchers() -> Element {
                 if !crate::stores::auth_store::session_current(session_gen) {
                     return;
                 }
-                let mut next: Vec<String> = connected.into_iter().map(|u| u.to_string()).collect();
                 next.sort();
                 next.dedup();
                 if *bg_mls_relays.peek() != next {
@@ -647,13 +707,17 @@ pub(super) fn LayoutBackgroundWatchers() -> Element {
             });
         },
     ));
-    let connected_mls_set: std::collections::HashSet<String> =
+    let connected_mls_set: std::collections::HashSet<nostr::types::url::RelayUrl> =
         bg_mls_relays.read().iter().cloned().collect();
-    let bg_mls_targets: Vec<(String, Vec<nostr::filter::Filter>)> = if dm_our_pk.is_some() {
+    let bg_mls_targets: Vec<(String, Vec<nostr::filter::Filter>)> =
+        if dm_our_pk.is_some() && want_marmot_feed {
         per_relay_mls_routes
             .into_iter()
             .filter(|(relay_url, h_tags)| {
-                !h_tags.is_empty() && connected_mls_set.contains(relay_url)
+                !h_tags.is_empty()
+                    && nostr::types::url::RelayUrl::parse(relay_url)
+                        .ok()
+                        .is_some_and(|parsed| connected_mls_set.contains(&parsed))
             })
             .map(|(relay_url, h_tags)| {
                 let filters: Vec<nostr::filter::Filter> = h_tags

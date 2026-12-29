@@ -83,6 +83,7 @@ pub fn is_safe_to_delete_locally(trade: &Trade, all_trades: &[Trade], now_secs: 
 #[component]
 pub fn MostroMyTrades() -> Element {
     let nav = navigator();
+    let toast = consume_toast();
     let mut heal_done_for_daemon = use_signal(|| Option::<String>::None);
     let mut show_all_daemons = use_signal(|| false);
     let mut active_bucket = use_signal(|| TradeBucket::All);
@@ -233,7 +234,6 @@ pub fn MostroMyTrades() -> Element {
         mostro::remove_trade(&oid);
         spawn(async move {
             let _ = trade_store::publish().await;
-            let toast = consume_toast();
             toast.info(
                 "Removed from local history".to_string(),
                 ToastOptions::new().duration(Duration::from_secs(2)),
@@ -303,7 +303,6 @@ pub fn MostroMyTrades() -> Element {
                                         if !mostro::is_restore_in_progress() {
                                             let _ = mostro::request_restore().await;
                                         }
-                                        let toast = consume_toast();
                                         toast.info(
                                             "Trades synced".to_string(),
                                             ToastOptions::new().duration(Duration::from_secs(2)),
@@ -503,7 +502,6 @@ pub fn MostroMyTrades() -> Element {
                                 trade_store::replace_all_trades(kept);
                                 spawn(async move {
                                     let _ = trade_store::publish().await;
-                                    let toast = consume_toast();
                                     toast.info(
                                         "Closed history cleaned".to_string(),
                                         ToastOptions::new()
@@ -561,7 +559,7 @@ fn export_trades_csv(all_daemons: bool) {
             csv_escape_cell(t.role.as_str()),
             csv_escape_cell(&t.fiat_amount),
             csv_escape_cell(&t.fiat_code),
-            t.sats_amount.unwrap_or(0),
+            t.display_sats().unwrap_or(0),
             t.premium,
             csv_escape_cell(t.status.label()),
             csv_escape_cell(&methods),

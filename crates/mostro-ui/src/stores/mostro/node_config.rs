@@ -966,21 +966,51 @@ pub fn apply_from_blob(cfg: MostroNodeConfig) {
     *MOSTRO_NODE_CONFIG.write() = Some(cfg);
 }
 
-/// Load from local cache. Returns `None` if nothing is cached.
+fn active_cache_key() -> String {
+    let pk = dioxus::core::Runtime::try_current().and_then(|_| auth_store::get_pubkey());
+    nostrblue_core::lifecycle::mostro_storage_keys::node_config_key(pk.as_deref())
+}
+
+fn active_cleared_sentinel_key() -> String {
+    let pk = dioxus::core::Runtime::try_current().and_then(|_| auth_store::get_pubkey());
+    nostrblue_core::lifecycle::mostro_storage_keys::node_config_cleared_key(pk.as_deref())
+}
+
+/// Load from local cache (per-account scoped with one-time migration from legacy unscoped key).
 fn read_cache() -> Option<MostroNodeConfig> {
-    storage::get::<String>(CACHE_KEY)
-        .ok()
-        .and_then(|json| serde_json::from_str(&json).ok())
+    let scoped = active_cache_key();
+    if let Ok(json) = storage::get::<String>(&scoped)
+        && let Ok(cfg) = serde_json::from_str::<MostroNodeConfig>(&json)
+    {
+        return Some(cfg);
+    }
+    if scoped != CACHE_KEY
+        && let Ok(json) = storage::get::<String>(CACHE_KEY)
+        && let Ok(cfg) = serde_json::from_str::<MostroNodeConfig>(&json)
+    {
+        let _ = storage::set(&scoped, &json);
+        let _ = storage::delete(CACHE_KEY);
+        return Some(cfg);
+    }
+    None
 }
 
 fn write_cache(cfg: &MostroNodeConfig) -> Result<(), String> {
     let json = serde_json::to_string(cfg)
         .map_err(|e| format!("failed to serialize node config: {e}"))?;
-    storage::set(CACHE_KEY, &json).map_err(|e| format!("failed to cache node config: {e}"))
+    let scoped = active_cache_key();
+    storage::set(&scoped, &json).map_err(|e| format!("failed to cache node config: {e}"))
+}
+
+fn clear_cache_for(account_pubkey: Option<&str>) {
+    let scoped = nostrblue_core::lifecycle::mostro_storage_keys::node_config_key(account_pubkey);
+    let _ = storage::delete(&scoped);
+    let _ = storage::delete(CACHE_KEY);
 }
 
 fn clear_cache() {
-    let _ = storage::delete(CACHE_KEY);
+    let pk = dioxus::core::Runtime::try_current().and_then(|_| auth_store::get_pubkey());
+    clear_cache_for(pk.as_deref());
 }
 
 
@@ -988,16 +1018,21 @@ fn clear_cache() {
 /// Call this during app init (alongside the other NIP-78 first-loaders)
 /// for instant availability in the UI.
 pub fn init_from_cache() {
-    if MOSTRO_NODE_CONFIG.read().is_some() {
+    if MOSTRO_NODE_CONFIG.peek().is_some() {
         return;
     }
+    let cleared_key = active_cleared_sentinel_key();
     if let Some(cfg) = read_cache() {
+        let _ = storage::delete(&cleared_key);
         let _ = storage::delete(CLEARED_SENTINEL_KEY);
         record_known_daemon(&cfg);
         *MOSTRO_NODE_CONFIG.write() = Some(cfg);
         return;
     }
-    if storage::get::<bool>(CLEARED_SENTINEL_KEY).ok() == Some(true) {
+    if storage::get::<bool>(&cleared_key).ok() == Some(true)
+        || (cleared_key != CLEARED_SENTINEL_KEY
+            && storage::get::<bool>(CLEARED_SENTINEL_KEY).ok() == Some(true))
+    {
         return;
     }
     if let Some(default) = super::communities::default_node_config() {
@@ -1078,6 +1113,7 @@ pub async fn save_config(cfg: MostroNodeConfig) -> Result<(), String> {
     }
 
     write_cache(&cfg)?;
+    let _ = storage::delete(&active_cleared_sentinel_key());
     let _ = storage::delete(CLEARED_SENTINEL_KEY);
     record_known_daemon(&cfg);
     *MOSTRO_NODE_CONFIG.write() = Some(cfg);
@@ -1378,7 +1414,7 @@ pub async fn clear_config() -> Result<(), String> {
     .map_err(|e| format!("Failed to sign node config deletion: {e}"))?;
 
     clear_cache();
-    let _ = storage::set(CLEARED_SENTINEL_KEY, &true);
+    let _ = storage::set(&active_cleared_sentinel_key(), &true);
     *MOSTRO_NODE_CONFIG.write() = None;
     *MOSTRO_NODE_INFO.write() = None;
 
@@ -1403,11 +1439,21 @@ pub fn clear_memory() {
     }
 }
 
-/// Wipe the local cache and global signals. Used on logout.
-pub fn reset() {
-    clear_cache();
+/// Wipe the local cache and global signals for a specific account (used on logout).
+pub fn reset_for_account(account_pubkey: Option<&str>) {
+    clear_cache_for(account_pubkey);
+    let cleared = nostrblue_core::lifecycle::mostro_storage_keys::node_config_cleared_key(
+        account_pubkey,
+    );
+    let _ = storage::delete(&cleared);
     let _ = storage::delete(CLEARED_SENTINEL_KEY);
     clear_memory();
+}
+
+/// Wipe the local cache and global signals for the active account.
+pub fn reset() {
+    let pk = dioxus::core::Runtime::try_current().and_then(|_| auth_store::get_pubkey());
+    reset_for_account(pk.as_deref());
 }
 
 #[cfg(test)]

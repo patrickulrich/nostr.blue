@@ -231,11 +231,11 @@ fn ChatBubble(
                     }
                 }
                 for att in msg.attachments.iter() {
-                    if let Some(ref key_hex) = shared_key_hex {
+                    if shared_key_hex.is_some() || att.key.as_deref().is_some_and(|k| !k.trim().is_empty()) {
                         InlineAttachmentPreview {
                             key: "{att.blossom_url}-{att.nonce}",
                             att: att.clone(),
-                            shared_key_hex: key_hex.clone(),
+                            shared_key_hex: shared_key_hex.clone().unwrap_or_default(),
                             is_me: align_right,
                         }
                     } else {
@@ -450,12 +450,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn flavors_and_sender_roles_are_distinct_and_attachment_limit_is_10mib() {
+    fn flavors_and_sender_roles_are_distinct_and_attachment_limit_is_25mib() {
         assert_eq!(ChatFlavor::Trade.title(), "Chat");
         assert_eq!(ChatFlavor::Dispute.title(), "Dispute Chat (Solver)");
         assert_ne!(ChatFlavor::Trade.locked_text(), ChatFlavor::Dispute.locked_text());
         assert_ne!(ChatFlavor::Trade.empty_text(), ChatFlavor::Dispute.empty_text());
-        assert_eq!(ATTACHMENT_SPEC.max_bytes, 10 * 1024 * 1024);
+        assert_eq!(ATTACHMENT_SPEC.max_bytes, 25 * 1024 * 1024);
         assert_eq!(ChatSenderRole::You.label(), "You");
         assert_eq!(ChatSenderRole::SerberoAi.label(), "Serbero AI");
         assert_eq!(ChatSenderRole::Buyer.label(), "Buyer");

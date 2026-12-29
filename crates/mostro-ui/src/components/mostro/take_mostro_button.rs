@@ -22,10 +22,37 @@ pub fn TakeMostroButton(order: P2POrder) -> Element {
 
     let is_sell = order.order_type == OrderType::Sell;
     let has_signer = auth_store::is_authenticated() && *nostr_client::HAS_SIGNER.read();
-    let maintenance_mode = crate::stores::mostro::MOSTRO_NODE_INFO
-        .read()
-        .as_ref()
-        .is_some_and(|i| i.maintenance_mode);
+    // Resolve maintenance mode against the order's OWN hosting daemon (`M4`),
+    // falling back to the active daemon only if the order's daemon isn't cached.
+    let hosting_daemon_pk = order
+        .source
+        .as_deref()
+        .and_then(mostro::parse_source_tag)
+        .map(|s| s.mostro_pubkey.to_hex())
+        .or_else(|| {
+            (!order.pubkey.trim().is_empty()).then(|| order.pubkey.trim().to_ascii_lowercase())
+        });
+    let maintenance_mode = hosting_daemon_pk
+        .as_deref()
+        .and_then(|pk_hex| {
+            use crate::stores::entity_store::EntityStoreExt;
+            let active = mostro::MOSTRO_NODE_CONFIG.read();
+            if let Some(ref cfg) = *active
+                && cfg.pubkey.eq_ignore_ascii_case(pk_hex)
+            {
+                return Some(cfg.maintenance_mode);
+            }
+            mostro::KNOWN_DAEMONS
+                .resolve()
+                .peek_entry(pk_hex)
+                .map(|c| c.maintenance_mode)
+        })
+        .unwrap_or_else(|| {
+            crate::stores::mostro::MOSTRO_NODE_INFO
+                .read()
+                .as_ref()
+                .is_some_and(|i| i.maintenance_mode)
+        });
     let owns_order = crate::stores::mostro::find_by_order_id(&order.order_id)
         .is_some_and(|t| t.role == crate::stores::mostro::TradeRole::Maker)
         || crate::stores::mostro::creation_ledger::entries_for_order(&order.order_id)
@@ -119,6 +146,7 @@ fn DaemonSwitchModal(
     on_switched: EventHandler<()>,
 ) -> Element {
     let open = use_signal(|| true);
+    let toast = consume_toast();
     let mut switching = use_signal(|| false);
     let mut switch_anyway = use_signal(|| false);
     let active_count = crate::stores::mostro::active_trades_for_daemon().len();
@@ -208,7 +236,6 @@ fn DaemonSwitchModal(
                                     }
                                     Err(e) => {
                                         switching.set(false);
-                                        let toast = consume_toast();
                                         toast.error(
                                             "Failed to switch daemon".to_string(),
                                             ToastOptions::new()
@@ -243,7 +270,16 @@ fn PreTakeReviewModal(
     on_close: EventHandler<()>,
 ) -> Element {
     let nav = use_navigator();
+    let toast = consume_toast();
     let open = use_signal(|| true);
+    // Auto-hydrate Mostro keys immediately if the user sets up a Funding Key from this modal.
+    use_effect(move || {
+        let funds_ready = *nostrblue_core::stores::onboarding_keys::FUNDS_KEY_READY.read();
+        if funds_ready && mostro::try_get().is_none() {
+            mostro::keys::init();
+        }
+    });
+    let mostro_keys_ready = mostro::try_get().is_some();
     let is_sell = order.order_type == OrderType::Sell;
     let range_bounds = match &order.fiat_amount {
         FiatAmount::Range { min, max } => Some((*min, *max)),
@@ -328,7 +364,7 @@ fn PreTakeReviewModal(
     };
 
     let is_busy = *taking.read();
-    let can_submit = selected_fiat.is_some() && !is_busy;
+    let can_submit = selected_fiat.is_some() && !is_busy && mostro_keys_ready;
     let is_fixed_sats_order = order.amount_sats > 0 && range_bounds.is_none();
     let is_cashu_order = order.layer == crate::utils::nip69::Layer::Cashu
         || node_cfg.as_ref().is_some_and(|c| c.is_cashu_escrow());
@@ -390,7 +426,6 @@ fn PreTakeReviewModal(
             let order_clone = order.clone();
             taking.set(true);
             active_stage.set(Some(TakeStage::Validating));
-            let toast = consume_toast();
             spawn(async move {
                 let req = TakeRequest {
                     order: order_clone,
@@ -463,6 +498,29 @@ fn PreTakeReviewModal(
 
             // Scrollable Body
             div { class: "flex-1 overflow-y-auto scrollbar-minimal px-5 py-4 space-y-4",
+                // Inline Funding Key setup gate when Mostro keys aren't initialized yet (`C6b`)
+                if !mostro_keys_ready {
+                    div { class: "p-3.5 rounded-xl border border-amber-500/35 bg-amber-500/10 text-xs space-y-2",
+                        p { class: "font-semibold text-amber-800 dark:text-amber-300",
+                            "Set Up Your Funding Key to Trade"
+                        }
+                        p { class: "text-muted-foreground leading-relaxed",
+                            "Mostro derives your per-trade escrow keys from your 24-word Funding Key. Create or import it once to take this order."
+                        }
+                        button {
+                            r#type: "button",
+                            class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-primary text-primary-foreground font-semibold hover:bg-primary/90 transition cursor-pointer",
+                            onclick: move |_| {
+                                if let Some(port) = nostrblue_core::lifecycle::mostro_host_port() {
+                                    port.open_funds_key_modal();
+                                }
+                                mostro::keys::init();
+                            },
+                            "Set Up Funding Key"
+                        }
+                    }
+                }
+
                 // Inline error recovery banner (modal stays open with inputs preserved)
                 if let Some(ref err) = *submit_err.read() {
                     div {

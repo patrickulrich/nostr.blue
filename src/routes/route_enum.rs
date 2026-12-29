@@ -491,6 +491,16 @@ mod route_def {
     Bookmarks {},
     #[route("/dms")]
     DMs {},
+    #[route("/marmot")]
+    MarmotHome {},
+    #[route("/marmot/new")]
+    MarmotNew {},
+    #[route("/marmot/devices")]
+    MarmotDevices {},
+    #[route("/marmot/:group_id")]
+    MarmotGroup { group_id: String },
+    #[route("/marmot/:group_id/info")]
+    MarmotGroupInfo { group_id: String },
     #[route("/photos")]
     Photos {},
     #[route("/photos/:photo_id")]
@@ -638,6 +648,8 @@ mod route_def {
     SettingsAppearance {},
     #[route("/settings/notifications")]
     SettingsNotifications {},
+    #[route("/settings/messages")]
+    SettingsMessages {},
     #[route("/settings/trust")]
     SettingsTrust {},
     #[route("/settings/safety")]
@@ -892,6 +904,8 @@ pub enum Section {
     #[cfg_attr(not(feature = "ai_chat"), allow(dead_code))]
     AIChat,
     DMs,
+    /// Standalone Marmot MLS end-to-end encrypted messaging workspace (`/marmot`).
+    Marmot,
     Photos,
     VoiceMessages,
     Polls,
@@ -936,6 +950,7 @@ impl Section {
                 | Self::Places
                 | Self::Articles
                 | Self::DMs
+                | Self::Marmot
                 | Self::Videos
                 | Self::VideosLive
                 | Self::WalletHub
@@ -1088,6 +1103,11 @@ impl Route {
         #[cfg(feature = "ai_chat")]
         Route::AIChat { .. } => Section::AIChat,
         Route::DMs { .. } => Section::DMs,
+        Route::MarmotHome { .. }
+        | Route::MarmotNew { .. }
+        | Route::MarmotDevices { .. }
+        | Route::MarmotGroup { .. }
+        | Route::MarmotGroupInfo { .. } => Section::Marmot,
         Route::Photos { .. } | Route::PhotoDetail { .. } | Route::PhotoNew { .. }
             | Route::StoryNew { .. } => Section::Photos,
         Route::VoiceMessages { .. } | Route::VoiceMessageNew { .. }
@@ -1130,6 +1150,7 @@ impl Route {
             | Route::SettingsAccount { .. }
             | Route::SettingsAppearance { .. }
             | Route::SettingsNotifications { .. }
+            | Route::SettingsMessages { .. }
             | Route::SettingsTrust { .. }
             | Route::SettingsSafety { .. }
             | Route::SettingsPrivacy { .. }
@@ -1179,6 +1200,7 @@ impl Route {
             | Route::BadgeNew { .. }
             | Route::PackNew {}
             | Route::ChatNew {}
+            | Route::MarmotNew {}
             | Route::CommunityNew { .. }
             | Route::GroupNew { .. }
             | Route::TopicNewPost {}
@@ -1308,6 +1330,7 @@ impl Route {
             #[cfg(not(feature = "mostro"))]
             Section::Mostro => return None,
             Section::Chats => Route::Chats {},
+            Section::Marmot => Route::MarmotHome {},
             Section::Communities => Route::Communities {},
             Section::Groups => Route::Groups {},
             Section::Topics => Route::TopicsHome {},
@@ -1544,6 +1567,11 @@ impl Route {
                 | Route::VideosLive {}
                 | Route::Bookmarks {}
                 | Route::DMs {}
+                | Route::MarmotHome {}
+                | Route::MarmotNew {}
+                | Route::MarmotDevices {}
+                | Route::MarmotGroup { .. }
+                | Route::MarmotGroupInfo { .. }
                 | Route::Search { .. }
                 | Route::Hashtag { .. }
                 | Route::Trending { .. }
@@ -1911,11 +1939,17 @@ mod tests {
             rp::publish_queue(),
             rp::bookmarks(),
             rp::dms(),
+            rp::marmot(),
+            rp::marmot_new(),
+            rp::marmot_devices(),
+            rp::marmot_group("deadbeef"),
+            rp::marmot_group_info("deadbeef"),
             rp::blossom(),
             rp::lists(),
             rp::list_detail("my-list"),
             rp::settings(),
             rp::settings_account(),
+            rp::settings_messages(),
             rp::settings_payments(),
             rp::settings_relays(),
             rp::relay_explorer(),

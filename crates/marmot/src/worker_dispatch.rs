@@ -1,362 +1,236 @@
-//! Shared request/response RPC dispatcher for [`MarmotEngine`].
+//! Shared request/response RPC dispatcher for [`MdkAccountSession`].
 //!
-//! Invoked directly in-process on native platforms and via `nostrblue-marmot-wasm`
-//! inside `/marmot-worker.js` on Web WASM, guaranteeing identical OpenMLS state
-//! transitions across all platforms.
+//! Invoked directly in-process (on a blocking thread) on native platforms and
+//! via `nostrblue-marmot-wasm` inside `/marmot-worker.js` on Web WASM,
+//! guaranteeing identical MDK / OpenMLS state transitions across all targets.
 
-use crate::marmot::{GroupLifecycle, MarmotEngine};
+use crate::mdk_facade::MdkAccountSession;
 use nostrblue_protocol::marmot_types::{
-    MarmotEncryptedAppResult, MarmotGroupMutationResult, MarmotInitResult, MarmotMutationResult,
-    MarmotProcessEventOutcome, MarmotProcessedEvent, MarmotStagedCommitResult,
-    MarmotWorkerRequest, MarmotWorkerResponse,
+    MarmotDrainedEffects, MarmotInitResult, MarmotWorkerRequest, MarmotWorkerResponse,
 };
 
-fn export_if_no_pending(engine: &MarmotEngine) -> Result<(Option<String>, bool), String> {
-    if engine.has_any_pending_commit() {
-        Ok((None, true))
-    } else {
-        Ok((Some(engine.export_snapshot()?), false))
-    }
-}
-
-/// Dispatch one [`MarmotWorkerRequest`] against an in-memory `Option<MarmotEngine>`.
+/// Dispatch one [`MarmotWorkerRequest`] against an in-memory `Option<MdkAccountSession>`.
 pub fn dispatch_worker_request(
-    slot: &mut Option<MarmotEngine>,
+    slot: &mut Option<MdkAccountSession>,
     req: MarmotWorkerRequest,
 ) -> Result<MarmotWorkerResponse, String> {
     match req {
         MarmotWorkerRequest::Init {
             pubkey_hex,
-            saved_snapshot,
+            loaded,
             now_secs,
         } => {
             if let Some(existing) = slot.as_ref()
                 && existing.identity_pubkey_hex().eq_ignore_ascii_case(&pubkey_hex)
+                && existing.is_ready()
             {
-                return Ok(MarmotWorkerResponse::Init(MarmotInitResult {
+                let owned_key_packages = existing.list_owned_key_packages(now_secs);
+                let active_kp_ref_hex = owned_key_packages.first().map(|kp| kp.kp_ref_hex.clone());
+                return Ok(MarmotWorkerResponse::Init(Box::new(MarmotInitResult {
                     identity_pubkey_hex: existing.identity_pubkey_hex().to_string(),
+                    ready: true,
+                    needs_proofs: Vec::new(),
+                    proof_created_at: now_secs,
                     groups: existing.list_groups(),
-                    handled_welcome_ids: existing.handled_welcome_ids().to_vec(),
-                    snapshot: None,
-                }));
+                    handled_welcome_ids: existing
+                        .storage()
+                        .handled_welcome_ids()
+                        .unwrap_or_default(),
+                    active_kp_ref_hex,
+                    owned_key_packages,
+                    pending_welcomes: existing.list_pending_welcomes(),
+                    partition_ops: Vec::new(),
+                    effects: MarmotDrainedEffects::default(),
+                })));
             }
 
-            let (mut engine, mut should_persist) = match saved_snapshot.as_deref() {
-                Some(saved) if !saved.is_empty() => {
-                    let restored = MarmotEngine::import_snapshot(saved).map_err(|e| {
-                        format!(
-                            "Failed to restore persisted MLS keystore (refusing to wipe groups): {e}"
-                        )
-                    })?;
-                    (restored, false)
-                }
-                _ => (MarmotEngine::new(&pubkey_hex)?, true),
-            };
-            if engine.prune_retired_key_packages(now_secs) > 0 {
-                should_persist = true;
-            }
-            let snapshot = if should_persist {
-                engine.export_snapshot().ok()
-            } else {
-                None
-            };
-            let init_res = MarmotInitResult {
-                identity_pubkey_hex: engine.identity_pubkey_hex().to_string(),
-                groups: engine.list_groups(),
-                handled_welcome_ids: engine.handled_welcome_ids().to_vec(),
-                snapshot,
-            };
-            *slot = Some(engine);
-            Ok(MarmotWorkerResponse::Init(init_res))
+            let (session, init_res) = MdkAccountSession::init(&pubkey_hex, &loaded, now_secs)?;
+            *slot = Some(session);
+            Ok(MarmotWorkerResponse::Init(Box::new(init_res)))
+        }
+        MarmotWorkerRequest::SupplySignedProofs {
+            signed_events,
+            proof_created_at,
+        } => {
+            let session = slot
+                .as_mut()
+                .ok_or_else(|| "Marmot session not initialized".to_string())?;
+            let res = session.supply_signed_proofs(signed_events, proof_created_at)?;
+            Ok(MarmotWorkerResponse::Init(Box::new(res)))
+        }
+        MarmotWorkerRequest::ReloadPartitions { loaded, now_secs } => {
+            let pubkey_hex = slot
+                .as_ref()
+                .map(|s| s.identity_pubkey_hex().to_string())
+                .ok_or_else(|| "Marmot session not initialized".to_string())?;
+            let (session, init_res) = MdkAccountSession::init(&pubkey_hex, &loaded, now_secs)?;
+            *slot = Some(session);
+            Ok(MarmotWorkerResponse::Init(Box::new(init_res)))
         }
         MarmotWorkerRequest::Reset => {
             *slot = None;
             Ok(MarmotWorkerResponse::Ok)
         }
-        MarmotWorkerRequest::EnsureIdentityProofRequest { now_secs } => {
-            let engine = slot
-                .as_ref()
-                .ok_or_else(|| "MLS engine not initialized".to_string())?;
-            if engine.has_account_identity_proof() {
-                Ok(MarmotWorkerResponse::IdentityProofRequest {
-                    unsigned_event: None,
-                })
-            } else {
-                let unsigned = engine.account_identity_proof_request(now_secs)?;
-                Ok(MarmotWorkerResponse::IdentityProofRequest {
-                    unsigned_event: Some(unsigned),
-                })
-            }
-        }
-        MarmotWorkerRequest::SetSignedAccountIdentityProof { signed_event } => {
-            let engine = slot
-                .as_mut()
-                .ok_or_else(|| "MLS engine not initialized".to_string())?;
-            engine.set_signed_account_identity_proof(&signed_event)?;
-            let (snapshot, deferred) = export_if_no_pending(engine)?;
-            Ok(MarmotWorkerResponse::Mutation(MarmotMutationResult {
-                identity_pubkey_hex: engine.identity_pubkey_hex().to_string(),
-                groups: None,
-                snapshot,
-                snapshot_deferred_pending_commit: deferred,
-            }))
-        }
-        MarmotWorkerRequest::StageKeyPackageEvent { now_secs } => {
-            let engine = slot
-                .as_ref()
-                .ok_or_else(|| "MLS engine not initialized".to_string())?;
-            let staged = engine.stage_key_package_data(now_secs)?;
-            Ok(MarmotWorkerResponse::StagedKeyPackage(staged))
-        }
-        MarmotWorkerRequest::DiscardStagedKeyPackage { kp_ref_hex } => {
-            if let Some(engine) = slot.as_mut() {
-                engine.discard_staged_key_package(&kp_ref_hex);
-            }
-            Ok(MarmotWorkerResponse::Ok)
-        }
-        MarmotWorkerRequest::CommitKeyPackageRotation {
-            kp_ref_hex,
+        MarmotWorkerRequest::GenerateKeyPackages {
+            ciphersuite,
             now_secs,
         } => {
-            let engine = slot
+            let session = slot
                 .as_mut()
-                .ok_or_else(|| "MLS engine not initialized".to_string())?;
-            engine.commit_key_package_rotation(kp_ref_hex, now_secs);
-            let (snapshot, deferred) = export_if_no_pending(engine)?;
-            Ok(MarmotWorkerResponse::Mutation(MarmotMutationResult {
-                identity_pubkey_hex: engine.identity_pubkey_hex().to_string(),
-                groups: None,
-                snapshot,
-                snapshot_deferred_pending_commit: deferred,
-            }))
+                .ok_or_else(|| "Marmot session not initialized".to_string())?;
+            let (packages, partition_ops) =
+                session.generate_key_packages(ciphersuite, now_secs)?;
+            Ok(MarmotWorkerResponse::KeyPackages {
+                packages,
+                partition_ops,
+            })
         }
         MarmotWorkerRequest::CreateGroup {
             name,
             description,
             relays,
             extra_admins,
+            founding_member_kps,
+            ciphersuite,
+            retention_secs,
+            blossom_endpoints,
+            now_secs,
         } => {
-            let engine = slot
+            let session = slot
                 .as_mut()
-                .ok_or_else(|| "MLS engine not initialized".to_string())?;
-            let summary = engine.create_group(name, description, relays, extra_admins)?;
-            let (snapshot, deferred) = export_if_no_pending(engine)?;
-            Ok(MarmotWorkerResponse::GroupMutation(
-                MarmotGroupMutationResult {
-                    summary,
-                    identity_pubkey_hex: engine.identity_pubkey_hex().to_string(),
-                    groups: engine.list_groups(),
-                    snapshot,
-                    snapshot_deferred_pending_commit: deferred,
-                },
-            ))
+                .ok_or_else(|| "Marmot session not initialized".to_string())?;
+            let res = session.create_group(
+                name,
+                description,
+                relays,
+                extra_admins,
+                founding_member_kps,
+                ciphersuite,
+                retention_secs,
+                blossom_endpoints,
+                now_secs,
+            )?;
+            Ok(MarmotWorkerResponse::GroupMutation(Box::new(res)))
         }
         MarmotWorkerRequest::StageAddMember {
             mls_group_id_hex,
             candidates,
+            initial_admins,
             now_secs,
         } => {
-            let engine = slot
+            let session = slot
                 .as_mut()
-                .ok_or_else(|| "MLS engine not initialized".to_string())?;
-            let group_relays = engine
-                .group_summary(&mls_group_id_hex)
-                .map(|g| g.relays)
-                .unwrap_or_default();
-            let mut last_err = String::from("No compatible peer KeyPackage found");
-            let mut staged = None;
-            for candidate in &candidates {
-                match engine.stage_add_member(&mls_group_id_hex, candidate, now_secs) {
-                    Ok(b) => {
-                        staged = Some(b);
-                        break;
-                    }
-                    Err(e) => {
-                        last_err = e;
-                    }
-                }
-            }
-            let bundle = staged.ok_or(last_err)?;
+                .ok_or_else(|| "Marmot session not initialized".to_string())?;
+            let (bundle, group_relays, partition_ops, effects) = session.stage_add_member(
+                &mls_group_id_hex,
+                &candidates,
+                &initial_admins,
+                now_secs,
+            )?;
             Ok(MarmotWorkerResponse::StagedAddMember {
-                bundle,
+                bundle: Box::new(bundle),
                 group_relays,
+                partition_ops,
+                effects,
             })
         }
-        MarmotWorkerRequest::CommitPending { mls_group_id_hex } => {
-            let engine = slot
-                .as_mut()
-                .ok_or_else(|| "MLS engine not initialized".to_string())?;
-            let summary = engine.commit_pending(&mls_group_id_hex)?;
-            let snapshot = Some(engine.export_snapshot()?);
-            Ok(MarmotWorkerResponse::GroupMutation(
-                MarmotGroupMutationResult {
-                    summary,
-                    identity_pubkey_hex: engine.identity_pubkey_hex().to_string(),
-                    groups: engine.list_groups(),
-                    snapshot,
-                    snapshot_deferred_pending_commit: false,
-                },
-            ))
-        }
-        MarmotWorkerRequest::AbortPendingCommit {
+        MarmotWorkerRequest::ConfirmPublished {
             mls_group_id_hex,
-            export_if_clean,
+            pending_ref,
         } => {
-            let Some(engine) = slot.as_mut() else {
-                return Ok(MarmotWorkerResponse::Mutation(MarmotMutationResult {
-                    identity_pubkey_hex: String::new(),
-                    groups: None,
-                    snapshot: None,
-                    snapshot_deferred_pending_commit: false,
-                }));
-            };
-            let _ = engine.abort_pending_commit(&mls_group_id_hex);
-            let snapshot = if export_if_clean && !engine.has_any_pending_commit() {
-                engine.export_snapshot().ok()
-            } else {
-                None
-            };
-            Ok(MarmotWorkerResponse::Mutation(MarmotMutationResult {
-                identity_pubkey_hex: engine.identity_pubkey_hex().to_string(),
-                groups: None,
-                snapshot,
-                snapshot_deferred_pending_commit: false,
-            }))
+            let session = slot
+                .as_mut()
+                .ok_or_else(|| "Marmot session not initialized".to_string())?;
+            let res = session.confirm_published(&mls_group_id_hex, pending_ref)?;
+            Ok(MarmotWorkerResponse::GroupMutation(Box::new(res)))
         }
-        MarmotWorkerRequest::NeedsReplayRotation { mls_group_id_hex } => {
-            let value = slot
+        MarmotWorkerRequest::PublishFailed {
+            mls_group_id_hex,
+            pending_ref,
+        } => {
+            let session = slot
+                .as_mut()
+                .ok_or_else(|| "Marmot session not initialized".to_string())?;
+            let res = session.publish_failed(&mls_group_id_hex, pending_ref)?;
+            Ok(MarmotWorkerResponse::Mutation(Box::new(res)))
+        }
+        MarmotWorkerRequest::ConfirmQueuedOutboundIntent { intent_id_hex } => {
+            let session = slot
+                .as_mut()
+                .ok_or_else(|| "Marmot session not initialized".to_string())?;
+            let res = session.confirm_queued_outbound_intent(&intent_id_hex)?;
+            Ok(MarmotWorkerResponse::Mutation(Box::new(res)))
+        }
+        MarmotWorkerRequest::RetryQueuedOutboundIntent {
+            mls_group_id_hex,
+            intent_id_hex,
+        } => {
+            let session = slot
+                .as_mut()
+                .ok_or_else(|| "Marmot session not initialized".to_string())?;
+            let res = session.retry_queued_outbound_intent(&mls_group_id_hex, &intent_id_hex)?;
+            Ok(MarmotWorkerResponse::Mutation(Box::new(res)))
+        }
+        MarmotWorkerRequest::GetEpochPin { mls_group_id_hex } => {
+            let session = slot
                 .as_ref()
-                .is_some_and(|e| e.needs_replay_rotation(&mls_group_id_hex));
-            Ok(MarmotWorkerResponse::Bool { value })
+                .ok_or_else(|| "Marmot session not initialized".to_string())?;
+            let pin = session.get_epoch_pin(&mls_group_id_hex)?;
+            Ok(MarmotWorkerResponse::EpochPin(pin))
         }
-        MarmotWorkerRequest::EncryptGroupAppEventAtEpoch {
+        MarmotWorkerRequest::EncryptGroupAppEvent {
             mls_group_id_hex,
             inner_kind,
             content,
             tags,
             now_secs,
             expected_epoch,
+            expected_epoch_identity_hex,
+            only_to_members,
         } => {
-            let engine = slot
+            let session = slot
                 .as_mut()
-                .ok_or_else(|| "MLS engine not initialized".to_string())?;
-            let group_relays = engine
-                .group_summary(&mls_group_id_hex)
-                .map(|g| g.relays)
-                .unwrap_or_default();
-            let (outer_event, local_msg) = engine.encrypt_group_app_event_at_epoch(
+                .ok_or_else(|| "Marmot session not initialized".to_string())?;
+            let res = session.encrypt_group_app_event(
                 &mls_group_id_hex,
                 inner_kind,
-                &content,
+                content,
                 tags,
                 now_secs,
                 expected_epoch,
+                expected_epoch_identity_hex,
+                only_to_members,
             )?;
-            let (snapshot, deferred) = export_if_no_pending(engine)?;
-            Ok(MarmotWorkerResponse::EncryptedApp(
-                MarmotEncryptedAppResult {
-                    outer_event,
-                    local_msg,
-                    group_relays,
-                    identity_pubkey_hex: engine.identity_pubkey_hex().to_string(),
-                    snapshot,
-                    snapshot_deferred_pending_commit: deferred,
-                },
-            ))
-        }
-        MarmotWorkerRequest::ExportMediaSecret { mls_group_id_hex } => {
-            let engine = slot
-                .as_ref()
-                .ok_or_else(|| "MLS engine not initialized".to_string())?;
-            let summary = engine.group_summary(&mls_group_id_hex)?;
-            if summary.lifecycle == GroupLifecycle::Disbanded {
-                return Err("Cannot send attachments to a disbanded MLS group".to_string());
-            }
-            let (epoch, secret) = engine.export_media_secret(&mls_group_id_hex)?;
-            Ok(MarmotWorkerResponse::MediaSecret {
-                epoch,
-                secret_hex: hex::encode(*secret),
-            })
+            Ok(MarmotWorkerResponse::EncryptedApp(Box::new(res)))
         }
         MarmotWorkerRequest::CandidateMediaSecrets { mls_group_id_hex } => {
-            let engine = slot
+            let session = slot
                 .as_ref()
-                .ok_or_else(|| "MLS engine not initialized".to_string())?;
-            let candidates = engine.candidate_media_secrets(&mls_group_id_hex)?;
-            let secrets = candidates
-                .into_iter()
-                .map(|(ep, s)| (ep, hex::encode(*s)))
-                .collect();
+                .ok_or_else(|| "Marmot session not initialized".to_string())?;
+            let secrets = session.candidate_media_secrets(&mls_group_id_hex)?;
             Ok(MarmotWorkerResponse::CandidateMediaSecrets { secrets })
-        }
-        MarmotWorkerRequest::HasCommittablePendingProposals { mls_group_id_hex } => {
-            let value = slot
-                .as_ref()
-                .is_some_and(|e| e.has_committable_pending_proposals(&mls_group_id_hex));
-            Ok(MarmotWorkerResponse::Bool { value })
-        }
-        MarmotWorkerRequest::StageCommitPendingProposals {
-            mls_group_id_hex,
-            now_secs,
-        } => {
-            let Some(engine) = slot.as_mut() else {
-                return Ok(MarmotWorkerResponse::StagedCommitOpt { staged: None });
-            };
-            let group_relays = engine
-                .group_summary(&mls_group_id_hex)
-                .map(|g| g.relays)
-                .unwrap_or_default();
-            let staged = engine
-                .stage_commit_pending_proposals(&mls_group_id_hex, now_secs)?
-                .map(|(commit_event, target_epoch)| MarmotStagedCommitResult {
-                    commit_event,
-                    target_epoch,
-                    group_relays,
-                });
-            Ok(MarmotWorkerResponse::StagedCommitOpt { staged })
         }
         MarmotWorkerRequest::StageSelfUpdate {
             mls_group_id_hex,
             now_secs,
         } => {
-            let engine = slot
+            let session = slot
                 .as_mut()
-                .ok_or_else(|| "MLS engine not initialized".to_string())?;
-            let group_relays = engine
-                .group_summary(&mls_group_id_hex)
-                .map(|g| g.relays)
-                .unwrap_or_default();
-            let (commit_event, target_epoch) =
-                engine.stage_self_update(&mls_group_id_hex, now_secs)?;
-            Ok(MarmotWorkerResponse::StagedCommit(
-                MarmotStagedCommitResult {
-                    commit_event,
-                    target_epoch,
-                    group_relays,
-                },
-            ))
+                .ok_or_else(|| "Marmot session not initialized".to_string())?;
+            let res = session.stage_self_update(&mls_group_id_hex, now_secs)?;
+            Ok(MarmotWorkerResponse::StagedCommit(Box::new(res)))
         }
         MarmotWorkerRequest::StageRemoveMember {
             mls_group_id_hex,
             target_pubkey_hex,
             now_secs,
         } => {
-            let engine = slot
+            let session = slot
                 .as_mut()
-                .ok_or_else(|| "MLS engine not initialized".to_string())?;
-            let group_relays = engine
-                .group_summary(&mls_group_id_hex)
-                .map(|g| g.relays)
-                .unwrap_or_default();
-            let (commit_event, target_epoch) =
-                engine.stage_remove_member(&mls_group_id_hex, &target_pubkey_hex, now_secs)?;
-            Ok(MarmotWorkerResponse::StagedCommit(
-                MarmotStagedCommitResult {
-                    commit_event,
-                    target_epoch,
-                    group_relays,
-                },
-            ))
+                .ok_or_else(|| "Marmot session not initialized".to_string())?;
+            let res =
+                session.stage_remove_member(&mls_group_id_hex, &target_pubkey_hex, now_secs)?;
+            Ok(MarmotWorkerResponse::StagedCommit(Box::new(res)))
         }
         MarmotWorkerRequest::StageUpdateGroupMetadata {
             mls_group_id_hex,
@@ -364,148 +238,218 @@ pub fn dispatch_worker_request(
             description,
             relays,
             admin_pubkeys,
+            retention_secs,
+            avatar_url,
+            avatar_dim,
+            avatar_thumbhash,
+            encrypted_avatar,
             disband,
             now_secs,
         } => {
-            let engine = slot
+            let session = slot
                 .as_mut()
-                .ok_or_else(|| "MLS engine not initialized".to_string())?;
-            let group_relays = engine
-                .group_summary(&mls_group_id_hex)
-                .map(|g| g.relays)
-                .unwrap_or_default();
-            let (commit_event, target_epoch) = engine.stage_update_group_metadata(
+                .ok_or_else(|| "Marmot session not initialized".to_string())?;
+            let res = session.stage_update_group_metadata(
                 &mls_group_id_hex,
                 name,
                 description,
                 relays,
                 admin_pubkeys,
+                retention_secs,
+                avatar_url,
+                avatar_dim,
+                avatar_thumbhash,
+                encrypted_avatar,
                 disband,
                 now_secs,
             )?;
-            Ok(MarmotWorkerResponse::StagedCommit(
-                MarmotStagedCommitResult {
-                    commit_event,
-                    target_epoch,
-                    group_relays,
-                },
-            ))
+            Ok(MarmotWorkerResponse::StagedCommit(Box::new(res)))
         }
-        MarmotWorkerRequest::CreateSelfRemove {
+        MarmotWorkerRequest::LeaveGroup {
+            mls_group_id_hex,
+            step_down_if_admin,
+            now_secs,
+        } => {
+            let session = slot
+                .as_mut()
+                .ok_or_else(|| "Marmot session not initialized".to_string())?;
+            let res = session.leave_group(&mls_group_id_hex, step_down_if_admin, now_secs)?;
+            Ok(MarmotWorkerResponse::StagedCommit(Box::new(res)))
+        }
+        MarmotWorkerRequest::ForgetLocalGroup {
             mls_group_id_hex,
             now_secs,
         } => {
-            let engine = slot
+            let session = slot
                 .as_mut()
-                .ok_or_else(|| "MLS engine not initialized".to_string())?;
-            let group_relays = engine
-                .group_summary(&mls_group_id_hex)
-                .map(|g| g.relays)
-                .unwrap_or_default();
-            let event = engine.create_self_remove(&mls_group_id_hex, now_secs)?;
-            Ok(MarmotWorkerResponse::SelfRemove {
-                event,
-                group_relays,
-            })
+                .ok_or_else(|| "Marmot session not initialized".to_string())?;
+            let res = session.forget_local_group(&mls_group_id_hex, now_secs)?;
+            Ok(MarmotWorkerResponse::Mutation(Box::new(res)))
         }
-        MarmotWorkerRequest::ForgetLocalGroup { mls_group_id_hex } => {
-            let engine = slot
+        MarmotWorkerRequest::MarkWelcomeHandled { welcome_id_hex } => {
+            let session = slot
                 .as_mut()
-                .ok_or_else(|| "MLS engine not initialized".to_string())?;
-            engine.forget_local_group(&mls_group_id_hex);
-            let snapshot = Some(engine.export_snapshot()?);
-            Ok(MarmotWorkerResponse::Mutation(MarmotMutationResult {
-                identity_pubkey_hex: engine.identity_pubkey_hex().to_string(),
-                groups: Some(engine.list_groups()),
-                snapshot,
-                snapshot_deferred_pending_commit: false,
-            }))
+                .ok_or_else(|| "Marmot session not initialized".to_string())?;
+            let res = session.mark_welcome_handled(&welcome_id_hex)?;
+            Ok(MarmotWorkerResponse::Mutation(Box::new(res)))
         }
-        MarmotWorkerRequest::MarkWelcomeHandled { wrap_event_id } => {
-            let Some(engine) = slot.as_mut() else {
-                return Ok(MarmotWorkerResponse::Mutation(MarmotMutationResult {
-                    identity_pubkey_hex: String::new(),
-                    groups: None,
-                    snapshot: None,
-                    snapshot_deferred_pending_commit: false,
-                }));
-            };
-            engine.mark_welcome_handled(wrap_event_id);
-            let (snapshot, deferred) = export_if_no_pending(engine)?;
-            Ok(MarmotWorkerResponse::Mutation(MarmotMutationResult {
-                identity_pubkey_hex: engine.identity_pubkey_hex().to_string(),
-                groups: None,
-                snapshot,
-                snapshot_deferred_pending_commit: deferred,
-            }))
-        }
-        MarmotWorkerRequest::JoinFromWelcome {
-            rumor,
-            wrap_event_id,
+        MarmotWorkerRequest::IngestInboxGiftWrap {
+            gift_wrap_json,
+            seal_json,
+            rumor_json,
+            now_secs,
         } => {
-            let engine = slot
+            let session = slot
                 .as_mut()
-                .ok_or_else(|| "MLS engine not initialized".to_string())?;
-            let summary = engine.join_from_welcome(&rumor)?;
-            engine.mark_welcome_handled(wrap_event_id);
-            let snapshot = Some(engine.export_snapshot()?);
-            Ok(MarmotWorkerResponse::GroupMutation(
-                MarmotGroupMutationResult {
-                    summary,
-                    identity_pubkey_hex: engine.identity_pubkey_hex().to_string(),
-                    groups: engine.list_groups(),
-                    snapshot,
-                    snapshot_deferred_pending_commit: false,
-                },
-            ))
+                .ok_or_else(|| "Marmot session not initialized".to_string())?;
+            let res =
+                session.ingest_inbox_gift_wrap(&gift_wrap_json, &seal_json, &rumor_json, now_secs)?;
+            Ok(MarmotWorkerResponse::InboxIngest(Box::new(res)))
+        }
+        MarmotWorkerRequest::AcceptPendingWelcome {
+            welcome_id_hex,
+            ratchet_tree_blob_b64,
+        } => {
+            let session = slot
+                .as_mut()
+                .ok_or_else(|| "Marmot session not initialized".to_string())?;
+            let res = session.accept_pending_welcome(&welcome_id_hex, ratchet_tree_blob_b64)?;
+            Ok(MarmotWorkerResponse::GroupMutation(Box::new(res)))
         }
         MarmotWorkerRequest::ProcessGroupEvent { event } => {
-            let Some(engine) = slot.as_mut() else {
-                return Ok(MarmotWorkerResponse::ProcessedEvent(
-                    MarmotProcessEventOutcome {
-                        outcome: Ok(MarmotProcessedEvent::Ignored),
-                        is_joined_nostr_group: false,
-                    },
-                ));
-            };
-            let outcome = engine.process_group_event(&event);
-            let is_joined_nostr_group = match &outcome {
-                Ok(MarmotProcessedEvent::PeelDeferred {
-                    nostr_group_id_hex, ..
-                }) => engine.has_nostr_group_id(nostr_group_id_hex),
-                _ => false,
-            };
-            Ok(MarmotWorkerResponse::ProcessedEvent(
-                MarmotProcessEventOutcome {
-                    outcome,
-                    is_joined_nostr_group,
-                },
-            ))
+            let session = slot
+                .as_mut()
+                .ok_or_else(|| "Marmot session not initialized".to_string())?;
+            let res = session.process_group_event(&event)?;
+            Ok(MarmotWorkerResponse::ProcessedEvent(Box::new(res)))
         }
-        MarmotWorkerRequest::FinishIncomingBatch { state_changed } => {
-            let Some(engine) = slot.as_ref() else {
-                return Ok(MarmotWorkerResponse::Mutation(MarmotMutationResult {
-                    identity_pubkey_hex: String::new(),
-                    groups: None,
-                    snapshot: None,
-                    snapshot_deferred_pending_commit: false,
-                }));
-            };
-            if !state_changed {
-                return Ok(MarmotWorkerResponse::Mutation(MarmotMutationResult {
-                    identity_pubkey_hex: engine.identity_pubkey_hex().to_string(),
-                    groups: None,
-                    snapshot: None,
-                    snapshot_deferred_pending_commit: false,
-                }));
-            }
-            let (snapshot, deferred) = export_if_no_pending(engine)?;
-            Ok(MarmotWorkerResponse::Mutation(MarmotMutationResult {
-                identity_pubkey_hex: engine.identity_pubkey_hex().to_string(),
-                groups: Some(engine.list_groups()),
-                snapshot,
-                snapshot_deferred_pending_commit: deferred,
-            }))
+        MarmotWorkerRequest::AdvanceConvergence { mls_group_id_hex } => {
+            let session = slot
+                .as_mut()
+                .ok_or_else(|| "Marmot session not initialized".to_string())?;
+            let res = session.advance_convergence(mls_group_id_hex.as_deref())?;
+            Ok(MarmotWorkerResponse::Convergence(Box::new(res)))
+        }
+        MarmotWorkerRequest::PrepareConvergenceDelay { mls_group_id_hex } => {
+            let session = slot
+                .as_mut()
+                .ok_or_else(|| "Marmot session not initialized".to_string())?;
+            let (delay_ms, partition_ops) =
+                session.prepare_convergence_delay(&mls_group_id_hex)?;
+            Ok(MarmotWorkerResponse::ConvergenceDelay {
+                delay_ms,
+                partition_ops,
+            })
+        }
+        MarmotWorkerRequest::PrepareGroupAvatar {
+            plaintext_b64,
+            media_type,
+        } => {
+            let prep = MdkAccountSession::prepare_group_avatar(&plaintext_b64, &media_type)?;
+            Ok(MarmotWorkerResponse::PreparedGroupAvatar(prep))
+        }
+        MarmotWorkerRequest::DecryptGroupAvatar {
+            mls_group_id_hex,
+            ciphertext_b64,
+        } => {
+            let session = slot
+                .as_ref()
+                .ok_or_else(|| "Marmot session not initialized".to_string())?;
+            let (plaintext_b64, media_type) =
+                session.decrypt_group_avatar(&mls_group_id_hex, &ciphertext_b64)?;
+            Ok(MarmotWorkerResponse::DecryptedGroupAvatar {
+                plaintext_b64,
+                media_type,
+            })
+        }
+        MarmotWorkerRequest::GetGroupDiagnostics { mls_group_id_hex } => {
+            let session = slot
+                .as_mut()
+                .ok_or_else(|| "Marmot session not initialized".to_string())?;
+            let diag = session.get_group_diagnostics(&mls_group_id_hex)?;
+            Ok(MarmotWorkerResponse::Diagnostics(Box::new(diag)))
+        }
+        MarmotWorkerRequest::UpgradeGroupCapabilities { mls_group_id_hex } => {
+            let session = slot
+                .as_mut()
+                .ok_or_else(|| "Marmot session not initialized".to_string())?;
+            let res = session.upgrade_group_capabilities(&mls_group_id_hex)?;
+            Ok(MarmotWorkerResponse::StagedCommit(Box::new(res)))
+        }
+        MarmotWorkerRequest::PairingStartNewDevice {
+            kp_event_id_hex,
+            kp_ref_hex,
+            now_secs,
+        } => {
+            let session = slot
+                .as_mut()
+                .ok_or_else(|| "Marmot session not initialized".to_string())?;
+            let (status, outbound_kind, outbound_content) =
+                session.pairing_start_new_device(&kp_event_id_hex, &kp_ref_hex, now_secs)?;
+            Ok(MarmotWorkerResponse::PairingStep {
+                status,
+                outbound_kind,
+                outbound_content,
+            })
+        }
+        MarmotWorkerRequest::PairingHandleMessage {
+            kind,
+            content,
+            created_at,
+            now_secs,
+        } => {
+            let session = slot
+                .as_mut()
+                .ok_or_else(|| "Marmot session not initialized".to_string())?;
+            let (status, outbound_kind, outbound_content) =
+                session.pairing_handle_message(kind, &content, created_at, now_secs)?;
+            Ok(MarmotWorkerResponse::PairingStep {
+                status,
+                outbound_kind,
+                outbound_content,
+            })
+        }
+        MarmotWorkerRequest::PairingAnswerExistingDevice {
+            kp_event_id_hex,
+            kp_ref_hex,
+            now_secs,
+        } => {
+            let session = slot
+                .as_mut()
+                .ok_or_else(|| "Marmot session not initialized".to_string())?;
+            let (status, outbound_kind, outbound_content) =
+                session.pairing_answer_existing_device(&kp_event_id_hex, &kp_ref_hex, now_secs)?;
+            Ok(MarmotWorkerResponse::PairingStep {
+                status,
+                outbound_kind,
+                outbound_content,
+            })
+        }
+        MarmotWorkerRequest::PairingConfirmSas {
+            device_group_id_hex,
+            now_secs,
+        } => {
+            let session = slot
+                .as_mut()
+                .ok_or_else(|| "Marmot session not initialized".to_string())?;
+            let (status, outbound_kind, outbound_content) =
+                session.pairing_confirm_sas(device_group_id_hex.as_deref(), now_secs)?;
+            Ok(MarmotWorkerResponse::PairingStep {
+                status,
+                outbound_kind,
+                outbound_content,
+            })
+        }
+        MarmotWorkerRequest::PairingCancel => {
+            let session = slot
+                .as_mut()
+                .ok_or_else(|| "Marmot session not initialized".to_string())?;
+            let (status, outbound_kind, outbound_content) = session.pairing_cancel()?;
+            Ok(MarmotWorkerResponse::PairingStep {
+                status,
+                outbound_kind,
+                outbound_content,
+            })
         }
     }
 }

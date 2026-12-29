@@ -23,6 +23,7 @@ pub fn ReputationPortabilityCard() -> Element {
         reputation_portability::init_from_cache();
     });
 
+    let toast = consume_toast();
     let node_cfg = MOSTRO_NODE_CONFIG.read().clone();
     let privacy = *MOSTRO_PRIVACY_MODE.read();
     let own_rep = OWN_REPUTATION.read().clone();
@@ -112,7 +113,6 @@ pub fn ReputationPortabilityCard() -> Element {
                 Ok(att) => {
                     confirm_different_dest.set(false);
                     export_rebind.set(String::new());
-                    let toast = consume_toast();
                     toast.info(
                         "Reputation exported".to_string(),
                         ToastOptions::new()
@@ -144,7 +144,6 @@ pub fn ReputationPortabilityCard() -> Element {
             match reputation_portability::import_reputation_to_active_daemon(&raw).await {
                 Ok(()) => {
                     import_json.set(String::new());
-                    let toast = consume_toast();
                     toast.info(
                         "Reputation imported".to_string(),
                         ToastOptions::new()

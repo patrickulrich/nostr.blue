@@ -14,7 +14,8 @@ use std::sync::{Mutex, OnceLock};
 use uuid::Uuid;
 
 use super::client::{
-    ensure_node_relays_connected, resolve_effective_pow_for_action, send_mostro_message,
+    active_trade_filter, apply_mostro_action_from, ensure_node_relays_connected,
+    resolve_effective_pow_for_action, send_mostro_message, unwrap_mostro_response_from,
 };
 use super::discovery::validate_daemon_relays;
 use super::flow;
@@ -24,7 +25,10 @@ use super::node_config::{self, MostroNodeConfig};
 use super::source_tag::parse_source_tag;
 use super::trade_store::{self, Trade, TradeRole};
 use crate::stores::auth_store;
-use crate::utils::nip69::{FiatAmount, P2POrder};
+use crate::stores::subscription_manager::{ReqWatcher, SubTarget};
+use crate::utils::nip69::{FiatAmount, OrderStatus, P2POrder};
+use nostr::prelude::{Filter, Kind};
+use std::time::Duration;
 
 /// Process-wide single-flight guard keyed by `order_id` so concurrent clicks
 /// or retries never allocate two trade indices for the same order.
@@ -74,6 +78,21 @@ pub(crate) fn validate_range_override(
     Ok(())
 }
 
+/// Pure validation helper ensuring an order is still `Pending` and unexpired
+/// before allocating a trade index or sending a take command (`M4`).
+pub(crate) fn validate_order_takeable(order: &P2POrder, now_secs: u64) -> Result<(), String> {
+    if order.status != OrderStatus::Pending {
+        return Err(format!(
+            "This order is no longer available (status: {}).",
+            order.status.as_str()
+        ));
+    }
+    if order.is_expired_at(now_secs) {
+        return Err("This order has already expired.".to_string());
+    }
+    Ok(())
+}
+
 /// Live progress stages emitted by [`take_order_with_progress`] for the
 /// await-before-close `PreTakeReviewModal`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -82,6 +101,7 @@ pub enum TakeStage {
     ConnectingRelays,
     MiningPow(u8),
     Sending,
+    WaitingAck,
     Done,
 }
 
@@ -93,6 +113,7 @@ impl TakeStage {
             Self::MiningPow(bits) if *bits > 0 => format!("Mining PoW ({bits} bits)…"),
             Self::MiningPow(_) => "Preparing encrypted request…".to_string(),
             Self::Sending => "Sending encrypted request to Mostro…".to_string(),
+            Self::WaitingAck => "Waiting for daemon confirmation…".to_string(),
             Self::Done => "Opening trade workspace…".to_string(),
         }
     }
@@ -144,7 +165,8 @@ where
         );
     }
 
-    // Hard-error on unparseable order_id BEFORE acquiring lock or burning an index.
+    // Hard-error on unparseable order_id or unavailable/expired order BEFORE
+    // acquiring lock or burning an index (`M4`).
     let order_uuid = Uuid::parse_str(&req.order.order_id).map_err(|_| {
         format!(
             "Invalid order id: {:?} — expected a UUID. \
@@ -152,6 +174,7 @@ where
             req.order.order_id
         )
     })?;
+    validate_order_takeable(&req.order, crate::platform::timestamp::now_secs())?;
 
     // Single-flight guard per order_id.
     let _in_flight = acquire_in_flight_take(&req.order.order_id)?;
@@ -445,7 +468,7 @@ where
     );
     let _ = trade_store::publish().await;
 
-    // 6. Ensure relays + resolve PoW + wrap + send
+    // 6. Ensure relays + resolve PoW + subscribe BEFORE sending (`C8`) + wrap + send
     if auth_store::session_generation() != session_gen {
         return Err("Account session changed before sending request.".to_string());
     }
@@ -463,6 +486,41 @@ where
     if auth_store::session_generation() != session_gen {
         return Err("Account session changed while resolving PoW.".to_string());
     }
+
+    // Open a targeted `ReqWatcher` for our brand-new `trade_keys.public_key()`
+    // BEFORE transmitting the take DM so fast daemon replies (`PayInvoice`,
+    // `AddInvoice`, `PayBondInvoice`, `WaitingSellerToPay`, `CantDo`) are never
+    // missed while `use_mostro_session` asynchronously rebuilds its subscription.
+    let reply_watch = if let Some(client) = crate::stores::nostr_client::get_client() {
+        let sub_filter = active_trade_filter(&[trade_keys.public_key()]);
+        let sub_targets: Vec<(nostr::types::RelayUrl, Vec<Filter>)> = node
+            .relays
+            .iter()
+            .filter_map(|u| nostr::types::RelayUrl::parse(u).ok())
+            .map(|url| (url, vec![sub_filter.clone()]))
+            .collect();
+        if sub_targets.is_empty() {
+            None
+        } else {
+            match ReqWatcher::open(
+                client,
+                SubTarget::Targeted(sub_targets),
+                None,
+                "mostro take_order",
+            )
+            .await
+            {
+                Ok(w) => Some(w),
+                Err(e) => {
+                    log::warn!("mostro take_order: pre-send ReqWatcher open failed: {e}");
+                    None
+                }
+            }
+        }
+    } else {
+        None
+    };
+
     on_stage(TakeStage::MiningPow(pow));
     if pow == 0 {
         on_stage(TakeStage::Sending);
@@ -477,12 +535,126 @@ where
     )
     .await
     {
+        if let Some(w) = reply_watch {
+            w.close().await;
+        }
         if auth_store::session_generation() == session_gen {
             trade_store::remove(&stable_id);
             crate::stores::mostro::creation_ledger::remove_by_order_id(&stable_id);
             let _ = trade_store::publish().await;
         }
         return Err(e);
+    }
+
+    // Bounded wait for immediate daemon reply so the hold/bond/buyer invoice is
+    // hydrated immediately (or `CantDo` is surfaced before navigating away).
+    if let Some(mut watcher) = reply_watch {
+        on_stage(TakeStage::WaitingAck);
+        let trade_pk_for_filter = trade_keys.public_key();
+        let trade_keys_for_unwrap = trade_keys.clone();
+        let (ack, _ack_end) = watcher
+            .wait(Duration::from_secs(6), move |event: nostr::event::Event| {
+                let trade_keys = trade_keys_for_unwrap.clone();
+                async move {
+                    if event.kind != Kind::GiftWrap
+                        && event.kind != Kind::PrivateDirectMessage
+                    {
+                        return None;
+                    }
+                    if !event
+                        .tags
+                        .public_keys()
+                        .any(|pk| pk == trade_pk_for_filter)
+                    {
+                        return None;
+                    }
+                    let unwrapped = match unwrap_mostro_response_from(
+                        &event,
+                        &trade_keys,
+                        &node_pubkey,
+                    )
+                    .await
+                    {
+                        Ok(Some(u)) => u,
+                        _ => return None,
+                    };
+                    let inner = unwrapped.message.get_inner_message_kind();
+                    if let (Some(expected), Some(actual)) = (sent_request_id, inner.request_id)
+                        && actual != expected
+                        && inner.id != Some(order_uuid)
+                    {
+                        return None;
+                    }
+                    let action = unwrapped
+                        .message
+                        .inner_action()
+                        .unwrap_or(Action::CantDo);
+                    Some((event.id, action, unwrapped))
+                }
+            })
+            .await;
+        watcher.close().await;
+
+        if auth_store::session_generation() != session_gen {
+            return Err("Account session changed while awaiting daemon reply.".to_string());
+        }
+
+        if let Some((ack_event_id, action, unwrapped)) = ack {
+            super::dedup::mark_seen(ack_event_id);
+            let inner = unwrapped.message.get_inner_message_kind();
+            if action == Action::CantDo {
+                let reason = match &inner.payload {
+                    Some(Payload::CantDo(r)) => r.clone(),
+                    _ => None,
+                };
+                let msg = reason
+                    .as_ref()
+                    .map(super::helpers::cant_do_message)
+                    .unwrap_or_else(|| "Daemon rejected take request.".to_string());
+                if matches!(reason, Some(CantDoReason::InvalidTradeIndex)) {
+                    super::pending_retry::activate();
+                    crate::platform::spawn::spawn_forever_catch_unwind(
+                        "mostro_take_sync_trade_index",
+                        async move {
+                            let _ = super::restore::request_last_trade_index().await;
+                        },
+                    );
+                }
+                trade_store::remove(&stable_id);
+                crate::stores::mostro::creation_ledger::remove_by_order_id(&stable_id);
+                let _ = trade_store::publish().await;
+                return Err(msg);
+            }
+
+            if let Some(mut live_trade) = trade_store::find_by_order_id(&stable_id) {
+                let (new_status, _toasts) = apply_mostro_action_from(
+                    &mut live_trade,
+                    action,
+                    &inner.payload,
+                    unwrapped.sender,
+                    &node_pubkey,
+                    &trade_pubkey,
+                );
+                if let Some(status) = new_status {
+                    live_trade = trade_store::apply_status(&live_trade, status);
+                }
+                trade_store::upsert(live_trade);
+                crate::stores::mostro::creation_ledger::append(
+                    crate::stores::mostro::creation_ledger::CreationLedgerEntry {
+                        order_id: stable_id.clone(),
+                        role: TradeRole::Taker,
+                        kind: kind_str.to_string(),
+                        trade_index,
+                        privacy_mode: is_privacy_trade,
+                        my_trade_pubkey: Some(trade_pubkey.clone()),
+                        daemon_pubkey: node.pubkey.clone(),
+                        created_at: crate::platform::timestamp::now_secs() as i64,
+                        confirmed: true,
+                    },
+                );
+                let _ = trade_store::publish().await;
+            }
+        }
     }
 
     on_stage(TakeStage::Done);
@@ -706,5 +878,25 @@ mod tests {
         assert!(validate_range_override(&range, Some(125.0)).is_ok());
         assert!(validate_range_override(&range, Some(200.0)).is_ok());
         assert!(validate_range_override(&FiatAmount::Fixed(100.0), None).is_ok());
+    }
+
+    #[test]
+    fn validate_order_takeable_rejects_expired_and_non_pending_orders() {
+        let mut order = sample_order_sell();
+        order.status = OrderStatus::Pending;
+        order.expires_at = Some(1_700_000_100);
+        assert!(validate_order_takeable(&order, 1_700_000_000).is_ok());
+        // Expired order is rejected before allocating a trade key.
+        assert!(validate_order_takeable(&order, 1_700_000_100).is_err());
+        assert!(validate_order_takeable(&order, 1_700_000_200).is_err());
+
+        // Non-Pending statuses are rejected upfront.
+        order.expires_at = None;
+        order.status = OrderStatus::InProgress;
+        assert!(validate_order_takeable(&order, 1_700_000_000).is_err());
+        order.status = OrderStatus::Canceled;
+        assert!(validate_order_takeable(&order, 1_700_000_000).is_err());
+        order.status = OrderStatus::Expired;
+        assert!(validate_order_takeable(&order, 1_700_000_000).is_err());
     }
 }

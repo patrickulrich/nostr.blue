@@ -204,6 +204,7 @@ fn validate_hold_invoice(
 
 #[component]
 pub fn HoldInvoicePanel(props: HoldInvoicePanelProps) -> Element {
+    let toast = consume_toast();
     let mut paying = use_signal(|| false);
     let mut pay_error = use_signal(|| Option::<String>::None);
     let mut ambiguous_warning = use_signal(|| Option::<String>::None);
@@ -513,7 +514,6 @@ pub fn HoldInvoicePanel(props: HoldInvoicePanelProps) -> Element {
                             _ => "Hold invoice accepted/locked via connected wallet.".to_string(),
                         };
                         htlc_sent_info.set(Some(desc.clone()));
-                        let toast = consume_toast();
                         toast.success(
                             "Payment sent".to_string(),
                             ToastOptions::new()

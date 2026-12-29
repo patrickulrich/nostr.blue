@@ -65,6 +65,7 @@ fn OrderExpiryCountdown(expires_at: u64) -> Element {
 #[component]
 pub fn OrderDetailBody(order: P2POrder) -> Element {
     let nav = navigator();
+    let toast = consume_toast();
     let mut recovering = use_signal(|| false);
     let mut trust_sheet_open = use_signal(|| false);
     let mut report_open = use_signal(|| false);
@@ -461,7 +462,6 @@ pub fn OrderDetailBody(order: P2POrder) -> Element {
                                 let uuid = match uuid::Uuid::parse_str(&oid) {
                                     Ok(u) => u,
                                     Err(_) => {
-                                        let toast = consume_toast();
                                         toast.error(
                                             "Cannot recover".to_string(),
                                             ToastOptions::new()
@@ -474,7 +474,6 @@ pub fn OrderDetailBody(order: P2POrder) -> Element {
                                 recovering.set(true);
                                 match mostro::recover_order_by_id(uuid).await {
                                     Ok(1) => {
-                                        let toast = consume_toast();
                                         toast.success(
                                             "Order recovered".to_string(),
                                             ToastOptions::new()
@@ -484,7 +483,6 @@ pub fn OrderDetailBody(order: P2POrder) -> Element {
                                         let _ = nav_inner.push(crate::route_paths::mostro_trade_detail(&(oid)));
                                     }
                                     Ok(_) => {
-                                        let toast = consume_toast();
                                         toast.error(
                                             "Not found".to_string(),
                                             ToastOptions::new()
@@ -493,7 +491,6 @@ pub fn OrderDetailBody(order: P2POrder) -> Element {
                                         );
                                     }
                                     Err(e) => {
-                                        let toast = consume_toast();
                                         toast.error(
                                             "Recovery failed".to_string(),
                                             ToastOptions::new().description(e).duration(Duration::from_secs(6)),

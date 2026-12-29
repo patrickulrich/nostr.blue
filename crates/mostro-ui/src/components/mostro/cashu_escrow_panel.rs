@@ -13,8 +13,7 @@
 //!   signatures (`Action::CashuPmSignature`), or Seller recovers alone after locktime.
 
 use crate::components::icons::{AlertTriangleIcon, ClockIcon, WalletIcon};
-use crate::components::CopyButton;
-#[cfg(feature = "cashu")]
+use crate::components::{ConfirmModal, CopyButton};
 use crate::stores::mostro::cashu_escrow::{
     self, extract_peer_escrow_bundle, format_peer_escrow_bundle, parse_stored_pm_signatures,
     CashuPeerEscrowBundle,
@@ -51,11 +50,64 @@ fn format_locktime_remaining(secs: i64) -> String {
     }
 }
 
+/// Isolated ticking leaf for Track D NUT-11 locktime countdown (`H7`).
+#[component]
+fn LocktimeCountdownBadge(
+    locktime_deadline: i64,
+    locktime_days: u64,
+    from_token: bool,
+    on_unlocked: EventHandler<()>,
+) -> Element {
+    let mut now_secs = use_signal(|| crate::platform::timestamp::now_secs() as i64);
+    let mut notified = use_signal(|| false);
+
+    use_future(move || async move {
+        loop {
+            let cur = crate::platform::timestamp::now_secs() as i64;
+            now_secs.set(cur);
+            if cur >= locktime_deadline {
+                if !*notified.peek() {
+                    notified.set(true);
+                    on_unlocked.call(());
+                }
+                break;
+            }
+            let sleep_secs = if locktime_deadline - cur <= 300 { 5 } else { 30 };
+            crate::platform::timer::sleep(Duration::from_secs(sleep_secs)).await;
+        }
+    });
+
+    let remaining = locktime_deadline - *now_secs.read();
+    let label_suffix = if from_token {
+        "NUT-11 token locktime".to_string()
+    } else {
+        format!("estimated {locktime_days}d locktime")
+    };
+
+    rsx! {
+        div { class: "p-2.5 rounded-xl bg-muted/35 border border-border/70 flex items-center gap-2 text-[11px] text-muted-foreground tabular-nums",
+            ClockIcon { class: "w-3.5 h-3.5 shrink-0 text-purple-500".to_string() }
+            if remaining > 0 {
+                span {
+                    "Track D solo recovery ({label_suffix}): unlocks in "
+                    strong { class: "text-foreground", "{format_locktime_remaining(remaining)}" }
+                }
+            } else {
+                span { class: "text-emerald-700 dark:text-emerald-300 font-medium",
+                    "Track D seller refund locktime reached — solo recovery sweep is now unlocked."
+                }
+            }
+        }
+    }
+}
+
 #[component]
 pub fn CashuEscrowPanel(props: CashuEscrowPanelProps) -> Element {
     let mut locking = use_signal(|| false);
     let mut sweeping = use_signal(|| false);
     let mut sharing_sig = use_signal(|| false);
+    let mut confirm_release_sig_open = use_signal(|| false);
+    let mut locktime_unlocked_live = use_signal(|| false);
     let mut manual_open = use_signal(|| false);
     let mut manual_token = use_signal(String::new);
     let mut status_error = use_signal(|| Option::<String>::None);
@@ -73,6 +125,8 @@ pub fn CashuEscrowPanel(props: CashuEscrowPanelProps) -> Element {
                 locking.set(false);
                 sweeping.set(false);
                 sharing_sig.set(false);
+                confirm_release_sig_open.set(false);
+                locktime_unlocked_live.set(false);
                 manual_open.set(false);
                 manual_token.set(String::new());
                 sweep_token_input.set(String::new());
@@ -108,17 +162,6 @@ pub fn CashuEscrowPanel(props: CashuEscrowPanelProps) -> Element {
     let is_buyer = props.trade.is_buyer();
     let has_cashu_wallet = cfg!(feature = "cashu");
 
-    // Track D seller solo-recovery locktime deadline (default 15 days per daemon policy).
-    let locktime_days = node_cfg
-        .as_ref()
-        .and_then(|c| c.cashu_escrow_locktime_days)
-        .unwrap_or(15);
-    let locktime_deadline = props
-        .trade
-        .created_at
-        .saturating_add((locktime_days as i64).saturating_mul(86_400));
-    let locktime_remaining = locktime_deadline - crate::platform::timestamp::now_secs() as i64;
-
     // Detect any peer-shared 2-of-3 Cashu release/refund bundle from NIP-44 trade chat.
     let detected_bundle: Option<CashuPeerEscrowBundle> = props
         .peer_messages
@@ -137,6 +180,27 @@ pub fn CashuEscrowPanel(props: CashuEscrowPanelProps) -> Element {
                 .clone()
                 .filter(|s| s.starts_with("cashuA") || s.starts_with("cashuB"))
         });
+
+    // Track D seller solo-recovery locktime deadline: parse the actual NUT-11
+    // `locktime` tag from the locked token when available, falling back to
+    // `created_at + locktime_days * 86_400` (`H7`).
+    let locktime_days = node_cfg
+        .as_ref()
+        .and_then(|c| c.cashu_escrow_locktime_days)
+        .unwrap_or(15);
+    let parsed_token_locktime = local_token
+        .as_deref()
+        .or_else(|| detected_bundle.as_ref().map(|b| b.token.as_str()))
+        .and_then(cashu_escrow::extract_token_locktime);
+    let locktime_from_token = parsed_token_locktime.is_some();
+    let locktime_deadline = parsed_token_locktime.unwrap_or_else(|| {
+        props
+            .trade
+            .created_at
+            .saturating_add((locktime_days as i64).saturating_mul(86_400))
+    });
+    let locktime_unlocked = *locktime_unlocked_live.read()
+        || (crate::platform::timestamp::now_secs() as i64) >= locktime_deadline;
 
     // Determine effective token + external signatures available for sweeping.
     let sweep_token_candidate = detected_bundle
@@ -157,29 +221,43 @@ pub fn CashuEscrowPanel(props: CashuEscrowPanelProps) -> Element {
     }
 
     let seller_needs_lock = is_seller && props.trade.status == TradeStatus::WaitingSellerToPay;
+    // Track B: restrict release signature strictly to `FiatSent | Settled` (NEVER `Active`
+    // before buyer marks fiat sent!) and gate behind an irreversible ConfirmModal (`H7`).
     let seller_can_sign_release = is_seller
         && local_token.is_some()
         && matches!(
             props.trade.status,
-            TradeStatus::Active | TradeStatus::FiatSent | TradeStatus::Settled
+            TradeStatus::FiatSent | TradeStatus::Settled
         );
-    let buyer_can_sign_refund = is_buyer
-        && detected_bundle.is_some()
+    // Track C: allow seller in cooperative cancel to share the UNSIGNED escrowed token
+    // over E2E chat so buyer receives `detected_bundle` and can co-sign the refund (`H7`).
+    let seller_can_share_unsigned_refund = is_seller
+        && local_token.is_some()
         && matches!(
             props.trade.status,
             TradeStatus::CancelPending | TradeStatus::CooperativelyCanceled
         );
-    let can_sweep = !external_sigs.is_empty()
-        || (is_seller
-            && local_token.is_some()
-            && matches!(
-                props.trade.status,
-                TradeStatus::Canceled
-                    | TradeStatus::CooperativelyCanceled
-                    | TradeStatus::CanceledByAdmin
-                    | TradeStatus::Expired
-                    | TradeStatus::Dispute
-            ));
+    let buyer_in_coop_cancel = is_buyer
+        && matches!(
+            props.trade.status,
+            TradeStatus::CancelPending | TradeStatus::CooperativelyCanceled
+        );
+    let buyer_can_sign_refund = buyer_in_coop_cancel && detected_bundle.is_some();
+    // Track D solo sweep is ONLY unlocked once `now >= locktime` (or external counter-sigs arrived) (`H7`).
+    let seller_solo_recovery_eligible = is_seller
+        && local_token.is_some()
+        && locktime_unlocked
+        && matches!(
+            props.trade.status,
+            TradeStatus::Canceled
+                | TradeStatus::CooperativelyCanceled
+                | TradeStatus::CanceledByAdmin
+                | TradeStatus::Expired
+                | TradeStatus::Dispute
+        );
+    let can_sweep = !external_sigs.is_empty() || seller_solo_recovery_eligible;
+    let cashu_dispute_awaiting_pm =
+        props.trade.status == TradeStatus::Dispute && external_sigs.is_empty();
 
     #[cfg(feature = "cashu")]
     let mint_balance_sats: Option<u64> = if !mint_url.is_empty() {
@@ -222,7 +300,7 @@ pub fn CashuEscrowPanel(props: CashuEscrowPanelProps) -> Element {
             if seller_needs_lock {
                 div { class: "space-y-2.5 text-xs",
                     p { class: "text-muted-foreground",
-                        "Lock {order_sats_fmt} sats into a non-custodial 2-of-3 P2PK Cashu escrow token on this mint. Mostro verifies the DLEQ proof and unspent state before advancing the trade to Active."
+                        "Lock exactly {order_sats_fmt} sats into a non-custodial 2-of-3 P2PK Cashu escrow token on this mint. Mostro verifies the exact amount, DLEQ proof, and unspent state before advancing the trade to Active. Fee-charging mints require a small extra balance (typically 1–5 sats) in your wallet to cover the mint swap fee."
                     }
                     if let Some(bal) = mint_balance_sats {
                         p { class: "text-[11px] text-muted-foreground tabular-nums",
@@ -400,56 +478,112 @@ pub fn CashuEscrowPanel(props: CashuEscrowPanelProps) -> Element {
                 div { class: "p-2.5 rounded-xl bg-muted/40 border border-border space-y-2 text-xs",
                     p { class: "font-medium", "Track B — P2P Cashu Release Signature" }
                     p { class: "text-muted-foreground",
-                        "Once you confirm fiat receipt and release, send your 2-of-3 Cashu release signature directly to the buyer in E2E chat (Mostro never sees it)."
+                        "Once you have verified receipt of fiat payment, send your 2-of-3 Cashu release signature directly to the buyer in E2E chat (Mostro never sees it)."
                     }
                     if has_cashu_wallet {
                         button {
                             r#type: "button",
                             class: "px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-medium disabled:opacity-50 cursor-pointer",
                             disabled: *sharing_sig.read(),
-                            onclick: {
-                                let tok = local_token.clone().unwrap_or_default();
-                                let m = mint_url.clone();
-                                let trade_idx = props.trade.trade_index;
-                                let privacy = props.trade.privacy_mode;
-                                let on_share = props.on_share_in_chat;
-                                move |_| {
-                                    sharing_sig.set(true);
-                                    status_error.set(None);
-                                    let Some(keys) = mostro::try_get() else {
-                                        status_error.set(Some("Mostro keys not initialized.".to_string()));
-                                        sharing_sig.set(false);
-                                        return;
-                                    };
-                                    match keys.get_trade_key_for_trade(trade_idx, privacy) {
-                                        Ok(tk) => match cashu_escrow::sign_escrow_token_for_peer(
-                                            &tok,
-                                            &tk,
-                                            if m.is_empty() { None } else { Some(m.clone()) },
-                                        ) {
-                                            Ok(bundle) => match format_peer_escrow_bundle(&bundle) {
-                                                Ok(msg) => {
-                                                    on_share.call(msg);
-                                                    status_ok.set(Some(
-                                                        "Signed & sent P2P Cashu release bundle in E2E trade chat.".to_string(),
-                                                    ));
-                                                }
-                                                Err(e) => status_error.set(Some(e)),
-                                            },
-                                            Err(e) => status_error.set(Some(e)),
-                                        },
-                                        Err(e) => status_error.set(Some(format!("Key error: {e}"))),
-                                    }
-                                    sharing_sig.set(false);
-                                }
-                            },
+                            onclick: move |_| confirm_release_sig_open.set(true),
                             "Sign & Send Release Signature in E2E Chat"
                         }
                     }
                 }
             }
 
-            // Track C: Buyer signs cooperative-cancel refund signature for Seller
+            if *confirm_release_sig_open.read() {
+                {
+                    let tok = local_token.clone().unwrap_or_default();
+                    let m = mint_url.clone();
+                    let trade_idx = props.trade.trade_index;
+                    let privacy = props.trade.privacy_mode;
+                    let on_share = props.on_share_in_chat;
+                    rsx! {
+                        ConfirmModal {
+                            title: "Send Irreversible Cashu Release Signature?".to_string(),
+                            message: format!(
+                                "Sending your 2-of-3 Cashu release signature in E2E chat irreversibly allows the buyer to sweep {order_sats_fmt} sats immediately at the mint. Only proceed after you have verified receipt of fiat payment."
+                            ),
+                            confirm_text: Some("Send Release Signature".to_string()),
+                            destructive: true,
+                            on_confirm: move |_| {
+                                confirm_release_sig_open.set(false);
+                                sharing_sig.set(true);
+                                status_error.set(None);
+                                let Some(keys) = mostro::try_get() else {
+                                    status_error.set(Some("Mostro keys not initialized.".to_string()));
+                                    sharing_sig.set(false);
+                                    return;
+                                };
+                                match keys.get_trade_key_for_trade(trade_idx, privacy) {
+                                    Ok(tk) => match cashu_escrow::sign_escrow_token_for_peer(
+                                        &tok,
+                                        &tk,
+                                        if m.is_empty() { None } else { Some(m.clone()) },
+                                    ) {
+                                        Ok(bundle) => match format_peer_escrow_bundle(&bundle) {
+                                            Ok(msg) => {
+                                                on_share.call(msg);
+                                                status_ok.set(Some(
+                                                    "Signed & sent P2P Cashu release bundle in E2E trade chat.".to_string(),
+                                                ));
+                                            }
+                                            Err(e) => status_error.set(Some(e)),
+                                        },
+                                        Err(e) => status_error.set(Some(e)),
+                                    },
+                                    Err(e) => status_error.set(Some(format!("Key error: {e}"))),
+                                }
+                                sharing_sig.set(false);
+                            },
+                            on_cancel: move |_| confirm_release_sig_open.set(false),
+                        }
+                    }
+                }
+            }
+
+            // Track C (Seller side): share unsigned escrow token so Buyer can co-sign cooperative refund (`H7`)
+            if seller_can_share_unsigned_refund {
+                {
+                    let tok = local_token.clone().unwrap_or_default();
+                    let m = mint_url.clone();
+                    let on_share = props.on_share_in_chat;
+                    rsx! {
+                        div { class: "p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/30 space-y-2 text-xs",
+                            p { class: "font-medium text-amber-800 dark:text-amber-300",
+                                "Track C — Cooperative Cancel Refund"
+                            }
+                            p { class: "text-muted-foreground",
+                                "Share the unsigned 2-of-3 escrow token with the buyer in E2E chat so they can co-sign an immediate refund to your wallet (cannot be swept by the buyer without your signature)."
+                            }
+                            button {
+                                r#type: "button",
+                                class: "px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-medium cursor-pointer",
+                                onclick: move |_| {
+                                    let unsigned_bundle = CashuPeerEscrowBundle {
+                                        token: tok.clone(),
+                                        mint_url: if m.is_empty() { None } else { Some(m.clone()) },
+                                        signatures: Vec::new(),
+                                    };
+                                    match format_peer_escrow_bundle(&unsigned_bundle) {
+                                        Ok(msg) => {
+                                            on_share.call(msg);
+                                            status_ok.set(Some(
+                                                "Shared unsigned escrow token in E2E chat. Waiting for buyer's refund signature…".to_string(),
+                                            ));
+                                        }
+                                        Err(e) => status_error.set(Some(e)),
+                                    }
+                                },
+                                "Share Unsigned Escrow Token for Buyer Refund Signature"
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Track C (Buyer side): sign cooperative-cancel refund signature for Seller
             if buyer_can_sign_refund && has_cashu_wallet {
                 if let Some(ref bundle) = detected_bundle {
                     {
@@ -491,22 +625,29 @@ pub fn CashuEscrowPanel(props: CashuEscrowPanelProps) -> Element {
                         }
                     }
                 }
+            } else if buyer_in_coop_cancel && detected_bundle.is_none() {
+                div { class: "p-2.5 rounded-xl bg-muted/40 border border-border text-xs text-muted-foreground",
+                    "To co-sign a cooperative refund, ask the seller to click \"Share Unsigned Escrow Token\" in their Cashu Escrow panel."
+                }
             }
 
-            // Track D Locktime countdown badge (visible once Seller has locked escrow)
-            if is_seller && local_token.is_some() && props.trade.status != TradeStatus::Success {
-                div { class: "p-2.5 rounded-xl bg-muted/35 border border-border/70 flex items-center gap-2 text-[11px] text-muted-foreground tabular-nums",
-                    ClockIcon { class: "w-3.5 h-3.5 shrink-0 text-purple-500".to_string() }
-                    if locktime_remaining > 0 {
-                        span {
-                            "Track D solo recovery locktime ({locktime_days}d): unlocks in "
-                            strong { class: "text-foreground", "{format_locktime_remaining(locktime_remaining)}" }
-                        }
+            if cashu_dispute_awaiting_pm {
+                div { class: "p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs text-amber-800 dark:text-amber-300",
+                    if is_seller {
+                        "Dispute open: awaiting Mostro daemon P_M dispute counter-signatures (if supported by this daemon). Seller solo recovery also unlocks automatically once the NUT-11 locktime below expires."
                     } else {
-                        span { class: "text-emerald-700 dark:text-emerald-300 font-medium",
-                            "Track D seller refund locktime reached — solo recovery sweep available below."
-                        }
+                        "Dispute open: awaiting Mostro daemon P_M dispute counter-signatures or a seller release signature to sweep the 2-of-3 Cashu escrow."
                     }
+                }
+            }
+
+            // Track D Locktime countdown badge (ticks live in isolated leaf component)
+            if is_seller && local_token.is_some() && props.trade.status != TradeStatus::Success {
+                LocktimeCountdownBadge {
+                    locktime_deadline,
+                    locktime_days,
+                    from_token: locktime_from_token,
+                    on_unlocked: move |_| locktime_unlocked_live.set(true),
                 }
             }
 

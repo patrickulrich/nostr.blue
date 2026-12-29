@@ -109,7 +109,8 @@ fn FundsKeyModalInner() -> Element {
     let prefs_failed = opened_without_key && matches!(prefs_state, Nip78LoadState::Failed(_));
 
     #[cfg(feature = "mostro")]
-    let has_mostro_blockers = *nostrblue_core::lifecycle::MOSTRO_HAS_BLOCKERS.read();
+    let has_mostro_blockers = *nostrblue_core::lifecycle::MOSTRO_HAS_BLOCKERS.read()
+        || crate::routes::mostro_split::has_mostro_blockers_lightweight();
     #[cfg(not(feature = "mostro"))]
     let has_mostro_blockers = false;
 

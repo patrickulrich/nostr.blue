@@ -124,16 +124,82 @@ fn allowed_bolt11_currencies(lnd_networks: &[String]) -> Vec<lightning_invoice::
     out
 }
 
+/// Validate a fixed-amount buyer invoice against an authoritative net satoshi
+/// payout amount already quoted by the daemon (`Action::AddInvoice` /
+/// `HoldInvoicePaymentAccepted`), where `mostro/src/lightning/invoice.rs:195`
+/// requires exact equality (`amount_sat == expected_net` or `amount_sat == 0`).
+pub fn validate_add_invoice_exact_net_sats(
+    invoice_sats: u64,
+    expected_net_sats: u64,
+) -> std::result::Result<(), String> {
+    if invoice_sats == 0 || expected_net_sats == 0 {
+        return Ok(());
+    }
+    if invoice_sats == expected_net_sats {
+        Ok(())
+    } else {
+        Err(format!(
+            "Invoice amount ({invoice_sats} sats) must equal the daemon's exact net payout ({expected_net_sats} sats) or be amountless"
+        ))
+    }
+}
+
+/// Validate a BOLT-11 invoice, Lightning Address (`user@domain`), or Bech32
+/// LNURL (`lnurl1...`) against an authoritative net satoshi payout already
+/// quoted by the daemon (no second fee subtraction, exact sat match).
+pub fn validate_invoice_for_node_exact_net(
+    input: &str,
+    expected_net_sats: Option<u64>,
+    lnd_networks: &[String],
+    invoice_expiration_window: Option<u64>,
+    min_order_amount: Option<u64>,
+    now_secs: u64,
+) -> std::result::Result<(), String> {
+    validate_invoice_for_node_inner(
+        input,
+        expected_net_sats,
+        None,
+        true,
+        lnd_networks,
+        invoice_expiration_window,
+        min_order_amount,
+        now_secs,
+    )
+}
+
 /// Validate a BOLT-11 invoice, Lightning Address (`user@domain`), or Bech32
 /// LNURL (`lnurl1...`) against all daemon constraints:
 /// - expiry >= `now_secs + invoice_expiration_window`
 /// - network in `lnd_networks` (`mainnet`, `testnet`, `signet`, `regtest`)
 /// - minimum payment amount (`min_order_amount`)
-/// - expected payout amount match (net or gross ±1 sat)
+/// - expected payout amount match (net derived from gross `expected_sats` and `fee_rate`, ±1 sat)
 pub fn validate_invoice_for_node_full(
     input: &str,
     expected_sats: Option<u64>,
     fee_rate: Option<f64>,
+    lnd_networks: &[String],
+    invoice_expiration_window: Option<u64>,
+    min_order_amount: Option<u64>,
+    now_secs: u64,
+) -> std::result::Result<(), String> {
+    validate_invoice_for_node_inner(
+        input,
+        expected_sats,
+        fee_rate,
+        false,
+        lnd_networks,
+        invoice_expiration_window,
+        min_order_amount,
+        now_secs,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_invoice_for_node_inner(
+    input: &str,
+    expected_sats: Option<u64>,
+    fee_rate: Option<f64>,
+    exact_net: bool,
     lnd_networks: &[String],
     invoice_expiration_window: Option<u64>,
     min_order_amount: Option<u64>,
@@ -185,7 +251,11 @@ pub fn validate_invoice_for_node_full(
                         ));
                     }
                     if let Some(expected) = expected_sats {
-                        validate_add_invoice_sats(invoice_sats, expected, fee_rate)?;
+                        if exact_net {
+                            validate_add_invoice_exact_net_sats(invoice_sats, expected)?;
+                        } else {
+                            validate_add_invoice_sats(invoice_sats, expected, fee_rate)?;
+                        }
                     }
                 }
                 Ok(())
@@ -1213,6 +1283,19 @@ mod tests {
         assert!(validate_add_invoice_sats(99_700, 100_000, Some(0.006)).is_ok());
         // Way off amount fails
         assert!(validate_add_invoice_sats(50_000, 100_000, Some(0.006)).is_err());
+    }
+
+    #[test]
+    fn test_validate_add_invoice_exact_net_sats_zero_tolerance() {
+        // Zero-amount invoices always pass.
+        assert!(validate_add_invoice_exact_net_sats(0, 99_700).is_ok());
+        // Exact net match passes.
+        assert!(validate_add_invoice_exact_net_sats(99_700, 99_700).is_ok());
+        // Even 1-sat drift, double-deducted net (99_401), or gross (100_000) must fail.
+        assert!(validate_add_invoice_exact_net_sats(99_699, 99_700).is_err());
+        assert!(validate_add_invoice_exact_net_sats(99_701, 99_700).is_err());
+        assert!(validate_add_invoice_exact_net_sats(99_401, 99_700).is_err());
+        assert!(validate_add_invoice_exact_net_sats(100_000, 99_700).is_err());
     }
 
     #[test]

@@ -251,9 +251,20 @@ pub struct Trade {
     pub fiat_amount: String,
     /// Fiat currency code.
     pub fiat_code: String,
-    /// Sats amount if known; `None` for "market rate" orders.
+    /// Gross order sats amount if known (from order book, CreateOrder, Cashu
+    /// escrow, or daemon `Action::Orders`); `None` for unquoted market-rate orders.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sats_amount: Option<i64>,
+    /// Authoritative net satoshis the buyer receives (after Mostro's split fee),
+    /// populated directly from daemon `AddInvoice`, `HoldInvoicePaymentAccepted`,
+    /// or `PurchaseCompleted` (`PayoutProof.amount`). Never subtract `fee / 2`
+    /// again when this field is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buyer_net_sats: Option<i64>,
+    /// Authoritative total satoshis the seller locks in escrow (including Mostro's
+    /// split fee), populated from daemon `PayInvoice` or `BuyerTookOrder`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seller_total_sats: Option<i64>,
     /// Premium percentage (signed).
     pub premium: f64,
     /// Payment methods (free-form strings).
@@ -434,6 +445,40 @@ impl Trade {
         self.min_fiat.is_some() && self.max_fiat.is_some()
     }
 
+    /// True when the daemon has already delivered the buyer's authoritative net
+    /// payout satoshis (post split-fee deduction).
+    pub fn has_authoritative_buyer_net_sats(&self) -> bool {
+        self.buyer_net_sats.is_some_and(|s| s > 0)
+    }
+
+    /// Effective net satoshis the buyer should invoice and expect to receive.
+    ///
+    /// Uses daemon-provided `buyer_net_sats` verbatim when available (avoiding
+    /// double fee deduction), and falls back to estimating net sats from gross
+    /// `sats_amount` and `node_fee` only before the daemon quotes net sats.
+    pub fn effective_buyer_payout_sats(&self, node_fee: Option<f64>) -> Option<u64> {
+        if let Some(net) = self.buyer_net_sats.and_then(|s| u64::try_from(s).ok())
+            && net > 0
+        {
+            return Some(net);
+        }
+        let gross = self
+            .sats_amount
+            .and_then(|s| u64::try_from(s).ok())
+            .filter(|&s| s > 0)?;
+        Some(super::flow::expected_buyer_net_sats(gross, node_fee))
+    }
+
+    /// Best satoshi figure for summary UI / CSV display: prefers gross order
+    /// sats, falling back to role-specific quoted net/total sats for market-rate
+    /// orders before `Action::Orders` enriches gross `sats_amount`.
+    pub fn display_sats(&self) -> Option<i64> {
+        self.sats_amount
+            .filter(|&s| s > 0)
+            .or_else(|| self.buyer_net_sats.filter(|&s| s > 0))
+            .or_else(|| self.seller_total_sats.filter(|&s| s > 0))
+    }
+
     /// Derive the canonical single-source-of-truth [`NextStep`] for this trade.
     pub fn next_step(&self, now_secs: i64, daemon_requires_payer_declaration: bool) -> NextStep {
         let phase = match self.status {
@@ -581,6 +626,8 @@ impl Trade {
             fiat_amount,
             fiat_code,
             sats_amount,
+            buyer_net_sats: None,
+            seller_total_sats: None,
             premium,
             payment_methods,
             status: TradeStatus::Pending,
@@ -669,6 +716,8 @@ impl Trade {
             fiat_amount,
             fiat_code,
             sats_amount,
+            buyer_net_sats: None,
+            seller_total_sats: None,
             premium,
             payment_methods,
             status: TradeStatus::Pending,
@@ -802,6 +851,13 @@ pub fn is_status_transition_allowed_for_trade_with_recovery(
     if current.is_terminal() {
         return false;
     }
+    // Never allow out-of-order `Dispute` or `CancelPending` DMs to regress
+    // a trade that has already reached `Settled` or `PaymentFailed` (`H2`).
+    if matches!(current, TradeStatus::Settled | TradeStatus::PaymentFailed)
+        && matches!(new_status, TradeStatus::Dispute | TradeStatus::CancelPending)
+    {
+        return false;
+    }
     if new_status.progress_rank_for_kind(order_kind) < current.progress_rank_for_kind(order_kind)
         && !matches!(
             new_status,
@@ -882,6 +938,11 @@ pub fn is_status_transition_allowed(
         return true;
     }
     if current.is_terminal() {
+        return false;
+    }
+    if matches!(current, TradeStatus::Settled | TradeStatus::PaymentFailed)
+        && matches!(new_status, TradeStatus::Dispute | TradeStatus::CancelPending)
+    {
         return false;
     }
     if new_status.progress_rank() < current.progress_rank()
@@ -1256,6 +1317,8 @@ pub fn insert_range_child_placeholder(
         fiat_amount: String::new(),
         fiat_code: parent.fiat_code.clone(),
         sats_amount: None,
+        buyer_net_sats: None,
+        seller_total_sats: None,
         premium: parent.premium,
         payment_methods: parent.payment_methods.clone(),
         status: TradeStatus::Pending,
@@ -1363,6 +1426,8 @@ pub mod tests {
             fiat_amount: "100".to_string(),
             fiat_code: "USD".to_string(),
             sats_amount: Some(50_000),
+            buyer_net_sats: None,
+            seller_total_sats: None,
             premium: 0.0,
             payment_methods: vec![],
             status,
@@ -1444,6 +1509,8 @@ pub mod tests {
             fiat_amount: "100".to_string(),
             fiat_code: "EUR".to_string(),
             sats_amount: Some(150_000),
+            buyer_net_sats: None,
+            seller_total_sats: None,
             premium: 1.5,
             payment_methods: vec!["SEPA".to_string()],
             status: TradeStatus::Active,
@@ -1518,6 +1585,8 @@ pub mod tests {
                 fiat_amount: "50".to_string(),
                 fiat_code: "USD".to_string(),
                 sats_amount: None,
+                buyer_net_sats: None,
+                seller_total_sats: None,
                 premium: 0.0,
                 payment_methods: vec![],
                 status: TradeStatus::Pending,

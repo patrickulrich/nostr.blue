@@ -55,6 +55,11 @@ pub(super) fn render_sidebar_icon(item: &SidebarItem, class: &str) -> Element {
                 crate::components::icons::MailIcon { class: class.to_string() }
             }
         }
+        SidebarItem::Marmot => {
+            rsx! {
+                crate::components::icons::LockIcon { class: class.to_string() }
+            }
+        }
         SidebarItem::Bookmarks => {
             rsx! {
                 crate::components::icons::BookmarkIcon { class: class.to_string() }

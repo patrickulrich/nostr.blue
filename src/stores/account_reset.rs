@@ -301,6 +301,8 @@ fn reset_per_account_content() {
     crate::stores::draft_store::reset();
     crate::stores::content::scheduled_posts::reset_account_state();
     crate::stores::social::marmot_store::reset();
+    crate::stores::social::spaces_inbox_bridge::reset();
+    crate::stores::social::unified_messages::reset();
     crate::stores::onboarding::reset();
     crate::routes::home::types::reset_home_feed_session();
     crate::routes::photos::loader::reset_photos_feed_session();
@@ -782,6 +784,7 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("stores/social/dms/groups.rs", "DM_DRAFTS", "stores/social/dms/groups.rs"),
     ("stores/social/dms/groups.rs", "DM_LAST_READ", "stores/social/dms/groups.rs"),
     ("stores/social/dms/groups.rs", "DM_PREFS", "stores/social/dms/groups.rs"),
+    ("stores/social/dms/groups.rs", "DM_UI_STATE_REVISION", "stores/social/dms/groups.rs"),
     ("stores/social/dms/groups.rs", "DM_DELIVERY_STATUS", "stores/social/dms/groups.rs"),
     ("stores/social/dms/groups.rs", "ACTIVE_DM_CONVERSATION", "stores/social/dms/groups.rs"),
     ("stores/social/dms/mod.rs", "CONVERSATIONS", "stores/social/dms/groups.rs"),
@@ -796,11 +799,19 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("crates/social-spaces/src/stores/group_store/mod.rs", "GROUP_VIEW_MODE", "crates/social-spaces/src/stores/group_store/mod.rs"),
     ("crates/social-spaces/src/stores/group_store/mod.rs", "MUTED_GROUPS", "crates/social-spaces/src/stores/group_store/mod.rs"),
     ("crates/social-spaces/src/stores/group_store/mod.rs", "USER_GROUP_RELAYS", "crates/social-spaces/src/stores/group_store/mod.rs"),
-    ("stores/social/marmot_store.rs", "ACTIVE_MLS_GROUP", "stores/social/marmot_store.rs"),
-    ("stores/social/marmot_store.rs", "MARMOT_GROUPS", "stores/social/marmot_store.rs"),
-    ("stores/social/marmot_store.rs", "MARMOT_KEY_PACKAGE_REF", "stores/social/marmot_store.rs"),
-    ("stores/social/marmot_store.rs", "MARMOT_MESSAGES", "stores/social/marmot_store.rs"),
-    ("stores/social/marmot_store.rs", "MARMOT_PENDING_WELCOMES", "stores/social/marmot_store.rs"),
+    ("crates/core/src/lifecycle.rs", "ACTIVE_MLS_GROUP", "stores/social/marmot_store.rs"),
+    ("crates/core/src/lifecycle.rs", "MARMOT_GROUPS", "stores/social/marmot_store.rs"),
+    ("crates/core/src/lifecycle.rs", "MARMOT_KEY_PACKAGE_REF", "stores/social/marmot_store.rs"),
+    ("crates/core/src/lifecycle.rs", "MARMOT_MESSAGES", "stores/social/marmot_store.rs"),
+    ("crates/core/src/lifecycle.rs", "MARMOT_MESSAGES_REVISION", "stores/social/marmot_store.rs"),
+    ("crates/core/src/lifecycle.rs", "MARMOT_PAIRING_STATUS", "stores/social/marmot_store.rs"),
+    ("crates/core/src/lifecycle.rs", "MARMOT_PENDING_WELCOMES", "stores/social/marmot_store.rs"),
+    ("crates/core/src/lifecycle.rs", "UNIFIED_CHAT_INDEX", "stores/social/unified_messages.rs"),
+    ("crates/core/src/lifecycle.rs", "UNIFIED_CHAT_ROWS", "stores/social/unified_messages.rs"),
+    ("stores/social/spaces_inbox_bridge.rs", "SPACES_INBOX_CHANNELS", "stores/social/spaces_inbox_bridge.rs"),
+    ("stores/social/spaces_inbox_bridge.rs", "SPACES_INBOX_GROUPS", "stores/social/spaces_inbox_bridge.rs"),
+    ("stores/social/spaces_inbox_bridge.rs", "SPACES_INBOX_LOADING", "stores/social/spaces_inbox_bridge.rs"),
+    ("stores/social/spaces_inbox_bridge.rs", "SPACES_INBOX_REVISION", "stores/social/spaces_inbox_bridge.rs"),
     ("stores/social/nest_room_store.rs", "NEST_ROOM", "stores/social/nest_room_store.rs"),
     ("crates/mostro-ui/src/stores/p2p_store.rs", "P2P_ORDERS_CACHE", "crates/mostro-ui/src/stores/p2p_store.rs"),
     ("crates/mostro-ui/src/stores/p2p_store.rs", "P2P_ORDERS_VERSION", "crates/mostro-ui/src/stores/p2p_store.rs"),
@@ -897,6 +908,7 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
 /// signal. See the module text above for what that does and does not mean.
 #[cfg(test)]
 const NOT_CLEARED_AT_LOGOUT: &[(&str, &str)] = &[
+    ("crates/core/src/lifecycle.rs", "ACTIVE_MARMOT_WORKSPACE"),
     ("crates/core/src/lifecycle.rs", "OPTIMISTIC_FEED_REV"),
     ("crates/shared-ui/src/components/media/lightbox.rs", "VIEWPORT_KNOWN"),
     ("crates/shared-ui/src/components/media/lightbox.rs", "VIEWPORT_SIZE"),
@@ -2516,6 +2528,12 @@ mod tests {
                     content: "seed".to_string(),
                     created_at: 1,
                     epoch: 0,
+                    expires_at: None,
+                    retention_seconds: 0,
+                    moderation_grant: None,
+                    invalidated: false,
+                    origin_commit_id: None,
+                    media_secret_hex: None,
                 }],
             );
     }

@@ -263,7 +263,7 @@ pub static MOSTRO_PRIVACY_MODE: GlobalSignal<bool> = Signal::global(|| false);
 pub static MOSTRO_KEYS_VERSION: GlobalSignal<u64> = Signal::global(|| 0);
 
 fn bump_version() {
-    let current = *MOSTRO_KEYS_VERSION.read();
+    let current = *MOSTRO_KEYS_VERSION.peek();
     *MOSTRO_KEYS_VERSION.write() = current.wrapping_add(1);
 }
 
@@ -271,7 +271,7 @@ fn bump_version() {
 /// brand-new user has no keys until they accept the Mostro ToS (see
 /// [`ensure_generated`]). Safe to call multiple times.
 pub fn init() {
-    if matches!(*MOSTRO_KEYS.read(), MostroKeyState::Ready(_)) {
+    if matches!(*MOSTRO_KEYS.peek(), MostroKeyState::Ready(_)) {
         return;
     }
     *MOSTRO_KEYS.write() = MostroKeyState::Loading;
@@ -293,7 +293,7 @@ pub fn init() {
 /// signal to `Ready`. Idempotent. This is the entry point that creates the
 /// Mostro identity for a new user — called from `accept_p2p_terms`.
 pub fn ensure_generated() {
-    if matches!(*MOSTRO_KEYS.read(), MostroKeyState::Ready(_)) {
+    if matches!(*MOSTRO_KEYS.peek(), MostroKeyState::Ready(_)) {
         return;
     }
     *MOSTRO_KEYS.write() = MostroKeyState::Loading;

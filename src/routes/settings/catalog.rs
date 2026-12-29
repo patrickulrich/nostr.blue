@@ -245,6 +245,19 @@ pub fn build_settings_catalog() -> Vec<SettingsCatalogItem> {
             route: Route::SettingsNotifications {},
             requires_auth: true,
         },
+        SettingsCatalogItem {
+            id: "messages-protocols",
+            category: SettingsCategory::Notifications,
+            title: "Messages, Protocols & Marmot Defaults",
+            subtitle: "Toggle NIP-17, NIP-04, Marmot MLS, NIP-29 groups, NIP-28 channels, and disappearing timers",
+            keywords: &[
+                "messages", "dms", "marmot", "mls", "nip-17", "nip-04", "nip-29", "nip-28",
+                "protocols", "inbox", "groups", "channels", "disappearing", "retention", "devices",
+                "link", "previews", "encrypted",
+            ],
+            route: Route::SettingsMessages {},
+            requires_auth: false,
+        },
         // 4. Payments & Wallets
         SettingsCatalogItem {
             id: "payments-portal",

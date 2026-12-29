@@ -61,6 +61,7 @@ impl PartialEq for MemoSharedKey {
 #[component]
 pub fn MostroAdminDisputeDetail(dispute_id: String) -> Element {
     let nav = navigator();
+    let toast = consume_toast();
     let client_initialized = *crate::stores::nostr_client::CLIENT_INITIALIZED.read();
 
     // All hooks MUST run unconditionally above any early return (Rules of Hooks).
@@ -193,6 +194,39 @@ pub fn MostroAdminDisputeDetail(dispute_id: String) -> Element {
         false,
     );
 
+    // M5: Keep live Serbero / trusted dispute assistant DMs streaming while
+    // viewing `/mostro/admin/dispute/:id` directly (not only on `/mostro/admin/disputes`).
+    {
+        let trusted = solver_dms::trusted_assistant_pubkeys();
+        let serbero_filter = if client_initialized && !trusted.is_empty() {
+            admin_keys_opt.as_ref().map(|k| {
+                nostrblue_mostro::solver_dm::solver_dm_filter(&trusted, k.public_key()).limit(0)
+            })
+        } else {
+            None
+        };
+        let akeys_cb = admin_keys_opt.clone();
+        let trusted_cb = trusted;
+        crate::hooks::use_relay_subscription_to(
+            serbero_filter,
+            None,
+            node_relays.clone(),
+            move |event: &nostr::event::Event| {
+                if let Some(ref keys) = akeys_cb {
+                    let now = crate::platform::timestamp::now_secs() as i64;
+                    if let Some(dm) = nostrblue_mostro::solver_dm::parse_solver_dm(
+                        event,
+                        keys,
+                        &trusted_cb,
+                        now,
+                    ) {
+                        solver_dms::upsert_solver_dm(dm, true);
+                    }
+                }
+            },
+        );
+    }
+
     // Targeted live subscription on the daemon's own relays for admin responses
     // (AdminTookDispute, AdminOrderInfo, AdminSettled, AdminCanceled, PaymentFailed, CantDo).
     {
@@ -263,7 +297,6 @@ pub fn MostroAdminDisputeDetail(dispute_id: String) -> Element {
                                     *taking.write() = false;
                                     *pending_req_id.write() = None;
                                     *error.write() = None;
-                                    let toast = consume_toast();
                                     toast.info(
                                         "Dispute taken".into(),
                                         ToastOptions::new().duration(Duration::from_secs(3)),
@@ -296,7 +329,6 @@ pub fn MostroAdminDisputeDetail(dispute_id: String) -> Element {
                                         });
                                     }
                                     *error.write() = None;
-                                    let toast = consume_toast();
                                     toast.info(
                                         "Live order state refreshed".into(),
                                         ToastOptions::new().duration(Duration::from_secs(2)),
@@ -313,7 +345,6 @@ pub fn MostroAdminDisputeDetail(dispute_id: String) -> Element {
                                     dispute_store::mark_admin_canceled(&current_did);
                                     "Canceled"
                                 };
-                                let toast = consume_toast();
                                 toast.info(
                                     format!("Dispute {label}"),
                                     ToastOptions::new().duration(Duration::from_secs(5)),
@@ -329,7 +360,6 @@ pub fn MostroAdminDisputeDetail(dispute_id: String) -> Element {
                                 } else {
                                     dispute_store::mark_auto_closed_by_cancel(&current_did);
                                 }
-                                let toast = consume_toast();
                                 toast.info(
                                     "Dispute closed by parties".into(),
                                     ToastOptions::new()
@@ -351,7 +381,6 @@ pub fn MostroAdminDisputeDetail(dispute_id: String) -> Element {
                                     .as_ref()
                                     .map(|r| mostro_client::payment_failed_reason_guidance(*r))
                                     .unwrap_or("Daemon will retry automatically.");
-                                let toast = consume_toast();
                                 toast.warning(
                                     "Payout failed".into(),
                                     ToastOptions::new()

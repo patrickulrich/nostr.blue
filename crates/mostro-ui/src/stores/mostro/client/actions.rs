@@ -122,13 +122,28 @@ pub fn apply_mostro_action_from(
         A::AddInvoice => {
             match kind {
                 P::Order(small_order) => {
-                    // MOSTRO-078: sanity-check daemon-quoted sats against our
-                    // locally expected book amount before storing.
+                    // MOSTRO-078: sanity-check daemon-quoted net sats against our
+                    // locally expected buyer net payout before storing.
+                    // Per `mostro/src/util.rs::set_waiting_invoice_status`,
+                    // `mostro/src/flow.rs:137-138`, and `mostro/src/app/release.rs:543`,
+                    // `SmallOrder.amount` on `Action::AddInvoice` is ALREADY net
+                    // (`order.amount - order.fee`), so store it in `buyer_net_sats`
+                    // without clobbering gross `trade.sats_amount`.
                     if small_order.amount > 0 {
-                        if let Some(expected_sats) = trade.sats_amount
-                            && expected_sats > 0
+                        let node_fee = super::super::node_config::resolve_daemon_for_trade(trade)
+                            .ok()
+                            .and_then(|r| r.config.fee)
+                            .or_else(|| {
+                                dioxus::core::Runtime::try_current()
+                                    .and_then(|_| super::super::node_config::try_get())
+                                    .and_then(|n| n.fee)
+                            });
+                        if let Some(expected_net) = trade
+                            .effective_buyer_payout_sats(node_fee)
+                            .and_then(|v| i64::try_from(v).ok())
+                            && expected_net > 0
                             && let Some(warning) =
-                                check_add_invoice_amount_drift(expected_sats, small_order.amount)
+                                check_add_invoice_amount_drift(expected_net, small_order.amount)
                         {
                             toasts.push(
                                 MostroToast::warning("Check payout amount")
@@ -136,7 +151,7 @@ pub fn apply_mostro_action_from(
                                     .duration(std::time::Duration::from_secs(10)),
                             );
                         }
-                        trade.sats_amount = Some(small_order.amount);
+                        trade.buyer_net_sats = Some(small_order.amount);
                     }
                     if trade.status == S::PaymentFailed {
                         None
@@ -151,8 +166,16 @@ pub fn apply_mostro_action_from(
                         Some(S::WaitingBuyerInvoice)
                     }
                 }
-                P::PaymentRequest(_, bolt11, _) => {
-                    trade.pending_hold_invoice = Some(bolt11.clone());
+                P::PaymentRequest(maybe_order, _, _) => {
+                    // Buyer `AddInvoice` is a request for the buyer's payout invoice,
+                    // NEVER a seller hold invoice — do not clobber `pending_hold_invoice` (`H2`).
+                    // Daemon post-retry `PaymentFailed` recovery always sends `Payload::Order`
+                    // (`mostro/src/app/release.rs`), never `Payload::PaymentRequest`.
+                    if let Some(small_order) = maybe_order
+                        && small_order.amount > 0
+                    {
+                        trade.buyer_net_sats = Some(small_order.amount);
+                    }
                     Some(S::WaitingBuyerInvoice)
                 }
                 P::Peer(peer) => {
@@ -185,8 +208,11 @@ pub fn apply_mostro_action_from(
             match kind {
                 P::PaymentRequest(maybe_order, bolt11, _) => {
                     if let Some(order) = maybe_order {
+                        // Per `mostro/src/util.rs:1890`, `PayInvoice` carries
+                        // `order.amount + order.fee` (seller total). Store it in
+                        // `seller_total_sats` without clobbering gross `sats_amount`.
                         if order.amount > 0 {
-                            trade.sats_amount = Some(order.amount);
+                            trade.seller_total_sats = Some(order.amount);
                         }
                         if order.fiat_amount > 0 {
                             trade.fiat_amount = order.fiat_amount.to_string();
@@ -282,8 +308,10 @@ pub fn apply_mostro_action_from(
         A::HoldInvoicePaymentAccepted => {
             match kind {
                 P::Order(order) => {
+                    // Per `mostro/src/app/add_invoice.rs:218` and `flow.rs:130`,
+                    // `HoldInvoicePaymentAccepted` delivers buyer net (`amount - fee`).
                     if order.amount > 0 {
-                        trade.sats_amount = Some(order.amount);
+                        trade.buyer_net_sats = Some(order.amount);
                     }
                     if order.fiat_amount > 0 {
                         trade.fiat_amount = order.fiat_amount.to_string();
@@ -314,8 +342,10 @@ pub fn apply_mostro_action_from(
         A::BuyerTookOrder => {
             match kind {
                 P::Order(order) => {
+                    // Per `mostro/src/app/add_invoice.rs:204` and `flow.rs:122`,
+                    // `BuyerTookOrder` delivers seller total (`amount + fee`).
                     if order.amount > 0 {
-                        trade.sats_amount = Some(order.amount);
+                        trade.seller_total_sats = Some(order.amount);
                     }
                     if order.fiat_amount > 0 {
                         trade.fiat_amount = order.fiat_amount.to_string();
@@ -361,7 +391,7 @@ pub fn apply_mostro_action_from(
                     amount: proof.amount,
                 });
                 if proof.amount > 0 {
-                    trade.sats_amount = Some(proof.amount);
+                    trade.buyer_net_sats = Some(proof.amount);
                 }
             }
             trade.payment_failed_reason = None;
@@ -606,7 +636,11 @@ pub fn apply_mostro_action_from(
             None
         }
         A::Rate => {
-            if trade.status == S::Settled {
+            // Advance Settled -> Success, and for sellers also allow FiatSent -> Success
+            // in case `HoldInvoicePaymentSettled` was dropped or reordered behind `Rate` (`H2`).
+            if trade.status == S::Settled
+                || (trade.is_seller() && trade.status == S::FiatSent)
+            {
                 trade.cancel_initiator = None;
                 toasts.push(
                     MostroToast::info("Rate your counterparty")

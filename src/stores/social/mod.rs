@@ -21,6 +21,8 @@ pub mod pin_boards_store;
 pub use nostrblue_social_spaces::stores::pinned_communities;
 pub use nostrblue_core::stores::social::pinned_notes;
 pub mod ratings_store;
+pub mod spaces_inbox_bridge;
 pub use nostrblue_core::stores::social::reactions_store;
 pub use nostrblue_social_spaces::stores::topic_store;
+pub mod unified_messages;
 pub use nostrblue_core::stores::social::wot_store;

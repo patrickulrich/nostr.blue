@@ -14,7 +14,7 @@ use nostrblue_core::lifecycle;
 
 use crate::components::lazy_vertical::LazyVerticalBoundary;
 
-static MOSTRO_CHUNK_INIT: Once = Once::new();
+static MOSTRO_HOOKS_INIT: Once = Once::new();
 
 /// Lightweight check (zero `nostrblue-mostro-ui` static edges) for whether this
 /// device/account has local Mostro keys, daemon config, trades, or a `/mostro`
@@ -39,13 +39,23 @@ pub fn has_local_mostro_state() -> bool {
         if !pk_lower.is_empty() {
             let scoped_mnemonic = format!("mostro_mnemonic_{pk_lower}");
             let scoped_trades = format!("mostro_trades_v2_{pk_lower}");
+            let scoped_node = format!("mostro_node_config_{pk_lower}");
             if crate::platform::secure_storage::get_secret(&scoped_mnemonic).is_some()
                 || crate::platform::storage::get::<String>(&scoped_mnemonic).is_ok()
                 || crate::platform::storage::get::<serde_json::Value>(&scoped_trades).is_ok()
+                || crate::platform::storage::get::<serde_json::Value>(&scoped_node).is_ok()
             {
                 return true;
             }
         }
+    }
+    // Cold-start native deep link queued before chunk mount (`H6`).
+    if crate::platform::storage::get::<Option<String>>("mostro_pending_deeplink")
+        .ok()
+        .flatten()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return true;
     }
     #[cfg(target_arch = "wasm32")]
     if let Some(win) = web_sys::window() {
@@ -60,6 +70,60 @@ pub fn has_local_mostro_state() -> bool {
             && search.contains("mostro")
         {
             return true;
+        }
+        // Cold-start `#mostro:...` hash deep links (`H6`).
+        if let Ok(hash) = win.location().hash()
+            && hash.to_ascii_lowercase().contains("mostro:")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Lightweight check (zero `nostrblue-mostro-ui` static edges) for whether the
+/// active account has active Mostro trades or unclaimed slashed-bond payouts in
+/// local storage when the Mostro split chunk has not been mounted yet.
+pub fn has_mostro_blockers_lightweight() -> bool {
+    let mut keys = Vec::new();
+    if let Some(pk) = crate::stores::auth_store::get_pubkey() {
+        let pk_lower = pk.trim().to_ascii_lowercase();
+        if !pk_lower.is_empty() {
+            keys.push(format!("mostro_trades_v2_{pk_lower}"));
+        }
+    }
+    keys.push("mostro_trades_v1".to_string());
+    for key in keys {
+        let Ok(trades) = crate::platform::storage::get::<Vec<serde_json::Value>>(&key) else {
+            continue;
+        };
+        for trade in trades {
+            let status = trade
+                .get("status")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            let is_terminal = matches!(
+                status,
+                "success"
+                    | "canceled"
+                    | "cooperatively-canceled"
+                    | "canceled-by-admin"
+                    | "expired"
+            );
+            if !is_terminal {
+                return true;
+            }
+            let needs_payout = trade
+                .get("needs_bond_payout")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let accepted = trade
+                .get("bond_payout_accepted")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if needs_payout && !accepted {
+                return true;
+            }
         }
     }
     false
@@ -92,30 +156,10 @@ pub fn has_dedicated_mostro_mnemonic_lightweight() -> bool {
 
 /// Lightweight logout storage sweep when the Mostro split chunk was never
 /// mounted in this session (avoids statically linking `nostrblue-mostro-ui`).
+/// Delegates to the shared `mostro_storage_keys` registry so lightweight and
+/// full sweeps can never drift (`H1`).
 pub fn reset_mostro_storage_lightweight(account_pubkey: Option<&str>) {
-    let pk = account_pubkey
-        .map(|p| p.trim().to_ascii_lowercase())
-        .filter(|p| !p.is_empty());
-    let _ = crate::platform::secure_storage::delete_secret("mostro_admin_nsec");
-    let _ = crate::platform::storage::delete("mostro_admin_nsec");
-    if let Some(ref pk) = pk {
-        let admin_key = format!("mostro_admin_nsec_{pk}");
-        let _ = crate::platform::secure_storage::delete_secret(&admin_key);
-        let _ = crate::platform::storage::delete(&admin_key);
-        let _ = crate::platform::storage::delete(&format!("mostro_trades_v2_{pk}"));
-        let _ = crate::platform::storage::delete(&format!("nostr_blue_p2p_settings_{pk}"));
-        let _ = crate::platform::storage::delete(&format!("mostro_notifications_v2_{pk}"));
-    }
-    for key in [
-        "mostro_node_config",
-        "mostro_trades_v1",
-        "nostr_blue_p2p_settings",
-        "mostro_p2p_terms_version",
-        "mostro_restore_state",
-        "mostro_notifications_v1",
-    ] {
-        let _ = crate::platform::storage::delete(key);
-    }
+    lifecycle::mostro_storage_keys::sweep_mostro_storage_for_account(account_pubkey);
 }
 
 /// Purge per-account Mostro storage keys directly without statically linking
@@ -149,6 +193,9 @@ impl lifecycle::MostroRuntimePort for MostroRuntimeImpl {
 
     fn on_login_post_lists(&self, generation: u64) -> lifecycle::LocalBoxFuture<'static, ()> {
         Box::pin(async move {
+            // Re-hydrate per-session keys & caches on every account login/switch (`C5`),
+            // not only on the first tab mount.
+            init_mostro_for_active_session();
             nostrblue_mostro_ui::stores::mostro::client::start_background_trade_monitor().await;
             if !crate::stores::auth_store::session_current(generation) {
                 return;
@@ -182,6 +229,11 @@ impl lifecycle::MostroRuntimePort for MostroRuntimeImpl {
             use crate::stores::user_prefs::load::{load_slot, SlotLoad};
             use crate::stores::user_prefs::mostro_blob::MostroPrefsBlob;
             use crate::stores::user_prefs::MOSTRO_SLOT;
+
+            // Ensure `MOSTRO_KEYS` and local caches are hydrated for the newly
+            // signed-in account BEFORE `MostroPrefsBlob::open()` attempts to
+            // decrypt the NIP-78 blob (`C5`).
+            init_mostro_for_active_session();
 
             let mostro = load_slot::<MostroPrefsBlob>().await;
             let mostro_confirmed_absent = matches!(mostro, SlotLoad::NotFound)
@@ -323,17 +375,24 @@ impl lifecycle::MostroRuntimePort for MostroRuntimeImpl {
     }
 }
 
+/// Per-session Mostro key & local-cache hydration. Safe to call repeatedly
+/// across logout → re-login and account switches (`C5`).
+pub fn init_mostro_for_active_session() {
+    nostrblue_mostro_ui::stores::mostro::init_node_config_from_cache();
+    nostrblue_mostro_ui::stores::mostro::init_trades_from_cache();
+    nostrblue_mostro_ui::stores::mostro::init_restore_from_cache();
+    nostrblue_mostro_ui::stores::p2p_settings::init_from_cache();
+    let vault_info = crate::platform::secure_storage::web_vault_info();
+    if !(vault_info.supported && vault_info.initialized && vault_info.locked) {
+        nostrblue_mostro_ui::stores::mostro::init();
+        nostrblue_mostro_ui::stores::mostro::admin_keys::init();
+    }
+}
+
 fn ensure_mostro_chunk_initialized() {
-    MOSTRO_CHUNK_INIT.call_once(|| {
+    MOSTRO_HOOKS_INIT.call_once(|| {
         nostrblue_mostro_ui::init();
-        nostrblue_mostro_ui::stores::mostro::init_node_config_from_cache();
-        nostrblue_mostro_ui::stores::mostro::init_trades_from_cache();
-        nostrblue_mostro_ui::stores::mostro::init_restore_from_cache();
-        nostrblue_mostro_ui::stores::p2p_settings::init_from_cache();
-        let vault_info = crate::platform::secure_storage::web_vault_info();
-        if !(vault_info.supported && vault_info.initialized && vault_info.locked) {
-            nostrblue_mostro_ui::stores::mostro::init();
-        }
+        init_mostro_for_active_session();
         lifecycle::register_mostro_overlay_dismiss_hook(
             nostrblue_mostro_ui::stores::mostro::dismiss_topmost_mostro_overlay,
         );
@@ -393,7 +452,7 @@ fn MostroShellRuntimeInner() -> Element {
         use_effect(use_reactive(&ledger_version, move |version| {
             spawn(async move {
                 let state = crate::stores::user_prefs::MOSTRO_PREFS_LOAD_STATE
-                    .read()
+                    .peek()
                     .clone();
                 if !crate::stores::user_prefs::sidecar::version_watcher_allowed(
                     version,
@@ -414,7 +473,7 @@ fn MostroShellRuntimeInner() -> Element {
             *nostrblue_mostro_ui::stores::mostro::keys::MOSTRO_KEYS_VERSION.read();
         use_effect(use_reactive(&keys_version, move |version| {
             spawn(async move {
-                let state = crate::stores::user_prefs::USER_PREFS_STATE.read().clone();
+                let state = crate::stores::user_prefs::USER_PREFS_STATE.peek().clone();
                 if !crate::stores::user_prefs::sidecar::version_watcher_allowed(
                     version,
                     crate::stores::auth_store::is_authenticated(),
@@ -501,6 +560,7 @@ fn MostroShellRuntimeInner() -> Element {
                     }
                 }
                 RestoreStage::Failed => {
+                    let session_gen = crate::stores::auth_store::session_generation();
                     failed_attempts = failed_attempts.saturating_add(1);
                     let backoff_secs = std::cmp::min(
                         15u64.saturating_mul(2u64.saturating_pow(
@@ -514,6 +574,10 @@ fn MostroShellRuntimeInner() -> Element {
                     );
                     crate::platform::timer::sleep(std::time::Duration::from_secs(backoff_secs))
                         .await;
+                    if !crate::stores::auth_store::session_current(session_gen) {
+                        failed_attempts = 0;
+                        continue;
+                    }
                     {
                         let mut s = nostrblue_mostro_ui::stores::mostro::restore::RESTORE_STATE
                             .write();
@@ -615,62 +679,62 @@ pub async fn ensure_mostro_loaded() -> bool {
 
 #[component]
 pub fn MostroHome() -> Element {
-    lifecycle::activate_mostro();
+    use_hook(lifecycle::activate_mostro);
     rsx! { LazyVerticalBoundary { loader: MOSTRO_LOADER, args: MostroChunkArgs::Home, label: "Mostro P2P".to_string() } }
 }
 #[component]
 pub fn MostroOrderDetail(naddr: String) -> Element {
-    lifecycle::activate_mostro();
+    use_hook(lifecycle::activate_mostro);
     rsx! { LazyVerticalBoundary { loader: MOSTRO_LOADER, args: MostroChunkArgs::OrderDetail { naddr }, label: "P2P Order".to_string() } }
 }
 #[component]
 pub fn MostroTradeDetail(order_id: String) -> Element {
-    lifecycle::activate_mostro();
+    use_hook(lifecycle::activate_mostro);
     rsx! { LazyVerticalBoundary { loader: MOSTRO_LOADER, args: MostroChunkArgs::TradeDetail { order_id }, label: "P2P Trade".to_string() } }
 }
 #[component]
 pub fn MostroCreateOrder(#[props(default)] relist: Option<String>) -> Element {
-    lifecycle::activate_mostro();
+    use_hook(lifecycle::activate_mostro);
     rsx! { LazyVerticalBoundary { loader: MOSTRO_LOADER, args: MostroChunkArgs::CreateOrder { relist }, label: "Create P2P Order".to_string() } }
 }
 #[component]
 pub fn MostroMyTrades() -> Element {
-    lifecycle::activate_mostro();
+    use_hook(lifecycle::activate_mostro);
     rsx! { LazyVerticalBoundary { loader: MOSTRO_LOADER, args: MostroChunkArgs::MyTrades, label: "My P2P Trades".to_string() } }
 }
 #[component]
 pub fn MostroNodeInfo() -> Element {
-    lifecycle::activate_mostro();
+    use_hook(lifecycle::activate_mostro);
     rsx! { LazyVerticalBoundary { loader: MOSTRO_LOADER, args: MostroChunkArgs::NodeInfo, label: "Mostro Node".to_string() } }
 }
 #[component]
 pub fn MostroNotifications() -> Element {
-    lifecycle::activate_mostro();
+    use_hook(lifecycle::activate_mostro);
     rsx! { LazyVerticalBoundary { loader: MOSTRO_LOADER, args: MostroChunkArgs::Notifications, label: "P2P Notifications".to_string() } }
 }
 #[component]
 pub fn MostroAdminDisputes() -> Element {
-    lifecycle::activate_mostro();
+    use_hook(lifecycle::activate_mostro);
     rsx! { LazyVerticalBoundary { loader: MOSTRO_LOADER, args: MostroChunkArgs::AdminDisputes, label: "Mostro Disputes".to_string() } }
 }
 #[component]
 pub fn MostroAdminSolvers() -> Element {
-    lifecycle::activate_mostro();
+    use_hook(lifecycle::activate_mostro);
     rsx! { LazyVerticalBoundary { loader: MOSTRO_LOADER, args: MostroChunkArgs::AdminSolvers, label: "Mostro Solvers".to_string() } }
 }
 #[component]
 pub fn MostroAdminDisputeDetail(dispute_id: String) -> Element {
-    lifecycle::activate_mostro();
+    use_hook(lifecycle::activate_mostro);
     rsx! { LazyVerticalBoundary { loader: MOSTRO_LOADER, args: MostroChunkArgs::AdminDisputeDetail { dispute_id }, label: "Dispute Detail".to_string() } }
 }
 #[component]
 pub fn SettingsMostro() -> Element {
-    lifecycle::activate_mostro();
+    use_hook(lifecycle::activate_mostro);
     rsx! { LazyVerticalBoundary { loader: MOSTRO_LOADER, args: MostroChunkArgs::SettingsMostro, label: "Mostro Settings".to_string() } }
 }
 #[component]
 pub fn P2POrderViewerLazy(naddr: String) -> Element {
-    lifecycle::activate_mostro();
+    use_hook(lifecycle::activate_mostro);
     rsx! { LazyVerticalBoundary { loader: MOSTRO_LOADER, args: MostroChunkArgs::P2POrderViewer { naddr }, label: "P2P Order".to_string() } }
 }
 #[component]

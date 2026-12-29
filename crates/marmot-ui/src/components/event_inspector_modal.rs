@@ -1,0 +1,170 @@
+//! Auxiliary modals for Marmot messages:
+//! - "View event data" JSON Inspector (`Modal` with Copy JSON + redacted tombstones)
+//! - Edit History viewer (`kind 1009`)
+//! - Reaction Details sheet/modal (`kind 7`)
+
+use dioxus::prelude::*;
+use nostrblue_core::stores::profiles;
+use nostrblue_icons::{CheckIcon, CopyIcon};
+use nostrblue_platform::clipboard::copy_to_clipboard;
+use nostrblue_protocol::format::truncate_pubkey;
+use nostrblue_protocol::marmot_types::DecryptedMarmotMessage;
+use nostrblue_shared_ui::components::{Modal, ModalSize, UserAvatar};
+
+use super::message_index::{EditEntry, ReactionEntry, format_event_inspector_json};
+
+#[component]
+pub fn EventInspectorModal(
+    open: Signal<bool>,
+    message: Option<DecryptedMarmotMessage>,
+    is_deleted: bool,
+    on_close: EventHandler<()>,
+) -> Element {
+    let mut copied = use_signal(|| false);
+    let json = message
+        .as_ref()
+        .map(|m| format_event_inspector_json(m, is_deleted))
+        .unwrap_or_default();
+    let json_copy = json.clone();
+
+    rsx! {
+        Modal {
+            open,
+            on_close: Some(on_close),
+            title: Some("Event Data Inspector".to_string()),
+            size: Some(ModalSize::Lg),
+            div { class: "p-4 space-y-3",
+                div { class: "flex items-center justify-between gap-2",
+                    span { class: "text-xs text-muted-foreground",
+                        if let Some(ref m) = message {
+                            "Kind {m.kind} · Epoch {m.epoch}"
+                        } else {
+                            "Decrypted inner MLS rumor"
+                        }
+                    }
+                    button {
+                        r#type: "button",
+                        class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-border bg-background hover:bg-accent text-xs font-medium text-foreground transition cursor-pointer",
+                        onclick: move |_| {
+                            let payload = json_copy.clone();
+                            spawn(async move {
+                                if copy_to_clipboard(&payload).await.is_ok() {
+                                    copied.set(true);
+                                    nostrblue_platform::timer::sleep_ms(1600).await;
+                                    copied.set(false);
+                                }
+                            });
+                        },
+                        if *copied.read() {
+                            CheckIcon { class: "w-3.5 h-3.5 text-emerald-500".to_string() }
+                            span { "Copied" }
+                        } else {
+                            CopyIcon { class: "w-3.5 h-3.5".to_string() }
+                            span { "Copy JSON" }
+                        }
+                    }
+                }
+                pre { class: "max-h-[60vh] overflow-auto rounded-xl bg-muted/60 border border-border p-3 text-[11px] font-mono text-foreground whitespace-pre-wrap break-all scrollbar-minimal",
+                    "{json}"
+                }
+            }
+        }
+    }
+}
+
+#[component]
+pub fn EditHistoryModal(
+    open: Signal<bool>,
+    original_content: String,
+    original_ts: u64,
+    edits: Vec<EditEntry>,
+    on_close: EventHandler<()>,
+) -> Element {
+    rsx! {
+        Modal {
+            open,
+            on_close: Some(on_close),
+            title: Some("Edit History".to_string()),
+            size: Some(ModalSize::Md),
+            div { class: "p-4 space-y-3 max-h-[65vh] overflow-y-auto scrollbar-minimal",
+                div { class: "rounded-xl border border-border bg-muted/40 p-3 space-y-1",
+                    div { class: "flex items-center justify-between text-[11px] text-muted-foreground",
+                        span { class: "font-semibold", "Original" }
+                        span { "{original_ts}" }
+                    }
+                    p { class: "text-sm text-foreground whitespace-pre-wrap break-words",
+                        "{original_content}"
+                    }
+                }
+                for (i, edit) in edits.iter().enumerate() {
+                    div {
+                        key: "edit-{edit.event_id}",
+                        class: "rounded-xl border border-border bg-card p-3 space-y-1",
+                        div { class: "flex items-center justify-between text-[11px] text-muted-foreground",
+                            span { class: "font-semibold", "Revision {i + 1}" }
+                            span { "{edit.created_at}" }
+                        }
+                        p { class: "text-sm text-foreground whitespace-pre-wrap break-words",
+                            "{edit.content}"
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+pub fn ReactionDetailsModal(
+    open: Signal<bool>,
+    reactions: Vec<ReactionEntry>,
+    on_close: EventHandler<()>,
+) -> Element {
+    rsx! {
+        Modal {
+            open,
+            on_close: Some(on_close),
+            title: Some("Reactions".to_string()),
+            size: Some(ModalSize::Sm),
+            div { class: "p-4 space-y-2 max-h-[60vh] overflow-y-auto scrollbar-minimal",
+                if reactions.is_empty() {
+                    p { class: "text-xs text-muted-foreground text-center py-4",
+                        "No reactions yet."
+                    }
+                } else {
+                    for rxn in reactions {
+                        {
+                            let profile = profiles::get_cached_profile_tracked(&rxn.sender_pubkey_hex);
+                            let name = profile
+                                .as_ref()
+                                .map(|p| p.get_display_name())
+                                .unwrap_or_else(|| truncate_pubkey(&rxn.sender_pubkey_hex));
+                            let pic = profile.as_ref().and_then(|p| p.picture.clone());
+                            let display_emoji = if rxn.emoji == "+" {
+                                "👍".to_string()
+                            } else {
+                                rxn.emoji.clone()
+                            };
+                            rsx! {
+                                div {
+                                    key: "rxn-detail-{rxn.event_id}",
+                                    class: "flex items-center justify-between gap-3 py-1.5 px-2 rounded-xl hover:bg-accent/50",
+                                    div { class: "flex items-center gap-2.5 min-w-0",
+                                        UserAvatar {
+                                            picture: pic,
+                                            name: name.clone(),
+                                            class: "w-7 h-7 rounded-full shrink-0".to_string(),
+                                            author_pubkey: Some(rxn.sender_pubkey_hex.clone()),
+                                        }
+                                        span { class: "text-sm font-medium text-foreground truncate", "{name}" }
+                                    }
+                                    span { class: "text-base shrink-0", "{display_emoji}" }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

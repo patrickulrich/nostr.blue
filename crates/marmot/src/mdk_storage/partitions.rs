@@ -1,0 +1,605 @@
+//! Serializable partition structures for [`super::MarmotEngineStorage`].
+//!
+//! State is split into one `AccountPartition` plus one `GroupPartition` per MLS
+//! group ID so incremental updates serialize and persist only the partitions
+//! actually mutated by an engine call (`b"MDP1" || rmp_serde::to_vec_named`).
+
+use cgka_traits::app_event::PendingAppMessageAuthority;
+use cgka_traits::capabilities::{Capability, CapabilityRequirement, RequirementLevel};
+use cgka_traits::convergence_pass::DurableConvergencePass;
+use cgka_traits::engine::GroupEvent;
+use cgka_traits::group::{DisbandTombstone, Group, GroupReInitLineageEdge, InvitationAdmission};
+use cgka_traits::maintenance::{
+    DurableGroupEvolution, DurableTransportFanout, GroupMaintenanceState, KeyPackageLifecycleState,
+    MaintenanceObligation, PeriodicMaintenancePolicy,
+};
+use cgka_traits::message::MessageRecord;
+use cgka_traits::peeler::LocalWelcomeWrapKey;
+use cgka_traits::ratchet_tree_reference::{
+    OutboundRatchetTreeBlob, OutboundRatchetTreeBlobMetadata, OutboundRatchetTreeBlobState,
+    RatchetTreeInviteCustodyRecord, RatchetTreeLocator,
+};
+use cgka_traits::storage::{
+    AccountDeviceHistoryKey, AccountDeviceSignerBinding, ChangeNotDelivered, CommittedMembers,
+    CommittedRoster, DeferredPeelGeneration, DeviceGroupWelcomeExpectation, DisbandCandidate,
+    DisbandRequest, GroupStateCheckpointRef, IssuedPrivateKeyPackage, LeaveRequest,
+    OwnCommitIntent, QueuedOutboundIntent, RosterRevision, RosterTagKey, SiblingAdd, StorageError,
+    StorageResult, TransportGroupRoute,
+};
+use cgka_traits::transport::Timestamp;
+use cgka_traits::transport_adapter::OutboundFanout;
+use cgka_traits::types::{EpochId, GroupId, MemberId, MessageId};
+use cgka_traits::welcome::PendingWelcome;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::sync::{Mutex, OnceLock};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+
+pub const PARTITION_MAGIC: &[u8; 4] = b"MDP1";
+pub const PARTITION_FORMAT_VERSION: u16 = 1;
+pub const INGRESS_DEDUP_MARKER_CAPACITY: usize = 4_096;
+
+pub fn encode_partition<T: Serialize>(value: &T) -> StorageResult<Vec<u8>> {
+    let payload = rmp_serde::to_vec_named(value)
+        .map_err(|e| StorageError::Serialization(format!("partition encode failed: {e}")))?;
+    let mut out = Vec::with_capacity(PARTITION_MAGIC.len() + payload.len());
+    out.extend_from_slice(PARTITION_MAGIC);
+    out.extend_from_slice(&payload);
+    Ok(out)
+}
+
+pub fn decode_partition<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> StorageResult<T> {
+    let Some(body) = bytes.strip_prefix(PARTITION_MAGIC) else {
+        return Err(StorageError::Serialization(
+            "invalid Marmot partition magic header".into(),
+        ));
+    };
+    rmp_serde::from_slice(body)
+        .map_err(|e| StorageError::Serialization(format!("partition decode failed: {e}")))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredCapabilityRequirement {
+    pub requires: Capability,
+    pub level: RequirementLevel,
+    pub description: String,
+}
+
+impl From<&CapabilityRequirement> for StoredCapabilityRequirement {
+    fn from(value: &CapabilityRequirement) -> Self {
+        Self {
+            requires: value.requires,
+            level: value.level.clone(),
+            description: value.description.to_string(),
+        }
+    }
+}
+
+impl From<StoredCapabilityRequirement> for CapabilityRequirement {
+    fn from(value: StoredCapabilityRequirement) -> Self {
+        Self {
+            requires: value.requires,
+            level: value.level,
+            description: intern_capability_description(value.description),
+        }
+    }
+}
+
+fn intern_capability_description(description: String) -> &'static str {
+    static INTERNER: OnceLock<Mutex<HashMap<String, &'static str>>> = OnceLock::new();
+    let interner = INTERNER.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = interner
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(&interned) = guard.get(description.as_str()) {
+        return interned;
+    }
+    let interned: &'static str = Box::leak(description.clone().into_boxed_str());
+    guard.insert(description, interned);
+    interned
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredInvitationAdmission {
+    pub generation: [u8; 32],
+    pub created_locally: bool,
+    pub via_welcome: Option<MessageId>,
+}
+
+impl From<&InvitationAdmission> for StoredInvitationAdmission {
+    fn from(v: &InvitationAdmission) -> Self {
+        Self {
+            generation: v.generation,
+            created_locally: v.created_locally,
+            via_welcome: v.via_welcome.clone(),
+        }
+    }
+}
+
+impl From<StoredInvitationAdmission> for InvitationAdmission {
+    fn from(v: StoredInvitationAdmission) -> Self {
+        Self {
+            generation: v.generation,
+            created_locally: v.created_locally,
+            via_welcome: v.via_welcome,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredCommittedRoster {
+    pub revision: u64,
+    pub members: Vec<MemberId>,
+}
+
+impl StoredCommittedRoster {
+    pub fn to_committed_roster(&self) -> CommittedRoster {
+        CommittedRoster {
+            revision: RosterRevision(self.revision),
+            members: CommittedMembers::from_ids(self.members.iter().cloned()),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+pub struct StoredWelcomeWrapKey {
+    pub key_package_ref: Vec<u8>,
+    pub kem_id: u16,
+    pub wrap_pk: Vec<u8>,
+    pub wrap_sk: Vec<u8>,
+    pub created_at: u64,
+    #[serde(default)]
+    pub not_after: Option<u64>,
+    pub delivery_kind: u8,
+}
+
+impl From<&LocalWelcomeWrapKey> for StoredWelcomeWrapKey {
+    fn from(k: &LocalWelcomeWrapKey) -> Self {
+        Self {
+            key_package_ref: k.key_package_ref.clone(),
+            kem_id: k.kem_id,
+            wrap_pk: k.wrap_pk.clone(),
+            wrap_sk: k.wrap_sk.as_slice().to_vec(),
+            created_at: k.created_at.0,
+            not_after: k.not_after.map(|t| t.0),
+            delivery_kind: k.delivery_kind,
+        }
+    }
+}
+
+impl StoredWelcomeWrapKey {
+    pub fn to_local(&self) -> LocalWelcomeWrapKey {
+        LocalWelcomeWrapKey {
+            key_package_ref: self.key_package_ref.clone(),
+            kem_id: self.kem_id,
+            wrap_pk: self.wrap_pk.clone(),
+            wrap_sk: Zeroizing::new(self.wrap_sk.clone()),
+            created_at: Timestamp(self.created_at),
+            not_after: self.not_after.map(Timestamp),
+            delivery_kind: self.delivery_kind,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+pub struct StoredHistoryKey {
+    pub marmot_identity: Vec<u8>,
+    pub ciphersuite: u16,
+    pub public_key: Vec<u8>,
+    pub private_key: Vec<u8>,
+}
+
+impl From<&AccountDeviceHistoryKey> for StoredHistoryKey {
+    fn from(k: &AccountDeviceHistoryKey) -> Self {
+        Self {
+            marmot_identity: k.marmot_identity.as_slice().to_vec(),
+            ciphersuite: k.ciphersuite,
+            public_key: k.public_key.clone(),
+            private_key: k.private_key.as_slice().to_vec(),
+        }
+    }
+}
+
+impl StoredHistoryKey {
+    pub fn to_history_key(&self) -> AccountDeviceHistoryKey {
+        AccountDeviceHistoryKey {
+            marmot_identity: MemberId::new(self.marmot_identity.clone()),
+            ciphersuite: self.ciphersuite,
+            public_key: self.public_key.clone(),
+            private_key: Zeroizing::new(self.private_key.clone()),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredRatchetTreeBlob {
+    pub blob_sha256: [u8; 32],
+    pub blob_size: u32,
+    pub group_id: GroupId,
+    pub source_epoch: EpochId,
+    pub target_epoch: EpochId,
+    pub origin_commit_id: Option<MessageId>,
+    pub ciphertext: Vec<u8>,
+    pub upload_secret_key: [u8; 32],
+    pub locators: Vec<RatchetTreeLocator>,
+    pub attempted_locators: Vec<RatchetTreeLocator>,
+    pub state: OutboundRatchetTreeBlobState,
+    pub created_at: u64,
+    pub uploaded_at: Option<u64>,
+    pub available_until: Option<u64>,
+    pub last_verified_at: Option<u64>,
+    pub repair_attempts: u32,
+    pub delete_attempts: u32,
+    pub next_retry_at: Option<u64>,
+    pub condemn_reason: Option<String>,
+}
+
+impl Drop for StoredRatchetTreeBlob {
+    fn drop(&mut self) {
+        self.upload_secret_key.zeroize();
+    }
+}
+
+impl From<&OutboundRatchetTreeBlob> for StoredRatchetTreeBlob {
+    fn from(b: &OutboundRatchetTreeBlob) -> Self {
+        Self {
+            blob_sha256: b.blob_sha256,
+            blob_size: b.blob_size,
+            group_id: b.group_id.clone(),
+            source_epoch: b.source_epoch,
+            target_epoch: b.target_epoch,
+            origin_commit_id: b.origin_commit_id.clone(),
+            ciphertext: b.ciphertext.clone(),
+            upload_secret_key: b.upload_secret_key,
+            locators: b.locators.clone(),
+            attempted_locators: b.attempted_locators.clone(),
+            state: b.state,
+            created_at: b.created_at,
+            uploaded_at: b.uploaded_at,
+            available_until: b.available_until,
+            last_verified_at: b.last_verified_at,
+            repair_attempts: b.repair_attempts,
+            delete_attempts: b.delete_attempts,
+            next_retry_at: b.next_retry_at,
+            condemn_reason: b.condemn_reason.clone(),
+        }
+    }
+}
+
+impl StoredRatchetTreeBlob {
+    pub fn to_outbound(&self) -> OutboundRatchetTreeBlob {
+        OutboundRatchetTreeBlob {
+            blob_sha256: self.blob_sha256,
+            blob_size: self.blob_size,
+            group_id: self.group_id.clone(),
+            source_epoch: self.source_epoch,
+            target_epoch: self.target_epoch,
+            origin_commit_id: self.origin_commit_id.clone(),
+            ciphertext: self.ciphertext.clone(),
+            upload_secret_key: self.upload_secret_key,
+            locators: self.locators.clone(),
+            attempted_locators: self.attempted_locators.clone(),
+            state: self.state,
+            created_at: self.created_at,
+            uploaded_at: self.uploaded_at,
+            available_until: self.available_until,
+            last_verified_at: self.last_verified_at,
+            repair_attempts: self.repair_attempts,
+            delete_attempts: self.delete_attempts,
+            next_retry_at: self.next_retry_at,
+            condemn_reason: self.condemn_reason.clone(),
+        }
+    }
+
+    pub fn to_metadata(&self) -> OutboundRatchetTreeBlobMetadata {
+        OutboundRatchetTreeBlobMetadata {
+            blob_sha256: self.blob_sha256,
+            blob_size: self.blob_size,
+            group_id: self.group_id.clone(),
+            source_epoch: self.source_epoch,
+            target_epoch: self.target_epoch,
+            origin_commit_id: self.origin_commit_id.clone(),
+            locators: self.locators.clone(),
+            attempted_locators: self.attempted_locators.clone(),
+            state: self.state,
+            created_at: self.created_at,
+            uploaded_at: self.uploaded_at,
+            available_until: self.available_until,
+            last_verified_at: self.last_verified_at,
+            repair_attempts: self.repair_attempts,
+            delete_attempts: self.delete_attempts,
+            next_retry_at: self.next_retry_at,
+            condemn_reason: self.condemn_reason.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredRosterTagKey {
+    pub slot: [u8; 32],
+    pub tag_signature_key: Vec<u8>,
+    pub held_as_removed: bool,
+    pub last_seen_at: u64,
+    pub seen_seq: u64,
+}
+
+impl StoredRosterTagKey {
+    pub fn to_roster_tag_key(&self) -> RosterTagKey {
+        RosterTagKey {
+            slot: self.slot,
+            tag_signature_key: self.tag_signature_key.clone(),
+            held_as_removed: self.held_as_removed,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredSiblingAdd {
+    pub group_id: GroupId,
+    pub slot: [u8; 32],
+    pub added_at: u64,
+}
+
+impl From<&SiblingAdd> for StoredSiblingAdd {
+    fn from(v: &SiblingAdd) -> Self {
+        Self {
+            group_id: v.group_id.clone(),
+            slot: v.slot,
+            added_at: v.added_at,
+        }
+    }
+}
+
+impl StoredSiblingAdd {
+    pub fn to_sibling_add(&self) -> SiblingAdd {
+        SiblingAdd {
+            group_id: self.group_id.clone(),
+            slot: self.slot,
+            added_at: self.added_at,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForgottenGroupRecord {
+    pub forgotten_at: u64,
+    pub awaiting_welcome: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredTransportRoute {
+    pub group_id: GroupId,
+    pub source_epoch: EpochId,
+}
+
+impl StoredTransportRoute {
+    pub fn to_route(&self, transport_group_id: Vec<u8>) -> TransportGroupRoute {
+        TransportGroupRoute {
+            transport_group_id,
+            group_id: self.group_id.clone(),
+            source_epoch: self.source_epoch,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredPendingAppEvent {
+    pub message_id: MessageId,
+    pub message_insert_order: u64,
+    pub event: GroupEvent,
+}
+
+/// Snapshot of a group's state (either full or state-scoped).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredGroupSnapshot {
+    pub group: Group,
+    pub convergence_policy: Option<Vec<u8>>,
+    pub validated_tree_marker: Option<Vec<u8>>,
+    pub openmls_group_values: BTreeMap<Vec<u8>, Vec<u8>>,
+    /// Present only for full snapshots (`create_group_snapshot`); `None` for
+    /// state-scoped snapshots (`create_group_state_snapshot`).
+    pub messages: Option<Vec<MessageRecord>>,
+    pub queued_outbound_intents: Option<Vec<QueuedOutboundIntent>>,
+    pub pending_application_events: Option<Vec<StoredPendingAppEvent>>,
+    pub fingerprint: [u8; 32],
+}
+
+/// Branch-addressed canonical group-state checkpoint.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredGroupCheckpoint {
+    pub meta: GroupStateCheckpointRef,
+    pub group: Group,
+    pub validated_tree_marker: Option<Vec<u8>>,
+    pub openmls_group_values: BTreeMap<Vec<u8>, Vec<u8>>,
+}
+
+/// Account-wide partition serialized atomically when account-scoped records change.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct AccountPartition {
+    pub format_version: u16,
+    /// Deterministic 32-byte FIPS 204 seed for this account's local ML-DSA-44 `0x8011` keypair.
+    #[serde(default)]
+    pub ml_dsa_seed: Option<[u8; 32]>,
+    /// Stable 32-byte primary KeyPackage `d`-slot ID for this device.
+    #[serde(default)]
+    pub primary_kp_slot: Option<[u8; 32]>,
+    /// Account-scoped OpenMLS entries (`KeyPackage`, `Psk`, `EncryptionKeyPair`, `SignatureKeyPair`).
+    #[serde(default)]
+    pub openmls_account_values: BTreeMap<Vec<u8>, Vec<u8>>,
+    /// Local `0x8014` PQ welcome wrap keys keyed by raw `KeyPackageRef` bytes.
+    #[serde(default)]
+    pub welcome_wrap_keys: BTreeMap<Vec<u8>, StoredWelcomeWrapKey>,
+    #[serde(default)]
+    pub account_device_signers: BTreeMap<Vec<u8>, AccountDeviceSignerBinding>,
+    #[serde(default)]
+    pub account_device_history_keys: BTreeMap<(Vec<u8>, u16), StoredHistoryKey>,
+    #[serde(default)]
+    pub device_group_welcome_expectations: BTreeMap<Vec<u8>, DeviceGroupWelcomeExpectation>,
+    #[serde(default)]
+    pub welcomes: BTreeMap<Vec<u8>, PendingWelcome>,
+    #[serde(default)]
+    pub handled_welcome_ids: Vec<String>,
+    #[serde(default)]
+    pub features: BTreeMap<String, StoredCapabilityRequirement>,
+    #[serde(default)]
+    pub disband_tombstones: BTreeMap<Vec<u8>, DisbandTombstone>,
+    #[serde(default)]
+    pub reinit_lineage: Vec<GroupReInitLineageEdge>,
+    #[serde(default)]
+    pub forgotten_groups: BTreeMap<Vec<u8>, ForgottenGroupRecord>,
+    #[serde(default)]
+    pub transport_routes: BTreeMap<Vec<u8>, StoredTransportRoute>,
+    #[serde(default)]
+    pub outbound_fanouts: Vec<OutboundFanout>,
+    #[serde(default)]
+    pub ingress_dedup_markers: VecDeque<Vec<u8>>,
+    #[serde(default)]
+    pub key_package_lifecycles: BTreeMap<u16, KeyPackageLifecycleState>,
+    #[serde(default)]
+    pub maintenance_obligations: Vec<MaintenanceObligation>,
+    #[serde(default)]
+    pub group_evolutions: Vec<DurableGroupEvolution>,
+    #[serde(default)]
+    pub transport_fanouts: Vec<DurableTransportFanout>,
+    #[serde(default)]
+    pub periodic_maintenance_policy: PeriodicMaintenancePolicy,
+    #[serde(default)]
+    pub issued_private_key_packages: Vec<IssuedPrivateKeyPackage>,
+    #[serde(default)]
+    pub sibling_adds: Vec<StoredSiblingAdd>,
+    #[serde(default)]
+    pub outbound_ratchet_tree_blobs: BTreeMap<[u8; 32], StoredRatchetTreeBlob>,
+    #[serde(default)]
+    pub ratchet_tree_invite_custody: BTreeMap<String, RatchetTreeInviteCustodyRecord>,
+    #[serde(default)]
+    pub pending_ref_high_water: u64,
+    #[serde(default)]
+    pub committed_roster_revision_counter: u64,
+}
+
+impl Default for AccountPartition {
+    fn default() -> Self {
+        Self {
+            format_version: PARTITION_FORMAT_VERSION,
+            ml_dsa_seed: None,
+            primary_kp_slot: None,
+            openmls_account_values: BTreeMap::new(),
+            welcome_wrap_keys: BTreeMap::new(),
+            account_device_signers: BTreeMap::new(),
+            account_device_history_keys: BTreeMap::new(),
+            device_group_welcome_expectations: BTreeMap::new(),
+            welcomes: BTreeMap::new(),
+            handled_welcome_ids: Vec::new(),
+            features: BTreeMap::new(),
+            disband_tombstones: BTreeMap::new(),
+            reinit_lineage: Vec::new(),
+            forgotten_groups: BTreeMap::new(),
+            transport_routes: BTreeMap::new(),
+            outbound_fanouts: Vec::new(),
+            ingress_dedup_markers: VecDeque::new(),
+            key_package_lifecycles: BTreeMap::new(),
+            maintenance_obligations: Vec::new(),
+            group_evolutions: Vec::new(),
+            transport_fanouts: Vec::new(),
+            periodic_maintenance_policy: PeriodicMaintenancePolicy::default(),
+            issued_private_key_packages: Vec::new(),
+            sibling_adds: Vec::new(),
+            outbound_ratchet_tree_blobs: BTreeMap::new(),
+            ratchet_tree_invite_custody: BTreeMap::new(),
+            pending_ref_high_water: 0,
+            committed_roster_revision_counter: 0,
+        }
+    }
+}
+
+/// Per-group partition serialized independently so mutating one group never rewrites others.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct GroupPartition {
+    pub format_version: u16,
+    #[serde(default)]
+    pub group: Option<Group>,
+    #[serde(default)]
+    pub invitation_admission: Option<StoredInvitationAdmission>,
+    #[serde(default)]
+    pub committed_roster: Option<StoredCommittedRoster>,
+    /// Group-scoped OpenMLS entries (`Tree`, `GroupContext`, `GroupState`, `EpochSecrets`, etc.).
+    #[serde(default)]
+    pub openmls_group_values: BTreeMap<Vec<u8>, Vec<u8>>,
+    /// Retained protocol/convergence messages in strict insertion (arrival) order.
+    #[serde(default)]
+    pub messages: Vec<MessageRecord>,
+    #[serde(default)]
+    pub next_message_insert_order: u64,
+    /// `message_id_bytes -> insert_order` for O(1) pending-event ordering.
+    #[serde(default)]
+    pub message_insert_orders: BTreeMap<Vec<u8>, u64>,
+    #[serde(default)]
+    pub pending_application_events: Vec<StoredPendingAppEvent>,
+    #[serde(default)]
+    pub pending_application_authority: BTreeMap<Vec<u8>, PendingAppMessageAuthority>,
+    #[serde(default)]
+    pub processed_transport_ids: BTreeSet<Vec<u8>>,
+    #[serde(default)]
+    pub snapshots: BTreeMap<String, StoredGroupSnapshot>,
+    #[serde(default)]
+    pub checkpoints: BTreeMap<String, StoredGroupCheckpoint>,
+    #[serde(default)]
+    pub queued_outbound_intents: Vec<QueuedOutboundIntent>,
+    #[serde(default)]
+    pub own_commit_intents: Vec<OwnCommitIntent>,
+    #[serde(default)]
+    pub changes_not_delivered: Vec<ChangeNotDelivered>,
+    #[serde(default)]
+    pub leave_request: Option<LeaveRequest>,
+    #[serde(default)]
+    pub disband_request: Option<DisbandRequest>,
+    #[serde(default)]
+    pub disband_candidates: Vec<DisbandCandidate>,
+    #[serde(default)]
+    pub convergence_policy: Option<Vec<u8>>,
+    #[serde(default)]
+    pub validated_tree_marker: Option<Vec<u8>>,
+    #[serde(default)]
+    pub convergence_pass: Option<DurableConvergencePass>,
+    #[serde(default)]
+    pub deferred_peel_generation: Option<DeferredPeelGeneration>,
+    #[serde(default)]
+    pub group_maintenance: Option<GroupMaintenanceState>,
+    #[serde(default)]
+    pub roster_tag_keys: Vec<StoredRosterTagKey>,
+    #[serde(default)]
+    pub roster_tag_key_seq: u64,
+}
+
+impl Default for GroupPartition {
+    fn default() -> Self {
+        Self {
+            format_version: PARTITION_FORMAT_VERSION,
+            group: None,
+            invitation_admission: None,
+            committed_roster: None,
+            openmls_group_values: BTreeMap::new(),
+            messages: Vec::new(),
+            next_message_insert_order: 1,
+            message_insert_orders: BTreeMap::new(),
+            pending_application_events: Vec::new(),
+            pending_application_authority: BTreeMap::new(),
+            processed_transport_ids: BTreeSet::new(),
+            snapshots: BTreeMap::new(),
+            checkpoints: BTreeMap::new(),
+            queued_outbound_intents: Vec::new(),
+            own_commit_intents: Vec::new(),
+            changes_not_delivered: Vec::new(),
+            leave_request: None,
+            disband_request: None,
+            disband_candidates: Vec::new(),
+            convergence_policy: None,
+            validated_tree_marker: None,
+            convergence_pass: None,
+            deferred_peel_generation: None,
+            group_maintenance: None,
+            roster_tag_keys: Vec::new(),
+            roster_tag_key_seq: 0,
+        }
+    }
+}

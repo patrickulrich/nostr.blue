@@ -1,14 +1,14 @@
-//! Lazy-loaded Web Worker WASM sidecar for `nostr.blue` Marmot / OpenMLS
+//! Lazy-loaded Web Worker WASM sidecar for `nostr.blue` Marmot / MDK
 //! encrypted group messaging.
 //!
-//! Runs `nostrblue_marmot::marmot::MarmotEngine` (`openmls`,
-//! `openmls_rust_crypto`, `hpke-rs-rust-crypto`, `k256`) strictly inside
-//! `/marmot-worker.js` so initial page load pays 0 KB for OpenMLS/HPKE/k256
-//! and MLS crypto stays off the main UI thread.
+//! Runs `nostrblue_marmot::mdk_facade::MdkAccountSession` (`cgka-engine`,
+//! `openmls`, ML-KEM-768, ML-DSA-44, `transport-nostr-peeler`, `marmot-pairing`)
+//! strictly inside `/marmot-worker.js` so initial page load pays 0 KB for MLS/PQ
+//! crypto and all MLS state transitions stay off the main UI thread.
 
 use std::cell::RefCell;
 
-use nostrblue_marmot::marmot::MarmotEngine;
+use nostrblue_marmot::mdk_facade::MdkAccountSession;
 use nostrblue_marmot::worker_dispatch::dispatch_worker_request;
 use nostrblue_protocol::marmot_types::MarmotWorkerRequest;
 use wasm_bindgen::prelude::*;
@@ -17,7 +17,7 @@ use wasm_bindgen::prelude::*;
 mod worker_time {
     use core::time::Duration;
     use js_sys::Reflect;
-    use universal_time::{define_time_provider, Instant, MonotonicClock, SystemTime, WallClock};
+    use universal_time::{Instant, MonotonicClock, SystemTime, WallClock, define_time_provider};
     use wasm_bindgen::{JsCast, JsValue};
 
     struct WorkerTimeProvider;
@@ -53,7 +53,7 @@ mod worker_time {
 }
 
 thread_local! {
-    static ENGINE: RefCell<Option<MarmotEngine>> = const { RefCell::new(None) };
+    static SESSION: RefCell<Option<MdkAccountSession>> = const { RefCell::new(None) };
 }
 
 /// Initialize panic hook once on worker load.
@@ -63,13 +63,13 @@ pub fn marmot_wasm_init() {
 }
 
 /// Execute a single JSON-encoded [`MarmotWorkerRequest`] against the worker's
-/// in-memory [`MarmotEngine`] and return a JSON-encoded `MarmotWorkerResponse`.
+/// in-memory [`MdkAccountSession`] and return a JSON-encoded `MarmotWorkerResponse`.
 #[wasm_bindgen]
 pub fn marmot_wasm_call(request_json: String) -> Result<String, JsValue> {
     let req: MarmotWorkerRequest = serde_json::from_str(&request_json)
         .map_err(|e| JsValue::from_str(&format!("Invalid Marmot worker request: {e}")))?;
 
-    let resp = ENGINE
+    let resp = SESSION
         .with(|cell| {
             let mut slot = cell.borrow_mut();
             dispatch_worker_request(&mut slot, req)

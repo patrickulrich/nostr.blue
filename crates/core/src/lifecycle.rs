@@ -1369,6 +1369,128 @@ pub fn mostro_host_port() -> Option<Arc<dyn MostroHostPort>> {
         .clone()
 }
 
+/// Shared Mostro local-storage key registry (`H1`).
+///
+/// Lives in `nostrblue-core` (zero `nostrblue-mostro-ui` static edges) so both
+/// `mostro_split::reset_mostro_storage_lightweight` (when the lazy Mostro chunk
+/// never mounted) and `nostrblue_mostro_ui::stores::mostro::reset_mostro_state`
+/// sweep the exact same set of scoped and legacy storage keys without drift.
+#[cfg(feature = "mostro")]
+pub mod mostro_storage_keys {
+    use nostrblue_platform::{secure_storage, storage};
+
+    pub const LEGACY_NODE_CONFIG: &str = "mostro_node_config";
+    pub const LEGACY_NODE_CONFIG_CLEARED: &str = "mostro_node_config_cleared";
+    pub const LEGACY_RESTORE_STATE: &str = "mostro_restore_state";
+    pub const LEGACY_P2P_TERMS_VERSION: &str = "p2p_terms_accepted_version";
+    pub const LEGACY_TRADES: &str = "mostro_trades_v1";
+    pub const LEGACY_P2P_SETTINGS: &str = "nostr_blue_p2p_settings";
+    pub const LEGACY_NOTIFICATIONS: &str = "mostro_notifications_v1";
+    pub const LEGACY_ADMIN_NSEC: &str = "mostro_admin_nsec";
+    pub const LEGACY_CHAT_INDEX: &str = "mostro/chat_index";
+    pub const LEGACY_CHAT_READ_STATE_INDEX: &str = "mostro/chat_read_state_index";
+    pub const LEGACY_PUSH_TOKEN: &str = "mostro_push_token";
+    pub const LEGACY_PUSH_REGISTERED_KEYS: &str = "mostro_push_registered_keys";
+    pub const LEGACY_KNOWN_DAEMONS: &str = "mostro_known_daemons_v1";
+
+    pub fn normalize_account(account_pubkey: Option<&str>) -> Option<String> {
+        account_pubkey
+            .map(|p| p.trim().to_ascii_lowercase())
+            .filter(|p| !p.is_empty())
+    }
+
+    pub fn scoped_key(base: &str, account_pubkey: Option<&str>) -> String {
+        match normalize_account(account_pubkey) {
+            Some(pk) => format!("{base}_{pk}"),
+            None => base.to_string(),
+        }
+    }
+
+    pub fn node_config_key(account_pubkey: Option<&str>) -> String {
+        scoped_key(LEGACY_NODE_CONFIG, account_pubkey)
+    }
+
+    pub fn node_config_cleared_key(account_pubkey: Option<&str>) -> String {
+        scoped_key(LEGACY_NODE_CONFIG_CLEARED, account_pubkey)
+    }
+
+    pub fn restore_state_key(account_pubkey: Option<&str>) -> String {
+        scoped_key(LEGACY_RESTORE_STATE, account_pubkey)
+    }
+
+    pub fn p2p_terms_version_key(account_pubkey: Option<&str>) -> String {
+        scoped_key(LEGACY_P2P_TERMS_VERSION, account_pubkey)
+    }
+
+    /// Delete every persisted JSON-indexed child key stored under `index_key`,
+    /// then delete `index_key` itself.
+    fn delete_indexed_keys(index_key: &str) {
+        if let Ok(json) = storage::get::<String>(index_key)
+            && let Ok(keys) = serde_json::from_str::<Vec<String>>(&json)
+        {
+            for k in keys {
+                let _ = storage::delete(&k);
+            }
+        }
+        let _ = storage::delete(index_key);
+    }
+
+    /// Complete synchronous sweep of all account-scoped and legacy unscoped
+    /// Mostro cache keys on logout (preserving per-account `mostro_mnemonic_{pk}`,
+    /// `mostro_trade_index_{pk}`, and `mostro_privacy_mode_{pk}` so offline
+    /// account switches never destroy active trade seeds).
+    pub fn sweep_mostro_storage_for_account(account_pubkey: Option<&str>) {
+        let pk = normalize_account(account_pubkey);
+
+        let _ = secure_storage::delete_secret(LEGACY_ADMIN_NSEC);
+        let _ = storage::delete(LEGACY_ADMIN_NSEC);
+
+        if let Some(ref pk) = pk {
+            let admin_key = format!("{LEGACY_ADMIN_NSEC}_{pk}");
+            let _ = secure_storage::delete_secret(&admin_key);
+            let _ = storage::delete(&admin_key);
+
+            delete_indexed_keys(&format!("{LEGACY_CHAT_INDEX}/{pk}"));
+            delete_indexed_keys(&format!("{LEGACY_CHAT_READ_STATE_INDEX}/{pk}"));
+            delete_indexed_keys(&format!("mostro_solver_cache_index_v1_{pk}"));
+
+            for scoped in [
+                format!("mostro_trades_v2_{pk}"),
+                format!("mostro_p2p_settings_v2_{pk}"),
+                format!("mostro_notifications_v2_{pk}"),
+                format!("mostro_rep_attestations_v1_{pk}"),
+                format!("mostro_solver_dms_v1_{pk}"),
+                format!("mostro_solver_info_v1_{pk}"),
+                format!("{LEGACY_NODE_CONFIG}_{pk}"),
+                format!("{LEGACY_NODE_CONFIG_CLEARED}_{pk}"),
+                format!("{LEGACY_RESTORE_STATE}_{pk}"),
+                format!("{LEGACY_P2P_TERMS_VERSION}_{pk}"),
+                format!("{LEGACY_PUSH_REGISTERED_KEYS}_{pk}"),
+            ] {
+                let _ = storage::delete(&scoped);
+            }
+        }
+
+        delete_indexed_keys(LEGACY_CHAT_INDEX);
+        delete_indexed_keys(LEGACY_CHAT_READ_STATE_INDEX);
+
+        for legacy in [
+            LEGACY_NODE_CONFIG,
+            LEGACY_NODE_CONFIG_CLEARED,
+            LEGACY_RESTORE_STATE,
+            LEGACY_P2P_TERMS_VERSION,
+            LEGACY_TRADES,
+            LEGACY_P2P_SETTINGS,
+            LEGACY_NOTIFICATIONS,
+            LEGACY_PUSH_TOKEN,
+            LEGACY_PUSH_REGISTERED_KEYS,
+            LEGACY_KNOWN_DAEMONS,
+        ] {
+            let _ = storage::delete(legacy);
+        }
+    }
+}
+
 // ─── 14. Marmot MLS Group Port (for Calendar/Events E2EE) ───────────────
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1985,5 +2107,382 @@ pub fn mostro_runtime_port() -> Option<Arc<dyn MostroRuntimePort>> {
 pub fn activate_mostro() {
     if dioxus::core::Runtime::try_current().is_some() && !*MOSTRO_ACTIVATED.peek() {
         *MOSTRO_ACTIVATED.write() = true;
+    }
+}
+
+// ─── 22. Unified Messaging Projection & Marmot UI Port ──────────────────
+
+use nostrblue_protocol::marmot_media::MarmotMediaAttachment;
+use nostrblue_protocol::marmot_types::{
+    DecryptedMarmotMessage, MarmotDiagnosticsSnapshot,
+    MarmotGroupSummary as ProtocolMarmotGroupSummary, MarmotPairingStatus,
+    MarmotPendingWelcomeInfo,
+};
+use nostrblue_protocol::messaging_types::{
+    ChatFeedType, ChatNotificationMode, UnifiedChatAvatar, UnifiedChatBucket, UnifiedChatId,
+};
+
+use crate::stores::entity_store::{EntityMap, GlobalEntityStore};
+
+/// Lightweight ordered index entry for [`UNIFIED_CHAT_INDEX`].
+///
+/// Written only when a conversation is added, removed, re-ordered, or changes
+/// bucket/pin state so per-row preview/unread updates never re-render the list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnifiedChatIndexEntry {
+    pub id: UnifiedChatId,
+    pub bucket: UnifiedChatBucket,
+    pub protocol: ChatFeedType,
+    pub is_pinned: bool,
+    pub last_activity_ts: u64,
+}
+
+/// Complete display projection for a single conversation row across NIP-17,
+/// NIP-04, Marmot MLS, opt-in NIP-29 relay groups, and opt-in NIP-28 channels.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnifiedChatRow {
+    pub id: UnifiedChatId,
+    pub room_key: String,
+    pub protocol: ChatFeedType,
+    pub bucket: UnifiedChatBucket,
+    pub title: String,
+    pub preview: String,
+    pub preview_sender_pubkey: Option<String>,
+    pub avatar: UnifiedChatAvatar,
+    pub last_activity_ts: u64,
+    pub unread_count: u32,
+    pub unread_mention_count: u32,
+    pub notification_mode: ChatNotificationMode,
+    pub is_pinned: bool,
+    pub is_archived: bool,
+    pub is_pending_invite: bool,
+    pub is_post_quantum: bool,
+    pub has_draft: bool,
+    pub has_pending_sends: bool,
+    pub target_route: RoutePath,
+}
+
+/// Single authoritative unread badge predicate shared by conversation rows,
+/// `SidebarItem::Messages`, and `SidebarItem::Marmot`.
+pub fn row_counts_for_badge(row: &UnifiedChatRow) -> u32 {
+    if row.is_archived {
+        return 0;
+    }
+    match row.notification_mode {
+        ChatNotificationMode::Muted => 0,
+        ChatNotificationMode::MentionsOnly => row.unread_mention_count,
+        ChatNotificationMode::All => row
+            .unread_count
+            .saturating_add(u32::from(row.is_pending_invite)),
+    }
+}
+
+/// Ordered conversation index for the unified `/dms` and `/marmot` inboxes.
+pub static UNIFIED_CHAT_INDEX: GlobalSignal<Vec<UnifiedChatIndexEntry>> = Signal::global(Vec::new);
+
+/// O(1) per-conversation row projection keyed by [`UnifiedChatId`].
+pub static UNIFIED_CHAT_ROWS: GlobalEntityStore<UnifiedChatId, UnifiedChatRow> =
+    Global::new(|| EntityMap::new(1024));
+
+/// Incoming Marmot Welcome awaiting user confirmation or external ratchet-tree retry.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingMarmotWelcome {
+    pub wrap_event_id: String,
+    pub sender_pubkey_hex: String,
+    pub created_at: u64,
+    pub relays: Vec<String>,
+    pub group_name: String,
+    pub is_post_quantum: bool,
+    pub is_rejoin: bool,
+    pub requires_ratchet_tree_fetch: bool,
+    pub info: MarmotPendingWelcomeInfo,
+}
+
+impl From<MarmotPendingWelcomeInfo> for PendingMarmotWelcome {
+    fn from(info: MarmotPendingWelcomeInfo) -> Self {
+        Self {
+            wrap_event_id: info.welcome_id_hex.clone(),
+            sender_pubkey_hex: info.welcomer_pubkey_hex.clone().unwrap_or_default(),
+            created_at: info.created_at,
+            relays: info.relays.clone(),
+            group_name: info.group_name.clone(),
+            is_post_quantum: info.is_post_quantum,
+            is_rejoin: info.is_rejoin,
+            requires_ratchet_tree_fetch: info.requires_ratchet_tree_fetch,
+            info,
+        }
+    }
+}
+
+/// Active MLS groups for the signed-in account.
+/// Lives in `nostrblue-core` so `crates/marmot-ui` (split chunk #18) reads
+/// live group state with zero static edge back into `main.wasm`.
+pub static MARMOT_GROUPS: GlobalSignal<Vec<ProtocolMarmotGroupSummary>> = Signal::global(Vec::new);
+
+/// O(1) per-group reactive store of decrypted MLS group messages keyed by
+/// `mls_group_id_hex`.
+pub static MARMOT_MESSAGES: GlobalEntityStore<String, Vec<DecryptedMarmotMessage>> =
+    Global::new(|| EntityMap::new(256));
+
+/// Monotonic revision counter bumped whenever [`MARMOT_MESSAGES`] mutates so
+/// the unified inbox projector can re-sync changed rows without scanning on every render.
+pub static MARMOT_MESSAGES_REVISION: GlobalSignal<u64> = Signal::global(|| 0);
+
+/// Incoming pending Welcomes waiting for confirmation or retry.
+pub static MARMOT_PENDING_WELCOMES: GlobalSignal<Vec<PendingMarmotWelcome>> =
+    Signal::global(Vec::new);
+
+/// Active published KeyPackageRef hex for the current session (if published).
+pub static MARMOT_KEY_PACKAGE_REF: GlobalSignal<Option<String>> = Signal::global(|| None);
+
+/// Currently active MLS group ID when a Marmot thread is open, so live
+/// arrivals mark the room read immediately instead of firing OS notifications.
+pub static ACTIVE_MLS_GROUP: GlobalSignal<Option<String>> = Signal::global(|| None);
+
+/// True while the user is actively viewing any `/marmot/*` route so live
+/// `kind 445` subscriptions stay mounted even if Marmot is toggled off in `/dms`.
+pub static ACTIVE_MARMOT_WORKSPACE: GlobalSignal<bool> = Signal::global(|| false);
+
+/// Live status of any in-flight `marmot-pairing` SAS device-linking session.
+pub static MARMOT_PAIRING_STATUS: GlobalSignal<Option<MarmotPairingStatus>> = Signal::global(|| None);
+
+/// Summary of a peer's published Marmot KeyPackages (`kind 30443` / fallback `443`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MarmotPeerKpStatus {
+    pub pubkey_hex: String,
+    pub valid_count: usize,
+    pub has_post_quantum: bool,
+    pub has_classical: bool,
+}
+
+/// Decrypted `0x8002` Marmot group avatar payload returned by `MarmotUiPort`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecryptedGroupAvatar {
+    pub bytes: Vec<u8>,
+    pub mime_type: String,
+}
+
+/// Cross-vertical port implemented by root `src/lifecycle_wiring.rs` so
+/// `crates/marmot-ui` (split chunk #18) invokes `marmot_store` and `dms` prefs
+/// without statically linking root stores into `nostrblue-marmot-ui`.
+pub trait MarmotUiPort: Send + Sync {
+    // Engine & KeyPackages
+    fn ensure_initialized(&self) -> LocalBoxFuture<'static, Result<(), String>>;
+    fn publish_own_key_package(&self) -> LocalBoxFuture<'static, Result<String, String>>;
+    fn rotate_key_package(&self) -> LocalBoxFuture<'static, Result<String, String>>;
+    fn sync_welcomes_and_messages(&self) -> LocalBoxFuture<'static, Result<usize, String>>;
+    fn fetch_peer_kp_status(
+        &self,
+        pubkey_hex: String,
+    ) -> LocalBoxFuture<'static, Result<MarmotPeerKpStatus, String>>;
+
+    // Group creation, invites & lifecycle
+    fn create_group(
+        &self,
+        name: String,
+        description: String,
+        member_pubkeys: Vec<String>,
+        relays: Vec<String>,
+        disappearing_secs: Option<u64>,
+    ) -> LocalBoxFuture<'static, Result<ProtocolMarmotGroupSummary, String>>;
+    fn accept_welcome(
+        &self,
+        wrap_event_id: String,
+    ) -> LocalBoxFuture<'static, Result<ProtocolMarmotGroupSummary, String>>;
+    fn dismiss_welcome(&self, wrap_event_id: String) -> LocalBoxFuture<'static, Result<(), String>>;
+    fn add_members(
+        &self,
+        group_id: String,
+        member_pubkeys: Vec<String>,
+    ) -> LocalBoxFuture<'static, Result<ProtocolMarmotGroupSummary, String>>;
+    fn remove_member(
+        &self,
+        group_id: String,
+        member_pubkey: String,
+    ) -> LocalBoxFuture<'static, Result<ProtocolMarmotGroupSummary, String>>;
+    fn update_group_metadata(
+        &self,
+        group_id: String,
+        name: Option<String>,
+        description: Option<String>,
+        relays: Option<Vec<String>>,
+    ) -> LocalBoxFuture<'static, Result<ProtocolMarmotGroupSummary, String>>;
+    fn set_admin_pubkeys(
+        &self,
+        group_id: String,
+        admin_pubkeys: Vec<String>,
+    ) -> LocalBoxFuture<'static, Result<ProtocolMarmotGroupSummary, String>>;
+    fn set_disappearing_timer(
+        &self,
+        group_id: String,
+        retention_secs: u64,
+    ) -> LocalBoxFuture<'static, Result<ProtocolMarmotGroupSummary, String>>;
+    fn rotate_group_keys(
+        &self,
+        group_id: String,
+    ) -> LocalBoxFuture<'static, Result<ProtocolMarmotGroupSummary, String>>;
+    fn upgrade_group_capabilities(
+        &self,
+        group_id: String,
+    ) -> LocalBoxFuture<'static, Result<ProtocolMarmotGroupSummary, String>>;
+    fn leave_group(&self, group_id: String) -> LocalBoxFuture<'static, Result<(), String>>;
+    fn disband_group(&self, group_id: String) -> LocalBoxFuture<'static, Result<(), String>>;
+    fn delete_solo_group(&self, group_id: String) -> LocalBoxFuture<'static, Result<(), String>>;
+
+    // Messaging & rich inner kinds
+    fn send_group_message(
+        &self,
+        group_id: String,
+        content: String,
+        reply_to: Option<String>,
+    ) -> LocalBoxFuture<'static, Result<DecryptedMarmotMessage, String>>;
+    fn send_group_rumor(
+        &self,
+        group_id: String,
+        kind: u16,
+        content: String,
+        tags: Vec<Vec<String>>,
+    ) -> LocalBoxFuture<'static, Result<DecryptedMarmotMessage, String>>;
+    fn send_group_reaction(
+        &self,
+        group_id: String,
+        target_id: String,
+        emoji: String,
+    ) -> LocalBoxFuture<'static, Result<DecryptedMarmotMessage, String>>;
+    fn send_group_message_edit(
+        &self,
+        group_id: String,
+        target_id: String,
+        new_content: String,
+    ) -> LocalBoxFuture<'static, Result<DecryptedMarmotMessage, String>>;
+    fn send_group_message_delete(
+        &self,
+        group_id: String,
+        target_id: String,
+        reason: Option<String>,
+    ) -> LocalBoxFuture<'static, Result<DecryptedMarmotMessage, String>>;
+    fn delete_group_message_local(
+        &self,
+        group_id: String,
+        target_id: String,
+    ) -> LocalBoxFuture<'static, Result<(), String>>;
+
+    // Encrypted media & avatars
+    fn send_group_media(
+        &self,
+        group_id: String,
+        bytes: Vec<u8>,
+        mime_type: String,
+        filename: String,
+        caption: String,
+        reply_to: Option<String>,
+    ) -> LocalBoxFuture<'static, Result<DecryptedMarmotMessage, String>>;
+    fn fetch_and_decrypt_group_media(
+        &self,
+        group_id: String,
+        attachment: MarmotMediaAttachment,
+    ) -> LocalBoxFuture<'static, Result<Vec<u8>, String>>;
+    fn upload_and_set_group_avatar(
+        &self,
+        group_id: String,
+        bytes: Vec<u8>,
+        mime_type: String,
+    ) -> LocalBoxFuture<'static, Result<ProtocolMarmotGroupSummary, String>>;
+    fn fetch_and_decrypt_group_avatar(
+        &self,
+        group_id: String,
+    ) -> LocalBoxFuture<'static, Result<Option<DecryptedGroupAvatar>, String>>;
+
+    // Diagnostics & device pairing
+    fn get_group_diagnostics(
+        &self,
+        group_id: String,
+    ) -> LocalBoxFuture<'static, Result<MarmotDiagnosticsSnapshot, String>>;
+    fn pairing_start_new_device(
+        &self,
+    ) -> LocalBoxFuture<'static, Result<Option<MarmotPairingStatus>, String>>;
+    fn pairing_answer_existing_device(
+        &self,
+    ) -> LocalBoxFuture<'static, Result<Option<MarmotPairingStatus>, String>>;
+    fn pairing_confirm_sas(
+        &self,
+        device_group_id_hex: Option<String>,
+    ) -> LocalBoxFuture<'static, Result<Option<MarmotPairingStatus>, String>>;
+    fn pairing_cancel(&self) -> LocalBoxFuture<'static, Result<(), String>>;
+
+    // Per-room read state, drafts & preferences
+    fn mark_group_read(&self, group_id: &str);
+    fn group_unread_count(&self, group_id: &str) -> u32;
+    fn room_notification_mode(&self, room_key: &str) -> ChatNotificationMode;
+    fn set_room_notification_mode(&self, room_key: &str, mode: ChatNotificationMode);
+    fn is_room_pinned(&self, room_key: &str) -> bool;
+    fn toggle_pin_room(&self, room_key: &str);
+    fn is_room_archived(&self, room_key: &str) -> bool;
+    fn toggle_archive_room(&self, room_key: &str);
+    fn get_draft_peek(&self, room_key: &str) -> String;
+    fn set_draft(&self, room_key: &str, text: String);
+    fn default_disappearing_secs(&self) -> u64;
+    fn link_previews_enabled(&self) -> bool;
+}
+
+static MARMOT_UI_PORT: LazyLock<Mutex<Option<Arc<dyn MarmotUiPort>>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+pub fn register_marmot_ui_port(port: Arc<dyn MarmotUiPort>) {
+    *MARMOT_UI_PORT.lock().unwrap_or_else(|e| e.into_inner()) = Some(port);
+}
+
+pub fn marmot_ui_port() -> Option<Arc<dyn MarmotUiPort>> {
+    MARMOT_UI_PORT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+#[cfg(test)]
+mod messaging_badge_tests {
+    use super::*;
+
+    fn sample_row() -> UnifiedChatRow {
+        UnifiedChatRow {
+            id: UnifiedChatId::Marmot("abcd".to_string()),
+            room_key: "mls:abcd".to_string(),
+            protocol: ChatFeedType::Marmot,
+            bucket: UnifiedChatBucket::Known,
+            title: "Test".to_string(),
+            preview: "Hello".to_string(),
+            preview_sender_pubkey: None,
+            avatar: UnifiedChatAvatar::SingleUser("11".repeat(32)),
+            last_activity_ts: 100,
+            unread_count: 3,
+            unread_mention_count: 1,
+            notification_mode: ChatNotificationMode::All,
+            is_pinned: false,
+            is_archived: false,
+            is_pending_invite: false,
+            is_post_quantum: true,
+            has_draft: false,
+            has_pending_sends: false,
+            target_route: RoutePath::new("/marmot/abcd"),
+        }
+    }
+
+    #[test]
+    fn row_counts_for_badge_respects_mode_archive_and_invites() {
+        let mut row = sample_row();
+        assert_eq!(row_counts_for_badge(&row), 3);
+
+        row.is_pending_invite = true;
+        assert_eq!(row_counts_for_badge(&row), 4);
+
+        row.notification_mode = ChatNotificationMode::MentionsOnly;
+        assert_eq!(row_counts_for_badge(&row), 1);
+
+        row.notification_mode = ChatNotificationMode::Muted;
+        assert_eq!(row_counts_for_badge(&row), 0);
+
+        row.notification_mode = ChatNotificationMode::All;
+        row.is_archived = true;
+        assert_eq!(row_counts_for_badge(&row), 0);
     }
 }

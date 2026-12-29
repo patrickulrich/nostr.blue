@@ -136,23 +136,10 @@ pub async fn handle_mostro_deep_link(link: &ParsedSourceTag) -> Result<(), Strin
         return Ok(());
     }
 
-    // Safety guard: block switching daemons when the user has active trades on the
-    // current daemon.
-    let active = crate::stores::mostro::trade_store::active_trades_for_daemon();
+    // Different daemon: always require explicit user approval in `MostroDeepLinkHandler`'s
+    // confirmation modal (which checks active trades + unclaimed slashed bonds and requires
+    // explicit `"Switch Anyway"` confirmation when blockers exist, matching `DaemonSwitchModal`).
     let current_pk = current.as_ref().map(|c| c.pubkey.clone());
-    if !active.is_empty()
-        && current_pk
-            .as_deref()
-            .is_some_and(|pk| !pk.is_empty() && pk != daemon_pk_hex)
-    {
-        return Err(format!(
-            "Cannot switch daemons: you have {} active trade(s) on the current daemon. Please complete or cancel them before switching.",
-            active.len()
-        ));
-    }
-
-    // Different daemon: require explicit user approval in a modal before calling
-    // `node_config::save_config` (which also syncs via NIP-78).
     crate::stores::mostro::deeplink::set_pending_daemon_switch_prompt(
         crate::stores::mostro::deeplink::PendingDaemonSwitchPrompt {
             order_id: order_id_str,

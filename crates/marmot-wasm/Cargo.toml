@@ -31,3 +31,10 @@ strip = "none"
 
 [patch.crates-io]
 nostr-blossom = { path = "../../vendor/nostr-blossom" }
+hax-lib-macros = { git = "https://github.com/cryspen/hax.git", rev = "8f9cb576e58f6cc7e9ed249a7d4439b0f7ed0da7" }
+
+[patch."https://github.com/nostrdevkit/nostr"]
+nostr = "0.45.12"
+
+[patch."https://github.com/openmls/openmls.git"]
+openmls_sqlite_storage = { path = "../openmls-sqlite-stub" }

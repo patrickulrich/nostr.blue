@@ -141,7 +141,6 @@ pub mod live;
 pub mod login_modal;
 pub mod login_section;
 pub use nostrblue_shared_ui::components::markdown_editor;
-pub mod marmot_groups_panel;
 pub use nostrblue_shared_ui::components::media;
 pub use nostrblue_shared_ui::components::media_uploader;
 pub use nostrblue_shared_ui::components::mention_autocomplete;

@@ -1,8 +1,7 @@
-use crate::stores::publish_queue::{self, types::QueueEventType};
+use dioxus::prelude::ReadableExt;
 use mostro_core::prelude::*;
 use nostr::prelude::*;
 use nostr_sdk::prelude::Kind as NostrKind;
-use std::collections::HashMap;
 
 /// Safe automatic NIP-13 PoW ceiling so a misconfigured or hostile daemon
 /// cannot hang the browser tab or grind past `mostro`'s 10-second freshness window.
@@ -21,10 +20,49 @@ pub fn validate_pow_ceiling(pow: u8) -> Result<(), String> {
     Ok(())
 }
 
-/// Send a Mostro `Message` to a daemon over protocol v2 (NIP-44 direct, kind 14).
+/// Per-relay confirmation timeout for Mostro v2 protocol commands.
+/// Kept well below the daemon's 10-second `FRESHNESS_SECS` window so dead
+/// secondary relays cannot stall delivery past the freshness cutoff.
+const DIRECT_SEND_RELAY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Maximum acceptable signing/PoW duration before transmission (seconds).
+/// `mostrod` drops kind-14 events whose `created_at` is more than 10 seconds old.
+const MAX_WRAP_FRESHNESS_SECS: u64 = 9;
+
+/// True when a relay rejection looks permanent (policy/PoW/auth/rate-limit)
+/// rather than a transient socket drop worth one fast re-wrap retry.
+fn is_permanent_relay_rejection(failed_relays: &[(String, String)]) -> bool {
+    failed_relays.iter().any(|(_, reason)| {
+        let lower = reason.to_ascii_lowercase();
+        lower.contains("pow:")
+            || lower.contains("difficulty")
+            || lower.contains("restricted:")
+            || lower.contains("blocked:")
+            || lower.contains("auth-required")
+            || lower.contains("invalid:")
+            || lower.contains("rate-limited")
+    })
+}
+
+fn format_relay_failures(failed_relays: &[(String, String)]) -> String {
+    if failed_relays.is_empty() {
+        return "no target relays responded".to_string();
+    }
+    failed_relays
+        .iter()
+        .take(3)
+        .map(|(url, err)| format!("{url}: {err}"))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Send a Mostro `Message` directly to a daemon over protocol v2 (NIP-44
+/// direct, kind 14) with real per-relay `OK` confirmation.
 ///
-/// Enforces legacy v1 compatibility checks, [`AUTO_POW_CEILING`], mandatory
-/// 30-day NIP-40 expiration, and non-blocking native PoW mining (`spawn_blocking`).
+/// Connects target relays **before** signing/PoW mining so `created_at` stays
+/// inside `mostrod`'s 10-second freshness window (`FRESHNESS_SECS`), never
+/// queues stale pre-signed events in `publish_queue`, and surfaces relay
+/// rejections immediately so callers can roll back speculative state.
 pub async fn send_mostro_message(
     message: &Message,
     identity_keys: &nostr::key::Keys,
@@ -33,6 +71,14 @@ pub async fn send_mostro_message(
     node_relays: &[String],
     pow: u8,
 ) -> Result<(), String> {
+    if dioxus::core::Runtime::try_current().is_some()
+        && !*crate::stores::ui::online_status::ONLINE_STATUS.peek()
+    {
+        return Err(
+            "You are offline — reconnect before sending a Mostro trade command.".to_string(),
+        );
+    }
+
     let action = &message.get_inner_message_kind().action;
     let target_cfg = super::super::node_config::try_get()
         .filter(|cfg| matches_pubkey(&cfg.pubkey, &node_pubkey))
@@ -62,44 +108,85 @@ pub async fn send_mostro_message(
     let pow = effective_pow.max(pow);
     validate_pow_ceiling(pow)?;
 
-    // For NIP-44 direct, NIP-40 expiration is mandatory (30 days, matching daemon `dm_days`).
-    let expiration = if transport == Transport::Nip44Direct {
-        Some(default_dm_expiration())
+    // Resolve and connect daemon relays BEFORE wrapping/mining so connection
+    // latency never eats into the daemon's 10-second freshness window.
+    let client = crate::stores::nostr_client::get_client()
+        .ok_or_else(|| "Nostr client not initialized.".to_string())?;
+    let mut candidate_relays: Vec<String> = node_relays.to_vec();
+    if candidate_relays.is_empty() {
+        candidate_relays = crate::stores::relay::specialty::resolve_p2p_relay_urls();
+    }
+    if candidate_relays.is_empty() {
+        return Err("No Mostro relays configured for this daemon.".to_string());
+    }
+    let connected_relays =
+        crate::stores::relay::specialty::ensure_p2p_relays_connected_for(&client, &candidate_relays)
+            .await;
+    let target_relays = if connected_relays.is_empty() {
+        candidate_relays
     } else {
-        None
+        connected_relays
     };
 
-    let opts = WrapOptions {
-        pow,
-        expiration,
-        signed: true,
-    };
+    // Up to 2 attempts: initial direct send + 1 fast re-wrap retry on transient
+    // socket drop when PoW is light enough to stay fresh.
+    let max_attempts: u8 = if pow <= 12 { 2 } else { 1 };
+    let mut last_err = String::new();
 
-    let start_secs = crate::platform::timestamp::now_secs();
-    let event = wrap_mostro_message_async(
-        transport,
-        message.clone(),
-        identity_keys.clone(),
-        trade_keys.clone(),
-        node_pubkey,
-        opts,
-    )
-    .await?;
-    let elapsed_secs = crate::platform::timestamp::now_secs().saturating_sub(start_secs);
-    if pow > 0 && elapsed_secs >= 8 {
-        log::warn!(
-            "mostro: PoW {pow} mining took {elapsed_secs}s (close to daemon 10s freshness window); message may be dropped if delayed"
-        );
+    for attempt in 1..=max_attempts {
+        // For NIP-44 direct, NIP-40 expiration is mandatory (30 days, matching daemon `dm_days`).
+        let expiration = if transport == Transport::Nip44Direct {
+            Some(default_dm_expiration())
+        } else {
+            None
+        };
+        let opts = WrapOptions {
+            pow,
+            expiration,
+            signed: true,
+        };
+
+        let start_secs = crate::platform::timestamp::now_secs();
+        let event = wrap_mostro_message_async(
+            transport,
+            message.clone(),
+            identity_keys.clone(),
+            trade_keys.clone(),
+            node_pubkey,
+            opts,
+        )
+        .await?;
+        let elapsed_secs = crate::platform::timestamp::now_secs().saturating_sub(start_secs);
+        if elapsed_secs >= MAX_WRAP_FRESHNESS_SECS {
+            return Err(format!(
+                "Signing/PoW mining took {elapsed_secs}s (exceeded daemon 10s freshness window). Please retry or switch to a daemon with lower PoW."
+            ));
+        }
+
+        let publish_res = crate::stores::nostr_client::send_presigned_event_confirmed_with_timeout(
+            event,
+            target_relays.clone(),
+            DIRECT_SEND_RELAY_TIMEOUT,
+        )
+        .await?;
+
+        if !publish_res.successful_relays.is_empty() {
+            return Ok(());
+        }
+
+        let summary = format_relay_failures(&publish_res.failed_relays);
+        last_err = format!("No Mostro relay accepted the message ({summary})");
+        if attempt < max_attempts && !is_permanent_relay_rejection(&publish_res.failed_relays) {
+            log::warn!(
+                "mostro: direct send attempt {attempt}/{max_attempts} failed transiently ({summary}); re-wrapping fresh and retrying"
+            );
+            crate::platform::timer::sleep_ms(300).await;
+            continue;
+        }
+        break;
     }
 
-    publish_queue::enqueue_targeted(
-        event,
-        QueueEventType::Mostro,
-        node_relays.to_vec(),
-        HashMap::new(),
-    )
-    .await?;
-    Ok(())
+    Err(last_err)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -351,6 +438,40 @@ mod pow_ceiling_tests {
         assert!(validate_pow_ceiling(0).is_ok());
         assert!(validate_pow_ceiling(AUTO_POW_CEILING).is_ok());
         assert!(validate_pow_ceiling(AUTO_POW_CEILING + 1).is_err());
+    }
+
+    #[test]
+    fn permanent_relay_rejection_classification() {
+        assert!(is_permanent_relay_rejection(&[(
+            "wss://relay.example".to_string(),
+            "pow: difficulty 12 is less than 16".to_string()
+        )]));
+        assert!(is_permanent_relay_rejection(&[(
+            "wss://relay.example".to_string(),
+            "rate-limited: slow down".to_string()
+        )]));
+        assert!(is_permanent_relay_rejection(&[(
+            "wss://relay.example".to_string(),
+            "restricted: pubkey not allowed".to_string()
+        )]));
+        assert!(!is_permanent_relay_rejection(&[(
+            "wss://relay.example".to_string(),
+            "Relay send timed out after 5s".to_string()
+        )]));
+        assert!(!is_permanent_relay_rejection(&[(
+            "wss://relay.example".to_string(),
+            "connection reset by peer".to_string()
+        )]));
+    }
+
+    #[test]
+    fn format_relay_failures_truncates_and_handles_empty() {
+        assert_eq!(format_relay_failures(&[]), "no target relays responded");
+        let summary = format_relay_failures(&[
+            ("wss://r1".into(), "timeout".into()),
+            ("wss://r2".into(), "pow: too low".into()),
+        ]);
+        assert_eq!(summary, "wss://r1: timeout; wss://r2: pow: too low");
     }
 }
 

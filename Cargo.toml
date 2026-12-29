@@ -29,6 +29,7 @@ members = [
     "crates/events-places",
     "crates/wallets-ui",
     "crates/cashu-engine",
+    "crates/marmot-ui",
 ]
 exclude = [
     "vendor/*",
@@ -140,7 +141,7 @@ nests = ["dep:nostrblue-nests-audio", "nostrblue-core/nests", "nostrblue-shared-
 play_services = ["nostrblue-platform/play_services", "nostrblue-services-api/play_services", "nostrblue-core/play_services", "nostrblue-shared-ui/play_services"]
 android_auto = ["nostrblue-platform/android_auto", "nostrblue-core/android_auto", "nostrblue-shared-ui/android_auto", "nostrblue-audio/android_auto"]
 direct_digital_payments = ["nostrblue-core/direct_digital_payments", "nostrblue-shared-ui/direct_digital_payments", "nostrblue-ai-chat?/direct_digital_payments", "nostrblue-shop?/direct_digital_payments"]
-external_payment_uris = ["nostrblue-platform/external_payment_uris", "nostrblue-core/external_payment_uris", "nostrblue-shared-ui/external_payment_uris", "nostrblue-ai-chat?/external_payment_uris", "nostrblue-shop?/external_payment_uris", "nostrblue-audio/external_payment_uris", "nostrblue-code?/external_payment_uris", "nostrblue-mostro-ui?/external_payment_uris", "nostrblue-video-live/external_payment_uris", "nostrblue-social-spaces/external_payment_uris", "nostrblue-events-places/external_payment_uris", "nostrblue-wallets-ui?/external_payment_uris"]
+external_payment_uris = ["nostrblue-platform/external_payment_uris", "nostrblue-core/external_payment_uris", "nostrblue-shared-ui/external_payment_uris", "nostrblue-ai-chat?/external_payment_uris", "nostrblue-shop?/external_payment_uris", "nostrblue-audio/external_payment_uris", "nostrblue-code?/external_payment_uris", "nostrblue-mostro-ui?/external_payment_uris", "nostrblue-video-live/external_payment_uris", "nostrblue-social-spaces/external_payment_uris", "nostrblue-events-places/external_payment_uris", "nostrblue-wallets-ui?/external_payment_uris", "nostrblue-marmot-ui/external_payment_uris"]
 # Opt-in E2E test harness override: allows pointing the web client at a local
 # ws://127.0.0.1:<port> MockRelay via `?e2e_relay=...`. MUST NEVER be enabled
 # in default, desktop, mobile, playstore, or production deploy builds.
@@ -160,7 +161,7 @@ bch = ["dep:nostrblue-wallets-ui", "nostrblue-wallets-ui/bch", "nostrblue-core/b
 bch_native = ["bch", "nostrblue-wallets-ui/bch_native", "dep:tokio-tungstenite", "dep:tokio-socks"]
 spark = ["dep:nostrblue-spark", "dep:nostrblue-wallets-ui", "nostrblue-wallets-ui/spark", "nostrblue-core/spark", "nostrblue-shared-ui/spark", "nostrblue-shop?/spark", "nostrblue-audio/spark", "nostrblue-code?/spark", "nostrblue-mostro-ui?/spark"]
 spark_native = ["spark", "nostrblue-spark/native", "nostrblue-wallets-ui/spark_native"]
-mobile_platform = ["nostrblue-platform/mobile_platform", "nostrblue-services-api/mobile_platform", "nostrblue-weather?/mobile_platform", "nostrblue-core/mobile_platform", "nostrblue-shared-ui/mobile_platform", "nostrblue-faith?/mobile_platform", "nostrblue-ai-chat?/mobile_platform", "nostrblue-shop?/mobile_platform", "nostrblue-knowledge-base/mobile_platform", "nostrblue-audio/mobile_platform", "nostrblue-code?/mobile_platform", "nostrblue-mostro-ui?/mobile_platform", "nostrblue-video-live/mobile_platform", "nostrblue-social-spaces/mobile_platform", "nostrblue-events-places/mobile_platform", "nostrblue-wallets-ui?/mobile_platform"]
+mobile_platform = ["nostrblue-platform/mobile_platform", "nostrblue-services-api/mobile_platform", "nostrblue-weather?/mobile_platform", "nostrblue-core/mobile_platform", "nostrblue-shared-ui/mobile_platform", "nostrblue-faith?/mobile_platform", "nostrblue-ai-chat?/mobile_platform", "nostrblue-shop?/mobile_platform", "nostrblue-knowledge-base/mobile_platform", "nostrblue-audio/mobile_platform", "nostrblue-code?/mobile_platform", "nostrblue-mostro-ui?/mobile_platform", "nostrblue-video-live/mobile_platform", "nostrblue-social-spaces/mobile_platform", "nostrblue-events-places/mobile_platform", "nostrblue-wallets-ui?/mobile_platform", "nostrblue-marmot-ui/mobile_platform"]
 # Google Play Store AAB (`com.nostr.blue`): Play Services + Android Auto,
 # NWC + QR/copy only (no Cashu, no Spark, no Scruple, no BCH, no Mostro,
 # no in-app digital credit top-ups, no external crypto URI intents).
@@ -185,6 +186,7 @@ playstore = [
     "nostrblue-video-live/playstore",
     "nostrblue-social-spaces/playstore",
     "nostrblue-events-places/playstore",
+    "nostrblue-marmot-ui/playstore",
 ]
 web = [
     "nostrblue-platform/web",
@@ -203,6 +205,7 @@ web = [
     "nostrblue-social-spaces/web",
     "nostrblue-events-places/web",
     "nostrblue-wallets-ui?/web",
+    "nostrblue-marmot-ui/web",
     "dioxus/web",
     "dep:wasm-bindgen", "dep:wasm-bindgen-futures", "dep:js-sys",
     "dep:web-sys", "dep:indexed_db_futures",
@@ -222,10 +225,10 @@ web = [
     "spark",
 ]
 native_audio = ["nostrblue-nests-audio?/native"]
-desktop = ["full", "nostrblue-platform/desktop", "nostrblue-services-api/desktop", "nostrblue-weather?/desktop", "nostrblue-core/desktop", "nostrblue-shared-ui/desktop", "nostrblue-faith?/desktop", "nostrblue-ai-chat?/desktop", "nostrblue-shop?/desktop", "nostrblue-knowledge-base/desktop", "nostrblue-audio/desktop", "nostrblue-code?/desktop", "nostrblue-mostro-ui?/desktop", "nostrblue-video-live/desktop", "nostrblue-social-spaces/desktop", "nostrblue-events-places/desktop", "nostrblue-wallets-ui?/desktop", "dioxus/desktop", "dep:webkit2gtk", "native", "native_audio", "cashu_native", "scruple_native", "bch_native", "spark_native"]
+desktop = ["full", "nostrblue-platform/desktop", "nostrblue-services-api/desktop", "nostrblue-weather?/desktop", "nostrblue-core/desktop", "nostrblue-shared-ui/desktop", "nostrblue-faith?/desktop", "nostrblue-ai-chat?/desktop", "nostrblue-shop?/desktop", "nostrblue-knowledge-base/desktop", "nostrblue-audio/desktop", "nostrblue-code?/desktop", "nostrblue-mostro-ui?/desktop", "nostrblue-video-live/desktop", "nostrblue-social-spaces/desktop", "nostrblue-events-places/desktop", "nostrblue-wallets-ui?/desktop", "nostrblue-marmot-ui/desktop", "dioxus/desktop", "dep:webkit2gtk", "native", "native_audio", "cashu_native", "scruple_native", "bch_native", "spark_native"]
 # FOSS / GitHub / Zapstore APK (`com.nostr.blue.foss`): full feature parity
 # (Cashu + Spark + Scruple + BCH + Mostro + direct payments + payment URIs) with ZERO Google Play Services.
-mobile = ["full", "nostrblue-platform/mobile", "nostrblue-services-api/mobile", "nostrblue-weather?/mobile", "nostrblue-core/mobile", "nostrblue-shared-ui/mobile", "nostrblue-faith?/mobile", "nostrblue-ai-chat?/mobile", "nostrblue-shop?/mobile", "nostrblue-knowledge-base/mobile", "nostrblue-audio/mobile", "nostrblue-code?/mobile", "nostrblue-mostro-ui?/mobile", "nostrblue-video-live/mobile", "nostrblue-social-spaces/mobile", "nostrblue-events-places/mobile", "nostrblue-wallets-ui?/mobile", "dioxus/mobile", "native", "mobile_platform", "cashu", "cashu_native", "scruple_native", "bch_native", "spark_native"]
+mobile = ["full", "nostrblue-platform/mobile", "nostrblue-services-api/mobile", "nostrblue-weather?/mobile", "nostrblue-core/mobile", "nostrblue-shared-ui/mobile", "nostrblue-faith?/mobile", "nostrblue-ai-chat?/mobile", "nostrblue-shop?/mobile", "nostrblue-knowledge-base/mobile", "nostrblue-audio/mobile", "nostrblue-code?/mobile", "nostrblue-mostro-ui?/mobile", "nostrblue-video-live/mobile", "nostrblue-social-spaces/mobile", "nostrblue-events-places/mobile", "nostrblue-wallets-ui?/mobile", "nostrblue-marmot-ui/mobile", "dioxus/mobile", "native", "mobile_platform", "cashu", "cashu_native", "scruple_native", "bch_native", "spark_native"]
 native = [
     "nostrblue-platform/native",
     "nostrblue-services-api/native",
@@ -243,6 +246,7 @@ native = [
     "nostrblue-social-spaces/native",
     "nostrblue-events-places/native",
     "nostrblue-wallets-ui?/native",
+    "nostrblue-marmot-ui/native",
     "dep:nostr-ndb", "dep:nostrdb",
     "dep:nostr-gossip-sqlite", "nostr-gossip-sqlite/bundled",
     "dep:env_logger", "dep:rusqlite",
@@ -293,6 +297,7 @@ nostrblue-video-live = { path = "crates/video-live", default-features = false }
 nostrblue-social-spaces = { path = "crates/social-spaces", default-features = false }
 nostrblue-events-places = { path = "crates/events-places", default-features = false }
 nostrblue-wallets-ui = { path = "crates/wallets-ui", default-features = false, optional = true }
+nostrblue-marmot-ui = { path = "crates/marmot-ui", default-features = false }
 # Real-time Scruple Electrum WebSocket push on native Desktop & FOSS Android (MIT, verified
 # in registry LICENSE; ring-only rustls matching #381). Excluded from WASM and playstore builds.
 tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect", "rustls-tls-webpki-roots"], optional = true }
@@ -538,6 +543,21 @@ strip = "symbols"
 [patch.crates-io]
 ndk-context = { path = "vendor/ndk-context" }
 nostr-blossom = { path = "vendor/nostr-blossom" }
+# Pin hax-lib-macros to upstream removal of unmaintained proc-macro-error2 (matches MDK).
+hax-lib-macros = { git = "https://github.com/cryspen/hax.git", rev = "8f9cb576e58f6cc7e9ed249a7d4439b0f7ed0da7" }
+
+# Unify MDK's git `nostr` dep onto the workspace's crates.io `nostr 0.45.12`
+# so zero duplicate `nostr` types exist across the workspace.
+[patch."https://github.com/nostrdevkit/nostr"]
+nostr = "0.45.12"
+
+# OpenMLS's unused optional `openmls_sqlite_storage` crate depends on rusqlite 0.41
+# (`libsqlite3-sys 0.39`), which Cargo #10801 resolves via weak feature syntax
+# (`openmls_sqlite_storage?/draft-ietf-mls-pq-ciphersuites`) even though
+# `sqlite-provider` is never enabled. Patch to an empty stub so workspace `rusqlite 0.38`
+# (pinned by `nostr-sqlite 0.45`) has no `links = "sqlite3"` conflict.
+[patch."https://github.com/openmls/openmls.git"]
+openmls_sqlite_storage = { path = "crates/openmls-sqlite-stub" }
 
 [profile.dev]
 opt-level = 0

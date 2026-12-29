@@ -378,12 +378,12 @@ pub fn default_ln_address() -> Option<String> {
 
 /// Convenience: get the trade-history expiration in days.
 pub fn trade_history_expiration_days() -> u32 {
-    MOSTRO_SETTINGS.read().trade_history_expiration_days
+    MOSTRO_SETTINGS.peek().trade_history_expiration_days
 }
 
 /// Convenience: whether sensitive trade details should be masked in OS notification previews.
 pub fn hide_notification_previews() -> bool {
-    MOSTRO_SETTINGS.read().hide_notification_previews
+    MOSTRO_SETTINGS.peek().hide_notification_previews
 }
 
 /// Phase 7.4: determine whether a Mostro action should produce a local
@@ -403,12 +403,13 @@ pub fn hide_notification_previews() -> bool {
 /// - `Rate`: Rate, RateReceived
 pub fn should_notify(action: &mostro_core::prelude::Action) -> bool {
     use mostro_core::prelude::Action as A;
-    let settings = MOSTRO_SETTINGS.read();
+    let settings = MOSTRO_SETTINGS.peek();
 
     let is_trade = matches!(
         action,
         A::PayInvoice
             | A::PayBondInvoice
+            | A::AddBondInvoice
             | A::AddInvoice
             | A::FiatSentOk
             | A::Released
@@ -425,6 +426,10 @@ pub fn should_notify(action: &mostro_core::prelude::Action) -> bool {
             | A::BondSlashed
             | A::BondInvoiceAccepted
             | A::BondPayoutCompleted
+            | A::PayerDeclared
+            | A::PaymentHistory
+            | A::CashuEscrowLocked
+            | A::CashuPmSignature
     );
     if is_trade {
         return settings.notify_trade_updates;

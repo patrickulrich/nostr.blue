@@ -57,6 +57,7 @@ pub use nostrblue_protocol::path_validation;
 pub use nostrblue_protocol::{media, workout_merger};
 
 pub use nostrblue_core::utils::bolt11;
+#[allow(unused_imports)]
 pub use nostrblue_core::utils::calendar_time;
 pub use nostrblue_core::utils::custom_emoji;
 #[allow(unused_imports)]

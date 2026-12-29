@@ -20,6 +20,8 @@ use crate::hooks::use_stale_guard;
 pub struct VerticalLoader<Args: 'static> {
     #[cfg(all(target_arch = "wasm32", feature = "wasm_split"))]
     inner: &'static wasm_splitter::LazyLoader<Args, Element>,
+    #[cfg(all(target_arch = "wasm32", feature = "wasm_split"))]
+    loaded: &'static std::sync::atomic::AtomicBool,
     #[cfg(not(all(target_arch = "wasm32", feature = "wasm_split")))]
     entry: fn(Args) -> Element,
 }
@@ -49,8 +51,9 @@ impl<Args: 'static> VerticalLoader<Args> {
     #[cfg(all(target_arch = "wasm32", feature = "wasm_split"))]
     pub const fn from_wasm_split(
         inner: &'static wasm_splitter::LazyLoader<Args, Element>,
+        loaded: &'static std::sync::atomic::AtomicBool,
     ) -> Self {
-        Self { inner }
+        Self { inner, loaded }
     }
 
     #[cfg(not(all(target_arch = "wasm32", feature = "wasm_split")))]
@@ -58,12 +61,25 @@ impl<Args: 'static> VerticalLoader<Args> {
         Self { entry }
     }
 
+    /// Returns `true` if this split chunk is already loaded in memory.
+    #[cfg(all(target_arch = "wasm32", feature = "wasm_split"))]
+    pub fn is_loaded(&self) -> bool {
+        self.loaded.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// Trigger async download and instantiation of the split `.wasm` chunk.
     /// Returns `true` if the chunk is ready to invoke.
     pub async fn load(&self) -> bool {
         #[cfg(all(target_arch = "wasm32", feature = "wasm_split"))]
         {
-            self.inner.load().await
+            if self.loaded.load(std::sync::atomic::Ordering::Acquire) {
+                return true;
+            }
+            let ok = self.inner.load().await;
+            if ok {
+                self.loaded.store(true, std::sync::atomic::Ordering::Release);
+            }
+            ok
         }
         #[cfg(not(all(target_arch = "wasm32", feature = "wasm_split")))]
         {
@@ -76,7 +92,13 @@ impl<Args: 'static> VerticalLoader<Args> {
     pub fn try_call(&self, args: Args) -> Option<Element> {
         #[cfg(all(target_arch = "wasm32", feature = "wasm_split"))]
         {
-            self.inner.call(args).ok()
+            match self.inner.call(args) {
+                Ok(el) => {
+                    self.loaded.store(true, std::sync::atomic::Ordering::Release);
+                    Some(el)
+                }
+                Err(_) => None,
+            }
         }
         #[cfg(not(all(target_arch = "wasm32", feature = "wasm_split")))]
         {
@@ -95,7 +117,12 @@ macro_rules! define_vertical_loader {
             use wasm_splitter as wasm_split;
             static RAW_LOADER: wasm_split::LazyLoader<$args_ty, dioxus::prelude::Element> =
                 wasm_split::lazy_loader!(extern $mod_name fn $entry_fn(args: $args_ty) -> dioxus::prelude::Element);
-            $crate::components::lazy_vertical::VerticalLoader::from_wasm_split(&RAW_LOADER)
+            static LOADED_FLAG: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            $crate::components::lazy_vertical::VerticalLoader::from_wasm_split(
+                &RAW_LOADER,
+                &LOADED_FLAG,
+            )
         };
 
         #[cfg(not(all(target_arch = "wasm32", feature = "wasm_split")))]
@@ -134,7 +161,13 @@ pub fn LazyVerticalBoundary<Args: Clone + PartialEq + 'static>(
 
     #[cfg(all(target_arch = "wasm32", feature = "wasm_split"))]
     {
-        let mut load_state = use_signal(|| LoadState::Loading);
+        let mut load_state = use_signal(|| {
+            if loader.is_loaded() {
+                LoadState::Loaded
+            } else {
+                LoadState::Loading
+            }
+        });
         let stale = use_stale_guard();
         let nav = use_navigator();
 

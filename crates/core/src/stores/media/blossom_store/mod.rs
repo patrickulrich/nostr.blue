@@ -39,7 +39,7 @@ pub use transfer::{
     download_blob_checked, download_blob_with_payment, extract_image_placeholder_meta,
     import_blossom_uri, import_from_external_server, is_image_compressible, preflight_upload_check,
     report_blob_dual, upload_audio, upload_encrypted_blob, upload_encrypted_blob_ephemeral,
-    upload_file_with_meta, upload_file_with_options, upload_image_with_meta, ExternalImportSummary,
+    upload_encrypted_blob_with_keys, upload_file_with_meta, upload_file_with_options, upload_image_with_meta, ExternalImportSummary,
     PreflightCheckResult, PreflightStatus, UploadPath, UPLOAD_PROGRESS,
 };
 #[cfg(feature = "mostro")]

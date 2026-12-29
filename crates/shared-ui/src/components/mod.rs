@@ -19,6 +19,7 @@ pub mod author_header;
 pub mod blossom_library_picker;
 pub mod blossom_server_manager;
 pub mod blossom_server_select;
+pub mod chat_list_detail_shell;
 pub mod chat_timeline;
 pub mod client_initializing;
 pub mod composer;
@@ -77,6 +78,7 @@ pub use author_header::AuthorHeader;
 pub use blossom_library_picker::BlossomLibraryPicker;
 pub use blossom_server_manager::BlossomServerManager;
 pub use blossom_server_select::BlossomServerSelect;
+pub use chat_list_detail_shell::ChatListDetailShell;
 pub use chat_timeline::ChatTimeline;
 pub use client_initializing::ClientInitializing;
 pub use composer::{

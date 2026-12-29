@@ -30,6 +30,7 @@ pub fn DaemonDiscoveryModal(
     on_daemon_selected: EventHandler<()>,
 ) -> Element {
     let open = use_signal(|| true);
+    let toast = consume_toast();
     let mut is_loading = use_signal(|| true);
     let mut discovered_daemons = use_signal(Vec::<DiscoveredDaemon>::new);
     let mut error_message = use_signal(|| Option::<String>::None);
@@ -117,7 +118,6 @@ pub fn DaemonDiscoveryModal(
             };
             match switch_to_daemon_with_force(&daemon, force).await {
                 Ok(()) => {
-                    let toast = consume_toast();
                     toast.info(
                         "Daemon switched".to_string(),
                         ToastOptions::new().duration(Duration::from_secs(2)),
@@ -177,7 +177,6 @@ pub fn DaemonDiscoveryModal(
         spawn(async move {
             match switch_active_daemon(target, None, force).await {
                 Ok(()) => {
-                    let toast = consume_toast();
                     toast.info(
                         "Connected to custom daemon".to_string(),
                         ToastOptions::new().duration(Duration::from_secs(2)),

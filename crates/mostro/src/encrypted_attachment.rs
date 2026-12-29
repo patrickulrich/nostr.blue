@@ -23,8 +23,8 @@ use base64::Engine;
 pub const NONCE_SIZE: usize = 12;
 const TAG_SIZE: usize = 16; // ChaCha20-Poly1305 auth tag
 
-/// Maximum encrypted chat attachment plaintext size (10 MiB, unified across UI & crypto).
-pub const MAX_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
+/// Maximum encrypted chat attachment plaintext size (25 MiB, matching the protocol standard).
+pub const MAX_ATTACHMENT_BYTES: usize = 25 * 1024 * 1024;
 const MAX_FILE_SIZE: usize = MAX_ATTACHMENT_BYTES;
 
 /// Maximum encrypted Blossom blob size (`MAX_ATTACHMENT_BYTES + NONCE_SIZE + TAG_SIZE`).
@@ -49,13 +49,20 @@ pub struct AttachmentMeta {
     /// Blossom blob URL of the encrypted blob.
     #[serde(rename = "blossom_url", alias = "url")]
     pub blossom_url: String,
-    /// 24-char hex encoding of the 12-byte nonce.
+    /// 24-char hex encoding of the 12-byte nonce (optional in spec-format blobs
+    /// where the nonce is prepended to the encrypted payload).
+    #[serde(default)]
     pub nonce: String,
     /// Original (plaintext) MIME type.
+    #[serde(default = "default_attachment_mime")]
     pub mime_type: String,
     /// Original (plaintext) file size in bytes.
-    #[serde(rename = "original_size", alias = "size")]
+    #[serde(default, rename = "original_size", alias = "size")]
     pub original_size: u64,
+    /// Optional per-attachment 32-byte base64 key override (used by admin/observer
+    /// attachments so read-only `K_conv` observers can still decrypt attached files).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
     /// Original filename.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filename: Option<String>,
@@ -74,6 +81,10 @@ pub struct AttachmentMeta {
 }
 
 /// Attachment type discriminator matching the reference clients.
+fn default_attachment_mime() -> String {
+    "application/octet-stream".to_string()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum AttachmentKind {
     #[serde(rename = "file_encrypted")]
@@ -185,6 +196,30 @@ pub fn encode_nonce(nonce: &[u8; NONCE_SIZE]) -> String {
 }
 
 impl AttachmentMeta {
+    /// Parse the optional per-attachment base64-encoded 32-byte key override.
+    pub fn parse_key_override(&self) -> Result<Option<[u8; 32]>, String> {
+        let Some(ref raw) = self.key else {
+            return Ok(None);
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(trimmed)
+            .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(trimmed))
+            .map_err(|e| format!("invalid attachment base64 key: {e}"))?;
+        if bytes.len() != 32 {
+            return Err(format!(
+                "attachment key override must decode to 32 bytes, got {}",
+                bytes.len()
+            ));
+        }
+        let mut arr = [0u8; 32];
+        arr.copy_from_slice(&bytes);
+        Ok(Some(arr))
+    }
+
     /// Parse the nonce field as a 12-byte array.
     ///
     /// Tries hex first (spec format, 24 chars). Falls back to base64
@@ -476,6 +511,7 @@ mod tests {
             nonce: encode_nonce(&nonce),
             mime_type: "application/pdf".to_string(),
             original_size: 100,
+            key: None,
             filename: None,
             encrypted_size: None,
             file_type: None,
@@ -496,6 +532,7 @@ mod tests {
             nonce: legacy_encoded,
             mime_type: "application/pdf".to_string(),
             original_size: 100,
+            key: None,
             filename: None,
             encrypted_size: None,
             file_type: None,
@@ -528,6 +565,7 @@ mod tests {
             nonce: "abcdef0123456789abcdef0123456789abcdef0123456789".to_string()[..24].to_string(),
             mime_type: "image/png".to_string(),
             original_size: 12345,
+            key: None,
             filename: Some("photo.png".to_string()),
             encrypted_size: Some(12373),
             file_type: Some("image".to_string()),
@@ -557,6 +595,24 @@ mod tests {
         let legacy_json = r#"{"type":"file_encrypted","blossom_url":"https://x.test/b","nonce":"abcdef","mime_type":"text/plain","size":999}"#;
         let parsed: AttachmentMeta = serde_json::from_str(legacy_json).unwrap();
         assert_eq!(parsed.original_size, 999);
+    }
+
+    #[test]
+    fn test_attachment_meta_minimal_interop_and_key_override() {
+        let raw_key = [0x7au8; 32];
+        let b64_key = base64::engine::general_purpose::STANDARD.encode(raw_key);
+        // Minimal JSON omitting nonce, mime_type, and original_size (other clients).
+        let json = format!(
+            r#"{{"type":"image_encrypted","blossom_url":"blossom://{}","key":"{b64_key}"}}"#,
+            "aa".repeat(32)
+        );
+        let parsed: AttachmentMeta = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.kind, AttachmentKind::Image);
+        assert_eq!(parsed.nonce, "");
+        assert_eq!(parsed.mime_type, "application/octet-stream");
+        assert_eq!(parsed.original_size, 0);
+        assert_eq!(parsed.parse_key_override().unwrap(), Some(raw_key));
+        assert_eq!(MAX_ATTACHMENT_BYTES, 25 * 1024 * 1024);
     }
 
     #[test]
@@ -601,11 +657,11 @@ mod tests {
 
     #[test]
     fn test_attachment_size_cap_and_safe_inline_mime_allowlist() {
-        assert_eq!(MAX_ATTACHMENT_BYTES, 10 * 1024 * 1024);
+        assert_eq!(MAX_ATTACHMENT_BYTES, 25 * 1024 * 1024);
         assert_eq!(MAX_FILE_SIZE, MAX_ATTACHMENT_BYTES);
         assert_eq!(MAX_ENCRYPTED_BLOB_BYTES, MAX_ATTACHMENT_BYTES + NONCE_SIZE + TAG_SIZE);
 
-        // Oversized payload (> 10 MiB) must be rejected by both validator and encryptor.
+        // Oversized payload (> 25 MiB) must be rejected by both validator and encryptor.
         let oversized = vec![b'a'; MAX_ATTACHMENT_BYTES + 1];
         assert!(validate_and_inspect_attachment("big.txt", "text/plain", &oversized).is_err());
         let key = [0x11u8; 32];

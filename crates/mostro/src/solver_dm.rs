@@ -77,9 +77,8 @@ pub fn handoff_reason(subject: &str) -> String {
         .replace('_', " ")
 }
 
-/// Scan a DM body for the first valid UUID (used when `MessageKind.id` is `None`).
-pub fn extract_dispute_id_from_text(text: &str) -> Option<String> {
-    for token in text.split(|c: char| !c.is_ascii_hexdigit() && c != '-') {
+fn first_uuid_in_slice(s: &str) -> Option<String> {
+    for token in s.split(|c: char| !c.is_ascii_hexdigit() && c != '-') {
         if token.len() == 36
             && let Ok(uuid) = Uuid::parse_str(token)
         {
@@ -87,6 +86,20 @@ pub fn extract_dispute_id_from_text(text: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Extract the dispute UUID from a DM body when `MessageKind.id` is `None` (`L2`).
+///
+/// Inspects the first 2 header lines first so a UUID quoted deeper inside a
+/// chat transcript never hijacks the dispute link; falls back to scanning the
+/// full body only if no UUID appears in the header lines.
+pub fn extract_dispute_id_from_text(text: &str) -> Option<String> {
+    for line in text.lines().take(2) {
+        if let Some(id) = first_uuid_in_slice(line) {
+            return Some(id);
+        }
+    }
+    first_uuid_in_slice(text)
 }
 
 /// Parse and authenticate a kind-14 `Action::SendDm` from a trusted assistant
@@ -238,5 +251,20 @@ mod tests {
     fn caps_future_timestamps() {
         assert_eq!(capped_created_at(5_000, 1_000), 1_000);
         assert_eq!(capped_created_at(900, 1_000), 900);
+    }
+
+    #[test]
+    fn prefers_uuid_in_first_two_header_lines_over_body_transcript() {
+        let quoted = "11111111-1111-4111-8111-111111111111";
+        let text = format!(
+            "Escalation notice\nDispute: {DISPUTE}\nTranscript:\nBuyer mentioned order {quoted}"
+        );
+        assert_eq!(extract_dispute_id_from_text(&text).as_deref(), Some(DISPUTE));
+        // Falls back to body only if absent in first 2 lines.
+        let fallback_text = format!("Line 1\nLine 2\nReferenced dispute: {quoted}");
+        assert_eq!(
+            extract_dispute_id_from_text(&fallback_text).as_deref(),
+            Some(quoted)
+        );
     }
 }

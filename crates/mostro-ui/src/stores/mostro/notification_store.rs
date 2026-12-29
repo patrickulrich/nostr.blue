@@ -137,7 +137,7 @@ fn write_cache(list: &[MostroNotification]) -> Result<(), String> {
 /// Synchronously load the cache into the global signal. Call this at app
 /// init for instant notification list availability.
 pub fn init_from_cache() {
-    if NOTIFICATIONS.read().is_empty() {
+    if NOTIFICATIONS.peek().is_empty() {
         let cached = read_cache();
         if !cached.is_empty() {
             *NOTIFICATIONS.write() = cached;
@@ -338,7 +338,7 @@ pub async fn refresh_from_relays() -> Result<usize, String> {
     let pubkey_str = auth_store::get_pubkey().ok_or("Not authenticated")?;
     let pubkey = PublicKey::parse(&pubkey_str).map_err(|e| format!("Invalid pubkey: {e}"))?;
     let client = nostr_client::NOSTR_CLIENT
-        .read()
+        .peek()
         .as_ref()
         .ok_or("Client not initialized")?
         .clone();
@@ -377,7 +377,7 @@ pub async fn refresh_from_relays() -> Result<usize, String> {
 /// two if both present. Other fields refresh from remote (which is
 /// typically newer).
 fn merge_remote(remote: Vec<MostroNotification>) -> usize {
-    let local: Vec<MostroNotification> = NOTIFICATIONS.read().clone();
+    let local: Vec<MostroNotification> = NOTIFICATIONS.peek().clone();
     let merged = merge_lists_pure(local, remote);
     let count = merged.len();
     *NOTIFICATIONS.write() = merged.clone();
@@ -470,7 +470,7 @@ pub async fn publish() -> Result<(), String> {
     if !auth_store::is_authenticated() {
         return Err("Not authenticated".to_string());
     }
-    let snapshot: Vec<MostroNotification> = NOTIFICATIONS.read().clone();
+    let snapshot: Vec<MostroNotification> = NOTIFICATIONS.peek().clone();
     let _ = write_cache(&snapshot);
 
     if !*nostr_client::HAS_SIGNER.peek()

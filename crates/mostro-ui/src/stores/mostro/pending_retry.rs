@@ -2,9 +2,13 @@
 //! triggers an automatic `LastTradeIndex` sync.
 
 use crate::stores::mostro::take::{take_order, TakeRequest};
+use crate::stores::subscription_manager::{ReqWatcher, SubTarget};
 use crate::utils::nip69::P2POrder;
 use dioxus::prelude::*;
 use mostro_core::order::{Kind as MostroKind, SmallOrder, Status as MostroStatus};
+use mostro_core::prelude::{Action as MostroAction, Payload as MostroPayload};
+use nostr::prelude::{Filter, Kind};
+use std::time::Duration;
 
 /// Maximum lifetime (seconds) for a stashed retry intent before it expires.
 const RETRY_TTL_SECS: i64 = 300;
@@ -309,6 +313,33 @@ pub async fn execute_retry() -> Result<String, String> {
 
             super::client::ensure_node_relays_connected().await;
             let pow = super::client::resolve_effective_pow(&node, node_pk).await;
+
+            // Subscribe BEFORE sending (`C8`) so fast daemon ACKs (`NewOrder`,
+            // `PayBondInvoice`, `CantDo`) are captured immediately.
+            let reply_watch = if let Some(client) = crate::stores::nostr_client::get_client() {
+                let sub_filter = super::client::active_trade_filter(&[trade_keys.public_key()]);
+                let sub_targets: Vec<(nostr::types::RelayUrl, Vec<Filter>)> = node
+                    .relays
+                    .iter()
+                    .filter_map(|u| nostr::types::RelayUrl::parse(u).ok())
+                    .map(|url| (url, vec![sub_filter.clone()]))
+                    .collect();
+                if sub_targets.is_empty() {
+                    None
+                } else {
+                    ReqWatcher::open(
+                        client,
+                        SubTarget::Targeted(sub_targets),
+                        None,
+                        "mostro pending_retry new_order",
+                    )
+                    .await
+                    .ok()
+                }
+            } else {
+                None
+            };
+
             if let Err(e) = super::client::send_mostro_message(
                 &message,
                 &identity_keys,
@@ -319,11 +350,145 @@ pub async fn execute_retry() -> Result<String, String> {
             )
             .await
             {
+                if let Some(w) = reply_watch {
+                    w.close().await;
+                }
                 super::trade_store::remove(&placeholder_id);
+                super::creation_ledger::remove_by_order_id(&placeholder_id);
+                let _ = super::trade_store::publish().await;
                 return Err(format!("Retry send failed: {e}"));
             }
+
+            let mut final_order_id = placeholder_id.clone();
+            if let Some(mut watcher) = reply_watch {
+                let trade_pk_for_filter = trade_keys.public_key();
+                let trade_keys_for_unwrap = trade_keys.clone();
+                let (ack, _end) = watcher
+                    .wait(Duration::from_secs(8), move |event: nostr::event::Event| {
+                        let trade_keys = trade_keys_for_unwrap.clone();
+                        async move {
+                            if event.kind != Kind::GiftWrap
+                                && event.kind != Kind::PrivateDirectMessage
+                            {
+                                return None;
+                            }
+                            if !event
+                                .tags
+                                .public_keys()
+                                .any(|pk| pk == trade_pk_for_filter)
+                            {
+                                return None;
+                            }
+                            let unwrapped = match super::client::unwrap_mostro_response_from(
+                                &event,
+                                &trade_keys,
+                                &node_pk,
+                            )
+                            .await
+                            {
+                                Ok(Some(u)) => u,
+                                _ => return None,
+                            };
+                            let inner_req_id =
+                                unwrapped.message.get_inner_message_kind().request_id;
+                            if let (Some(expected), Some(actual)) = (req_id, inner_req_id)
+                                && actual != expected
+                            {
+                                return None;
+                            }
+                            let action = unwrapped
+                                .message
+                                .inner_action()
+                                .unwrap_or(MostroAction::CantDo);
+                            Some((event.id, action, unwrapped))
+                        }
+                    })
+                    .await;
+                watcher.close().await;
+
+                if let Some((ack_event_id, action, unwrapped)) = ack {
+                    super::dedup::mark_seen(ack_event_id);
+                    let inner = unwrapped.message.get_inner_message_kind();
+                    match action {
+                        MostroAction::CantDo => {
+                            let msg = match &inner.payload {
+                                Some(MostroPayload::CantDo(Some(r))) => {
+                                    super::helpers::cant_do_message(r)
+                                }
+                                _ => "Order rejected by daemon.".to_string(),
+                            };
+                            super::trade_store::remove(&placeholder_id);
+                            super::creation_ledger::remove_by_order_id(&placeholder_id);
+                            let _ = super::trade_store::publish().await;
+                            return Err(msg);
+                        }
+                        MostroAction::NewOrder | MostroAction::PayBondInvoice => {
+                            let mut real_id = inner.id.map(|u| u.to_string());
+                            let mut bond_bolt11 = None;
+                            match &inner.payload {
+                                Some(MostroPayload::Order(ord)) => {
+                                    if real_id.is_none() {
+                                        real_id = ord.id.map(|u| u.to_string());
+                                    }
+                                }
+                                Some(MostroPayload::PaymentRequest(maybe_ord, bolt11, _)) => {
+                                    if real_id.is_none() {
+                                        real_id = maybe_ord
+                                            .as_ref()
+                                            .and_then(|o| o.id.map(|u| u.to_string()));
+                                    }
+                                    bond_bolt11 = Some(bolt11.clone());
+                                }
+                                _ => {}
+                            }
+                            if let Some(rid) = real_id {
+                                let existing = super::trade_store::find_by_order_id(&rid)
+                                    .or_else(|| super::trade_store::find_by_order_id(&placeholder_id));
+                                if let Some(mut live) = existing {
+                                    live.order_id = rid.clone();
+                                    if live.d_tag.is_empty() {
+                                        live.d_tag = rid.clone();
+                                    }
+                                    if let Some(bolt11) = bond_bolt11 {
+                                        if live.status == super::trade_store::TradeStatus::Pending {
+                                            live.status =
+                                                super::trade_store::TradeStatus::WaitingMakerBond;
+                                        }
+                                        live.pending_hold_invoice = Some(bolt11);
+                                        live.is_bond_invoice = Some(true);
+                                    }
+                                    if rid != placeholder_id {
+                                        super::trade_store::remove(&placeholder_id);
+                                        super::creation_ledger::remove_by_order_id(&placeholder_id);
+                                    }
+                                    super::trade_store::upsert(live);
+                                    super::creation_ledger::append(
+                                        super::creation_ledger::CreationLedgerEntry {
+                                            order_id: rid.clone(),
+                                            role: super::trade_store::TradeRole::Maker,
+                                            kind: format!("{mostro_kind}"),
+                                            trade_index: Some(trade_index_used),
+                                            privacy_mode: is_privacy_trade,
+                                            my_trade_pubkey: Some(
+                                                trade_keys.public_key().to_hex(),
+                                            ),
+                                            daemon_pubkey: node.pubkey.clone(),
+                                            created_at: crate::platform::timestamp::now_secs()
+                                                as i64,
+                                            confirmed: true,
+                                        },
+                                    );
+                                    final_order_id = rid;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
             let _ = super::trade_store::publish().await;
-            Ok(placeholder_id)
+            Ok(final_order_id)
         }
     }
 }

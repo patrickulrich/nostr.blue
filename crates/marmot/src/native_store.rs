@@ -1,0 +1,348 @@
+//! Native encrypted SQLite persistence backend for [`crate::mdk_storage::MarmotEngineStorage`]
+//! and decrypted Marmot chat timelines.
+//!
+//! Uses workspace `rusqlite 0.38` (bundled SQLite, zero OpenSSL) in WAL mode with
+//! per-row `ChaCha20-Poly1305` encryption keyed by a random 32-byte per-account DEK
+//! held in OS Keyring / Android Keystore (`nostrblue_platform::secure_storage`).
+
+#![cfg(not(target_arch = "wasm32"))]
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::{ChaCha20Poly1305, Nonce};
+use nostrblue_protocol::marmot_types::{
+    DecryptedMarmotMessage, LoadedMarmotPartitions, StoragePartitionOp,
+};
+use rusqlite::{Connection, TransactionBehavior, params};
+use std::path::Path;
+use zeroize::Zeroizing;
+
+const AAD_PREFIX: &str = "nostrblue:marmot-mdk-v1:";
+const ACCOUNT_PARTITION_KEY: &str = "account";
+const GROUP_PARTITION_PREFIX: &str = "group:";
+
+pub struct NativeMarmotStore {
+    conn: Connection,
+    account_pubkey_hex: String,
+    dek: Zeroizing<[u8; 32]>,
+}
+
+impl NativeMarmotStore {
+    /// Open or create `<path>` encrypted with `dek` (32-byte random per-account DEK).
+    pub fn open(
+        path: &Path,
+        account_pubkey_hex: &str,
+        dek: [u8; 32],
+    ) -> Result<Self, String> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed creating Marmot DB directory: {e}"))?;
+        }
+        let conn = Connection::open(path)
+            .map_err(|e| format!("Failed opening Marmot SQLite DB: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = std::fs::metadata(path) {
+                let mut perms = meta.permissions();
+                perms.set_mode(0o600);
+                let _ = std::fs::set_permissions(path, perms);
+            }
+        }
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = FULL;
+             PRAGMA foreign_keys = ON;
+             PRAGMA busy_timeout = 5000;
+             CREATE TABLE IF NOT EXISTS partitions (
+                 pkey TEXT PRIMARY KEY,
+                 nonce BLOB NOT NULL,
+                 ciphertext BLOB NOT NULL,
+                 updated_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS chat_messages (
+                 group_id TEXT NOT NULL,
+                 event_id TEXT NOT NULL,
+                 kind INTEGER NOT NULL,
+                 created_at INTEGER NOT NULL,
+                 expires_at INTEGER,
+                 nonce BLOB NOT NULL,
+                 ciphertext BLOB NOT NULL,
+                 PRIMARY KEY (group_id, event_id)
+             );
+             CREATE INDEX IF NOT EXISTS idx_chat_messages_group_time
+                 ON chat_messages (group_id, created_at ASC);
+             CREATE INDEX IF NOT EXISTS idx_chat_messages_expires
+                 ON chat_messages (expires_at) WHERE expires_at IS NOT NULL;",
+        )
+        .map_err(|e| format!("Failed initializing Marmot SQLite schema: {e}"))?;
+
+        Ok(Self {
+            conn,
+            account_pubkey_hex: account_pubkey_hex.to_ascii_lowercase(),
+            dek: Zeroizing::new(dek),
+        })
+    }
+
+    /// Open an in-memory encrypted store for unit/integration tests.
+    pub fn open_in_memory(account_pubkey_hex: &str, dek: [u8; 32]) -> Result<Self, String> {
+        let conn = Connection::open_in_memory()
+            .map_err(|e| format!("Failed opening in-memory Marmot SQLite DB: {e}"))?;
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE IF NOT EXISTS partitions (
+                 pkey TEXT PRIMARY KEY,
+                 nonce BLOB NOT NULL,
+                 ciphertext BLOB NOT NULL,
+                 updated_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS chat_messages (
+                 group_id TEXT NOT NULL,
+                 event_id TEXT NOT NULL,
+                 kind INTEGER NOT NULL,
+                 created_at INTEGER NOT NULL,
+                 expires_at INTEGER,
+                 nonce BLOB NOT NULL,
+                 ciphertext BLOB NOT NULL,
+                 PRIMARY KEY (group_id, event_id)
+             );",
+        )
+        .map_err(|e| format!("Failed initializing in-memory Marmot SQLite schema: {e}"))?;
+        Ok(Self {
+            conn,
+            account_pubkey_hex: account_pubkey_hex.to_ascii_lowercase(),
+            dek: Zeroizing::new(dek),
+        })
+    }
+
+    pub fn account_pubkey_hex(&self) -> &str {
+        &self.account_pubkey_hex
+    }
+
+    fn seal(&self, aad_key: &str, plaintext: &[u8]) -> Result<([u8; 12], Vec<u8>), String> {
+        let mut nonce = [0u8; 12];
+        getrandom::getrandom(&mut nonce)
+            .map_err(|e| format!("OS entropy unavailable for SQLite seal: {e}"))?;
+        let aad = format!("{AAD_PREFIX}{}:{aad_key}", self.account_pubkey_hex);
+        let cipher = ChaCha20Poly1305::new(self.dek.as_ref().into());
+        let ciphertext = cipher
+            .encrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: plaintext,
+                    aad: aad.as_bytes(),
+                },
+            )
+            .map_err(|_| "Marmot partition AEAD encryption failed".to_string())?;
+        Ok((nonce, ciphertext))
+    }
+
+    fn open_row(&self, aad_key: &str, nonce: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, String> {
+        if nonce.len() != 12 {
+            return Err(format!("Invalid Marmot DB nonce length for `{aad_key}`"));
+        }
+        let aad = format!("{AAD_PREFIX}{}:{aad_key}", self.account_pubkey_hex);
+        let cipher = ChaCha20Poly1305::new(self.dek.as_ref().into());
+        cipher
+            .decrypt(
+                Nonce::from_slice(nonce),
+                Payload {
+                    msg: ciphertext,
+                    aad: aad.as_bytes(),
+                },
+            )
+            .map_err(|_| format!("Marmot partition AEAD decryption failed for `{aad_key}`"))
+    }
+
+    /// Load and decrypt every persisted account & group partition.
+    pub fn load_all_partitions(&self) -> Result<LoadedMarmotPartitions, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT pkey, nonce, ciphertext FROM partitions ORDER BY pkey")
+            .map_err(|e| format!("Failed preparing partition load: {e}"))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Vec<u8>>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                ))
+            })
+            .map_err(|e| format!("Failed querying Marmot partitions: {e}"))?;
+
+        let mut loaded = LoadedMarmotPartitions::default();
+        for row in rows {
+            let (pkey, nonce, ciphertext) =
+                row.map_err(|e| format!("Failed reading Marmot partition row: {e}"))?;
+            let plain = self.open_row(&pkey, &nonce, &ciphertext)?;
+            let b64 = BASE64_STANDARD.encode(&plain);
+            if pkey == ACCOUNT_PARTITION_KEY {
+                loaded.account_b64 = Some(b64);
+            } else if let Some(gid_hex) = pkey.strip_prefix(GROUP_PARTITION_PREFIX) {
+                loaded.groups.push((gid_hex.to_string(), b64));
+            }
+        }
+        Ok(loaded)
+    }
+
+    /// Atomically commit all dirty `StoragePartitionOp`s inside one `BEGIN IMMEDIATE` transaction.
+    pub fn apply_partition_ops(
+        &mut self,
+        ops: &[StoragePartitionOp],
+        now_secs: u64,
+    ) -> Result<(), String> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        let mut prepared_puts: Vec<(String, [u8; 12], Vec<u8>)> = Vec::new();
+        let mut prepared_deletes: Vec<String> = Vec::new();
+        for op in ops {
+            match op {
+                StoragePartitionOp::PutAccount { bytes_b64 } => {
+                    let raw = BASE64_STANDARD
+                        .decode(bytes_b64.as_bytes())
+                        .map_err(|e| format!("Invalid account partition base64: {e}"))?;
+                    let (nonce, ct) = self.seal(ACCOUNT_PARTITION_KEY, &raw)?;
+                    prepared_puts.push((ACCOUNT_PARTITION_KEY.to_string(), nonce, ct));
+                }
+                StoragePartitionOp::PutGroup {
+                    group_id_hex,
+                    bytes_b64,
+                } => {
+                    let raw = BASE64_STANDARD
+                        .decode(bytes_b64.as_bytes())
+                        .map_err(|e| format!("Invalid group partition base64: {e}"))?;
+                    let pkey = format!("{GROUP_PARTITION_PREFIX}{group_id_hex}");
+                    let (nonce, ct) = self.seal(&pkey, &raw)?;
+                    prepared_puts.push((pkey, nonce, ct));
+                }
+                StoragePartitionOp::DeleteGroup { group_id_hex } => {
+                    prepared_deletes.push(format!("{GROUP_PARTITION_PREFIX}{group_id_hex}"));
+                }
+            }
+        }
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| format!("Failed beginning Marmot SQLite tx: {e}"))?;
+        for (pkey, nonce, ct) in prepared_puts {
+            tx.execute(
+                "INSERT INTO partitions (pkey, nonce, ciphertext, updated_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(pkey) DO UPDATE SET
+                    nonce = excluded.nonce,
+                    ciphertext = excluded.ciphertext,
+                    updated_at = excluded.updated_at",
+                params![pkey, nonce.as_slice(), ct.as_slice(), now_secs as i64],
+            )
+            .map_err(|e| format!("Failed writing Marmot partition: {e}"))?;
+        }
+        for pkey in prepared_deletes {
+            tx.execute("DELETE FROM partitions WHERE pkey = ?1", params![pkey])
+                .map_err(|e| format!("Failed deleting Marmot partition: {e}"))?;
+        }
+        tx.commit()
+            .map_err(|e| format!("Failed committing Marmot partition tx: {e}"))?;
+        Ok(())
+    }
+
+    /// Persist decrypted timeline messages for a group atomically.
+    pub fn upsert_chat_messages(&mut self, messages: &[DecryptedMarmotMessage]) -> Result<(), String> {
+        if messages.is_empty() {
+            return Ok(());
+        }
+        let mut sealed = Vec::with_capacity(messages.len());
+        for msg in messages {
+            let aad_key = format!("msg:{}:{}", msg.mls_group_id_hex, msg.event_id);
+            let json = serde_json::to_vec(msg)
+                .map_err(|e| format!("Failed encoding Marmot chat message: {e}"))?;
+            let (nonce, ct) = self.seal(&aad_key, &json)?;
+            sealed.push((msg, nonce, ct));
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| format!("Failed starting Marmot chat message tx: {e}"))?;
+        for (msg, nonce, ct) in sealed {
+            tx.execute(
+                "INSERT INTO chat_messages (group_id, event_id, kind, created_at, expires_at, nonce, ciphertext)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(group_id, event_id) DO UPDATE SET
+                    kind = excluded.kind,
+                    created_at = excluded.created_at,
+                    expires_at = excluded.expires_at,
+                    nonce = excluded.nonce,
+                    ciphertext = excluded.ciphertext",
+                params![
+                    msg.mls_group_id_hex,
+                    msg.event_id,
+                    i64::from(msg.kind),
+                    msg.created_at as i64,
+                    msg.expires_at.map(|v| v as i64),
+                    nonce.as_slice(),
+                    ct.as_slice(),
+                ],
+            )
+            .map_err(|e| format!("Failed writing Marmot chat message: {e}"))?;
+        }
+        tx.commit()
+            .map_err(|e| format!("Failed committing Marmot chat messages: {e}"))?;
+        Ok(())
+    }
+
+    /// Load all persisted decrypted timeline messages grouped by `mls_group_id_hex`.
+    pub fn load_all_chat_messages(&self) -> Result<Vec<DecryptedMarmotMessage>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT group_id, event_id, nonce, ciphertext
+                 FROM chat_messages
+                 ORDER BY created_at ASC, event_id ASC",
+            )
+            .map_err(|e| format!("Failed preparing Marmot chat message load: {e}"))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                    row.get::<_, Vec<u8>>(3)?,
+                ))
+            })
+            .map_err(|e| format!("Failed querying Marmot chat messages: {e}"))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (group_id, event_id, nonce, ct) =
+                row.map_err(|e| format!("Failed reading Marmot chat message row: {e}"))?;
+            let aad_key = format!("msg:{group_id}:{event_id}");
+            let plain = self.open_row(&aad_key, &nonce, &ct)?;
+            let msg: DecryptedMarmotMessage = serde_json::from_slice(&plain)
+                .map_err(|e| format!("Failed decoding Marmot chat message: {e}"))?;
+            out.push(msg);
+        }
+        Ok(out)
+    }
+
+    /// Prune expired disappearing messages (`expires_at <= now_secs`).
+    pub fn prune_expired_chat_messages(&mut self, now_secs: u64) -> Result<usize, String> {
+        self.conn
+            .execute(
+                "DELETE FROM chat_messages WHERE expires_at IS NOT NULL AND expires_at <= ?1",
+                params![now_secs as i64],
+            )
+            .map_err(|e| format!("Failed pruning expired Marmot messages: {e}"))
+    }
+
+    /// Delete all persisted chat messages for a forgotten/removed group.
+    pub fn delete_group_chat_messages(&mut self, group_id_hex: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "DELETE FROM chat_messages WHERE group_id = ?1",
+                params![group_id_hex],
+            )
+            .map_err(|e| format!("Failed deleting Marmot group chat messages: {e}"))?;
+        Ok(())
+    }
+}

@@ -83,6 +83,7 @@ test('progressive vertical routes load cleanly (and defer wasm-split chunks when
     ['/mostro', 'mostro'],
     ['/wallet', 'wallets'],
     ['/games/chess', 'games_chess'],
+    ['/marmot', 'marmot'],
     ['/settings', 'settings_ops'],
   ];
 

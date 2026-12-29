@@ -34,6 +34,7 @@
 use crate::platform::timestamp;
 use crate::stores::mostro::trade_store::{self, CancelInitiator, TradeRole, TradeStatus};
 use crate::stores::mostro::creation_ledger;
+use dioxus::prelude::ReadableExt;
 
 /// Default terminal-trade age limit (30 days). Phase 7.5: overridden at
 /// runtime by `MostroSettings::trade_history_expiration_days` (see
@@ -105,13 +106,21 @@ pub async fn run_all_cleanup_loops() {
         return;
     };
     loop {
-        let _ = tokio::join!(
-            run_terminal_gc_once(),
-            run_orphan_cleanup_once(),
+        // L3: short-circuit when logged out or there are no local trades to clean.
+        if crate::stores::auth_store::is_authenticated() && !trade_store::TRADES.peek().is_empty() {
+            let _ = tokio::join!(
+                run_terminal_gc_once(),
+                run_orphan_cleanup_once(),
+                crate::platform::timer::sleep(std::time::Duration::from_secs(
+                    ORPHAN_INTERVAL_SECS.min(INTERVAL_SECS),
+                )),
+            );
+        } else {
             crate::platform::timer::sleep(std::time::Duration::from_secs(
                 ORPHAN_INTERVAL_SECS.min(INTERVAL_SECS),
-            )),
-        );
+            ))
+            .await;
+        }
     }
 }
 
@@ -153,14 +162,15 @@ fn cleanup_expired() -> usize {
     let default_bonds_enabled = crate::stores::mostro::node_config::try_get()
         .map(|cfg| cfg.bond_enabled)
         .or_else(|| {
-            crate::stores::mostro::node_config::MOSTRO_NODE_INFO()
+            crate::stores::mostro::node_config::MOSTRO_NODE_INFO
+                .peek()
                 .as_ref()
                 .map(|info| info.bond_enabled)
         })
         .unwrap_or(false);
 
     let max_age = effective_max_age_secs();
-    let trades = trade_store::TRADES();
+    let trades = trade_store::TRADES.peek().clone();
     let expired_ids: Vec<String> = trades
         .iter()
         .filter(|t| {
@@ -307,11 +317,12 @@ fn is_placeholder_maker_id(id: &str) -> bool {
 
 fn cleanup_orphans() -> usize {
     let now = timestamp::now_secs() as i64;
-    let trades = trade_store::TRADES();
+    let trades = trade_store::TRADES.peek().clone();
     // Only exempt *confirmed* ledger entries — unconfirmed pre-send placeholder
     // entries whose daemon ACK never arrived must still be eligible for orphan cleanup.
     let confirmed_ledger_ids: std::collections::HashSet<String> =
-        creation_ledger::CREATION_LEDGER()
+        creation_ledger::CREATION_LEDGER
+            .peek()
             .iter()
             .filter(|e| e.confirmed)
             .map(|e| e.order_id.clone())

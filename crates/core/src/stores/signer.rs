@@ -105,24 +105,27 @@ pub fn is_active_signer_local() -> bool {
     matches!(get_signer(), Some(SignerType::Keys(_)))
 }
 
-/// Unwrap and validate a NIP-59 gift wrap event with typed error classification.
+/// Result of unwrapping a NIP-59 gift wrap while preserving the exact decrypted
+/// `seal_json` and `rumor_json` strings produced during the two NIP-44 calls.
 ///
-/// Enforces all NIP-59 invariants:
-/// 1. Outer event has `Kind::GiftWrap` and valid id + Schnorr signature.
-/// 2. Decrypted seal has `Kind::Seal`, valid id + Schnorr signature, and **no tags**
-///    (prevents smuggling a relay-indexed signed event as a seal).
-/// 3. Decrypted rumor has a valid recomputed `id` (`UnsignedEvent::verify_id`) and
-///    `rumor.pubkey == seal.pubkey`.
-///
-/// Structural/cryptographic verification failures always return
-/// [`UnwrapError::Permanent`]. `nip44_decrypt` failures return `Permanent` when
-/// `is_local_deterministic_signer` is `true` (local `Keys`) and `Transient` for
-/// external signers (`BrowserExtension`, `NostrConnect`, `AndroidSigner`).
-pub async fn unwrap_gift_wrap_typed(
+/// Forwarding `(seal_json, rumor_json)` into MDK's `NostrInboxSealer` via a
+/// pre-decrypted signer lets MDK run 100% of its `kind 442` / `444` / `1159`
+/// verification without prompting NIP-07 / NIP-46 / NIP-55 signers a second time.
+#[derive(Clone, Debug)]
+pub struct UnwrappedGiftWithRaw {
+    pub unwrapped: nostr::nips::nip59::UnwrappedGift,
+    pub seal_json: String,
+    pub rumor_json: String,
+}
+
+/// Unwrap and validate a NIP-59 gift wrap event with typed error classification,
+/// returning both the verified [`UnwrappedGift`] and the raw decrypted JSON
+/// strings (`seal_json`, `rumor_json`) using the exact same two NIP-44 decrypt calls.
+pub async fn unwrap_gift_wrap_typed_with_raw(
     signer: &dyn BlueSigner,
     gift_wrap: &Event,
     is_local_deterministic_signer: bool,
-) -> Result<nostr::nips::nip59::UnwrappedGift, UnwrapError> {
+) -> Result<UnwrappedGiftWithRaw, UnwrapError> {
     use nostr::event::Kind;
     let classify_decrypt = |e: String| {
         if is_local_deterministic_signer {
@@ -192,10 +195,25 @@ pub async fn unwrap_gift_wrap_typed(
             "gift wrap sender mismatch: rumor pubkey != seal pubkey".to_string(),
         ));
     }
-    Ok(nostr::nips::nip59::UnwrappedGift {
-        sender: seal.pubkey,
-        rumor,
+    Ok(UnwrappedGiftWithRaw {
+        unwrapped: nostr::nips::nip59::UnwrappedGift {
+            sender: seal.pubkey,
+            rumor,
+        },
+        seal_json,
+        rumor_json,
     })
+}
+
+/// Unwrap and validate a NIP-59 gift wrap event with typed error classification.
+pub async fn unwrap_gift_wrap_typed(
+    signer: &dyn BlueSigner,
+    gift_wrap: &Event,
+    is_local_deterministic_signer: bool,
+) -> Result<nostr::nips::nip59::UnwrappedGift, UnwrapError> {
+    unwrap_gift_wrap_typed_with_raw(signer, gift_wrap, is_local_deterministic_signer)
+        .await
+        .map(|w| w.unwrapped)
 }
 
 /// Unwrap and validate a NIP-59 gift wrap event using the unified [`BlueSigner`].

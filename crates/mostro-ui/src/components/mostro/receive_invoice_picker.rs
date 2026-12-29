@@ -161,6 +161,14 @@ pub fn ReceiveInvoicePicker(
     /// no saved Mostro default Lightning Address is configured.
     #[props(default = false)]
     auto_prefill_lud16: bool,
+    /// Optional pinned daemon config for the trade being acted on (`H5`).
+    /// When `None`, falls back to the globally active `MOSTRO_NODE_CONFIG`.
+    #[props(default)]
+    daemon_config: Option<mostro::MostroNodeConfig>,
+    /// Enforce the daemon's `min_order_amount` on fixed invoices (`true` for
+    /// trade payouts; `false` for slashed-bond payouts per `mostro/src/lightning/invoice.rs:279`).
+    #[props(default = true)]
+    enforce_min_order: bool,
     #[props(default = "Payout Invoice or Lightning Address".to_string())] label: String,
     #[props(default)] placeholder: Option<String>,
     #[props(default)] helper_text: Option<String>,
@@ -180,7 +188,7 @@ pub fn ReceiveInvoicePicker(
     let mut local_err = use_signal(|| Option::<String>::None);
     let mut prefilled_once = use_signal(|| false);
 
-    let node_cfg = mostro::MOSTRO_NODE_CONFIG.read().clone();
+    let node_cfg = daemon_config.or_else(|| mostro::MOSTRO_NODE_CONFIG.read().clone());
     let safe_nwc_expiry = node_cfg
         .as_ref()
         .map(|c| c.safe_invoice_expiry_secs())
@@ -192,7 +200,11 @@ pub fn ReceiveInvoicePicker(
     let min_invoice_window_secs = node_cfg
         .as_ref()
         .and_then(|c| c.invoice_expiration_window);
-    let min_order_sats = node_cfg.as_ref().and_then(|c| c.min_order_amount);
+    let min_order_sats = if enforce_min_order {
+        node_cfg.as_ref().and_then(|c| c.min_order_amount)
+    } else {
+        None
+    };
 
     let saved_lud16 = crate::stores::ui::p2p_settings::default_ln_address();
     let profile_lud16 = auth_store::get_pubkey()

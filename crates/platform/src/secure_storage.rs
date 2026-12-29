@@ -607,6 +607,71 @@ pub async fn delete_blob(key: &str) -> Result<(), String> {
     }
 }
 
+/// Atomically encrypt and persist a batch of large blobs (`puts`) and remove
+/// deleted blob keys (`deletes`) inside one IndexedDB write transaction on Web
+/// (preserving WebCrypto AES-GCM + AAD, passphrase lock, rekey, and wipe).
+pub async fn set_blobs_batch(puts: &[(&str, &str)], deletes: &[&str]) -> Result<(), String> {
+    if puts.is_empty() && deletes.is_empty() {
+        return Ok(());
+    }
+    #[cfg(all(feature = "web", target_arch = "wasm32"))]
+    {
+        web_vault::set_blobs_batch(puts, deletes).await
+    }
+    #[cfg(feature = "native")]
+    {
+        let owned_puts: Vec<(String, ZeroizeString)> = puts
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), ZeroizeString((*v).to_string())))
+            .collect();
+        let owned_deletes: Vec<String> = deletes.iter().map(|k| (*k).to_string()).collect();
+        tokio::task::spawn_blocking(move || {
+            if !owned_puts.is_empty() {
+                let master_key = get_or_create_blob_master_key()?;
+                for (key, plain) in &owned_puts {
+                    let sealed = nostrblue_protocol::local_blob::seal_local_blob(
+                        &master_key,
+                        key,
+                        plain,
+                    )?;
+                    blob_backend::write_raw_sync(key, &sealed)?;
+                }
+            }
+            for key in &owned_deletes {
+                let _ = delete_secret(key);
+                blob_backend::delete_raw_sync(key)?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| format!("secure_storage::set_blobs_batch task failed: {e}"))?
+    }
+    #[cfg(not(any(feature = "native", all(feature = "web", target_arch = "wasm32"))))]
+    {
+        for (key, plain) in puts {
+            set_blob(key, plain).await?;
+        }
+        for key in deletes {
+            delete_blob(key).await?;
+        }
+        Ok(())
+    }
+}
+
+/// List all blob keys currently stored in the encrypted blob store whose key
+/// starts with `prefix`.
+pub async fn list_blob_keys_with_prefix(prefix: &str) -> Result<Vec<String>, String> {
+    #[cfg(all(feature = "web", target_arch = "wasm32"))]
+    {
+        web_vault::list_blob_keys_with_prefix(prefix).await
+    }
+    #[cfg(not(all(feature = "web", target_arch = "wasm32")))]
+    {
+        let _ = prefix;
+        Ok(Vec::new())
+    }
+}
+
 /// Returns true if a browser `localStorage` key holds sensitive credential data
 /// that must be migrated into the encrypted WebCrypto IndexedDB vault and purged
 /// from plaintext `localStorage`.
@@ -1626,6 +1691,63 @@ mod web_vault {
         let _io_guard = VAULT_IO_LOCK.lock().await;
         let db = open_db().await?;
         db.delete(STORE_BLOBS, key).await
+    }
+
+    pub async fn set_blobs_batch(
+        puts: &[(&str, &str)],
+        deletes: &[&str],
+    ) -> Result<(), String> {
+        let _io_guard = VAULT_IO_LOCK.lock().await;
+        let (epoch, active_key) = STATE.with(|s| {
+            let st = s.borrow();
+            if !st.initialized || !st.supported {
+                return Err("WebCrypto IndexedDB vault unavailable".to_string());
+            }
+            if let Some(ref err) = st.vault_error {
+                return Err(err.clone());
+            }
+            if st.locked {
+                return Err("Web vault is locked".to_string());
+            }
+            let key = st
+                .active_key
+                .clone()
+                .ok_or_else(|| "Web vault key unavailable".to_string())?;
+            Ok((st.epoch, key))
+        })?;
+        let db = open_db().await?;
+        let mut encrypted_puts: Vec<(&str, String)> = Vec::with_capacity(puts.len());
+        for &(key, plaintext) in puts {
+            let enc = wc_encrypt(&active_key, &blob_aad(key), plaintext.as_bytes()).await?;
+            encrypted_puts.push((key, enc));
+        }
+        let still_valid = STATE.with(|s| {
+            let st = s.borrow();
+            st.supported && st.vault_error.is_none() && !st.locked && st.epoch == epoch
+        });
+        if !still_valid {
+            return Err("Web vault locked or rekeyed before blob batch write completed".to_string());
+        }
+        let mut writing = db.writing(&[STORE_BLOBS])?;
+        for (key, enc) in &encrypted_puts {
+            writing.put(STORE_BLOBS, key, enc)?;
+        }
+        for key in deletes {
+            writing.delete(STORE_BLOBS, key)?;
+        }
+        writing.commit(STORE_BLOBS).await
+    }
+
+    pub async fn list_blob_keys_with_prefix(prefix: &str) -> Result<Vec<String>, String> {
+        let _io_guard = VAULT_IO_LOCK.lock().await;
+        let db = open_db().await?;
+        let all_blobs = db.get_all(STORE_BLOBS).await?;
+        let mut keys: Vec<String> = all_blobs
+            .into_iter()
+            .filter_map(|(k, _)| k.starts_with(prefix).then_some(k))
+            .collect();
+        keys.sort();
+        Ok(keys)
     }
 
     /// Re-encrypt all blobs and secrets atomically from `old_key` -> `new_key`,

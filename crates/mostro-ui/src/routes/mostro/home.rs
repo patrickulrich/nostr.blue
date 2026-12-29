@@ -44,6 +44,7 @@ use crate::utils::nip69::{OrderStatus, OrderType, P2POrder};
 use dioxus::web::WebEventExt;
 use dioxus::prelude::*;
 use nostr::prelude::*;
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -95,6 +96,14 @@ fn UpdatedAgoLabel(updated_at: u64) -> Element {
 #[component]
 pub fn MostroHome() -> Element {
     let nav = use_navigator();
+    let toast = consume_toast();
+    // Auto-hydrate Mostro keys immediately once the user creates/imports a Funding Key (`C6b`).
+    use_effect(move || {
+        let funds_ready = *nostrblue_core::stores::onboarding_keys::FUNDS_KEY_READY.read();
+        if funds_ready && try_get_mostro_keys().is_none() {
+            mostro::keys::init();
+        }
+    });
     let mut loading = use_signal(|| p2p_store::get_all_cached_orders().is_empty());
     let mut refreshing = use_signal(|| false);
     let mut last_updated_at = use_signal(crate::platform::timestamp::now_secs);
@@ -747,8 +756,25 @@ pub fn MostroHome() -> Element {
                                                         let relays = relays.clone();
                                                         switching_community.set(Some(pk.clone()));
                                                         spawn(async move {
-                                                            if let Ok(cfg) = MostroNodeConfig::new(pk, relays, Some(region)) {
-                                                                let _ = mostro::discovery::switch_active_daemon(cfg, None, true).await;
+                                                            match MostroNodeConfig::new(pk, relays, Some(region)) {
+                                                                Ok(cfg) => {
+                                                                    if let Err(e) = mostro::discovery::switch_active_daemon(cfg, None, true).await {
+                                                                        toast.error(
+                                                                            "Failed to switch daemon".to_string(),
+                                                                            ToastOptions::new()
+                                                                                .description(e)
+                                                                                .duration(Duration::from_secs(5)),
+                                                                        );
+                                                                    }
+                                                                }
+                                                                Err(e) => {
+                                                                    toast.error(
+                                                                        "Invalid daemon config".to_string(),
+                                                                        ToastOptions::new()
+                                                                            .description(e)
+                                                                            .duration(Duration::from_secs(5)),
+                                                                    );
+                                                                }
                                                             }
                                                             switching_community.set(None);
                                                         });

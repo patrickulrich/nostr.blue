@@ -72,6 +72,7 @@ pub enum CreateAction {
     Site,
     WebBookmark,
     DirectMessage,
+    MarmotGroup,
 }
 
 impl CreateAction {
@@ -119,6 +120,7 @@ impl CreateAction {
         Self::Site,
         Self::WebBookmark,
         Self::DirectMessage,
+        Self::MarmotGroup,
     ];
 
     /// Stable wire/storage identifier (snake_case).
@@ -166,6 +168,7 @@ impl CreateAction {
             Self::Site => "site",
             Self::WebBookmark => "web_bookmark",
             Self::DirectMessage => "direct_message",
+            Self::MarmotGroup => "marmot_group",
         }
     }
 
@@ -214,6 +217,7 @@ impl CreateAction {
             "site" | "nsite" | "napplet" => Some(Self::Site),
             "web_bookmark" | "webbookmark" => Some(Self::WebBookmark),
             "direct_message" | "dm" | "message" => Some(Self::DirectMessage),
+            "marmot_group" | "marmot" | "mls" => Some(Self::MarmotGroup),
             _ => None,
         }
     }
@@ -263,6 +267,7 @@ impl CreateAction {
             Self::Site => "Site",
             Self::WebBookmark => "Web Link",
             Self::DirectMessage => "Message",
+            Self::MarmotGroup => "Marmot",
         }
     }
 
@@ -311,6 +316,7 @@ impl CreateAction {
             Self::Site => "Publish Site or Napplet",
             Self::WebBookmark => "Save Web Bookmark",
             Self::DirectMessage => "New Direct Message",
+            Self::MarmotGroup => "New Encrypted Marmot Chat",
         }
     }
 
@@ -359,6 +365,7 @@ impl CreateAction {
             Self::Site => "text-cyan-500",
             Self::WebBookmark => "text-cyan-500",
             Self::DirectMessage => "text-blue-500",
+            Self::MarmotGroup => "text-emerald-500",
         }
     }
 
@@ -407,6 +414,7 @@ impl CreateAction {
             Self::Site => "bg-cyan-500/12",
             Self::WebBookmark => "bg-cyan-500/12",
             Self::DirectMessage => "bg-blue-500/12",
+            Self::MarmotGroup => "bg-emerald-500/12",
         }
     }
 
@@ -523,6 +531,7 @@ impl CreateAction {
             Self::Site => Some(Route::SiteNew {}),
             Self::WebBookmark => Some(Route::WebBookmarks {}),
             Self::DirectMessage => Some(Route::DMs {}),
+            Self::MarmotGroup => Some(Route::MarmotNew {}),
         }
     }
 
@@ -786,6 +795,7 @@ pub fn context_action_for_route(route: &Route) -> Option<CreateAction> {
             Section::Sites => Some(CreateAction::Site),
             Section::WebBookmarks => Some(CreateAction::WebBookmark),
             Section::DMs => Some(CreateAction::DirectMessage),
+            Section::Marmot => Some(CreateAction::MarmotGroup),
             Section::Home
             | Section::Explore
             | Section::Maps

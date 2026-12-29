@@ -1,65 +1,237 @@
-//! Platform-dispatched Marmot OpenMLS engine client:
+//! Platform-dispatched Marmot MDK engine client & encrypted partition storage:
 //! - Native (`not(target_arch = "wasm32")`): invokes `nostrblue_marmot::worker_dispatch::dispatch_worker_request`
-//!   directly in-process with zero serialization overhead.
-//! - Web WASM (`target_arch = "wasm32"`): lazily spawns `/marmot-worker.js` which
-//!   loads `/marmot-sdk/nostrblue_marmot_wasm_bg.wasm` on demand, keeping OpenMLS,
-//!   HPKE, and `k256` completely out of the initial Web WASM payload.
+//!   inside `tokio::task::spawn_blocking` backed by [`nostrblue_marmot::native_store::NativeMarmotStore`]
+//!   (workspace `rusqlite` WAL + per-row `ChaCha20-Poly1305` keyed by a 32-byte
+//!   DEK in `secure_storage`) so MLS/PQ crypto and SQLite I/O never stall async
+//!   executors or Android sync locks.
+//! - Web WASM (`target_arch = "wasm32"`): lazily spawns `/marmot-worker.js`
+//!   loading `/marmot-sdk/nostrblue_marmot_wasm_bg.wasm` on demand, persisting
+//!   dirty partitions atomically into IndexedDB `STORE_BLOBS` via
+//!   `secure_storage::set_blobs_batch` and coordinating cross-tab reloads via
+//!   `BroadcastChannel("nostrblue-marmot-v1")`.
 
-use nostrblue_protocol::marmot_types::{MarmotWorkerRequest, MarmotWorkerResponse};
+use nostrblue_protocol::marmot_types::{
+    DecryptedMarmotMessage, LoadedMarmotPartitions, MarmotWorkerRequest, MarmotWorkerResponse,
+    StoragePartitionOp,
+};
+use std::collections::HashMap;
 
 #[cfg(not(target_arch = "wasm32"))]
 mod imp {
-    use nostrblue_marmot::marmot::MarmotEngine;
+    #[cfg(feature = "native")]
+    use crate::platform::storage;
+    use crate::platform::secure_storage;
+    use nostrblue_marmot::mdk_facade::MdkAccountSession;
+    use nostrblue_marmot::native_store::NativeMarmotStore;
     use nostrblue_marmot::worker_dispatch::dispatch_worker_request;
-    use nostrblue_protocol::marmot_types::{MarmotWorkerRequest, MarmotWorkerResponse};
+    use nostrblue_protocol::marmot_types::{
+        DecryptedMarmotMessage, LoadedMarmotPartitions, MarmotWorkerRequest, MarmotWorkerResponse,
+        StoragePartitionOp,
+    };
+    use std::collections::HashMap;
+    use std::path::PathBuf;
     use std::sync::{Mutex, OnceLock};
+    use zeroize::Zeroizing;
 
-    static ENGINE: OnceLock<Mutex<Option<MarmotEngine>>> = OnceLock::new();
+    struct NativeHolder {
+        session: Option<MdkAccountSession>,
+        store: Option<(String, NativeMarmotStore)>,
+    }
 
-    fn engine_lock() -> &'static Mutex<Option<MarmotEngine>> {
-        ENGINE.get_or_init(|| Mutex::new(None))
+    static HOLDER: OnceLock<Mutex<NativeHolder>> = OnceLock::new();
+
+    fn holder_lock() -> &'static Mutex<NativeHolder> {
+        HOLDER.get_or_init(|| {
+            Mutex::new(NativeHolder {
+                session: None,
+                store: None,
+            })
+        })
+    }
+
+    fn db_key_secret_name(pubkey_hex: &str) -> String {
+        format!("marmot_mdk_db_key_v1_{}", pubkey_hex.to_ascii_lowercase())
+    }
+
+    fn db_file_path(pubkey_hex: &str) -> PathBuf {
+        let pk = pubkey_hex.to_ascii_lowercase();
+        let prefix = &pk[..pk.len().min(16)];
+        #[cfg(feature = "native")]
+        let base = storage::data_dir();
+        #[cfg(not(feature = "native"))]
+        let base = std::env::temp_dir().join("nostrblue-marmot-host-test");
+        base.join(format!("marmot_mdk_v1_{prefix}.sqlite"))
+    }
+
+    fn load_or_create_db_dek(pubkey_hex: &str) -> Result<Zeroizing<[u8; 32]>, String> {
+        let secret_name = db_key_secret_name(pubkey_hex);
+        match secure_storage::lookup_secret(&secret_name) {
+            secure_storage::SecretLookup::Found(hex_str) => {
+                let bytes = hex::decode(hex_str.trim())
+                    .map_err(|e| format!("Corrupt Marmot DB key in secure storage: {e}"))?;
+                if bytes.len() != 32 {
+                    return Err("Corrupt Marmot DB key length in secure storage".to_string());
+                }
+                let mut key = Zeroizing::new([0u8; 32]);
+                key.copy_from_slice(&bytes);
+                Ok(key)
+            }
+            secure_storage::SecretLookup::NotFound => {
+                let path = db_file_path(pubkey_hex);
+                if path.exists() {
+                    return Err(
+                        "Marmot encrypted database exists on disk but its decryption key is missing from secure storage (refusing to overwrite)"
+                            .to_string(),
+                    );
+                }
+                let mut key = Zeroizing::new([0u8; 32]);
+                getrandom::getrandom(key.as_mut())
+                    .map_err(|e| format!("OS entropy unavailable for Marmot DB key: {e}"))?;
+                let hex_str = Zeroizing::new(hex::encode(&key[..]));
+                secure_storage::set_secret(&secret_name, &hex_str)?;
+                Ok(key)
+            }
+            secure_storage::SecretLookup::Error(e) => Err(format!(
+                "Unable to access secure storage for Marmot DB key (refusing to overwrite): {e}"
+            )),
+        }
     }
 
     pub fn is_loaded_for(pubkey_hex: &str) -> bool {
-        engine_lock()
+        holder_lock()
             .lock()
             .ok()
             .and_then(|g| {
-                g.as_ref()
-                    .map(|e| e.identity_pubkey_hex().eq_ignore_ascii_case(pubkey_hex))
+                g.session.as_ref().map(|s| {
+                    s.identity_pubkey_hex().eq_ignore_ascii_case(pubkey_hex) && s.is_ready()
+                })
             })
             .unwrap_or(false)
     }
 
     pub fn reset_sync() {
-        if let Ok(mut guard) = engine_lock().lock() {
-            *guard = None;
+        if let Ok(mut guard) = holder_lock().lock() {
+            guard.session = None;
+            guard.store = None;
         }
     }
 
-    pub fn abort_pending_commit_sync(mls_group_id_hex: &str) -> Result<(), String> {
-        if let Ok(mut guard) = engine_lock().lock()
-            && let Some(engine) = guard.as_mut()
-        {
-            engine.abort_pending_commit(mls_group_id_hex)?;
+    pub async fn load_partitions_and_messages(
+        pubkey_hex: &str,
+    ) -> Result<(LoadedMarmotPartitions, HashMap<String, Vec<DecryptedMarmotMessage>>), String> {
+        let pk = pubkey_hex.to_ascii_lowercase();
+        tokio::task::spawn_blocking(move || {
+            let dek = load_or_create_db_dek(&pk)?;
+            let path = db_file_path(&pk);
+            let store = NativeMarmotStore::open(&path, &pk, *dek)?;
+            let partitions = store.load_all_partitions()?;
+            let msgs = store.load_all_chat_messages()?;
+            let mut by_group: HashMap<String, Vec<DecryptedMarmotMessage>> = HashMap::new();
+            for m in msgs {
+                by_group
+                    .entry(m.mls_group_id_hex.clone())
+                    .or_default()
+                    .push(m);
+            }
+            let mut guard = holder_lock()
+                .lock()
+                .map_err(|_| "Marmot native holder lock poisoned".to_string())?;
+            guard.store = Some((pk, store));
+            Ok((partitions, by_group))
+        })
+        .await
+        .map_err(|e| format!("Marmot native load task panicked: {e}"))?
+    }
+
+    pub async fn commit_partition_ops(
+        pubkey_hex: &str,
+        ops: &[StoragePartitionOp],
+    ) -> Result<(), String> {
+        if ops.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        let pk = pubkey_hex.to_ascii_lowercase();
+        let ops_owned = ops.to_vec();
+        tokio::task::spawn_blocking(move || {
+            let mut guard = holder_lock()
+                .lock()
+                .map_err(|_| "Marmot native holder lock poisoned".to_string())?;
+            let needs_open = guard
+                .store
+                .as_ref()
+                .is_none_or(|(stored_pk, _)| !stored_pk.eq_ignore_ascii_case(&pk));
+            if needs_open {
+                let dek = load_or_create_db_dek(&pk)?;
+                let path = db_file_path(&pk);
+                let store = NativeMarmotStore::open(&path, &pk, *dek)?;
+                guard.store = Some((pk, store));
+            }
+            if let Some((_, store)) = guard.store.as_mut() {
+                store.apply_partition_ops(&ops_owned, crate::platform::timestamp::now_secs())?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| format!("Marmot native partition commit task panicked: {e}"))?
+    }
+
+    pub async fn persist_chat_messages_delta(
+        pubkey_hex: &str,
+        upserts: Vec<DecryptedMarmotMessage>,
+        delete_group: Option<String>,
+        prune_before_secs: Option<u64>,
+    ) -> Result<(), String> {
+        if upserts.is_empty() && delete_group.is_none() && prune_before_secs.is_none() {
+            return Ok(());
+        }
+        let pk = pubkey_hex.to_ascii_lowercase();
+        tokio::task::spawn_blocking(move || {
+            let mut guard = holder_lock()
+                .lock()
+                .map_err(|_| "Marmot native holder lock poisoned".to_string())?;
+            let Some((stored_pk, store)) = guard.store.as_mut() else {
+                return Ok(());
+            };
+            if !stored_pk.eq_ignore_ascii_case(&pk) {
+                return Ok(());
+            }
+            if !upserts.is_empty() {
+                store.upsert_chat_messages(&upserts)?;
+            }
+            if let Some(gid) = delete_group {
+                store.delete_group_chat_messages(&gid)?;
+            }
+            if let Some(now) = prune_before_secs {
+                let _ = store.prune_expired_chat_messages(now)?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| format!("Marmot native chat message persist panicked: {e}"))?
     }
 
     pub async fn call(req: MarmotWorkerRequest) -> Result<MarmotWorkerResponse, String> {
-        let mut guard = engine_lock()
-            .lock()
-            .map_err(|_| "MLS engine lock poisoned".to_string())?;
-        dispatch_worker_request(&mut guard, req)
+        tokio::task::spawn_blocking(move || {
+            let mut guard = holder_lock()
+                .lock()
+                .map_err(|_| "Marmot native session lock poisoned".to_string())?;
+            dispatch_worker_request(&mut guard.session, req)
+        })
+        .await
+        .map_err(|e| format!("Marmot native engine task panicked: {e}"))?
     }
 }
 
 #[cfg(target_arch = "wasm32")]
 mod imp {
-    use futures::channel::oneshot;
+    use crate::platform::secure_storage;
     use futures::FutureExt;
-    use js_sys::{Object, Reflect};
-    use nostrblue_protocol::marmot_types::{MarmotWorkerRequest, MarmotWorkerResponse};
+    use futures::channel::oneshot;
+    use js_sys::{Array, Function, Object, Reflect};
+    use nostrblue_protocol::marmot_types::{
+        DecryptedMarmotMessage, LoadedMarmotPartitions, MarmotWorkerRequest, MarmotWorkerResponse,
+        StoragePartitionOp,
+    };
     use std::cell::RefCell;
     use std::collections::HashMap;
     use std::time::Duration;
@@ -69,6 +241,7 @@ mod imp {
 
     const MARMOT_WORKER_SCRIPT_PATH: &str = "/marmot-worker.js";
     const MARMOT_WORKER_TIMEOUT_SECS: u64 = 60;
+    const BROADCAST_CHANNEL_NAME: &str = "nostrblue-marmot-v1";
 
     struct WorkerState {
         worker: Worker,
@@ -78,13 +251,116 @@ mod imp {
         _on_error: Closure<dyn FnMut(ErrorEvent)>,
     }
 
+    struct BroadcastState {
+        channel: JsValue,
+        _on_message: Closure<dyn FnMut(MessageEvent)>,
+    }
+
     thread_local! {
         static WORKER: RefCell<Option<WorkerState>> = const { RefCell::new(None) };
         static LOADED_WORKER_PUBKEY: RefCell<Option<String>> = const { RefCell::new(None) };
+        static WORKER_READY: RefCell<bool> = const { RefCell::new(false) };
+        static TAB_DIRTY_RELOAD: RefCell<bool> = const { RefCell::new(false) };
+        static BROADCAST: RefCell<Option<BroadcastState>> = const { RefCell::new(None) };
+    }
+
+    fn partition_prefix(pubkey_hex: &str) -> String {
+        format!("marmot_mdk_v1_{}_", pubkey_hex.to_ascii_lowercase())
+    }
+
+    fn account_partition_key(pubkey_hex: &str) -> String {
+        format!("{}account", partition_prefix(pubkey_hex))
+    }
+
+    fn group_partition_key(pubkey_hex: &str, group_id_hex: &str) -> String {
+        format!(
+            "{}group_{}",
+            partition_prefix(pubkey_hex),
+            group_id_hex.to_ascii_lowercase()
+        )
+    }
+
+    fn messages_blob_key(pubkey_hex: &str) -> String {
+        format!("marmot_mls_messages_{}", pubkey_hex.to_ascii_lowercase())
+    }
+
+    fn ensure_broadcast_channel() {
+        BROADCAST.with(|cell| {
+            if cell.borrow().is_some() {
+                return;
+            }
+            let global = js_sys::global();
+            let Ok(ctor_val) = Reflect::get(&global, &JsValue::from_str("BroadcastChannel")) else {
+                return;
+            };
+            let Some(ctor) = ctor_val.dyn_ref::<Function>() else {
+                return;
+            };
+            let args = Array::of1(&JsValue::from_str(BROADCAST_CHANNEL_NAME));
+            let Ok(channel) = Reflect::construct(ctor, &args) else {
+                return;
+            };
+            let on_msg = Closure::wrap(Box::new(move |ev: MessageEvent| {
+                let data = ev.data();
+                let pk = Reflect::get(&data, &JsValue::from_str("pk"))
+                    .ok()
+                    .and_then(|v| v.as_string());
+                if let Some(pk) = pk {
+                    let matches = LOADED_WORKER_PUBKEY.with(|c| {
+                        c.borrow()
+                            .as_deref()
+                            .is_some_and(|cur| cur.eq_ignore_ascii_case(&pk))
+                    });
+                    if matches {
+                        TAB_DIRTY_RELOAD.with(|d| *d.borrow_mut() = true);
+                    }
+                }
+            }) as Box<dyn FnMut(MessageEvent)>);
+            let _ = Reflect::set(
+                &channel,
+                &JsValue::from_str("onmessage"),
+                on_msg.as_ref().unchecked_ref(),
+            );
+            *cell.borrow_mut() = Some(BroadcastState {
+                channel,
+                _on_message: on_msg,
+            });
+        });
+    }
+
+    fn broadcast_dirty(pubkey_hex: &str) {
+        ensure_broadcast_channel();
+        BROADCAST.with(|cell| {
+            let borrow = cell.borrow();
+            let Some(st) = borrow.as_ref() else {
+                return;
+            };
+            let Ok(post_fn_val) = Reflect::get(&st.channel, &JsValue::from_str("postMessage"))
+            else {
+                return;
+            };
+            let Some(post_fn) = post_fn_val.dyn_ref::<Function>() else {
+                return;
+            };
+            let payload = Object::new();
+            let _ = Reflect::set(
+                &payload,
+                &JsValue::from_str("type"),
+                &JsValue::from_str("dirty"),
+            );
+            let _ = Reflect::set(
+                &payload,
+                &JsValue::from_str("pk"),
+                &JsValue::from_str(&pubkey_hex.to_ascii_lowercase()),
+            );
+            let _ = post_fn.call1(&st.channel, &payload);
+        });
     }
 
     fn terminate_and_reset_worker(reason: &str) {
         LOADED_WORKER_PUBKEY.with(|c| *c.borrow_mut() = None);
+        WORKER_READY.with(|r| *r.borrow_mut() = false);
+        TAB_DIRTY_RELOAD.with(|d| *d.borrow_mut() = false);
         let drained: Vec<oneshot::Sender<Result<String, String>>> = WORKER.with(|c| {
             let mut slot = c.borrow_mut();
             let txs = slot
@@ -102,15 +378,15 @@ mod imp {
     }
 
     fn ensure_worker() -> Result<(), String> {
+        ensure_broadcast_channel();
         WORKER.with(|cell| {
             if cell.borrow().is_some() {
                 return Ok(());
             }
             let opts = WorkerOptions::new();
             opts.set_type(WorkerType::Module);
-            let worker = Worker::new_with_options(MARMOT_WORKER_SCRIPT_PATH, &opts).map_err(
-                |e| format!("Failed to start {MARMOT_WORKER_SCRIPT_PATH}: {e:?}"),
-            )?;
+            let worker = Worker::new_with_options(MARMOT_WORKER_SCRIPT_PATH, &opts)
+                .map_err(|e| format!("Failed to start {MARMOT_WORKER_SCRIPT_PATH}: {e:?}"))?;
 
             let on_message = Closure::wrap(Box::new(move |ev: MessageEvent| {
                 let data = ev.data();
@@ -166,6 +442,7 @@ mod imp {
 
     pub fn is_loaded_for(pubkey_hex: &str) -> bool {
         WORKER.with(|c| c.borrow().is_some())
+            && WORKER_READY.with(|r| *r.borrow())
             && LOADED_WORKER_PUBKEY.with(|c| {
                 c.borrow()
                     .as_deref()
@@ -174,36 +451,110 @@ mod imp {
     }
 
     pub fn reset_sync() {
-        // Terminate any active worker so zero MLS key material remains in WASM memory on logout.
         terminate_and_reset_worker("Marmot MLS session reset");
     }
 
-    pub fn abort_pending_commit_sync(mls_group_id_hex: &str) -> Result<(), String> {
-        let gid = mls_group_id_hex.to_string();
-        if WORKER.with(|c| c.borrow().is_none()) {
+    async fn load_partitions_only(pubkey_hex: &str) -> Result<LoadedMarmotPartitions, String> {
+        let prefix = partition_prefix(pubkey_hex);
+        let acct_key = account_partition_key(pubkey_hex);
+        let group_prefix = format!("{prefix}group_");
+        let keys = secure_storage::list_blob_keys_with_prefix(&prefix).await?;
+
+        let mut loaded = LoadedMarmotPartitions::default();
+        for key in keys {
+            match secure_storage::lookup_blob(&key).await {
+                secure_storage::BlobLookup::Found(val) if !val.is_empty() => {
+                    if key == acct_key {
+                        loaded.account_b64 = Some(val);
+                    } else if let Some(gid) = key.strip_prefix(&group_prefix) {
+                        loaded.groups.push((gid.to_string(), val));
+                    }
+                }
+                secure_storage::BlobLookup::Found(_) | secure_storage::BlobLookup::NotFound => {}
+                secure_storage::BlobLookup::Error(e) => {
+                    return Err(format!(
+                        "Unable to access encrypted Marmot partition `{key}` (refusing to overwrite): {e}"
+                    ));
+                }
+            }
+        }
+        Ok(loaded)
+    }
+
+    pub async fn load_partitions_and_messages(
+        pubkey_hex: &str,
+    ) -> Result<(LoadedMarmotPartitions, HashMap<String, Vec<DecryptedMarmotMessage>>), String> {
+        let loaded = load_partitions_only(pubkey_hex).await?;
+        let msgs_key = messages_blob_key(pubkey_hex);
+        let msgs: HashMap<String, Vec<DecryptedMarmotMessage>> =
+            match secure_storage::lookup_blob(&msgs_key).await {
+                secure_storage::BlobLookup::Found(json) if !json.is_empty() => {
+                    serde_json::from_str(&json).map_err(|e| {
+                        format!("Corrupt persisted Marmot message history (refusing to overwrite): {e}")
+                    })?
+                }
+                secure_storage::BlobLookup::Found(_) | secure_storage::BlobLookup::NotFound => {
+                    HashMap::new()
+                }
+                secure_storage::BlobLookup::Error(e) => {
+                    return Err(format!(
+                        "Unable to access encrypted Marmot message log (refusing to overwrite): {e}"
+                    ));
+                }
+            };
+        Ok((loaded, msgs))
+    }
+
+    pub async fn commit_partition_ops(
+        pubkey_hex: &str,
+        ops: &[StoragePartitionOp],
+    ) -> Result<(), String> {
+        if ops.is_empty() {
             return Ok(());
         }
-        crate::platform::spawn::spawn_forever_catch_unwind("marmot_abort_commit", async move {
-            let _ = call(MarmotWorkerRequest::AbortPendingCommit {
-                mls_group_id_hex: gid,
-                export_if_clean: false,
-            })
-            .await;
-        });
+        let mut owned_puts: Vec<(String, String)> = Vec::new();
+        let mut owned_deletes: Vec<String> = Vec::new();
+        for op in ops {
+            match op {
+                StoragePartitionOp::PutAccount { bytes_b64 } => {
+                    owned_puts.push((account_partition_key(pubkey_hex), bytes_b64.clone()));
+                }
+                StoragePartitionOp::PutGroup {
+                    group_id_hex,
+                    bytes_b64,
+                } => {
+                    owned_puts.push((
+                        group_partition_key(pubkey_hex, group_id_hex),
+                        bytes_b64.clone(),
+                    ));
+                }
+                StoragePartitionOp::DeleteGroup { group_id_hex } => {
+                    owned_deletes.push(group_partition_key(pubkey_hex, group_id_hex));
+                }
+            }
+        }
+        let put_refs: Vec<(&str, &str)> = owned_puts
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let del_refs: Vec<&str> = owned_deletes.iter().map(String::as_str).collect();
+        secure_storage::set_blobs_batch(&put_refs, &del_refs).await?;
+        broadcast_dirty(pubkey_hex);
         Ok(())
     }
 
-    pub async fn call(req: MarmotWorkerRequest) -> Result<MarmotWorkerResponse, String> {
-        let track_init_pubkey = match &req {
-            MarmotWorkerRequest::Init { pubkey_hex, .. } => Some(pubkey_hex.clone()),
-            _ => None,
-        };
-        let is_reset = matches!(req, MarmotWorkerRequest::Reset);
-        if is_reset {
-            reset_sync();
-            return Ok(MarmotWorkerResponse::Ok);
-        }
+    pub async fn persist_chat_messages_delta(
+        _pubkey_hex: &str,
+        _upserts: Vec<DecryptedMarmotMessage>,
+        _delete_group: Option<String>,
+        _prune_before_secs: Option<u64>,
+    ) -> Result<(), String> {
+        // Web persists full `MARMOT_MESSAGES` snapshot under `messages_write_mutex`
+        // in `marmot_store` via `secure_storage::set_blob`.
+        Ok(())
+    }
 
+    async fn call_raw(req: MarmotWorkerRequest) -> Result<MarmotWorkerResponse, String> {
         ensure_worker()?;
         let payload_json = serde_json::to_string(&req)
             .map_err(|e| format!("Failed serializing Marmot worker request: {e}"))?;
@@ -232,7 +583,8 @@ mod imp {
             Ok(id)
         })?;
 
-        let timeout = crate::platform::timer::sleep(Duration::from_secs(MARMOT_WORKER_TIMEOUT_SECS));
+        let timeout =
+            crate::platform::timer::sleep(Duration::from_secs(MARMOT_WORKER_TIMEOUT_SECS));
         let raw_json = futures::select! {
             res = rx.fuse() => {
                 res.map_err(|_| "Marmot MLS worker channel closed unexpectedly".to_string())??
@@ -248,12 +600,45 @@ mod imp {
             }
         };
 
-        let resp: MarmotWorkerResponse = serde_json::from_str(&raw_json)
-            .map_err(|e| format!("Failed deserializing Marmot worker response: {e}"))?;
-        if let Some(pk) = track_init_pubkey
-            && matches!(resp, MarmotWorkerResponse::Init(_))
+        serde_json::from_str(&raw_json)
+            .map_err(|e| format!("Failed deserializing Marmot worker response: {e}"))
+    }
+
+    pub async fn call(req: MarmotWorkerRequest) -> Result<MarmotWorkerResponse, String> {
+        let track_init_pubkey = match &req {
+            MarmotWorkerRequest::Init { pubkey_hex, .. } => Some(pubkey_hex.clone()),
+            _ => None,
+        };
+        if matches!(req, MarmotWorkerRequest::Reset) {
+            reset_sync();
+            return Ok(MarmotWorkerResponse::Ok);
+        }
+
+        // Cross-tab dirty-partition sync: if another tab wrote to IndexedDB,
+        // reload partitions into the worker before mutating.
+        let needs_reload = !matches!(
+            req,
+            MarmotWorkerRequest::Init { .. }
+                | MarmotWorkerRequest::SupplySignedProofs { .. }
+                | MarmotWorkerRequest::ReloadPartitions { .. }
+        ) && TAB_DIRTY_RELOAD.with(|d| d.replace(false));
+        if needs_reload
+            && let Some(pk) = LOADED_WORKER_PUBKEY.with(|c| c.borrow().clone())
+            && let Ok(loaded) = load_partitions_only(&pk).await
         {
-            LOADED_WORKER_PUBKEY.with(|c| *c.borrow_mut() = Some(pk));
+            let _ = call_raw(MarmotWorkerRequest::ReloadPartitions {
+                loaded,
+                now_secs: crate::platform::timestamp::now_secs(),
+            })
+            .await;
+        }
+
+        let resp = call_raw(req).await?;
+        if let MarmotWorkerResponse::Init(ref init) = resp {
+            if let Some(pk) = track_init_pubkey {
+                LOADED_WORKER_PUBKEY.with(|c| *c.borrow_mut() = Some(pk));
+            }
+            WORKER_READY.with(|r| *r.borrow_mut() = init.ready);
         }
         Ok(resp)
     }
@@ -267,8 +652,26 @@ pub fn reset_engine_sync() {
     imp::reset_sync();
 }
 
-pub fn abort_pending_commit_sync(mls_group_id_hex: &str) -> Result<(), String> {
-    imp::abort_pending_commit_sync(mls_group_id_hex)
+pub async fn load_account_partitions_and_messages(
+    pubkey_hex: &str,
+) -> Result<(LoadedMarmotPartitions, HashMap<String, Vec<DecryptedMarmotMessage>>), String> {
+    imp::load_partitions_and_messages(pubkey_hex).await
+}
+
+pub async fn commit_partition_ops(
+    pubkey_hex: &str,
+    ops: &[StoragePartitionOp],
+) -> Result<(), String> {
+    imp::commit_partition_ops(pubkey_hex, ops).await
+}
+
+pub async fn persist_chat_messages_delta(
+    pubkey_hex: &str,
+    upserts: Vec<DecryptedMarmotMessage>,
+    delete_group: Option<String>,
+    prune_before_secs: Option<u64>,
+) -> Result<(), String> {
+    imp::persist_chat_messages_delta(pubkey_hex, upserts, delete_group, prune_before_secs).await
 }
 
 pub async fn call_marmot_engine(req: MarmotWorkerRequest) -> Result<MarmotWorkerResponse, String> {

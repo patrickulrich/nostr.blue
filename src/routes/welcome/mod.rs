@@ -87,7 +87,7 @@ const FEATURE_HUB_PRESETS: &[FeatureHubPreset] = &[
         title: "Encrypted DMs & Groups",
         description: "NIP-17 private messages, MLS Marmot groups, NIP-29 groups",
         default_on: true,
-        items: &[SidebarItem::Messages, SidebarItem::Groups, SidebarItem::Chats],
+        items: &[SidebarItem::Messages, SidebarItem::Marmot, SidebarItem::Groups, SidebarItem::Chats],
     },
     FeatureHubPreset {
         id: "games_sites",

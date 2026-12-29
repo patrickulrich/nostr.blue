@@ -33,6 +33,7 @@ pub mod cookies;
 pub mod csae;
 pub mod dms;
 pub mod dvm;
+pub mod marmot_split;
 pub mod events_places_split;
 pub mod extras_split;
 pub mod explore;
@@ -112,6 +113,7 @@ use code_split::{
     CodeSnippetNew, CodeSnippets, CodeStars, CodeUserProfile,
 };
 use dms::DMs;
+use marmot_split::{MarmotDevices, MarmotGroup, MarmotGroupInfo, MarmotHome, MarmotNew};
 use events_places_split::{Calendar, CalendarEventDetail, CalendarEventNew, Events, Maps};
 #[cfg(feature = "places")]
 use events_places_split::{DeflockHome, OsmPlace, PlaceGuide, PlacesHome, PlacesMap};
@@ -122,7 +124,8 @@ use extras_split::{
     PinBoardNew, PinBoardsHome, PinNew, PollNew, Polls, Privacy, PublishQueue, RecipeChef,
     RecipeCookMode, RecipeFork, RecipeKitchen, RecipeNew, RecipesAll, RecipesByTag, RecipesHome,
     RelayDetail, RelayExplorer, Settings, SettingsAccount, SettingsAppearance, SettingsApps,
-    SettingsBlocklist, SettingsMuted, SettingsNotifications, SettingsPrivacy, SettingsRelays,
+    SettingsBlocklist, SettingsMessages, SettingsMuted, SettingsNotifications, SettingsPrivacy,
+    SettingsRelays,
     SettingsSafety, SettingsSystem, SettingsTrust, ShareIntake, SiteBrowser, SiteNew, SitesHome,
     Terms, UserPins, VoiceMessageNew, VoiceMessages, WebBookmarks, WorkoutDetail, WorkoutNew,
     Workouts, ZapGoalsHome, ZapGoalsNew,

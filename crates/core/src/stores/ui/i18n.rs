@@ -356,6 +356,7 @@ fn build_english_strings() -> HashMap<&'static str, &'static str> {
     m.insert("nav.verts", "Verts");
     m.insert("nav.notifications", "Notifications");
     m.insert("nav.messages", "Messages");
+    m.insert("nav.marmot", "Marmot");
     m.insert("nav.bookmarks", "Bookmarks");
     m.insert("nav.profile", "Profile");
     m.insert("nav.settings", "Settings");

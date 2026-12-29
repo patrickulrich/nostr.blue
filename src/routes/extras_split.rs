@@ -30,6 +30,7 @@ pub enum SettingsOpsChunkArgs {
     SettingsAppearance,
     SettingsApps,
     SettingsBlocklist,
+    SettingsMessages,
     SettingsMuted,
     SettingsNotifications,
     SettingsPrivacy,
@@ -67,6 +68,9 @@ fn render_settings_ops_chunk(args: SettingsOpsChunkArgs) -> Element {
         SettingsOpsChunkArgs::SettingsApps => rsx! { crate::routes::settings::SettingsApps {} },
         SettingsOpsChunkArgs::SettingsBlocklist => {
             rsx! { crate::routes::settings::SettingsBlocklist {} }
+        }
+        SettingsOpsChunkArgs::SettingsMessages => {
+            rsx! { crate::routes::settings::SettingsMessages {} }
         }
         SettingsOpsChunkArgs::SettingsMuted => rsx! { crate::routes::settings::SettingsMuted {} },
         SettingsOpsChunkArgs::SettingsNotifications => {
@@ -497,6 +501,10 @@ pub fn SettingsApps() -> Element {
 #[component]
 pub fn SettingsBlocklist() -> Element {
     rsx! { LazyVerticalBoundary { loader: SETTINGS_OPS_LOADER, args: SettingsOpsChunkArgs::SettingsBlocklist, label: "Blocklist".to_string() } }
+}
+#[component]
+pub fn SettingsMessages() -> Element {
+    rsx! { LazyVerticalBoundary { loader: SETTINGS_OPS_LOADER, args: SettingsOpsChunkArgs::SettingsMessages, label: "Messages Settings".to_string() } }
 }
 #[component]
 pub fn SettingsMuted() -> Element {

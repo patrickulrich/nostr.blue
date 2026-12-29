@@ -457,7 +457,7 @@ pub fn extract_scruple_chat_hints(messages: &[&str]) -> ScrupleChatHints {
             // Skip observer shared keys so they are never mistaken for txids.
             if tok
                 .to_ascii_lowercase()
-                .starts_with(crate::observer::OBSERVER_KEY_PREFIX)
+                .starts_with(crate::observer::LEGACY_OBSERVER_KEY_PREFIX)
             {
                 continue;
             }
@@ -477,11 +477,9 @@ pub fn extract_scruple_chat_hints(messages: &[&str]) -> ScrupleChatHints {
                 }
                 continue;
             }
-            // Standalone 64-hex token (txid) — exclude if message explicitly talks about observer key.
+            // Standalone 64-hex token (txid) — exclude if message explicitly carries an observer key.
             if tok.len() == 64
-                && !msg
-                    .to_ascii_lowercase()
-                    .contains(crate::observer::OBSERVER_KEY_PREFIX)
+                && !crate::observer::message_contains_observer_key(msg)
                 && let Ok(txid) = validate_scruple_txid(tok)
                 && !hints.txids.contains(&txid)
             {

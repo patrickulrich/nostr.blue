@@ -13,12 +13,13 @@
 use super::catalog::SettingsCategory;
 use super::shell::SettingsShell;
 use crate::components::icons::{
-    BellIcon, BoltIcon, ClockIcon, LockIcon, ShieldIcon,
+    BellIcon, BoltIcon, ClockIcon, LockIcon, MessageCircleIcon, ShieldIcon,
 };
 use crate::components::{
-    SegmentedChoice, SettingsSectionCard, SettingsSegmentedRow, SettingsStatusPill,
+    SegmentedChoice, SettingsNavRow, SettingsSectionCard, SettingsSegmentedRow, SettingsStatusPill,
     SettingsToggleRow, SettingsTone,
 };
+use crate::routes::Route;
 use crate::platform::os_notify::{self, NotificationPermissionState, NotifyKind};
 use crate::stores::ui::settings_store::{self, NotificationAudience, SETTINGS};
 use crate::stores::auth_store;
@@ -531,6 +532,17 @@ pub fn SettingsNotifications() -> Element {
                 div { class: "flex items-center gap-2 text-xs text-muted-foreground pt-1",
                     ShieldIcon { class: "w-3.5 h-3.5 text-emerald-500 shrink-0".to_string() }
                     span { "Blocked users, muted posts, and hidden words are always suppressed before OS alert dispatch." }
+                }
+            }
+
+            // 5. Messages & Protocol Feeds
+            div { class: "rounded-2xl border border-border/70 bg-card p-2.5 shadow-xs",
+                SettingsNavRow {
+                    to: Route::SettingsMessages {},
+                    title: "Messages & Protocols".to_string(),
+                    subtitle: Some("Choose which protocols appear in /dms, NIP-29 layout, and Marmot defaults".to_string()),
+                    icon: Some(rsx! { MessageCircleIcon { class: "w-4 h-4".to_string() } }),
+                    tone: SettingsTone::Primary,
                 }
             }
         }

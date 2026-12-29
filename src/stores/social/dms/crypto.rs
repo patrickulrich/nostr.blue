@@ -32,9 +32,9 @@ pub(super) enum DecryptResult {
 }
 
 /// Cached unwrap result for NIP-59 kind-1059 gift wraps (shared between
-/// NIP-17 DMs and Marmot kind-444 Welcomes so signers never re-decrypt).
+/// NIP-17 DMs and Marmot Welcomes/recovery so signers never re-decrypt).
 pub(super) enum GiftWrapCacheEntry {
-    Unwrapped(nostr::nips::nip59::UnwrappedGift),
+    Unwrapped(crate::stores::signer::UnwrappedGiftWithRaw),
     PermanentFailure(String),
     RetryableFailure {
         attempts: u8,
@@ -71,17 +71,13 @@ pub(super) fn active_cache_owner() -> String {
         .to_ascii_lowercase()
 }
 
-/// Unwrap a NIP-59 kind-1059 gift wrap using the shared per-account bounded LRU cache.
-///
-/// Prevents NIP-07, NIP-46, and NIP-55 signers from being prompted repeatedly
-/// for the same gift wrap across DM init, live streams, and Marmot Welcome sync.
-/// Structural/cryptographic errors (and local deterministic `Keys` decrypt
-/// errors) are cached permanently; external-signer transient failures back off
-/// exponentially (`10s -> 60s -> 5m -> 30m`, capped at 3 automatic retries).
-pub async fn unwrap_gift_wrap_cached(
+/// Unwrap a NIP-59 kind-1059 gift wrap using the shared per-account bounded LRU
+/// cache, returning the verified `UnwrappedGift` alongside the exact decrypted
+/// `seal_json` and `rumor_json` for zero-double-prompt MDK inbox ingestion.
+pub async fn unwrap_gift_wrap_cached_with_raw(
     signer: &dyn crate::stores::signer::BlueSigner,
     wrap: &Event,
-) -> Result<nostr::nips::nip59::UnwrappedGift, String> {
+) -> Result<crate::stores::signer::UnwrappedGiftWithRaw, String> {
     unwrap_gift_wrap_cached_with_mode(
         signer,
         wrap,
@@ -96,7 +92,7 @@ async fn unwrap_gift_wrap_cached_with_mode(
     wrap: &Event,
     owner: String,
     is_local_deterministic: bool,
-) -> Result<nostr::nips::nip59::UnwrappedGift, String> {
+) -> Result<crate::stores::signer::UnwrappedGiftWithRaw, String> {
     let cache_key = (owner, wrap.id);
     let prev_attempts = {
         let mut cache = get_gift_wrap_cache()
@@ -127,7 +123,13 @@ async fn unwrap_gift_wrap_cached_with_mode(
         }
     };
 
-    match crate::stores::signer::unwrap_gift_wrap_typed(signer, wrap, is_local_deterministic).await {
+    match crate::stores::signer::unwrap_gift_wrap_typed_with_raw(
+        signer,
+        wrap,
+        is_local_deterministic,
+    )
+    .await
+    {
         Ok(unwrapped) => {
             let mut cache = get_gift_wrap_cache()
                 .lock()

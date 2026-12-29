@@ -627,6 +627,20 @@ pub async fn process_once() -> Result<(), String> {
         if !crate::stores::auth_store::session_current(session_gen) {
             return Ok(());
         }
+        // Mostro protocol commands have a strict 10-second daemon freshness window
+        // (`FRESHNESS_SECS`) and are now sent directly with fresh signatures. Abort
+        // any legacy persisted `QueueEventType::Mostro` entries older than 10s so
+        // app restarts never replay expired protocol DMs.
+        if event.event_type == QueueEventType::Mostro
+            && crate::platform::timestamp::now_secs().saturating_sub(event.created_at) > 10
+        {
+            log::info!(
+                "[PQ] aborting expired legacy Mostro command {} (>10s old)",
+                event.event_id
+            );
+            set_status(&event.id, QueueEventStatus::Aborted).await;
+            continue;
+        }
         if cycle_started.elapsed() >= cycle_budget {
             log::debug!(
                 "[PQ] cycle budget reached ({:?}); deferring remaining pending events to next wake",

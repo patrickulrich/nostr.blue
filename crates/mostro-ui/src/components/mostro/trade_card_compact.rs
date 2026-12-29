@@ -152,7 +152,7 @@ pub fn TradeCardCompact(props: TradeCardCompactProps) -> Element {
                         }
                         "{step_label}"
                     }
-                    if let Some(sats) = t.sats_amount.filter(|&s| s > 0) {
+                    if let Some(sats) = t.display_sats() {
                         span { class: "inline-flex items-center gap-1 text-xs font-mono text-muted-foreground tabular-nums",
                             BitcoinIcon { class: "w-3.5 h-3.5 text-amber-500 shrink-0".to_string() }
                             "{format_sats_with_separator(sats as u64)} sats"

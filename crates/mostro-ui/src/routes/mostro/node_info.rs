@@ -75,6 +75,7 @@ fn relay_status_visual(status: Option<RelayStatus>) -> (&'static str, &'static s
 
 #[component]
 pub fn MostroNodeInfo() -> Element {
+    let toast = consume_toast();
     let mut show_discovery = use_signal(|| false);
     let mut trust_sheet_open = use_signal(|| false);
     let ore_stats = use_signal(|| Option::<crate::services::brainstorm::PubkeyStatsResponse>::None);
@@ -216,7 +217,6 @@ pub fn MostroNodeInfo() -> Element {
             health_store::fetch_health_for_daemons(&[pk], &cfg.relays).await;
             if !stale.is_stale(stamp) {
                 refreshing.set(false);
-                let toast = consume_toast();
                 match info_res {
                     Some(_) => toast.info(
                         "Node info refreshed".to_string(),

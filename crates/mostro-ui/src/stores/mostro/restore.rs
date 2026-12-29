@@ -80,8 +80,28 @@ pub fn clear_own_reputation() {
     *OWN_REPUTATION.write() = None;
 }
 
+fn active_restore_state_key() -> String {
+    let pk = dioxus::core::Runtime::try_current()
+        .and_then(|_| crate::stores::auth_store::get_pubkey());
+    nostrblue_core::lifecycle::mostro_storage_keys::restore_state_key(pk.as_deref())
+}
+
 pub fn init_from_cache() {
-    if let Ok(state) = crate::platform::storage::get::<String>(RESTORE_STATE_KEY)
+    let scoped = active_restore_state_key();
+    let raw = match crate::platform::storage::get::<String>(&scoped) {
+        Ok(s) => Some(s),
+        Err(_) if scoped != RESTORE_STATE_KEY => {
+            if let Ok(legacy) = crate::platform::storage::get::<String>(RESTORE_STATE_KEY) {
+                let _ = crate::platform::storage::set(&scoped, &legacy);
+                let _ = crate::platform::storage::delete(RESTORE_STATE_KEY);
+                Some(legacy)
+            } else {
+                None
+            }
+        }
+        Err(_) => None,
+    };
+    if let Some(state) = raw
         && let Ok(mut parsed) = serde_json::from_str::<RestoreState>(&state) {
             // A restore that was interrupted mid-flight (SendingRequest /
             // WaitingResponse) when the app was closed can NEVER complete
@@ -124,9 +144,18 @@ pub fn clear_memory() {
     }
 }
 
-pub fn reset() {
+pub fn reset_for_account(account_pubkey: Option<&str>) {
+    let scoped =
+        nostrblue_core::lifecycle::mostro_storage_keys::restore_state_key(account_pubkey);
+    let _ = crate::platform::storage::delete(&scoped);
     let _ = crate::platform::storage::delete(RESTORE_STATE_KEY);
     clear_memory();
+}
+
+pub fn reset() {
+    let pk = dioxus::core::Runtime::try_current()
+        .and_then(|_| crate::stores::auth_store::get_pubkey());
+    reset_for_account(pk.as_deref());
 }
 
 /// E5: True if a restore is currently in flight (sending or waiting for
@@ -142,8 +171,8 @@ pub fn is_restore_in_progress() -> bool {
 }
 
 fn persist_state() {
-    let json = serde_json::to_string(&*RESTORE_STATE.read()).unwrap_or_default();
-    let _ = crate::platform::storage::set(RESTORE_STATE_KEY, &json);
+    let json = serde_json::to_string(&*RESTORE_STATE.peek()).unwrap_or_default();
+    let _ = crate::platform::storage::set(&active_restore_state_key(), &json);
 }
 
 /// Map a daemon-reported status string to our internal `TradeStatus`.
@@ -456,6 +485,9 @@ async fn request_restore_inner() -> Result<(), String> {
 
     let expected_gen = crate::stores::auth_store::session_generation();
     super::client::ensure_node_relays_connected().await;
+    if !crate::stores::auth_store::session_current(expected_gen) {
+        return Ok(());
+    }
 
     *RESTORE_STATE.write() = RestoreState {
         stage: RestoreStage::SendingRequest,
@@ -467,7 +499,7 @@ async fn request_restore_inner() -> Result<(), String> {
 
     let message = flow::restore_session();
     let pow = resolve_effective_pow(&node, node_pk).await;
-    if crate::stores::auth_store::session_generation() != expected_gen {
+    if !crate::stores::auth_store::session_current(expected_gen) {
         return Ok(());
     }
 
@@ -495,6 +527,10 @@ async fn request_restore_inner() -> Result<(), String> {
         "mostro restore_session",
     )
     .await?;
+    if !crate::stores::auth_store::session_current(expected_gen) {
+        reply_watch.close().await;
+        return Ok(());
+    }
 
     if let Err(e) = send_mostro_message(
         &message,
@@ -508,6 +544,10 @@ async fn request_restore_inner() -> Result<(), String> {
     {
         reply_watch.close().await;
         return Err(e);
+    }
+    if !crate::stores::auth_store::session_current(expected_gen) {
+        reply_watch.close().await;
+        return Ok(());
     }
 
     // Capture started_at so the watcher/watchdog only updates state if no
@@ -526,9 +566,9 @@ async fn request_restore_inner() -> Result<(), String> {
     let identity_for_lti = mostro_keys.identity_keys.clone();
     let ephemeral_for_lti = ephemeral_keys.clone();
     let relays_for_lti = node.relays.clone();
-    dioxus::core::spawn_forever(async move {
+    crate::platform::spawn::spawn_forever_catch_unwind("mostro_restore_last_trade_index", async move {
         crate::platform::timer::sleep(std::time::Duration::from_secs(2)).await;
-        if crate::stores::auth_store::session_generation() != expected_gen {
+        if !crate::stores::auth_store::session_current(expected_gen) {
             return;
         }
         let lti_message = flow::last_trade_index();
@@ -589,6 +629,11 @@ async fn fetch_restore_reply_fallback(receiver_keys: &nostr::key::Keys) -> bool 
     if urls.is_empty() {
         return false;
     }
+    let _ = crate::stores::relay::specialty::ensure_p2p_relays_connected_for(
+        &client,
+        &node.relays,
+    )
+    .await;
     let receiver_pk = receiver_keys.public_key();
     let transport = node.transport();
     let filter = match transport {
@@ -613,7 +658,7 @@ async fn fetch_restore_reply_fallback(receiver_keys: &nostr::key::Keys) -> bool 
         Ok(events) => {
             let mut processed = false;
             for event in events.into_iter() {
-                if RESTORE_STATE.read().stage == RestoreStage::Done {
+                if RESTORE_STATE.peek().stage == RestoreStage::Done {
                     break;
                 }
                 if handle_restore_event(&event, receiver_keys).await {
@@ -645,7 +690,7 @@ fn spawn_restore_watcher_and_watchdog(
     expected_started_at: i64,
     expected_gen: u64,
 ) {
-    dioxus::core::spawn_forever(async move {
+    crate::platform::spawn::spawn_forever_catch_unwind("mostro_restore_watcher", async move {
         let ephemeral_pk = ephemeral_keys.public_key();
         let deadline = crate::platform::timestamp::now_secs().saturating_add(35);
         let mut got_restore = false;
@@ -1016,6 +1061,8 @@ fn handle_restore_data(message: &Message, keys: &keys::MostroKeys) {
                 fiat_amount: String::new(),
                 fiat_code: String::new(),
                 sats_amount: None,
+                buyer_net_sats: None,
+                seller_total_sats: None,
                 premium: 0.0,
                 payment_methods: vec![],
                 status,
@@ -1182,7 +1229,7 @@ fn request_order_details(order_ids: Vec<uuid::Uuid>) {
     let node_clone = node.clone();
     let expected_gen = crate::stores::auth_store::session_generation();
 
-    dioxus::core::spawn_forever(async move {
+    crate::platform::spawn::spawn_forever_catch_unwind("mostro_restore_stage2_orders", async move {
         let pow = resolve_effective_pow(&node_clone, node_pk).await;
         for chunk in order_ids.chunks(chunk_size) {
             if crate::stores::auth_store::session_generation() != expected_gen {
@@ -1285,9 +1332,12 @@ fn handle_orders_response(message: &Message) {
 
     let enriched = merge_small_orders(orders);
     if enriched > 0 {
-        spawn(async move {
-            let _ = trade_store::publish().await;
-        });
+        crate::platform::spawn::spawn_forever_catch_unwind(
+            "mostro_restore_stage2_publish",
+            async move {
+                let _ = trade_store::publish().await;
+            },
+        );
         log::info!("Stage 2 enriched {enriched} trades from Orders response");
     }
 }
@@ -1527,6 +1577,8 @@ fn create_trade_from_small_order(
         } else {
             None
         },
+        buyer_net_sats: None,
+        seller_total_sats: None,
         premium: small_order.premium as f64,
         payment_methods: vec![small_order.payment_method.clone()],
         status: status_from_daemon(&status_str, None),
@@ -1926,7 +1978,7 @@ fn enrich_from_order_events() {
         .unwrap_or_default();
     let expected_gen = crate::stores::auth_store::session_generation();
 
-    dioxus::core::spawn_forever(async move {
+    crate::platform::spawn::spawn_forever_catch_unwind("mostro_restore_enrich_batch", async move {
         let mut enriched = 0;
 
         let mut filter = Filter::new()

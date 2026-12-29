@@ -170,6 +170,26 @@ pub fn dms() -> RoutePath {
     RoutePath("/dms".to_string())
 }
 
+pub fn marmot() -> RoutePath {
+    RoutePath("/marmot".to_string())
+}
+
+pub fn marmot_new() -> RoutePath {
+    RoutePath("/marmot/new".to_string())
+}
+
+pub fn marmot_group(group_id: &str) -> RoutePath {
+    RoutePath(format!("/marmot/{}", enc(group_id)))
+}
+
+pub fn marmot_group_info(group_id: &str) -> RoutePath {
+    RoutePath(format!("/marmot/{}/info", enc(group_id)))
+}
+
+pub fn marmot_devices() -> RoutePath {
+    RoutePath("/marmot/devices".to_string())
+}
+
 pub fn blossom() -> RoutePath {
     RoutePath("/blossom".to_string())
 }
@@ -214,6 +234,10 @@ pub fn settings_downloads() -> RoutePath {
 
 pub fn settings_notifications() -> RoutePath {
     RoutePath("/settings/notifications".to_string())
+}
+
+pub fn settings_messages() -> RoutePath {
+    RoutePath("/settings/messages".to_string())
 }
 
 pub fn relay_explorer() -> RoutePath {

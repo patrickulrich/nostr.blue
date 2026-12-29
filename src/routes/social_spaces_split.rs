@@ -55,12 +55,14 @@ pub enum SocialSpacesChunkArgs {
     Chats,
     ChatNew,
     ChatDetail { channel_id: String },
+    ChatWorkspaceEmbedded { channel_id: String },
     Communities,
     CommunityNew { naddr: Option<String> },
     CommunityPostDetail { naddr: String, event_id: String },
     Groups,
     GroupNew { relay: Option<String>, parent: Option<String> },
     GroupDetail { encoded_relay: String, group_id: String, invite: Option<String> },
+    GroupWorkspaceEmbedded { relay_url: String, group_id: String },
     TopicsHome,
     TopicsPopular,
     TopicsBrowse,
@@ -84,6 +86,9 @@ fn render_social_spaces_chunk(args: SocialSpacesChunkArgs) -> Element {
         SocialSpacesChunkArgs::ChatDetail { channel_id } => {
             rsx! { nostrblue_social_spaces::routes::chats::ChatDetail { channel_id } }
         }
+        SocialSpacesChunkArgs::ChatWorkspaceEmbedded { channel_id } => {
+            rsx! { nostrblue_social_spaces::routes::chats::ChatWorkspace { channel_id, embedded: true } }
+        }
         SocialSpacesChunkArgs::Communities => {
             rsx! { nostrblue_social_spaces::routes::community::Communities {} }
         }
@@ -105,6 +110,12 @@ fn render_social_spaces_chunk(args: SocialSpacesChunkArgs) -> Element {
             invite,
         } => {
             rsx! { nostrblue_social_spaces::routes::groups::GroupDetail { encoded_relay, group_id, invite } }
+        }
+        SocialSpacesChunkArgs::GroupWorkspaceEmbedded {
+            relay_url,
+            group_id,
+        } => {
+            rsx! { nostrblue_social_spaces::routes::groups::GroupWorkspace { relay_url, group_id, invite: None, embedded: true } }
         }
         SocialSpacesChunkArgs::TopicsHome => {
             rsx! { nostrblue_social_spaces::routes::topics::TopicsHome {} }
@@ -233,4 +244,12 @@ pub fn TopicPostDetail(topic: String, post_id: String) -> Element {
 #[component]
 pub fn CommunityViewerLazy(naddr: String) -> Element {
     rsx! { LazyVerticalBoundary { loader: SOCIAL_SPACES_LOADER, args: SocialSpacesChunkArgs::CommunityViewer { naddr }, label: "Community".to_string() } }
+}
+#[component]
+pub fn GroupWorkspaceEmbedded(relay_url: String, group_id: String) -> Element {
+    rsx! { LazyVerticalBoundary { loader: SOCIAL_SPACES_LOADER, args: SocialSpacesChunkArgs::GroupWorkspaceEmbedded { relay_url, group_id }, label: "Group".to_string() } }
+}
+#[component]
+pub fn ChatWorkspaceEmbedded(channel_id: String) -> Element {
+    rsx! { LazyVerticalBoundary { loader: SOCIAL_SPACES_LOADER, args: SocialSpacesChunkArgs::ChatWorkspaceEmbedded { channel_id }, label: "Channel".to_string() } }
 }

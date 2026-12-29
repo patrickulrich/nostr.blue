@@ -133,6 +133,16 @@ enum CreateOrderKeyUiState {
 
 #[component]
 pub fn MostroCreateOrder(#[props(default)] relist: Option<String>) -> Element {
+    let toast = consume_toast();
+    // Auto-hydrate Mostro keys immediately once the user creates/imports a
+    // Funding Key (or NIP-78 restores one) while viewing `/mostro/create`.
+    use_effect(move || {
+        let funds_ready = *nostrblue_core::stores::onboarding_keys::FUNDS_KEY_READY.read();
+        if funds_ready && mostro::try_get().is_none() {
+            mostro::keys::init();
+        }
+    });
+
     let key_ui_state = match &*MOSTRO_KEYS.read() {
         MostroKeyState::NotInitialized => CreateOrderKeyUiState::NotInitialized,
         MostroKeyState::Loading => CreateOrderKeyUiState::Loading,
@@ -1160,7 +1170,6 @@ pub fn MostroCreateOrder(#[props(default)] relist: Option<String>) -> Element {
                         })
                         .unwrap_or(sent_pow);
                     if actual_pow > sent_pow {
-                        let toast = consume_toast();
                         toast.warning(
                             "Order may have been rejected".to_string(),
                             ToastOptions::new()
@@ -1235,6 +1244,12 @@ pub fn MostroCreateOrder(#[props(default)] relist: Option<String>) -> Element {
                 }
                 trade.is_bond_invoice = Some(true);
             }
+            // Remove ghost `maker-{N}` / `maker-priv-*` placeholder before upserting
+            // the confirmed real UUID row (`C7`).
+            if real_order_id.is_some() && order_id_for_nav != placeholder_order_id {
+                mostro::remove_trade(&placeholder_order_id);
+                mostro::creation_ledger::remove_by_order_id(&placeholder_order_id);
+            }
             mostro::upsert_trade(trade);
             mostro::creation_ledger::append(mostro::creation_ledger::CreationLedgerEntry {
                 order_id: order_id_for_nav.clone(),
@@ -1254,7 +1269,6 @@ pub fn MostroCreateOrder(#[props(default)] relist: Option<String>) -> Element {
                 MOSTRO_ORDER_DRAFTS.clear(&[&pk]);
             }
 
-            let toast = consume_toast();
             if real_order_id.is_some() {
                 toast.info(
                     "Order confirmed".to_string(),
@@ -1359,8 +1373,32 @@ pub fn MostroCreateOrder(#[props(default)] relist: Option<String>) -> Element {
 
                     match key_ui_state {
                         CreateOrderKeyUiState::NotInitialized => rsx! {
-                            div { class: "p-5 bg-card border border-border rounded-2xl text-sm text-amber-700 dark:text-amber-300",
-                                "Mostro keys are initializing. Please wait a moment and refresh."
+                            div { class: "p-5 bg-card border border-amber-500/35 rounded-2xl space-y-3 text-sm",
+                                p { class: "font-semibold text-amber-700 dark:text-amber-300",
+                                    "Funding Key Required for Mostro P2P Trading"
+                                }
+                                p { class: "text-xs text-muted-foreground leading-relaxed",
+                                    "Your Mostro trade keys are deterministically derived from your 24-word Funding Key (m/44'/1237'/38383'/0/0). Set up or import your Funding Key to publish P2P orders."
+                                }
+                                div { class: "flex flex-wrap items-center gap-2",
+                                    button {
+                                        r#type: "button",
+                                        class: "inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-primary text-primary-foreground text-xs font-semibold hover:bg-primary/90 transition cursor-pointer",
+                                        onclick: move |_| {
+                                            if let Some(port) = nostrblue_core::lifecycle::mostro_host_port() {
+                                                port.open_funds_key_modal();
+                                            }
+                                            mostro::keys::init();
+                                        },
+                                        "Set Up Funding Key"
+                                    }
+                                    button {
+                                        r#type: "button",
+                                        class: "px-3 py-2 rounded-xl border border-border text-xs font-medium hover:bg-accent transition cursor-pointer",
+                                        onclick: move |_| mostro::keys::init(),
+                                        "Retry Key Init"
+                                    }
+                                }
                             }
                         },
                         CreateOrderKeyUiState::Loading => rsx! {

@@ -1,39 +1,54 @@
-//! Direct Messages & Encrypted Group Chat Hub (`/dms`, `Section::DMs`, wide layout).
+//! Combined Multi-Protocol Messaging Hub (`/dms`, `Section::DMs`, wide layout).
 //!
-//! - Unified `52px` frosted header (`has_custom_mobile_header`, `MobileMenuAvatarTrigger`,
-//!   live unread pill, 1-tap `Mark all read`, `RefreshIcon`, compact `PenSquareIcon` compose
-//!   alongside global `+`, and `PublishQueueIndicator`)
-//! - Sidebar search, `Known · Requests · MLS · Archived` tabs, pinned rooms, muted rooms,
-//!   unsent draft previews (`DM_DRAFTS`), batch `profiles::prefetch_profiles`, and per-row menus
-//! - Shared `ChatTimeline` + `ChatDateDivider`, consecutive-sender bubble grouping, verified
-//!   subject-change notices, honest per-relay history boundary card + `DmHistoryStatusModal`
-//! - Message Request triage bar (`Accept to Known` · `Mute & Archive` · `Block & Report`)
-//! - Multiline `<textarea>` (`Enter` send / `Shift+Enter` newline), encrypted drag-and-drop
-//!   attachments (`Event<DragData>` + `use_file_picker`), `EmojiPicker`, NIP-36 CW toggle,
-//!   and `PopoverBackdrop` NIP-40 disappearing-message timer
-//! - `use_profile_typeahead` `NewDMComposer` with removable recipient chips and live kind-10050 readiness
+//! Unifies all enabled messaging protocols configured in `/settings/messages`:
+//! - **NIP-17** Private Direct & Group Messages (`kind 1059`)
+//! - **NIP-04** Legacy Direct Messages (`kind 4`)
+//! - **Marmot (MLS)** Forward-Secret & Post-Quantum Encrypted Chats (`MarmotChatEmbedded` via `chunk:marmot`)
+//! - **NIP-29** Relay Groups (opt-in via `spaces_inbox_bridge`, `GroupWorkspaceEmbedded` via `chunk:social_spaces`)
+//! - **NIP-28** Public Channels (opt-in via `spaces_inbox_bridge`, `ChatWorkspaceEmbedded` via `chunk:social_spaces`)
+//!
+//! Layout & Reactivity:
+//! - Shared `ChatListDetailShell` (`< md` list/detail + `md:+` split pane + 1-element keyed detail remount)
+//! - Prop-memoized `is_selected` + hoisted `use_callback` handlers (safe across tab unmount/remount)
+//! - `Known | Requests | Archived` buckets + dynamic protocol filter chips (`All | Direct | Marmot` + opt-in `Groups` / `Channels`)
+//! - Single compact `PenSquareIcon` compose trigger opening `NewConversationSheet` (alongside global `+`)
+//! - Direct gear link to `/settings/messages`
 
 mod conversation_view;
 mod message_bubble;
 mod modals;
+mod new_conversation_sheet;
 mod sidebar;
 
 use crate::components::icons::{
-    AlertTriangleIcon, CheckCircleIcon, CheckIcon, LockIcon, MailIcon, MessageCircleIcon,
-    PenSquareIcon, RefreshIcon, SearchIcon, ShieldIcon, SpinnerIcon, XIcon,
+    AlertTriangleIcon, ArrowLeftIcon, CheckCircleIcon, CheckIcon, ExternalLinkIcon, LayersIcon,
+    LockIcon, MailIcon, MessageCircleIcon, PenSquareIcon, RefreshIcon, SearchIcon, SettingsIcon,
+    ShieldIcon, SpinnerIcon, UsersIcon, XIcon,
 };
 use crate::components::{ClientInitializing, LoginModal, PublishQueueIndicator, ReportModal};
 use crate::hooks::{FileSpec, PickedFile};
 use crate::routes::sidebar::MobileMenuAvatarTrigger;
+use crate::routes::Route;
 use crate::stores::dms::LastDmSyncStoreStoreExt;
+use crate::stores::entity_store::EntityStoreExt;
+use crate::stores::social::{marmot_store, spaces_inbox_bridge};
 use crate::stores::{auth_store, dms, nostr_client, profiles};
 use crate::utils::format::format_npub_short;
 use dioxus::prelude::*;
+use nostrblue_core::lifecycle::{
+    MARMOT_PENDING_WELCOMES, UNIFIED_CHAT_INDEX, UNIFIED_CHAT_ROWS, row_counts_for_badge,
+};
+use nostrblue_protocol::messaging_types::{
+    ChatFeedType, UnifiedChatBucket, UnifiedChatId,
+};
+use nostrblue_shared_ui::components::ChatListDetailShell;
+use nostrblue_ui::toast::{ToastOptions, consume_toast};
 use std::collections::{HashMap, HashSet};
 
 use conversation_view::ConversationView;
 use modals::{DmHistoryStatusModal, NewDMComposer};
-use sidebar::ConversationListItem;
+use new_conversation_sheet::NewConversationSheet;
+use sidebar::UnifiedChatListItem;
 
 pub(super) const DM_ATTACHMENT_SPEC: FileSpec = FileSpec {
     accept: "image/*,video/*,audio/*,.pdf,.doc,.docx,.txt,.zip",
@@ -41,11 +56,24 @@ pub(super) const DM_ATTACHMENT_SPEC: FileSpec = FileSpec {
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum DmTab {
-    Known,
-    Requests,
-    Mls,
-    Archived,
+enum ProtocolFilter {
+    All,
+    Direct,
+    Marmot,
+    Nip29,
+    Nip28,
+}
+
+impl ProtocolFilter {
+    fn matches(self, feed: ChatFeedType) -> bool {
+        match self {
+            Self::All => true,
+            Self::Direct => feed.is_direct(),
+            Self::Marmot => feed == ChatFeedType::Marmot,
+            Self::Nip29 => feed == ChatFeedType::Nip29,
+            Self::Nip28 => feed == ChatFeedType::Nip28,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -75,7 +103,7 @@ pub(super) async fn run_decrypt_if_idle(
     }
 }
 
-/// Decrypt the last message preview for each conversation sequentially,
+/// Decrypt the last message preview for each direct conversation sequentially,
 /// so extension signers show at most one popup at a time.
 ///
 /// External signers (NIP-07 / NIP-46 / NIP-55) skip unsolicited NIP-04 preview
@@ -129,13 +157,6 @@ async fn decrypt_previews_sequentially(
     }
 }
 
-pub(super) fn is_known_conversation(c: &dms::Conversation, my_pk_hex: &str) -> bool {
-    if dms::is_request_accepted(&c.pubkey) || dms::is_room_pinned(&c.pubkey) {
-        return true;
-    }
-    is_known_conversation_by_senders(c, my_pk_hex)
-}
-
 fn is_known_conversation_peek(c: &dms::Conversation, my_pk_hex: &str) -> bool {
     let prefs = dms::DM_PREFS.peek();
     if prefs
@@ -153,9 +174,6 @@ fn is_known_conversation_peek(c: &dms::Conversation, my_pk_hex: &str) -> bool {
 }
 
 fn is_known_conversation_by_senders(c: &dms::Conversation, my_pk_hex: &str) -> bool {
-    // Classify using actual message senders (not tagged `p` tags)
-    // so an untrusted sender tagging a followed account in a
-    // group DM cannot bypass the Requests tab.
     if !c.messages.is_empty() {
         return c.messages.iter().any(|m| {
             let sender_hex = m.sender().to_hex();
@@ -248,31 +266,39 @@ pub(super) fn is_verified_subject_change_notice(
 #[component]
 pub fn DMs() -> Element {
     let auth = auth_store::AUTH_STATE.read();
+    let toast = consume_toast();
     let mut loading = use_signal(|| false);
     let mut refreshing = use_signal(|| false);
     let mut loading_older = use_signal(|| false);
     let mut error = use_signal(|| None::<String>);
+
     let has_initial_dm_share =
         crate::stores::ui::incoming_share::peek_dm_seed_tracked().is_some();
-    let mut selected_conversation = use_signal(move || {
+    let mut selected_chat: Signal<Option<UnifiedChatId>> = use_signal(move || {
         if has_initial_dm_share {
             None
         } else {
-            dms::ACTIVE_DM_CONVERSATION.peek().clone()
+            dms::ACTIVE_DM_CONVERSATION
+                .peek()
+                .clone()
+                .map(UnifiedChatId::Direct)
         }
     });
-    let mut selected_mls_group = use_signal(|| None::<String>);
+
     let mut new_dm_mode = use_signal(|| false);
+    let mut show_new_chooser = use_signal(|| false);
     let mut staged_convo_files = use_signal(Vec::<PickedFile>::new);
     let mut new_dm_initial_text = use_signal(|| Option::<String>::None);
     let mut new_dm_initial_files = use_signal(Vec::<PickedFile>::new);
-    let mut active_tab = use_signal(|| DmTab::Known);
+    let mut active_bucket = use_signal(|| UnifiedChatBucket::Known);
+    let mut protocol_filter = use_signal(|| ProtocolFilter::All);
     let mut search_query = use_signal(String::new);
     let mut previews = use_signal(HashMap::<String, String>::new);
     let mut decrypting = use_signal(|| false);
     let mut show_login_modal = use_signal(|| false);
     let mut show_history_modal = use_signal(|| false);
     let mut report_target = use_signal(|| None::<ReportTarget>);
+    let mut welcome_busy = use_signal(|| false);
 
     // Close login modal automatically once authentication succeeds.
     use_effect(move || {
@@ -287,36 +313,33 @@ pub fn DMs() -> Element {
         if *PENDING_CREATE_MODAL.read() == Some(CreateModalIntent::DirectMessage) {
             let _ = PENDING_CREATE_MODAL.write().take();
             if *nostr_client::HAS_SIGNER.peek() {
-                selected_conversation.set(None);
-                selected_mls_group.set(None);
+                selected_chat.set(None);
                 new_dm_mode.set(true);
             }
         }
     });
 
-    // Keep global active conversation & active MLS group trackers in sync so
-    // always-on background watchers mark active-thread arrivals read immediately.
+    // Keep global active conversation & active MLS group trackers synchronized so
+    // background live watchers mark active-thread arrivals read without OS alerts.
     use_effect(move || {
-        let is_mls = *active_tab.read() == DmTab::Mls;
-        let active_dm = if is_mls {
-            None
-        } else {
-            selected_conversation.read().clone()
+        let sel = selected_chat.read().clone();
+        let active_dm = match &sel {
+            Some(UnifiedChatId::Direct(pk)) => Some(pk.clone()),
+            _ => None,
         };
-        let active_mls = if is_mls {
-            selected_mls_group.read().clone()
-        } else {
-            None
+        let active_mls = match &sel {
+            Some(UnifiedChatId::Marmot(gid)) if !gid.starts_with("welcome:") => Some(gid.clone()),
+            _ => None,
         };
         *dms::ACTIVE_DM_CONVERSATION.write() = active_dm;
-        *crate::stores::social::marmot_store::ACTIVE_MLS_GROUP.write() = active_mls;
+        *marmot_store::ACTIVE_MLS_GROUP.write() = active_mls;
     });
     use_drop(|| {
         *dms::ACTIVE_DM_CONVERSATION.write() = None;
-        *crate::stores::social::marmot_store::ACTIVE_MLS_GROUP.write() = None;
+        *marmot_store::ACTIVE_MLS_GROUP.write() = None;
     });
 
-    // Initial load gate: hydrate local read state + WoT + DM conversations.
+    // Initial load gate: hydrate local read state + WoT + DM conversations + enabled protocols.
     use_effect(use_reactive(
         (
             &*nostr_client::CLIENT_INITIALIZED.read(),
@@ -330,8 +353,7 @@ pub fn DMs() -> Element {
             if !is_authenticated {
                 previews.write().clear();
                 decrypting.set(false);
-                selected_conversation.set(None);
-                selected_mls_group.set(None);
+                selected_chat.set(None);
                 new_dm_mode.set(false);
                 return;
             }
@@ -370,8 +392,7 @@ pub fn DMs() -> Element {
         },
     ));
 
-    // Refresh sidebar previews and batch-prefetch peer profiles whenever
-    // conversations change (using lightweight `CONVERSATIONS_REVISION` signal).
+    // Refresh sidebar previews and batch-prefetch peer profiles whenever conversations change.
     let convo_revision: u64 = *dms::CONVERSATIONS_REVISION.read();
     use_effect(use_reactive(&convo_revision, move |rev| {
         if rev == 0 || !auth_store::AUTH_STATE.peek().is_authenticated {
@@ -395,20 +416,29 @@ pub fn DMs() -> Element {
         });
     }));
 
-    let refresh_dms = use_callback(move |_: ()| {
+    let refresh_all = use_callback(move |_: ()| {
         if *refreshing.read() || !auth_store::AUTH_STATE.peek().is_authenticated {
             return;
         }
         refreshing.set(true);
         spawn(async move {
-            match dms::init_dms().await {
-                Ok(_) => {
-                    log::info!("DMs refreshed successfully");
-                    run_decrypt_if_idle(decrypting, previews).await;
+            if dms::is_feed_enabled_peek(ChatFeedType::Nip17)
+                || dms::is_feed_enabled_peek(ChatFeedType::Nip04)
+            {
+                match dms::init_dms().await {
+                    Ok(_) => {
+                        run_decrypt_if_idle(decrypting, previews).await;
+                    }
+                    Err(e) => log::error!("Failed to refresh DMs: {e}"),
                 }
-                Err(e) => {
-                    log::error!("Failed to refresh DMs: {}", e);
-                }
+            }
+            if dms::is_feed_enabled_peek(ChatFeedType::Marmot) {
+                let _ = marmot_store::sync_welcomes_and_messages().await;
+            }
+            if dms::is_feed_enabled_peek(ChatFeedType::Nip29)
+                || dms::is_feed_enabled_peek(ChatFeedType::Nip28)
+            {
+                spaces_inbox_bridge::sync_enabled_spaces().await;
             }
             refreshing.set(false);
         });
@@ -433,6 +463,59 @@ pub fn DMs() -> Element {
         });
     });
 
+    let on_select_chat = use_callback(move |chosen: UnifiedChatId| {
+        match &chosen {
+            UnifiedChatId::Direct(pk) => {
+                dms::mark_conversation_read(pk);
+                if let Some((seed_text, seed_files)) =
+                    crate::stores::ui::incoming_share::take_dm_seed()
+                {
+                    if let Some(t) = seed_text
+                        && !t.trim().is_empty()
+                    {
+                        let existing = dms::get_dm_draft_peek(pk);
+                        let combined = if existing.trim().is_empty() {
+                            t
+                        } else {
+                            format!("{existing}\n\n{t}")
+                        };
+                        dms::set_dm_draft(pk, combined);
+                    }
+                    staged_convo_files.set(seed_files);
+                } else if selected_chat.peek().as_ref() != Some(&chosen) {
+                    staged_convo_files.write().clear();
+                }
+            }
+            UnifiedChatId::Marmot(gid) if !gid.starts_with("welcome:") => {
+                dms::mark_mls_group_read(gid);
+            }
+            UnifiedChatId::Nip29 { relay, group_id } => {
+                spaces_inbox_bridge::mark_nip29_group_read(relay, group_id);
+            }
+            UnifiedChatId::Nip28(ch) => {
+                spaces_inbox_bridge::mark_nip28_channel_read(ch);
+            }
+            _ => {}
+        }
+        selected_chat.set(Some(chosen));
+        new_dm_mode.set(false);
+    });
+
+    let on_report_direct_chat = use_callback(move |direct_key: String| {
+        if let Some(convo) = dms::get_conversation(&direct_key) {
+            let peer = primary_peer_for(&convo);
+            let ev_id = convo
+                .messages
+                .last()
+                .map(|m| m.id().to_hex())
+                .unwrap_or_default();
+            report_target.set(Some(ReportTarget {
+                event_id: ev_id,
+                author_pubkey: peer,
+            }));
+        }
+    });
+
     let total_unread = if auth.is_authenticated {
         dms::total_unread_count()
     } else {
@@ -440,144 +523,143 @@ pub fn DMs() -> Element {
     };
     let pending_dm_share = crate::stores::ui::incoming_share::peek_dm_seed_tracked();
 
-    rsx! {
-        div { class: "h-dynamic-screen flex flex-col overflow-hidden bg-background",
-            // Unified 52px frosted sticky header (`has_custom_mobile_header`)
-            header { class: "shrink-0 z-20 bg-background/85 backdrop-blur-md border-b border-border/70 pt-safe-top lg:pt-0",
-                div { class: "h-[52px] px-3 sm:px-4 flex items-center justify-between gap-2",
-                    div { class: "flex items-center gap-2 min-w-0",
-                        div { class: "lg:hidden shrink-0",
-                            MobileMenuAvatarTrigger {}
-                        }
-                        MailIcon { class: "w-5 h-5 text-blue-500 shrink-0".to_string() }
-                        h1 { class: "text-base sm:text-lg font-bold tracking-tight text-foreground truncate",
-                            "Messages"
-                        }
-                        if total_unread > 0 {
-                            span { class: "px-2 py-0.5 rounded-full bg-blue-500 text-white text-[11px] font-bold shrink-0",
-                                "{total_unread}"
-                            }
+    // Header bar shared across states
+    let header_bar = rsx! {
+        header { class: "shrink-0 z-20 bg-background/85 backdrop-blur-md border-b border-border/70 pt-safe-top lg:pt-0",
+            div { class: "h-[52px] px-3 sm:px-4 flex items-center justify-between gap-2",
+                div { class: "flex items-center gap-2 min-w-0",
+                    div { class: "lg:hidden shrink-0",
+                        MobileMenuAvatarTrigger {}
+                    }
+                    MailIcon { class: "w-5 h-5 text-blue-500 shrink-0".to_string() }
+                    h1 { class: "text-base sm:text-lg font-bold tracking-tight text-foreground truncate",
+                        "Messages"
+                    }
+                    if total_unread > 0 {
+                        span { class: "px-2 py-0.5 rounded-full bg-blue-500 text-white text-[11px] font-bold shrink-0",
+                            "{total_unread}"
                         }
                     }
+                }
 
-                    if auth.is_authenticated {
-                        div { class: "flex items-center gap-1.5 shrink-0",
-                            if total_unread > 0 {
-                                button {
-                                    r#type: "button",
-                                    class: "inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full border border-border/80 bg-card hover:bg-accent text-xs font-medium text-foreground transition cursor-pointer",
-                                    title: "Mark all messages and MLS groups as read",
-                                    onclick: move |_| dms::mark_all_conversations_read(),
-                                    CheckIcon { class: "w-3.5 h-3.5 text-blue-500".to_string() }
-                                    span { class: "hidden sm:inline", "Mark all read" }
-                                }
-                            }
+                if auth.is_authenticated {
+                    div { class: "flex items-center gap-1.5 shrink-0",
+                        if total_unread > 0 {
                             button {
                                 r#type: "button",
-                                aria_label: "Refresh messages",
-                                title: "Refresh messages",
-                                class: "p-2 rounded-full border border-border/80 bg-card hover:bg-accent text-muted-foreground hover:text-foreground transition cursor-pointer disabled:opacity-50",
-                                disabled: *refreshing.read(),
-                                onclick: move |_| refresh_dms.call(()),
-                                RefreshIcon {
-                                    class: if *refreshing.read() {
-                                        "w-4 h-4 animate-spin".to_string()
-                                    } else {
-                                        "w-4 h-4".to_string()
-                                    },
-                                }
-                            }
-                            button {
-                                r#type: "button",
-                                aria_label: "New direct message",
-                                title: "New direct message",
-                                class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-gradient-to-br from-blue-500 to-blue-600 hover:from-blue-600 hover:to-blue-700 text-white text-xs font-semibold shadow-sm shadow-blue-500/25 transition cursor-pointer",
-                                onclick: move |_| {
-                                    active_tab.set(DmTab::Known);
-                                    if let Some((seed_text, seed_files)) =
-                                        crate::stores::ui::incoming_share::take_dm_seed()
-                                    {
-                                        new_dm_initial_text.set(seed_text);
-                                        new_dm_initial_files.set(seed_files);
-                                    } else {
-                                        new_dm_initial_text.set(None);
-                                        new_dm_initial_files.set(Vec::new());
-                                    }
-                                    new_dm_mode.set(true);
-                                    selected_conversation.set(None);
-                                    selected_mls_group.set(None);
-                                },
-                                PenSquareIcon { class: "w-3.5 h-3.5".to_string() }
-                                span { class: "hidden sm:inline", "New" }
-                            }
-                            div { class: "lg:hidden shrink-0",
-                                PublishQueueIndicator {}
+                                class: "inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full border border-border/80 bg-card hover:bg-accent text-xs font-medium text-foreground transition cursor-pointer",
+                                title: "Mark all messages and groups as read",
+                                onclick: move |_| dms::mark_all_conversations_read(),
+                                CheckIcon { class: "w-3.5 h-3.5 text-blue-500".to_string() }
+                                span { class: "hidden sm:inline", "Mark all read" }
                             }
                         }
-                    } else {
+                        button {
+                            r#type: "button",
+                            aria_label: "Refresh messages",
+                            title: "Refresh messages",
+                            class: "p-2 rounded-full border border-border/80 bg-card hover:bg-accent text-muted-foreground hover:text-foreground transition cursor-pointer disabled:opacity-50",
+                            disabled: *refreshing.read(),
+                            onclick: move |_| refresh_all.call(()),
+                            RefreshIcon {
+                                class: if *refreshing.read() {
+                                    "w-4 h-4 animate-spin".to_string()
+                                } else {
+                                    "w-4 h-4".to_string()
+                                },
+                            }
+                        }
+                        Link {
+                            to: Route::SettingsMessages {},
+                            title: "Messaging & protocol settings",
+                            aria_label: "Messaging settings",
+                            class: "p-2 rounded-full border border-border/80 bg-card hover:bg-accent text-muted-foreground hover:text-foreground transition",
+                            SettingsIcon { class: "w-4 h-4".to_string() }
+                        }
+                        button {
+                            r#type: "button",
+                            aria_label: "New conversation",
+                            title: "New conversation",
+                            class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-gradient-to-br from-blue-500 to-blue-600 hover:from-blue-600 hover:to-blue-700 text-white text-xs font-semibold shadow-sm shadow-blue-500/25 transition cursor-pointer",
+                            onclick: move |_| show_new_chooser.set(true),
+                            PenSquareIcon { class: "w-3.5 h-3.5".to_string() }
+                            span { class: "hidden sm:inline", "New" }
+                        }
                         div { class: "lg:hidden shrink-0",
                             PublishQueueIndicator {}
                         }
                     }
-                }
-            }
-
-            if auth.is_authenticated
-                && let Some((ref share_text, ref share_files)) = pending_dm_share
-            {
-                div { class: "shrink-0 px-3 sm:px-4 py-2.5 bg-primary/10 border-b border-primary/25 flex flex-wrap items-center justify-between gap-2 text-xs",
-                    div { class: "flex items-center gap-2 min-w-0 flex-1",
-                        LockIcon { class: "w-4 h-4 text-primary shrink-0".to_string() }
-                        div { class: "min-w-0",
-                            p { class: "font-semibold text-foreground",
-                                "Sharing to Direct Message — choose a conversation or tap New Recipient"
-                            }
-                            p { class: "text-[11px] text-muted-foreground truncate",
-                                {
-                                    let mut bits: Vec<String> = Vec::new();
-                                    if !share_files.is_empty() {
-                                        bits.push(format!("{} file(s)", share_files.len()));
-                                    }
-                                    if let Some(t) = share_text {
-                                        let preview: String = t.chars().take(64).collect();
-                                        bits.push(preview);
-                                    }
-                                    bits.join(" · ")
-                                }
-                            }
-                        }
-                    }
-                    div { class: "flex items-center gap-1.5 shrink-0",
-                        button {
-                            r#type: "button",
-                            class: "px-3 py-1 rounded-full bg-primary text-primary-foreground font-semibold hover:bg-primary/90 transition cursor-pointer",
-                            onclick: move |_| {
-                                if let Some((seed_text, seed_files)) =
-                                    crate::stores::ui::incoming_share::take_dm_seed()
-                                {
-                                    new_dm_initial_text.set(seed_text);
-                                    new_dm_initial_files.set(seed_files);
-                                }
-                                active_tab.set(DmTab::Known);
-                                selected_conversation.set(None);
-                                selected_mls_group.set(None);
-                                new_dm_mode.set(true);
-                            },
-                            "New Recipient"
-                        }
-                        button {
-                            r#type: "button",
-                            class: "px-2.5 py-1 rounded-full border border-border bg-card hover:bg-accent text-muted-foreground hover:text-foreground font-medium transition cursor-pointer",
-                            onclick: move |_| {
-                                crate::stores::ui::incoming_share::clear_pending_share_seed();
-                            },
-                            "Discard"
-                        }
+                } else {
+                    div { class: "lg:hidden shrink-0",
+                        PublishQueueIndicator {}
                     }
                 }
             }
+        }
+    };
 
-            if !auth.is_authenticated {
+    let share_banner = if auth.is_authenticated
+        && let Some((ref share_text, ref share_files)) = pending_dm_share
+    {
+        Some(rsx! {
+            div { class: "shrink-0 px-3 sm:px-4 py-2.5 bg-primary/10 border-b border-primary/25 flex flex-wrap items-center justify-between gap-2 text-xs",
+                div { class: "flex items-center gap-2 min-w-0 flex-1",
+                    LockIcon { class: "w-4 h-4 text-primary shrink-0".to_string() }
+                    div { class: "min-w-0",
+                        p { class: "font-semibold text-foreground",
+                            "Sharing to Direct Message — choose a conversation or tap New Recipient"
+                        }
+                        p { class: "text-[11px] text-muted-foreground truncate",
+                            {
+                                let mut bits: Vec<String> = Vec::new();
+                                if !share_files.is_empty() {
+                                    bits.push(format!("{} file(s)", share_files.len()));
+                                }
+                                if let Some(t) = share_text {
+                                    let preview: String = t.chars().take(64).collect();
+                                    bits.push(preview);
+                                }
+                                bits.join(" · ")
+                            }
+                        }
+                    }
+                }
+                div { class: "flex items-center gap-1.5 shrink-0",
+                    button {
+                        r#type: "button",
+                        class: "px-3 py-1 rounded-full bg-primary text-primary-foreground font-semibold hover:bg-primary/90 transition cursor-pointer",
+                        onclick: move |_| {
+                            if let Some((seed_text, seed_files)) =
+                                crate::stores::ui::incoming_share::take_dm_seed()
+                            {
+                                new_dm_initial_text.set(seed_text);
+                                new_dm_initial_files.set(seed_files);
+                            }
+                            active_bucket.set(UnifiedChatBucket::Known);
+                            selected_chat.set(None);
+                            new_dm_mode.set(true);
+                        },
+                        "New Recipient"
+                    }
+                    button {
+                        r#type: "button",
+                        class: "px-2.5 py-1 rounded-full border border-border bg-card hover:bg-accent text-muted-foreground hover:text-foreground font-medium transition cursor-pointer",
+                        onclick: move |_| {
+                            crate::stores::ui::incoming_share::clear_pending_share_seed();
+                        },
+                        "Discard"
+                    }
+                }
+            }
+        })
+    } else {
+        None
+    };
+
+    if !auth.is_authenticated {
+        return rsx! {
+            div { class: "h-dynamic-screen flex flex-col overflow-hidden bg-background",
+                {header_bar}
                 div { class: "flex-1 flex items-center justify-center p-6",
                     div { class: "text-center max-w-sm space-y-4",
                         div { class: "w-16 h-16 mx-auto rounded-full nb-orb-surface text-blue-500 flex items-center justify-center",
@@ -587,7 +669,7 @@ pub fn DMs() -> Element {
                             "Sign in to view messages"
                         }
                         p { class: "text-sm text-muted-foreground",
-                            "Connect your Nostr account to send and receive NIP-17 encrypted direct messages and Marmot MLS group chats."
+                            "Connect your Nostr account to send and receive NIP-17 encrypted direct messages, Marmot MLS chats, and joined spaces."
                         }
                         button {
                             r#type: "button",
@@ -602,9 +684,23 @@ pub fn DMs() -> Element {
                         on_close: move |_| show_login_modal.set(false),
                     }
                 }
-            } else if !*nostr_client::CLIENT_INITIALIZED.read() {
+            }
+        };
+    }
+
+    if !*nostr_client::CLIENT_INITIALIZED.read() {
+        return rsx! {
+            div { class: "h-dynamic-screen flex flex-col overflow-hidden bg-background",
+                {header_bar}
                 ClientInitializing {}
-            } else if let Some(err) = error.read().as_ref() {
+            }
+        };
+    }
+
+    if let Some(err) = error.read().as_ref() {
+        return rsx! {
+            div { class: "h-dynamic-screen flex flex-col overflow-hidden bg-background",
+                {header_bar}
                 div { class: "p-4 max-w-lg mx-auto w-full mt-8",
                     div { class: "p-4 rounded-2xl border border-destructive/30 bg-destructive/10 text-destructive text-sm flex items-start gap-3",
                         AlertTriangleIcon { class: "w-5 h-5 shrink-0 mt-0.5".to_string() }
@@ -614,20 +710,28 @@ pub fn DMs() -> Element {
                             button {
                                 r#type: "button",
                                 class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-destructive text-white text-xs font-semibold cursor-pointer",
-                                onclick: move |_| refresh_dms.call(()),
+                                onclick: move |_| refresh_all.call(()),
                                 RefreshIcon { class: "w-3.5 h-3.5".to_string() }
                                 "Retry"
                             }
                         }
                     }
                 }
-            } else if *loading.read() && dms::get_conversations_sorted().is_empty() {
-                // Geometry-matched DM shell skeleton
+            }
+        };
+    }
+
+    let enabled_feeds = dms::DM_PREFS.read().enabled_chat_feeds.clone();
+    let index_entries = UNIFIED_CHAT_INDEX.read().clone();
+    if *loading.read() && index_entries.is_empty() {
+        return rsx! {
+            div { class: "h-dynamic-screen flex flex-col overflow-hidden bg-background",
+                {header_bar}
                 div { class: "flex-1 flex overflow-hidden",
-                    div { class: "w-full sm:w-80 border-r border-border/70 p-3 space-y-3",
+                    div { class: "w-full md:w-[340px] lg:w-[380px] border-r border-border/70 p-3 space-y-3",
                         div { class: "h-9 rounded-full bg-muted animate-pulse" }
-                        div { class: "grid grid-cols-4 gap-1.5",
-                            for idx in 0..4 {
+                        div { class: "grid grid-cols-3 gap-1.5",
+                            for idx in 0..3 {
                                 div { key: "tab-sk-{idx}", class: "h-7 rounded-full bg-muted animate-pulse" }
                             }
                         }
@@ -641,7 +745,7 @@ pub fn DMs() -> Element {
                             }
                         }
                     }
-                    div { class: "hidden sm:flex flex-1 items-center justify-center p-6",
+                    div { class: "hidden md:flex flex-1 items-center justify-center p-6",
                         div { class: "flex flex-col items-center gap-3 text-muted-foreground",
                             div { class: "w-12 h-12 rounded-full nb-orb-surface text-blue-500 flex items-center justify-center",
                                 SpinnerIcon { class: "w-6 h-6 animate-spin".to_string() }
@@ -650,384 +754,576 @@ pub fn DMs() -> Element {
                         }
                     }
                 }
-            } else {
-                {
-                    let current_tab = *active_tab.read();
-                    let has_active_pane = *new_dm_mode.read()
-                        || (current_tab != DmTab::Mls && selected_conversation.read().is_some())
-                        || (current_tab == DmTab::Mls && selected_mls_group.read().is_some());
-                    let sidebar_visibility = if has_active_pane {
-                        "hidden sm:flex sm:w-80 lg:w-[340px] border-r border-border/70 flex-col overflow-hidden shrink-0 bg-background"
-                    } else {
-                        "w-full sm:w-80 lg:w-[340px] border-r border-border/70 flex flex-col overflow-hidden shrink-0 bg-background"
-                    };
-                    let detail_visibility = if has_active_pane {
-                        "flex-1 flex flex-col overflow-hidden min-w-0"
-                    } else {
-                        "hidden sm:flex flex-1 flex-col overflow-hidden min-w-0"
-                    };
+            }
+        };
+    }
 
-                    let _wot_version = *crate::stores::social::wot_store::WOT_VERSION.read();
-                    let _prefs_rev = dms::DM_PREFS.read().clone();
-                    let all_conversations = dms::get_conversations_sorted();
-                    let my_pk_hex = auth.pubkey.as_deref().unwrap_or_default();
+    // Dynamic protocol filter chips based on `enabled_chat_feeds`
+    let has_direct_feed =
+        enabled_feeds.contains(&ChatFeedType::Nip17) || enabled_feeds.contains(&ChatFeedType::Nip04);
+    let has_marmot_feed = enabled_feeds.contains(&ChatFeedType::Marmot);
+    let has_nip29_feed = enabled_feeds.contains(&ChatFeedType::Nip29);
+    let has_nip28_feed = enabled_feeds.contains(&ChatFeedType::Nip28);
 
-                    let mut known_convos = Vec::new();
-                    let mut request_convos = Vec::new();
-                    let mut archived_convos = Vec::new();
-                    for c in all_conversations {
-                        if dms::is_room_archived(&c.pubkey) {
-                            archived_convos.push(c);
-                        } else if is_known_conversation(&c, my_pk_hex) {
-                            known_convos.push(c);
-                        } else {
-                            request_convos.push(c);
-                        }
+    let mut available_chips: Vec<(ProtocolFilter, &'static str)> = vec![(ProtocolFilter::All, "All")];
+    if has_direct_feed {
+        available_chips.push((ProtocolFilter::Direct, "Direct"));
+    }
+    if has_marmot_feed {
+        available_chips.push((ProtocolFilter::Marmot, "Marmot"));
+    }
+    if has_nip29_feed {
+        available_chips.push((ProtocolFilter::Nip29, "Groups"));
+    }
+    if has_nip28_feed {
+        available_chips.push((ProtocolFilter::Nip28, "Channels"));
+    }
+    let current_filter = {
+        let cur = *protocol_filter.read();
+        if available_chips.iter().any(|(f, _)| *f == cur) {
+            cur
+        } else {
+            ProtocolFilter::All
+        }
+    };
+
+    let current_bucket = *active_bucket.read();
+    let q_lower = search_query.read().trim().to_ascii_lowercase();
+    let rows_store = UNIFIED_CHAT_ROWS.resolve();
+
+    let mut known_count = 0usize;
+    let mut known_unread = 0u32;
+    let mut requests_count = 0usize;
+    let mut requests_unread = 0u32;
+    let mut archived_count = 0usize;
+    let mut visible_ids: Vec<UnifiedChatId> = Vec::new();
+
+    for entry in &index_entries {
+        if !enabled_feeds.contains(&entry.protocol) {
+            continue;
+        }
+        if !current_filter.matches(entry.protocol) {
+            continue;
+        }
+        let Some(row) = rows_store.peek_entry(&entry.id) else {
+            continue;
+        };
+        let badge = row_counts_for_badge(&row);
+        match entry.bucket {
+            UnifiedChatBucket::Known => {
+                known_count += 1;
+                known_unread = known_unread.saturating_add(badge);
+            }
+            UnifiedChatBucket::Requests => {
+                requests_count += 1;
+                requests_unread = requests_unread.saturating_add(badge);
+            }
+            UnifiedChatBucket::Archived => {
+                archived_count += 1;
+            }
+        }
+        if entry.bucket != current_bucket {
+            continue;
+        }
+        if !q_lower.is_empty() {
+            let title_match = row.title.to_ascii_lowercase().contains(&q_lower);
+            let prev_match = row.preview.to_ascii_lowercase().contains(&q_lower);
+            let direct_prev_match = match &entry.id {
+                UnifiedChatId::Direct(pk) => previews
+                    .peek()
+                    .get(pk)
+                    .is_some_and(|p| p.to_ascii_lowercase().contains(&q_lower)),
+                _ => false,
+            };
+            let rk_match = row.room_key.to_ascii_lowercase().contains(&q_lower);
+            if !(title_match || prev_match || direct_prev_match || rk_match) {
+                continue;
+            }
+        }
+        visible_ids.push(entry.id.clone());
+    }
+
+    let history_summary = dms::dm_history_summary();
+    let cur_selected = selected_chat.read().clone();
+    let is_new_dm = *new_dm_mode.read();
+    let has_selection = is_new_dm || cur_selected.is_some();
+    let detail_key = if is_new_dm {
+        Some("__new_dm__".to_string())
+    } else {
+        cur_selected.as_ref().map(|id| id.stable_key())
+    };
+
+    let my_pk_hex = auth.pubkey.as_deref().unwrap_or_default().to_string();
+    let selected_is_request = match &cur_selected {
+        Some(UnifiedChatId::Direct(pk)) => dms::get_conversation(pk).is_some_and(|c| {
+            !dms::is_room_archived(&c.pubkey)
+                && !dms::is_request_accepted(&c.pubkey)
+                && !dms::is_room_pinned(&c.pubkey)
+                && !is_known_conversation_by_senders(&c, &my_pk_hex)
+        }),
+        _ => false,
+    };
+
+    let list_pane = rsx! {
+        // Search + Buckets + Protocol filter chips
+        div { class: "shrink-0 p-3 space-y-2 border-b border-border/60 bg-background/90",
+            div { class: "relative flex items-center",
+                SearchIcon { class: "w-4 h-4 text-muted-foreground absolute left-3 pointer-events-none".to_string() }
+                input {
+                    r#type: "text",
+                    aria_label: "Filter conversations",
+                    placeholder: "Search conversations…",
+                    value: "{search_query}",
+                    class: "w-full pl-9 pr-8 py-1.5 rounded-full bg-muted/55 border border-border/70 text-xs sm:text-sm text-foreground placeholder:text-muted-foreground focus:outline-hidden focus:ring-2 focus:ring-blue-500/40",
+                    oninput: move |e| search_query.set(e.value()),
+                }
+                if !search_query.read().is_empty() {
+                    button {
+                        r#type: "button",
+                        aria_label: "Clear search",
+                        class: "absolute right-2.5 p-0.5 rounded-full text-muted-foreground hover:text-foreground cursor-pointer",
+                        onclick: move |_| search_query.set(String::new()),
+                        XIcon { class: "w-3.5 h-3.5".to_string() }
                     }
+                }
+            }
 
-                    let known_unread: usize = known_convos
-                        .iter()
-                        .filter(|c| !dms::is_room_muted(&c.pubkey))
-                        .map(|c| c.unread_count)
-                        .sum();
-                    let requests_unread: usize = request_convos
-                        .iter()
-                        .filter(|c| !dms::is_room_muted(&c.pubkey))
-                        .map(|c| c.unread_count)
-                        .sum();
-                    let mls_groups_all =
-                        crate::stores::social::marmot_store::MARMOT_GROUPS.read().clone();
-                    let mls_welcomes_count =
-                        crate::stores::social::marmot_store::MARMOT_PENDING_WELCOMES
-                            .read()
-                            .len();
-                    let mls_active_count = mls_groups_all
-                        .iter()
-                        .filter(|g| !dms::is_room_archived(&dms::mls_read_key(&g.mls_group_id_hex)))
-                        .count()
-                        + mls_welcomes_count;
-                    let archived_count = archived_convos.len();
-                    let requests_count = request_convos.len();
-                    let known_count = known_convos.len();
-
-                    let q_lower = search_query.read().trim().to_ascii_lowercase();
-                    let active_list: Vec<dms::Conversation> = match current_tab {
-                        DmTab::Known => known_convos,
-                        DmTab::Requests => request_convos,
-                        DmTab::Archived => archived_convos,
-                        DmTab::Mls => Vec::new(),
-                    }
-                    .into_iter()
-                    .filter(|c| {
-                        if q_lower.is_empty() {
-                            return true;
-                        }
-                        let name = conversation_display_name(c).to_ascii_lowercase();
-                        let prev = previews
-                            .read()
-                            .get(&c.pubkey)
-                            .cloned()
-                            .unwrap_or_default()
-                            .to_ascii_lowercase();
-                        let draft = dms::get_dm_draft_peek(&c.pubkey).to_ascii_lowercase();
-                        name.contains(&q_lower)
-                            || prev.contains(&q_lower)
-                            || draft.contains(&q_lower)
-                            || c.pubkey.to_ascii_lowercase().contains(&q_lower)
-                    })
-                    .collect();
-
-                    let selected_is_request = selected_conversation
-                        .read()
-                        .as_ref()
-                        .and_then(|pk| dms::get_conversation(pk))
-                        .is_some_and(|c| {
-                            !dms::is_room_archived(&c.pubkey)
-                                && !is_known_conversation(&c, my_pk_hex)
-                        });
-
-                    let history_summary = dms::dm_history_summary();
-
-                    rsx! {
-                        div { class: "flex-1 flex overflow-hidden min-h-0",
-                            // Left conversation list pane
-                            div { class: "{sidebar_visibility}",
-                                // Search bar + pill tabs
-                                div { class: "shrink-0 p-3 space-y-2.5 border-b border-border/60 bg-background/90",
-                                    div { class: "relative flex items-center",
-                                        SearchIcon { class: "w-4 h-4 text-muted-foreground absolute left-3 pointer-events-none".to_string() }
-                                        input {
-                                            r#type: "text",
-                                            aria_label: "Filter conversations",
-                                            placeholder: "Search conversations…",
-                                            value: "{search_query}",
-                                            class: "w-full pl-9 pr-8 py-1.5 rounded-full bg-muted/55 border border-border/70 text-xs sm:text-sm text-foreground placeholder:text-muted-foreground focus:outline-hidden focus:ring-2 focus:ring-blue-500/40",
-                                            oninput: move |e| search_query.set(e.value()),
-                                        }
-                                        if !search_query.read().is_empty() {
-                                            button {
-                                                r#type: "button",
-                                                aria_label: "Clear search",
-                                                class: "absolute right-2.5 p-0.5 rounded-full text-muted-foreground hover:text-foreground cursor-pointer",
-                                                onclick: move |_| search_query.set(String::new()),
-                                                XIcon { class: "w-3.5 h-3.5".to_string() }
-                                            }
-                                        }
-                                    }
-
-                                    // Known · Requests · MLS · Archived pill strip
-                                    div { class: "flex items-center gap-1 overflow-x-auto scrollbar-none",
-                                        for (tab_val, label, badge_count, highlight_unread) in [
-                                            (DmTab::Known, "Known", if known_unread > 0 { known_unread } else { known_count }, known_unread > 0),
-                                            (DmTab::Requests, "Requests", if requests_unread > 0 { requests_unread } else { requests_count }, requests_unread > 0),
-                                            (DmTab::Mls, "MLS", mls_active_count, mls_welcomes_count > 0),
-                                            (DmTab::Archived, "Archived", archived_count, false),
-                                        ] {
-                                            {
-                                                let active = current_tab == tab_val;
-                                                rsx! {
-                                                    button {
-                                                        key: "dmtab-{label}",
-                                                        r#type: "button",
-                                                        class: if active {
-                                                            "inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-primary text-primary-foreground text-xs font-semibold whitespace-nowrap transition cursor-pointer"
-                                                        } else {
-                                                            "inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-muted/60 text-muted-foreground hover:text-foreground hover:bg-accent text-xs font-medium whitespace-nowrap transition cursor-pointer"
-                                                        },
-                                                        onclick: move |_| {
-                                                            active_tab.set(tab_val);
-                                                            if tab_val == DmTab::Mls {
-                                                                new_dm_mode.set(false);
-                                                                spawn(async move {
-                                                                    let _ = crate::stores::social::marmot_store::sync_welcomes_and_messages().await;
-                                                                });
-                                                            }
-                                                        },
-                                                        span { "{label}" }
-                                                        if badge_count > 0 {
-                                                            span {
-                                                                class: if active {
-                                                                    "px-1.5 py-0.25 rounded-full bg-primary-foreground/20 text-[10px] font-bold"
-                                                                } else if highlight_unread {
-                                                                    "px-1.5 py-0.25 rounded-full bg-blue-500 text-white text-[10px] font-bold"
-                                                                } else {
-                                                                    "px-1.5 py-0.25 rounded-full bg-background/80 text-muted-foreground text-[10px] font-semibold"
-                                                                },
-                                                                "{badge_count}"
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-
-                                // Scrollable sidebar body
-                                div { class: "flex-1 min-h-0 overflow-y-auto scrollbar-styled",
-                                    if current_tab == DmTab::Mls {
-                                        crate::components::marmot_groups_panel::MarmotGroupsSidebar {
-                                            selected_group_id: selected_mls_group,
-                                            search_filter: search_query.read().clone(),
-                                        }
-                                    } else if active_list.is_empty() && !*new_dm_mode.read() {
-                                        div { class: "text-center py-14 px-5 space-y-3",
-                                            div { class: "w-14 h-14 mx-auto rounded-full nb-orb-surface text-muted-foreground flex items-center justify-center",
-                                                MailIcon { class: "w-6 h-6".to_string() }
-                                            }
-                                            h3 { class: "text-sm font-semibold text-foreground",
-                                                match current_tab {
-                                                    DmTab::Requests => "No message requests",
-                                                    DmTab::Archived => "No archived conversations",
-                                                    _ if !q_lower.is_empty() => "No matching conversations",
-                                                    _ => "No messages yet",
-                                                }
-                                            }
-                                            p { class: "text-xs text-muted-foreground max-w-[230px] mx-auto",
-                                                match current_tab {
-                                                    DmTab::Requests => "Messages from people outside your Web of Trust land here for review.",
-                                                    DmTab::Archived => "Archived threads stay quiet here until you unarchive them.",
-                                                    _ if !q_lower.is_empty() => "Try a different name, npub, or snippet.",
-                                                    _ => "Start a private NIP-17 chat or encrypted group using the compose button.",
-                                                }
-                                            }
-                                        }
-                                    } else {
-                                        div { class: "divide-y divide-border/60",
-                                            for conversation in active_list {
-                                                {
-                                                    let conv_pubkey = conversation.pubkey.clone();
-                                                    let preview = previews
-                                                        .read()
-                                                        .get(&conv_pubkey)
-                                                        .cloned()
-                                                        .unwrap_or_else(|| "Encrypted message".to_string());
-                                                    let peer_for_report = primary_peer_for(&conversation);
-                                                    let last_ev_id = conversation
-                                                        .messages
-                                                        .last()
-                                                        .map(|m| m.id().to_hex())
-                                                        .unwrap_or_default();
-                                                    rsx! {
-                                                        ConversationListItem {
-                                                            key: "{conv_pubkey}",
-                                                            conversation: conversation.clone(),
-                                                            selected: selected_conversation.read().as_ref() == Some(&conversation.pubkey),
-                                                            preview,
-                                                            on_select: move |pk: String| {
-                                                                dms::mark_conversation_read(&pk);
-                                                                if let Some((seed_text, seed_files)) =
-                                                                    crate::stores::ui::incoming_share::take_dm_seed()
-                                                                {
-                                                                    if let Some(t) = seed_text
-                                                                        && !t.trim().is_empty()
-                                                                    {
-                                                                        let existing = dms::get_dm_draft_peek(&pk);
-                                                                        let combined = if existing.trim().is_empty() {
-                                                                            t
-                                                                        } else {
-                                                                            format!("{existing}\n\n{t}")
-                                                                        };
-                                                                        dms::set_dm_draft(&pk, combined);
-                                                                    }
-                                                                    staged_convo_files.set(seed_files);
-                                                                } else if selected_conversation.peek().as_deref()
-                                                                    != Some(pk.as_str())
-                                                                {
-                                                                    staged_convo_files.write().clear();
-                                                                }
-                                                                selected_conversation.set(Some(pk));
-                                                                new_dm_mode.set(false);
-                                                            },
-                                                            on_report: move |_| {
-                                                                report_target.set(Some(ReportTarget {
-                                                                    event_id: last_ev_id.clone(),
-                                                                    author_pubkey: peer_for_report.clone(),
-                                                                }));
-                                                            },
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-
-                                        // Honest history footer in sidebar
-                                        div { class: "p-3 border-t border-border/60 space-y-2",
-                                            if *dms::DM_HAS_MORE_HISTORY.read() {
-                                                button {
-                                                    r#type: "button",
-                                                    class: "w-full py-2 px-3 rounded-full border border-border bg-card hover:bg-accent text-xs font-medium text-foreground transition cursor-pointer disabled:opacity-50 inline-flex items-center justify-center gap-1.5",
-                                                    disabled: *loading_older.read(),
-                                                    onclick: move |_| trigger_load_older.call(()),
-                                                    if *loading_older.read() {
-                                                        SpinnerIcon { class: "w-3.5 h-3.5 animate-spin".to_string() }
-                                                        span { "Loading older history…" }
-                                                    } else {
-                                                        span { "Load older messages" }
-                                                    }
-                                                }
-                                            }
-                                            if history_summary.stalled_count > 0 {
-                                                button {
-                                                    r#type: "button",
-                                                    class: "w-full py-1.5 px-3 rounded-xl bg-amber-500/10 border border-amber-500/25 text-amber-700 dark:text-amber-300 text-[11px] font-medium flex items-center justify-between gap-2 hover:bg-amber-500/15 transition cursor-pointer",
-                                                    onclick: move |_| show_history_modal.set(true),
-                                                    span { class: "inline-flex items-center gap-1.5 truncate",
-                                                        AlertTriangleIcon { class: "w-3.5 h-3.5 shrink-0".to_string() }
-                                                        "{history_summary.stalled_count} relay(s) unreachable"
-                                                    }
-                                                    span { class: "underline shrink-0", "Inspect" }
-                                                }
-                                            } else if history_summary.all_done && !history_summary.relays.is_empty() {
-                                                button {
-                                                    r#type: "button",
-                                                    class: "w-full py-1 text-[11px] text-muted-foreground hover:text-foreground inline-flex items-center justify-center gap-1 cursor-pointer",
-                                                    onclick: move |_| show_history_modal.set(true),
-                                                    CheckCircleIcon { class: "w-3.5 h-3.5 text-emerald-500".to_string() }
-                                                    span { "All caught up across {history_summary.healthy_count} relay stream(s)" }
-                                                }
-                                            }
-                                        }
+            // Known | Requests | Archived tabs
+            div { class: "flex items-center gap-1 overflow-x-auto scrollbar-none",
+                for (bucket_val, label, badge_count, highlight_unread) in [
+                    (
+                        UnifiedChatBucket::Known,
+                        "Known",
+                        if known_unread > 0 { known_unread as usize } else { known_count },
+                        known_unread > 0,
+                    ),
+                    (
+                        UnifiedChatBucket::Requests,
+                        "Requests",
+                        if requests_unread > 0 { requests_unread as usize } else { requests_count },
+                        requests_unread > 0,
+                    ),
+                    (
+                        UnifiedChatBucket::Archived,
+                        "Archived",
+                        archived_count,
+                        false,
+                    ),
+                ] {
+                    {
+                        let active = current_bucket == bucket_val;
+                        rsx! {
+                            button {
+                                key: "dmbucket-{label}",
+                                r#type: "button",
+                                class: if active {
+                                    "inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-primary text-primary-foreground text-xs font-semibold whitespace-nowrap transition cursor-pointer"
+                                } else {
+                                    "inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-muted/60 text-muted-foreground hover:text-foreground hover:bg-accent text-xs font-medium whitespace-nowrap transition cursor-pointer"
+                                },
+                                onclick: move |_| active_bucket.set(bucket_val),
+                                span { "{label}" }
+                                if badge_count > 0 {
+                                    span {
+                                        class: if active {
+                                            "px-1.5 py-0.25 rounded-full bg-primary-foreground/20 text-[10px] font-bold"
+                                        } else if highlight_unread {
+                                            "px-1.5 py-0.25 rounded-full bg-blue-500 text-white text-[10px] font-bold"
+                                        } else {
+                                            "px-1.5 py-0.25 rounded-full bg-background/80 text-muted-foreground text-[10px] font-semibold"
+                                        },
+                                        "{badge_count}"
                                     }
                                 }
                             }
+                        }
+                    }
+                }
+            }
 
-                            // Right detail pane
-                            div { class: "{detail_visibility}",
-                                if current_tab == DmTab::Mls {
-                                    if let Some(gid) = selected_mls_group.read().as_ref() {
-                                        crate::components::marmot_groups_panel::MarmotGroupChatView {
-                                            key: "{gid}",
-                                            mls_group_id_hex: gid.clone(),
-                                            on_back: move |_| selected_mls_group.set(None),
-                                        }
+            // Dynamic protocol filter chips (`All | Direct | Marmot` + opt-in `Groups` / `Channels`)
+            if available_chips.len() > 2 {
+                div { class: "flex items-center gap-1 overflow-x-auto scrollbar-none pt-0.5",
+                    for (chip_val, chip_label) in available_chips {
+                        {
+                            let active = current_filter == chip_val;
+                            rsx! {
+                                button {
+                                    key: "dmchip-{chip_label}",
+                                    r#type: "button",
+                                    class: if active {
+                                        "px-2.5 py-0.5 rounded-lg bg-accent text-foreground border border-border text-[11px] font-semibold whitespace-nowrap transition cursor-pointer"
                                     } else {
+                                        "px-2.5 py-0.5 rounded-lg text-muted-foreground hover:text-foreground hover:bg-accent/50 text-[11px] font-medium whitespace-nowrap transition cursor-pointer"
+                                    },
+                                    onclick: move |_| protocol_filter.set(chip_val),
+                                    "{chip_label}"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Scrollable unified conversation list
+        div { class: "flex-1 min-h-0 overflow-y-auto scrollbar-styled",
+            if enabled_feeds.is_empty() {
+                div { class: "text-center py-14 px-5 space-y-3",
+                    div { class: "w-14 h-14 mx-auto rounded-full nb-orb-surface text-muted-foreground flex items-center justify-center",
+                        SettingsIcon { class: "w-6 h-6".to_string() }
+                    }
+                    h3 { class: "text-sm font-semibold text-foreground", "All inbox feeds are disabled" }
+                    p { class: "text-xs text-muted-foreground max-w-[240px] mx-auto",
+                        "Enable NIP-17, Marmot MLS, or spaces in Messages settings to show them here."
+                    }
+                    Link {
+                        to: Route::SettingsMessages {},
+                        class: "inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-primary text-primary-foreground text-xs font-semibold",
+                        "Open Messages Settings"
+                    }
+                }
+            } else if visible_ids.is_empty() && !is_new_dm {
+                div { class: "text-center py-14 px-5 space-y-3",
+                    div { class: "w-14 h-14 mx-auto rounded-full nb-orb-surface text-muted-foreground flex items-center justify-center",
+                        MailIcon { class: "w-6 h-6".to_string() }
+                    }
+                    h3 { class: "text-sm font-semibold text-foreground",
+                        match current_bucket {
+                            UnifiedChatBucket::Requests => "No message requests",
+                            UnifiedChatBucket::Archived => "No archived conversations",
+                            UnifiedChatBucket::Known if !q_lower.is_empty() => "No matching conversations",
+                            UnifiedChatBucket::Known => "No messages yet",
+                        }
+                    }
+                    p { class: "text-xs text-muted-foreground max-w-[230px] mx-auto",
+                        match current_bucket {
+                            UnifiedChatBucket::Requests => "Direct requests and incoming Marmot invitations land here for review.",
+                            UnifiedChatBucket::Archived => "Archived threads stay quiet here until you unarchive them.",
+                            UnifiedChatBucket::Known if !q_lower.is_empty() => "Try a different name, npub, or snippet.",
+                            UnifiedChatBucket::Known => "Start a NIP-17 chat or post-quantum Marmot group using the New button.",
+                        }
+                    }
+                }
+            } else {
+                div { class: "divide-y divide-border/60",
+                    for cid in visible_ids {
+                        {
+                            let stable = cid.stable_key();
+                            let direct_prev = match &cid {
+                                UnifiedChatId::Direct(pk) => previews.read().get(pk).cloned(),
+                                _ => None,
+                            };
+                            let is_selected = cur_selected.as_ref() == Some(&cid);
+                            rsx! {
+                                UnifiedChatListItem {
+                                    key: "{stable}",
+                                    chat_id: cid,
+                                    is_selected,
+                                    direct_preview_override: direct_prev,
+                                    on_select: on_select_chat,
+                                    on_report_direct: on_report_direct_chat,
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Honest history footer for Direct DMs
+                if has_direct_feed {
+                    div { class: "p-3 border-t border-border/60 space-y-2",
+                        if *dms::DM_HAS_MORE_HISTORY.read() {
+                            button {
+                                r#type: "button",
+                                class: "w-full py-2 px-3 rounded-full border border-border bg-card hover:bg-accent text-xs font-medium text-foreground transition cursor-pointer disabled:opacity-50 inline-flex items-center justify-center gap-1.5",
+                                disabled: *loading_older.read(),
+                                onclick: move |_| trigger_load_older.call(()),
+                                if *loading_older.read() {
+                                    SpinnerIcon { class: "w-3.5 h-3.5 animate-spin".to_string() }
+                                    span { "Loading older history…" }
+                                } else {
+                                    span { "Load older messages" }
+                                }
+                            }
+                        }
+                        if history_summary.stalled_count > 0 {
+                            button {
+                                r#type: "button",
+                                class: "w-full py-1.5 px-3 rounded-xl bg-amber-500/10 border border-amber-500/25 text-amber-700 dark:text-amber-300 text-[11px] font-medium flex items-center justify-between gap-2 hover:bg-amber-500/15 transition cursor-pointer",
+                                onclick: move |_| show_history_modal.set(true),
+                                span { class: "inline-flex items-center gap-1.5 truncate",
+                                    AlertTriangleIcon { class: "w-3.5 h-3.5 shrink-0".to_string() }
+                                    "{history_summary.stalled_count} relay(s) unreachable"
+                                }
+                                span { class: "underline shrink-0", "Inspect" }
+                            }
+                        } else if history_summary.all_done && !history_summary.relays.is_empty() {
+                            button {
+                                r#type: "button",
+                                class: "w-full py-1 text-[11px] text-muted-foreground hover:text-foreground inline-flex items-center justify-center gap-1 cursor-pointer",
+                                onclick: move |_| show_history_modal.set(true),
+                                CheckCircleIcon { class: "w-3.5 h-3.5 text-emerald-500".to_string() }
+                                span { "All caught up across {history_summary.healthy_count} relay stream(s)" }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    let detail_pane = if is_new_dm {
+        rsx! {
+            NewDMComposer {
+                initial_text: new_dm_initial_text.read().clone(),
+                initial_files: new_dm_initial_files.read().clone(),
+                on_cancel: move |_| {
+                    new_dm_mode.set(false);
+                    new_dm_initial_text.set(None);
+                    new_dm_initial_files.write().clear();
+                },
+                on_send: move |canonical_key: String| {
+                    dms::mark_conversation_read(&canonical_key);
+                    selected_chat.set(Some(UnifiedChatId::Direct(canonical_key)));
+                    new_dm_mode.set(false);
+                    new_dm_initial_text.set(None);
+                    new_dm_initial_files.write().clear();
+                    spawn(async move {
+                        run_decrypt_if_idle(decrypting, previews).await;
+                    });
+                },
+            }
+        }
+    } else if let Some(sel) = cur_selected {
+        match sel {
+            UnifiedChatId::Direct(pubkey) => rsx! {
+                ConversationView {
+                    pubkey,
+                    is_request: selected_is_request,
+                    loading_older: *loading_older.read(),
+                    staged_files: staged_convo_files,
+                    on_load_older: move |_| trigger_load_older.call(()),
+                    on_inspect_history: move |_| show_history_modal.set(true),
+                    on_back: move |_| selected_chat.set(None),
+                    on_report: move |target: ReportTarget| report_target.set(Some(target)),
+                    on_preview_update: move |(k, text): (String, String)| {
+                        let preview = if text.chars().count() > 60 {
+                            let truncated: String = text.chars().take(60).collect();
+                            format!("{truncated}…")
+                        } else {
+                            text
+                        };
+                        previews.write().insert(k, preview);
+                    },
+                }
+            },
+            UnifiedChatId::Marmot(gid) => {
+                if let Some(wid) = gid.strip_prefix("welcome:").map(str::to_string) {
+                    let welcome = MARMOT_PENDING_WELCOMES
+                        .read()
+                        .iter()
+                        .find(|w| w.wrap_event_id.eq_ignore_ascii_case(&wid))
+                        .cloned();
+                    rsx! {
+                        div { class: "flex-1 flex flex-col min-h-0",
+                            div { class: "md:hidden shrink-0 h-11 px-3 border-b border-border/60 flex items-center gap-2",
+                                button {
+                                    r#type: "button",
+                                    class: "inline-flex items-center gap-1 text-xs font-medium text-muted-foreground hover:text-foreground cursor-pointer",
+                                    onclick: move |_| selected_chat.set(None),
+                                    ArrowLeftIcon { class: "w-4 h-4".to_string() }
+                                    "Back to Messages"
+                                }
+                            }
+                            if let Some(w) = welcome {
+                                {
+                                    let wid_accept = w.wrap_event_id.clone();
+                                    let wid_decline = w.wrap_event_id.clone();
+                                    let inviter_name = if w.sender_pubkey_hex.is_empty() {
+                                        "Unknown sender".to_string()
+                                    } else {
+                                        profiles::get_cached_profile_tracked(&w.sender_pubkey_hex)
+                                            .map(|p| p.get_display_name())
+                                            .unwrap_or_else(|| format_npub_short(&w.sender_pubkey_hex))
+                                    };
+                                    rsx! {
                                         div { class: "flex-1 flex items-center justify-center p-6",
-                                            div { class: "text-center max-w-xs space-y-3",
-                                                div { class: "w-14 h-14 mx-auto rounded-full nb-orb-surface text-primary flex items-center justify-center",
+                                            div { class: "max-w-md w-full rounded-2xl border border-emerald-500/30 bg-card p-6 space-y-4 text-center",
+                                                div { class: "w-14 h-14 mx-auto rounded-full bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 flex items-center justify-center",
                                                     ShieldIcon { class: "w-7 h-7".to_string() }
                                                 }
-                                                p { class: "text-sm font-semibold text-foreground",
-                                                    "Marmot MLS Encrypted Groups"
+                                                div { class: "space-y-1",
+                                                    span { class: "inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-emerald-500/12 text-emerald-600 dark:text-emerald-400 text-[11px] font-semibold",
+                                                        LockIcon { class: "w-3 h-3".to_string() }
+                                                        if w.is_post_quantum { "Marmot MLS · Post-Quantum 0x0020" } else { "Marmot MLS · 0x0001" }
+                                                    }
+                                                    h2 { class: "text-lg font-bold text-foreground pt-1",
+                                                        if w.group_name.trim().is_empty() { "Encrypted Group Invitation" } else { "{w.group_name}" }
+                                                    }
+                                                    p { class: "text-xs text-muted-foreground",
+                                                        "Invited by {inviter_name}"
+                                                    }
                                                 }
-                                                p { class: "text-xs text-muted-foreground",
-                                                    "Forward-secret, post-compromise secure group chat over Nostr (kinds 30443 / 444 / 445)."
+                                                div { class: "flex items-center justify-center gap-2 pt-2",
+                                                    button {
+                                                        r#type: "button",
+                                                        disabled: *welcome_busy.read(),
+                                                        class: "px-4 py-2 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold transition cursor-pointer disabled:opacity-50",
+                                                        onclick: move |_| {
+                                                            let wid_c = wid_accept.clone();
+                                                            let toast_c = toast;
+                                                            welcome_busy.set(true);
+                                                            spawn(async move {
+                                                                match marmot_store::accept_welcome(&wid_c).await {
+                                                                    Ok(summary) => {
+                                                                        active_bucket.set(UnifiedChatBucket::Known);
+                                                                        selected_chat.set(Some(UnifiedChatId::Marmot(
+                                                                            summary.mls_group_id_hex.to_ascii_lowercase(),
+                                                                        )));
+                                                                        toast_c.success(
+                                                                            format!("Joined {}", summary.name),
+                                                                            ToastOptions::new(),
+                                                                        );
+                                                                    }
+                                                                    Err(e) => {
+                                                                        toast_c.error(
+                                                                            format!("Couldn't join group: {e}"),
+                                                                            ToastOptions::new(),
+                                                                        );
+                                                                    }
+                                                                }
+                                                                welcome_busy.set(false);
+                                                            });
+                                                        },
+                                                        if *welcome_busy.read() { "Joining…" } else { "Accept & Join" }
+                                                    }
+                                                    button {
+                                                        r#type: "button",
+                                                        disabled: *welcome_busy.read(),
+                                                        class: "px-4 py-2 rounded-full border border-border bg-card hover:bg-accent text-xs font-medium text-foreground transition cursor-pointer",
+                                                        onclick: move |_| {
+                                                            marmot_store::dismiss_welcome(&wid_decline);
+                                                            selected_chat.set(None);
+                                                        },
+                                                        "Decline"
+                                                    }
                                                 }
                                             }
                                         }
                                     }
-                                } else if *new_dm_mode.read() {
-                                    NewDMComposer {
-                                        initial_text: new_dm_initial_text.read().clone(),
-                                        initial_files: new_dm_initial_files.read().clone(),
-                                        on_cancel: move |_| {
-                                            new_dm_mode.set(false);
-                                            new_dm_initial_text.set(None);
-                                            new_dm_initial_files.write().clear();
-                                        },
-                                        on_send: move |canonical_key: String| {
-                                            dms::mark_conversation_read(&canonical_key);
-                                            selected_conversation.set(Some(canonical_key));
-                                            new_dm_mode.set(false);
-                                            new_dm_initial_text.set(None);
-                                            new_dm_initial_files.write().clear();
-                                            spawn(async move {
-                                                run_decrypt_if_idle(decrypting, previews).await;
-                                            });
-                                        },
-                                    }
-                                } else if let Some(pubkey) = selected_conversation.read().as_ref() {
-                                    ConversationView {
-                                        key: "{pubkey}",
-                                        pubkey: pubkey.clone(),
-                                        is_request: selected_is_request,
-                                        loading_older: *loading_older.read(),
-                                        staged_files: staged_convo_files,
-                                        on_load_older: move |_| trigger_load_older.call(()),
-                                        on_inspect_history: move |_| show_history_modal.set(true),
-                                        on_back: move |_| selected_conversation.set(None),
-                                        on_report: move |target: ReportTarget| report_target.set(Some(target)),
-                                        on_preview_update: move |(k, text): (String, String)| {
-                                            let preview = if text.chars().count() > 60 {
-                                                let truncated: String = text.chars().take(60).collect();
-                                                format!("{truncated}…")
-                                            } else {
-                                                text
-                                            };
-                                            previews.write().insert(k, preview);
-                                        },
-                                    }
-                                } else {
-                                    div { class: "flex-1 flex items-center justify-center p-6",
-                                        div { class: "text-center max-w-xs space-y-3",
-                                            div { class: "w-14 h-14 mx-auto rounded-full nb-orb-surface text-blue-500 flex items-center justify-center",
-                                                MessageCircleIcon { class: "w-7 h-7".to_string() }
+                                }
+                            } else {
+                                div { class: "flex-1 flex items-center justify-center p-6 text-xs text-muted-foreground",
+                                    "This invitation is no longer pending."
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let gid_link = gid.clone();
+                    rsx! {
+                        div { class: "flex-1 flex flex-col min-h-0 min-w-0 overflow-hidden",
+                            div { class: "md:hidden shrink-0 h-10 px-3 border-b border-border/60 bg-background/90 flex items-center justify-between gap-2",
+                                button {
+                                    r#type: "button",
+                                    class: "inline-flex items-center gap-1 text-xs font-medium text-muted-foreground hover:text-foreground cursor-pointer",
+                                    onclick: move |_| selected_chat.set(None),
+                                    ArrowLeftIcon { class: "w-4 h-4".to_string() }
+                                    "Messages"
+                                }
+                                Link {
+                                    to: Route::MarmotGroup { group_id: gid_link },
+                                    class: "inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-600 dark:text-emerald-400 hover:underline",
+                                    "Open in /marmot"
+                                    ExternalLinkIcon { class: "w-3 h-3".to_string() }
+                                }
+                            }
+                            crate::routes::marmot_split::MarmotChatEmbedded {
+                                group_id: gid,
+                            }
+                        }
+                    }
+                }
+            }
+            UnifiedChatId::Nip29 { relay, group_id } => rsx! {
+                div { class: "flex-1 flex flex-col min-h-0 min-w-0 overflow-hidden",
+                    div { class: "md:hidden shrink-0 h-10 px-3 border-b border-border/60 bg-background/90 flex items-center justify-between gap-2",
+                        button {
+                            r#type: "button",
+                            class: "inline-flex items-center gap-1 text-xs font-medium text-muted-foreground hover:text-foreground cursor-pointer",
+                            onclick: move |_| selected_chat.set(None),
+                            ArrowLeftIcon { class: "w-4 h-4".to_string() }
+                            "Messages"
+                        }
+                        Link {
+                            to: Route::Groups {},
+                            class: "inline-flex items-center gap-1 text-[11px] font-semibold text-sky-600 dark:text-sky-400 hover:underline",
+                            "Open /groups"
+                            ExternalLinkIcon { class: "w-3 h-3".to_string() }
+                        }
+                    }
+                    crate::routes::social_spaces_split::GroupWorkspaceEmbedded {
+                        relay_url: relay,
+                        group_id,
+                    }
+                }
+            },
+            UnifiedChatId::Nip29Relay { relay } => {
+                let relay_groups = spaces_inbox_bridge::groups_for_relay_tracked(&relay);
+                let host = relay
+                    .strip_prefix("wss://")
+                    .or_else(|| relay.strip_prefix("ws://"))
+                    .unwrap_or(&relay)
+                    .to_string();
+                rsx! {
+                    div { class: "flex-1 flex flex-col min-h-0 overflow-hidden",
+                        div { class: "shrink-0 h-[52px] px-4 border-b border-border/70 flex items-center justify-between gap-2",
+                            div { class: "flex items-center gap-2 min-w-0",
+                                button {
+                                    r#type: "button",
+                                    class: "md:hidden p-1.5 -ml-1 rounded-lg hover:bg-accent text-foreground cursor-pointer",
+                                    onclick: move |_| selected_chat.set(None),
+                                    ArrowLeftIcon { class: "w-4 h-4".to_string() }
+                                }
+                                LayersIcon { class: "w-4 h-4 text-sky-500 shrink-0".to_string() }
+                                h2 { class: "text-sm font-bold text-foreground truncate", "{host}" }
+                            }
+                            Link {
+                                to: Route::Groups {},
+                                class: "text-xs font-medium text-primary hover:underline shrink-0",
+                                "Browse /groups →"
+                            }
+                        }
+                        div { class: "flex-1 overflow-y-auto p-3 space-y-2 scrollbar-minimal",
+                            for grp in relay_groups {
+                                {
+                                    let r_url = grp.relay_url.clone();
+                                    let gid = grp.group_id.clone();
+                                    rsx! {
+                                        button {
+                                            key: "relgrp-{r_url}-{gid}",
+                                            r#type: "button",
+                                            class: "w-full text-left p-3 rounded-2xl border border-border bg-card hover:bg-accent/60 transition flex items-center justify-between gap-3 cursor-pointer",
+                                            onclick: move |_| {
+                                                spaces_inbox_bridge::mark_nip29_group_read(&r_url, &gid);
+                                                selected_chat.set(Some(UnifiedChatId::Nip29 {
+                                                    relay: r_url.clone(),
+                                                    group_id: gid.clone(),
+                                                }));
+                                            },
+                                            div { class: "flex items-center gap-3 min-w-0",
+                                                div { class: "w-9 h-9 rounded-full bg-sky-500/12 text-sky-500 flex items-center justify-center shrink-0",
+                                                    UsersIcon { class: "w-4 h-4".to_string() }
+                                                }
+                                                div { class: "min-w-0",
+                                                    p { class: "text-sm font-semibold text-foreground truncate", "{grp.name}" }
+                                                    p { class: "text-xs text-muted-foreground truncate", "{grp.last_preview}" }
+                                                }
                                             }
-                                            p { class: "text-sm font-semibold text-foreground",
-                                                "Select a conversation"
-                                            }
-                                            p { class: "text-xs text-muted-foreground",
-                                                "Choose an existing thread from the list or start a new NIP-17 encrypted message."
+                                            if grp.unread_count > 0 {
+                                                span { class: "px-2 py-0.5 rounded-full bg-sky-500 text-white text-[10px] font-bold shrink-0",
+                                                    "{grp.unread_count}"
+                                                }
                                             }
                                         }
                                     }
@@ -1037,23 +1333,93 @@ pub fn DMs() -> Element {
                     }
                 }
             }
-
-            if *show_history_modal.read() {
-                DmHistoryStatusModal {
-                    on_retry_sync: move |_| {
-                        show_history_modal.set(false);
-                        refresh_dms.call(());
-                    },
-                    on_close: move |_| show_history_modal.set(false),
+            UnifiedChatId::Nip28(channel_id) => rsx! {
+                div { class: "flex-1 flex flex-col min-h-0 min-w-0 overflow-hidden",
+                    div { class: "md:hidden shrink-0 h-10 px-3 border-b border-border/60 bg-background/90 flex items-center justify-between gap-2",
+                        button {
+                            r#type: "button",
+                            class: "inline-flex items-center gap-1 text-xs font-medium text-muted-foreground hover:text-foreground cursor-pointer",
+                            onclick: move |_| selected_chat.set(None),
+                            ArrowLeftIcon { class: "w-4 h-4".to_string() }
+                            "Messages"
+                        }
+                        Link {
+                            to: Route::Chats {},
+                            class: "inline-flex items-center gap-1 text-[11px] font-semibold text-indigo-600 dark:text-indigo-400 hover:underline",
+                            "Open /chats"
+                            ExternalLinkIcon { class: "w-3 h-3".to_string() }
+                        }
+                    }
+                    crate::routes::social_spaces_split::ChatWorkspaceEmbedded {
+                        channel_id,
+                    }
                 }
+            },
+        }
+    } else {
+        rsx! {}
+    };
+
+    let empty_detail = rsx! {
+        div { class: "text-center max-w-xs space-y-3",
+            div { class: "w-14 h-14 mx-auto rounded-full nb-orb-surface text-blue-500 flex items-center justify-center",
+                MessageCircleIcon { class: "w-7 h-7".to_string() }
             }
+            p { class: "text-sm font-semibold text-foreground",
+                "Select a conversation"
+            }
+            p { class: "text-xs text-muted-foreground",
+                "Choose a NIP-17 DM, Marmot MLS encrypted chat, or joined space from the list — or tap New to start one."
+            }
+        }
+    };
 
-            if let Some(target) = report_target.read().clone() {
-                ReportModal {
-                    event_id: target.event_id,
-                    author_pubkey: target.author_pubkey,
-                    on_close: move |_| report_target.set(None),
-                }
+    rsx! {
+        ChatListDetailShell {
+            has_selection,
+            detail_key,
+            header: Some(header_bar),
+            banner: share_banner,
+            list_pane,
+            detail_pane,
+            empty_detail: Some(empty_detail),
+        }
+
+        if *show_new_chooser.read() {
+            NewConversationSheet {
+                on_start_nip17: move |_| {
+                    active_bucket.set(UnifiedChatBucket::Known);
+                    if let Some((seed_text, seed_files)) =
+                        crate::stores::ui::incoming_share::take_dm_seed()
+                    {
+                        new_dm_initial_text.set(seed_text);
+                        new_dm_initial_files.set(seed_files);
+                    } else {
+                        new_dm_initial_text.set(None);
+                        new_dm_initial_files.set(Vec::new());
+                    }
+                    selected_chat.set(None);
+                    new_dm_mode.set(true);
+                },
+                on_close: move |_| show_new_chooser.set(false),
+            }
+        }
+
+        if *show_history_modal.read() {
+            DmHistoryStatusModal {
+                on_retry_sync: move |_| {
+                    show_history_modal.set(false);
+                    refresh_all.call(());
+                },
+                on_close: move |_| show_history_modal.set(false),
+            }
+        }
+
+        if let Some(target) = report_target.read().clone() {
+            ReportModal {
+                event_id: target.event_id,
+                author_pubkey: target.author_pubkey,
+                on_close: move |_| report_target.set(None),
             }
         }
     }

@@ -74,6 +74,7 @@ fn classify_payer_tier(
 
 #[component]
 pub fn PayerVerificationPanel(props: PayerVerificationPanelProps) -> Element {
+    let toast = consume_toast();
     let t = &props.trade;
     let is_buyer = t.is_buyer();
     let can_buyer_declare = is_buyer
@@ -102,10 +103,13 @@ pub fn PayerVerificationPanel(props: PayerVerificationPanelProps) -> Element {
         .ok()
         .map(|r| r.config)
         .or_else(crate::stores::mostro::try_get_node_config);
+    // Hide the Payer Anti-Triangulation form unless the trade's hosting daemon
+    // explicitly advertises `payer_history_enabled = true` (`M1`); read-only
+    // declarations/history still display if received from the daemon.
     let policy_disabled = node_cfg
         .as_ref()
         .and_then(|c| c.payer_history_enabled)
-        == Some(false);
+        != Some(true);
     let declaration_required = node_cfg
         .as_ref()
         .and_then(|c| c.payer_declaration_required)
@@ -480,7 +484,6 @@ pub fn PayerVerificationPanel(props: PayerVerificationPanelProps) -> Element {
                                             spawn(async move {
                                                 match crate::stores::mostro::trade_actions::declare_payer_for_trade(&oid, &canon).await {
                                                     Ok(_) => {
-                                                        let toast = consume_toast();
                                                         toast.info(
                                                             "Payer commitment confirmed".to_string(),
                                                             ToastOptions::new()

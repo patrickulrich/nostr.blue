@@ -273,7 +273,7 @@ pub fn reset_all_for_account(account_pubkey: Option<&str>) {
     let _ = storage::delete(READ_INDEX_PREFIX);
 
     if dioxus::core::Runtime::try_current().is_some() {
-        let trades = crate::stores::mostro::trade_store::TRADES.read().clone();
+        let trades = crate::stores::mostro::trade_store::TRADES.peek().clone();
         for trade in &trades {
             let _ = storage::delete(&storage_key_for(account_pubkey, &trade.order_id, PEER));
             let _ = storage::delete(&legacy_storage_key(&trade.order_id, PEER));

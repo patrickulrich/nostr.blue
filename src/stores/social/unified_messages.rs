@@ -1,0 +1,705 @@
+//! Unified multi-protocol messaging inbox projector.
+//!
+//! Merges direct conversations (NIP-17 & NIP-04), Marmot MLS groups and pending
+//! welcomes, and (in Milestone 4, opt-in) NIP-29 relay groups & NIP-28 public
+//! channels into the two-tier reactive store in `nostrblue_core::lifecycle`:
+//! - `UNIFIED_CHAT_INDEX: GlobalSignal<Vec<UnifiedChatIndexEntry>>`
+//! - `UNIFIED_CHAT_ROWS: GlobalEntityStore<UnifiedChatId, UnifiedChatRow>`
+//!
+//! Uses a single unread predicate (`row_counts_for_badge`) across conversation
+//! rows, `SidebarItem::Messages`, and `SidebarItem::Marmot`.
+
+use std::collections::{HashMap, HashSet};
+
+use dioxus::prelude::*;
+use nostrblue_core::lifecycle::{
+    MARMOT_GROUPS, MARMOT_MESSAGES, MARMOT_MESSAGES_REVISION, MARMOT_PENDING_WELCOMES,
+    UNIFIED_CHAT_INDEX, UNIFIED_CHAT_ROWS, UnifiedChatIndexEntry, UnifiedChatRow,
+    row_counts_for_badge,
+};
+use nostrblue_core::route_paths;
+use nostrblue_protocol::CompactSortExt;
+use nostrblue_protocol::marmot_types::{
+    DecryptedMarmotMessage, GroupLifecycle, KIND_INNER_CHAT_RUMOR, KIND_INNER_POLL,
+    KIND_INNER_SYSTEM, KIND_INNER_THREAD_REPLY,
+};
+use nostrblue_protocol::messaging_types::{
+    ChatFeedType, UnifiedChatAvatar, UnifiedChatBucket, UnifiedChatId, sanitize_chat_preview,
+};
+
+use crate::stores::entity_store::EntityStoreExt;
+use crate::stores::social::{dms, wot_store};
+use crate::stores::{auth_store, profiles};
+use crate::utils::format::format_npub_short;
+
+fn is_visible_marmot_preview_kind(kind: u16) -> bool {
+    matches!(
+        kind,
+        KIND_INNER_CHAT_RUMOR
+            | KIND_INNER_THREAD_REPLY
+            | KIND_INNER_POLL
+            | KIND_INNER_SYSTEM
+            | nostrblue_protocol::nip52::KIND_DATE_CALENDAR_EVENT
+            | nostrblue_protocol::nip52::KIND_TIME_CALENDAR_EVENT
+    )
+}
+
+fn is_countable_marmot_unread_kind(kind: u16) -> bool {
+    matches!(
+        kind,
+        KIND_INNER_CHAT_RUMOR | KIND_INNER_THREAD_REPLY | KIND_INNER_POLL
+    )
+}
+
+fn marmot_message_mentions_pubkey(msg: &DecryptedMarmotMessage, pubkey_hex: &str) -> bool {
+    if pubkey_hex.is_empty() {
+        return false;
+    }
+    msg.tags.iter().any(|t| {
+        t.first().map(String::as_str) == Some("p")
+            && t.get(1)
+                .is_some_and(|v| v.eq_ignore_ascii_case(pubkey_hex))
+    })
+}
+
+fn is_known_direct_convo(
+    convo: &dms::Conversation,
+    our_hex: &str,
+    prefs: &dms::DmPrefsData,
+) -> bool {
+    if prefs
+        .accepted_requests
+        .iter()
+        .any(|k| k.eq_ignore_ascii_case(&convo.pubkey))
+        || prefs
+            .pinned_rooms
+            .iter()
+            .any(|k| k.eq_ignore_ascii_case(&convo.pubkey))
+    {
+        return true;
+    }
+    if !convo.messages.is_empty() {
+        return convo.messages.iter().any(|m| {
+            let sender_hex = m.sender().to_hex();
+            (!our_hex.is_empty() && sender_hex.eq_ignore_ascii_case(our_hex))
+                || wot_store::is_known_or_trusted(&sender_hex)
+        });
+    }
+    let peers = if convo.participants.is_empty() {
+        vec![convo.pubkey.clone()]
+    } else {
+        convo.participants.clone()
+    };
+    peers.iter().any(|pk| {
+        (!our_hex.is_empty() && pk.eq_ignore_ascii_case(our_hex))
+            || wot_store::is_known_or_trusted(pk)
+    })
+}
+
+fn resolve_profile_name_peek(pk_hex: &str) -> String {
+    profiles::get_cached_profile(pk_hex)
+        .map(|p| p.get_display_name())
+        .unwrap_or_else(|| format_npub_short(pk_hex))
+}
+
+fn build_direct_rows(
+    our_hex: &str,
+    prefs: &dms::DmPrefsData,
+    drafts: &HashMap<String, String>,
+    deliveries: &HashMap<nostr::event::EventId, dms::DmDeliveryRecord>,
+) -> Vec<UnifiedChatRow> {
+    let convos = dms::CONVERSATIONS.resolve().snapshot_entries();
+    let decrypted_store = dms::DECRYPTED_BY_PARTNER.resolve();
+    let mut rows = Vec::with_capacity(convos.len());
+
+    for (_, convo) in convos {
+        let protocol = match convo.messages.last() {
+            Some(dms::ConversationMessage::Nip04 { .. }) => ChatFeedType::Nip04,
+            _ => ChatFeedType::Nip17,
+        };
+        let room_key = convo.pubkey.to_ascii_lowercase();
+        let is_archived = prefs
+            .archived_rooms
+            .iter()
+            .any(|k| k.eq_ignore_ascii_case(&room_key));
+        let is_pinned = prefs
+            .pinned_rooms
+            .iter()
+            .any(|k| k.eq_ignore_ascii_case(&room_key));
+        let notification_mode = dms::room_notification_mode_peek(&room_key);
+        let bucket = if is_archived {
+            UnifiedChatBucket::Archived
+        } else if is_known_direct_convo(&convo, our_hex, prefs) {
+            UnifiedChatBucket::Known
+        } else {
+            UnifiedChatBucket::Requests
+        };
+
+        let title = if convo.is_group() {
+            if let Some(ref subj) = convo.subject
+                && !subj.trim().is_empty()
+            {
+                subj.clone()
+            } else {
+                let names: Vec<String> = convo
+                    .participants
+                    .iter()
+                    .take(3)
+                    .map(|pk| resolve_profile_name_peek(pk))
+                    .collect();
+                if names.is_empty() {
+                    format!("Group ({} people)", convo.participants.len() + 1)
+                } else if convo.participants.len() > names.len() {
+                    format!(
+                        "{} +{}",
+                        names.join(", "),
+                        convo.participants.len() - names.len()
+                    )
+                } else {
+                    names.join(", ")
+                }
+            }
+        } else {
+            let peer = convo
+                .participants
+                .first()
+                .cloned()
+                .unwrap_or_else(|| convo.pubkey.clone());
+            resolve_profile_name_peek(&peer)
+        };
+
+        let avatar = if convo.is_group() {
+            UnifiedChatAvatar::MultiUser(convo.participants.iter().take(3).cloned().collect())
+        } else {
+            let peer = convo
+                .participants
+                .first()
+                .cloned()
+                .unwrap_or_else(|| convo.pubkey.clone());
+            UnifiedChatAvatar::SingleUser(peer)
+        };
+
+        let last_msg = convo.messages.last();
+        let last_activity_ts = last_msg.map(|m| m.created_at().as_secs()).unwrap_or(0);
+        let preview_sender_pubkey = last_msg.map(|m| m.sender().to_hex());
+        let decrypted_preview = decrypted_store
+            .peek_entry(&convo.pubkey)
+            .and_then(|list| list.last().map(|(_, txt)| txt.clone()));
+        let preview = if let Some(plain) = decrypted_preview {
+            sanitize_chat_preview(&plain, 80)
+        } else if let Some(msg) = last_msg {
+            if msg.encrypted_file_attachment().is_some() {
+                "Encrypted attachment".to_string()
+            } else {
+                match msg {
+                    dms::ConversationMessage::Nip17 { rumor, .. }
+                        if !rumor.content.trim().is_empty() =>
+                    {
+                        sanitize_chat_preview(&rumor.content, 80)
+                    }
+                    _ => "Encrypted message".to_string(),
+                }
+            }
+        } else {
+            "No messages yet".to_string()
+        };
+
+        let unread_count = convo.unread_count as u32;
+        let unread_mention_count = if convo.is_group() {
+            // In multi-party NIP-17 DMs, only count explicit @-mentions if available;
+            // default to 0 unless `MentionsOnly` detects an explicit mention in plaintext.
+            0
+        } else {
+            unread_count
+        };
+
+        let has_draft = drafts
+            .get(&convo.pubkey)
+            .or_else(|| drafts.get(&room_key))
+            .is_some_and(|d| !d.trim().is_empty());
+        let has_pending_sends = deliveries.values().any(|rec| {
+            rec.conversation_key.eq_ignore_ascii_case(&convo.pubkey)
+                && matches!(rec.status, dms::DmDeliveryStatus::Sending)
+        });
+
+        rows.push(UnifiedChatRow {
+            id: UnifiedChatId::Direct(convo.pubkey.clone()),
+            room_key,
+            protocol,
+            bucket,
+            title,
+            preview,
+            preview_sender_pubkey,
+            avatar,
+            last_activity_ts,
+            unread_count,
+            unread_mention_count,
+            notification_mode,
+            is_pinned,
+            is_archived,
+            is_pending_invite: false,
+            is_post_quantum: false,
+            has_draft,
+            has_pending_sends,
+            target_route: route_paths::dms(),
+        });
+    }
+
+    rows
+}
+
+fn build_marmot_rows(
+    our_hex: &str,
+    prefs: &dms::DmPrefsData,
+    read_map: &HashMap<String, u64>,
+    drafts: &HashMap<String, String>,
+) -> Vec<UnifiedChatRow> {
+    let groups = MARMOT_GROUPS.peek().clone();
+    let welcomes = MARMOT_PENDING_WELCOMES.peek().clone();
+    let msg_store = MARMOT_MESSAGES.resolve();
+    let now = crate::platform::timestamp::now_secs();
+    let mut rows = Vec::with_capacity(groups.len() + welcomes.len());
+
+    for g in &groups {
+        // Internal linked-device sync groups (0x800e/0x800f) live in `/marmot/devices`,
+        // never cluttering the user's conversation list.
+        if g.is_device_group {
+            continue;
+        }
+        let gid_lower = g.mls_group_id_hex.to_ascii_lowercase();
+        let room_key = dms::mls_read_key(&gid_lower);
+        let is_archived = prefs
+            .archived_rooms
+            .iter()
+            .any(|k| k.eq_ignore_ascii_case(&room_key));
+        let is_pinned = prefs
+            .pinned_rooms
+            .iter()
+            .any(|k| k.eq_ignore_ascii_case(&room_key));
+        let notification_mode = dms::room_notification_mode_peek(&room_key);
+        let bucket = if is_archived {
+            UnifiedChatBucket::Archived
+        } else {
+            UnifiedChatBucket::Known
+        };
+
+        let other_members: Vec<String> = g
+            .members
+            .iter()
+            .filter(|pk| our_hex.is_empty() || !pk.eq_ignore_ascii_case(our_hex))
+            .cloned()
+            .collect();
+        let is_one_to_one = g.name.trim().is_empty() && other_members.len() == 1;
+
+        let title = if !g.name.trim().is_empty() {
+            g.name.clone()
+        } else if is_one_to_one {
+            resolve_profile_name_peek(&other_members[0])
+        } else if !other_members.is_empty() {
+            let names: Vec<String> = other_members
+                .iter()
+                .take(3)
+                .map(|pk| resolve_profile_name_peek(pk))
+                .collect();
+            names.join(", ")
+        } else {
+            "Encrypted Group".to_string()
+        };
+
+        let avatar = if let Some(ref enc_hash) = g.encrypted_avatar_hash_hex
+            && !enc_hash.trim().is_empty()
+        {
+            UnifiedChatAvatar::EncryptedMarmotAvatar {
+                mls_group_id_hex: gid_lower.clone(),
+                blob_hash_hex: enc_hash.clone(),
+            }
+        } else if let Some(ref url) = g.avatar_url
+            && !url.trim().is_empty()
+        {
+            UnifiedChatAvatar::ImageUrl(url.clone())
+        } else if is_one_to_one {
+            UnifiedChatAvatar::SingleUser(other_members[0].clone())
+        } else if !other_members.is_empty() {
+            UnifiedChatAvatar::MultiUser(other_members.iter().take(3).cloned().collect())
+        } else {
+            UnifiedChatAvatar::SingleUser(our_hex.to_string())
+        };
+
+        let msgs = msg_store.peek_entry(&g.mls_group_id_hex).unwrap_or_default();
+        let last_read = read_map
+            .get(&room_key)
+            .copied()
+            .unwrap_or(0);
+        let mut unread_count = 0u32;
+        let mut unread_mention_count = 0u32;
+        let mut latest_visible: Option<&DecryptedMarmotMessage> = None;
+
+        for m in &msgs {
+            if m.invalidated || m.expires_at.is_some_and(|exp| exp <= now) {
+                continue;
+            }
+            if is_visible_marmot_preview_kind(m.kind) {
+                latest_visible = Some(m);
+            }
+            if is_countable_marmot_unread_kind(m.kind)
+                && !m.sender_pubkey_hex.eq_ignore_ascii_case(our_hex)
+                && dms::is_countable_unread_ts_pub(m.created_at, last_read, now)
+            {
+                unread_count = unread_count.saturating_add(1);
+                if marmot_message_mentions_pubkey(m, our_hex) {
+                    unread_mention_count = unread_mention_count.saturating_add(1);
+                }
+            }
+        }
+
+        let (preview, preview_sender_pubkey, last_activity_ts) = if let Some(last) = latest_visible
+        {
+            let text = if last.kind == KIND_INNER_POLL {
+                format!("Poll: {}", sanitize_chat_preview(&last.content, 72))
+            } else if !last.content.trim().is_empty() {
+                sanitize_chat_preview(&last.content, 80)
+            } else if last
+                .tags
+                .iter()
+                .any(|t| t.first().map(String::as_str) == Some("imeta"))
+            {
+                "Encrypted attachment".to_string()
+            } else {
+                "Encrypted message".to_string()
+            };
+            (text, Some(last.sender_pubkey_hex.clone()), last.created_at)
+        } else if g.lifecycle == GroupLifecycle::Disbanded {
+            ("This group has been disbanded".to_string(), None, 0)
+        } else {
+            ("End-to-end encrypted".to_string(), None, 0)
+        };
+
+        let has_draft = drafts
+            .get(&room_key)
+            .is_some_and(|d| !d.trim().is_empty());
+
+        rows.push(UnifiedChatRow {
+            id: UnifiedChatId::Marmot(gid_lower.clone()),
+            room_key,
+            protocol: ChatFeedType::Marmot,
+            bucket,
+            title,
+            preview,
+            preview_sender_pubkey,
+            avatar,
+            last_activity_ts,
+            unread_count,
+            unread_mention_count,
+            notification_mode,
+            is_pinned,
+            is_archived,
+            is_pending_invite: false,
+            is_post_quantum: g.is_post_quantum,
+            has_draft,
+            has_pending_sends: false,
+            target_route: route_paths::marmot_group(&gid_lower),
+        });
+    }
+
+    for w in &welcomes {
+        let wid = w.wrap_event_id.to_ascii_lowercase();
+        let room_key = format!("mls:welcome:{wid}");
+        let is_archived = prefs
+            .archived_rooms
+            .iter()
+            .any(|k| k.eq_ignore_ascii_case(&room_key));
+        let notification_mode = dms::room_notification_mode_peek(&room_key);
+        let bucket = if is_archived {
+            UnifiedChatBucket::Archived
+        } else {
+            UnifiedChatBucket::Requests
+        };
+        let title = if !w.group_name.trim().is_empty() {
+            w.group_name.clone()
+        } else {
+            "Encrypted Group Invitation".to_string()
+        };
+        let preview = if w.is_rejoin {
+            "Rejoin invitation — tap to confirm".to_string()
+        } else {
+            "Encrypted group invitation".to_string()
+        };
+        rows.push(UnifiedChatRow {
+            id: UnifiedChatId::Marmot(format!("welcome:{wid}")),
+            room_key,
+            protocol: ChatFeedType::Marmot,
+            bucket,
+            title,
+            preview,
+            preview_sender_pubkey: (!w.sender_pubkey_hex.is_empty())
+                .then(|| w.sender_pubkey_hex.clone()),
+            avatar: UnifiedChatAvatar::SingleUser(w.sender_pubkey_hex.clone()),
+            last_activity_ts: w.created_at,
+            unread_count: 0,
+            unread_mention_count: 0,
+            notification_mode,
+            is_pinned: false,
+            is_archived,
+            is_pending_invite: true,
+            is_post_quantum: w.is_post_quantum,
+            has_draft: false,
+            has_pending_sends: false,
+            target_route: route_paths::marmot(),
+        });
+    }
+
+    rows
+}
+
+/// Synchronize [`UNIFIED_CHAT_INDEX`] and [`UNIFIED_CHAT_ROWS`] with the
+/// current direct, Marmot, and (optional) spaces sources, dirtying ONLY rows
+/// whose projected fields actually changed.
+pub fn sync_unified_inbox() {
+    if dioxus::core::Runtime::try_current().is_none() {
+        return;
+    }
+    let our_hex = auth_store::AUTH_STATE
+        .peek()
+        .pubkey
+        .clone()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let prefs = dms::DM_PREFS.peek().clone();
+    let read_map = dms::DM_LAST_READ.resolve().snapshot_entries();
+    let drafts = dms::DM_DRAFTS.resolve().snapshot_entries();
+    let deliveries = dms::DM_DELIVERY_STATUS.resolve().snapshot_entries();
+
+    let mut all_rows = build_direct_rows(&our_hex, &prefs, &drafts, &deliveries);
+    all_rows.extend(build_marmot_rows(&our_hex, &prefs, &read_map, &drafts));
+    all_rows.extend(crate::stores::social::spaces_inbox_bridge::build_spaces_rows(&prefs));
+
+    let rows_store = UNIFIED_CHAT_ROWS.resolve();
+    let mut active_ids: HashSet<UnifiedChatId> = HashSet::with_capacity(all_rows.len());
+    let mut next_index: Vec<UnifiedChatIndexEntry> = Vec::with_capacity(all_rows.len());
+
+    for row in all_rows {
+        let id = row.id.clone();
+        active_ids.insert(id.clone());
+        next_index.push(UnifiedChatIndexEntry {
+            id: id.clone(),
+            bucket: row.bucket,
+            protocol: row.protocol,
+            is_pinned: row.is_pinned,
+            last_activity_ts: row.last_activity_ts,
+        });
+        if rows_store.peek_entry(&id).as_ref() != Some(&row) {
+            rows_store.insert_entry(id, row);
+        }
+    }
+
+    let existing_keys: Vec<UnifiedChatId> = rows_store
+        .snapshot_entries()
+        .into_keys()
+        .filter(|k| !active_ids.contains(k))
+        .collect();
+    for stale in existing_keys {
+        rows_store.remove_entry(&stale);
+    }
+
+    next_index.sort_compact_by(|a, b| {
+        b.is_pinned
+            .cmp(&a.is_pinned)
+            .then_with(|| b.last_activity_ts.cmp(&a.last_activity_ts))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    if *UNIFIED_CHAT_INDEX.peek() != next_index {
+        *UNIFIED_CHAT_INDEX.write() = next_index;
+    }
+}
+
+/// Subscribe to all reactive inbox sources (called inside `LayoutBackgroundWatchers`
+/// so `sync_unified_inbox()` stays live without re-rendering `Layout`).
+pub fn track_unified_inbox_sources() {
+    let _ = *dms::CONVERSATIONS_REVISION.read();
+    let _ = dms::DM_PREFS.read();
+    let _ = *dms::DM_UI_STATE_REVISION.read();
+    let _ = MARMOT_GROUPS.read().len();
+    let _ = MARMOT_PENDING_WELCOMES.read().len();
+    let _ = *MARMOT_MESSAGES_REVISION.read();
+    let _ = *crate::stores::social::spaces_inbox_bridge::SPACES_INBOX_REVISION.read();
+    let _ = auth_store::AUTH_STATE.read().pubkey.as_deref();
+    let _ = *wot_store::WOT_VERSION.read();
+}
+
+/// Clear the unified inbox projection signals on logout / account switch.
+pub fn reset() {
+    if dioxus::core::Runtime::try_current().is_some() {
+        UNIFIED_CHAT_ROWS.resolve().clear_entries();
+    }
+    *UNIFIED_CHAT_INDEX.write() = Vec::new();
+}
+
+/// Authoritative unread badge count for `SidebarItem::Messages` and `/dms`,
+/// respecting `enabled_chat_feeds` and `row_counts_for_badge`.
+pub fn total_dms_badge_count() -> u32 {
+    let enabled = dms::DM_PREFS.read().enabled_chat_feeds.clone();
+    let index = UNIFIED_CHAT_INDEX.read();
+    let rows_store = UNIFIED_CHAT_ROWS.resolve();
+    let mut total = 0u32;
+    for entry in index.iter() {
+        if !enabled.contains(&entry.protocol) {
+            continue;
+        }
+        if let Some(row) = rows_store.get_tracked(&entry.id) {
+            total = total.saturating_add(row_counts_for_badge(&row));
+        }
+    }
+    total
+}
+
+/// Authoritative unread badge count for `SidebarItem::Marmot` and `/marmot`,
+/// using the exact same `row_counts_for_badge` predicate (no double-counting).
+pub fn total_marmot_badge_count() -> u32 {
+    let index = UNIFIED_CHAT_INDEX.read();
+    let rows_store = UNIFIED_CHAT_ROWS.resolve();
+    let mut total = 0u32;
+    for entry in index.iter() {
+        if entry.protocol != ChatFeedType::Marmot {
+            continue;
+        }
+        if let Some(row) = rows_store.get_tracked(&entry.id) {
+            total = total.saturating_add(row_counts_for_badge(&row));
+        }
+    }
+    total
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nostrblue_protocol::marmot_types::{GroupLifecycle, MarmotGroupSummary};
+    use nostrblue_protocol::messaging_types::ChatNotificationMode;
+
+    fn sample_group(id: &str) -> MarmotGroupSummary {
+        MarmotGroupSummary {
+            mls_group_id_hex: id.to_string(),
+            nostr_group_id_hex: "aa".repeat(32),
+            past_nostr_group_ids: Vec::new(),
+            name: "PQ Squad".to_string(),
+            description: String::new(),
+            admin_pubkeys: vec!["11".repeat(32)],
+            relays: vec!["wss://relay.example.com".to_string()],
+            epoch: 1,
+            members: vec!["11".repeat(32), "22".repeat(32)],
+            lifecycle: GroupLifecycle::Active,
+            encrypted_media_v2: true,
+            ciphersuite: 0x0020,
+            is_post_quantum: true,
+            retention_secs: 0,
+            avatar_url: None,
+            avatar_dim: None,
+            avatar_thumbhash: None,
+            encrypted_avatar_hash_hex: None,
+            encrypted_avatar_media_type: None,
+            encrypted_avatar_key_hex: None,
+            encrypted_avatar_nonce_hex: None,
+            blossom_endpoints: Vec::new(),
+            can_disband: true,
+            can_reinit_to_pq: false,
+            is_device_group: false,
+            is_removed: false,
+            is_unrecoverable: false,
+            pending_confirmation: false,
+            quarantined_reason: None,
+            has_pending_commit: false,
+            reinit_successor_group_id_hex: None,
+            member_device_counts: Vec::new(),
+        }
+    }
+
+    fn sample_msg(
+        gid: &str,
+        id: &str,
+        sender: &str,
+        ts: u64,
+        mentions: Option<&str>,
+    ) -> DecryptedMarmotMessage {
+        let mut tags = Vec::new();
+        if let Some(m) = mentions {
+            tags.push(vec!["p".to_string(), m.to_string()]);
+        }
+        DecryptedMarmotMessage {
+            event_id: id.to_string(),
+            outer_event_id: format!("outer-{id}"),
+            mls_group_id_hex: gid.to_string(),
+            nostr_group_id_hex: "aa".repeat(32),
+            sender_pubkey_hex: sender.to_string(),
+            kind: KIND_INNER_CHAT_RUMOR,
+            tags,
+            content: "Hello **world**".to_string(),
+            created_at: ts,
+            epoch: 1,
+            expires_at: None,
+            retention_seconds: 0,
+            moderation_grant: None,
+            invalidated: false,
+            origin_commit_id: None,
+            media_secret_hex: None,
+        }
+    }
+
+    #[test]
+    fn unified_badges_respect_feed_toggles_and_notification_modes() {
+        let vdom = VirtualDom::new(|| rsx! { div {} });
+        let rt = vdom.runtime();
+        let _guard = dioxus::core::RuntimeGuard::new(rt.clone());
+        rt.in_scope(dioxus::core::ScopeId::ROOT, || {
+            let me = "11".repeat(32);
+            let peer = "22".repeat(32);
+            let now = crate::platform::timestamp::now_secs();
+            auth_store::AUTH_STATE.write().pubkey = Some(me.clone());
+            *dms::DM_PREFS.write() = dms::DmPrefsData::default();
+            *MARMOT_GROUPS.write() = vec![sample_group("g1")];
+            MARMOT_MESSAGES.resolve().insert_entry(
+                "g1".to_string(),
+                vec![
+                    sample_msg("g1", "e1", &peer, now.saturating_sub(10), None),
+                    sample_msg("g1", "e2", &peer, now.saturating_sub(5), Some(&me)),
+                ],
+            );
+
+            sync_unified_inbox();
+            assert_eq!(total_marmot_badge_count(), 2);
+            assert_eq!(total_dms_badge_count(), 2);
+
+            // Switching to MentionsOnly must count only the 1 mention.
+            dms::DM_PREFS
+                .write()
+                .room_notification_modes
+                .insert(dms::mls_read_key("g1"), ChatNotificationMode::MentionsOnly);
+            sync_unified_inbox();
+            assert_eq!(total_marmot_badge_count(), 1);
+            assert_eq!(total_dms_badge_count(), 1);
+
+            // Disabling Marmot in `/dms` removes it from Messages badge while keeping Marmot badge.
+            dms::DM_PREFS
+                .write()
+                .enabled_chat_feeds
+                .retain(|f| *f != ChatFeedType::Marmot);
+            sync_unified_inbox();
+            assert_eq!(total_marmot_badge_count(), 1);
+            assert_eq!(total_dms_badge_count(), 0);
+
+            // Muting zeroes both.
+            dms::DM_PREFS
+                .write()
+                .room_notification_modes
+                .insert(dms::mls_read_key("g1"), ChatNotificationMode::Muted);
+            sync_unified_inbox();
+            assert_eq!(total_marmot_badge_count(), 0);
+            assert_eq!(total_dms_badge_count(), 0);
+
+            // Clean up
+            reset();
+            crate::stores::social::marmot_store::reset();
+            dms::clear_caches();
+            auth_store::AUTH_STATE.write().pubkey = None;
+        });
+    }
+}

@@ -262,6 +262,94 @@ pub async fn send_presigned_event_confirmed(
     })
 }
 
+/// Send a pre-signed event directly to specific relays and await per-relay
+/// `OK` / rejection acknowledgments with a strict per-relay timeout.
+///
+/// Used for freshness-gated protocol commands (e.g. Mostro v2 kind-14 DMs,
+/// which the daemon rejects after 10 seconds) where queuing or waiting on a
+/// dead secondary relay would expire `created_at` before delivery.
+pub async fn send_presigned_event_confirmed_with_timeout(
+    event: nostr::event::Event,
+    relay_urls: Vec<String>,
+    per_relay_timeout: std::time::Duration,
+) -> std::result::Result<PublishResult, String> {
+    use futures::future::{select, Either};
+    use futures::pin_mut;
+
+    let client = get_client().ok_or("Client not initialized")?;
+    refuse_protected_rebroadcast(&event)?;
+    let urls: Vec<nostr::types::url::RelayUrl> = parse_relay_urls(&relay_urls)?
+        .into_iter()
+        .filter(|relay_url| !relay::is_relay_blocked(relay_url.as_str()))
+        .collect();
+    if urls.is_empty() {
+        return Err("No unblocked target relay URLs provided".to_string());
+    }
+    let event_id = event.id.to_hex();
+
+    let mut successful_relays = Vec::new();
+    let mut failed_relays: Vec<(String, String)> = Vec::new();
+    let mut futs = Vec::with_capacity(urls.len());
+    for url in urls {
+        let client_clone = client.clone();
+        let ev_clone = event.clone();
+        futs.push(async move {
+            let url_str = url.to_string();
+            let eph = crate::stores::relay::coverage::connect_ephemeral_relays_for_write_guarded(
+                &client_clone,
+                std::slice::from_ref(&url_str),
+            )
+            .await;
+            if eph.connected.is_empty() {
+                eph.cleanup().await;
+                return (url_str, Err("Could not connect to target relay".to_string()));
+            }
+            let send_fut = async {
+                #[allow(clippy::disallowed_methods)]
+                // Freshness-gated protocol commands require immediate per-relay OK confirmation.
+                client_clone.send_event(&ev_clone).to([url.clone()]).await
+            };
+            let timeout_fut = crate::platform::timer::sleep(per_relay_timeout);
+            pin_mut!(send_fut, timeout_fut);
+            let res = match select(send_fut, timeout_fut).await {
+                Either::Left((Ok(output), _)) => {
+                    if output.success.contains_key(&url) {
+                        (url_str, Ok(()))
+                    } else if let Some(err) = output.failed.get(&url) {
+                        (url_str, Err(err.clone()))
+                    } else {
+                        (url_str, Err("Relay did not acknowledge OK".to_string()))
+                    }
+                }
+                Either::Left((Err(e), _)) => (url_str, Err(e.to_string())),
+                Either::Right((_, _)) => (
+                    url_str,
+                    Err(format!(
+                        "Timed out waiting for relay OK ({}s)",
+                        per_relay_timeout.as_secs()
+                    )),
+                ),
+            };
+            eph.cleanup().await;
+            res
+        });
+    }
+    for (url_str, res) in join_all(futs).await {
+        match res {
+            Ok(()) => successful_relays.push(url_str),
+            Err(e) => failed_relays.push((url_str, e)),
+        }
+    }
+
+    Ok(PublishResult {
+        event_id,
+        queued: false,
+        successful_relays,
+        failed_relays,
+        event: Some(event),
+    })
+}
+
 /// Broadcast an existing signed event to additional relays.
 pub async fn broadcast_presigned_event(
     event: nostr::event::Event,

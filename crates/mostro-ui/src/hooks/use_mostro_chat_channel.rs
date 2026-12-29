@@ -358,6 +358,9 @@ pub fn use_mostro_chat_channel_with_mode(
                         .await
                         {
                             log::warn!("chat targeted enqueue failed: {e}");
+                            upload_error.set(Some(format!("Message failed to send: {e}")));
+                        } else {
+                            upload_error.set(None);
                         }
                         // The peer's device may be asleep: the opt-in push
                         // server wakes it when configured.
@@ -367,7 +370,10 @@ pub fn use_mostro_chat_channel_with_mode(
                             crate::services::mostro_push::notify_peer(peer).await;
                         }
                     }
-                    Err(e) => log::warn!("chat wrap failed: {e}"),
+                    Err(e) => {
+                        log::warn!("chat wrap failed: {e}");
+                        upload_error.set(Some(format!("Message encryption failed: {e}")));
+                    }
                 }
             });
         },
@@ -398,23 +404,17 @@ pub fn use_mostro_chat_channel_with_mode(
                 };
                 let (encrypted, nonce) = encrypt_attachment(&bytes, &key)
                     .map_err(|e| format!("Attachment encryption failed: {e}"))?;
-                let server = crate::stores::media::blossom_store::get_primary_server();
-                // Signed with the chat participant's own identity — a trade's
-                // key on the user's side — as Mostro keeps each trade's keys apart.
-                let url = crate::stores::media::blossom_store::upload_raw_blob_with_signer(
-                    encrypted,
-                    "application/octet-stream".to_string(),
-                    Some(server),
-                    &identity,
-                )
-                .await
-                .map_err(|e| format!("Attachment upload failed: {e}"))?;
+                // Multi-server Blossom fallback with MIME probing (`application/octet-stream`
+                // -> `application/zip` -> `image/png` on 415/400) so paid/whitelisted primary
+                // servers or strict MIME policies never break ephemeral-key Mostro uploads (`H3`).
+                let url = upload_encrypted_mostro_blob(&encrypted, &identity).await?;
                 let meta = AttachmentMeta {
                     kind: AttachmentMeta::classify(&inspected.mime_type),
                     blossom_url: url,
                     nonce: encode_nonce(&nonce),
                     mime_type: inspected.mime_type.clone(),
                     original_size: bytes.len() as u64,
+                    key: None,
                     filename: Some(file_name.clone()),
                     encrypted_size: Some((bytes.len() + 12 + 16) as u64),
                     file_type: Some(AttachmentMeta::file_type_label(&inspected.mime_type).to_string()),
@@ -445,6 +445,76 @@ pub fn use_mostro_chat_channel_with_mode(
         uploading,
         upload_error,
     }
+}
+
+/// Upload an encrypted Mostro attachment across user Blossom servers and open
+/// fallback servers, probing `application/zip` and `image/png` when a server
+/// rejects `application/octet-stream` with HTTP 415/400 (`H3`).
+async fn upload_encrypted_mostro_blob(
+    encrypted: &[u8],
+    signer: &nostr::key::Keys,
+) -> Result<String, String> {
+    let mut candidates: Vec<String> = Vec::new();
+    let mut push_unique = |raw: String| {
+        if let Ok(valid) = crate::utils::validation::validate_blossom_server_url(&raw)
+            && !candidates.contains(&valid)
+        {
+            candidates.push(valid);
+        }
+    };
+    for s in crate::stores::media::blossom_store::get_servers() {
+        push_unique(s);
+    }
+    for s in crate::stores::media::blossom_store::RECOMMENDED_DEFAULT_SERVERS {
+        push_unique((*s).to_string());
+    }
+    push_unique(crate::stores::media::blossom_store::DEFAULT_SERVER.to_string());
+
+    if candidates.is_empty() {
+        return Err("No valid HTTPS Blossom servers configured.".to_string());
+    }
+
+    const FALLBACK_MIMES: &[&str] = &["application/octet-stream", "application/zip", "image/png"];
+    let mut last_err = String::new();
+    for server in candidates {
+        for (idx, mime) in FALLBACK_MIMES.iter().enumerate() {
+            match crate::stores::media::blossom_store::upload_raw_blob_with_signer(
+                encrypted.to_vec(),
+                (*mime).to_string(),
+                Some(server.clone()),
+                signer,
+            )
+            .await
+            {
+                Ok(url) if crate::utils::validation::is_public_media_url(&url) => {
+                    return Ok(url);
+                }
+                Ok(bad_url) => {
+                    last_err = format!("{server} returned non-public URL: {bad_url}");
+                    break;
+                }
+                Err(e) => {
+                    let lower = e.to_ascii_lowercase();
+                    let mime_rejected = lower.contains("415")
+                        || lower.contains("400")
+                        || lower.contains("unsupported media")
+                        || lower.contains("content-type")
+                        || lower.contains("mime");
+                    last_err = format!("{server}: {e}");
+                    if idx + 1 < FALLBACK_MIMES.len() && mime_rejected {
+                        log::debug!(
+                            "mostro attachment upload on {server} rejected {mime} ({e}); probing next MIME"
+                        );
+                        continue;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    Err(format!(
+        "Attachment upload failed across Blossom servers ({last_err})"
+    ))
 }
 
 /// Put a message at the end of the history, once, and save the history.

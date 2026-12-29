@@ -1410,12 +1410,14 @@ pub async fn upload_raw_blob_with_signer(
     Ok(descriptor.url.to_string())
 }
 
-/// Upload encrypted ciphertext using a one-time throw-away keypair.
-pub async fn upload_encrypted_blob_ephemeral(
+/// Upload encrypted ciphertext using a caller-supplied ephemeral/dedicated keypair
+/// (e.g., throw-away keys for encrypted media / external ratchet trees, or the
+/// component-embedded `image_upload_key` for `0x8002` encrypted group avatars).
+pub async fn upload_encrypted_blob_with_keys(
     ciphertext: Vec<u8>,
+    upload_keys: &nostr::key::Keys,
     preferred_server: Option<String>,
 ) -> Result<String, String> {
-    let ephemeral_keys = nostr::key::Keys::generate();
     let mut candidates: Vec<String> = Vec::new();
     let mut push_unique = |raw: String| {
         if let Ok(valid) = crate::utils::validation::validate_blossom_server_url(&raw)
@@ -1440,7 +1442,7 @@ pub async fn upload_encrypted_blob_ephemeral(
             ciphertext.clone(),
             "application/octet-stream".to_string(),
             Some(server.clone()),
-            &ephemeral_keys,
+            upload_keys,
         )
         .await
         {
@@ -1452,6 +1454,15 @@ pub async fn upload_encrypted_blob_ephemeral(
     Err(format!(
         "Encrypted upload failed on all Blossom servers: {last_err}"
     ))
+}
+
+/// Upload encrypted ciphertext using a one-time throw-away keypair.
+pub async fn upload_encrypted_blob_ephemeral(
+    ciphertext: Vec<u8>,
+    preferred_server: Option<String>,
+) -> Result<String, String> {
+    let ephemeral_keys = nostr::key::Keys::generate();
+    upload_encrypted_blob_with_keys(ciphertext, &ephemeral_keys, preferred_server).await
 }
 
 /// Download a blob from a Blossom URL (simple wrapper).
@@ -1470,8 +1481,8 @@ pub async fn download_blob_checked(
         return Err("Refusing to download from a non-public URL".to_string());
     }
     let client = crate::platform::http::http_client().map_err(|e| format!("http client: {e}"))?;
-    // Matches MIP-04 encrypted-media-v2 ceiling (25 MiB plaintext + 16-byte AEAD tag).
-    let max_bytes: usize = 25 * 1024 * 1024 + 16;
+    // Matches MIP-04 & Mostro encrypted attachment ceiling (25 MiB plaintext + 12B nonce + 16B AEAD tag).
+    let max_bytes: usize = 25 * 1024 * 1024 + 28;
 
     // Try Local Blossom Cache (`http://127.0.0.1:24242`) first when available.
     if let Some(expected) = expected_sha256
