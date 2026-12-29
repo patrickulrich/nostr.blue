@@ -55,6 +55,28 @@ serde = { version = "1.0", default-features = false, features = ["derive"] }
 # nostr.blue: parse bounded 64 KiB descriptor JSON bodies (ported from upstream 2e367417).
 serde_json = "1.0"
 
+# nostr.blue: Web WASM Fetch API bindings so `BlossomClient` enforces
+# `RequestRedirect::Manual` and rejects 3xx/opaque redirects on wasm32,
+# preventing browsers from silently forwarding `X-Cashu`/`X-Lightning` or
+# `Authorization` bearer headers across redirects.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = "0.3"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = [
+    "AbortController",
+    "AbortSignal",
+    "Headers",
+    "ReadableStream",
+    "ReadableStreamDefaultReader",
+    "Request",
+    "RequestInit",
+    "RequestMode",
+    "RequestRedirect",
+    "Response",
+    "ResponseType",
+] }
+
 [dev-dependencies]
 nostr = { version = "0.45.12", features = ["std", "os-rng"] }
 tokio = { version = "1", features = ["full"] }

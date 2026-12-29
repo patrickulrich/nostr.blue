@@ -20,8 +20,11 @@ use reqwest::header::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 use reqwest::redirect::Policy;
-use reqwest::{ClientBuilder, Response, StatusCode};
+#[cfg(not(target_arch = "wasm32"))]
+use reqwest::Response;
+use reqwest::{ClientBuilder, Method, StatusCode};
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 
 use crate::bud01::{BlossomAuthorization, BlossomAuthorizationScope, BlossomAuthorizationVerb};
 use crate::bud02::BlobDescriptor;
@@ -66,17 +69,61 @@ fn chunk_exceeds_cap(received: usize, chunk_len: usize, cap: u64) -> bool {
 
 // nostr.blue: reported Content-Length, when the server sends a readable one
 // (it is a CORS-safelisted response header, so this works cross-origin too).
-fn response_content_length(response: &Response) -> Option<u64> {
-    response
-        .headers()
+fn headers_content_length(headers: &HeaderMap) -> Option<u64> {
+    headers
         .get(CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse().ok())
 }
 
-// nostr.blue: read and deserialize a single BlobDescriptor response with a
-// strict 64 KiB ceiling across both Content-Length and streamed chunks
-// (ported from upstream commit 2e367417).
+// nostr.blue: unified HTTP response wrapper. On native builds it wraps
+// `reqwest::Response` directly (whose `ClientBuilder::redirect(Policy::none())`
+// already disables automatic redirects). On `wasm32`, `reqwest`'s Fetch
+// backend has no redirect control and defaults to `redirect: "follow"`, which
+// would silently forward `X-Cashu`, `X-Lightning`, and `Authorization` bearer
+// headers across 3xx redirects. On `wasm32` this wrapper uses `web_sys` Fetch
+// with `RequestRedirect::Manual` and rejects 3xx / `opaqueredirect` responses.
+#[cfg(not(target_arch = "wasm32"))]
+struct BlossomHttpResponse(Response);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl BlossomHttpResponse {
+    fn status(&self) -> StatusCode {
+        self.0.status()
+    }
+
+    fn headers(&self) -> &HeaderMap {
+        self.0.headers()
+    }
+
+    fn url(&self) -> &Url {
+        self.0.url()
+    }
+
+    fn content_length(&self) -> Option<u64> {
+        headers_content_length(self.0.headers()).or_else(|| self.0.content_length())
+    }
+
+    fn into_error(self, prefix: &'static str) -> Error {
+        Error::response(prefix, self.0)
+    }
+
+    async fn read_body_capped(self, cap: u64) -> Result<Vec<u8>, Error> {
+        BlossomClient::read_body_capped(self.0, cap).await
+    }
+
+    async fn read_descriptor_bounded(self) -> Result<BlobDescriptor, Error> {
+        read_descriptor_bounded(self.0).await
+    }
+
+    async fn json<D: DeserializeOwned>(self, cap: u64) -> Result<D, Error> {
+        let body = self.read_body_capped(cap).await?;
+        serde_json::from_slice(&body)
+            .map_err(|error| Error::new(ErrorKind::Http, error.to_string()))
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 async fn read_descriptor_bounded(response: Response) -> Result<BlobDescriptor, Error> {
     use futures_util::StreamExt;
     use std::pin::pin;
@@ -87,7 +134,7 @@ async fn read_descriptor_bounded(response: Response) -> Result<BlobDescriptor, E
             "Blob descriptor exceeds the 64 KiB response limit",
         )
     };
-    if response_content_length(&response)
+    if headers_content_length(response.headers())
         .or_else(|| response.content_length())
         .is_some_and(|size| size > MAX_DESCRIPTOR_BYTES as u64)
     {
@@ -105,6 +152,306 @@ async fn read_descriptor_bounded(response: Response) -> Result<BlobDescriptor, E
     serde_json::from_slice(&body)
         .map_err(|error| Error::new(ErrorKind::Http, error.to_string()))
 }
+
+#[cfg(target_arch = "wasm32")]
+mod web_manual_fetch {
+    use super::*;
+    use js_sys::{Array, Function, Promise, Reflect, Uint8Array};
+    use reqwest::header::HeaderName;
+    use wasm_bindgen::closure::Closure;
+    use wasm_bindgen::prelude::*;
+    use wasm_bindgen_futures::JsFuture;
+
+    #[wasm_bindgen]
+    extern "C" {
+        #[wasm_bindgen(js_name = fetch)]
+        fn js_fetch(input: &web_sys::Request) -> Promise;
+
+        #[wasm_bindgen(js_name = setTimeout)]
+        fn js_set_timeout(handler: &Function, timeout_ms: i32) -> JsValue;
+
+        #[wasm_bindgen(js_name = clearTimeout)]
+        fn js_clear_timeout(handle: JsValue);
+    }
+
+    fn js_err(prefix: &str, err: JsValue) -> Error {
+        let detail = err
+            .as_string()
+            .unwrap_or_else(|| format!("{err:?}"));
+        Error::new(ErrorKind::Http, format!("{prefix}: {detail}"))
+    }
+
+    pub(super) struct WebAbortGuard {
+        ctrl: web_sys::AbortController,
+        timeout: Option<(JsValue, Closure<dyn FnMut()>)>,
+    }
+
+    impl WebAbortGuard {
+        fn new() -> Result<Self, Error> {
+            let ctrl = web_sys::AbortController::new()
+                .map_err(|e| js_err("Failed to create AbortController", e))?;
+            Ok(Self {
+                ctrl,
+                timeout: None,
+            })
+        }
+
+        fn signal(&self) -> web_sys::AbortSignal {
+            self.ctrl.signal()
+        }
+
+        fn set_timeout(&mut self, duration: Duration) {
+            let ctrl = self.ctrl.clone();
+            let cb: Closure<dyn FnMut()> = Closure::once(move || {
+                ctrl.abort_with_reason(&JsValue::from_str("Blossom request timed out"));
+            });
+            let millis = i32::try_from(duration.as_millis()).unwrap_or(i32::MAX);
+            let handle = js_set_timeout(cb.as_ref().unchecked_ref::<Function>(), millis);
+            if let Some((old_handle, _)) = self.timeout.replace((handle, cb)) {
+                js_clear_timeout(old_handle);
+            }
+        }
+    }
+
+    impl Drop for WebAbortGuard {
+        fn drop(&mut self) {
+            self.ctrl.abort();
+            if let Some((handle, _)) = self.timeout.take() {
+                js_clear_timeout(handle);
+            }
+        }
+    }
+
+    pub(super) struct BlossomHttpResponse {
+        status: StatusCode,
+        headers: HeaderMap,
+        url: Url,
+        raw: web_sys::Response,
+        _abort: WebAbortGuard,
+    }
+
+    impl BlossomHttpResponse {
+        pub(super) fn status(&self) -> StatusCode {
+            self.status
+        }
+
+        pub(super) fn headers(&self) -> &HeaderMap {
+            &self.headers
+        }
+
+        pub(super) fn url(&self) -> &Url {
+            &self.url
+        }
+
+        pub(super) fn content_length(&self) -> Option<u64> {
+            headers_content_length(&self.headers)
+        }
+
+        pub(super) fn into_error(self, prefix: &'static str) -> Error {
+            let reason = self
+                .headers
+                .get("x-reason")
+                .and_then(|h| h.to_str().ok())
+                .unwrap_or("No reason provided");
+            Error::new(ErrorKind::Http, format!("{prefix}: {} - {reason}", self.status))
+        }
+
+        pub(super) async fn read_body_capped(self, cap: u64) -> Result<Vec<u8>, Error> {
+            if self.content_length().is_some_and(|len| len > cap) {
+                return Err(BlossomClient::cap_exceeded_error(cap));
+            }
+            if let Some(stream) = self.raw.body() {
+                let reader: web_sys::ReadableStreamDefaultReader = stream
+                    .get_reader()
+                    .dyn_into()
+                    .map_err(|e| js_err("Failed to acquire response stream reader", e.into()))?;
+                let mut data = Vec::new();
+                let done_key = JsValue::from_str("done");
+                let value_key = JsValue::from_str("value");
+                loop {
+                    let next = JsFuture::from(reader.read())
+                        .await
+                        .map_err(|e| js_err("Failed reading Blossom response stream", e))?;
+                    let done = Reflect::get(&next, &done_key)
+                        .ok()
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    if done {
+                        break;
+                    }
+                    let value = Reflect::get(&next, &value_key)
+                        .map_err(|e| js_err("Missing response stream chunk value", e))?;
+                    if value.is_null() || value.is_undefined() {
+                        continue;
+                    }
+                    let arr = Uint8Array::new(&value);
+                    let chunk_len = arr.byte_length() as usize;
+                    if chunk_exceeds_cap(data.len(), chunk_len, cap) {
+                        let _ = JsFuture::from(reader.cancel()).await;
+                        return Err(BlossomClient::cap_exceeded_error(cap));
+                    }
+                    let start = data.len();
+                    data.resize(start + chunk_len, 0);
+                    arr.copy_to(&mut data[start..]);
+                }
+                return Ok(data);
+            }
+
+            let promise = self
+                .raw
+                .array_buffer()
+                .map_err(|e| js_err("Failed reading Blossom response body", e))?;
+            let buf = JsFuture::from(promise)
+                .await
+                .map_err(|e| js_err("Failed awaiting Blossom response body", e))?;
+            let arr = Uint8Array::new(&buf);
+            if u64::from(arr.byte_length()) > cap {
+                return Err(BlossomClient::cap_exceeded_error(cap));
+            }
+            Ok(arr.to_vec())
+        }
+
+        pub(super) async fn read_descriptor_bounded(self) -> Result<BlobDescriptor, Error> {
+            let too_large = || {
+                Error::new(
+                    ErrorKind::Invalid,
+                    "Blob descriptor exceeds the 64 KiB response limit",
+                )
+            };
+            if self
+                .content_length()
+                .is_some_and(|size| size > MAX_DESCRIPTOR_BYTES as u64)
+            {
+                return Err(too_large());
+            }
+            let body = self
+                .read_body_capped(MAX_DESCRIPTOR_BYTES as u64)
+                .await
+                .map_err(|e| {
+                    if e.kind() == ErrorKind::Invalid {
+                        too_large()
+                    } else {
+                        e
+                    }
+                })?;
+            serde_json::from_slice(&body)
+                .map_err(|error| Error::new(ErrorKind::Http, error.to_string()))
+        }
+
+        pub(super) async fn json<D: DeserializeOwned>(self, cap: u64) -> Result<D, Error> {
+            let body = self.read_body_capped(cap).await?;
+            serde_json::from_slice(&body)
+                .map_err(|error| Error::new(ErrorKind::Http, error.to_string()))
+        }
+    }
+
+    pub(super) async fn send(
+        method: Method,
+        url: Url,
+        headers: &HeaderMap,
+        body: Option<Bytes>,
+        timeout: Option<Duration>,
+    ) -> Result<BlossomHttpResponse, Error> {
+        let init = web_sys::RequestInit::new();
+        init.set_method(method.as_str());
+        init.set_mode(web_sys::RequestMode::Cors);
+        // CRITICAL (BUD-07 / BUD-11): never allow the browser Fetch engine to
+        // follow 3xx redirects automatically while carrying `X-Cashu`,
+        // `X-Lightning`, or `Authorization` headers.
+        init.set_redirect(web_sys::RequestRedirect::Manual);
+
+        let js_headers = web_sys::Headers::new()
+            .map_err(|e| js_err("Failed to create Fetch Headers", e))?;
+        for (name, value) in headers {
+            // `Content-Length` is a forbidden Fetch request header set by the
+            // browser automatically from the request body.
+            if name == CONTENT_LENGTH {
+                continue;
+            }
+            let value_str = value.to_str()?;
+            js_headers
+                .append(name.as_str(), value_str)
+                .map_err(|e| js_err("Failed to append Fetch header", e))?;
+        }
+        init.set_headers_headers(&js_headers);
+
+        if let Some(body_bytes) = body {
+            if !body_bytes.is_empty() {
+                let arr = Uint8Array::from(body_bytes.as_ref());
+                init.set_body(&arr.into());
+            }
+        }
+
+        let mut abort = WebAbortGuard::new()?;
+        if let Some(dur) = timeout {
+            abort.set_timeout(dur);
+        }
+        init.set_signal(Some(&abort.signal()));
+
+        let js_req = web_sys::Request::new_with_str_and_init(url.as_str(), &init)
+            .map_err(|e| js_err("Failed to build Fetch Request", e))?;
+
+        let raw_val = JsFuture::from(js_fetch(&js_req))
+            .await
+            .map_err(|e| js_err("Blossom fetch failed", e))?;
+        let raw_resp: web_sys::Response = raw_val
+            .dyn_into()
+            .map_err(|e| js_err("Blossom fetch returned non-Response value", e))?;
+
+        let resp_type = raw_resp.type_();
+        let raw_status = raw_resp.status();
+        if resp_type == web_sys::ResponseType::Opaqueredirect || (300..400).contains(&raw_status) {
+            return Err(Error::with_static_message(
+                ErrorKind::Invalid,
+                "Refused HTTP redirect on Blossom request to protect bearer payment/auth headers",
+            ));
+        }
+        if resp_type == web_sys::ResponseType::Error
+            || resp_type == web_sys::ResponseType::Opaque
+            || raw_status == 0
+        {
+            return Err(Error::with_static_message(
+                ErrorKind::Http,
+                "Blossom fetch returned an opaque or network-error response",
+            ));
+        }
+
+        let status = StatusCode::from_u16(raw_status).map_err(|_| {
+            Error::new(
+                ErrorKind::Http,
+                format!("Invalid HTTP status code from Blossom server: {raw_status}"),
+            )
+        })?;
+
+        let mut resp_headers = HeaderMap::new();
+        let raw_headers = raw_resp.headers();
+        if let Ok(Some(iter)) = js_sys::try_iter(&raw_headers) {
+            for item in iter.flatten() {
+                let pair = Array::from(&item);
+                if let (Some(k), Some(v)) = (pair.get(0).as_string(), pair.get(1).as_string()) {
+                    if let (Ok(name), Ok(val)) = (
+                        HeaderName::from_bytes(k.as_bytes()),
+                        HeaderValue::from_str(&v),
+                    ) {
+                        resp_headers.append(name, val);
+                    }
+                }
+            }
+        }
+
+        let final_url = Url::parse(&raw_resp.url()).unwrap_or(url);
+        Ok(BlossomHttpResponse {
+            status,
+            headers: resp_headers,
+            url: final_url,
+            raw: raw_resp,
+            _abort: abort,
+        })
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+use web_manual_fetch::BlossomHttpResponse;
 
 /// Outcome of a Blossom upload request that may surface an inline BUD-07 `402 Payment Required` challenge.
 #[derive(Debug, Clone)]
@@ -500,6 +847,38 @@ impl BlossomClient {
         Self::build_auth_header(signer, auth).await
     }
 
+    /// Sends a Blossom HTTP request without following redirects automatically.
+    ///
+    /// On native builds this delegates to `self.client` (configured with
+    /// `Policy::none()`). On `wasm32` builds this routes through `web_sys`
+    /// Fetch with `RequestRedirect::Manual` and rejects 3xx / `opaqueredirect`
+    /// responses so bearer `X-Cashu`, `X-Lightning`, and `Authorization`
+    /// headers are never silently forwarded to a redirect target.
+    async fn send_no_redirect(
+        &self,
+        method: Method,
+        url: Url,
+        headers: HeaderMap,
+        body: Option<Bytes>,
+        timeout: Option<Duration>,
+    ) -> Result<BlossomHttpResponse, Error> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mut req = self.client.request(method, url).headers(headers);
+            if let Some(dur) = timeout {
+                req = req.timeout(dur);
+            }
+            if let Some(bytes) = body {
+                req = req.body(bytes);
+            }
+            Ok(BlossomHttpResponse(req.send().await?))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            web_manual_fetch::send(method, url, &headers, body, timeout).await
+        }
+    }
+
     // nostr.blue: BUD-13 path-based blob upload (`PUT /<sha256>`) with zero-copy
     // `Bytes` and inline BUD-07 `402 Payment Required` handling.
     /// Uploads a blob via BUD-13 `PUT /<sha256>`, verifying local SHA-256 and
@@ -544,25 +923,23 @@ impl BlossomClient {
         .await?;
 
         let mut response = self
-            .client
-            .put(url.clone())
-            .headers(headers.clone())
-            .body(data.clone())
-            .send()
+            .send_no_redirect(
+                Method::PUT,
+                url.clone(),
+                headers.clone(),
+                Some(data.clone()),
+                None,
+            )
             .await?;
         if let Some(alt_headers) = Self::retry_auth_headers_if_needed(response.status(), &headers) {
             response = self
-                .client
-                .put(url)
-                .headers(alt_headers)
-                .body(data)
-                .send()
+                .send_no_redirect(Method::PUT, url, alt_headers, Some(data), None)
                 .await?;
         }
 
         match response.status() {
             StatusCode::OK | StatusCode::CREATED => {
-                let descriptor: BlobDescriptor = read_descriptor_bounded(response).await?;
+                let descriptor: BlobDescriptor = response.read_descriptor_bounded().await?;
                 if descriptor.sha256 != sha256 {
                     return Err(Error::new(
                         ErrorKind::Invalid,
@@ -581,10 +958,10 @@ impl BlossomClient {
                 if !requests.is_empty() && requests.iter().all(|r| r.is_valid()) {
                     Ok(BlossomUploadOutcome::PaymentRequired(requests))
                 } else {
-                    Err(Error::response("Failed to upload blob", response))
+                    Err(response.into_error("Failed to upload blob"))
                 }
             }
-            _ => Err(Error::response("Failed to upload blob", response)),
+            _ => Err(response.into_error("Failed to upload blob")),
         }
     }
 
@@ -636,7 +1013,7 @@ impl BlossomClient {
             ));
         }
 
-        let body = cleaned.join("\n");
+        let body = Bytes::from(cleaned.join("\n"));
         let url: Url = self.base_url.join(&sha256.to_string())?;
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -656,25 +1033,23 @@ impl BlossomClient {
         .await?;
 
         let mut response = self
-            .client
-            .post(url.clone())
-            .headers(headers.clone())
-            .body(body.clone())
-            .send()
+            .send_no_redirect(
+                Method::POST,
+                url.clone(),
+                headers.clone(),
+                Some(body.clone()),
+                None,
+            )
             .await?;
         if let Some(alt_headers) = Self::retry_auth_headers_if_needed(response.status(), &headers) {
             response = self
-                .client
-                .post(url)
-                .headers(alt_headers)
-                .body(body)
-                .send()
+                .send_no_redirect(Method::POST, url, alt_headers, Some(body), None)
                 .await?;
         }
 
         match response.status() {
             StatusCode::OK | StatusCode::CREATED => {
-                let descriptor: BlobDescriptor = read_descriptor_bounded(response).await?;
+                let descriptor: BlobDescriptor = response.read_descriptor_bounded().await?;
                 if descriptor.sha256 != sha256 {
                     return Err(Error::new(
                         ErrorKind::Invalid,
@@ -692,10 +1067,10 @@ impl BlossomClient {
                 if !requests.is_empty() && requests.iter().all(|r| r.is_valid()) {
                     Ok(BlossomTransferOutcome::PaymentRequired(requests))
                 } else {
-                    Err(Error::response("Failed to mirror blob", response))
+                    Err(response.into_error("Failed to mirror blob"))
                 }
             }
-            _ => Err(Error::response("Failed to mirror blob", response)),
+            _ => Err(response.into_error("Failed to mirror blob")),
         }
     }
 
@@ -764,26 +1139,24 @@ impl BlossomClient {
         )
         .await?;
 
-        let mut response: Response = self
-            .client
-            .put(url.clone())
-            .headers(headers.clone())
-            .body(data.clone())
-            .send()
+        let mut response = self
+            .send_no_redirect(
+                Method::PUT,
+                url.clone(),
+                headers.clone(),
+                Some(data.clone()),
+                None,
+            )
             .await?;
         if let Some(alt_headers) = Self::retry_auth_headers_if_needed(response.status(), &headers) {
             response = self
-                .client
-                .put(url)
-                .headers(alt_headers)
-                .body(data)
-                .send()
+                .send_no_redirect(Method::PUT, url, alt_headers, Some(data), None)
                 .await?;
         }
 
         match response.status() {
             StatusCode::OK | StatusCode::CREATED => {
-                let descriptor: BlobDescriptor = read_descriptor_bounded(response).await?;
+                let descriptor: BlobDescriptor = response.read_descriptor_bounded().await?;
                 if descriptor.sha256 != hash {
                     return Err(Error::new(
                         ErrorKind::Invalid,
@@ -802,10 +1175,10 @@ impl BlossomClient {
                 if !requests.is_empty() && requests.iter().all(|r| r.is_valid()) {
                     Ok(BlossomUploadOutcome::PaymentRequired(requests))
                 } else {
-                    Err(Error::response("Failed to upload blob", response))
+                    Err(response.into_error("Failed to upload blob"))
                 }
             }
-            _ => Err(Error::response("Failed to upload blob", response)),
+            _ => Err(response.into_error("Failed to upload blob")),
         }
     }
 
@@ -847,26 +1220,24 @@ impl BlossomClient {
         )
         .await?;
 
-        let mut response: Response = self
-            .client
-            .put(url.clone())
-            .headers(headers.clone())
-            .body(data.clone())
-            .send()
+        let mut response = self
+            .send_no_redirect(
+                Method::PUT,
+                url.clone(),
+                headers.clone(),
+                Some(data.clone()),
+                None,
+            )
             .await?;
         if let Some(alt_headers) = Self::retry_auth_headers_if_needed(response.status(), &headers) {
             response = self
-                .client
-                .put(url)
-                .headers(alt_headers)
-                .body(data)
-                .send()
+                .send_no_redirect(Method::PUT, url, alt_headers, Some(data), None)
                 .await?;
         }
 
         match response.status() {
             StatusCode::OK | StatusCode::CREATED => {
-                let descriptor: BlobDescriptor = read_descriptor_bounded(response).await?;
+                let descriptor: BlobDescriptor = response.read_descriptor_bounded().await?;
                 // nostr.blue: BUD-02 — the server MUST NOT modify the blob on
                 // PUT /upload. A descriptor whose hash differs from the
                 // locally computed one describes different bytes (buggy or
@@ -887,7 +1258,7 @@ impl BlossomClient {
                 Self::validate_descriptor_url(&descriptor.url, &self.base_url)?;
                 Ok(descriptor)
             }
-            _ => Err(Error::response("Failed to upload blob", response)),
+            _ => Err(response.into_error("Failed to upload blob")),
         }
     }
 
@@ -955,22 +1326,21 @@ impl BlossomClient {
         )
         .await?;
 
-        let mut response: Response = self
-            .client
-            .get(url.clone())
-            .headers(headers.clone())
-            .send()
+        let mut response = self
+            .send_no_redirect(Method::GET, url.clone(), headers.clone(), None, None)
             .await?;
         if let Some(alt_headers) = Self::retry_auth_headers_if_needed(response.status(), &headers) {
-            response = self.client.get(url).headers(alt_headers).send().await?;
+            response = self
+                .send_no_redirect(Method::GET, url, alt_headers, None, None)
+                .await?;
         }
 
         match response.status() {
             StatusCode::OK => {
-                let descriptors: Vec<BlobDescriptor> = response.json().await?;
+                let descriptors: Vec<BlobDescriptor> = response.json(BLOB_FETCH_HARD_CAP).await?;
                 Ok(descriptors)
             }
-            _ => Err(Error::response("Failed to list blobs", response)),
+            _ => Err(response.into_error("Failed to list blobs")),
         }
     }
 
@@ -1041,25 +1411,26 @@ impl BlossomClient {
         )
         .await?;
         let mut response = self
-            .client
-            .get(url.clone())
-            .headers(headers.clone())
-            .send()
+            .send_no_redirect(Method::GET, url.clone(), headers.clone(), None, None)
             .await?;
         if let Some(alt_headers) = Self::retry_auth_headers_if_needed(response.status(), &headers) {
-            response = self.client.get(url).headers(alt_headers).send().await?;
+            response = self
+                .send_no_redirect(Method::GET, url, alt_headers, None, None)
+                .await?;
         }
         match response.status() {
-            StatusCode::OK => Ok(BlossomTransferOutcome::Ok(response.json().await?)),
+            StatusCode::OK => Ok(BlossomTransferOutcome::Ok(
+                response.json(BLOB_FETCH_HARD_CAP).await?,
+            )),
             StatusCode::PAYMENT_REQUIRED => {
                 let (requests, _reason) = parse_payment_request_headers(response.headers());
                 if !requests.is_empty() && requests.iter().all(|r| r.is_valid()) {
                     Ok(BlossomTransferOutcome::PaymentRequired(requests))
                 } else {
-                    Err(Error::response("Failed to list blobs", response))
+                    Err(response.into_error("Failed to list blobs"))
                 }
             }
-            _ => Err(Error::response("Failed to list blobs", response)),
+            _ => Err(response.into_error("Failed to list blobs")),
         }
     }
 
@@ -1140,21 +1511,25 @@ impl BlossomClient {
         )
         .await?;
 
-        let mut response: Response = self
-            .client
-            .get(url.clone())
-            .timeout(BLOB_FETCH_TIMEOUT)
-            .headers(headers.clone())
-            .send()
+        let mut response = self
+            .send_no_redirect(
+                Method::GET,
+                url.clone(),
+                headers.clone(),
+                None,
+                Some(BLOB_FETCH_TIMEOUT),
+            )
             .await?;
         if let Some(alt_headers) = Self::retry_auth_headers_if_needed(response.status(), &headers) {
             headers = alt_headers;
             response = self
-                .client
-                .get(url)
-                .timeout(BLOB_FETCH_TIMEOUT)
-                .headers(headers.clone())
-                .send()
+                .send_no_redirect(
+                    Method::GET,
+                    url,
+                    headers.clone(),
+                    None,
+                    Some(BLOB_FETCH_TIMEOUT),
+                )
                 .await?;
         }
 
@@ -1225,11 +1600,13 @@ impl BlossomClient {
                     trusted_origin = None;
                 }
                 response = self
-                    .client
-                    .get(next_url)
-                    .timeout(BLOB_FETCH_TIMEOUT)
-                    .headers(current_headers.clone())
-                    .send()
+                    .send_no_redirect(
+                        Method::GET,
+                        next_url,
+                        current_headers.clone(),
+                        None,
+                        Some(BLOB_FETCH_TIMEOUT),
+                    )
                     .await?;
             }
         }
@@ -1243,13 +1620,13 @@ impl BlossomClient {
 
         match response.status() {
             StatusCode::OK | StatusCode::PARTIAL_CONTENT => {
-                if response_content_length(&response).is_some_and(|len| len > BLOB_FETCH_HARD_CAP) {
+                if response.content_length().is_some_and(|len| len > BLOB_FETCH_HARD_CAP) {
                     return Err(Error::new(
                         ErrorKind::Invalid,
                         format!("Blob exceeds the {}-byte download cap", BLOB_FETCH_HARD_CAP),
                     ));
                 }
-                let data = Self::read_body_capped(response, BLOB_FETCH_HARD_CAP).await?;
+                let data = response.read_body_capped(BLOB_FETCH_HARD_CAP).await?;
                 if verify_hash && Sha256Hash::hash(&data) != sha256 {
                     return Err(Error::with_static_message(
                         ErrorKind::Invalid,
@@ -1263,10 +1640,10 @@ impl BlossomClient {
                 if !requests.is_empty() && requests.iter().all(|r| r.is_valid()) {
                     Ok(BlossomTransferOutcome::PaymentRequired(requests))
                 } else {
-                    Err(Error::response("Failed to get blob", response))
+                    Err(response.into_error("Failed to get blob"))
                 }
             }
-            _ => Err(Error::response("Failed to get blob", response)),
+            _ => Err(response.into_error("Failed to get blob")),
         }
     }
 
@@ -1339,20 +1716,24 @@ impl BlossomClient {
         )
         .await?;
 
-        let mut response: Response = self
-            .client
-            .head(url.clone())
-            .timeout(BLOB_PROBE_TIMEOUT)
-            .headers(headers.clone())
-            .send()
+        let mut response = self
+            .send_no_redirect(
+                Method::HEAD,
+                url.clone(),
+                headers.clone(),
+                None,
+                Some(BLOB_PROBE_TIMEOUT),
+            )
             .await?;
         if let Some(alt_headers) = Self::retry_auth_headers_if_needed(response.status(), &headers) {
             response = self
-                .client
-                .head(url)
-                .timeout(BLOB_PROBE_TIMEOUT)
-                .headers(alt_headers)
-                .send()
+                .send_no_redirect(
+                    Method::HEAD,
+                    url,
+                    alt_headers,
+                    None,
+                    Some(BLOB_PROBE_TIMEOUT),
+                )
                 .await?;
         }
 
@@ -1364,7 +1745,7 @@ impl BlossomClient {
 
         match response.status() {
             StatusCode::OK => {
-                let content_length = response_content_length(&response);
+                let content_length = headers_content_length(response.headers());
                 let content_type = response
                     .headers()
                     .get(CONTENT_TYPE)
@@ -1407,7 +1788,7 @@ impl BlossomClient {
                     ..Default::default()
                 })
             }
-            _ => Err(Error::response("Unexpected HTTP status code", response)),
+            _ => Err(response.into_error("Unexpected HTTP status code")),
         }
     }
 
@@ -1521,18 +1902,12 @@ impl BlossomClient {
         headers.insert(AUTHORIZATION, auth_header);
         Self::add_payment_header(&mut headers, payment)?;
 
-        let mut response: Response = self
-            .client
-            .delete(url.clone())
-            .headers(headers.clone())
-            .send()
+        let mut response = self
+            .send_no_redirect(Method::DELETE, url.clone(), headers.clone(), None, None)
             .await?;
         if let Some(alt_headers) = Self::retry_auth_headers_if_needed(response.status(), &headers) {
             response = self
-                .client
-                .delete(url)
-                .headers(alt_headers)
-                .send()
+                .send_no_redirect(Method::DELETE, url, alt_headers, None, None)
                 .await?;
         }
 
@@ -1543,10 +1918,10 @@ impl BlossomClient {
             if !requests.is_empty() && requests.iter().all(|r| r.is_valid()) {
                 Ok(BlossomTransferOutcome::PaymentRequired(requests))
             } else {
-                Err(Error::response("Failed to delete blob", response))
+                Err(response.into_error("Failed to delete blob"))
             }
         } else {
-            Err(Error::response("Failed to delete blob", response))
+            Err(response.into_error("Failed to delete blob"))
         }
     }
 
@@ -1615,25 +1990,27 @@ impl BlossomClient {
         )
         .await?;
 
+        let body = Bytes::from(
+            serde_json::to_vec(&MirrorRequest { url: &blob.url })
+                .map_err(|e| Error::new(ErrorKind::Invalid, e.to_string()))?,
+        );
         let mut response = self
-            .client
-            .put(url.clone())
-            .headers(headers.clone())
-            .json(&MirrorRequest { url: &blob.url })
-            .send()
+            .send_no_redirect(
+                Method::PUT,
+                url.clone(),
+                headers.clone(),
+                Some(body.clone()),
+                None,
+            )
             .await?;
         if let Some(alt_headers) = Self::retry_auth_headers_if_needed(response.status(), &headers) {
             response = self
-                .client
-                .put(url)
-                .headers(alt_headers)
-                .json(&MirrorRequest { url: &blob.url })
-                .send()
+                .send_no_redirect(Method::PUT, url, alt_headers, Some(body), None)
                 .await?;
         }
         match response.status() {
             StatusCode::OK | StatusCode::CREATED => {
-                let descriptor: BlobDescriptor = read_descriptor_bounded(response).await?;
+                let descriptor: BlobDescriptor = response.read_descriptor_bounded().await?;
                 if descriptor.sha256 != blob.sha256 {
                     return Err(Error::new(
                         ErrorKind::Invalid,
@@ -1651,10 +2028,10 @@ impl BlossomClient {
                 if !requests.is_empty() && requests.iter().all(|r| r.is_valid()) {
                     Ok(BlossomTransferOutcome::PaymentRequired(requests))
                 } else {
-                    Err(Error::response("Failed to mirror blob", response))
+                    Err(response.into_error("Failed to mirror blob"))
                 }
             }
-            _ => Err(Error::response("Failed to mirror blob", response)),
+            _ => Err(response.into_error("Failed to mirror blob")),
         }
     }
 
@@ -1776,24 +2153,22 @@ impl BlossomClient {
         .await?;
 
         let mut response = self
-            .client
-            .put(url.clone())
-            .headers(headers.clone())
-            .body(data.clone())
-            .send()
+            .send_no_redirect(
+                Method::PUT,
+                url.clone(),
+                headers.clone(),
+                Some(data.clone()),
+                None,
+            )
             .await?;
         if let Some(alt_headers) = Self::retry_auth_headers_if_needed(response.status(), &headers) {
             response = self
-                .client
-                .put(url)
-                .headers(alt_headers)
-                .body(data)
-                .send()
+                .send_no_redirect(Method::PUT, url, alt_headers, Some(data), None)
                 .await?;
         }
         match response.status() {
             StatusCode::OK | StatusCode::CREATED => {
-                let descriptor: BlobDescriptor = read_descriptor_bounded(response).await?;
+                let descriptor: BlobDescriptor = response.read_descriptor_bounded().await?;
                 Self::validate_descriptor_url(&descriptor.url, &self.base_url)?;
                 Ok(BlossomTransferOutcome::Ok(descriptor))
             }
@@ -1802,10 +2177,10 @@ impl BlossomClient {
                 if !requests.is_empty() && requests.iter().all(|r| r.is_valid()) {
                     Ok(BlossomTransferOutcome::PaymentRequired(requests))
                 } else {
-                    Err(Error::response("Failed to optimize media", response))
+                    Err(response.into_error("Failed to optimize media"))
                 }
             }
-            _ => Err(Error::response("Failed to optimize media", response)),
+            _ => Err(response.into_error("Failed to optimize media")),
         }
     }
 
@@ -1860,10 +2235,13 @@ impl BlossomClient {
                 continue;
             }
             let Ok(response) = self
-                .client
-                .get(candidate)
-                .timeout(BLOB_FETCH_TIMEOUT)
-                .send()
+                .send_no_redirect(
+                    Method::GET,
+                    candidate,
+                    HeaderMap::new(),
+                    None,
+                    Some(BLOB_FETCH_TIMEOUT),
+                )
                 .await
             else {
                 continue;
@@ -1873,12 +2251,12 @@ impl BlossomClient {
             {
                 continue;
             }
-            if let Some(len) = response_content_length(&response) {
+            if let Some(len) = response.content_length() {
                 if len > cap {
                     continue;
                 }
             }
-            let Ok(data) = Self::read_body_capped(response, cap).await else {
+            let Ok(data) = response.read_body_capped(cap).await else {
                 continue;
             };
             if uri.size.is_none_or(|size| size == data.len() as u64)
@@ -1997,17 +2375,11 @@ impl BlossomClient {
         .await?;
 
         let mut response = self
-            .client
-            .head(url.clone())
-            .headers(headers.clone())
-            .send()
+            .send_no_redirect(Method::HEAD, url.clone(), headers.clone(), None, None)
             .await?;
         if let Some(alt_headers) = Self::retry_auth_headers_if_needed(response.status(), &headers) {
             response = self
-                .client
-                .head(url)
-                .headers(alt_headers)
-                .send()
+                .send_no_redirect(Method::HEAD, url, alt_headers, None, None)
                 .await?;
         }
         match response.status() {
@@ -2027,7 +2399,7 @@ impl BlossomClient {
                 Ok(BlossomPreflight::PaymentRequired(requests))
             }
             StatusCode::NOT_FOUND => Ok(BlossomPreflight::Unsupported),
-            _ => Err(Error::response("Upload preflight failed", response)),
+            _ => Err(response.into_error("Upload preflight failed")),
         }
     }
 
@@ -2123,33 +2495,14 @@ impl BlossomClient {
     // aborting mid-stream the moment the cap would be exceeded instead of
     // waiting for EOF. The per-chunk decision lives in `chunk_exceeds_cap`
     // so the abort semantics are unit-testable without a network.
-    // (`mut` is only needed by the native `chunk()` loop — the wasm
-    // `bytes_stream()` consumes the response by value.)
-    #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
+    #[cfg(not(target_arch = "wasm32"))]
     async fn read_body_capped(mut response: Response, cap: u64) -> Result<Vec<u8>, Error> {
         let mut data = Vec::new();
-        // Native: incremental `chunk()` reads (no extra features needed).
-        #[cfg(not(target_arch = "wasm32"))]
         while let Some(chunk) = response.chunk().await? {
             if chunk_exceeds_cap(data.len(), chunk.len(), cap) {
                 return Err(Self::cap_exceeded_error(cap));
             }
             data.extend_from_slice(&chunk);
-        }
-        // wasm: `bytes_stream()` (the wasm backend has no `chunk()`), driven
-        // with `StreamExt` — also incremental, so the abort still fires
-        // before the body is fully resident.
-        #[cfg(target_arch = "wasm32")]
-        {
-            use futures_util::StreamExt;
-            let mut stream = response.bytes_stream();
-            while let Some(chunk) = stream.next().await {
-                let chunk = chunk?;
-                if chunk_exceeds_cap(data.len(), chunk.len(), cap) {
-                    return Err(Self::cap_exceeded_error(cap));
-                }
-                data.extend_from_slice(&chunk);
-            }
         }
         Ok(data)
     }

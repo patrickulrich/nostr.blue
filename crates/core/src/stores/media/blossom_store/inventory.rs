@@ -627,6 +627,8 @@ async fn list_server_blobs_paginated(
     let mut blobs: Vec<nostr_blossom::bud02::BlobDescriptor> = Vec::new();
     let mut cursor: Option<bitcoin_hashes::sha256::Hash> = None;
     let mut payment: Option<BlossomPaymentProof> = None;
+    let origin = blossom_payment::canonical_origin(server);
+    let pubkey_hex = pubkey.to_hex();
 
     let auth_options = pre_signed_auth.map(|header| BlossomAuthorizationOptions {
         pre_signed_auth: Some(header),
@@ -634,7 +636,8 @@ async fn list_server_blobs_paginated(
     });
 
     loop {
-        let outcome = client
+        let cursor_key = cursor.map(|c| c.to_string());
+        let outcome = match client
             .list_blobs_page_or_402(
                 pubkey,
                 BlossomListOptions {
@@ -647,30 +650,54 @@ async fn list_server_blobs_paginated(
                 payment.as_ref(),
             )
             .await
-            .map_err(|e| format!("Failed to list blobs: {e}"))?;
+        {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                // Never strand an unspent bearer Cashu proof if the paid page
+                // request errors out before settlement.
+                if let Some(unspent) = payment.take() {
+                    blossom_payment::reclaim_unspent_cashu_proof(&unspent).await;
+                }
+                return Err(format!("Failed to list blobs: {e}"));
+            }
+        };
 
         let page = match outcome {
-            BlossomTransferOutcome::Ok(page) => page,
+            BlossomTransferOutcome::Ok(page) => {
+                // Consume the page's proof (never replay it on subsequent pages)
+                // and clear the session pay-loop guard for this page key.
+                if payment.take().is_some() {
+                    blossom_payment::clear_answered_prompt(
+                        &origin,
+                        &pubkey_hex,
+                        PaymentOperation::List,
+                        cursor_key.as_deref(),
+                    );
+                }
+                page
+            }
             BlossomTransferOutcome::PaymentRequired(requests) => {
                 if let Some(prev) = payment.take() {
                     blossom_payment::reclaim_unspent_cashu_proof(&prev).await;
                 }
-                let origin = format!(
-                    "{}://{}",
-                    server.scheme(),
-                    server.host_str().unwrap_or_default()
-                );
                 let prompt = blossom_payment::PaymentPrompt {
                     server: origin.clone(),
-                    sha256: pubkey.to_hex(),
+                    sha256: pubkey_hex.clone(),
                     requests,
                     reason: Some("Server requires payment to list blobs".to_string()),
                     operation: PaymentOperation::List,
+                    cursor: cursor_key.clone(),
                 };
                 if !blossom_payment::prompt_for_payment(prompt) {
                     return Err("Payment required to list blobs (refused)".to_string());
                 }
-                let Some(proof) = blossom_payment::wait_for_proof(&origin, &pubkey.to_hex()).await
+                let Some(proof) = blossom_payment::wait_for_proof(
+                    &origin,
+                    &pubkey_hex,
+                    PaymentOperation::List,
+                    cursor_key.as_deref(),
+                )
+                .await
                 else {
                     return Err("Payment required — listing cancelled".to_string());
                 };

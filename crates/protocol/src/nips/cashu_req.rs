@@ -1004,16 +1004,31 @@ fn encode_nut26_transport(t: &CashuTransport) -> Result<Vec<u8>, String> {
     match t._type {
         CashuTransportType::Nostr => {
             write_tlv(&mut out, 0x01, &[0x00])?;
-            let profile = Nip19Profile::from_bech32(&t.target)
-                .map_err(|e| format!("Invalid nprofile target: {e}"))?;
-            write_tlv(&mut out, 0x02, profile.public_key.as_bytes())?;
-            let mut all_relays: Vec<String> =
-                profile.relays.into_iter().map(|r| r.to_string()).collect();
+            let (public_key, mut all_relays) = if let Ok(profile) =
+                Nip19Profile::from_bech32(t.target.trim())
+            {
+                (
+                    profile.public_key,
+                    profile
+                        .relays
+                        .into_iter()
+                        .map(|r| r.to_string())
+                        .collect::<Vec<_>>(),
+                )
+            } else if let Ok(pk) = NostrPublicKey::parse(t.target.trim()) {
+                (pk, Vec::new())
+            } else {
+                return Err(format!(
+                    "Invalid Nostr transport target (expected nprofile1, npub1, or hex pubkey): {}",
+                    t.target
+                ));
+            };
+            write_tlv(&mut out, 0x02, public_key.as_bytes())?;
             for tag in &t.tags {
                 if tag.is_empty() {
                     continue;
                 }
-                if tag[0] == "relay" && tag.len() >= 2 {
+                if (tag[0] == "relay" || tag[0] == "r") && tag.len() >= 2 {
                     all_relays.push(tag[1].clone());
                 } else {
                     write_tlv(&mut out, 0x03, &encode_tag_tuple(tag)?)?;
@@ -1194,5 +1209,42 @@ mod tests {
         let hrp = bech32::Hrp::parse(CREQ_B_HRP).unwrap();
         let encoded = bech32::encode::<bech32::Bech32m>(hrp, &bad_single_use).unwrap();
         assert!(CashuPaymentRequest::from_str(&encoded).is_err());
+    }
+
+    #[test]
+    fn nut26_encodes_npub_nostr_transport_with_relay_tags() {
+        let keys = nostr::key::Keys::generate();
+        let npub = keys.public_key().to_bech32().expect("npub");
+        let req = CashuPaymentRequest {
+            payment_id: Some("req-npub".into()),
+            amount: Some(42),
+            unit: Some("sat".into()),
+            single_use: Some(true),
+            mints: vec!["https://mint.example.com".into()],
+            mint_preferred: Some(true),
+            supported_methods: vec![CashuSupportedMethod {
+                method: "bolt11".into(),
+                fee: Some(5),
+            }],
+            description: Some("npub target".into()),
+            transports: vec![CashuTransport {
+                _type: CashuTransportType::Nostr,
+                target: npub,
+                tags: vec![
+                    vec!["n".into(), "17".into()],
+                    vec!["r".into(), "wss://relay.example.com".into()],
+                ],
+            }],
+            nut10: None,
+        };
+        let creqb = req.to_creqb_string().expect("encode creqb with npub");
+        let decoded = CashuPaymentRequest::from_str(&creqb).expect("decode creqb");
+        assert_eq!(decoded.mint_preferred, Some(true));
+        assert_eq!(decoded.supported_methods, req.supported_methods);
+        assert_eq!(decoded.transports.len(), 1);
+        let profile = Nip19Profile::from_bech32(&decoded.transports[0].target)
+            .expect("decoded nprofile");
+        assert_eq!(profile.public_key, keys.public_key());
+        assert_eq!(profile.relays.len(), 1);
     }
 }

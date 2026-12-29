@@ -756,12 +756,9 @@ async fn reconcile_after_consolidation(
     } else {
         super::proofs::rebuild_proof_event_map();
     }
-    let deleted: Vec<nostr::event::EventId> = safe_deletions
-        .iter()
-        .filter_map(|id| nostr::event::EventId::from_hex(id).ok())
-        .collect();
-    if !deleted.is_empty()
-        && let Err(e) = super::events::publish_deletion_request(&deleted, "").await
+    if !safe_deletions.is_empty()
+        && let Err(e) =
+            super::events::publish_token_deletion(&safe_deletions, "Consolidated token").await
     {
         log::error!("Failed to queue deletion event after consolidation: {}", e);
     }

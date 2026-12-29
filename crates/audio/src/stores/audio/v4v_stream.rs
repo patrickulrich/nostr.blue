@@ -11,7 +11,7 @@
 use crate::services::payments::rails::lightning_dispatch;
 use crate::stores::music_player::MusicTrack;
 use crate::stores::nwc_store;
-use crate::utils::audio::v4v_payment::{self, BoostContext, RecipientPaymentOutcome};
+use crate::utils::audio::v4v_payment::{self, RecipientPaymentOutcome};
 use dioxus::prelude::*;
 
 pub const STREAM_RATE_PRESETS: [u64; 6] = [1, 5, 10, 21, 50, 100];
@@ -224,17 +224,7 @@ pub async fn tick_audible_stream(
     }
 
     let splits = v4v_payment::calculate_splits(value_block, flush_sats);
-    let ctx = BoostContext {
-        podcast_name: Some(track.artist.clone()),
-        episode_name: Some(track.title.clone()),
-        feed_guid: None,
-        episode_guid: None,
-        feed_url: None,
-        sender_name: None,
-        message: None,
-        action: Some("stream".to_string()),
-        timestamp_secs: Some(current_time_secs),
-    };
+    let ctx = v4v_payment::build_boost_context(track, "stream", None, Some(current_time_secs));
     let mut paid_sats = 0u64;
     let mut attempted = 0usize;
     let mut uncertain_any = false;

@@ -320,28 +320,50 @@ pub fn Explore(dvm: Option<String>) -> Element {
             } else {
                 // Live kind 7000 PaymentRequired prompt (renders inline if DVM requires payment)
                 if let DvmJobStatus::PaymentRequired { amount_msats, bolt11, message } = &feed_status {
-                    div { class: "m-4 p-4 rounded-2xl bg-amber-500/10 border border-amber-500/30 space-y-3",
-                        div { class: "flex items-center gap-2 text-amber-600 dark:text-amber-400",
-                            ZapIcon { class: "w-4 h-4 shrink-0".to_string() }
-                            span { class: "text-sm font-semibold",
-                                if let Some(sats) = amount_msats.map(|m| m / 1000).filter(|&s| s > 0) {
-                                    "DVM Payment Required ({sats} sats)"
-                                } else {
-                                    "DVM Payment Required"
+                    {
+                        let expected_sats = amount_msats
+                            .filter(|&m| m > 0)
+                            .map(|m| m.div_ceil(1000));
+                        let amount_label = amount_msats
+                            .filter(|&m| m > 0)
+                            .map(dvm_store::format_msats_as_sats);
+                        let pay_err = DVM_FEED_ERROR.read().clone();
+                        rsx! {
+                            div { class: "m-4 p-4 rounded-2xl bg-amber-500/10 border border-amber-500/30 space-y-3",
+                                div { class: "flex items-center gap-2 text-amber-600 dark:text-amber-400",
+                                    ZapIcon { class: "w-4 h-4 shrink-0".to_string() }
+                                    span { class: "text-sm font-semibold",
+                                        if let Some(ref lbl) = amount_label {
+                                            "DVM Payment Required ({lbl})"
+                                        } else {
+                                            "DVM Payment Required"
+                                        }
+                                    }
                                 }
-                            }
-                        }
-                        if let Some(msg) = message {
-                            p { class: "text-xs text-muted-foreground", "{msg}" }
-                        }
-                        if let Some(invoice) = bolt11.clone() {
-                            LightningInvoicePanel {
-                                invoice,
-                                expected_sats: amount_msats.map(|m| m / 1000).filter(|&s| s > 0),
-                                on_failed: move |err: String| {
-                                    *DVM_FEED_ERROR.write() = Some(err.clone());
-                                    *DVM_FEED_STATUS.write() = DvmJobStatus::Error(err);
-                                },
+                                if let Some(msg) = message {
+                                    p { class: "text-xs text-muted-foreground", "{msg}" }
+                                }
+                                if let Some(err) = pay_err {
+                                    div { class: "p-3 rounded-xl bg-destructive/10 border border-destructive/30 flex items-start gap-2 text-xs text-destructive",
+                                        AlertTriangleIcon { class: "w-4 h-4 shrink-0 mt-0.5".to_string() }
+                                        span { "Wallet payment failed: {err}. You can retry, pick another wallet, or scan the QR invoice below." }
+                                    }
+                                }
+                                if let Some(invoice) = bolt11.clone() {
+                                    LightningInvoicePanel {
+                                        invoice,
+                                        expected_sats,
+                                        on_paid: move |_| {
+                                            *DVM_FEED_ERROR.write() = None;
+                                        },
+                                        on_failed: move |err: String| {
+                                            // Keep `DVM_FEED_STATUS` in `PaymentRequired` so
+                                            // `LightningInvoicePanel` stays mounted for retry
+                                            // or external QR payment.
+                                            *DVM_FEED_ERROR.write() = Some(err);
+                                        },
+                                    }
+                                }
                             }
                         }
                     }

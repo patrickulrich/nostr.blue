@@ -44,6 +44,8 @@ mod imp {
     }
 
     impl SparkEngineClient {
+        pub fn terminate_worker_sync(_reason: &str) {}
+
         pub async fn derive_identity_pubkey_hex(
             mnemonic: &str,
             network: SparkNetwork,
@@ -287,25 +289,62 @@ mod imp {
     };
 
     static NEXT_HANDLE_ID: AtomicU64 = AtomicU64::new(1);
+    static NEXT_WORKER_GEN: AtomicU64 = AtomicU64::new(1);
 
     struct WorkerState {
+        worker_gen: u64,
         worker: Worker,
         next_req_id: u64,
         pending: HashMap<u64, oneshot::Sender<Result<String, String>>>,
         listeners: HashMap<u64, SparkEventCallback>,
         _on_message: Closure<dyn FnMut(MessageEvent)>,
         _on_error: Closure<dyn FnMut(ErrorEvent)>,
+        _on_message_error: Closure<dyn FnMut(MessageEvent)>,
     }
 
     thread_local! {
         static SPARK_WORKER: RefCell<Option<WorkerState>> = const { RefCell::new(None) };
     }
 
-    fn ensure_worker() -> SparkResult<()> {
+    fn terminate_and_reset_worker(
+        reason: &str,
+        expected_gen: Option<u64>,
+        mark_wallet_fault: bool,
+    ) {
+        let (terminated, drained): (bool, Vec<oneshot::Sender<Result<String, String>>>) =
+            SPARK_WORKER.with(|c| {
+                let mut slot = c.borrow_mut();
+                let matches = match (expected_gen, slot.as_ref()) {
+                    (Some(exp), Some(st)) => st.worker_gen == exp,
+                    (None, Some(_)) => true,
+                    _ => false,
+                };
+                if !matches {
+                    return (false, Vec::new());
+                }
+                let txs = slot
+                    .as_mut()
+                    .map(|st| st.pending.drain().map(|(_, tx)| tx).collect())
+                    .unwrap_or_default();
+                if let Some(st) = slot.take() {
+                    st.worker.terminate();
+                }
+                (true, txs)
+            });
+        for tx in drained {
+            let _ = tx.send(Err(reason.to_string()));
+        }
+        if terminated && mark_wallet_fault {
+            crate::stores::spark::init::clear_engine_on_worker_fault(reason);
+        }
+    }
+
+    fn ensure_worker() -> SparkResult<u64> {
         SPARK_WORKER.with(|cell| {
-            if cell.borrow().is_some() {
-                return Ok(());
+            if let Some(st) = cell.borrow().as_ref() {
+                return Ok(st.worker_gen);
             }
+            let worker_gen = NEXT_WORKER_GEN.fetch_add(1, Ordering::SeqCst);
             let opts = WorkerOptions::new();
             opts.set_type(WorkerType::Module);
             let worker =
@@ -316,6 +355,14 @@ mod imp {
                 })?;
 
             let on_message = Closure::wrap(Box::new(move |ev: MessageEvent| {
+                let is_current = SPARK_WORKER.with(|c| {
+                    c.borrow()
+                        .as_ref()
+                        .is_some_and(|st| st.worker_gen == worker_gen)
+                });
+                if !is_current {
+                    return;
+                }
                 let data = ev.data();
                 let msg_type = Reflect::get(&data, &JsValue::from_str("type"))
                     .ok()
@@ -331,6 +378,7 @@ mod imp {
                         let cb = SPARK_WORKER.with(|c| {
                             c.borrow()
                                 .as_ref()
+                                .filter(|st| st.worker_gen == worker_gen)
                                 .and_then(|st| st.listeners.get(&env.handle_id).cloned())
                         });
                         if let Some(cb) = cb {
@@ -359,6 +407,7 @@ mod imp {
                         let tx = SPARK_WORKER.with(|c| {
                             c.borrow_mut()
                                 .as_mut()
+                                .filter(|st| st.worker_gen == worker_gen)
                                 .and_then(|st| st.pending.remove(&req_id))
                         });
                         if let Some(tx) = tx {
@@ -376,42 +425,75 @@ mod imp {
 
             let on_error = Closure::wrap(Box::new(move |ev: ErrorEvent| {
                 let msg = ev.message();
-                let drained: Vec<oneshot::Sender<Result<String, String>>> =
-                    SPARK_WORKER.with(|c| {
-                        let mut slot = c.borrow_mut();
-                        let txs = slot
-                            .as_mut()
-                            .map(|st| st.pending.drain().map(|(_, tx)| tx).collect())
-                            .unwrap_or_default();
-                        if let Some(st) = slot.take() {
-                            st.worker.terminate();
-                        }
-                        txs
-                    });
-                for tx in drained {
-                    let _ = tx.send(Err(format!("Spark worker crashed: {msg}")));
-                }
+                terminate_and_reset_worker(
+                    &format!("Spark worker crashed: {msg}"),
+                    Some(worker_gen),
+                    true,
+                );
             }) as Box<dyn FnMut(ErrorEvent)>);
+
+            let on_message_error = Closure::wrap(Box::new(move |_ev: MessageEvent| {
+                terminate_and_reset_worker(
+                    "Spark worker message deserialization error",
+                    Some(worker_gen),
+                    true,
+                );
+            }) as Box<dyn FnMut(MessageEvent)>);
 
             worker.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
             worker.set_onerror(Some(on_error.as_ref().unchecked_ref()));
+            worker.set_onmessageerror(Some(on_message_error.as_ref().unchecked_ref()));
 
             *cell.borrow_mut() = Some(WorkerState {
+                worker_gen,
                 worker,
                 next_req_id: 1,
                 pending: HashMap::new(),
                 listeners: HashMap::new(),
                 _on_message: on_message,
                 _on_error: on_error,
+                _on_message_error: on_message_error,
             });
-            Ok(())
+            Ok(worker_gen)
         })
     }
 
     const SPARK_WORKER_RPC_TIMEOUT_MS: u32 = 60_000;
 
-    async fn call_worker(req: SparkWorkerRequest) -> SparkResult<SparkWorkerResponse> {
-        ensure_worker()?;
+    fn rpc_timeout_ms_for(req: &SparkWorkerRequest) -> u32 {
+        match req {
+            SparkWorkerRequest::PayBolt11Verified {
+                timeout_secs: Some(secs),
+                ..
+            } => secs
+                .saturating_add(15)
+                .saturating_mul(1_000)
+                .max(SPARK_WORKER_RPC_TIMEOUT_MS),
+            _ => SPARK_WORKER_RPC_TIMEOUT_MS,
+        }
+    }
+
+    async fn call_worker(
+        expected_worker_gen: Option<u64>,
+        req: SparkWorkerRequest,
+    ) -> SparkResult<SparkWorkerResponse> {
+        let timeout_ms = rpc_timeout_ms_for(&req);
+        let active_gen = match expected_worker_gen {
+            Some(exp) => {
+                let alive = SPARK_WORKER.with(|c| {
+                    c.borrow()
+                        .as_ref()
+                        .is_some_and(|st| st.worker_gen == exp)
+                });
+                if !alive {
+                    return Err(SparkError::Sdk(
+                        "Spark worker was reset; please reconnect Spark wallet".into(),
+                    ));
+                }
+                exp
+            }
+            None => ensure_worker()?,
+        };
         let payload_json = serde_json::to_string(&req)
             .map_err(|e| SparkError::Sdk(format!("serialize Spark worker request: {e}")))?;
 
@@ -420,6 +502,7 @@ mod imp {
             let mut slot = cell.borrow_mut();
             let st = slot
                 .as_mut()
+                .filter(|st| st.worker_gen == active_gen)
                 .ok_or_else(|| SparkError::Sdk("Spark worker unavailable".into()))?;
             let id = st.next_req_id;
             st.next_req_id = st.next_req_id.wrapping_add(1).max(1);
@@ -443,20 +526,31 @@ mod imp {
             use futures::future::{select, Either};
             use std::pin::pin;
             let recv_fut = pin!(rx);
-            let timeout_fut = pin!(crate::platform::timer::sleep_ms(SPARK_WORKER_RPC_TIMEOUT_MS));
+            let timeout_fut = pin!(crate::platform::timer::sleep_ms(timeout_ms));
             match select(recv_fut, timeout_fut).await {
-                Either::Left((res, _)) => res
-                    .map_err(|_| SparkError::Sdk("Spark worker dropped response channel".into()))?
-                    .map_err(SparkError::Sdk)?,
+                Either::Left((res, _)) => match res {
+                    Ok(Ok(s)) => s,
+                    Ok(Err(e)) => return Err(SparkError::Sdk(e)),
+                    Err(_) => {
+                        let msg = "Spark worker dropped response channel".to_string();
+                        terminate_and_reset_worker(&msg, Some(active_gen), true);
+                        return Err(SparkError::Sdk(msg));
+                    }
+                },
                 Either::Right((_, _)) => {
                     SPARK_WORKER.with(|cell| {
-                        if let Some(st) = cell.borrow_mut().as_mut() {
+                        if let Some(st) = cell.borrow_mut().as_mut()
+                            && st.worker_gen == active_gen
+                        {
                             st.pending.remove(&req_id);
                         }
                     });
-                    return Err(SparkError::Sdk(
-                        "Spark worker RPC timed out after 60s".into(),
-                    ));
+                    let msg = format!(
+                        "Spark worker RPC timed out after {}s",
+                        timeout_ms / 1_000
+                    );
+                    terminate_and_reset_worker(&msg, Some(active_gen), true);
+                    return Err(SparkError::Sdk(msg));
                 }
             }
         };
@@ -468,17 +562,25 @@ mod imp {
     #[derive(Clone)]
     pub struct SparkEngineClient {
         handle_id: u64,
+        worker_gen: u64,
     }
 
     impl SparkEngineClient {
+        pub fn terminate_worker_sync(reason: &str) {
+            terminate_and_reset_worker(reason, None, false);
+        }
+
         pub async fn derive_identity_pubkey_hex(
             mnemonic: &str,
             network: SparkNetwork,
         ) -> SparkResult<String> {
-            match call_worker(SparkWorkerRequest::DeriveIdentityPubkey {
-                mnemonic: mnemonic.to_string(),
-                network,
-            })
+            match call_worker(
+                None,
+                SparkWorkerRequest::DeriveIdentityPubkey {
+                    mnemonic: mnemonic.to_string(),
+                    network,
+                },
+            )
             .await?
             {
                 SparkWorkerResponse::String(s) => Ok(s),
@@ -493,11 +595,13 @@ mod imp {
             listener: Option<SparkEventCallback>,
         ) -> SparkResult<(Self, Option<String>)> {
             let handle_id = NEXT_HANDLE_ID.fetch_add(1, Ordering::Relaxed);
+            let worker_gen = ensure_worker()?;
             let emit_events = listener.is_some();
             if let Some(cb) = listener {
-                ensure_worker()?;
                 SPARK_WORKER.with(|c| {
-                    if let Some(st) = c.borrow_mut().as_mut() {
+                    if let Some(st) = c.borrow_mut().as_mut()
+                        && st.worker_gen == worker_gen
+                    {
                         st.listeners.insert(handle_id, cb);
                     }
                 });
@@ -513,16 +617,21 @@ mod imp {
                 in_memory_storage,
             };
 
-            let res = call_worker(SparkWorkerRequest::Connect {
-                handle_id,
-                config,
-                emit_events,
-            })
+            let res = call_worker(
+                Some(worker_gen),
+                SparkWorkerRequest::Connect {
+                    handle_id,
+                    config,
+                    emit_events,
+                },
+            )
             .await;
 
             if let Err(err) = res {
                 SPARK_WORKER.with(|c| {
-                    if let Some(st) = c.borrow_mut().as_mut() {
+                    if let Some(st) = c.borrow_mut().as_mut()
+                        && st.worker_gen == worker_gen
+                    {
                         st.listeners.remove(&handle_id);
                     }
                 });
@@ -530,37 +639,57 @@ mod imp {
             }
 
             Ok((
-                Self { handle_id },
+                Self {
+                    handle_id,
+                    worker_gen,
+                },
                 emit_events.then(|| format!("worker_listener_{handle_id}")),
             ))
         }
 
         pub async fn disconnect(&self, _listener_id: Option<&str>) -> SparkResult<()> {
-            SPARK_WORKER.with(|c| {
-                if let Some(st) = c.borrow_mut().as_mut() {
+            let same_worker = SPARK_WORKER.with(|c| {
+                let mut slot = c.borrow_mut();
+                if let Some(st) = slot.as_mut()
+                    && st.worker_gen == self.worker_gen
+                {
                     st.listeners.remove(&self.handle_id);
+                    return true;
                 }
+                false
             });
-            let _ = call_worker(SparkWorkerRequest::Disconnect {
-                handle_id: self.handle_id,
-            })
+            if !same_worker {
+                return Ok(());
+            }
+            let _ = call_worker(
+                Some(self.worker_gen),
+                SparkWorkerRequest::Disconnect {
+                    handle_id: self.handle_id,
+                },
+            )
             .await;
             Ok(())
         }
 
         pub async fn sync_wallet(&self) -> SparkResult<()> {
-            call_worker(SparkWorkerRequest::SyncWallet {
-                handle_id: self.handle_id,
-            })
+            call_worker(
+                Some(self.worker_gen),
+                SparkWorkerRequest::SyncWallet {
+                    handle_id: self.handle_id,
+                },
+            )
             .await?;
             Ok(())
         }
 
         pub async fn snapshot(&self, ensure_synced: bool) -> SparkResult<SparkWalletSnapshot> {
-            match call_worker(SparkWorkerRequest::Snapshot {
-                handle_id: self.handle_id,
-                ensure_synced,
-            })
+            match call_worker(
+                Some(self.worker_gen),
+                SparkWorkerRequest::Snapshot {
+                    handle_id: self.handle_id,
+                    ensure_synced,
+                },
+            )
             .await?
             {
                 SparkWorkerResponse::Snapshot(snap) => Ok(*snap),
@@ -575,13 +704,16 @@ mod imp {
             idempotency_key: Option<String>,
             timeout_secs: Option<u32>,
         ) -> SparkPayOutcome {
-            match call_worker(SparkWorkerRequest::PayBolt11Verified {
-                handle_id: self.handle_id,
-                bolt11: bolt11.to_string(),
-                amount_sats_override,
-                idempotency_key,
-                timeout_secs,
-            })
+            match call_worker(
+                Some(self.worker_gen),
+                SparkWorkerRequest::PayBolt11Verified {
+                    handle_id: self.handle_id,
+                    bolt11: bolt11.to_string(),
+                    amount_sats_override,
+                    idempotency_key,
+                    timeout_secs,
+                },
+            )
             .await
             {
                 Ok(SparkWorkerResponse::PayOutcome(out)) => out,
@@ -597,10 +729,13 @@ mod imp {
         }
 
         pub async fn parse_input(&self, raw: &str) -> SparkResult<SparkParsedInput> {
-            match call_worker(SparkWorkerRequest::ParseInput {
-                handle_id: self.handle_id,
-                raw: raw.to_string(),
-            })
+            match call_worker(
+                Some(self.worker_gen),
+                SparkWorkerRequest::ParseInput {
+                    handle_id: self.handle_id,
+                    raw: raw.to_string(),
+                },
+            )
             .await?
             {
                 SparkWorkerResponse::ParsedInput(p) => Ok(p),
@@ -615,13 +750,16 @@ mod imp {
             comment: Option<String>,
             fees_included: bool,
         ) -> SparkResult<SparkSendPreview> {
-            match call_worker(SparkWorkerRequest::PreviewSend {
-                handle_id: self.handle_id,
-                input: input.to_string(),
-                amount_sats,
-                comment,
-                fees_included,
-            })
+            match call_worker(
+                Some(self.worker_gen),
+                SparkWorkerRequest::PreviewSend {
+                    handle_id: self.handle_id,
+                    input: input.to_string(),
+                    amount_sats,
+                    comment,
+                    fees_included,
+                },
+            )
             .await?
             {
                 SparkWorkerResponse::SendPreview(pv) => Ok(pv),
@@ -637,14 +775,17 @@ mod imp {
             speed: SparkOnchainSpeed,
             fees_included: bool,
         ) -> SparkResult<SparkPaymentRow> {
-            match call_worker(SparkWorkerRequest::ExecuteSend {
-                handle_id: self.handle_id,
-                input: input.to_string(),
-                amount_sats,
-                comment,
-                speed,
-                fees_included,
-            })
+            match call_worker(
+                Some(self.worker_gen),
+                SparkWorkerRequest::ExecuteSend {
+                    handle_id: self.handle_id,
+                    input: input.to_string(),
+                    amount_sats,
+                    comment,
+                    speed,
+                    fees_included,
+                },
+            )
             .await?
             {
                 SparkWorkerResponse::PaymentRow(row) => Ok(*row),
@@ -657,11 +798,14 @@ mod imp {
             lnurl_input: &str,
             amount_sats: u64,
         ) -> SparkResult<Option<SparkPaymentRow>> {
-            match call_worker(SparkWorkerRequest::ClaimLnurlWithdraw {
-                handle_id: self.handle_id,
-                lnurl_input: lnurl_input.to_string(),
-                amount_sats,
-            })
+            match call_worker(
+                Some(self.worker_gen),
+                SparkWorkerRequest::ClaimLnurlWithdraw {
+                    handle_id: self.handle_id,
+                    lnurl_input: lnurl_input.to_string(),
+                    amount_sats,
+                },
+            )
             .await?
             {
                 SparkWorkerResponse::OptPaymentRow(opt) => Ok(opt.map(|b| *b)),
@@ -675,12 +819,15 @@ mod imp {
             description: Option<String>,
             expiry_secs: Option<u32>,
         ) -> SparkResult<String> {
-            match call_worker(SparkWorkerRequest::CreateBolt11Invoice {
-                handle_id: self.handle_id,
-                amount_sats,
-                description,
-                expiry_secs,
-            })
+            match call_worker(
+                Some(self.worker_gen),
+                SparkWorkerRequest::CreateBolt11Invoice {
+                    handle_id: self.handle_id,
+                    amount_sats,
+                    description,
+                    expiry_secs,
+                },
+            )
             .await?
             {
                 SparkWorkerResponse::String(s) => Ok(s),
@@ -694,12 +841,15 @@ mod imp {
             description: Option<String>,
             expiry_time: Option<u64>,
         ) -> SparkResult<String> {
-            match call_worker(SparkWorkerRequest::CreateSparkInvoice {
-                handle_id: self.handle_id,
-                amount_sats,
-                description,
-                expiry_time,
-            })
+            match call_worker(
+                Some(self.worker_gen),
+                SparkWorkerRequest::CreateSparkInvoice {
+                    handle_id: self.handle_id,
+                    amount_sats,
+                    description,
+                    expiry_time,
+                },
+            )
             .await?
             {
                 SparkWorkerResponse::String(s) => Ok(s),
@@ -708,9 +858,12 @@ mod imp {
         }
 
         pub async fn get_spark_address(&self) -> SparkResult<String> {
-            match call_worker(SparkWorkerRequest::GetSparkAddress {
-                handle_id: self.handle_id,
-            })
+            match call_worker(
+                Some(self.worker_gen),
+                SparkWorkerRequest::GetSparkAddress {
+                    handle_id: self.handle_id,
+                },
+            )
             .await?
             {
                 SparkWorkerResponse::String(s) => Ok(s),
@@ -719,10 +872,13 @@ mod imp {
         }
 
         pub async fn check_lightning_address_available(&self, username: &str) -> SparkResult<bool> {
-            match call_worker(SparkWorkerRequest::CheckLightningAddressAvailable {
-                handle_id: self.handle_id,
-                username: username.to_string(),
-            })
+            match call_worker(
+                Some(self.worker_gen),
+                SparkWorkerRequest::CheckLightningAddressAvailable {
+                    handle_id: self.handle_id,
+                    username: username.to_string(),
+                },
+            )
             .await?
             {
                 SparkWorkerResponse::Bool(b) => Ok(b),
@@ -735,11 +891,14 @@ mod imp {
             username: &str,
             description: Option<String>,
         ) -> SparkResult<SparkLightningAddress> {
-            match call_worker(SparkWorkerRequest::RegisterLightningAddress {
-                handle_id: self.handle_id,
-                username: username.to_string(),
-                description,
-            })
+            match call_worker(
+                Some(self.worker_gen),
+                SparkWorkerRequest::RegisterLightningAddress {
+                    handle_id: self.handle_id,
+                    username: username.to_string(),
+                    description,
+                },
+            )
             .await?
             {
                 SparkWorkerResponse::LightningAddress(a) => Ok(a),
@@ -748,9 +907,12 @@ mod imp {
         }
 
         pub async fn delete_lightning_address(&self) -> SparkResult<()> {
-            call_worker(SparkWorkerRequest::DeleteLightningAddress {
-                handle_id: self.handle_id,
-            })
+            call_worker(
+                Some(self.worker_gen),
+                SparkWorkerRequest::DeleteLightningAddress {
+                    handle_id: self.handle_id,
+                },
+            )
             .await?;
             Ok(())
         }
@@ -759,10 +921,13 @@ mod imp {
             &self,
             transferee_pubkey: &str,
         ) -> SparkResult<SparkTransferAuth> {
-            match call_worker(SparkWorkerRequest::AuthorizeLightningAddressTransfer {
-                handle_id: self.handle_id,
-                transferee_pubkey: transferee_pubkey.to_string(),
-            })
+            match call_worker(
+                Some(self.worker_gen),
+                SparkWorkerRequest::AuthorizeLightningAddressTransfer {
+                    handle_id: self.handle_id,
+                    transferee_pubkey: transferee_pubkey.to_string(),
+                },
+            )
             .await?
             {
                 SparkWorkerResponse::TransferAuth(a) => Ok(a),
@@ -775,11 +940,14 @@ mod imp {
             authorization: SparkTransferAuth,
             description: Option<String>,
         ) -> SparkResult<SparkLightningAddress> {
-            match call_worker(SparkWorkerRequest::ClaimLightningAddressTransfer {
-                handle_id: self.handle_id,
-                authorization,
-                description,
-            })
+            match call_worker(
+                Some(self.worker_gen),
+                SparkWorkerRequest::ClaimLightningAddressTransfer {
+                    handle_id: self.handle_id,
+                    authorization,
+                    description,
+                },
+            )
             .await?
             {
                 SparkWorkerResponse::LightningAddress(a) => Ok(a),
@@ -788,10 +956,13 @@ mod imp {
         }
 
         pub async fn get_bitcoin_deposit_address(&self, new_address: bool) -> SparkResult<String> {
-            match call_worker(SparkWorkerRequest::GetBitcoinDepositAddress {
-                handle_id: self.handle_id,
-                new_address,
-            })
+            match call_worker(
+                Some(self.worker_gen),
+                SparkWorkerRequest::GetBitcoinDepositAddress {
+                    handle_id: self.handle_id,
+                    new_address,
+                },
+            )
             .await?
             {
                 SparkWorkerResponse::String(s) => Ok(s),
@@ -805,12 +976,15 @@ mod imp {
             vout: u32,
             leeway_sat_per_vbyte: u64,
         ) -> SparkResult<String> {
-            match call_worker(SparkWorkerRequest::ClaimDeposit {
-                handle_id: self.handle_id,
-                txid: txid.to_string(),
-                vout,
-                leeway_sat_per_vbyte,
-            })
+            match call_worker(
+                Some(self.worker_gen),
+                SparkWorkerRequest::ClaimDeposit {
+                    handle_id: self.handle_id,
+                    txid: txid.to_string(),
+                    vout,
+                    leeway_sat_per_vbyte,
+                },
+            )
             .await?
             {
                 SparkWorkerResponse::String(s) => Ok(s),
@@ -825,13 +999,16 @@ mod imp {
             destination_address: &str,
             fee_sat_per_vbyte: u64,
         ) -> SparkResult<String> {
-            match call_worker(SparkWorkerRequest::RefundDeposit {
-                handle_id: self.handle_id,
-                txid: txid.to_string(),
-                vout,
-                destination_address: destination_address.to_string(),
-                fee_sat_per_vbyte,
-            })
+            match call_worker(
+                Some(self.worker_gen),
+                SparkWorkerRequest::RefundDeposit {
+                    handle_id: self.handle_id,
+                    txid: txid.to_string(),
+                    vout,
+                    destination_address: destination_address.to_string(),
+                    fee_sat_per_vbyte,
+                },
+            )
             .await?
             {
                 SparkWorkerResponse::String(s) => Ok(s),
@@ -844,11 +1021,14 @@ mod imp {
             destination_address: &str,
             speed: SparkOnchainSpeed,
         ) -> SparkResult<SparkWithdrawQuote> {
-            match call_worker(SparkWorkerRequest::QuoteFullDrainWithdraw {
-                handle_id: self.handle_id,
-                destination_address: destination_address.to_string(),
-                speed,
-            })
+            match call_worker(
+                Some(self.worker_gen),
+                SparkWorkerRequest::QuoteFullDrainWithdraw {
+                    handle_id: self.handle_id,
+                    destination_address: destination_address.to_string(),
+                    speed,
+                },
+            )
             .await?
             {
                 SparkWorkerResponse::WithdrawQuote(q) => Ok(q),
@@ -860,10 +1040,13 @@ mod imp {
             &self,
             confirmed: &SparkWithdrawQuote,
         ) -> SparkResult<SparkWithdrawOutcome> {
-            match call_worker(SparkWorkerRequest::ExecuteQuotedWithdraw {
-                handle_id: self.handle_id,
-                confirmed: confirmed.clone(),
-            })
+            match call_worker(
+                Some(self.worker_gen),
+                SparkWorkerRequest::ExecuteQuotedWithdraw {
+                    handle_id: self.handle_id,
+                    confirmed: confirmed.clone(),
+                },
+            )
             .await?
             {
                 SparkWorkerResponse::WithdrawOutcome(o) => Ok(o),
@@ -872,9 +1055,12 @@ mod imp {
         }
 
         pub async fn optimize_leaves(&self) -> SparkResult<u32> {
-            match call_worker(SparkWorkerRequest::OptimizeLeaves {
-                handle_id: self.handle_id,
-            })
+            match call_worker(
+                Some(self.worker_gen),
+                SparkWorkerRequest::OptimizeLeaves {
+                    handle_id: self.handle_id,
+                },
+            )
             .await?
             {
                 SparkWorkerResponse::U32(r) => Ok(r),
@@ -883,18 +1069,24 @@ mod imp {
         }
 
         pub async fn set_private_mode(&self, enabled: bool) -> SparkResult<()> {
-            call_worker(SparkWorkerRequest::SetPrivateMode {
-                handle_id: self.handle_id,
-                enabled,
-            })
+            call_worker(
+                Some(self.worker_gen),
+                SparkWorkerRequest::SetPrivateMode {
+                    handle_id: self.handle_id,
+                    enabled,
+                },
+            )
             .await?;
             Ok(())
         }
 
         pub async fn export_unilateral_exit_state(&self) -> SparkResult<String> {
-            match call_worker(SparkWorkerRequest::ExportUnilateralExitState {
-                handle_id: self.handle_id,
-            })
+            match call_worker(
+                Some(self.worker_gen),
+                SparkWorkerRequest::ExportUnilateralExitState {
+                    handle_id: self.handle_id,
+                },
+            )
             .await?
             {
                 SparkWorkerResponse::String(s) => Ok(s),
@@ -924,6 +1116,8 @@ mod imp {
     pub struct SparkEngineClient;
 
     impl SparkEngineClient {
+        pub fn terminate_worker_sync(_reason: &str) {}
+
         pub async fn derive_identity_pubkey_hex(
             _mnemonic: &str,
             _network: SparkNetwork,

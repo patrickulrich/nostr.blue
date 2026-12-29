@@ -2618,6 +2618,9 @@ async fn fetch_verified_bucket_failover<T: ScrupleTransport>(
         let Ok(subtree) = serde_json::from_slice::<MerkleSubtreeResponse>(&sub_resp.body) else {
             continue;
         };
+        if subtree.tree_id != tree_id || subtree.bucket_index != bucket_index {
+            continue;
+        }
         let Ok(root_resp) = transport.privacy_get(&root_url).await else {
             continue;
         };
@@ -2627,7 +2630,10 @@ async fn fetch_verified_bucket_failover<T: ScrupleTransport>(
         let Ok(root) = serde_json::from_slice::<MerkleRootResponse>(&root_resp.body) else {
             continue;
         };
-        if verify_merkle_root_response(info, &root, None, None).is_err() {
+        let require_active = tree_id == info.trees.active_tree_id;
+        if verify_merkle_root_response(info, &root, Some(tree_id), require_active, None, None)
+            .is_err()
+        {
             continue;
         }
         if subtree.anchor_root != root.anchor_root {
@@ -2640,7 +2646,10 @@ async fn fetch_verified_bucket_failover<T: ScrupleTransport>(
             let Ok(subtree2) = serde_json::from_slice::<MerkleSubtreeResponse>(&sub_resp2.body) else {
                 continue;
             };
-            if subtree2.anchor_root != root.anchor_root {
+            if subtree2.tree_id != tree_id
+                || subtree2.bucket_index != bucket_index
+                || subtree2.anchor_root != root.anchor_root
+            {
                 continue;
             }
             return Some((root, subtree2));

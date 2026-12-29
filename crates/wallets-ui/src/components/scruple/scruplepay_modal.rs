@@ -39,6 +39,12 @@ enum CheckoutPayResult {
         receipt_ref: String,
         note: String,
     },
+    PendingOrPartial {
+        status: String,
+        paid_grains: u64,
+        remaining_grains: u64,
+        receipt_ref: Option<String>,
+    },
     ConflictAfterSwap {
         request_id: String,
         detail: String,
@@ -70,6 +76,8 @@ pub fn ScruplePayCheckoutModal(
     let mut pay_result = use_signal(|| Option::<CheckoutPayResult>::None);
     let mut now_secs = use_signal(crate::platform::timestamp::now_secs);
     let mut sse_handle = use_signal(|| Option::<Rc<ScruplePaySseHandle>>::None);
+    let mut recorded_l1_txid = use_signal(|| Option::<String>::None);
+    let mut settled_emitted = use_signal(|| false);
 
     let store = SCRUPLE_WALLET.resolve();
     let feds = store.federations().read().clone();
@@ -95,6 +103,8 @@ pub fn ScruplePayCheckoutModal(
                 }
                 confirm_step.set(false);
                 pay_result.set(None);
+                recorded_l1_txid.set(None);
+                settled_emitted.set(false);
                 return;
             }
             if orig.trim().is_empty() || inv.trim().is_empty() {
@@ -104,6 +114,8 @@ pub fn ScruplePayCheckoutModal(
             load_error.set(None);
             confirm_step.set(false);
             pay_result.set(None);
+            recorded_l1_txid.set(None);
+            settled_emitted.set(false);
             fetch_action.call((orig, inv));
         }));
     }
@@ -131,6 +143,9 @@ pub fn ScruplePayCheckoutModal(
                         CheckoutRail::Ecash
                     });
                     let exp = snap.effective_expiry_unix();
+                    if let Some(txid) = snap.detected_l1_txid() {
+                        recorded_l1_txid.set(Some(txid.to_string()));
+                    }
                     snapshot.set(Some(snap.clone()));
 
                     if *open.peek() && !snap.is_settled() && !snap.is_expired_or_invalid() {
@@ -138,21 +153,42 @@ pub fn ScruplePayCheckoutModal(
                             prev.stop();
                         }
                         let mut snap_sig = snapshot;
+                        let mut recorded_l1_txid_sig = recorded_l1_txid;
+                        let mut settled_emitted_sig = settled_emitted;
                         let on_settled_cb = on_settled;
                         let handle = scruplepay::start_checkout_sse_stream(
                             orig.clone(),
                             inv.clone(),
                             exp,
-                            move |updated| {
-                                let settled_now = updated.is_settled();
-                                let method = updated
-                                    .paid_method
-                                    .clone()
-                                    .unwrap_or_else(|| "scruple".to_string());
-                                let inv_id = updated.id.clone();
+                            move |mut updated| {
+                                // Preserve any already-recorded L1 txid so SSE frames without
+                                // `txid` never clobber a previously captured L1 transaction hash.
+                                let prev_txid =
+                                    recorded_l1_txid_sig.peek().clone().or_else(|| {
+                                        snap_sig.peek().as_ref().and_then(|prev| {
+                                            prev.detected_l1_txid().map(str::to_string)
+                                        })
+                                    });
+                                if let Some(new_txid) = updated.detected_l1_txid() {
+                                    recorded_l1_txid_sig.set(Some(new_txid.to_string()));
+                                } else if let Some(keep_txid) = prev_txid {
+                                    updated.txid = Some(keep_txid);
+                                }
+
+                                let settled_now =
+                                    updated.is_settled() && !updated.has_remaining_balance();
+                                let already_emitted = *settled_emitted_sig.peek();
+                                let callback_payload = if settled_now && !already_emitted {
+                                    settled_emitted_sig.set(true);
+                                    Some(scruplepay::checkout_settlement_callback_payload(&updated))
+                                } else {
+                                    None
+                                };
                                 snap_sig.set(Some(updated));
-                                if settled_now && let Some(cb) = on_settled_cb {
-                                    cb.call((method, inv_id));
+                                if let Some((medium, proof)) = callback_payload
+                                    && let Some(cb) = on_settled_cb
+                                {
+                                    cb.call((medium, proof));
                                 }
                             },
                         );
@@ -292,9 +328,13 @@ pub fn ScruplePayCheckoutModal(
                                         }
                                         span { class: "inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-muted text-foreground font-mono text-[11px] tabular-nums shrink-0",
                                             ClockIcon { class: "w-3 h-3 text-teal-500".to_string() }
-                                            if snap.is_settled() {
+                                            if snap.is_settled() && !snap.has_remaining_balance() {
                                                 "Settled"
-                                            } else if snap.is_expired_or_invalid() || remaining_secs == 0 {
+                                            } else if snap.is_processing() {
+                                                "Processing"
+                                            } else if snap.is_invalid() {
+                                                "Invalid"
+                                            } else if snap.is_expired() || remaining_secs == 0 {
                                                 "Expired"
                                             } else {
                                                 "{mins}:{secs:02}"
@@ -321,16 +361,66 @@ pub fn ScruplePayCheckoutModal(
                                     }
                                 }
 
-                                // ── Settled / Outcome Banners ──
-                                if snap.is_settled() {
+                                // ── Settled / Processing / Invalid / Expired Banners ──
+                                if snap.is_settled() && !snap.has_remaining_balance() {
                                     div { class: "rounded-xl border border-emerald-500/40 bg-emerald-500/10 p-3.5 flex items-start gap-2.5",
                                         CheckCircleIcon { class: "w-5 h-5 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5".to_string() }
-                                        div { class: "space-y-1",
+                                        div { class: "space-y-1 min-w-0",
                                             p { class: "font-semibold text-emerald-700 dark:text-emerald-300",
                                                 "Payment Settled!"
                                             }
                                             p { class: "text-muted-foreground",
                                                 "Method: {snap.paid_method.as_deref().unwrap_or(\"scruple\")} · Status: {snap.status}"
+                                            }
+                                            if let Some(txid) = snap.detected_l1_txid() {
+                                                p { class: "font-mono text-[11px] text-muted-foreground break-all",
+                                                    "L1 Tx: {truncate_mid(txid, 12, 8)}"
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else if snap.is_processing() {
+                                    div { class: "rounded-xl border border-teal-500/40 bg-teal-500/10 p-3.5 flex items-start gap-2.5",
+                                        ClockIcon { class: "w-5 h-5 text-teal-600 dark:text-teal-400 shrink-0 mt-0.5".to_string() }
+                                        div { class: "space-y-1 min-w-0",
+                                            p { class: "font-semibold text-teal-800 dark:text-teal-200",
+                                                "Payment detected — awaiting confirmations"
+                                            }
+                                            if snap.required_confirmations > 0 {
+                                                p { class: "text-muted-foreground tabular-nums",
+                                                    "Confirmations: {snap.confirmations} / {snap.required_confirmations}. Do not send a second payment."
+                                                }
+                                            } else {
+                                                p { class: "text-muted-foreground",
+                                                    "Payment is processing on the server. Do not send a second payment."
+                                                }
+                                            }
+                                            if let Some(txid) = snap.detected_l1_txid() {
+                                                p { class: "font-mono text-[11px] text-muted-foreground break-all",
+                                                    "L1 Tx: {truncate_mid(txid, 12, 8)}"
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else if snap.is_invalid() {
+                                    div { class: "rounded-xl border border-destructive/45 bg-destructive/10 p-3.5 flex items-start gap-2.5 text-destructive",
+                                        AlertTriangleIcon { class: "w-5 h-5 shrink-0 mt-0.5".to_string() }
+                                        div { class: "space-y-1 min-w-0",
+                                            p { class: "font-semibold", "Invoice Invalid" }
+                                            p { class: "break-words",
+                                                "{snap.status_reason.as_deref().unwrap_or(\"This checkout invoice was marked invalid and cannot be paid.\")}"
+                                            }
+                                        }
+                                    }
+                                } else if snap.is_expired() || remaining_secs == 0 {
+                                    div { class: "rounded-xl border border-amber-500/40 bg-amber-500/10 p-3.5 flex items-start gap-2.5",
+                                        ClockIcon { class: "w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5".to_string() }
+                                        div { class: "space-y-1",
+                                            p { class: "font-semibold text-amber-800 dark:text-amber-200",
+                                                "Invoice Expired"
+                                            }
+                                            p { class: "text-muted-foreground",
+                                                "This checkout invoice has expired. Request a new invoice from the merchant before paying."
                                             }
                                         }
                                     }
@@ -343,6 +433,28 @@ pub fn ScruplePayCheckoutModal(
                                                 p { class: "font-semibold text-emerald-700 dark:text-emerald-300", "{note}" }
                                                 p { class: "font-mono text-[11px] text-muted-foreground break-all",
                                                     "{method} ref: {receipt_ref}"
+                                                }
+                                            }
+                                        },
+                                        CheckoutPayResult::PendingOrPartial { status, paid_grains, remaining_grains, receipt_ref } => rsx! {
+                                            div { class: "rounded-xl border border-amber-500/45 bg-amber-500/10 p-3 space-y-1.5",
+                                                p { class: "font-semibold text-amber-800 dark:text-amber-200",
+                                                    if *remaining_grains > 0 {
+                                                        "Partial payment recorded (status: {status})"
+                                                    } else {
+                                                        "Payment accepted — awaiting settlement (status: {status})"
+                                                    }
+                                                }
+                                                p { class: "text-muted-foreground tabular-nums",
+                                                    "Paid: {format_scruple_auto(*paid_grains)}"
+                                                    if *remaining_grains > 0 {
+                                                        " · Remaining: {format_scruple_auto(*remaining_grains)}"
+                                                    }
+                                                }
+                                                if let Some(r_ref) = receipt_ref {
+                                                    p { class: "font-mono text-[11px] text-muted-foreground break-all",
+                                                        "Receipt ref: {r_ref}"
+                                                    }
                                                 }
                                             }
                                         },
@@ -382,8 +494,13 @@ pub fn ScruplePayCheckoutModal(
                                     }
                                 }
 
-                                // ── Interactive Payment Controls (while invoice is open) ──
-                                if !snap.is_settled() && !snap.is_expired_or_invalid() {
+                                // ── Interactive Payment Controls (strictly disabled when settled, processing, invalid, expired, or L1 broadcast) ──
+                                if !snap.is_settled()
+                                    && !snap.is_processing()
+                                    && !snap.is_expired_or_invalid()
+                                    && remaining_secs > 0
+                                    && recorded_l1_txid.read().is_none()
+                                {
                                     // Dual-rail tab switcher
                                     if has_ecash && has_l1 {
                                         div { class: "grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-muted border border-border",
@@ -491,9 +608,14 @@ pub fn ScruplePayCheckoutModal(
                                                                                         if let Some(s) = s_opt {
                                                                                             snapshot.set(Some(*s));
                                                                                         }
+                                                                                        let proof = scruplepay::format_scruplepay_settled_proof(
+                                                                                            &i,
+                                                                                            receipt.as_ref().map(|r| r.request_id.as_str()),
+                                                                                        );
                                                                                         let r_ref = receipt
                                                                                             .as_ref()
                                                                                             .map(|r| r.request_id.clone())
+                                                                                            .filter(|r| !r.is_empty())
                                                                                             .unwrap_or_else(|| i.clone());
                                                                                         let note = if reconciled_after_timeout {
                                                                                             "Payment settled (verified after network timeout)!".to_string()
@@ -502,12 +624,29 @@ pub fn ScruplePayCheckoutModal(
                                                                                         };
                                                                                         pay_result.set(Some(CheckoutPayResult::Settled {
                                                                                             method: "ecash".to_string(),
-                                                                                            receipt_ref: r_ref.clone(),
+                                                                                            receipt_ref: r_ref,
                                                                                             note,
                                                                                         }));
-                                                                                        if let Some(cb) = on_settled {
-                                                                                            cb.call(("scruple_ecash".to_string(), r_ref));
+                                                                                        let already_emitted = *settled_emitted.peek();
+                                                                                        if !already_emitted {
+                                                                                            settled_emitted.set(true);
+                                                                                            if let Some(cb) = on_settled {
+                                                                                                cb.call(("scruple_ecash".to_string(), proof));
+                                                                                            }
                                                                                         }
+                                                                                    }
+                                                                                    Ok(ScruplePayEcashOutcome::PendingOrPartial { status: inv_status, snapshot: s_opt, receipt, paid_grains, remaining_grains }) => {
+                                                                                        if let Some(s) = s_opt {
+                                                                                            snapshot.set(Some(*s));
+                                                                                        }
+                                                                                        pay_result.set(Some(CheckoutPayResult::PendingOrPartial {
+                                                                                            status: inv_status,
+                                                                                            paid_grains,
+                                                                                            remaining_grains,
+                                                                                            receipt_ref: receipt
+                                                                                                .map(|r| r.request_id)
+                                                                                                .filter(|r| !r.is_empty()),
+                                                                                        }));
                                                                                     }
                                                                                     Ok(ScruplePayEcashOutcome::ConflictAfterSwap { request_id, detail }) => {
                                                                                         pay_result.set(Some(CheckoutPayResult::ConflictAfterSwap { request_id, detail }));
@@ -655,13 +794,30 @@ pub fn ScruplePayCheckoutModal(
                                                                         spawn(async move {
                                                                             match scruplepay::pay_checkout_l1(&a, amt_pay).await {
                                                                                 Ok(res) => {
+                                                                                    recorded_l1_txid.set(Some(res.txid.clone()));
+                                                                                    let patched = snapshot.peek().clone().map(|mut cur| {
+                                                                                        cur.txid = Some(res.txid.clone());
+                                                                                        if cur.status.trim().eq_ignore_ascii_case("new")
+                                                                                            || cur.status.trim().is_empty()
+                                                                                        {
+                                                                                            cur.status = "processing".to_string();
+                                                                                        }
+                                                                                        cur
+                                                                                    });
+                                                                                    if let Some(cur) = patched {
+                                                                                        snapshot.set(Some(cur));
+                                                                                    }
                                                                                     pay_result.set(Some(CheckoutPayResult::Settled {
                                                                                         method: "onchain".to_string(),
                                                                                         receipt_ref: res.txid.clone(),
                                                                                         note: "L1 payment broadcast with Fast Fluff — watching live checkout SSE…".to_string(),
                                                                                     }));
-                                                                                    if let Some(cb) = on_settled {
-                                                                                        cb.call(("scruple_onchain".to_string(), res.txid));
+                                                                                    let already_emitted = *settled_emitted.peek();
+                                                                                    if !already_emitted {
+                                                                                        settled_emitted.set(true);
+                                                                                        if let Some(cb) = on_settled {
+                                                                                            cb.call(("scruple_onchain".to_string(), res.txid));
+                                                                                        }
                                                                                     }
                                                                                 }
                                                                                 Err(e) => pay_result.set(Some(CheckoutPayResult::Error(e))),

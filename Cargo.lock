@@ -7347,12 +7347,16 @@ dependencies = [
  "bitcoin_hashes 1.2.0",
  "bytes",
  "futures-util",
+ "js-sys",
  "log",
  "nostr",
  "opaquerr",
  "reqwest",
  "serde",
  "serde_json",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
 ]
 
 [[package]]

@@ -48,10 +48,122 @@ pub struct BoostContext {
     pub feed_guid: Option<String>,
     pub episode_guid: Option<String>,
     pub feed_url: Option<String>,
+    pub feed_id: Option<u64>,
     pub sender_name: Option<String>,
     pub message: Option<String>,
     pub action: Option<String>,
     pub timestamp_secs: Option<u64>,
+}
+
+/// Build a fully populated Podcasting 2.0 [`BoostContext`] from the active
+/// [`crate::stores::music_player::MusicTrack`] and signed-in user profile.
+pub fn build_boost_context(
+    track: &crate::stores::music_player::MusicTrack,
+    action: &str,
+    comment: Option<&str>,
+    timestamp_secs: Option<u64>,
+) -> BoostContext {
+    use crate::stores::nostr_music::TrackSource;
+
+    let (podcast_name, feed_url, episode_guid, feed_id) = match &track.source {
+        TrackSource::RssPodcast {
+            feed_url,
+            podcast_id,
+            episode_guid,
+            podcast_title,
+        } => (
+            (!podcast_title.trim().is_empty())
+                .then(|| podcast_title.trim().to_string())
+                .or_else(|| (!track.artist.trim().is_empty()).then(|| track.artist.trim().to_string())),
+            (!feed_url.trim().is_empty()).then(|| feed_url.trim().to_string()),
+            (!episode_guid.trim().is_empty()).then(|| episode_guid.trim().to_string()),
+            *podcast_id,
+        ),
+        TrackSource::RssMusic {
+            feed_id,
+            feed_url,
+            episode_id,
+            album_title,
+            ..
+        } => (
+            (!album_title.trim().is_empty())
+                .then(|| album_title.trim().to_string())
+                .or_else(|| (!track.artist.trim().is_empty()).then(|| track.artist.trim().to_string())),
+            (!feed_url.trim().is_empty()).then(|| feed_url.trim().to_string()),
+            (*episode_id > 0).then(|| episode_id.to_string()),
+            (*feed_id > 0).then_some(*feed_id),
+        ),
+        _ => (
+            (!track.artist.trim().is_empty()).then(|| track.artist.trim().to_string()),
+            None,
+            None,
+            None,
+        ),
+    };
+
+    let feed_guid = lookup_cached_feed_guid(feed_id, feed_url.as_deref());
+    let sender_name = lookup_current_sender_name();
+
+    BoostContext {
+        podcast_name,
+        episode_name: (!track.title.trim().is_empty()).then(|| track.title.trim().to_string()),
+        feed_guid,
+        episode_guid,
+        feed_url,
+        feed_id,
+        sender_name,
+        message: comment
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        action: Some(action.to_string()),
+        timestamp_secs,
+    }
+}
+
+fn lookup_cached_feed_guid(feed_id: Option<u64>, feed_url: Option<&str>) -> Option<String> {
+    #[cfg(feature = "podcasts")]
+    {
+        use dioxus::signals::ReadableExt;
+        if dioxus::core::Runtime::try_current().is_some() {
+            let norm_url = feed_url.map(|u| u.trim().trim_end_matches('/'));
+            let subs = crate::stores::audio::podcast_subscription::PODCAST_SUBS.peek();
+            for sub in &subs.subscriptions {
+                let id_match = feed_id.is_some() && sub.podcast_id == feed_id;
+                let url_match = norm_url.is_some_and(|u| {
+                    sub.feed_url
+                        .as_deref()
+                        .map(|s| s.trim().trim_end_matches('/'))
+                        .is_some_and(|su| su.eq_ignore_ascii_case(u))
+                });
+                if (id_match || url_match)
+                    && let Some(guid) = sub
+                        .podcast_guid
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|g| !g.is_empty())
+                {
+                    return Some(guid.to_string());
+                }
+            }
+        }
+    }
+    #[cfg(not(feature = "podcasts"))]
+    let _ = (feed_id, feed_url);
+    None
+}
+
+fn lookup_current_sender_name() -> Option<String> {
+    dioxus::core::Runtime::try_current()?;
+    let pk = crate::stores::auth_store::get_pubkey()?;
+    let profile = crate::stores::profiles::get_cached_profile(&pk)?;
+    profile
+        .display_name
+        .as_deref()
+        .or(profile.name.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
 fn distribute_proportional(
@@ -215,7 +327,7 @@ fn build_boost_metadata(
         guid: ctx.feed_guid.clone(),
         episode_guid: ctx.episode_guid.clone(),
         url: ctx.feed_url.clone(),
-        feed_id: None,
+        feed_id: ctx.feed_id,
         ts: ctx.timestamp_secs,
         time: ctx.timestamp_secs.map(|s| {
             let h = s / 3600;
@@ -227,7 +339,31 @@ fn build_boost_metadata(
     }
 }
 
-async fn resolve_lnurl_invoice(address: &str, amount_sats: u64) -> Result<String, String> {
+/// Build the LNURL-pay callback URL with `amount` and an optional URL-encoded
+/// `comment` truncated to the recipient server's `commentAllowed` limit.
+fn append_lnurl_query_params(
+    callback_url: &mut reqwest::Url,
+    amount_msats: u64,
+    comment: Option<&str>,
+    comment_allowed: Option<u64>,
+) {
+    let mut pairs = callback_url.query_pairs_mut();
+    pairs.append_pair("amount", &amount_msats.to_string());
+    if let Some(msg) = comment.map(str::trim).filter(|s| !s.is_empty())
+        && let Some(max_chars) = comment_allowed.filter(|&m| m > 0)
+    {
+        let truncated: String = msg.chars().take(max_chars as usize).collect();
+        if !truncated.is_empty() {
+            pairs.append_pair("comment", &truncated);
+        }
+    }
+}
+
+async fn resolve_lnurl_invoice(
+    address: &str,
+    amount_sats: u64,
+    comment: Option<&str>,
+) -> Result<String, String> {
     // Use standard LNURL-pay resolution (`fetch_lnurl_pay_info_simple`) rather
     // than NIP-57 `get_lnurl_pay_info`, since Podcasting 2.0 `type="lnaddress"`
     // endpoints do not require `allowsNostr: true`.
@@ -250,9 +386,7 @@ async fn resolve_lnurl_invoice(address: &str, amount_sats: u64) -> Result<String
     // forbid embedded credentials, and reject private/local hosts (SSRF).
     let mut callback_url = validate_outbound_url(&info.callback, true)
         .map_err(|e| format!("Unsafe LNURL callback for {}: {}", address, e))?;
-    callback_url
-        .query_pairs_mut()
-        .append_pair("amount", &amount_msats.to_string());
+    append_lnurl_query_params(&mut callback_url, amount_msats, comment, info.comment_allowed);
     let client = http_client()
         .map_err(|e| format!("HTTP client init failed for {}: {}", address, e))?;
     let response = send_with_timeout(
@@ -299,43 +433,52 @@ pub async fn pay_recipient_via_nwc_verified(
 ) -> RecipientPaymentOutcome {
     let meta = build_boost_metadata(split, total_sats, ctx);
     let recipient_kind = split.recipient.recipient_type.trim().to_ascii_lowercase();
-    match recipient_kind.as_str() {
-        "lnaddress" => {
-            let invoice = match resolve_lnurl_invoice(&split.recipient.address, split.amount_sats).await {
-                Ok(inv) => inv,
-                Err(e) => return RecipientPaymentOutcome::Failed(e),
-            };
-            // Route `lnaddress` splits through the user's ranked BTC Lightning rails
-            // (Spark, NWC, Cashu -> Lightning; skip interactive WebLN popups on V4V splits).
-            match lightning_dispatch::pay_bolt11_by_priority(&invoice, split.amount_sats, false).await {
-                InstantLightningOutcome::Paid { rail_label, .. } => {
-                    log::info!(
-                        "V4V payment sent via {rail_label}: {} sats to {} (lnaddress)",
-                        split.amount_sats,
-                        split.recipient.address
-                    );
-                    RecipientPaymentOutcome::Paid
-                }
-                InstantLightningOutcome::Ambiguous { reason, .. } => {
-                    RecipientPaymentOutcome::Uncertain(format!(
-                        "Payment to {} unconfirmed: {}",
-                        split.recipient.address, reason
-                    ))
-                }
-                InstantLightningOutcome::NoReadyRail => RecipientPaymentOutcome::Failed(
-                    "No instant Lightning wallet ready (configure Spark, NWC, or Cashu in Payments Settings)"
-                        .to_string(),
-                ),
-                InstantLightningOutcome::AllFailed(errs) => {
-                    let detail = errs
-                        .into_iter()
-                        .map(|(r, e)| format!("{r}: {e}"))
-                        .collect::<Vec<_>>()
-                        .join("; ");
-                    RecipientPaymentOutcome::Failed(detail)
-                }
+    let is_lnaddress = recipient_kind == "lnaddress" || split.recipient.address.contains('@');
+    if is_lnaddress {
+        let invoice = match resolve_lnurl_invoice(
+            &split.recipient.address,
+            split.amount_sats,
+            ctx.message.as_deref(),
+        )
+        .await
+        {
+            Ok(inv) => inv,
+            Err(e) => return RecipientPaymentOutcome::Failed(e),
+        };
+        // Route `lnaddress` splits through the user's ranked BTC Lightning rails
+        // (Spark, NWC, CLINK Debit, Cashu -> Lightning; skip interactive WebLN popups on V4V splits).
+        return match lightning_dispatch::pay_bolt11_by_priority(&invoice, split.amount_sats, false)
+            .await
+        {
+            InstantLightningOutcome::Paid { rail_label, .. } => {
+                log::info!(
+                    "V4V payment sent via {rail_label}: {} sats to {} (lnaddress)",
+                    split.amount_sats,
+                    split.recipient.address
+                );
+                RecipientPaymentOutcome::Paid
             }
-        }
+            InstantLightningOutcome::Ambiguous { reason, .. } => {
+                RecipientPaymentOutcome::Uncertain(format!(
+                    "Payment to {} unconfirmed: {}",
+                    split.recipient.address, reason
+                ))
+            }
+            InstantLightningOutcome::NoReadyRail => RecipientPaymentOutcome::Failed(
+                "No instant Lightning wallet ready (configure Spark, NWC, CLINK Debit, or Cashu in Payments Settings)"
+                    .to_string(),
+            ),
+            InstantLightningOutcome::AllFailed(errs) => {
+                let detail = errs
+                    .into_iter()
+                    .map(|(r, e)| format!("{r}: {e}"))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                RecipientPaymentOutcome::Failed(detail)
+            }
+        };
+    }
+    match recipient_kind.as_str() {
         "node" => {
             if !nwc_store::is_connected() {
                 return RecipientPaymentOutcome::Failed(
@@ -531,5 +674,62 @@ mod tests {
         let splits = calculate_splits(&block, 1_000);
         assert_eq!(splits[0].amount_sats, 0);
         assert_eq!(splits[1].amount_sats + splits[2].amount_sats, 1_000);
+    }
+
+    #[test]
+    fn lnurl_query_params_encode_and_truncate_comment() {
+        let mut url = reqwest::Url::parse("https://wallet.example/cb?foo=bar").unwrap();
+        append_lnurl_query_params(&mut url, 21_000, Some("Great episode! & more"), Some(14));
+        let pairs: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+        assert_eq!(pairs.get("foo").map(String::as_str), Some("bar"));
+        assert_eq!(pairs.get("amount").map(String::as_str), Some("21000"));
+        assert_eq!(pairs.get("comment").map(String::as_str), Some("Great episode!"));
+        // Ensure raw query URL-encoded the space/exclamation cleanly.
+        assert!(url.as_str().contains("comment=Great+episode%21") || url.as_str().contains("comment=Great%20episode%21"));
+
+        // commentAllowed = 0 or None omits comment.
+        let mut url_no_comment = reqwest::Url::parse("https://wallet.example/cb").unwrap();
+        append_lnurl_query_params(&mut url_no_comment, 10_000, Some("hello"), Some(0));
+        assert!(!url_no_comment.as_str().contains("comment="));
+    }
+
+    #[test]
+    fn build_boost_context_populates_podcast_metadata() {
+        let track = crate::stores::music_player::MusicTrack {
+            id: "rss-1".to_string(),
+            title: "Episode 42".to_string(),
+            artist: "Host".to_string(),
+            album: None,
+            media_url: "https://cdn.example/ep42.mp3".to_string(),
+            album_art_url: None,
+            artist_art_url: None,
+            duration: Some(1800),
+            artist_id: None,
+            album_id: None,
+            artist_npub: None,
+            source: crate::stores::nostr_music::TrackSource::RssPodcast {
+                feed_url: "https://show.example/rss.xml".to_string(),
+                podcast_id: Some(9876),
+                episode_guid: "ep-guid-42".to_string(),
+                podcast_title: "The Value Show".to_string(),
+            },
+            msat_total: None,
+            created_at: None,
+            is_podcast: true,
+            is_live_stream: false,
+            value_block: None,
+            chapters_url: None,
+            transcripts: Vec::new(),
+            description: None,
+            alternate_enclosures: Vec::new(),
+        };
+        let ctx = build_boost_context(&track, "boost", Some("Love it!"), Some(125));
+        assert_eq!(ctx.podcast_name.as_deref(), Some("The Value Show"));
+        assert_eq!(ctx.episode_name.as_deref(), Some("Episode 42"));
+        assert_eq!(ctx.feed_url.as_deref(), Some("https://show.example/rss.xml"));
+        assert_eq!(ctx.episode_guid.as_deref(), Some("ep-guid-42"));
+        assert_eq!(ctx.feed_id, Some(9876));
+        assert_eq!(ctx.message.as_deref(), Some("Love it!"));
+        assert_eq!(ctx.timestamp_secs, Some(125));
     }
 }

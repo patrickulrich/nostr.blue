@@ -21,7 +21,6 @@ use super::types::{
 };
 use super::utils::normalize_mint_url;
 use dioxus::prelude::*;
-use nostr::prelude::EventId;
 use nostrblue_protocol::cashu_types::{CashuProofDto, CashuWorkerRequest, CashuWorkerResponse};
 
 pub async fn transfer_between_mints(
@@ -332,19 +331,15 @@ pub async fn transfer_between_mints(
         &source_non_spent.protected_secrets,
         source_replacement_published,
     );
-    if !safe_source_deletions.is_empty() {
-        let deleted: Vec<EventId> = safe_source_deletions
-            .iter()
-            .filter_map(|id| EventId::parse(id).ok())
-            .collect();
-        if !deleted.is_empty()
-            && let Err(queue_err) = super::events::publish_deletion_request(&deleted, "").await
-        {
-            log::warn!(
-                "Failed to queue transfer source deletion event: {}",
-                queue_err
-            );
-        }
+    if !safe_source_deletions.is_empty()
+        && let Err(queue_err) =
+            super::events::publish_token_deletion(&safe_source_deletions, "Cross-mint transfer")
+                .await
+    {
+        log::warn!(
+            "Failed to queue transfer source deletion event: {}",
+            queue_err
+        );
     }
     let _ = remove_melt_quote_from_db(&melt_quote.quote_id).await;
     remove_in_flight_melt_request(&tx_id);

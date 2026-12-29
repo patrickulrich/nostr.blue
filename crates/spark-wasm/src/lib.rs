@@ -5,7 +5,7 @@
 //! and FROST/gRPC/sync work stays off the main UI thread.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
@@ -68,6 +68,7 @@ struct HostCallbacks {
 }
 
 struct EngineEntry {
+    storage_key: String,
     engine: SparkWalletEngine,
     listener_id: Option<String>,
 }
@@ -75,6 +76,33 @@ struct EngineEntry {
 thread_local! {
     static HOST: RefCell<Option<HostCallbacks>> = const { RefCell::new(None) };
     static ENGINES: RefCell<HashMap<u64, EngineEntry>> = RefCell::new(HashMap::new());
+    static IN_FLIGHT_CONNECTS: RefCell<HashMap<u64, u64>> = RefCell::new(HashMap::new());
+    static CANCELLED_HANDLES: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
+    static NEXT_CONNECT_SEQ: RefCell<u64> = const { RefCell::new(1) };
+}
+
+async fn teardown_entry(entry: EngineEntry) {
+    if let Some(lid) = entry.listener_id {
+        let _ = entry.engine.remove_listener(&lid).await;
+    }
+    let _ = entry.engine.disconnect().await;
+}
+
+fn is_connect_active(handle_id: u64, connect_seq: u64) -> bool {
+    IN_FLIGHT_CONNECTS.with(|m| m.borrow().get(&handle_id).copied() == Some(connect_seq))
+        && !CANCELLED_HANDLES.with(|c| c.borrow().contains(&handle_id))
+}
+
+fn clear_in_flight_connect(handle_id: u64, connect_seq: u64) {
+    IN_FLIGHT_CONNECTS.with(|m| {
+        let mut map = m.borrow_mut();
+        if map.get(&handle_id).copied() == Some(connect_seq) {
+            map.remove(&handle_id);
+        }
+    });
+    CANCELLED_HANDLES.with(|c| {
+        c.borrow_mut().remove(&handle_id);
+    });
 }
 
 fn sanitize_blob_key(key: &str) -> String {
@@ -218,13 +246,49 @@ async fn dispatch_request(req: SparkWorkerRequest) -> Result<SparkWorkerResponse
             config,
             emit_events,
         } => {
-            // Disconnect any stale engine using the same handle_id first.
-            let stale = ENGINES.with(|m| m.borrow_mut().remove(&handle_id));
-            if let Some(old) = stale {
-                if let Some(lid) = old.listener_id {
-                    let _ = old.engine.remove_listener(&lid).await;
+            let connect_seq = NEXT_CONNECT_SEQ.with(|c| {
+                let mut slot = c.borrow_mut();
+                let seq = *slot;
+                *slot = slot.wrapping_add(1).max(1);
+                seq
+            });
+            CANCELLED_HANDLES.with(|c| {
+                c.borrow_mut().remove(&handle_id);
+            });
+            IN_FLIGHT_CONNECTS.with(|m| {
+                m.borrow_mut().insert(handle_id, connect_seq);
+            });
+
+            // Disconnect any stale engine using the same handle_id or persistent storage_key first.
+            let stale_entries: Vec<EngineEntry> = ENGINES.with(|m| {
+                let mut map = m.borrow_mut();
+                let mut removed = Vec::new();
+                if let Some(old) = map.remove(&handle_id) {
+                    removed.push(old);
                 }
-                let _ = old.engine.disconnect().await;
+                if !config.in_memory_storage {
+                    let dup_handles: Vec<u64> = map
+                        .iter()
+                        .filter(|(_, e)| e.storage_key == config.storage_key)
+                        .map(|(&k, _)| k)
+                        .collect();
+                    for k in dup_handles {
+                        if let Some(old) = map.remove(&k) {
+                            removed.push(old);
+                        }
+                    }
+                }
+                removed
+            });
+            for old in stale_entries {
+                teardown_entry(old).await;
+            }
+
+            if !is_connect_active(handle_id, connect_seq) {
+                clear_in_flight_connect(handle_id, connect_seq);
+                return Err(
+                    "Spark connect cancelled by concurrent disconnect or reconnect".to_string(),
+                );
             }
 
             let init_cfg = SparkInitConfig {
@@ -236,14 +300,13 @@ async fn dispatch_request(req: SparkWorkerRequest) -> Result<SparkWorkerResponse
                 private_enabled_default: config.private_enabled_default,
             };
 
-            let engine = if config.in_memory_storage {
+            let connect_res = if config.in_memory_storage {
                 SparkWalletEngine::connect(
                     init_cfg,
                     config.storage_key.clone(),
                     Arc::new(InMemorySparkBlobStore::new()),
                 )
                 .await
-                .map_err(|e| e.to_string())?
             } else {
                 SparkWalletEngine::connect(
                     init_cfg,
@@ -251,8 +314,22 @@ async fn dispatch_request(req: SparkWorkerRequest) -> Result<SparkWorkerResponse
                     Arc::new(WorkerIdbBlobStore),
                 )
                 .await
-                .map_err(|e| e.to_string())?
             };
+            let engine = match connect_res {
+                Ok(engine) => engine,
+                Err(e) => {
+                    clear_in_flight_connect(handle_id, connect_seq);
+                    return Err(e.to_string());
+                }
+            };
+
+            if !is_connect_active(handle_id, connect_seq) {
+                clear_in_flight_connect(handle_id, connect_seq);
+                let _ = engine.disconnect().await;
+                return Err(
+                    "Spark connect cancelled by concurrent disconnect or reconnect".to_string(),
+                );
+            }
 
             let listener_id = if emit_events {
                 let lid = engine
@@ -274,24 +351,46 @@ async fn dispatch_request(req: SparkWorkerRequest) -> Result<SparkWorkerResponse
                 None
             };
 
-            ENGINES.with(|m| {
+            if !is_connect_active(handle_id, connect_seq) {
+                clear_in_flight_connect(handle_id, connect_seq);
+                teardown_entry(EngineEntry {
+                    storage_key: config.storage_key.clone(),
+                    engine,
+                    listener_id,
+                })
+                .await;
+                return Err(
+                    "Spark connect cancelled by concurrent disconnect or reconnect".to_string(),
+                );
+            }
+            clear_in_flight_connect(handle_id, connect_seq);
+
+            let overwritten = ENGINES.with(|m| {
                 m.borrow_mut().insert(
                     handle_id,
                     EngineEntry {
+                        storage_key: config.storage_key.clone(),
                         engine,
                         listener_id,
                     },
-                );
+                )
             });
+            if let Some(prev) = overwritten {
+                teardown_entry(prev).await;
+            }
             Ok(SparkWorkerResponse::Unit)
         }
         SparkWorkerRequest::Disconnect { handle_id } => {
+            IN_FLIGHT_CONNECTS.with(|m| {
+                if m.borrow().contains_key(&handle_id) {
+                    CANCELLED_HANDLES.with(|c| {
+                        c.borrow_mut().insert(handle_id);
+                    });
+                }
+            });
             let removed = ENGINES.with(|m| m.borrow_mut().remove(&handle_id));
             if let Some(entry) = removed {
-                if let Some(lid) = entry.listener_id {
-                    let _ = entry.engine.remove_listener(&lid).await;
-                }
-                let _ = entry.engine.disconnect().await;
+                teardown_entry(entry).await;
             }
             Ok(SparkWorkerResponse::Unit)
         }

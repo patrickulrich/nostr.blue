@@ -26,6 +26,119 @@ const PRESET_AMOUNTS: [u64; 6] = [21, 100, 500, 1000, 5000, 10000];
 
 const MAX_RELAYS: usize = 10;
 
+/// Per-recipient settlement state for NIP-57 zap splits so retries never
+/// double-pay `Paid` or `Ambiguous` legs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SplitLegStatus {
+    /// Invoice generated and awaiting payment (manual QR or not yet attempted).
+    Pending,
+    /// Payment confirmed settled on `via`.
+    Paid { via: String },
+    /// Payment outcome is uncertain (e.g. transport timeout after send).
+    /// MUST NEVER auto-retry; invoice remains hidden until the user explicitly
+    /// confirms they checked their wallet.
+    Ambiguous {
+        reason: String,
+        confirmed_manual_override: bool,
+    },
+    /// Definitive non-payment failure (safe to retry or pay manually).
+    Failed { reason: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SplitInvoiceLeg {
+    label: String,
+    amount_sats: u64,
+    invoice: String,
+    status: SplitLegStatus,
+}
+
+/// Whether a split leg is safe to attempt/retry automatically.
+/// Strictly returns `false` for `Paid` and `Ambiguous` legs to prevent double-payment.
+fn split_leg_eligible_for_retry(status: &SplitLegStatus) -> bool {
+    matches!(status, SplitLegStatus::Pending | SplitLegStatus::Failed { .. })
+}
+
+/// Whether the zap split / forwarding disclosure banner should be displayed.
+/// Surfaces both multi-recipient splits (`len >= 2`) AND single-recipient zap
+/// forwarding where the sole `zap` tag targets a different pubkey than the note author.
+fn should_show_zap_split_banner(
+    splits: &[nostrblue_protocol::zap_splits::ZapSplit],
+    author_pubkey: &str,
+) -> bool {
+    if splits.len() >= 2 {
+        return true;
+    }
+    splits
+        .first()
+        .is_some_and(|s| !s.pubkey_hex.eq_ignore_ascii_case(author_pubkey.trim()))
+}
+
+/// Execute a single split-leg BOLT11 payment honoring an optional explicit
+/// per-zap wallet override (`forced_rail`).
+async fn pay_split_leg_with_preference(
+    pr: &str,
+    share_sats: u64,
+    forced_rail: Option<&str>,
+) -> SplitLegStatus {
+    use crate::services::payments::coordinator::{self, CoordinatorPayOutcome, PaymentTarget};
+    use crate::services::payments::rails::lightning_dispatch::{
+        pay_bolt11_by_priority, InstantLightningOutcome,
+    };
+    use nostrblue_protocol::wallet_keys::{find_rail_spec, rail_ids};
+
+    if let Some(rail_id) = forced_rail {
+        if rail_id == rail_ids::EXTERNAL_QR {
+            return SplitLegStatus::Pending;
+        }
+        if rail_id == rail_ids::CASHU_DIRECT {
+            return SplitLegStatus::Failed {
+                reason: "Direct Cashu nutzaps do not support zap splits; select a Lightning provider or pay the invoice manually.".to_string(),
+            };
+        }
+        let label = find_rail_spec(rail_id)
+            .map(|s| s.short_label)
+            .unwrap_or(rail_id);
+        let target = PaymentTarget {
+            amount_sats: share_sats,
+            bolt11: Some(pr.to_string()),
+            ..Default::default()
+        };
+        return match coordinator::pay_via_rail(rail_id, &target, None).await {
+            CoordinatorPayOutcome::Paid { .. } => SplitLegStatus::Paid {
+                via: label.to_string(),
+            },
+            CoordinatorPayOutcome::Ambiguous { reason, .. } => SplitLegStatus::Ambiguous {
+                reason,
+                confirmed_manual_override: false,
+            },
+            CoordinatorPayOutcome::Failed { reason, .. } => SplitLegStatus::Failed { reason },
+        };
+    }
+
+    match pay_bolt11_by_priority(pr, share_sats, true).await {
+        InstantLightningOutcome::Paid { rail_label, .. } => SplitLegStatus::Paid {
+            via: rail_label.to_string(),
+        },
+        InstantLightningOutcome::Ambiguous { reason, .. } => SplitLegStatus::Ambiguous {
+            reason,
+            confirmed_manual_override: false,
+        },
+        InstantLightningOutcome::NoReadyRail => SplitLegStatus::Pending,
+        InstantLightningOutcome::AllFailed(errs) => {
+            let reason = if errs.is_empty() {
+                "Lightning payment failed".to_string()
+            } else {
+                errs.into_iter()
+                    .map(|(rail, msg)| format!("{rail}: {msg}"))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            };
+            SplitLegStatus::Failed { reason }
+        }
+    }
+}
+
 async fn collect_zap_relays(relay_hints: Option<&Vec<String>>) -> Vec<RelayUrl> {
     let mut relays = Vec::new();
     for relay in relay_hints
@@ -235,7 +348,8 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
     let mut loading = use_signal(|| false);
     let mut error_msg = use_signal(|| None::<String>);
     let mut invoice = use_signal(|| None::<String>);
-    let mut split_invoices = use_signal(Vec::<(String, u64, String)>::new);
+    let mut split_invoices = use_signal(Vec::<SplitInvoiceLeg>::new);
+    let mut retrying_splits = use_signal(|| false);
     // Optional per-zap wallet override (`None` = use user's enabled rails in priority order).
     let mut selected_wallet_override = use_signal(|| None::<String>);
     let webln_available = lightning::webln_available();
@@ -496,6 +610,7 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
         props.on_close.call(());
     };
     let zap_splits_for_view = props.zap_splits.clone();
+    let recipient_pubkey_for_view = props.recipient_pubkey.clone();
     #[cfg(feature = "scruple")]
     let recipient_pubkey_for_scruple = props.recipient_pubkey.clone();
     #[cfg(feature = "scruple")]
@@ -715,33 +830,59 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                     loading.set(false);
                     return;
                 }
-                let has_instant = crate::services::payments::rails::lightning_dispatch::has_any_ready_instant_rail(true);
+                let chosen_override = selected_wallet_override.peek().clone();
+                let mut legs: Vec<SplitInvoiceLeg> = ready
+                    .into_iter()
+                    .map(|(label, amount_sats, invoice)| SplitInvoiceLeg {
+                        label,
+                        amount_sats,
+                        invoice,
+                        status: SplitLegStatus::Pending,
+                    })
+                    .collect();
+
+                let force_external_qr = chosen_override.as_deref()
+                    == Some(nostrblue_protocol::wallet_keys::rail_ids::EXTERNAL_QR);
+                let has_auto_instant = !crate::services::payments::rails::lightning_dispatch::ordered_ready_instant_rails(
+                    1, true,
+                )
+                .is_empty();
+                let should_attempt_instant =
+                    !force_external_qr && (chosen_override.is_some() || has_auto_instant);
+
                 // Do not auto-pay a partial subset when one or more split
                 // recipients failed invoice generation — let the user inspect
                 // the error and confirm paying the surviving invoices manually.
-                if has_instant && failures.is_empty() {
-                    use crate::services::payments::rails::lightning_dispatch::{
-                        pay_bolt11_by_priority, InstantLightningOutcome,
-                    };
+                if should_attempt_instant && failures.is_empty() {
                     let mut paid = 0usize;
-                    let mut unpaid_manual = Vec::new();
-                    for (label, share_sats, pr) in ready {
-                        match pay_bolt11_by_priority(&pr, share_sats, true).await {
-                            InstantLightningOutcome::Paid { .. } => {
-                                paid += 1;
-                            }
-                            InstantLightningOutcome::Ambiguous { reason, .. } => {
-                                // Do NOT fall back to manual QR on ambiguous status
-                                // to avoid double-paying this split recipient.
-                                failures.push(format!("{label}: {reason}"));
-                            }
-                            InstantLightningOutcome::NoReadyRail
-                            | InstantLightningOutcome::AllFailed(_) => {
-                                unpaid_manual.push((label, share_sats, pr));
-                            }
+                    let mut ambiguous_notes = Vec::new();
+                    let mut failed_notes = Vec::new();
+                    for leg in &mut legs {
+                        if !split_leg_eligible_for_retry(&leg.status) {
+                            continue;
                         }
+                        let outcome = pay_split_leg_with_preference(
+                            &leg.invoice,
+                            leg.amount_sats,
+                            chosen_override.as_deref(),
+                        )
+                        .await;
+                        match &outcome {
+                            SplitLegStatus::Paid { .. } => paid += 1,
+                            SplitLegStatus::Ambiguous { reason, .. } => {
+                                ambiguous_notes.push(format!("{}: {reason}", leg.label));
+                            }
+                            SplitLegStatus::Failed { reason } => {
+                                failed_notes.push(format!("{}: {reason}", leg.label));
+                            }
+                            SplitLegStatus::Pending => {}
+                        }
+                        leg.status = outcome;
                     }
-                    if unpaid_manual.is_empty() && failures.is_empty() {
+                    let all_paid = legs
+                        .iter()
+                        .all(|leg| matches!(leg.status, SplitLegStatus::Paid { .. }));
+                    if all_paid {
                         loading.set(false);
                         zap_sent(&toast_api, &format!("split zap ({paid} recipients)"));
                         notify_success();
@@ -749,23 +890,26 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                     }
                     if paid > 0 {
                         toast_api.info(
-                            format!("Paid {paid} split recipients"),
+                            format!("Paid {paid} of {} split recipients", legs.len()),
                             ToastOptions::new()
-                                .description("Remaining invoices are shown below.")
+                                .description("Review remaining recipient statuses below.")
                                 .duration(Duration::from_secs(3)),
                         );
                     }
-                    if !failures.is_empty() {
-                        error_msg.set(Some(failures.join("; ")));
+                    let mut summary_errs = Vec::new();
+                    summary_errs.extend(ambiguous_notes);
+                    summary_errs.extend(failed_notes);
+                    if !summary_errs.is_empty() {
+                        error_msg.set(Some(summary_errs.join("; ")));
                     }
-                    split_invoices.set(unpaid_manual);
+                    split_invoices.set(legs);
                     loading.set(false);
                     return;
                 }
                 if !failures.is_empty() {
                     error_msg.set(Some(failures.join("; ")));
                 }
-                split_invoices.set(ready);
+                split_invoices.set(legs);
                 loading.set(false);
                 return;
             }
@@ -1106,6 +1250,10 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                                 }
                                 Ok(false) => {
                                     if is_forced {
+                                        error_msg.set(Some(
+                                            "NWC payment failed. You can retry or pay the invoice below."
+                                                .to_string(),
+                                        ));
                                         invoice.set(Some(inv));
                                         loading.set(false);
                                         return;
@@ -1245,25 +1393,190 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                         }
                     }
                 }
+                if let Some(err) = error_msg.read().as_ref() {
+                    div { class: "bg-destructive/10 border border-destructive/25 text-destructive p-3 rounded text-xs break-words",
+                        "{err}"
+                    }
+                }
                 if !split_invoices.read().is_empty() {
-                    div { class: "space-y-3",
-                        p { class: "text-sm font-medium", "Pay Split Invoices" }
-                        for (idx, (label, share_sats, pr)) in split_invoices.read().iter().cloned().enumerate() {
-                            div {
-                                key: "split-inv-{idx}",
-                                class: "rounded-lg border border-border p-3 space-y-2",
-                                div { class: "flex items-center justify-between text-xs font-medium",
-                                    span { "{label}" }
-                                    span { class: "text-amber-600 dark:text-amber-400 font-mono", "⚡ {share_sats} sats" }
-                                }
-                                div { class: "flex items-center gap-2",
-                                    input {
-                                        r#type: "text",
-                                        readonly: true,
-                                        value: "{pr}",
-                                        class: "flex-1 px-2 py-1 text-xs font-mono bg-muted rounded border border-border",
+                    {
+                        let legs_snapshot = split_invoices.read().clone();
+                        let has_retryable = legs_snapshot
+                            .iter()
+                            .any(|l| split_leg_eligible_for_retry(&l.status));
+                        let has_ambiguous = legs_snapshot
+                            .iter()
+                            .any(|l| matches!(l.status, SplitLegStatus::Ambiguous { .. }));
+                        let force_external_qr = selected_wallet_override.read().as_deref()
+                            == Some(nostrblue_protocol::wallet_keys::rail_ids::EXTERNAL_QR);
+                        let toast_retry = toast;
+                        rsx! {
+                            div { class: "space-y-3",
+                                div { class: "flex items-center justify-between gap-2",
+                                    p { class: "text-sm font-medium", "Split Zap Invoices" }
+                                    if has_retryable && !force_external_qr {
+                                        button {
+                                            r#type: "button",
+                                            disabled: *retrying_splits.read(),
+                                            class: "px-3 py-1 rounded text-xs font-medium bg-primary text-primary-foreground hover:bg-primary/90 disabled:opacity-50 transition cursor-pointer",
+                                            onclick: move |_| {
+                                                if *retrying_splits.peek() {
+                                                    return;
+                                                }
+                                                retrying_splits.set(true);
+                                                error_msg.set(None);
+                                                let chosen_override = selected_wallet_override.peek().clone();
+                                                let mut updated = split_invoices.peek().clone();
+                                                spawn(async move {
+                                                    let mut errs = Vec::new();
+                                                    let mut newly_paid = 0usize;
+                                                    for leg in &mut updated {
+                                                        // CRITICAL: NEVER retry `Paid` or `Ambiguous` legs!
+                                                        if !split_leg_eligible_for_retry(&leg.status) {
+                                                            continue;
+                                                        }
+                                                        let outcome = pay_split_leg_with_preference(
+                                                            &leg.invoice,
+                                                            leg.amount_sats,
+                                                            chosen_override.as_deref(),
+                                                        )
+                                                        .await;
+                                                        match &outcome {
+                                                            SplitLegStatus::Paid { .. } => newly_paid += 1,
+                                                            SplitLegStatus::Ambiguous { reason, .. }
+                                                            | SplitLegStatus::Failed { reason } => {
+                                                                errs.push(format!("{}: {reason}", leg.label));
+                                                            }
+                                                            SplitLegStatus::Pending => {}
+                                                        }
+                                                        leg.status = outcome;
+                                                    }
+                                                    let all_paid = updated
+                                                        .iter()
+                                                        .all(|l| matches!(l.status, SplitLegStatus::Paid { .. }));
+                                                    split_invoices.set(updated.clone());
+                                                    retrying_splits.set(false);
+                                                    if all_paid {
+                                                        zap_sent(
+                                                            &toast_retry,
+                                                            &format!("split zap ({} recipients)", updated.len()),
+                                                        );
+                                                        notify_success();
+                                                    } else {
+                                                        if newly_paid > 0 {
+                                                            toast_retry.info(
+                                                                format!("Paid {newly_paid} additional split recipient(s)"),
+                                                                ToastOptions::new().duration(Duration::from_secs(3)),
+                                                            );
+                                                        }
+                                                        if !errs.is_empty() {
+                                                            error_msg.set(Some(errs.join("; ")));
+                                                        }
+                                                    }
+                                                });
+                                            },
+                                            if *retrying_splits.read() {
+                                                "Retrying…"
+                                            } else {
+                                                "Retry Unpaid Legs"
+                                            }
+                                        }
                                     }
-                                    crate::components::CopyButton { value: pr.clone() }
+                                }
+                                if has_ambiguous {
+                                    div { class: "rounded-lg border border-amber-500/30 bg-amber-500/10 p-2.5 text-xs text-amber-800 dark:text-amber-200",
+                                        "One or more split payments have an uncertain status and are skipped during retry to prevent double-paying. Check your wallet history before manually paying any ambiguous leg."
+                                    }
+                                }
+                                for (idx, leg) in legs_snapshot.into_iter().enumerate() {
+                                    div {
+                                        key: "split-inv-{idx}",
+                                        class: "rounded-lg border border-border p-3 space-y-2",
+                                        div { class: "flex items-center justify-between gap-2 text-xs font-medium",
+                                            span { class: "truncate", "{leg.label}" }
+                                            span { class: "text-amber-600 dark:text-amber-400 font-mono shrink-0", "⚡ {leg.amount_sats} sats" }
+                                        }
+                                        match leg.status {
+                                            SplitLegStatus::Paid { via } => rsx! {
+                                                div { class: "text-xs font-medium text-emerald-600 dark:text-emerald-400",
+                                                    "✓ Paid via {via}"
+                                                }
+                                            },
+                                            SplitLegStatus::Ambiguous { reason, confirmed_manual_override } => rsx! {
+                                                div { class: "space-y-2",
+                                                    div { class: "rounded border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-xs text-amber-800 dark:text-amber-200",
+                                                        "⚠ Uncertain status (not retried): {reason}"
+                                                    }
+                                                    if confirmed_manual_override {
+                                                        div { class: "flex items-center gap-2",
+                                                            input {
+                                                                r#type: "text",
+                                                                readonly: true,
+                                                                value: "{leg.invoice}",
+                                                                class: "flex-1 px-2 py-1 text-xs font-mono bg-muted rounded border border-border",
+                                                            }
+                                                            crate::components::CopyButton { value: leg.invoice.clone() }
+                                                        }
+                                                    } else {
+                                                        button {
+                                                            r#type: "button",
+                                                            class: "text-xs text-amber-700 dark:text-amber-300 underline hover:opacity-80 cursor-pointer",
+                                                            onclick: move |_| {
+                                                                let mut current_legs = split_invoices.write();
+                                                                if let Some(SplitInvoiceLeg {
+                                                                    status:
+                                                                        SplitLegStatus::Ambiguous {
+                                                                            confirmed_manual_override,
+                                                                            ..
+                                                                        },
+                                                                    ..
+                                                                }) = current_legs.get_mut(idx)
+                                                                {
+                                                                    *confirmed_manual_override = true;
+                                                                }
+                                                            },
+                                                            "I checked my wallet — reveal invoice for manual payment"
+                                                        }
+                                                    }
+                                                }
+                                            },
+                                            SplitLegStatus::Failed { reason } => rsx! {
+                                                div { class: "space-y-2",
+                                                    p { class: "text-xs text-destructive break-words",
+                                                        "Failed: {reason}"
+                                                    }
+                                                    div { class: "flex items-center gap-2",
+                                                        input {
+                                                            r#type: "text",
+                                                            readonly: true,
+                                                            value: "{leg.invoice}",
+                                                            class: "flex-1 px-2 py-1 text-xs font-mono bg-muted rounded border border-border",
+                                                        }
+                                                        crate::components::CopyButton { value: leg.invoice.clone() }
+                                                    }
+                                                }
+                                            },
+                                            SplitLegStatus::Pending => rsx! {
+                                                div { class: "flex items-center gap-2",
+                                                    input {
+                                                        r#type: "text",
+                                                        readonly: true,
+                                                        value: "{leg.invoice}",
+                                                        class: "flex-1 px-2 py-1 text-xs font-mono bg-muted rounded border border-border",
+                                                    }
+                                                    crate::components::CopyButton { value: leg.invoice.clone() }
+                                                }
+                                            },
+                                        }
+                                    }
+                                }
+                                div { class: "flex justify-end pt-1",
+                                    button {
+                                        r#type: "button",
+                                        class: "px-4 py-1.5 rounded text-xs font-medium bg-secondary text-secondary-foreground hover:bg-secondary/90 transition cursor-pointer",
+                                        onclick: move |_| props.on_close.call(()),
+                                        "Close"
+                                    }
                                 }
                             }
                         }
@@ -1274,16 +1587,26 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                         on_paid: move |_| notify_success(),
                     }
                 } else {
-                    if zap_splits_for_view.len() >= 2 {
+                    if should_show_zap_split_banner(&zap_splits_for_view, &recipient_pubkey_for_view) {
                         {
                             let allocs = nostrblue_protocol::zap_splits::compute_zap_split_allocations(
                                 &zap_splits_for_view,
                                 *zap_amount.read(),
                             );
+                            let is_single_forward = allocs.len() == 1;
                             rsx! {
-                                div { class: "rounded-lg border border-border bg-muted/40 p-3 space-y-1.5",
+                                div {
+                                    class: if is_single_forward {
+                                        "rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 space-y-1.5"
+                                    } else {
+                                        "rounded-lg border border-border bg-muted/40 p-3 space-y-1.5"
+                                    },
                                     div { class: "text-xs font-semibold text-foreground",
-                                        "Zap Split ({allocs.len()} recipients)"
+                                        if is_single_forward {
+                                            "Zap Forwarding (100% forwarded to another recipient)"
+                                        } else {
+                                            "Zap Split ({allocs.len()} recipients)"
+                                        }
                                     }
                                     for alloc in allocs {
                                         {
@@ -2600,11 +2923,6 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                             oninput: move |e| zap_message.set(e.value()),
                         }
                     }
-                    if let Some(err) = error_msg.read().as_ref() {
-                        div { class: "bg-red-500/10 border border-red-500/20 text-red-500 p-3 rounded",
-                            "{err}"
-                        }
-                    }
                     div { class: "flex gap-2 pt-2",
                         button {
                             class: "flex-1 bg-secondary text-secondary-foreground px-4 py-2 rounded hover:bg-secondary/90 transition",
@@ -2653,5 +2971,57 @@ mod tests {
         assert!(validate_zap_amount(21, Some(21), Some(100)).is_ok());
         assert!(validate_zap_amount(100, Some(21), Some(100)).is_ok());
         assert!(validate_zap_amount(101, Some(21), Some(100)).is_err());
+    }
+
+    #[test]
+    fn split_leg_retry_never_retries_paid_or_ambiguous_legs() {
+        assert!(split_leg_eligible_for_retry(&SplitLegStatus::Pending));
+        assert!(split_leg_eligible_for_retry(&SplitLegStatus::Failed {
+            reason: "no route".to_string(),
+        }));
+        assert!(!split_leg_eligible_for_retry(&SplitLegStatus::Paid {
+            via: "NWC".to_string(),
+        }));
+        assert!(!split_leg_eligible_for_retry(&SplitLegStatus::Ambiguous {
+            reason: "timeout".to_string(),
+            confirmed_manual_override: false,
+        }));
+        assert!(!split_leg_eligible_for_retry(&SplitLegStatus::Ambiguous {
+            reason: "timeout".to_string(),
+            confirmed_manual_override: true,
+        }));
+    }
+
+    #[test]
+    fn zap_split_banner_surfaces_single_recipient_forwarding() {
+        use nostrblue_protocol::zap_splits::ZapSplit;
+        let author = "aa".repeat(32);
+        let beneficiary = "bb".repeat(32);
+        let same_author_split = vec![ZapSplit {
+            pubkey_hex: author.to_uppercase(),
+            relay_hint: None,
+            weight: 1,
+        }];
+        let forwarded_split = vec![ZapSplit {
+            pubkey_hex: beneficiary.clone(),
+            relay_hint: None,
+            weight: 1,
+        }];
+        let multi_split = vec![
+            ZapSplit {
+                pubkey_hex: author.clone(),
+                relay_hint: None,
+                weight: 1,
+            },
+            ZapSplit {
+                pubkey_hex: beneficiary,
+                relay_hint: None,
+                weight: 1,
+            },
+        ];
+        assert!(!should_show_zap_split_banner(&[], &author));
+        assert!(!should_show_zap_split_banner(&same_author_split, &author));
+        assert!(should_show_zap_split_banner(&forwarded_split, &author));
+        assert!(should_show_zap_split_banner(&multi_split, &author));
     }
 }

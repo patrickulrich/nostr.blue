@@ -827,9 +827,9 @@ pub fn parse_job_feedback_with_bid(
                         decoded_msats
                     );
                     return Some(DvmJobStatus::Error(format!(
-                        "DVM invoice amount ({} sats) does not match quoted amount ({} sats)",
-                        decoded_msats / 1000,
-                        claimed_msats / 1000,
+                        "DVM invoice amount ({}) does not match quoted amount ({})",
+                        format_msats_as_sats(decoded_msats),
+                        format_msats_as_sats(claimed_msats),
                     )));
                 }
                 if let Some(bid) = max_bid_msats
@@ -878,6 +878,42 @@ pub fn parse_job_feedback_with_bid(
     }
 }
 
+/// Format millisatoshis cleanly for DVM UI/error labels, preserving fractional
+/// satoshi precision (e.g. `10_000` -> `"10 sats"`, `10_500` -> `"10.5 sats"`,
+/// `500` -> `"0.5 sats"`).
+pub fn format_msats_as_sats(msats: u64) -> String {
+    let whole = msats / 1000;
+    let rem = msats % 1000;
+    if rem == 0 {
+        format!("{whole} sats")
+    } else {
+        let frac = format!("{rem:03}");
+        let trimmed = frac.trim_end_matches('0');
+        format!("{whole}.{trimmed} sats")
+    }
+}
+
+/// Minimum payment wait window granted once a DVM sends `payment-required`
+/// so users have ample time to pay via instant wallet or external QR scan.
+const DVM_PAYMENT_WAIT_MIN_SECS: u64 = 300;
+/// Maximum payment wait window granted for a single `payment-required` event.
+const DVM_PAYMENT_WAIT_MAX_SECS: u64 = 600;
+/// Hard ceiling on total DVM job watcher lifetime across payment + processing
+/// extensions so misbehaving providers cannot hold a subscription open forever.
+const DVM_JOB_MAX_TOTAL_SECS: u64 = 900;
+
+/// Compute the extended timeout window when a DVM requests payment for a job.
+/// Uses the BOLT11 invoice's remaining lifetime when available, clamped into
+/// `[DVM_PAYMENT_WAIT_MIN_SECS, DVM_PAYMENT_WAIT_MAX_SECS]`.
+fn compute_payment_wait_window(bolt11: Option<&str>, now_secs: u64) -> Duration {
+    let secs = bolt11
+        .and_then(|raw| raw.trim().parse::<lightning_invoice::Bolt11Invoice>().ok())
+        .and_then(|inv| inv.expires_at())
+        .map(|exp| exp.as_secs().saturating_sub(now_secs))
+        .unwrap_or(DVM_PAYMENT_WAIT_MIN_SECS)
+        .clamp(DVM_PAYMENT_WAIT_MIN_SECS, DVM_PAYMENT_WAIT_MAX_SECS);
+    Duration::from_secs(secs)
+}
 /// Execute any NIP-90 job (`kind 5000..=5999`) using a **listen-first `ReqWatcher`**
 /// that streams live `kind 7000` feedback (`processing` / `payment-required` / `error`)
 /// and resolves immediately when `kind (job_kind + 1000)` arrives.
@@ -1004,47 +1040,102 @@ where
 
     on_status(DvmJobStatus::WaitingForResponse);
 
-    enum WatchOutcome {
+    enum WatchStep {
         Result(Event),
         Error(String),
+        ExtendTimeout {
+            next_timeout: Duration,
+            awaiting_payment: bool,
+        },
     }
 
     let max_bid_msats = input.bid_msats;
     let req_id_hex = request_id.to_hex();
-    let (outcome, _end) = watcher
-        .wait(timeout, |ev| {
-            let mut next_outcome: Option<WatchOutcome> = None;
-            // Strictly authenticate every response and feedback event against the
-            // requested provider pubkey and request event ID.
-            let references_request = ev.tags.iter().any(|t| {
-                let s = t.as_slice();
-                s.len() >= 2 && s[0] == "e" && s[1].eq_ignore_ascii_case(&req_id_hex)
-            });
-            if ev.pubkey == provider_pubkey && references_request {
-                if ev.kind.as_u16() == result_kind {
-                    next_outcome = Some(WatchOutcome::Result(ev));
-                } else if ev.kind.as_u16() == KIND_JOB_FEEDBACK
-                    && let Some(status) = parse_job_feedback_with_bid(&ev, max_bid_msats)
-                {
-                    match &status {
-                        DvmJobStatus::Error(msg) => {
-                            on_status(status.clone());
-                            next_outcome = Some(WatchOutcome::Error(msg.clone()));
-                        }
-                        _ => {
-                            on_status(status);
+    let started_at_secs = crate::platform::timestamp::now_secs();
+    let mut current_timeout = timeout;
+    let mut awaiting_payment = false;
+    let mut extensions_used: u8 = 0;
+
+    let final_outcome: Option<Result<Event, String>> = loop {
+        let elapsed_secs = crate::platform::timestamp::now_secs().saturating_sub(started_at_secs);
+        let remaining_total_secs = DVM_JOB_MAX_TOTAL_SECS.saturating_sub(elapsed_secs);
+        if remaining_total_secs == 0 {
+            break None;
+        }
+        let step_timeout = current_timeout.min(Duration::from_secs(remaining_total_secs));
+
+        let (step, _end) = watcher
+            .wait(step_timeout, |ev| {
+                let mut next_step: Option<WatchStep> = None;
+                // Strictly authenticate every response and feedback event against the
+                // requested provider pubkey and request event ID.
+                let references_request = ev.tags.iter().any(|t| {
+                    let s = t.as_slice();
+                    s.len() >= 2 && s[0] == "e" && s[1].eq_ignore_ascii_case(&req_id_hex)
+                });
+                if ev.pubkey == provider_pubkey && references_request {
+                    if ev.kind.as_u16() == result_kind {
+                        next_step = Some(WatchStep::Result(ev));
+                    } else if ev.kind.as_u16() == KIND_JOB_FEEDBACK
+                        && let Some(status) = parse_job_feedback_with_bid(&ev, max_bid_msats)
+                    {
+                        match &status {
+                            DvmJobStatus::Error(msg) => {
+                                on_status(status.clone());
+                                next_step = Some(WatchStep::Error(msg.clone()));
+                            }
+                            DvmJobStatus::PaymentRequired { bolt11, .. } => {
+                                let now = crate::platform::timestamp::now_secs();
+                                let pay_window =
+                                    compute_payment_wait_window(bolt11.as_deref(), now);
+                                on_status(status);
+                                next_step = Some(WatchStep::ExtendTimeout {
+                                    next_timeout: pay_window,
+                                    awaiting_payment: true,
+                                });
+                            }
+                            DvmJobStatus::Processing { .. } => {
+                                on_status(status);
+                                // Grant a fresh execution window once the DVM
+                                // acknowledges payment or emits progress updates.
+                                next_step = Some(WatchStep::ExtendTimeout {
+                                    next_timeout: timeout.max(Duration::from_secs(60)),
+                                    awaiting_payment: false,
+                                });
+                            }
+                            _ => {
+                                on_status(status);
+                            }
                         }
                     }
                 }
+                async move { next_step }
+            })
+            .await;
+
+        match step {
+            Some(WatchStep::Result(ev)) => break Some(Ok(ev)),
+            Some(WatchStep::Error(msg)) => break Some(Err(msg)),
+            Some(WatchStep::ExtendTimeout {
+                next_timeout,
+                awaiting_payment: next_awaiting_payment,
+            }) => {
+                awaiting_payment = next_awaiting_payment;
+                if extensions_used < 12 {
+                    extensions_used += 1;
+                    current_timeout = next_timeout;
+                    continue;
+                }
+                break None;
             }
-            async move { next_outcome }
-        })
-        .await;
+            None => break None,
+        }
+    };
 
     watcher.close().await;
 
-    match outcome {
-        Some(WatchOutcome::Result(ev)) => {
+    match final_outcome {
+        Some(Ok(ev)) => {
             on_status(DvmJobStatus::Completed);
             Ok(DvmJobResult {
                 content: ev.content.clone(),
@@ -1052,10 +1143,14 @@ where
                 event: ev,
             })
         }
-        Some(WatchOutcome::Error(msg)) => Err(msg),
+        Some(Err(msg)) => Err(msg),
         None => {
-            let msg = "DVM response timed out. The provider may be offline or awaiting payment."
-                .to_string();
+            let msg = if awaiting_payment {
+                "DVM payment window expired before payment was completed.".to_string()
+            } else {
+                "DVM response timed out. The provider may be offline or awaiting payment."
+                    .to_string()
+            };
             on_status(DvmJobStatus::Error(msg.clone()));
             Err(msg)
         }
@@ -1519,6 +1614,47 @@ mod tests {
             Some(DvmJobStatus::Processing {
                 message: Some("Generating summary...".to_string()),
             })
+        );
+    }
+
+    #[test]
+    fn format_msats_and_payment_wait_window_handle_fractional_sats_and_expiry() {
+        assert_eq!(format_msats_as_sats(10_000), "10 sats");
+        assert_eq!(format_msats_as_sats(10_500), "10.5 sats");
+        assert_eq!(format_msats_as_sats(500), "0.5 sats");
+        assert_eq!(format_msats_as_sats(1_001), "1.001 sats");
+
+        let now = platform::timestamp::now_secs();
+        let inv = build_test_bolt11(Some(10_500));
+        // Fractional-sat invoice parses cleanly and reports exact msats.
+        let dvm = Keys::generate();
+        let ev = sign_event(
+            &dvm,
+            KIND_JOB_FEEDBACK,
+            "",
+            vec![
+                Tag::parse(["status", "payment-required"]).unwrap(),
+                Tag::parse(["amount", "10500", &inv]).unwrap(),
+            ],
+            55,
+        );
+        assert_eq!(
+            parse_job_feedback(&ev),
+            Some(DvmJobStatus::PaymentRequired {
+                amount_msats: Some(10_500),
+                bolt11: Some(inv.clone()),
+                message: None,
+            })
+        );
+
+        // Payment wait window grants >= 300s (clamped to <= 600s) so paid DVM
+        // jobs never time out at the 30s/45s initial request timeout.
+        let window = compute_payment_wait_window(Some(&inv), now);
+        assert!(window >= Duration::from_secs(DVM_PAYMENT_WAIT_MIN_SECS));
+        assert!(window <= Duration::from_secs(DVM_PAYMENT_WAIT_MAX_SECS));
+        assert_eq!(
+            compute_payment_wait_window(None, now),
+            Duration::from_secs(DVM_PAYMENT_WAIT_MIN_SECS)
         );
     }
 }

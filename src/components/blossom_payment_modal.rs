@@ -40,9 +40,13 @@ fn PaymentModalInner(prompt: PaymentPrompt) -> Element {
     let mut error = use_signal(|| None::<String>);
     let mut ambiguous_warning = use_signal(|| None::<String>);
     let mut paying = use_signal(|| false);
+    let mut manual_preimage = use_signal(String::new);
+    let mut preimage_error = use_signal(|| None::<String>);
 
     let server = prompt.server.clone();
     let sha = prompt.sha256.clone();
+    let operation = prompt.operation;
+    let cursor = prompt.cursor.clone();
     let op_verb = prompt.operation.verb();
 
     let lightning: Option<LightningDetails> = prompt.lightning_request().and_then(|r| {
@@ -150,14 +154,20 @@ fn PaymentModalInner(prompt: PaymentPrompt) -> Element {
         status.set(None);
         error.set(None);
         ambiguous_warning.set(None);
+        manual_preimage.set(String::new());
+        preimage_error.set(None);
     };
 
     let server_for_pay = server.clone();
     let sha_for_pay = sha.clone();
+    let cursor_for_pay = cursor.clone();
     let target_for_pay = lightning_target.clone();
     #[cfg(feature = "cashu")]
     let cashu_for_pay = cashu.clone();
     let lightning_for_qr = lightning.clone();
+    let server_for_preimage = server.clone();
+    let sha_for_preimage = sha.clone();
+    let cursor_for_preimage = cursor.clone();
 
     let handle_execute = {
         let active_rail = active_rail.clone();
@@ -172,9 +182,11 @@ fn PaymentModalInner(prompt: PaymentPrompt) -> Element {
             paying.set(true);
             error.set(None);
             status.set(None);
+            preimage_error.set(None);
 
             let server = server_for_pay.clone();
             let sha = sha_for_pay.clone();
+            let cursor = cursor_for_pay.clone();
             let target = target_for_pay.clone();
             #[cfg(feature = "cashu")]
             let cashu_details = cashu_for_pay.clone();
@@ -193,7 +205,7 @@ fn PaymentModalInner(prompt: PaymentPrompt) -> Element {
                     }
                     match blossom_payment::pay_with_cashu(&details).await {
                         Ok(proof) => {
-                            submit_proof(&server, &sha, proof);
+                            submit_proof(&server, &sha, operation, cursor.as_deref(), proof);
                         }
                         Err(e) => error.set(Some(e)),
                     }
@@ -222,6 +234,8 @@ fn PaymentModalInner(prompt: PaymentPrompt) -> Element {
                             submit_proof(
                                 &server,
                                 &sha,
+                                operation,
+                                cursor.as_deref(),
                                 BlossomPaymentProof {
                                     method: "lightning".to_string(),
                                     proof,
@@ -231,6 +245,8 @@ fn PaymentModalInner(prompt: PaymentPrompt) -> Element {
                             submit_proof(
                                 &server,
                                 &sha,
+                                operation,
+                                cursor.as_deref(),
                                 BlossomPaymentProof {
                                     method: "cashu".to_string(),
                                     proof,
@@ -238,9 +254,9 @@ fn PaymentModalInner(prompt: PaymentPrompt) -> Element {
                             );
                         } else {
                             // Some wallets settle BOLT11 without returning a preimage.
-                            // Show a clear note so the user can retry the request or paste preimage.
+                            // Show a clear note and expose manual preimage entry below.
                             status.set(Some(
-                                "Payment settled, but the wallet did not return a preimage for automatic BUD-07 retry."
+                                "Payment settled, but the wallet did not return a preimage. Paste your 64-character hex preimage below to complete the request."
                                     .to_string(),
                             ));
                         }
@@ -328,6 +344,7 @@ fn PaymentModalInner(prompt: PaymentPrompt) -> Element {
                     on_select: move |id: String| {
                         selected_rail.set(Some(id));
                         error.set(None);
+                        preimage_error.set(None);
                     },
                     compact: true,
                 }
@@ -391,6 +408,79 @@ fn PaymentModalInner(prompt: PaymentPrompt) -> Element {
                     }
                 }
 
+                // Manual preimage submission path: shown on the External QR rail,
+                // or whenever a Lightning wallet settled / left an ambiguous outcome
+                // without returning the preimage automatically.
+                if let Some(ref details) = lightning_for_qr {
+                    if active_rail.as_deref() == Some(rail_ids::EXTERNAL_QR)
+                        || ambiguous_warning.read().is_some()
+                        || status
+                            .read()
+                            .as_deref()
+                            .is_some_and(|s| s.contains("preimage"))
+                    {
+                        {
+                            let inv_for_verify = details.invoice.clone();
+                            let srv_submit = server_for_preimage.clone();
+                            let sha_submit = sha_for_preimage.clone();
+                            let cursor_submit = cursor_for_preimage.clone();
+                            rsx! {
+                                div { class: "space-y-2 pt-2 border-t border-border/70",
+                                    label {
+                                        class: "block text-xs font-medium text-foreground",
+                                        "Paid externally? Paste payment preimage (64-char hex)"
+                                    }
+                                    div { class: "flex gap-2",
+                                        input {
+                                            r#type: "text",
+                                            class: "flex-1 min-w-0 px-3 py-2 rounded-xl border border-border bg-background text-foreground font-mono text-xs focus:outline-hidden focus:ring-2 focus:ring-primary/40",
+                                            placeholder: "64-character hex preimage…",
+                                            value: "{manual_preimage}",
+                                            oninput: move |evt| {
+                                                manual_preimage.set(evt.value());
+                                                preimage_error.set(None);
+                                            },
+                                        }
+                                        button {
+                                            r#type: "button",
+                                            disabled: manual_preimage.read().trim().is_empty(),
+                                            class: "px-3.5 py-2 text-xs font-semibold rounded-xl bg-primary text-primary-foreground hover:bg-primary/90 disabled:opacity-50 transition shrink-0 cursor-pointer",
+                                            onclick: move |_| {
+                                                let raw = manual_preimage.read().clone();
+                                                match verify_preimage_for_invoice(&raw, &inv_for_verify) {
+                                                    Ok(valid_hex) => {
+                                                        preimage_error.set(None);
+                                                        submit_proof(
+                                                            &srv_submit,
+                                                            &sha_submit,
+                                                            operation,
+                                                            cursor_submit.as_deref(),
+                                                            BlossomPaymentProof {
+                                                                method: "lightning".to_string(),
+                                                                proof: valid_hex,
+                                                            },
+                                                        );
+                                                    }
+                                                    Err(msg) => {
+                                                        preimage_error.set(Some(msg));
+                                                    }
+                                                }
+                                            },
+                                            "Submit Preimage"
+                                        }
+                                    }
+                                    if let Some(perr) = preimage_error.read().as_ref() {
+                                        div { class: "p-2 rounded-xl bg-destructive/10 border border-destructive/25 text-destructive text-xs flex items-center gap-2",
+                                            AlertTriangleIcon { class: "w-3.5 h-3.5 shrink-0".to_string() }
+                                            span { "{perr}" }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 if let Some(warn) = ambiguous_warning.read().as_ref() {
                     div { class: "p-3 rounded-xl bg-amber-500/12 border border-amber-500/30 text-amber-800 dark:text-amber-200 text-xs space-y-1",
                         p { class: "font-semibold flex items-center gap-1.5",
@@ -442,5 +532,81 @@ fn PaymentModalInner(prompt: PaymentPrompt) -> Element {
                 }
             }
         }
+    }
+}
+
+/// Validate a user-supplied 64-character hex Lightning preimage locally
+/// against the BOLT11 invoice's `payment_hash` (`SHA256(preimage) == payment_hash`).
+/// Returns the normalized lowercase 64-character hex preimage on success.
+fn verify_preimage_for_invoice(preimage_input: &str, bolt11: &str) -> Result<String, String> {
+    let trimmed = preimage_input.trim();
+    if trimmed.len() != 64 || !trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(
+            "Preimage must be a 64-character hexadecimal string (32 bytes).".to_string(),
+        );
+    }
+    let preimage_bytes = hex::decode(trimmed)
+        .map_err(|_| "Preimage contains invalid hexadecimal characters.".to_string())?;
+    let invoice: lightning_invoice::Bolt11Invoice = bolt11
+        .trim()
+        .parse()
+        .map_err(|e| format!("Failed to parse Lightning invoice: {e}"))?;
+    use sha2::{Digest, Sha256};
+    let computed_hash = Sha256::digest(&preimage_bytes);
+    let expected_hash: &[u8] = invoice.payment_hash().as_ref();
+    if computed_hash.as_slice() != expected_hash {
+        return Err(
+            "Preimage does not match this invoice's payment hash. Double-check the preimage from your wallet."
+                .to_string(),
+        );
+    }
+    Ok(trimmed.to_ascii_lowercase())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::verify_preimage_for_invoice;
+
+    fn signed_invoice_for_preimage(preimage: &[u8; 32]) -> String {
+        use bitcoin::hashes::{sha256::Hash as Sha256, Hash as _};
+        use bitcoin::secp256k1::{ecdsa::RecoverableSignature, Message, Secp256k1, SecretKey};
+        use lightning_invoice::{Currency, InvoiceBuilder, PaymentSecret};
+        let secp = Secp256k1::new();
+        let secret = SecretKey::from_slice(&[0x55; 32]).unwrap();
+        let now = crate::platform::timestamp::now_secs();
+        InvoiceBuilder::new(Currency::Bitcoin)
+            .amount_milli_satoshis(10_000)
+            .description("blossom external qr test".to_string())
+            .payment_hash(Sha256::hash(preimage))
+            .payment_secret(PaymentSecret([0x66; 32]))
+            .duration_since_epoch(std::time::Duration::from_secs(now))
+            .expiry_time(std::time::Duration::from_secs(3600))
+            .min_final_cltv_expiry_delta(40)
+            .build_signed(|hash: &Message| -> RecoverableSignature {
+                secp.sign_ecdsa_recoverable(hash, &secret)
+            })
+            .unwrap()
+            .to_string()
+    }
+
+    #[test]
+    fn verify_preimage_accepts_matching_hex_and_normalizes_case() {
+        let preimage = [0xABu8; 32];
+        let bolt11 = signed_invoice_for_preimage(&preimage);
+        let upper = hex::encode_upper(preimage);
+        let verified = verify_preimage_for_invoice(&format!("  {upper}  "), &bolt11)
+            .expect("matching preimage must succeed");
+        assert_eq!(verified, hex::encode(preimage));
+    }
+
+    #[test]
+    fn verify_preimage_rejects_malformed_or_mismatched_preimage() {
+        let preimage = [0x12u8; 32];
+        let bolt11 = signed_invoice_for_preimage(&preimage);
+        assert!(verify_preimage_for_invoice("abcd", &bolt11).is_err());
+        assert!(verify_preimage_for_invoice(&"z".repeat(64), &bolt11).is_err());
+        let wrong = hex::encode([0x34u8; 32]);
+        let err = verify_preimage_for_invoice(&wrong, &bolt11).unwrap_err();
+        assert!(err.contains("does not match"), "unexpected error: {err}");
     }
 }

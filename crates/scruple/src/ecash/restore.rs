@@ -4,13 +4,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use scruple_cash_core::{
     compute_commitment, compute_note_id, compute_nullifier, decrypt_recovery_hint, derive_hint_tag,
-    derive_note_secret, Hash32, HintTag, MonotonicCounterTracker,
-    NullifierState, RestoreRequest, RestoreResponse,
+    derive_note_secret, CompactNote, Hash32, HintTag, MonotonicCounterTracker, NullifierState,
+    RestoreHintEntry, RestoreRequest, RestoreResponse, TokenV1, BEARER_LOCK_HASH, TOKEN_VERSION_V1,
 };
 
 use super::engine::*;
 use super::state::{
-    EcashNote, EcashTxKind, EcashTxRecord,
+    EcashNote, EcashTxKind, EcashTxRecord, FederationRecord, OutgoingTokenRecord,
+    OutgoingTokenStatus,
 };
 use crate::error::{ScrupleError, ScrupleResult};
 use crate::traits::{
@@ -25,28 +26,18 @@ where
     P: StarkProverBackend,
     C: ScrupleClock,
 {
-
-    /// Targeted `/v1/restore` probe for a single allocated HD output `(tree_id, counter, expected_cm)`
-    /// used when a `409/4002` conflict occurs after the swap succeeded before crash and the server's
-    /// idempotency cache already expired.
-    pub(crate) async fn reconcile_hd_output_via_restore(
-        &mut self,
-        fed_id: &Hash32,
-        tree_id: u32,
-        counter: u32,
-        expected_amount: u64,
-        secret: &Hash32,
-        expected_cm: &Hash32,
-    ) -> ScrupleResult<Option<EcashNote>> {
-        let fed_rec = self.federation_rec(fed_id)?.clone();
-        let tag = derive_hint_tag(secret);
-        let padded_tags = build_padded_restore_batch(&[tag]);
+    /// Privacy-padded multiples-of-64 `/v1/restore` query across `>= N - M + 1` guardians
+    /// (multi-guardian union so up to `f = N - M` Byzantine guardians cannot censor hints).
+    async fn fetch_restore_hints_union(
+        &self,
+        fed_rec: &FederationRecord,
+        real_tags: &[HintTag],
+    ) -> ScrupleResult<Vec<RestoreHintEntry>> {
+        let padded_tags = build_padded_restore_batch(real_tags);
         let restore_req = RestoreRequest {
             hint_tags: padded_tags,
         };
-        let all_hints = if fed_rec.info.custody.guardians_total > 1
-            && fed_rec.guardian_urls.len() > 1
-        {
+        if fed_rec.info.custody.guardians_total > 1 && fed_rec.guardian_urls.len() > 1 {
             let results = self
                 .post_json_fanout::<_, RestoreResponse>(
                     &fed_rec.guardian_urls,
@@ -80,12 +71,12 @@ where
             }
             if ok_count < min_honest {
                 return Err(last_err.unwrap_or_else(|| {
-                    ScrupleError::InvalidAttestation(
-                        "targeted /v1/restore failed to reach >= N-M+1 guardians".into(),
-                    )
+                    ScrupleError::InvalidAttestation(format!(
+                        "/v1/restore received {ok_count} valid responses < required {min_honest}"
+                    ))
                 }));
             }
-            unioned
+            Ok(unioned)
         } else {
             let resp: RestoreResponse = self
                 .post_json_failover(
@@ -96,8 +87,25 @@ where
                     true,
                 )
                 .await?;
-            resp.hints
-        };
+            Ok(resp.hints)
+        }
+    }
+
+    /// Targeted `/v1/restore` probe for a single allocated HD output `(tree_id, counter, expected_cm)`
+    /// used when a `409/4002` conflict occurs after the swap succeeded before crash and the server's
+    /// idempotency cache already expired.
+    pub(crate) async fn reconcile_hd_output_via_restore(
+        &mut self,
+        fed_id: &Hash32,
+        tree_id: u32,
+        counter: u32,
+        expected_amount: u64,
+        secret: &Hash32,
+        expected_cm: &Hash32,
+    ) -> ScrupleResult<Option<EcashNote>> {
+        let fed_rec = self.federation_rec(fed_id)?.clone();
+        let tag = derive_hint_tag(secret);
+        let all_hints = self.fetch_restore_hints_union(&fed_rec, &[tag]).await?;
 
         for entry in all_hints {
             if entry.tree_id != tree_id || entry.tag != tag {
@@ -138,9 +146,113 @@ where
         Ok(None)
     }
 
+    /// Targeted `/v1/restore` probe for a single deterministic outgoing bearer send secret
+    /// (`scruple-ecash-send-secret-v1`) when a `409/4002` conflict happens after a send swap
+    /// committed before a crash and the server's idempotency cache already expired.
+    ///
+    /// If the outgoing bearer note is still `Unspent` on the mint, reconstructs its `scashA...`
+    /// token strictly into `self.state.outgoing_tokens` (`OutgoingTokenStatus::Unclaimed`) so
+    /// the user can re-copy or 1-click reclaim it — NEVER into spendable `self.state.notes`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn reconcile_outgoing_send_via_restore(
+        &mut self,
+        fed_id: &Hash32,
+        tree_id: u32,
+        expected_amount: u64,
+        fee_grains: u64,
+        secret: &Hash32,
+        expected_cm: &Hash32,
+        memo: &str,
+        gateway_url: &str,
+        suite_id: u8,
+    ) -> ScrupleResult<Option<OutgoingTokenRecord>> {
+        let fed_rec = self.federation_rec(fed_id)?.clone();
+        let tag = derive_hint_tag(secret);
+        let all_hints = self.fetch_restore_hints_union(&fed_rec, &[tag]).await?;
+
+        for entry in all_hints {
+            if entry.tree_id != tree_id || entry.tag != tag {
+                continue;
+            }
+            let Ok(pt) = decrypt_recovery_hint(secret, &entry.ciphertext) else {
+                continue;
+            };
+            if pt.amount != expected_amount || pt.lock_hash != BEARER_LOCK_HASH {
+                continue;
+            }
+            let cm = compute_commitment(
+                fed_id,
+                tree_id,
+                pt.amount,
+                &pt.lock_hash,
+                &compute_note_id(secret),
+            )?;
+            if cm != *expected_cm {
+                continue;
+            }
+            let _ = self
+                .fetch_verified_subtree_path(fed_id, tree_id, entry.leaf_index, &cm, None)
+                .await?;
+            let nf = compute_nullifier(fed_id, tree_id, &cm, secret);
+            let states = self.checkstate_padded(fed_id, tree_id, &[nf]).await?;
+            if !matches!(states.first(), Some(NullifierState::Unspent)) {
+                return Ok(None);
+            }
+            let nf_hex = hex::encode(nf);
+            if let Some(existing) = self
+                .state
+                .outgoing_tokens
+                .iter()
+                .find(|t| t.fed_id == *fed_id && t.nullifiers_hex.iter().any(|h| h == &nf_hex))
+                .cloned()
+            {
+                return Ok(Some(existing));
+            }
+            let resolved_gw = if gateway_url.is_empty() {
+                fed_rec.guardian_urls.first().cloned().unwrap_or_default()
+            } else {
+                gateway_url.to_string()
+            };
+            let encoded = TokenV1 {
+                version: TOKEN_VERSION_V1,
+                suite_id,
+                fed_id: *fed_id,
+                gateway_url: resolved_gw,
+                memo: memo.to_string(),
+                notes: vec![CompactNote {
+                    tree_id,
+                    leaf_index: entry.leaf_index,
+                    amount: pt.amount,
+                    secret: *secret,
+                    lock_desc: None,
+                }],
+            }
+            .encode_string()?;
+            let out_id = self.state.allocate_local_id("out");
+            let record = OutgoingTokenRecord {
+                id: out_id,
+                fed_id: *fed_id,
+                amount_grains: pt.amount,
+                fee_grains,
+                memo: memo.to_string(),
+                token: encoded,
+                tree_id,
+                leaf_indices: vec![entry.leaf_index],
+                nullifiers_hex: vec![nf_hex],
+                created_at: self.clock.now_secs(),
+                status: OutgoingTokenStatus::Unclaimed,
+            };
+            self.state.outgoing_tokens.insert(0, record.clone());
+            self.state.prune_outgoing_tokens();
+            return Ok(Some(record));
+        }
+        Ok(None)
+    }
+
     /// Privacy-preserving BIP-39 restore across a joined federation using padded
     /// multiples-of-64 `/v1/restore` batches + multiples-of-32 `/v1/checkstate`,
-    /// strictly advancing monotonic HD counters (`max + 1 + 16`).
+    /// strictly advancing monotonic HD counters (`max + 1 + 16`) for BOTH owned notes
+    /// (`scruple-ecash-secret-v1`) and outgoing sends (`scruple-ecash-send-secret-v1`).
     pub async fn restore_federation(
         &mut self,
         fed_id: &Hash32,
@@ -149,6 +261,7 @@ where
         let gap = gap_limit.max(1);
         let (info, _root) = self.sync_federation(fed_id).await?;
         let fed_rec = self.federation_rec(fed_id)?.clone();
+        let gateway_url = fed_rec.guardian_urls.first().cloned().unwrap_or_default();
 
         let mut tree_ids: Vec<u32> = info.trees.retired_trees.iter().map(|t| t.tree_id).collect();
         if !tree_ids.contains(&info.trees.active_tree_id) {
@@ -163,6 +276,13 @@ where
             .filter(|n| n.fed_id == *fed_id)
             .map(|n| (n.tree_id, n.leaf_index))
             .collect();
+        let mut existing_outgoing_nfs: BTreeSet<String> = self
+            .state
+            .outgoing_tokens
+            .iter()
+            .filter(|t| t.fed_id == *fed_id)
+            .flat_map(|t| t.nullifiers_hex.iter().cloned())
+            .collect();
 
         let fed_key = hex::encode(fed_id);
         let mut total_hints_found = 0usize;
@@ -172,6 +292,7 @@ where
         let mut overall_max_discovered: Option<u32> = None;
 
         for &tree_id in &tree_ids {
+            // ── Scan 1: Owned notes (`scruple-ecash-secret-v1`) ──────────────────
             let mut next_scan = 0u32;
             let mut consecutive_misses = 0u32;
             let mut max_discovered: Option<u32> = None;
@@ -190,66 +311,7 @@ where
                     real_tags.push(tag);
                 }
 
-                let padded_tags = build_padded_restore_batch(&real_tags);
-                let restore_req = RestoreRequest {
-                    hint_tags: padded_tags,
-                };
-                // Multi-guardian BFT restore: union hints across `>= N - M + 1` guardians
-                // so up to `f = N - M` Byzantine guardians cannot censor recovery hints.
-                let all_hints = if fed_rec.info.custody.guardians_total > 1
-                    && fed_rec.guardian_urls.len() > 1
-                {
-                    let results = self
-                        .post_json_fanout::<_, RestoreResponse>(
-                            &fed_rec.guardian_urls,
-                            fed_rec.cors_proxy_url.as_deref(),
-                            "/v1/restore",
-                            &restore_req,
-                            true,
-                        )
-                        .await?;
-                    let min_honest = usize::from(
-                        fed_rec
-                            .info
-                            .custody
-                            .guardians_total
-                            .saturating_sub(fed_rec.info.custody.threshold)
-                            .saturating_add(1),
-                    )
-                    .min(fed_rec.guardian_urls.len())
-                    .max(1);
-                    let mut ok_count = 0usize;
-                    let mut last_err: Option<ScrupleError> = None;
-                    let mut unioned = Vec::new();
-                    for (_u, r) in results {
-                        match r {
-                            Ok(resp) => {
-                                ok_count += 1;
-                                unioned.extend(resp.hints);
-                            }
-                            Err(e) => last_err = Some(e),
-                        }
-                    }
-                    if ok_count < min_honest {
-                        return Err(last_err.unwrap_or_else(|| {
-                            ScrupleError::InvalidAttestation(format!(
-                                "/v1/restore received {ok_count} valid responses < required {min_honest}"
-                            ))
-                        }));
-                    }
-                    unioned
-                } else {
-                    let resp: RestoreResponse = self
-                        .post_json_failover(
-                            &fed_rec.guardian_urls,
-                            fed_rec.cors_proxy_url.as_deref(),
-                            "/v1/restore",
-                            &restore_req,
-                            true,
-                        )
-                        .await?;
-                    resp.hints
-                };
+                let all_hints = self.fetch_restore_hints_union(&fed_rec, &real_tags).await?;
 
                 let mut matched = BTreeSet::new();
                 for entry in all_hints {
@@ -304,12 +366,14 @@ where
                 next_counters.insert(tree_id, self.state.counters.peek(fed_id, tree_id));
             }
 
+            let mut tree_root = None;
+            let now_secs = self.clock.now_secs();
             if !candidates.is_empty() {
                 let nfs: Vec<Hash32> = candidates.iter().map(|c| c.5).collect();
                 let states = self.checkstate_padded(fed_id, tree_id, &nfs).await?;
                 // Fetch ONE verified Merkle root per tree so every restored note in the same
                 // 1,024-leaf bucket hits the bounded subtree cache cleanly.
-                let tree_root = self
+                tree_root = self
                     .fetch_verified_root(
                         &info,
                         &fed_rec.guardian_urls,
@@ -320,7 +384,6 @@ where
                     )
                     .await
                     .ok();
-                let now_secs = self.clock.now_secs();
                 let mut failed_subtrees: Vec<String> = Vec::new();
                 for ((counter, secret, leaf_index, amount, lock_hash, _), st) in
                     candidates.into_iter().zip(states)
@@ -392,6 +455,178 @@ where
                         "restore discovered {} unspent note(s) whose Merkle subtree could not be verified — please re-run Rescan ({})",
                         failed_subtrees.len(),
                         failed_subtrees.join("; ")
+                    )));
+                }
+            }
+
+            // ── Scan 2: Deterministic outgoing sends (`scruple-ecash-send-secret-v1`) ──
+            // Recovers unclaimed outgoing bearer sends strictly into `state.outgoing_tokens`
+            // (Outbox for re-copy/1-click reclaim) — NEVER into spendable `state.notes` —
+            // while advancing `send_counters` across BOTH bearer and locked outgoing sends.
+            let mut next_send_scan = 0u32;
+            let mut send_consecutive_misses = 0u32;
+            let mut max_send_discovered: Option<u32> = None;
+            let mut seen_send_candidates: BTreeSet<(u32, u32)> = BTreeSet::new();
+            let mut send_candidates: Vec<(Hash32, u32, u64, Hash32)> = Vec::new();
+
+            while send_consecutive_misses < gap {
+                let window = 64u32.min(gap.saturating_sub(send_consecutive_misses).max(1));
+                let mut tag_to_send: BTreeMap<HintTag, (u32, Hash32)> = BTreeMap::new();
+                let mut real_tags = Vec::with_capacity(window as usize);
+                for offset in 0..window {
+                    let c = next_send_scan.saturating_add(offset);
+                    let secret = derive_send_note_secret(&self.master_seed, fed_id, tree_id, c);
+                    let tag = derive_hint_tag(&secret);
+                    tag_to_send.insert(tag, (c, *secret));
+                    real_tags.push(tag);
+                }
+
+                let all_hints = self.fetch_restore_hints_union(&fed_rec, &real_tags).await?;
+
+                let mut matched = BTreeSet::new();
+                for entry in all_hints {
+                    if entry.tree_id != tree_id {
+                        continue;
+                    }
+                    if let Some(&(counter, secret)) = tag_to_send.get(&entry.tag)
+                        && let Ok(pt) = decrypt_recovery_hint(&secret, &entry.ciphertext)
+                        && seen_send_candidates.insert((counter, entry.leaf_index))
+                    {
+                        let note_id = compute_note_id(&secret);
+                        if let Ok(cm) =
+                            compute_commitment(fed_id, tree_id, pt.amount, &pt.lock_hash, &note_id)
+                        {
+                            matched.insert(counter);
+                            max_send_discovered =
+                                Some(max_send_discovered.map_or(counter, |m| m.max(counter)));
+                            total_hints_found += 1;
+                            // Locked outgoing notes advance `send_counters` cleanly above,
+                            // while bearer outgoing notes are checked & reconstructed into Outbox.
+                            if pt.lock_hash == BEARER_LOCK_HASH {
+                                let nf = compute_nullifier(fed_id, tree_id, &cm, &secret);
+                                send_candidates.push((secret, entry.leaf_index, pt.amount, nf));
+                            }
+                        }
+                    }
+                }
+
+                for offset in 0..window {
+                    if matched.contains(&next_send_scan.saturating_add(offset)) {
+                        send_consecutive_misses = 0;
+                    } else {
+                        send_consecutive_misses += 1;
+                    }
+                }
+                next_send_scan = next_send_scan.saturating_add(window);
+            }
+
+            if let Some(max_sc) = max_send_discovered {
+                let _ = self.state.send_counters.record_restored_max(
+                    fed_id,
+                    tree_id,
+                    max_sc,
+                    MonotonicCounterTracker::RESTORE_SAFETY_MARGIN,
+                )?;
+            }
+
+            if !send_candidates.is_empty() {
+                let send_nfs: Vec<Hash32> = send_candidates.iter().map(|c| c.3).collect();
+                let states = self.checkstate_padded(fed_id, tree_id, &send_nfs).await?;
+                if tree_root.is_none() {
+                    tree_root = self
+                        .fetch_verified_root(
+                            &info,
+                            &fed_rec.guardian_urls,
+                            fed_rec.cors_proxy_url.as_deref(),
+                            tree_id,
+                            Some(fed_rec.last_attested_epoch_id),
+                            Some(fed_rec.last_attested_epoch_timestamp),
+                        )
+                        .await
+                        .ok();
+                }
+                let mut failed_send_subtrees: Vec<String> = Vec::new();
+                for ((secret, leaf_index, amount, nf), st) in
+                    send_candidates.into_iter().zip(states)
+                {
+                    if !matches!(st, NullifierState::Unspent) {
+                        continue;
+                    }
+                    let nf_hex = hex::encode(nf);
+                    if existing_outgoing_nfs.contains(&nf_hex) {
+                        continue;
+                    }
+                    let cm = compute_commitment(
+                        fed_id,
+                        tree_id,
+                        amount,
+                        &BEARER_LOCK_HASH,
+                        &compute_note_id(&secret),
+                    )?;
+                    let mut verified = false;
+                    let mut last_sub_err = None;
+                    for retry in 0..3u8 {
+                        let known = if retry == 0 { tree_root.as_ref() } else { None };
+                        match self
+                            .fetch_verified_subtree_path(fed_id, tree_id, leaf_index, &cm, known)
+                            .await
+                        {
+                            Ok(_) => {
+                                verified = true;
+                                break;
+                            }
+                            Err(e) => last_sub_err = Some(e),
+                        }
+                    }
+                    if verified {
+                        let encoded = TokenV1 {
+                            version: TOKEN_VERSION_V1,
+                            suite_id: info.suite_id,
+                            fed_id: *fed_id,
+                            gateway_url: gateway_url.clone(),
+                            memo: format!("Restored unclaimed send (tree {tree_id})"),
+                            notes: vec![CompactNote {
+                                tree_id,
+                                leaf_index,
+                                amount,
+                                secret,
+                                lock_desc: None,
+                            }],
+                        }
+                        .encode_string()?;
+                        let out_id = self.state.allocate_local_id("out");
+                        self.state.outgoing_tokens.insert(
+                            0,
+                            OutgoingTokenRecord {
+                                id: out_id,
+                                fed_id: *fed_id,
+                                amount_grains: amount,
+                                fee_grains: 0,
+                                memo: format!("Restored unclaimed send (tree {tree_id})"),
+                                token: encoded,
+                                tree_id,
+                                leaf_indices: vec![leaf_index],
+                                nullifiers_hex: vec![nf_hex.clone()],
+                                created_at: now_secs,
+                                status: OutgoingTokenStatus::Unclaimed,
+                            },
+                        );
+                        existing_outgoing_nfs.insert(nf_hex);
+                    } else {
+                        let err_msg = last_sub_err
+                            .map(|e| e.to_string())
+                            .unwrap_or_else(|| "subtree fetch failed".to_string());
+                        failed_send_subtrees
+                            .push(format!("outgoing tree {tree_id} leaf {leaf_index}: {err_msg}"));
+                    }
+                }
+                self.state.prune_outgoing_tokens();
+                if !failed_send_subtrees.is_empty() {
+                    let _ = self.save().await;
+                    return Err(ScrupleError::InvalidSubtree(format!(
+                        "restore discovered {} unclaimed outgoing send(s) whose Merkle subtree could not be verified — please re-run Rescan ({})",
+                        failed_send_subtrees.len(),
+                        failed_send_subtrees.join("; ")
                     )));
                 }
             }

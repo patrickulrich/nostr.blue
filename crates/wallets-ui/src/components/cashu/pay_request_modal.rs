@@ -201,6 +201,12 @@ pub fn CashuPayRequestModal(
                         .transports
                         .iter()
                         .any(|t| t._type == TransportType::Nostr);
+                    let has_http = request
+                        .transports
+                        .iter()
+                        .any(|t| t._type == TransportType::HttpPost);
+                    let mints_preferred_only = request.mint_preferred == Some(true);
+                    let supported_methods = request.supported_methods.clone();
                     rsx! {
                         div {
                             div { class: "bg-background border border-border rounded-lg p-4 mb-4",
@@ -222,7 +228,13 @@ pub fn CashuPayRequestModal(
                                 }
                                 if mint_count > 0 {
                                     div { class: "mb-3",
-                                        div { class: "text-sm text-muted-foreground", "Accepted Mints" }
+                                        div { class: "text-sm text-muted-foreground",
+                                            if mints_preferred_only {
+                                                "Preferred Mints (other mints accepted)"
+                                            } else {
+                                                "Accepted Mints"
+                                            }
+                                        }
                                         div { class: "text-sm",
                                             for mint in request_mints.iter() {
                                                 div {
@@ -234,13 +246,33 @@ pub fn CashuPayRequestModal(
                                         }
                                     }
                                 }
+                                if !supported_methods.is_empty() {
+                                    div { class: "mb-3",
+                                        div { class: "text-sm text-muted-foreground", "Accepted Melt Methods" }
+                                        div { class: "text-xs text-muted-foreground flex flex-wrap gap-1.5 mt-1",
+                                            for sm in supported_methods.iter() {
+                                                span {
+                                                    key: "{sm.method}",
+                                                    class: "px-2 py-0.5 rounded bg-accent font-mono",
+                                                    if let Some(fee) = sm.fee.filter(|&f| f > 0) {
+                                                        "{sm.method} (+{fee} sats)"
+                                                    } else {
+                                                        "{sm.method}"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                                 div {
                                     div { class: "text-sm text-muted-foreground", "Delivery" }
                                     div { class: "text-sm flex items-center gap-2",
                                         if has_nostr {
                                             span { class: "text-purple-500", "Via Nostr (encrypted)" }
+                                        } else if has_http {
+                                            span { class: "text-muted-foreground", "Via HTTP POST" }
                                         } else {
-                                            span { class: "text-muted-foreground", "Manual / HTTP" }
+                                            span { class: "text-destructive", "No transport specified" }
                                         }
                                     }
                                 }
@@ -267,13 +299,17 @@ pub fn CashuPayRequestModal(
                                     .unit
                                     .as_ref()
                                     .is_some_and(|u| !u.eq_ignore_ascii_case("sat"));
+                                let unsupported_nut10 = request.nut10.is_some();
+                                let no_transport = !has_nostr && !has_http;
                                 let pay_amount = if amount_specified {
                                     request_amount
                                 } else {
                                     custom_amount.read().parse::<u64>().unwrap_or(0)
                                 };
                                 let our_mints = cashu::get_mints();
-                                let compatible_mints: Vec<String> = if !request_mints.is_empty() {
+                                let strict_mints =
+                                    !request_mints.is_empty() && !mints_preferred_only;
+                                let compatible_mints: Vec<String> = if strict_mints {
                                     our_mints
                                         .into_iter()
                                         .filter(|m| {
@@ -286,14 +322,43 @@ pub fn CashuPayRequestModal(
                                     our_mints
                                 };
                                 let no_compatible_mint = compatible_mints.is_empty();
+                                let listed_balance: u64 = compatible_mints
+                                    .iter()
+                                    .filter(|m| {
+                                        !request_mints.is_empty()
+                                            && request_mints
+                                                .iter()
+                                                .any(|am| cashu::mint_matches(m, am))
+                                    })
+                                    .map(|m| cashu::get_mint_unit_spendable_balance(m, "sat"))
+                                    .max()
+                                    .unwrap_or(0);
+                                let min_method_fee: u64 = if supported_methods.is_empty() {
+                                    0
+                                } else {
+                                    supported_methods
+                                        .iter()
+                                        .map(|sm| sm.fee.unwrap_or(0))
+                                        .min()
+                                        .unwrap_or(0)
+                                };
+                                let uses_listed_mint =
+                                    !request_mints.is_empty() && listed_balance >= pay_amount && pay_amount > 0;
+                                let estimated_method_fee =
+                                    if uses_listed_mint { 0 } else { min_method_fee };
+                                let required_amount =
+                                    pay_amount.saturating_add(estimated_method_fee);
                                 let compatible_balance: u64 = compatible_mints
                                     .iter()
                                     .map(|m| cashu::get_mint_unit_spendable_balance(m, "sat"))
                                     .max()
                                     .unwrap_or(0);
-                                let insufficient_balance =
-                                    !no_compatible_mint && pay_amount > compatible_balance;
+                                let insufficient_balance = !no_compatible_mint
+                                    && pay_amount > 0
+                                    && required_amount > compatible_balance;
                                 let pay_disabled = unsupported_unit
+                                    || unsupported_nut10
+                                    || no_transport
                                     || no_compatible_mint
                                     || pay_amount == 0
                                     || insufficient_balance;
@@ -302,13 +367,29 @@ pub fn CashuPayRequestModal(
                                         div { class: "mb-4 p-3 bg-destructive/10 border border-destructive/30 rounded-lg text-destructive text-sm",
                                             "Unsupported payment request unit. Only satoshi (sat) requests are supported."
                                         }
+                                    } else if unsupported_nut10 {
+                                        div { class: "mb-4 p-3 bg-destructive/10 border border-destructive/30 rounded-lg text-destructive text-sm",
+                                            "Payment requests with NUT-10 spending conditions are not supported yet."
+                                        }
+                                    } else if no_transport {
+                                        div { class: "mb-4 p-3 bg-destructive/10 border border-destructive/30 rounded-lg text-destructive text-sm",
+                                            "This payment request does not include a supported delivery transport."
+                                        }
                                     } else if no_compatible_mint {
                                         div { class: "mb-4 p-3 bg-yellow-500/10 border border-yellow-500/30 rounded-lg text-yellow-600 dark:text-yellow-400 text-sm",
                                             "None of your wallet mints match this payment request's accepted mints."
                                         }
                                     } else if insufficient_balance {
                                         div { class: "mb-4 p-3 bg-yellow-500/10 border border-yellow-500/30 rounded-lg text-yellow-600 dark:text-yellow-400 text-sm",
-                                            "Insufficient spendable balance on a compatible mint. You need {pay_amount} sats, highest compatible mint has {compatible_balance} sats."
+                                            if estimated_method_fee > 0 {
+                                                "Insufficient spendable balance on a compatible mint. You need {required_amount} sats ({pay_amount} + {estimated_method_fee} method fee), highest compatible mint has {compatible_balance} sats."
+                                            } else {
+                                                "Insufficient spendable balance on a compatible mint. You need {pay_amount} sats, highest compatible mint has {compatible_balance} sats."
+                                            }
+                                        }
+                                    } else if estimated_method_fee > 0 && pay_amount > 0 {
+                                        div { class: "mb-4 p-3 bg-accent/50 border border-border rounded-lg text-xs text-muted-foreground",
+                                            "Paying from a non-preferred mint adds at least {estimated_method_fee} sats method fee (estimated total: {required_amount} sats)."
                                         }
                                     }
                                     div { class: "flex gap-3",

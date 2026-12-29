@@ -728,22 +728,25 @@ async fn payment_flow(
     requests: Vec<BlossomPaymentRequest>,
     operation: PaymentOperation,
 ) -> Result<Option<BlossomPaymentProof>, String> {
-    let origin = format!(
-        "{}://{}",
-        server.scheme(),
-        server.host_str().unwrap_or_default()
-    );
+    let origin = blossom_payment::canonical_origin(server);
+    let sha_hex = sha256.to_string();
     let prompt = blossom_payment::PaymentPrompt {
         server: origin.clone(),
-        sha256: sha256.to_string(),
+        sha256: sha_hex.clone(),
         requests,
         reason: None,
         operation,
+        cursor: None,
     };
     if !blossom_payment::prompt_for_payment(prompt) {
         return Err("server re-requested payment after a proof (pay-loop refused)".to_string());
     }
-    Ok(blossom_payment::wait_for_proof(&origin, &sha256.to_string()).await)
+    Ok(blossom_payment::wait_for_proof(&origin, &sha_hex, operation, None).await)
+}
+
+fn clear_paid_operation(server: &Url, sha256: &Sha256Hash, operation: PaymentOperation) {
+    let origin = blossom_payment::canonical_origin(server);
+    blossom_payment::clear_answered_prompt(&origin, &sha256.to_string(), operation, None);
 }
 
 /// Best-effort BUD-13 (`POST /<sha256>`) → BUD-04 (`PUT /mirror`) background
@@ -1116,6 +1119,9 @@ where
             .await
         {
             Ok(BlossomTransferOutcome::Ok(descriptor)) => {
+                if media_proof.take().is_some() {
+                    clear_paid_operation(server, &sha256, PaymentOperation::Media);
+                }
                 return Ok((descriptor, UploadPath::Media));
             }
             Ok(BlossomTransferOutcome::PaymentRequired(requests)) => {
@@ -1133,18 +1139,30 @@ where
                         )
                         .await
                     {
-                        Ok(descriptor) => return Ok((descriptor, UploadPath::Media)),
+                        Ok(descriptor) => {
+                            clear_paid_operation(server, &sha256, PaymentOperation::Media);
+                            return Ok((descriptor, UploadPath::Media));
+                        }
                         Err(e) => {
-                            log::info!("BUD-05 /media paid retry failed ({e}); keeping proof for /upload");
-                            media_proof = Some(proof);
+                            log::info!(
+                                "BUD-05 /media paid retry failed ({e}); reclaiming proof before /upload fallback"
+                            );
+                            blossom_payment::reclaim_unspent_cashu_proof(&proof).await;
                         }
                     },
                     None => return upload_cancelled(),
                 }
             }
             Err(e) => {
+                if let Some(prev) = media_proof.take() {
+                    blossom_payment::reclaim_unspent_cashu_proof(&prev).await;
+                }
                 log::info!("BUD-05 /media unavailable ({e}); falling back to upload");
             }
+        }
+        // Defensive guarantee: never carry any `/media` bearer proof into `/upload`.
+        if let Some(prev) = media_proof.take() {
+            blossom_payment::reclaim_unspent_cashu_proof(&prev).await;
         }
     }
 
@@ -1167,39 +1185,21 @@ where
             Ok(BlossomPreflight::PaymentRequired(requests)) => {
                 match payment_flow(server, &sha256, requests, PaymentOperation::Upload).await {
                     Ok(Some(proof)) => {
-                        if let Some(prev_media) = media_proof.take() {
-                            blossom_payment::reclaim_unspent_cashu_proof(&prev_media).await;
-                        }
                         upload_proof = Some(proof);
                     }
-                    Ok(None) => {
-                        if let Some(prev_media) = media_proof.take() {
-                            blossom_payment::reclaim_unspent_cashu_proof(&prev_media).await;
-                        }
-                        return upload_cancelled();
-                    }
-                    Err(e) => {
-                        if let Some(prev_media) = media_proof.take() {
-                            blossom_payment::reclaim_unspent_cashu_proof(&prev_media).await;
-                        }
-                        return Err(e);
-                    }
+                    Ok(None) => return upload_cancelled(),
+                    Err(e) => return Err(e),
                 }
             }
             Ok(_) => {}
             Err(e) => {
                 let message = e.to_string();
                 if is_definitive_rejection(&message) {
-                    if let Some(prev_media) = media_proof.take() {
-                        blossom_payment::reclaim_unspent_cashu_proof(&prev_media).await;
-                    }
                     return Err(message);
                 }
             }
         }
     }
-
-    let upload_proof = upload_proof.or(media_proof);
 
     // 4. Prefer BUD-13 `PUT /<sha256>` when advertised by BUD-01 OPTIONS,
     //    falling back cleanly to BUD-02 `PUT /upload`.
@@ -1218,10 +1218,15 @@ where
             )
             .await
         {
-            Ok(BlossomUploadOutcome::Uploaded(desc)) => return Ok((desc, UploadPath::Upload)),
+            Ok(BlossomUploadOutcome::Uploaded(desc)) => {
+                if upload_proof.take().is_some() {
+                    clear_paid_operation(server, &sha256, PaymentOperation::Upload);
+                }
+                return Ok((desc, UploadPath::Upload));
+            }
             Ok(BlossomUploadOutcome::PaymentRequired(requests)) => {
-                if let Some(prev) = upload_proof.as_ref() {
-                    blossom_payment::reclaim_unspent_cashu_proof(prev).await;
+                if let Some(prev) = upload_proof.take() {
+                    blossom_payment::reclaim_unspent_cashu_proof(&prev).await;
                 }
                 match payment_flow(server, &sha256, requests, PaymentOperation::Upload).await? {
                     Some(proof) => match client
@@ -1236,7 +1241,8 @@ where
                         .await
                     {
                         Ok(BlossomUploadOutcome::Uploaded(desc)) => {
-                            return Ok((desc, UploadPath::Upload))
+                            clear_paid_operation(server, &sha256, PaymentOperation::Upload);
+                            return Ok((desc, UploadPath::Upload));
                         }
                         Ok(BlossomUploadOutcome::PaymentRequired(_)) => {
                             blossom_payment::reclaim_unspent_cashu_proof(&proof).await;
@@ -1267,10 +1273,15 @@ where
         )
         .await
     {
-        Ok(BlossomUploadOutcome::Uploaded(descriptor)) => Ok((descriptor, UploadPath::Upload)),
+        Ok(BlossomUploadOutcome::Uploaded(descriptor)) => {
+            if upload_proof.take().is_some() {
+                clear_paid_operation(server, &sha256, PaymentOperation::Upload);
+            }
+            Ok((descriptor, UploadPath::Upload))
+        }
         Ok(BlossomUploadOutcome::PaymentRequired(requests)) => {
-            if let Some(prev) = upload_proof.as_ref() {
-                blossom_payment::reclaim_unspent_cashu_proof(prev).await;
+            if let Some(prev) = upload_proof.take() {
+                blossom_payment::reclaim_unspent_cashu_proof(&prev).await;
             }
             match payment_flow(server, &sha256, requests, PaymentOperation::Upload).await? {
                 Some(proof) => match client
@@ -1283,7 +1294,10 @@ where
                     )
                     .await
                 {
-                    Ok(descriptor) => Ok((descriptor, UploadPath::Upload)),
+                    Ok(descriptor) => {
+                        clear_paid_operation(server, &sha256, PaymentOperation::Upload);
+                        Ok((descriptor, UploadPath::Upload))
+                    }
                     Err(e) => {
                         blossom_payment::reclaim_unspent_cashu_proof(&proof).await;
                         Err(e.to_string())
@@ -1293,8 +1307,8 @@ where
             }
         }
         Err(e) => {
-            if let Some(prev) = upload_proof.as_ref() {
-                blossom_payment::reclaim_unspent_cashu_proof(prev).await;
+            if let Some(prev) = upload_proof.take() {
+                blossom_payment::reclaim_unspent_cashu_proof(&prev).await;
             }
             Err(e.to_string())
         }
@@ -1505,11 +1519,7 @@ pub async fn download_blob_checked(
         && let Some(expected) = expected_sha256
         && let Ok(parsed) = Url::parse(url)
     {
-        let origin = format!(
-            "{}://{}",
-            parsed.scheme(),
-            parsed.host_str().unwrap_or_default()
-        );
+        let origin = blossom_payment::canonical_origin(&parsed);
         return download_blob_with_payment(&origin, expected).await;
     }
     if !resp.status().is_success() {
@@ -1560,7 +1570,10 @@ pub async fn download_blob_with_payment(
                     .get_blob_with_payment(sha, None, Some(opts), signer.as_ref(), Some(&proof))
                     .await
                 {
-                    Ok(bytes) => Ok(bytes),
+                    Ok(bytes) => {
+                        clear_paid_operation(&url, &sha, PaymentOperation::Download);
+                        Ok(bytes)
+                    }
                     Err(e) => {
                         blossom_payment::reclaim_unspent_cashu_proof(&proof).await;
                         Err(e.to_string())
@@ -1628,7 +1641,10 @@ pub async fn delete_file_from_server(sha256: &str, server_url: &str) -> Result<(
                     .delete_blob_with_payment(sha, Some(opts), &signer, Some(&proof))
                     .await
                 {
-                    Ok(()) => Ok(()),
+                    Ok(()) => {
+                        clear_paid_operation(&url, &sha, PaymentOperation::Delete);
+                        Ok(())
+                    }
                     Err(e) => {
                         blossom_payment::reclaim_unspent_cashu_proof(&proof).await;
                         Err(e.to_string())
@@ -1820,7 +1836,10 @@ async fn mirror_to_single_server_inner(
                         )
                         .await
                     {
-                        Ok(BlossomTransferOutcome::Ok(desc)) => return Ok(desc.url.to_string()),
+                        Ok(BlossomTransferOutcome::Ok(desc)) => {
+                            clear_paid_operation(&url, &sha, PaymentOperation::Mirror);
+                            return Ok(desc.url.to_string());
+                        }
                         Ok(BlossomTransferOutcome::PaymentRequired(_)) => {
                             blossom_payment::reclaim_unspent_cashu_proof(&proof).await;
                             return Err("Server requested payment twice".to_string());
@@ -1868,7 +1887,10 @@ async fn mirror_to_single_server_inner(
                         .mirror_blob(&stub, Some(auth_opts.clone()), Some(&signer), Some(&proof))
                         .await
                     {
-                        Ok(desc) => return Ok(desc.url.to_string()),
+                        Ok(desc) => {
+                            clear_paid_operation(&url, &sha, PaymentOperation::Mirror);
+                            return Ok(desc.url.to_string());
+                        }
                         Err(e) => {
                             blossom_payment::reclaim_unspent_cashu_proof(&proof).await;
                             log::debug!("BUD-04 paid mirror failed on {validated}: {e}");

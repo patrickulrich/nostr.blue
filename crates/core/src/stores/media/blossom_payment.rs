@@ -45,15 +45,40 @@ impl PaymentOperation {
             Self::List => "list files on",
         }
     }
+
+    /// Stable key segment for scoping `ANSWERED_PROMPTS` and proof waiters per operation.
+    pub fn key_part(self) -> &'static str {
+        match self {
+            Self::Upload => "upload",
+            Self::Media => "media",
+            Self::Mirror => "mirror",
+            Self::Download => "download",
+            Self::Delete => "delete",
+            Self::List => "list",
+        }
+    }
+}
+
+/// Canonical `scheme://host[:port]` origin key preserving non-default ports.
+pub fn canonical_origin(url: &nostr::types::Url) -> String {
+    let serialized = url.origin().ascii_serialization();
+    if serialized != "null" && !serialized.is_empty() {
+        return serialized;
+    }
+    match (url.host_str(), url.port()) {
+        (Some(host), Some(port)) => format!("{}://{host}:{port}", url.scheme()),
+        (Some(host), None) => format!("{}://{host}", url.scheme()),
+        (None, _) => url.as_str().trim_end_matches('/').to_string(),
+    }
 }
 
 /// A payment challenge surfaced by a Blossom server (402).
 #[derive(Clone, Debug, PartialEq)]
 pub struct PaymentPrompt {
-    /// Server origin the challenge came from.
+    /// Server origin the challenge came from (preserving non-default ports).
     pub server: String,
     /// Hash of the blob the payment unlocks (uploads: blob about to be
-    /// sent; downloads: blob being fetched).
+    /// sent; downloads: blob being fetched; listings: pubkey hex).
     pub sha256: String,
     /// Parsed `X-{method}` payment requests (may be empty on the web when
     /// the server does not expose them cross-origin).
@@ -62,12 +87,21 @@ pub struct PaymentPrompt {
     pub reason: Option<String>,
     /// Operation that triggered this 402 challenge.
     pub operation: PaymentOperation,
+    /// Optional per-request discriminator (e.g. BUD-12 pagination cursor for
+    /// `PaymentOperation::List`) so distinct pages never collide in
+    /// `ANSWERED_PROMPTS` or `BLOSSOM_PAYMENT_PROOFS`.
+    pub cursor: Option<String>,
 }
 
 impl PaymentPrompt {
-    /// Proof-map key for this (server, blob) pair.
+    /// Scoped proof-map and pay-loop key for this `(server, sha256, operation, cursor)` tuple.
     pub fn key(&self) -> String {
-        proof_key(&self.server, &self.sha256)
+        proof_key(
+            &self.server,
+            &self.sha256,
+            self.operation,
+            self.cursor.as_deref(),
+        )
     }
 
     /// The lightning `X-Lightning` request, if advertised.
@@ -86,8 +120,16 @@ impl PaymentPrompt {
     }
 }
 
-fn proof_key(server: &str, sha256: &str) -> String {
-    format!("{server}|{sha256}")
+pub fn proof_key(
+    server: &str,
+    sha256: &str,
+    operation: PaymentOperation,
+    cursor: Option<&str>,
+) -> String {
+    match cursor.map(str::trim).filter(|c| !c.is_empty()) {
+        Some(c) => format!("{server}|{sha256}|{}|{c}", operation.key_part()),
+        None => format!("{server}|{sha256}|{}", operation.key_part()),
+    }
 }
 
 /// The active payment challenge, rendered by the app-shell modal. The
@@ -161,8 +203,14 @@ pub fn prompt_for_payment(prompt: PaymentPrompt) -> bool {
 /// pending task, which retries with the proof attached. If the waiter already
 /// timed out or unmounted, immediately spawns Cashu reclaim so bearer ecash
 /// is never stranded.
-pub fn submit_proof(server: &str, sha256: &str, proof: BlossomPaymentProof) {
-    let key = proof_key(server, sha256);
+pub fn submit_proof(
+    server: &str,
+    sha256: &str,
+    operation: PaymentOperation,
+    cursor: Option<&str>,
+    proof: BlossomPaymentProof,
+) {
+    let key = proof_key(server, sha256, operation, cursor);
     *BLOSSOM_PAYMENT_PROMPT.write() = None;
     let has_waiter = ACTIVE_WAITERS
         .lock()
@@ -183,6 +231,21 @@ pub fn submit_proof(server: &str, sha256: &str, proof: BlossomPaymentProof) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(key, proof);
+}
+
+/// Clear a completed paid operation from `ANSWERED_PROMPTS` once the server
+/// accepts the proof with a 2xx response so subsequent legitimate operations
+/// on the same `(server, sha256, operation)` are not permanently blocked.
+pub fn clear_answered_prompt(
+    server: &str,
+    sha256: &str,
+    operation: PaymentOperation,
+    cursor: Option<&str>,
+) {
+    let key = proof_key(server, sha256, operation, cursor);
+    if dioxus::core::Runtime::try_current().is_some() {
+        ANSWERED_PROMPTS.write().remove(&key);
+    }
 }
 
 /// Dismiss the modal without paying.
@@ -212,6 +275,7 @@ pub mod account_reset_test_hooks {
             requests: Vec::new(),
             reason: None,
             operation: PaymentOperation::Upload,
+            cursor: None,
         });
         BLOSSOM_PAYMENT_PROOFS
             .lock()
@@ -241,8 +305,13 @@ pub mod account_reset_test_hooks {
 /// Wait (poll) for a proof to appear, up to [`PAYMENT_WAIT_SECS`]. Used by
 /// upload/download tasks that have surfaced a prompt; returns the proof or
 /// None on timeout/dismissal.
-pub async fn wait_for_proof(server: &str, sha256: &str) -> Option<BlossomPaymentProof> {
-    let key = proof_key(server, sha256);
+pub async fn wait_for_proof(
+    server: &str,
+    sha256: &str,
+    operation: PaymentOperation,
+    cursor: Option<&str>,
+) -> Option<BlossomPaymentProof> {
+    let key = proof_key(server, sha256, operation, cursor);
     let _waiter_guard = WaiterGuard::enter(key.clone());
     let deadline = crate::platform::timestamp::now_secs() + PAYMENT_WAIT_SECS;
     loop {
@@ -495,5 +564,29 @@ mod tests {
             parse_lightning_request(&over_cap).is_err(),
             "invoice above MAX_PAYMENT_SATS must be rejected"
         );
+    }
+
+    #[test]
+    fn proof_key_includes_operation_and_cursor_and_canonical_origin_preserves_port() {
+        let with_port = nostr::types::Url::parse("https://blossom.example:8443/upload").unwrap();
+        assert_eq!(canonical_origin(&with_port), "https://blossom.example:8443");
+
+        let default_port = nostr::types::Url::parse("https://blossom.example:443/upload").unwrap();
+        assert_eq!(canonical_origin(&default_port), "https://blossom.example");
+
+        let media_key = proof_key("https://blossom.example:8443", "abc", PaymentOperation::Media, None);
+        let upload_key = proof_key("https://blossom.example:8443", "abc", PaymentOperation::Upload, None);
+        let delete_key = proof_key("https://blossom.example:8443", "abc", PaymentOperation::Delete, None);
+        assert_ne!(media_key, upload_key);
+        assert_ne!(upload_key, delete_key);
+
+        let list_p1 = proof_key("https://blossom.example:8443", "pk", PaymentOperation::List, None);
+        let list_p2 = proof_key(
+            "https://blossom.example:8443",
+            "pk",
+            PaymentOperation::List,
+            Some("deadbeef"),
+        );
+        assert_ne!(list_p1, list_p2);
     }
 }

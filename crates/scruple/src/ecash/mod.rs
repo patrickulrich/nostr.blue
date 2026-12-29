@@ -15,9 +15,9 @@ pub mod token;
 pub mod url;
 
 pub use engine::{
-    FederationBalance, MaxAmountQuote, MeltSubmission, ReceiveOutcome, RecoveryOptions,
-    RecoverySummary, RestoreSummary, ScrupleEcashEngine, SendResult, TipActivityContext,
-    DEFAULT_RESTORE_GAP_LIMIT,
+    derive_send_note_secret, FederationBalance, MaxAmountQuote, MeltSubmission, ReceiveOutcome,
+    RecoveryOptions, RecoverySummary, RestoreSummary, ScrupleEcashEngine, SendResult,
+    TipActivityContext, DEFAULT_RESTORE_GAP_LIMIT, DOMAIN_SEND_SECRET,
 };
 pub use htlc::{verify_htlc_locktime_margin, HtlcInvoice, MIN_HTLC_LOCKTIME_MARGIN_SECS};
 pub use state::{

@@ -11,7 +11,9 @@ use crate::services::payments::rails::lightning_dispatch::{
 };
 use crate::stores::nostr_client::FetchProfile;
 use crate::stores::publish_queue::types::QueueEventType;
-use crate::utils::nip34::{fold_bounty_events, Bounty, BountyStatus};
+use crate::utils::nip34::{
+    fold_bounty_events, is_authorized_bounty_actor, Bounty, BountyStatus,
+};
 use nostr_sdk::prelude::*;
 
 /// Fetch and fold canonical bounties for an issue by event ID hex.
@@ -88,14 +90,15 @@ pub async fn publish_bounty(
     Ok(event.id)
 }
 
-async fn update_bounty_status_with_claimer(
+async fn update_bounty_status_event(
     root_bounty_id: EventId,
     issue_event_id: EventId,
     new_status: &str,
     amount_sats: u64,
     claimer: Option<PublicKey>,
     repository: Option<&Coordinate>,
-) -> Result<EventId, String> {
+    min_created_at: Option<u64>,
+) -> Result<Event, String> {
     const VALID_STATUSES: &[&str] = &["pending", "claimed", "paying", "paid", "cancelled"];
     if !VALID_STATUSES.contains(&new_status) {
         return Err(format!(
@@ -123,6 +126,10 @@ async fn update_bounty_status_with_claimer(
             "alt",
             [format!("Bounty status updated to {new_status}")],
         ));
+    if let Some(min_ts) = min_created_at {
+        let ts = crate::platform::timestamp::now_secs().max(min_ts);
+        builder = builder.custom_created_at(Timestamp::from(ts));
+    }
     if let Some(pk) = claimer {
         builder = builder.tag(Tag::public_key(pk));
     }
@@ -132,8 +139,28 @@ async fn update_bounty_status_with_claimer(
     } else {
         Vec::new()
     };
-    let event = publish_code_event(builder, &relays, QueueEventType::GitHosting).await?;
-    Ok(event.id)
+    publish_code_event(builder, &relays, QueueEventType::GitHosting).await
+}
+
+async fn update_bounty_status_with_claimer(
+    root_bounty_id: EventId,
+    issue_event_id: EventId,
+    new_status: &str,
+    amount_sats: u64,
+    claimer: Option<PublicKey>,
+    repository: Option<&Coordinate>,
+) -> Result<EventId, String> {
+    update_bounty_status_event(
+        root_bounty_id,
+        issue_event_id,
+        new_status,
+        amount_sats,
+        claimer,
+        repository,
+        None,
+    )
+    .await
+    .map(|ev| ev.id)
 }
 
 /// Claim a bounty (sets status to "claimed" and tags the claimer after verifying
@@ -192,6 +219,8 @@ pub async fn cancel_bounty(
     amount_sats: u64,
     repository: Option<&Coordinate>,
 ) -> Result<EventId, String> {
+    let caller_pubkey = crate::stores::nostr_client::get_cached_pubkey()
+        .map_err(|e| format!("Sign in to cancel a bounty: {e}"))?;
     let relays = repository
         .map(repo_relays_for_coordinate)
         .unwrap_or_default();
@@ -201,6 +230,11 @@ pub async fn cancel_bounty(
         .iter()
         .find(|b| b.root_event_id == bounty_hex || b.event_id == bounty_hex)
         .ok_or_else(|| "Bounty event not found on relays".to_string())?;
+    if !is_authorized_bounty_actor(&caller_pubkey.to_hex(), current) {
+        return Err(
+            "Only the bounty creator or repository owner can cancel this bounty.".to_string(),
+        );
+    }
     if current.status == BountyStatus::Paid || current.status == BountyStatus::Paying {
         return Err("Cannot cancel a bounty that is being paid or already paid".to_string());
     }
@@ -216,15 +250,23 @@ pub async fn cancel_bounty(
     .await
 }
 
-/// Release a bounty by paying via NWC and marking as "paid".
+/// Release a bounty by paying via the user's ranked instant Lightning rails and
+/// marking as `"paid"`.
 ///
 /// Safety guarantees:
 /// 1. Queries ALL Kind 9806 events referencing `issue_event_id` directly from relays
 ///    and folds their canonical state to prevent double-payment across status updates.
-/// 2. Fetches the claimer's profile (`stores::profiles::fetch_profile`) and obtains +
+/// 2. Verifies the authenticated caller is the bounty creator or repository owner
+///    BEFORE generating any invoice, publishing `"paying"`, or sending sats.
+/// 3. Fetches the claimer's profile (`stores::profiles::fetch_profile`) and obtains +
 ///    validates the BOLT11 invoice **BEFORE** publishing `"paying"` so transient
 ///    profile/LNURL failures never lock the bounty in `"paying"`.
-/// 3. Publishes `"paying"` immediately before `pay_invoice_verified`, then `"paid"`.
+/// 4. Publishes `"paying"` immediately before payment; on a **definitive** non-payment
+///    failure (`NoReadyRail` / `AllFailed`), reverts `"paying"` -> `"claimed"` with a
+///    strictly newer timestamp so transient Lightning errors never permanently brick
+///    the bounty; on `Ambiguous`, preserves `"paying"` to block accidental double-pay
+///    and directs the creator/owner to inspect their wallet and recover via
+///    [`mark_bounty_paid_after_ambiguous`] or [`reopen_ambiguous_bounty_to_claimed`].
 pub async fn release_bounty(
     bounty_event_id: EventId,
     issue_event_id: EventId,
@@ -232,9 +274,12 @@ pub async fn release_bounty(
     amount_sats: u64,
     repository: Option<&Coordinate>,
 ) -> Result<EventId, String> {
-    if !lightning_dispatch::has_any_ready_instant_rail(true) {
+    let caller_pubkey = crate::stores::nostr_client::get_cached_pubkey()
+        .map_err(|e| format!("Sign in to release a bounty: {e}"))?;
+
+    if lightning_dispatch::ordered_ready_instant_rails(amount_sats.max(1), true).is_empty() {
         return Err(
-            "No instant Lightning wallet ready. Configure Spark, NWC, Cashu, or WebLN in Payments Settings first."
+            "No instant Lightning wallet ready with sufficient balance. Configure Spark, NWC, CLINK Debit, Cashu, or WebLN in Payments Settings first."
                 .to_string(),
         );
     }
@@ -251,9 +296,22 @@ pub async fn release_bounty(
         .find(|b| b.root_event_id == bounty_hex || b.event_id == bounty_hex)
         .ok_or_else(|| "Bounty event not found on relays".to_string())?;
 
+    // 2. Verify creator/repo-owner authorization BEFORE any invoice/payment work.
+    if !is_authorized_bounty_actor(&caller_pubkey.to_hex(), current) {
+        return Err(
+            "Only the bounty creator or repository owner is authorized to release this bounty."
+                .to_string(),
+        );
+    }
+
     match current.status {
         BountyStatus::Paid => return Err("Bounty has already been paid".to_string()),
-        BountyStatus::Paying => return Err("Bounty payment is already in progress".to_string()),
+        BountyStatus::Paying => {
+            return Err(
+                "Bounty is currently in 'Paying' state (a previous payment may still be in-flight or unconfirmed). Check your wallet before confirming as paid or reopening."
+                    .to_string(),
+            );
+        }
         BountyStatus::Cancelled => return Err("Bounty has been cancelled".to_string()),
         BountyStatus::Pending => {
             return Err("Bounty has not been claimed yet".to_string());
@@ -275,7 +333,7 @@ pub async fn release_bounty(
         .map_err(|e| format!("Invalid claimer public key: {e}"))?;
     let root_id = EventId::from_hex(&current.root_event_id).unwrap_or(bounty_event_id);
 
-    // 2. Fetch claimer profile & generate/validate invoice BEFORE publishing "paying"
+    // 3. Fetch claimer profile & generate/validate invoice BEFORE publishing "paying"
     let profile = match crate::stores::profiles::fetch_profile(claimer_pubkey.to_string()).await {
         Ok(p) => Some(p),
         Err(_) => crate::stores::profiles::get_cached_profile(claimer_pubkey),
@@ -299,28 +357,52 @@ pub async fn release_bounty(
     )
     .map_err(|e| format!("Refusing to pay invalid invoice: {e}"))?;
 
-    // 3. Publish "paying" right before sending sats
-    update_bounty_status_with_claimer(
+    // 4. Publish "paying" right before sending sats
+    let paying_event = update_bounty_status_event(
         root_id,
         issue_event_id,
         "paying",
         amount_sats,
         Some(claimer_pk),
         repository,
+        Some(current.created_at.saturating_add(1)),
     )
     .await?;
+    let next_min_ts = paying_event.created_at.as_secs().saturating_add(1);
 
-    // 4. Execute payment via user's ranked BTC Lightning rails (Spark / NWC / Cashu / WebLN)
+    // 5. Execute payment via user's ranked BTC Lightning rails (Spark / NWC / CLINK / Cashu / WebLN)
     match lightning_dispatch::pay_bolt11_by_priority(&invoice, amount_sats, true).await {
         InstantLightningOutcome::Paid { .. } => {}
-        InstantLightningOutcome::Ambiguous { reason, .. } => {
-            return Err(format!("Payment status unconfirmed: {reason}"));
+        InstantLightningOutcome::Ambiguous {
+            rail_label, reason, ..
+        } => {
+            // Do NOT auto-revert on ambiguous outcomes: sats may already be in-flight
+            // or settled, so keeping `Paying` protects against double-payment while
+            // directing the creator/owner to check their wallet and resolve explicitly.
+            return Err(format!(
+                "Payment status on {rail_label} is uncertain ({reason}). Bounty remains in 'Paying' state to prevent double-payment — check your wallet history, then confirm as paid or reopen to 'Claimed' if no funds were sent."
+            ));
         }
         InstantLightningOutcome::NoReadyRail => {
-            return Err(
-                "No instant Lightning wallet ready. Configure Spark, NWC, Cashu, or WebLN in Settings."
-                    .to_string(),
-            );
+            let revert_res = update_bounty_status_event(
+                root_id,
+                issue_event_id,
+                "claimed",
+                amount_sats,
+                Some(claimer_pk),
+                repository,
+                Some(next_min_ts),
+            )
+            .await;
+            return match revert_res {
+                Ok(_) => Err(
+                    "No instant Lightning wallet ready; bounty was reverted to 'Claimed' so you can retry once a wallet is configured."
+                        .to_string(),
+                ),
+                Err(revert_err) => Err(format!(
+                    "No instant Lightning wallet ready, and reverting bounty back to 'Claimed' failed ({revert_err})."
+                )),
+            };
         }
         InstantLightningOutcome::AllFailed(errs) => {
             let detail = errs
@@ -328,18 +410,134 @@ pub async fn release_bounty(
                 .map(|(r, e)| format!("{r}: {e}"))
                 .collect::<Vec<_>>()
                 .join("; ");
-            return Err(format!("Payment failed: {detail}"));
+            // Definite non-payment: revert `Paying` -> `Claimed` so a transient
+            // routing/balance failure never permanently bricks the bounty.
+            let revert_res = update_bounty_status_event(
+                root_id,
+                issue_event_id,
+                "claimed",
+                amount_sats,
+                Some(claimer_pk),
+                repository,
+                Some(next_min_ts),
+            )
+            .await;
+            return match revert_res {
+                Ok(_) => Err(format!(
+                    "Payment failed ({detail}); bounty was reverted to 'Claimed' so you can safely retry."
+                )),
+                Err(revert_err) => Err(format!(
+                    "Payment failed ({detail}), and reverting bounty back to 'Claimed' failed ({revert_err})."
+                )),
+            };
         }
     }
 
-    // 5. Mark as paid
-    update_bounty_status_with_claimer(
+    // 6. Mark as paid (strictly newer timestamp than the `paying` event)
+    update_bounty_status_event(
         root_id,
         issue_event_id,
         "paid",
         amount_sats,
         Some(claimer_pk),
         repository,
+        Some(next_min_ts),
     )
     .await
+    .map(|ev| ev.id)
+}
+
+/// Explicit recovery for an `Ambiguous` bounty stuck in `Paying` once the
+/// creator/owner verifies in their wallet that the payment DID settle.
+pub async fn mark_bounty_paid_after_ambiguous(
+    bounty_event_id: EventId,
+    issue_event_id: EventId,
+    claimer_pubkey: &str,
+    amount_sats: u64,
+    repository: Option<&Coordinate>,
+) -> Result<EventId, String> {
+    let caller_pubkey = crate::stores::nostr_client::get_cached_pubkey()
+        .map_err(|e| format!("Sign in to confirm bounty payment: {e}"))?;
+    let relays = repository
+        .map(repo_relays_for_coordinate)
+        .unwrap_or_default();
+    let bounty_hex = bounty_event_id.to_hex();
+    let folded = fetch_fresh_bounties_for_issue(issue_event_id, &relays).await?;
+    let current = folded
+        .iter()
+        .find(|b| b.root_event_id == bounty_hex || b.event_id == bounty_hex)
+        .ok_or_else(|| "Bounty event not found on relays".to_string())?;
+    if !is_authorized_bounty_actor(&caller_pubkey.to_hex(), current) {
+        return Err(
+            "Only the bounty creator or repository owner can confirm this bounty payment."
+                .to_string(),
+        );
+    }
+    if current.status != BountyStatus::Paying {
+        return Err(format!(
+            "Bounty is in '{}' state; only 'Paying' bounties can be confirmed after an ambiguous payment.",
+            current.status.label()
+        ));
+    }
+    let claimer_pk = PublicKey::parse(claimer_pubkey)
+        .map_err(|e| format!("Invalid claimer public key: {e}"))?;
+    let root_id = EventId::from_hex(&current.root_event_id).unwrap_or(bounty_event_id);
+    update_bounty_status_event(
+        root_id,
+        issue_event_id,
+        "paid",
+        current.amount_sats.max(amount_sats),
+        Some(claimer_pk),
+        repository,
+        Some(current.created_at.saturating_add(1)),
+    )
+    .await
+    .map(|ev| ev.id)
+}
+
+/// Explicit recovery for an `Ambiguous` bounty stuck in `Paying` once the
+/// creator/owner verifies in their wallet that NO payment was sent.
+pub async fn reopen_ambiguous_bounty_to_claimed(
+    bounty_event_id: EventId,
+    issue_event_id: EventId,
+    claimer_pubkey: &str,
+    amount_sats: u64,
+    repository: Option<&Coordinate>,
+) -> Result<EventId, String> {
+    let caller_pubkey = crate::stores::nostr_client::get_cached_pubkey()
+        .map_err(|e| format!("Sign in to reopen bounty: {e}"))?;
+    let relays = repository
+        .map(repo_relays_for_coordinate)
+        .unwrap_or_default();
+    let bounty_hex = bounty_event_id.to_hex();
+    let folded = fetch_fresh_bounties_for_issue(issue_event_id, &relays).await?;
+    let current = folded
+        .iter()
+        .find(|b| b.root_event_id == bounty_hex || b.event_id == bounty_hex)
+        .ok_or_else(|| "Bounty event not found on relays".to_string())?;
+    if !is_authorized_bounty_actor(&caller_pubkey.to_hex(), current) {
+        return Err(
+            "Only the bounty creator or repository owner can reopen this bounty.".to_string(),
+        );
+    }
+    if current.status != BountyStatus::Paying {
+        return Err(format!(
+            "Bounty is in '{}' state; only 'Paying' bounties can be reopened.",
+            current.status.label()
+        ));
+    }
+    let claimer_pk = PublicKey::parse(claimer_pubkey)
+        .map_err(|e| format!("Invalid claimer public key: {e}"))?;
+    let root_id = EventId::from_hex(&current.root_event_id).unwrap_or(bounty_event_id);
+    update_bounty_status_event(
+        root_id,
+        issue_event_id,
+        "claimed",
+        current.amount_sats.max(amount_sats),
+        Some(claimer_pk),
+        repository,
+        Some(current.created_at.saturating_add(1)),
+    )
+    .await
+    .map(|ev| ev.id)
 }

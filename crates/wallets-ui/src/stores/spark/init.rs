@@ -1,6 +1,7 @@
 //! Spark (`/sparkwallet`) wallet lifecycle, engine holder, key-source switching,
 //! Nostr `lud16` / NIP-A3 `kind:10133` publisher, and high-level wallet operations.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::LazyLock;
 use std::time::Duration;
 
@@ -35,12 +36,14 @@ const KEY_SPARK_API_KEY_OVERRIDE: &str = "spark_api_key_override";
 pub(crate) struct SparkEngineHolder {
     pub owner_pubkey: String,
     pub seed_fingerprint: String,
+    pub generation: u64,
     pub listener_id: Option<String>,
     pub engine: SparkEngineClient,
 }
 
 pub(crate) static SPARK_ENGINE: LazyLock<Mutex<Option<SparkEngineHolder>>> =
     LazyLock::new(|| Mutex::new(None));
+static SPARK_ENGINE_GEN: AtomicU64 = AtomicU64::new(0);
 
 fn active_pubkey_hex() -> Option<String> {
     auth_store::get_pubkey().map(|s| s.trim().to_ascii_lowercase())
@@ -269,6 +272,7 @@ pub fn update_spark_prefs<F: FnOnce(&mut SparkPrefsData)>(f: F) {
 /// wiping connected display fields before rekeying or logging out.
 pub async fn disconnect_wallet() {
     stop_receive_poll();
+    SPARK_ENGINE_GEN.fetch_add(1, Ordering::SeqCst);
     let taken = {
         let mut guard = SPARK_ENGINE.lock().await;
         guard.take()
@@ -287,9 +291,43 @@ pub async fn disconnect_wallet() {
     }
 }
 
+/// Tear down the stale Spark engine handle and transition UI status out of `Ready`
+/// after an unrecoverable Web Worker crash, message error, or RPC timeout.
+#[cfg(all(not(feature = "spark_native"), target_arch = "wasm32"))]
+pub(crate) fn clear_engine_on_worker_fault(reason: &str) {
+    stop_receive_poll();
+    let clear_gen = SPARK_ENGINE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    if let Ok(mut guard) = SPARK_ENGINE.try_lock() {
+        *guard = None;
+    } else {
+        crate::platform::spawn::spawn_cleanup_catch_unwind(
+            "spark_clear_engine_worker_fault",
+            async move {
+                let mut guard = SPARK_ENGINE.lock().await;
+                if guard.as_ref().is_some_and(|h| h.generation < clear_gen) {
+                    *guard = None;
+                }
+            },
+        );
+    }
+    if dioxus::core::Runtime::try_current().is_some() {
+        let store = SPARK_WALLET.resolve();
+        let cur = store.status().peek().clone();
+        if cur == SparkWalletStatus::Ready || cur == SparkWalletStatus::Loading {
+            store
+                .status()
+                .set(SparkWalletStatus::Error(reason.to_string()));
+        }
+        store.last_error().set(Some(reason.to_string()));
+    }
+}
+
 /// Best-effort synchronous teardown invoked from `account_reset` on logout / account switch.
 pub fn shutdown_runtime() {
     stop_receive_poll();
+    let clear_gen = SPARK_ENGINE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    // On Web WASM, immediately terminate `/spark-worker.js` and reject pending RPC promises.
+    SparkEngineClient::terminate_worker_sync("Spark wallet session reset");
     if let Ok(mut guard) = SPARK_ENGINE.try_lock() {
         if let Some(holder) = guard.take() {
             crate::platform::spawn::spawn_cleanup_catch_unwind("spark_disconnect_sync", async move {
@@ -297,10 +335,14 @@ pub fn shutdown_runtime() {
             });
         }
     } else {
-        crate::platform::spawn::spawn_cleanup_catch_unwind("spark_disconnect_async", async {
+        crate::platform::spawn::spawn_cleanup_catch_unwind("spark_disconnect_async", async move {
             let taken = {
                 let mut guard = SPARK_ENGINE.lock().await;
-                guard.take()
+                if guard.as_ref().is_some_and(|h| h.generation < clear_gen) {
+                    guard.take()
+                } else {
+                    None
+                }
             };
             if let Some(holder) = taken {
                 let _ = holder.engine.disconnect(holder.listener_id.as_deref()).await;
@@ -365,6 +407,9 @@ pub async fn init_wallet() -> Result<(), String> {
     let session_gen = auth_store::session_generation();
     let pk = active_pubkey_hex().ok_or("Sign in to initialize Spark Wallet")?;
     let _op = acquire_operation("Opening Spark Lightning wallet…").await;
+    if !auth_store::session_current(session_gen) {
+        return Ok(());
+    }
 
     let Some((mnemonic, active_source)) = resolve_active_mnemonic() else {
         if dioxus::core::Runtime::try_current().is_some() {
@@ -434,6 +479,7 @@ pub async fn init_wallet() -> Result<(), String> {
 
     let init_cfg = build_init_config(mnemonic)?;
     let storage_key = format!("spark_wallet_{pk}_{seed_fp}");
+    let init_gen = SPARK_ENGINE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
 
     let (engine, listener_id) = match SparkEngineClient::connect(
         init_cfg,
@@ -455,32 +501,43 @@ pub async fn init_wallet() -> Result<(), String> {
         }
     };
 
-    if !auth_store::session_current(session_gen) {
+    if !auth_store::session_current(session_gen)
+        || SPARK_ENGINE_GEN.load(Ordering::SeqCst) != init_gen
+    {
         let _ = engine.disconnect(listener_id.as_deref()).await;
         return Ok(());
     }
 
-    let snap = engine.snapshot(false).await.map_err(|e| {
-        let msg = e.to_string();
-        if dioxus::core::Runtime::try_current().is_some() {
-            SPARK_WALLET
-                .resolve()
-                .status()
-                .set(SparkWalletStatus::Error(msg.clone()));
+    let snap = match engine.snapshot(false).await {
+        Ok(snap) => snap,
+        Err(e) => {
+            let msg = e.to_string();
+            let _ = engine.disconnect(listener_id.as_deref()).await;
+            if auth_store::session_current(session_gen)
+                && dioxus::core::Runtime::try_current().is_some()
+            {
+                SPARK_WALLET
+                    .resolve()
+                    .status()
+                    .set(SparkWalletStatus::Error(msg.clone()));
+            }
+            return Err(msg);
         }
-        msg
-    })?;
-
-    if !auth_store::session_current(session_gen) {
-        let _ = engine.disconnect(listener_id.as_deref()).await;
-        return Ok(());
-    }
+    };
 
     {
         let mut guard = SPARK_ENGINE.lock().await;
+        if !auth_store::session_current(session_gen)
+            || SPARK_ENGINE_GEN.load(Ordering::SeqCst) != init_gen
+        {
+            drop(guard);
+            let _ = engine.disconnect(listener_id.as_deref()).await;
+            return Ok(());
+        }
         *guard = Some(SparkEngineHolder {
             owner_pubkey: pk.clone(),
             seed_fingerprint: seed_fp,
+            generation: init_gen,
             listener_id,
             engine: engine.clone(),
         });

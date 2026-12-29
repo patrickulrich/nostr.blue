@@ -120,8 +120,16 @@ mod imp {
                 storage_key,
                 legacy_storage_key,
             } => {
+                let owner_norm = owner_pubkey.trim().to_ascii_lowercase();
+                let init_gen = ENGINE_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
                 {
                     let mut guard = ENGINE.lock().await;
+                    if ENGINE_GEN.load(std::sync::atomic::Ordering::SeqCst) != init_gen {
+                        return Err(
+                            "Bitcoin Cash wallet initialization superseded by logout or account switch"
+                                .to_string(),
+                        );
+                    }
                     if let Some(holder) = guard.as_ref()
                         && holder.owner_pubkey == owner_pubkey
                         && holder.seed_fingerprint == seed_fingerprint
@@ -172,7 +180,20 @@ mod imp {
 
                 let snapshot = engine.projected_snapshot();
                 let mut guard = ENGINE.lock().await;
-                ENGINE_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if ENGINE_GEN.load(std::sync::atomic::Ordering::SeqCst) != init_gen {
+                    drop(engine);
+                    return Err(
+                        "Bitcoin Cash wallet initialization superseded by logout or account switch"
+                            .to_string(),
+                    );
+                }
+                if active_owner_pubkey_hex().as_deref() != Some(owner_norm.as_str()) {
+                    drop(engine);
+                    return Err(
+                        "Bitcoin Cash wallet initialization aborted after account change"
+                            .to_string(),
+                    );
+                }
                 *guard = Some(NativeBchHolder {
                     owner_pubkey,
                     seed_fingerprint,
@@ -643,9 +664,10 @@ mod imp {
 mod imp {
     use std::cell::RefCell;
     use std::collections::HashMap;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
 
-    use dioxus::prelude::WritableExt;
+    use dioxus::prelude::{ReadableExt, WritableExt};
     use futures::channel::oneshot;
     use futures::FutureExt;
     use js_sys::{Object, Reflect};
@@ -655,18 +677,24 @@ mod imp {
     use wasm_bindgen::{JsCast, JsValue};
     use web_sys::{ErrorEvent, MessageEvent, Worker, WorkerOptions, WorkerType};
 
-    use crate::stores::bch::signals::{BchTransportMode, BchWalletStoreStoreExt, BCH_WALLET};
+    use crate::stores::bch::signals::{
+        BchTransportMode, BchWalletStatus, BchWalletStoreStoreExt, BCH_WALLET,
+    };
 
     const BCH_WORKER_SCRIPT_PATH: &str = "/bch-worker.js";
     const BCH_WORKER_TIMEOUT_SECS: u64 = 90;
 
+    static NEXT_WORKER_GEN: AtomicU64 = AtomicU64::new(1);
+
     struct WorkerState {
+        worker_gen: u64,
         worker: Worker,
         owner_pubkey: Option<String>,
         next_id: u64,
         pending: HashMap<u64, oneshot::Sender<Result<String, String>>>,
         _on_message: Closure<dyn FnMut(MessageEvent)>,
         _on_error: Closure<dyn FnMut(ErrorEvent)>,
+        _on_message_error: Closure<dyn FnMut(MessageEvent)>,
     }
 
     fn active_owner_pubkey_hex() -> Option<String> {
@@ -683,26 +711,48 @@ mod imp {
         PUSH_TX.with(|c| *c.borrow_mut() = Some(tx));
     }
 
-    fn terminate_and_reset_worker(reason: &str) {
-        let drained: Vec<oneshot::Sender<Result<String, String>>> = WORKER.with(|c| {
-            let mut slot = c.borrow_mut();
-            let txs = slot
-                .as_mut()
-                .map(|st| st.pending.drain().map(|(_, tx)| tx).collect())
-                .unwrap_or_default();
-            if let Some(st) = slot.take() {
-                st.worker.terminate();
-            }
-            txs
-        });
+    fn terminate_and_reset_worker(
+        reason: &str,
+        expected_gen: Option<u64>,
+        mark_wallet_fault: bool,
+    ) {
+        let (terminated, drained): (bool, Vec<oneshot::Sender<Result<String, String>>>) =
+            WORKER.with(|c| {
+                let mut slot = c.borrow_mut();
+                let matches = match (expected_gen, slot.as_ref()) {
+                    (Some(exp), Some(st)) => st.worker_gen == exp,
+                    (None, Some(_)) => true,
+                    _ => false,
+                };
+                if !matches {
+                    return (false, Vec::new());
+                }
+                let txs = slot
+                    .as_mut()
+                    .map(|st| st.pending.drain().map(|(_, tx)| tx).collect())
+                    .unwrap_or_default();
+                if let Some(st) = slot.take() {
+                    st.worker.terminate();
+                }
+                (true, txs)
+            });
         for tx in drained {
             let _ = tx.send(Err(reason.to_string()));
+        }
+        if terminated && mark_wallet_fault && dioxus::core::Runtime::try_current().is_some() {
+            let store = BCH_WALLET.resolve();
+            store.transport_mode().set(BchTransportMode::Offline);
+            let cur = store.status().peek().clone();
+            if cur == BchWalletStatus::Ready || cur == BchWalletStatus::Loading {
+                store.status().set(BchWalletStatus::Error(reason.to_string()));
+            }
+            store.last_error().set(Some(reason.to_string()));
         }
     }
 
     pub fn shutdown_sync() {
         PUSH_TX.with(|c| *c.borrow_mut() = None);
-        terminate_and_reset_worker("BCH wallet session reset");
+        terminate_and_reset_worker("BCH wallet session reset", None, false);
     }
 
     fn handle_worker_event(evt: BchWorkerPushEvent) {
@@ -731,11 +781,12 @@ mod imp {
         });
     }
 
-    fn ensure_worker() -> Result<(), String> {
+    fn ensure_worker() -> Result<u64, String> {
         WORKER.with(|cell| {
-            if cell.borrow().is_some() {
-                return Ok(());
+            if let Some(st) = cell.borrow().as_ref() {
+                return Ok(st.worker_gen);
             }
+            let worker_gen = NEXT_WORKER_GEN.fetch_add(1, Ordering::SeqCst);
             let opts = WorkerOptions::new();
             opts.set_type(WorkerType::Module);
             let worker = Worker::new_with_options(BCH_WORKER_SCRIPT_PATH, &opts).map_err(|e| {
@@ -743,6 +794,14 @@ mod imp {
             })?;
 
             let on_message = Closure::wrap(Box::new(move |ev: MessageEvent| {
+                let is_current = WORKER.with(|c| {
+                    c.borrow()
+                        .as_ref()
+                        .is_some_and(|st| st.worker_gen == worker_gen)
+                });
+                if !is_current {
+                    return;
+                }
                 let data = ev.data();
                 let msg_type = Reflect::get(&data, &JsValue::from_str("type"))
                     .ok()
@@ -776,6 +835,7 @@ mod imp {
                     let tx = WORKER.with(|c| {
                         c.borrow_mut()
                             .as_mut()
+                            .filter(|st| st.worker_gen == worker_gen)
                             .and_then(|st| st.pending.remove(&req_id))
                     });
                     if let Some(tx) = tx {
@@ -791,21 +851,36 @@ mod imp {
 
             let on_error = Closure::wrap(Box::new(move |ev: ErrorEvent| {
                 let msg = ev.message();
-                terminate_and_reset_worker(&format!("BCH worker crashed: {msg}"));
+                terminate_and_reset_worker(
+                    &format!("BCH worker crashed: {msg}"),
+                    Some(worker_gen),
+                    true,
+                );
             }) as Box<dyn FnMut(ErrorEvent)>);
+
+            let on_message_error = Closure::wrap(Box::new(move |_ev: MessageEvent| {
+                terminate_and_reset_worker(
+                    "BCH worker message deserialization error",
+                    Some(worker_gen),
+                    true,
+                );
+            }) as Box<dyn FnMut(MessageEvent)>);
 
             worker.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
             worker.set_onerror(Some(on_error.as_ref().unchecked_ref()));
+            worker.set_onmessageerror(Some(on_message_error.as_ref().unchecked_ref()));
 
             *cell.borrow_mut() = Some(WorkerState {
+                worker_gen,
                 worker,
                 owner_pubkey: None,
                 next_id: 1,
                 pending: HashMap::new(),
                 _on_message: on_message,
                 _on_error: on_error,
+                _on_message_error: on_message_error,
             });
-            Ok(())
+            Ok(worker_gen)
         })
     }
 
@@ -835,12 +910,14 @@ mod imp {
         });
         if owner_mismatch {
             log::warn!("BCH Web Worker owner mismatch; terminating stale worker");
-            terminate_and_reset_worker("BCH worker reset after account change");
+            terminate_and_reset_worker("BCH worker reset after account change", None, false);
         }
-        ensure_worker()?;
+        let worker_gen = ensure_worker()?;
         if let Some(new_owner) = init_owner {
             WORKER.with(|cell| {
-                if let Some(st) = cell.borrow_mut().as_mut() {
+                if let Some(st) = cell.borrow_mut().as_mut()
+                    && st.worker_gen == worker_gen
+                {
                     st.owner_pubkey = Some(new_owner);
                 }
             });
@@ -853,6 +930,7 @@ mod imp {
             let mut slot = cell.borrow_mut();
             let st = slot
                 .as_mut()
+                .filter(|st| st.worker_gen == worker_gen)
                 .ok_or_else(|| "BCH worker unavailable".to_string())?;
             let id = st.next_id;
             st.next_id = st.next_id.wrapping_add(1).max(1);
@@ -875,16 +953,26 @@ mod imp {
         let timeout = crate::platform::timer::sleep(Duration::from_secs(BCH_WORKER_TIMEOUT_SECS));
         let raw_json = futures::select! {
             res = rx.fuse() => {
-                res.map_err(|_| "BCH worker channel closed unexpectedly".to_string())??
+                match res {
+                    Ok(inner) => inner?,
+                    Err(_) => {
+                        let msg = "BCH worker channel closed unexpectedly".to_string();
+                        terminate_and_reset_worker(&msg, Some(worker_gen), true);
+                        return Err(msg);
+                    }
+                }
             }
             _ = timeout.fuse() => {
                 WORKER.with(|c| {
-                    if let Some(st) = c.borrow_mut().as_mut() {
+                    if let Some(st) = c.borrow_mut().as_mut()
+                        && st.worker_gen == worker_gen
+                    {
                         st.pending.remove(&req_id);
                     }
                 });
-                terminate_and_reset_worker("BCH worker timed out");
-                return Err(format!("BCH worker timed out after {BCH_WORKER_TIMEOUT_SECS}s"));
+                let msg = format!("BCH worker timed out after {BCH_WORKER_TIMEOUT_SECS}s");
+                terminate_and_reset_worker(&msg, Some(worker_gen), true);
+                return Err(msg);
             }
         };
 

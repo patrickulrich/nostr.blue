@@ -83,8 +83,15 @@ where
     {
         Ok(m) => m,
         Err(err) => {
-            // Only roll back if the melt did not leave an ambiguous in-flight state.
-            if !matches!(err, crate::ScrupleError::OutcomeAmbiguous { .. }) {
+            // Only roll back if the melt did not leave an ambiguous in-flight state
+            // or a persisted WAL PendingMeltRecord referencing this reserved L1 address.
+            let has_pending_for_addr = ecash
+                .state()
+                .pending_melts
+                .values()
+                .any(|m| m.target_address == receive.address);
+            if !matches!(err, crate::ScrupleError::OutcomeAmbiguous { .. }) && !has_pending_for_addr
+            {
                 let _ = onchain.rollback_unspent_receive_index(receive.index).await;
             }
             return Err(err);

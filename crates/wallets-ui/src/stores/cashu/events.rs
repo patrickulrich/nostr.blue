@@ -132,20 +132,26 @@ pub async fn publish_token_event(
     Ok(enqueue_signed_cashu_event(event, pending, Some(mint_url.to_string())).await)
 }
 
-/// Queue a NIP-09 deletion request for the events `ids`, with `reason` as
-/// its content. Nothing is queued for an empty list.
+/// Build a NIP-09 / NIP-60 `kind:5` deletion event targeting `kind:7375` token
+/// events, including the mandatory `["k", "7375"]` tag alongside each `["e", id]`.
+pub(crate) fn build_token_deletion_event_builder(
+    ids: &[EventId],
+    reason: &str,
+) -> nostr::event::EventBuilder {
+    let mut tags: Vec<nostr::event::Tag> = ids.iter().map(|id| nostr::event::Tag::event(*id)).collect();
+    tags.push(nostr::event::Tag::custom("k", ["7375"]));
+    nostr::event::EventBuilder::new(Kind::EventDeletion, reason).tags(tags)
+}
+
+/// Queue a NIP-09 / NIP-60 deletion request for `kind:7375` token events `ids`,
+/// including the mandatory `["k", "7375"]` tag and `reason` as its content.
+/// Nothing is queued for an empty list.
 pub async fn publish_deletion_request(ids: &[EventId], reason: &str) -> Result<(), String> {
-    use nostr::event::IntoEventBuilder;
-    use nostr::nips::nip09::EventDeletionRequest;
     if ids.is_empty() {
         return Ok(());
     }
-    let request = EventDeletionRequest::new()
-        .ids(ids.iter().copied())
-        .reason(reason);
-    let event =
-        crate::stores::publish_queue::signing::sign_event_builder(request.into_event_builder())
-            .await?;
+    let builder = build_token_deletion_event_builder(ids, reason);
+    let event = crate::stores::publish_queue::signing::sign_event_builder(builder).await?;
     enqueue_signed_cashu_event(event, None, None).await;
     Ok(())
 }
@@ -162,12 +168,7 @@ pub async fn publish_token_deletion(event_ids: &[String], reason: &str) -> Resul
     if valid.is_empty() {
         return Ok(());
     }
-    let mut tags: Vec<nostr::event::Tag> = valid
-        .iter()
-        .map(|id| nostr::event::Tag::event(*id))
-        .collect();
-    tags.push(nostr::event::Tag::custom("k", ["7375"]));
-    let builder = nostr::event::EventBuilder::new(Kind::EventDeletion, reason).tags(tags);
+    let builder = build_token_deletion_event_builder(&valid, reason);
     let event = crate::stores::publish_queue::signing::sign_event_builder(builder).await?;
     enqueue_signed_cashu_event(event, None, None).await;
     log::info!("Queued deletion events for {} token events", valid.len());
@@ -932,5 +933,40 @@ mod tests {
             .sum();
         assert_eq!(total, 30, "balance must not double-count s1");
         assert!(tokens.iter().any(|t| t.event_id == real_id && t.proofs.len() == 1));
+    }
+
+    #[test]
+    fn token_deletion_builder_includes_mandatory_nip60_k_7375_tag() {
+        use nostr::event::FinalizeEvent;
+        use nostr::key::Keys;
+
+        let keys = Keys::generate();
+        let id1 = EventId::from_hex(&"11".repeat(32)).unwrap();
+        let id2 = EventId::from_hex(&"22".repeat(32)).unwrap();
+        let event = build_token_deletion_event_builder(&[id1, id2], "Consolidated token")
+            .finalize(&keys)
+            .unwrap();
+
+        assert_eq!(event.kind, Kind::EventDeletion);
+        assert_eq!(event.content, "Consolidated token");
+        let tag_vecs: Vec<Vec<String>> = event
+            .tags
+            .iter()
+            .map(|t| t.as_slice().to_vec())
+            .collect();
+        let id1_hex = id1.to_hex();
+        let id2_hex = id2.to_hex();
+        assert!(
+            tag_vecs
+                .iter()
+                .any(|t| t.len() == 2 && t[0] == "k" && t[1] == "7375"),
+            "NIP-60 kind:5 deletion MUST carry [\"k\", \"7375\"], got {tag_vecs:?}"
+        );
+        assert!(tag_vecs
+            .iter()
+            .any(|t| t.len() >= 2 && t[0] == "e" && t[1] == id1_hex));
+        assert!(tag_vecs
+            .iter()
+            .any(|t| t.len() >= 2 && t[0] == "e" && t[1] == id2_hex));
     }
 }

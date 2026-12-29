@@ -2,15 +2,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rand::rngs::OsRng;
-use rand::RngCore;
 use scruple_cash_core::{
     compute_commitment, compute_htlc_digest, compute_note_id, compute_nullifier, compute_spend_digest,
-    compute_swap_bind_digest,
-    derive_note_secret, sign_message, CompactNote, FederationInfo, Hash32, HtlcWitness, LockAuthorization, LockDescriptor,
-    LockWitness, MeltState, MerkleRootResponse, MintQuoteState,
-    NullifierState, P2pkLock, P2pkWitness,
-    SwapRequest, SwapResponse, TokenV1, BEARER_LOCK_HASH, MAX_SWAP_INPUTS, PK_LEN, SUITE_PQ_STARK_BLAKE3,
+    compute_swap_bind_digest, derive_note_secret, encrypt_recovery_hint, sign_message, CompactNote,
+    FederationInfo, Hash32, HtlcWitness, LockAuthorization, LockDescriptor, LockWitness, MeltState,
+    MerkleRootResponse, MintQuoteState, NullifierState, P2pkLock, P2pkWitness, SwapRequest,
+    SwapResponse, TokenV1, BEARER_LOCK_HASH, MAX_SWAP_INPUTS, PK_LEN, SUITE_PQ_STARK_BLAKE3,
     TOKEN_VERSION_V1,
 };
 use zeroize::Zeroizing;
@@ -148,11 +145,16 @@ where
             change_counter = Some(cc);
         }
 
-        let mut recip_secret = Zeroizing::new([0u8; 32]);
-        match secret_override {
-            Some(s) => recip_secret.copy_from_slice(&s),
-            None => OsRng.fill_bytes(recip_secret.as_mut()),
-        }
+        let (recip_secret, send_counter) = match secret_override {
+            Some(s) => (Zeroizing::new(s), None),
+            None => {
+                let sc = self.state.send_counters.allocate_next(fed_id, out_tree_id)?;
+                (
+                    derive_send_note_secret(&self.master_seed, fed_id, out_tree_id, sc),
+                    Some(sc),
+                )
+            }
+        };
         let recip_note_id = compute_note_id(&recip_secret);
         let recip_lock_hash = lock_descriptor
             .as_ref()
@@ -166,6 +168,15 @@ where
             &recip_note_id,
         )?;
         out_commitments.push(recip_cm);
+        if send_counter.is_some() {
+            // SIP-0002: attach 1-to-1 outgoing recovery hint aligned with `out_commitments`
+            // so unclaimed sent tokens are deterministically recoverable on crash or BIP-39 restore.
+            recovery_hints.push(encrypt_recovery_hint(
+                &recip_secret,
+                amount_grains,
+                &recip_lock_hash,
+            )?);
+        }
 
         let request_id = random_request_id("swap_send");
         let bind_digest = compute_swap_bind_digest(&request_id, &recovery_hints);
@@ -188,6 +199,7 @@ where
             input_nullifiers,
             change_counter,
             change_amount: change_grains,
+            send_counter,
             recipient_secret: *recip_secret,
             recipient_amount: amount_grains,
             recipient_lock_desc: lock_descriptor.map(|d| d.to_bytes()),
@@ -260,6 +272,8 @@ where
             let mut new_commitments = Vec::new();
             let mut new_hints = Vec::new();
             let mut new_change_counter = None;
+            let mut new_send_counter = rec.send_counter;
+            let mut new_recip_secret = rec.recipient_secret;
             if rec.change_amount > 0 {
                 let cc = self.state.counters.allocate_next(&fed_id, new_out_tid)?;
                 let derived = self.derive_hd_output(&fed_id, new_out_tid, cc, rec.change_amount)?;
@@ -272,18 +286,34 @@ where
                     Some(bytes) => LockDescriptor::from_bytes(bytes)?.lock_hash(),
                     None => BEARER_LOCK_HASH,
                 };
+                if rec.send_counter.is_some() {
+                    let sc = self.state.send_counters.allocate_next(&fed_id, new_out_tid)?;
+                    let derived_secret =
+                        derive_send_note_secret(&self.master_seed, &fed_id, new_out_tid, sc);
+                    new_recip_secret = *derived_secret;
+                    new_send_counter = Some(sc);
+                }
                 let recip_cm = compute_commitment(
                     &fed_id,
                     new_out_tid,
                     rec.recipient_amount,
                     &recip_lock_hash,
-                    &compute_note_id(&rec.recipient_secret),
+                    &compute_note_id(&new_recip_secret),
                 )?;
                 new_commitments.push(recip_cm);
+                if new_send_counter.is_some() {
+                    new_hints.push(encrypt_recovery_hint(
+                        &new_recip_secret,
+                        rec.recipient_amount,
+                        &recip_lock_hash,
+                    )?);
+                }
             }
             let new_bind = compute_swap_bind_digest(&rec.request_id, &new_hints);
             rec.out_tree_id = new_out_tid;
             rec.change_counter = new_change_counter;
+            rec.send_counter = new_send_counter;
+            rec.recipient_secret = new_recip_secret;
             rec.out_commitments = new_commitments;
             rec.recovery_hints = new_hints;
             rec.bind_digest = new_bind;
@@ -1717,7 +1747,8 @@ where
                             .all(|st| matches!(st, Some(NullifierState::Spent | NullifierState::Pruned)))
                         {
                             // Inputs were spent before crash and idempotency cache expired:
-                            // recover our HD change output via targeted `/v1/restore` if present.
+                            // recover BOTH our HD change output and any unclaimed deterministic
+                            // outgoing bearer token via targeted `/v1/restore` probes.
                             let mut restore_ok = true;
                             if let Some(cc) = rec.change_counter
                                 && rec.change_amount > 0
@@ -1745,6 +1776,42 @@ where
                                         summary
                                             .errors
                                             .push(format!("send {req_id} change restore: {re}"));
+                                    }
+                                }
+                            }
+                            if !rec.is_migration
+                                && !rec.is_consolidation
+                                && rec.recipient_amount > 0
+                                && rec.recipient_lock_desc.is_none()
+                                && rec.send_counter.is_some()
+                                && let Ok(recip_cm) = compute_commitment(
+                                    &rec.fed_id,
+                                    rec.out_tree_id,
+                                    rec.recipient_amount,
+                                    &BEARER_LOCK_HASH,
+                                    &compute_note_id(&rec.recipient_secret),
+                                )
+                            {
+                                match self
+                                    .reconcile_outgoing_send_via_restore(
+                                        &rec.fed_id,
+                                        rec.out_tree_id,
+                                        rec.recipient_amount,
+                                        rec.fee_grains,
+                                        &rec.recipient_secret,
+                                        &recip_cm,
+                                        &rec.memo,
+                                        &rec.gateway_url,
+                                        rec.suite_id,
+                                    )
+                                    .await
+                                {
+                                    Ok(_) => {}
+                                    Err(re) => {
+                                        restore_ok = false;
+                                        summary
+                                            .errors
+                                            .push(format!("send {req_id} outgoing restore: {re}"));
                                     }
                                 }
                             }
@@ -1952,7 +2019,9 @@ where
             }
         }
 
-        // 4. Submit / poll pending melts, safely handling cloned-wallet mixed Spent+Pending races!
+        // 4. Submit / poll pending melts, reconciling committed-quote drops and partial
+        //    nullifier conflicts via `GET /v1/melt/quote/xsl/{qid}` + per-note quorum `checkstate`
+        //    so unspent notes are never trapped in `PendingMelt` and committed melts are never dropped.
         let melt_items: Vec<(Hash32, String, bool)> = self
             .state
             .pending_melts
@@ -1961,44 +2030,55 @@ where
             .collect();
         for (fed_id, qid, submitted) in melt_items {
             if !submitted
-                && let Err(e) = self.execute_pending_melt(&qid).await
+                && let Some(rec) = self.state.pending_melts.get(&qid).cloned()
             {
-                if matches!(
-                    &e,
-                    ScrupleError::Api { status: 400 | 409, .. }
-                        | ScrupleError::Api { code: 4002, .. }
-                ) && let Some(rec) = self.state.pending_melts.get(&qid).cloned()
-                    && let Ok(states) = self
-                        .checkstate_quorum_agreed(
-                            &rec.fed_id,
-                            rec.in_tree_id,
-                            &rec.input_nullifiers,
-                            None,
-                        )
-                        .await
-                    && !states.is_empty()
+                // Pre-check quote state before re-proving/re-submitting so a melt already
+                // committed before a crash advances straight to `poll_melt`, and an
+                // expired/conflicted unsubmitted melt reconciles each note individually.
+                if let Ok(true) = self
+                    .try_reconcile_conflicted_unsubmitted_melt(&fed_id, &rec, false)
+                    .await
                 {
-                    if states
-                        .iter()
-                        .all(|st| matches!(st, Some(NullifierState::Unspent)))
+                    summary.recovered_melts.push(qid);
+                    continue;
+                }
+                if self
+                    .state
+                    .pending_melts
+                    .get(&qid)
+                    .is_some_and(|m| m.submitted)
+                {
+                    summary.recovered_melts.push(qid.clone());
+                } else if let Err(e) = self.execute_pending_melt(&qid).await {
+                    if matches!(
+                        &e,
+                        ScrupleError::Api { status: 400 | 409, .. }
+                            | ScrupleError::Api { code: 4002, .. }
+                    ) && let Some(rec_after) = self.state.pending_melts.get(&qid).cloned()
                     {
-                        self.set_notes_state(&rec.input_note_ids, EcashNoteState::Unspent);
-                        self.state.pending_melts.remove(&qid);
-                        continue;
-                    }
-                    if states
-                        .iter()
-                        .all(|st| matches!(st, Some(NullifierState::Spent | NullifierState::Pruned)))
-                    {
-                        // All inputs already spent (e.g. cloned device won the race): mark Spent
-                        // and clear WAL cleanly. If mixed Spent + Pending, retain WAL!
-                        self.set_notes_state(&rec.input_note_ids, EcashNoteState::Spent);
-                        self.state.pending_melts.remove(&qid);
+                        if let Ok(true) = self
+                            .try_reconcile_conflicted_unsubmitted_melt(&fed_id, &rec_after, true)
+                            .await
+                        {
+                            summary.recovered_melts.push(qid);
+                            continue;
+                        }
+                        if self
+                            .state
+                            .pending_melts
+                            .get(&qid)
+                            .is_some_and(|m| m.submitted)
+                        {
+                            summary.recovered_melts.push(qid.clone());
+                        } else {
+                            summary.errors.push(format!("melt submit {qid}: {e}"));
+                            continue;
+                        }
+                    } else {
+                        summary.errors.push(format!("melt submit {qid}: {e}"));
                         continue;
                     }
                 }
-                summary.errors.push(format!("melt submit {qid}: {e}"));
-                continue;
             }
             match self.poll_melt(&fed_id, &qid).await {
                 Ok(q)
@@ -2007,7 +2087,9 @@ where
                         MeltState::Confirmed | MeltState::Refunded | MeltState::Expired
                     ) =>
                 {
-                    summary.recovered_melts.push(qid);
+                    if !summary.recovered_melts.contains(&qid) {
+                        summary.recovered_melts.push(qid);
+                    }
                 }
                 Ok(_) => {}
                 Err(e) => summary.errors.push(format!("melt poll {qid}: {e}")),
@@ -2125,6 +2207,7 @@ where
             input_nullifiers,
             change_counter: Some(cc),
             change_amount: out_amount,
+            send_counter: None,
             recipient_secret: [0u8; 32],
             recipient_amount: 0,
             recipient_lock_desc: None,
@@ -2211,6 +2294,7 @@ where
                     input_nullifiers,
                     change_counter: Some(cc),
                     change_amount: out_amount,
+                    send_counter: None,
                     recipient_secret: [0u8; 32],
                     recipient_amount: 0,
                     recipient_lock_desc: None,

@@ -1465,12 +1465,28 @@ impl Bounty {
     }
 }
 
+/// Whether `actor_pubkey_hex` is authorized to manage/release/cancel/revert
+/// `bounty` (must be the original bounty creator or the repository owner
+/// encoded in the root bounty's `repository_coord`).
+pub fn is_authorized_bounty_actor(actor_pubkey_hex: &str, bounty: &Bounty) -> bool {
+    if actor_pubkey_hex.eq_ignore_ascii_case(&bounty.pubkey) {
+        return true;
+    }
+    bounty
+        .repository_coord
+        .as_deref()
+        .and_then(|c| c.split(':').nth(1))
+        .is_some_and(|owner| actor_pubkey_hex.eq_ignore_ascii_case(owner))
+}
+
 /// Fold raw Kind 9806 bounty creation + status-update events into one canonical
 /// `Bounty` per root bounty, preventing duplicate rows and inflated sat totals.
 ///
 /// Authorization rules:
 /// - Root creation sets `pubkey` (creator) and `amount_sats` (immutable).
-/// - `Claimed` may be published by any claimant when currently `Pending`.
+/// - `Claimed` may be published by any claimant when currently `Pending`, or by
+///   the bounty creator / repository owner to revert a definitively failed
+///   `Paying` attempt back to `Claimed` (never overwriting `Paid` or `Cancelled`).
 /// - `Paying`, `Paid`, and `Cancelled` transitions are only honored when authored
 ///   by the original bounty creator (or the repo owner if `repository_coord` is known).
 pub fn fold_bounty_events(events: &[Event]) -> Vec<Bounty> {
@@ -1528,32 +1544,39 @@ pub fn fold_bounty_events(events: &[Event]) -> Vec<Bounty> {
         let root_created_at = state.created_at;
         state.root_event_id = root_id.clone();
 
-        let repo_owner_hex = state.repository_coord.as_deref().and_then(|c| {
-            c.split(':').nth(1).map(|pk| pk.to_ascii_lowercase())
-        });
-
         for ev in chain {
             if ev.event_id == state.event_id || ev.created_at < root_created_at {
                 continue;
             }
-            let is_creator_or_owner = ev.pubkey.eq_ignore_ascii_case(&state.pubkey)
-                || repo_owner_hex
-                    .as_deref()
-                    .is_some_and(|owner| ev.pubkey.eq_ignore_ascii_case(owner));
+            let is_creator_or_owner = is_authorized_bounty_actor(&ev.pubkey, &state);
 
             match ev.status {
                 BountyStatus::Pending => {}
                 BountyStatus::Claimed => {
-                    // Only transition Pending -> Claimed (never overwrite Paying/Paid).
+                    // Any claimant transitions Pending -> Claimed.
+                    // The bounty creator or repo owner may also revert Paying -> Claimed
+                    // after a definite (non-ambiguous) payment failure so transient
+                    // Lightning errors never permanently brick a bounty in Paying.
+                    // Never overwrite terminal Paid or Cancelled states.
                     if state.status == BountyStatus::Pending {
                         state.status = BountyStatus::Claimed;
                         state.claimer = ev.claimer.or_else(|| Some(ev.pubkey.clone()));
                         state.event_id = ev.event_id;
                         state.created_at = ev.created_at;
+                    } else if state.status == BountyStatus::Paying && is_creator_or_owner {
+                        state.status = BountyStatus::Claimed;
+                        if ev.claimer.is_some() {
+                            state.claimer = ev.claimer;
+                        }
+                        state.event_id = ev.event_id;
+                        state.created_at = ev.created_at;
                     }
                 }
                 BountyStatus::Paying => {
-                    if is_creator_or_owner && state.status != BountyStatus::Paid {
+                    if is_creator_or_owner
+                        && state.status != BountyStatus::Paid
+                        && state.status != BountyStatus::Cancelled
+                    {
                         state.status = BountyStatus::Paying;
                         if ev.claimer.is_some() {
                             state.claimer = ev.claimer;
@@ -2389,6 +2412,143 @@ mod tests {
         assert_eq!(folded_paid.len(), 1);
         assert_eq!(folded_paid[0].status, BountyStatus::Paid);
         assert_eq!(folded_paid[0].amount_sats, 5000);
+    }
+
+    #[test]
+    fn test_bounty_authorized_paying_revert_and_retry_without_allowing_stranger_or_post_paid() {
+        let creator = Keys::generate();
+        let repo_owner = Keys::generate();
+        let claimer = Keys::generate();
+        let stranger = Keys::generate();
+        let issue = EventBuilder::new(Kind::TextNote, "issue")
+            .finalize(&creator)
+            .unwrap();
+        let repo_coord = Coordinate::new(Kind::GitRepoAnnouncement, repo_owner.public_key())
+            .identifier("demo");
+
+        let root = EventBuilder::new(Kind::Custom(Bounty::KIND), "")
+            .tags([
+                Tag::event(issue.id),
+                Tag::coordinate(repo_coord.clone(), None),
+                Tag::custom("amount", ["2000"]),
+                Tag::custom("status", ["pending"]),
+            ])
+            .custom_created_at(Timestamp::from(100))
+            .finalize(&creator)
+            .unwrap();
+
+        let claimed = EventBuilder::new(Kind::Custom(Bounty::KIND), "")
+            .tags([
+                Tag::event(issue.id),
+                Tag::event(root.id),
+                Tag::custom("amount", ["2000"]),
+                Tag::custom("status", ["claimed"]),
+                Tag::public_key(claimer.public_key()),
+            ])
+            .custom_created_at(Timestamp::from(200))
+            .finalize(&claimer)
+            .unwrap();
+
+        let paying_first = EventBuilder::new(Kind::Custom(Bounty::KIND), "")
+            .tags([
+                Tag::event(issue.id),
+                Tag::event(root.id),
+                Tag::custom("amount", ["2000"]),
+                Tag::custom("status", ["paying"]),
+                Tag::public_key(claimer.public_key()),
+            ])
+            .custom_created_at(Timestamp::from(300))
+            .finalize(&creator)
+            .unwrap();
+
+        // Stranger cannot revert Paying -> Claimed.
+        let stranger_revert = EventBuilder::new(Kind::Custom(Bounty::KIND), "")
+            .tags([
+                Tag::event(issue.id),
+                Tag::event(root.id),
+                Tag::custom("amount", ["2000"]),
+                Tag::custom("status", ["claimed"]),
+                Tag::public_key(claimer.public_key()),
+            ])
+            .custom_created_at(Timestamp::from(301))
+            .finalize(&stranger)
+            .unwrap();
+        let still_paying = fold_bounty_events(&[
+            root.clone(),
+            claimed.clone(),
+            paying_first.clone(),
+            stranger_revert,
+        ]);
+        assert_eq!(still_paying[0].status, BountyStatus::Paying);
+        assert!(is_authorized_bounty_actor(&creator.public_key().to_hex(), &still_paying[0]));
+        assert!(is_authorized_bounty_actor(&repo_owner.public_key().to_hex(), &still_paying[0]));
+        assert!(!is_authorized_bounty_actor(&stranger.public_key().to_hex(), &still_paying[0]));
+
+        // Creator reverts Paying -> Claimed after a definitive Lightning failure.
+        let creator_revert = EventBuilder::new(Kind::Custom(Bounty::KIND), "")
+            .tags([
+                Tag::event(issue.id),
+                Tag::event(root.id),
+                Tag::custom("amount", ["2000"]),
+                Tag::custom("status", ["claimed"]),
+                Tag::public_key(claimer.public_key()),
+            ])
+            .custom_created_at(Timestamp::from(302))
+            .finalize(&creator)
+            .unwrap();
+        let reverted = fold_bounty_events(&[
+            root.clone(),
+            claimed.clone(),
+            paying_first.clone(),
+            creator_revert.clone(),
+        ]);
+        assert_eq!(reverted[0].status, BountyStatus::Claimed);
+        assert_eq!(reverted[0].claimer, Some(claimer.public_key().to_hex()));
+
+        // Repo owner retries Paying -> Paid; a later revert after Paid is ignored.
+        let paying_retry = EventBuilder::new(Kind::Custom(Bounty::KIND), "")
+            .tags([
+                Tag::event(issue.id),
+                Tag::event(root.id),
+                Tag::custom("amount", ["2000"]),
+                Tag::custom("status", ["paying"]),
+                Tag::public_key(claimer.public_key()),
+            ])
+            .custom_created_at(Timestamp::from(303))
+            .finalize(&repo_owner)
+            .unwrap();
+        let paid = EventBuilder::new(Kind::Custom(Bounty::KIND), "")
+            .tags([
+                Tag::event(issue.id),
+                Tag::event(root.id),
+                Tag::custom("amount", ["2000"]),
+                Tag::custom("status", ["paid"]),
+                Tag::public_key(claimer.public_key()),
+            ])
+            .custom_created_at(Timestamp::from(304))
+            .finalize(&repo_owner)
+            .unwrap();
+        let late_revert = EventBuilder::new(Kind::Custom(Bounty::KIND), "")
+            .tags([
+                Tag::event(issue.id),
+                Tag::event(root.id),
+                Tag::custom("amount", ["2000"]),
+                Tag::custom("status", ["claimed"]),
+                Tag::public_key(claimer.public_key()),
+            ])
+            .custom_created_at(Timestamp::from(305))
+            .finalize(&creator)
+            .unwrap();
+        let final_state = fold_bounty_events(&[
+            root,
+            claimed,
+            paying_first,
+            creator_revert,
+            paying_retry,
+            paid,
+            late_revert,
+        ]);
+        assert_eq!(final_state[0].status, BountyStatus::Paid);
     }
 
     #[test]

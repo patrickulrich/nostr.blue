@@ -324,8 +324,9 @@ mod tests {
         let (info, sks) = make_test_3of4_with_keys(1);
         let fed_id = info.federation_id;
         let base_url = info.custody.guardians[0].url.clone();
+        let active_tree = info.trees.active_tree_id;
         let (init_root, init_sub) =
-            build_valid_bucket0_subtree_and_root(&info, &sks, 0, 1, 1_000, &[]);
+            build_valid_bucket0_subtree_and_root(&info, &sks, active_tree, 1, 1_000, &[]);
 
         let transport = Arc::new(HtlcMockTransport {
             info: info.clone(),
@@ -379,7 +380,7 @@ mod tests {
 
         let make_note = |amount: u64, lock: HtlcLock, secret_byte: u8| -> CompactNote {
             CompactNote {
-                tree_id: 0,
+                tree_id: active_tree,
                 leaf_index: 0,
                 amount,
                 secret: [secret_byte; 32],
@@ -470,7 +471,7 @@ mod tests {
         let refund_lh = LockDescriptor::Htlc(boundary_lock).lock_hash();
         let refund_cm = compute_commitment(
             &fed_id,
-            0,
+            active_tree,
             10_000,
             &refund_lh,
             &compute_note_id(&[6u8; 32]),
@@ -479,7 +480,7 @@ mod tests {
         let (signed_root, sub_resp) = build_valid_bucket0_subtree_and_root(
             &info,
             &sks,
-            0,
+            active_tree,
             2,
             1_000,
             &[(0, refund_cm)],

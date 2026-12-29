@@ -92,25 +92,49 @@ mod imp {
     use nostrblue_cashu_engine::host::CashuEngineHost;
     use nostrblue_cashu_engine::ws_native::NativeQuoteNotification;
     use nostrblue_protocol::cashu_types::{
-        CashuProofStateEntry, CashuWorkerOutcome, CashuWorkerRequest,
+        CashuEngineError, CashuErrorKind, CashuProofStateEntry, CashuWorkerOutcome,
+        CashuWorkerRequest, CashuWorkerResponse,
     };
     use tokio::sync::{mpsc, oneshot, Mutex};
 
     static HOST: LazyLock<Mutex<CashuEngineHost>> =
         LazyLock::new(|| Mutex::new(CashuEngineHost::new()));
-    static HOST_GEN: AtomicU64 = AtomicU64::new(0);
+    /// Monotonically incremented ONLY by `shutdown_sync()`. Never bumped by
+    /// `Init` or regular RPCs so a concurrent in-flight `Init` from an outgoing
+    /// account can never cancel a logout teardown.
+    static SHUTDOWN_SEQ: AtomicU64 = AtomicU64::new(0);
+    /// Highest `SHUTDOWN_SEQ` whose teardown has already been applied to `HOST`
+    /// while holding `HOST.lock()`.
+    static APPLIED_SHUTDOWN_SEQ: AtomicU64 = AtomicU64::new(0);
 
     pub fn warmup_worker() {}
 
+    fn teardown_host_locked(guard: &mut CashuEngineHost, target_seq: u64) {
+        guard.close_sync();
+        *guard = CashuEngineHost::new();
+        let mut cur = APPLIED_SHUTDOWN_SEQ.load(Ordering::SeqCst);
+        while cur < target_seq {
+            match APPLIED_SHUTDOWN_SEQ.compare_exchange(
+                cur,
+                target_seq,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
     pub fn shutdown_sync() {
-        let clear_gen = HOST_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+        let target_seq = SHUTDOWN_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
         if let Ok(mut guard) = HOST.try_lock() {
-            *guard = CashuEngineHost::new();
+            teardown_host_locked(&mut guard, target_seq);
         } else {
             crate::platform::spawn::spawn_cleanup_catch_unwind("cashu_clear_host", async move {
                 let mut guard = HOST.lock().await;
-                if HOST_GEN.load(Ordering::SeqCst) == clear_gen {
-                    *guard = CashuEngineHost::new();
+                if APPLIED_SHUTDOWN_SEQ.load(Ordering::SeqCst) < target_seq {
+                    teardown_host_locked(&mut guard, target_seq);
                 }
             });
         }
@@ -132,20 +156,98 @@ mod imp {
     }
 
     pub async fn call(req: CashuWorkerRequest) -> CashuWorkerOutcome {
-        if matches!(req, CashuWorkerRequest::Init { .. }) {
-            HOST_GEN.fetch_add(1, Ordering::SeqCst);
-        }
+        let call_session_gen = crate::stores::auth_store::session_generation();
+        let call_shutdown_seq = SHUTDOWN_SEQ.load(Ordering::SeqCst);
+        let is_init = matches!(req, CashuWorkerRequest::Init { .. });
+        let is_close = matches!(req, CashuWorkerRequest::Close);
+
         let mut guard = HOST.lock().await;
-        if !matches!(req, CashuWorkerRequest::Init { .. } | CashuWorkerRequest::Close)
-            && let Some(owner) = guard.owner_pubkey()
-        {
+
+        // Always honor any pending logout teardown before processing requests.
+        let latest_shutdown = SHUTDOWN_SEQ.load(Ordering::SeqCst);
+        if APPLIED_SHUTDOWN_SEQ.load(Ordering::SeqCst) < latest_shutdown {
+            teardown_host_locked(&mut guard, latest_shutdown);
+        }
+
+        if is_close {
+            teardown_host_locked(&mut guard, latest_shutdown);
+            return CashuWorkerOutcome::Ok {
+                response: CashuWorkerResponse::Unit,
+            };
+        }
+
+        // If `shutdown_sync()` ran while this call was waiting on `HOST.lock()`,
+        // abort so an outgoing account's in-flight `Init` or RPC can never revive
+        // a logged-out native store.
+        if latest_shutdown > call_shutdown_seq {
+            return CashuWorkerOutcome::Err {
+                error: CashuEngineError::new(
+                    CashuErrorKind::NotInitialized,
+                    "Cashu wallet was shut down",
+                ),
+            };
+        }
+
+        if is_init {
+            if !crate::stores::auth_store::session_current(call_session_gen) {
+                return CashuWorkerOutcome::Err {
+                    error: CashuEngineError::new(
+                        CashuErrorKind::NotInitialized,
+                        "Session changed before Cashu wallet initialization",
+                    ),
+                };
+            }
+            if let CashuWorkerRequest::Init {
+                ref account_pubkey_hex,
+                ..
+            } = req
+                && let Some(req_owner) = account_pubkey_hex
+                    .as_deref()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                && active_owner_pubkey_hex().as_deref() != Some(req_owner.as_str())
+            {
+                return CashuWorkerOutcome::Err {
+                    error: CashuEngineError::new(
+                        CashuErrorKind::NotInitialized,
+                        "Active account no longer matches Cashu wallet init request",
+                    ),
+                };
+            }
+        } else if let Some(owner) = guard.owner_pubkey() {
             let active = active_owner_pubkey_hex();
             if active.as_deref() != Some(owner) {
                 log::warn!("Cashu engine owner mismatch; tearing down stale native host");
-                *guard = CashuEngineHost::new();
+                teardown_host_locked(&mut guard, latest_shutdown);
+                return CashuWorkerOutcome::Err {
+                    error: CashuEngineError::new(
+                        CashuErrorKind::NotInitialized,
+                        "Cashu wallet owner mismatch",
+                    ),
+                };
             }
         }
-        guard.dispatch(req).await
+
+        let outcome = guard.dispatch(req).await;
+
+        // If logout or account switch occurred while `Init` was awaiting DB/repo
+        // open, tear down synchronously under the lock before returning.
+        if is_init {
+            let post_shutdown = SHUTDOWN_SEQ.load(Ordering::SeqCst);
+            if post_shutdown > call_shutdown_seq
+                || !crate::stores::auth_store::session_current(call_session_gen)
+            {
+                teardown_host_locked(&mut guard, post_shutdown);
+                return CashuWorkerOutcome::Err {
+                    error: CashuEngineError::new(
+                        CashuErrorKind::NotInitialized,
+                        "Cashu wallet shut down during initialization",
+                    ),
+                };
+            }
+        }
+
+        outcome
     }
 
     pub async fn subscribe_quote_native(
@@ -154,7 +256,11 @@ mod imp {
         is_mint_quote: bool,
     ) -> Result<(mpsc::Receiver<NativeQuoteNotification>, oneshot::Sender<()>), String> {
         let repo = {
-            let guard = HOST.lock().await;
+            let mut guard = HOST.lock().await;
+            let latest_shutdown = SHUTDOWN_SEQ.load(Ordering::SeqCst);
+            if APPLIED_SHUTDOWN_SEQ.load(Ordering::SeqCst) < latest_shutdown {
+                teardown_host_locked(&mut guard, latest_shutdown);
+            }
             guard
                 .wallet_repo()
                 .ok_or_else(|| "WalletRepository not initialized".to_string())?
@@ -173,7 +279,11 @@ mod imp {
         y_values: Vec<String>,
     ) -> Result<(mpsc::Receiver<CashuProofStateEntry>, oneshot::Sender<()>), String> {
         let repo = {
-            let guard = HOST.lock().await;
+            let mut guard = HOST.lock().await;
+            let latest_shutdown = SHUTDOWN_SEQ.load(Ordering::SeqCst);
+            if APPLIED_SHUTDOWN_SEQ.load(Ordering::SeqCst) < latest_shutdown {
+                teardown_host_locked(&mut guard, latest_shutdown);
+            }
             guard
                 .wallet_repo()
                 .ok_or_else(|| "WalletRepository not initialized".to_string())?
@@ -187,8 +297,10 @@ mod imp {
 mod imp {
     use std::cell::RefCell;
     use std::collections::HashMap;
+    use std::rc::Rc;
     use std::time::Duration;
 
+    use dioxus::signals::ReadableExt;
     use futures::channel::oneshot;
     use futures::FutureExt;
     use js_sys::{Object, Reflect};
@@ -208,8 +320,10 @@ mod imp {
         owner_pubkey: Option<String>,
         next_id: u64,
         pending: HashMap<u64, oneshot::Sender<Result<String, String>>>,
+        runtime: Option<Rc<dioxus::core::Runtime>>,
         _on_message: Closure<dyn FnMut(MessageEvent)>,
         _on_error: Closure<dyn FnMut(ErrorEvent)>,
+        _on_message_error: Closure<dyn FnMut(MessageEvent)>,
     }
 
     fn active_owner_pubkey_hex() -> Option<String> {
@@ -231,18 +345,55 @@ mod imp {
         static CASHU_WORKER: RefCell<Option<WorkerState>> = const { RefCell::new(None) };
     }
 
-    fn terminate_and_reset_worker(reason: &str) {
-        let drained: Vec<oneshot::Sender<Result<String, String>>> = CASHU_WORKER.with(|c| {
+    /// Reset reactive Cashu engine readiness (and transition `WALLET_STATUS` out
+    /// of `Ready`/`Recovering`/`Loading` into `Error` on unexpected worker fault)
+    /// so a crashed or timed-out Web Worker never permanently wedges the wallet.
+    fn update_wallet_signals_on_reset(
+        runtime: Option<&Rc<dioxus::core::Runtime>>,
+        fault_reason: Option<&str>,
+    ) {
+        let apply = || {
+            *crate::stores::cashu_cdk_bridge::WALLET_ENGINE_READY.write() = false;
+            if let Some(reason) = fault_reason {
+                let current_status = crate::stores::cashu::signals::WALLET_STATUS.peek().clone();
+                if matches!(
+                    current_status,
+                    crate::stores::cashu::types::WalletStatus::Ready
+                        | crate::stores::cashu::types::WalletStatus::Recovering
+                        | crate::stores::cashu::types::WalletStatus::Loading
+                ) {
+                    *crate::stores::cashu::signals::WALLET_STATUS.write() =
+                        crate::stores::cashu::types::WalletStatus::Error(reason.to_string());
+                }
+            }
+        };
+        if dioxus::core::Runtime::try_current().is_some() {
+            apply();
+        } else if let Some(rt) = runtime {
+            rt.in_scope(dioxus::core::ScopeId::ROOT, apply);
+        }
+    }
+
+    type PendingRpcSender = oneshot::Sender<Result<String, String>>;
+
+    fn terminate_and_reset_worker(reason: &str, fault: bool) {
+        let (drained, runtime): (Vec<PendingRpcSender>, Option<Rc<dioxus::core::Runtime>>) =
+            CASHU_WORKER.with(|c| {
             let mut slot = c.borrow_mut();
             let txs = slot
                 .as_mut()
                 .map(|st| st.pending.drain().map(|(_, tx)| tx).collect())
                 .unwrap_or_default();
+            let rt = slot.as_ref().and_then(|st| st.runtime.clone());
             if let Some(st) = slot.take() {
+                st.worker.set_onmessage(None);
+                st.worker.set_onerror(None);
+                st.worker.set_onmessageerror(None);
                 st.worker.terminate();
             }
-            txs
+            (txs, rt)
         });
+        update_wallet_signals_on_reset(runtime.as_ref(), fault.then_some(reason));
         for tx in drained {
             let _ = tx.send(Err(reason.to_string()));
         }
@@ -250,7 +401,10 @@ mod imp {
 
     fn ensure_worker() -> Result<(), CashuEngineError> {
         CASHU_WORKER.with(|cell| {
-            if cell.borrow().is_some() {
+            if let Some(st) = cell.borrow_mut().as_mut() {
+                if st.runtime.is_none() {
+                    st.runtime = dioxus::core::Runtime::try_current();
+                }
                 return Ok(());
             }
             let opts = WorkerOptions::new();
@@ -295,19 +449,34 @@ mod imp {
 
             let on_error = Closure::wrap(Box::new(move |ev: ErrorEvent| {
                 let msg = ev.message();
-                terminate_and_reset_worker(&format!("Cashu worker crashed: {msg}"));
+                let reason = if msg.trim().is_empty() {
+                    "Cashu worker crashed unexpectedly".to_string()
+                } else {
+                    format!("Cashu worker crashed: {msg}")
+                };
+                log::error!("{reason}");
+                terminate_and_reset_worker(&reason, true);
             }) as Box<dyn FnMut(ErrorEvent)>);
+
+            let on_message_error = Closure::wrap(Box::new(move |_ev: MessageEvent| {
+                let reason = "Cashu worker failed to deserialize message";
+                log::error!("{reason}");
+                terminate_and_reset_worker(reason, true);
+            }) as Box<dyn FnMut(MessageEvent)>);
 
             worker.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
             worker.set_onerror(Some(on_error.as_ref().unchecked_ref()));
+            worker.set_onmessageerror(Some(on_message_error.as_ref().unchecked_ref()));
 
             *cell.borrow_mut() = Some(WorkerState {
                 worker,
                 owner_pubkey: None,
                 next_id: 1,
                 pending: HashMap::new(),
+                runtime: dioxus::core::Runtime::try_current(),
                 _on_message: on_message,
                 _on_error: on_error,
+                _on_message_error: on_message_error,
             });
             Ok(())
         })
@@ -336,7 +505,7 @@ mod imp {
     }
 
     pub fn shutdown_sync() {
-        terminate_and_reset_worker("Cashu wallet shut down");
+        terminate_and_reset_worker("Cashu wallet shut down", false);
     }
 
     pub async fn call(req: CashuWorkerRequest) -> CashuWorkerOutcome {
@@ -359,6 +528,7 @@ mod imp {
             ),
             _ => None,
         };
+        let is_init = init_owner.is_some();
         let owner_mismatch = CASHU_WORKER.with(|cell| {
             let slot = cell.borrow();
             let Some(st) = slot.as_ref() else {
@@ -374,7 +544,7 @@ mod imp {
         });
         if owner_mismatch {
             log::warn!("Cashu Web Worker owner mismatch; terminating stale worker");
-            terminate_and_reset_worker("Cashu worker reset after account change");
+            terminate_and_reset_worker("Cashu worker reset after account change", false);
         }
 
         let timeout_secs = match req {
@@ -384,6 +554,7 @@ mod imp {
         };
 
         if let Err(error) = ensure_worker() {
+            update_wallet_signals_on_reset(None, Some(&error.message));
             return CashuWorkerOutcome::Err { error };
         }
         if let Some(new_owner) = init_owner {
@@ -428,7 +599,10 @@ mod imp {
             Ok(id)
         }) {
             Ok(id) => id,
-            Err(error) => return CashuWorkerOutcome::Err { error },
+            Err(error) => {
+                terminate_and_reset_worker(&error.message, true);
+                return CashuWorkerOutcome::Err { error };
+            }
         };
 
         let mut rx_fut = rx.fuse();
@@ -440,12 +614,16 @@ mod imp {
                 match res {
                     Ok(Ok(json)) => json,
                     Ok(Err(msg)) => {
+                        let worker_gone = CASHU_WORKER.with(|c| c.borrow().is_none());
+                        if worker_gone {
+                            update_wallet_signals_on_reset(None, Some(&msg));
+                        }
                         return CashuWorkerOutcome::Err {
                             error: CashuEngineError::generic(msg),
                         };
                     }
                     Err(_) => {
-                        terminate_and_reset_worker("Cashu worker dropped response channel");
+                        terminate_and_reset_worker("Cashu worker dropped response channel", true);
                         return CashuWorkerOutcome::Err {
                             error: CashuEngineError::generic("Cashu worker dropped response channel"),
                         };
@@ -456,20 +634,31 @@ mod imp {
                 let msg = format!(
                     "Cashu worker timed out after {timeout_secs}s (request #{req_id}); worker terminated and reset"
                 );
-                terminate_and_reset_worker(&msg);
+                terminate_and_reset_worker(&msg, true);
                 return CashuWorkerOutcome::Err {
                     error: CashuEngineError::new(CashuErrorKind::MintConnection, msg),
                 };
             }
         };
 
-        serde_json::from_str::<CashuWorkerOutcome>(&raw_result).unwrap_or_else(|e| {
+        let outcome = serde_json::from_str::<CashuWorkerOutcome>(&raw_result).unwrap_or_else(|e| {
             CashuWorkerOutcome::Err {
                 error: CashuEngineError::generic(format!(
                     "Invalid Cashu worker response JSON: {e}"
                 )),
             }
-        })
+        });
+
+        // If a non-Init RPC hits a respawned/uninitialized worker, drop out of
+        // `Ready` so the next init/retry cleanly re-initializes the worker.
+        if !is_init
+            && let CashuWorkerOutcome::Err { ref error } = outcome
+            && error.kind == CashuErrorKind::NotInitialized
+        {
+            update_wallet_signals_on_reset(None, Some(&error.message));
+        }
+
+        outcome
     }
 }
 

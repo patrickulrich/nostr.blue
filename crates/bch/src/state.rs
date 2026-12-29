@@ -570,8 +570,11 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
             .iter()
             .map(|a| a.scripthash.clone())
             .collect();
-        let unspent_batches = client.batch_list_unspent(&scripthashes).await?;
+        // Query history BEFORE listunspent so a tx indexed between the two calls is already
+        // reflected in `unspent_batches` (and below we also verify `seen_outpoints` consistency
+        // directly to guard against out-of-order/sharded Fulcrum snapshots).
         let history_batches = client.batch_get_history(&scripthashes).await?;
+        let unspent_batches = client.batch_list_unspent(&scripthashes).await?;
 
         let mut new_utxos: Vec<SpendableUtxo> = Vec::new();
         let mut seen_outpoints: HashSet<String> = HashSet::new();
@@ -726,16 +729,78 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
 
         // Reconcile pending outgoing broadcasts (including WAL BroadcastPending / Ambiguous)
         // and synthetic 0-conf change UTXOs.
+        //
+        // TOCTOU defense: compute to a fixed point which pending transactions are NOT yet
+        // reflected in `seen_outpoints` (e.g. a spent input is still present in `listunspent`,
+        // or a chained child tx spent synthetic change from an unreflected parent tx). Even if
+        // `batch_get_history` already reports `txid` in mempool or confirmed (`h > 0`), we MUST
+        // preserve spend locks and synthetic change until `listunspent` actually catches up!
+        let mut unreflected_in_unspent: HashSet<String> = HashSet::new();
+        let mut virtual_unspent: HashSet<String> = seen_outpoints.clone();
+        for (txid, pend) in &next.pending_outgoing {
+            let indexed = tx_heights.contains_key(txid);
+            let stale_input = pend
+                .spent_outpoints
+                .iter()
+                .any(|op| virtual_unspent.contains(op));
+            if !indexed || stale_input {
+                unreflected_in_unspent.insert(txid.clone());
+                if let Some(ref synth) = pend.synthetic_change {
+                    virtual_unspent.insert(synth.outpoint_key());
+                }
+            }
+        }
+        loop {
+            let mut added = false;
+            for (txid, pend) in &next.pending_outgoing {
+                if unreflected_in_unspent.contains(txid) {
+                    continue;
+                }
+                if pend
+                    .spent_outpoints
+                    .iter()
+                    .any(|op| virtual_unspent.contains(op))
+                {
+                    unreflected_in_unspent.insert(txid.clone());
+                    if let Some(ref synth) = pend.synthetic_change {
+                        virtual_unspent.insert(synth.outpoint_key());
+                    }
+                    added = true;
+                }
+            }
+            if !added {
+                break;
+            }
+        }
+
         let mut still_pending: BTreeMap<String, PendingBroadcastBchTx> = BTreeMap::new();
         let mut new_pending_spent: BTreeSet<String> = BTreeSet::new();
         for (txid, mut pend) in next.pending_outgoing.into_iter() {
             let indexed_height = tx_heights.get(&txid).copied();
+            let utxo_snapshot_stale = unreflected_in_unspent.contains(&txid);
             if let Some(h) = indexed_height {
-                if h > 0 {
-                    // Confirmed on-chain: fully reconciled!
+                if utxo_snapshot_stale {
+                    // History already sees `txid`, but `listunspent` still contains spent inputs
+                    // (or predates a parent synthetic change input): keep spend locks & synthetic
+                    // change intact until a subsequent sync returns a consistent UTXO set!
+                    pend.status = PendingTxStatus::BroadcastAccepted;
+                    pend.missing_sync_count = 0;
+                    for op in &pend.spent_outpoints {
+                        new_pending_spent.insert(op.clone());
+                    }
+                    if let Some(ref synth) = pend.synthetic_change
+                        && seen_outpoints.insert(synth.outpoint_key())
+                    {
+                        new_utxos.push(synth.clone());
+                    }
+                    still_pending.insert(txid, pend);
                     continue;
                 }
-                // Indexed in mempool: Fulcrum's listunspent already reflects spent inputs & change.
+                if h > 0 {
+                    // Confirmed on-chain AND reflected consistently in `listunspent`: fully reconciled!
+                    continue;
+                }
+                // Indexed in mempool AND reflected consistently in `listunspent`.
                 pend.status = PendingTxStatus::BroadcastAccepted;
                 pend.missing_sync_count = 0;
                 still_pending.insert(txid, pend);
@@ -749,7 +814,7 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
                         new_pending_spent.insert(op.clone());
                     }
                     if let Some(ref synth) = pend.synthetic_change
-                        && !seen_outpoints.contains(&synth.outpoint_key())
+                        && seen_outpoints.insert(synth.outpoint_key())
                     {
                         new_utxos.push(synth.clone());
                     }
@@ -768,7 +833,7 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
                     new_pending_spent.insert(op.clone());
                 }
                 if let Some(ref synth) = pend.synthetic_change
-                    && !seen_outpoints.contains(&synth.outpoint_key())
+                    && seen_outpoints.insert(synth.outpoint_key())
                 {
                     new_utxos.push(synth.clone());
                 }
@@ -784,7 +849,7 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
                             new_pending_spent.insert(op.clone());
                         }
                         if let Some(ref synth) = pend.synthetic_change
-                            && !seen_outpoints.contains(&synth.outpoint_key())
+                            && seen_outpoints.insert(synth.outpoint_key())
                         {
                             new_utxos.push(synth.clone());
                         }
@@ -808,11 +873,21 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
         next.pending_outgoing = still_pending;
         next.pending_spent_outpoints = new_pending_spent;
 
-        // Preserve synthetic sweep outputs until Fulcrum indexes them (prevents balance flicker).
+        // Preserve synthetic sweep outputs until Fulcrum's `listunspent` actually indexes them
+        // (or a cached spending tx consumes them), avoiding TOCTOU balance flicker when
+        // `get_history` sees `sweep_txid` before `listunspent` catches up.
         let mut still_sweeps: BTreeMap<String, (SpendableUtxo, u32)> = BTreeMap::new();
         for (sweep_txid, (utxo, miss_count)) in next.pending_sweeps.into_iter() {
             let op_key = utxo.outpoint_key();
-            if seen_outpoints.contains(&op_key) || tx_heights.contains_key(&sweep_txid) {
+            if seen_outpoints.contains(&op_key) {
+                continue;
+            }
+            let spent_by_cached = next.tx_cache.values().any(|tx| {
+                tx.inputs
+                    .iter()
+                    .any(|inp| inp.prev_txid == utxo.txid && inp.prev_vout == utxo.vout)
+            });
+            if spent_by_cached {
                 continue;
             }
             if miss_count < MAX_SYNTHETIC_MISSING_SYNCS {
@@ -2829,5 +2904,114 @@ mod tests {
             .unwrap();
         assert_eq!(sel.selected.len(), 1);
         assert_eq!(sel.selected[0].vout, 0);
+    }
+
+    #[tokio::test]
+    async fn sync_preserves_spend_locks_and_synthetic_change_on_history_unspent_toctou() {
+        let storage = Arc::new(MemStorage(Mutex::new(HashMap::new())));
+        let clock = Arc::new(FixedClock(1_700_000_000));
+        let mut engine = BchWalletEngine::load_or_create(
+            TEST_MNEMONIC,
+            BchNetwork::Chipnet,
+            "bch_toctou_sync_test",
+            storage,
+            clock,
+        )
+        .await
+        .unwrap();
+
+        let recv0 = engine.current_receive_address().unwrap();
+        let recv1 = derive_bch_address(
+            &mnemonic_to_seed(TEST_MNEMONIC).unwrap(),
+            BchNetwork::Chipnet,
+            BchDerivationScheme::StandardBip44Coin145,
+            BchChain::External,
+            1,
+        )
+        .unwrap();
+
+        let funding_txid = "77".repeat(32);
+        let funding_op = outpoint_key(&funding_txid, 0);
+        let mock = MockFulcrum::new();
+        mock.unspents.lock().unwrap().insert(
+            recv0.scripthash.clone(),
+            vec![json!({
+                "tx_hash": funding_txid,
+                "tx_pos": 0,
+                "value": 50_000,
+                "height": 879_990
+            })],
+        );
+        engine.sync(&mock).await.unwrap();
+
+        // Broadcast two chained 0-conf tips: r1 spends funding_op -> creates change1;
+        // r2 spends change1 -> creates change2.
+        let r1 = engine
+            .send(&mock, &recv1.cashaddr, 5_000, None, None, None)
+            .await
+            .unwrap();
+        let r2 = engine
+            .send(&mock, &recv1.cashaddr, 4_000, None, None, None)
+            .await
+            .unwrap();
+        let expected_spendable = engine.balance_summary().spendable_sats;
+        assert_eq!(expected_spendable, r2.change_sats);
+
+        // Simulate Fulcrum TOCTOU: `get_history` ALREADY sees both r1 (confirmed!) and r2
+        // (mempool height 0), while `listunspent` STILL returns the stale funding_op and lacks
+        // both change1 and change2!
+        mock.histories.lock().unwrap().insert(
+            recv0.scripthash.clone(),
+            vec![
+                json!({ "tx_hash": r1.txid, "height": 880_001 }),
+                json!({ "tx_hash": r2.txid, "height": 0 }),
+            ],
+        );
+
+        let bal = engine.sync(&mock).await.unwrap();
+        assert_eq!(
+            bal.spendable_sats, expected_spendable,
+            "TOCTOU sync must preserve exact synthetic change balance and never unlock stale spent inputs"
+        );
+        assert!(
+            engine.state().pending_spent_outpoints.contains(&funding_op),
+            "stale spent funding input must remain locked while listunspent still returns it"
+        );
+        assert!(
+            engine.state().pending_outgoing.contains_key(&r1.txid)
+                && engine.state().pending_outgoing.contains_key(&r2.txid),
+            "unreflected pending transactions must remain tracked until listunspent catches up"
+        );
+
+        // Now Fulcrum's `listunspent` catches up: funding_op is gone, r2's change output is indexed,
+        // and both r1 and r2 are confirmed.
+        let change2_utxo = engine
+            .state()
+            .pending_outgoing
+            .get(&r2.txid)
+            .and_then(|p| p.synthetic_change.clone())
+            .expect("r2 synthetic change present");
+        mock.unspents.lock().unwrap().remove(&recv0.scripthash);
+        mock.unspents.lock().unwrap().insert(
+            change2_utxo.scripthash.clone(),
+            vec![json!({
+                "tx_hash": change2_utxo.txid,
+                "tx_pos": change2_utxo.vout,
+                "value": change2_utxo.value_sats,
+                "height": 880_002
+            })],
+        );
+        mock.histories.lock().unwrap().insert(
+            recv0.scripthash.clone(),
+            vec![
+                json!({ "tx_hash": r1.txid, "height": 880_001 }),
+                json!({ "tx_hash": r2.txid, "height": 880_002 }),
+            ],
+        );
+
+        let settled_bal = engine.sync(&mock).await.unwrap();
+        assert_eq!(settled_bal.spendable_sats, expected_spendable);
+        assert!(engine.state().pending_spent_outpoints.is_empty());
+        assert!(engine.state().pending_outgoing.is_empty());
     }
 }

@@ -20,8 +20,9 @@ use dioxus::prelude::*;
 use nostr::prelude::{EventId, Filter, Kind, PublicKey, Tag, Timestamp};
 use nostr_sdk::prelude::SubscriptionId;
 use nostrblue_protocol::cashu_types::{
-    derive_nutzap_p2pk_pubkey_hex, is_valid_compressed_secp256k1_pubkey_hex, CashuProofDto,
-    CashuProofInfoDto, CashuSpendingConditionsSpec, CashuWorkerRequest, CashuWorkerResponse,
+    derive_nutzap_p2pk_pubkey_hex, is_valid_compressed_secp256k1_pubkey_hex,
+    parse_cashu_p2pk_pubkey_hex, CashuProofDto, CashuProofInfoDto, CashuSpendingConditionsSpec,
+    CashuWorkerRequest, CashuWorkerResponse,
 };
 use serde::{Deserialize, Serialize};
 
@@ -167,7 +168,7 @@ pub(crate) fn parse_nutzap_info_event(
         ));
     }
     let mut p2pk_pubkey = None;
-    let mut mints = Vec::new();
+    let mut mints: Vec<NutzapMint> = Vec::new();
     let mut relays = Vec::new();
     for tag in event.tags.iter() {
         let tag_kind = tag.kind().to_string();
@@ -181,12 +182,35 @@ pub(crate) fn parse_nutzap_info_event(
             "mint" => {
                 if let Some(content) = tag_content {
                     let url = normalize_mint_url(content);
-                    let unit = tag
-                        .as_slice()
-                        .get(2)
-                        .map(|s| s.to_string())
-                        .unwrap_or_else(|| "sat".to_string());
-                    mints.push(NutzapMint { url, unit });
+                    let raw_units = tag.as_slice().get(2..).unwrap_or(&[]);
+                    let mut pushed = false;
+                    for raw_unit in raw_units {
+                        let trimmed = raw_unit.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        let unit = trimmed.to_ascii_lowercase();
+                        if !mints
+                            .iter()
+                            .any(|m| mint_matches(&m.url, &url) && m.unit == unit)
+                        {
+                            mints.push(NutzapMint {
+                                url: url.clone(),
+                                unit,
+                            });
+                        }
+                        pushed = true;
+                    }
+                    if !pushed
+                        && !mints
+                            .iter()
+                            .any(|m| mint_matches(&m.url, &url) && m.unit == "sat")
+                    {
+                        mints.push(NutzapMint {
+                            url,
+                            unit: "sat".to_string(),
+                        });
+                    }
                 }
             }
             "relay" => {
@@ -197,16 +221,17 @@ pub(crate) fn parse_nutzap_info_event(
             _ => {}
         }
     }
-    let p2pk_pubkey = p2pk_pubkey
+    let raw_p2pk_pubkey = p2pk_pubkey
         .ok_or_else(|| format!("Nutzap info missing P2PK pubkey for {}", expected_pubkey))?;
-    if !is_valid_compressed_secp256k1_pubkey_hex(&p2pk_pubkey) {
-        return Err(format!(
-            "Invalid P2PK pubkey format for {}: expected 66 hex chars (02/03-prefixed compressed SEC1 key), got '{}' ({} chars)",
+    let p2pk_pubkey = parse_cashu_p2pk_pubkey_hex(&raw_p2pk_pubkey).map_err(|e| {
+        format!(
+            "Invalid P2PK pubkey format for {}: {} (got '{}', {} chars)",
             expected_pubkey,
-            safe_slice(&p2pk_pubkey, 16),
-            p2pk_pubkey.len(),
-        ));
-    }
+            e,
+            safe_slice(&raw_p2pk_pubkey, 16),
+            raw_p2pk_pubkey.len(),
+        )
+    })?;
     if mints.is_empty() {
         return Err(format!("Nutzap info has no mints for {}", expected_pubkey));
     }
@@ -1388,5 +1413,65 @@ mod tests {
         }])
         .to_string();
         assert!(validate_nutzap_p2pk(&[make_proof(&expired_refund)], &our_pk).is_err());
+    }
+
+    #[test]
+    fn parse_nutzap_info_event_supports_multi_unit_mints_and_xonly_pubkey() {
+        use super::parse_nutzap_info_event;
+        use nostr::event::{EventBuilder, FinalizeEvent, Kind, Tag};
+        use nostr::key::Keys;
+
+        let author = Keys::generate();
+        let author_hex = author.public_key().to_hex();
+        let p2pk_keys = Keys::generate();
+        let xonly_hex = p2pk_keys.public_key().to_hex();
+        assert_eq!(xonly_hex.len(), 64);
+
+        let event = EventBuilder::new(Kind::from(10019), "")
+            .tags(vec![
+                Tag::custom("relay", ["wss://relay.example.com"]),
+                Tag::custom("mint", ["https://multi.example.com/", "usd", "SAT", "eur", "sat"]),
+                Tag::custom("mint", ["https://default.example.com"]),
+                Tag::custom("pubkey", [xonly_hex.as_str()]),
+            ])
+            .finalize(&author)
+            .unwrap();
+
+        let info = parse_nutzap_info_event(&event, &author_hex)
+            .expect("must accept 64-char x-only pubkey and multi-unit mint tag");
+        assert_eq!(info.p2pk_pubkey, format!("02{xonly_hex}"));
+        assert_eq!(info.relays, vec!["wss://relay.example.com"]);
+        assert_eq!(info.mints.len(), 4);
+        assert_eq!(info.mints[0].url, "https://multi.example.com");
+        assert_eq!(info.mints[0].unit, "usd");
+        assert_eq!(info.mints[1].url, "https://multi.example.com");
+        assert_eq!(info.mints[1].unit, "sat");
+        assert_eq!(info.mints[2].url, "https://multi.example.com");
+        assert_eq!(info.mints[2].unit, "eur");
+        assert_eq!(info.mints[3].url, "https://default.example.com");
+        assert_eq!(info.mints[3].unit, "sat");
+
+        // Also accept 66-char compressed pubkey (03 prefix)
+        let compressed_03 = format!("03{xonly_hex}");
+        let event_03 = EventBuilder::new(Kind::from(10019), "")
+            .tags(vec![
+                Tag::custom("mint", ["https://multi.example.com", "sat"]),
+                Tag::custom("pubkey", [compressed_03.as_str()]),
+            ])
+            .finalize(&author)
+            .unwrap();
+        let info_03 = parse_nutzap_info_event(&event_03, &author_hex)
+            .expect("must accept 66-char compressed pubkey");
+        assert_eq!(info_03.p2pk_pubkey, compressed_03);
+
+        // Reject malformed pubkey
+        let bad_event = EventBuilder::new(Kind::from(10019), "")
+            .tags(vec![
+                Tag::custom("mint", ["https://multi.example.com", "sat"]),
+                Tag::custom("pubkey", ["not-a-pubkey"]),
+            ])
+            .finalize(&author)
+            .unwrap();
+        assert!(parse_nutzap_info_event(&bad_event, &author_hex).is_err());
     }
 }

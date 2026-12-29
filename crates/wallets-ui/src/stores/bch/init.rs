@@ -174,9 +174,14 @@ pub async fn init_wallet() -> Result<(), String> {
     let session_gen = auth_store::session_generation();
     let pk = active_pubkey_hex().ok_or("Sign in to initialize Bitcoin Cash Wallet")?;
     let _op = acquire_operation("Opening Bitcoin Cash wallet…").await;
+    if !auth_store::session_current(session_gen) {
+        return Ok(());
+    }
 
     let Some(mnemonic) = onboarding::load_funds_mnemonic() else {
-        if dioxus::core::Runtime::try_current().is_some() {
+        if auth_store::session_current(session_gen)
+            && dioxus::core::Runtime::try_current().is_some()
+        {
             BCH_WALLET
                 .resolve()
                 .status()
@@ -186,7 +191,7 @@ pub async fn init_wallet() -> Result<(), String> {
     };
     let seed_fp = bch_seed_fingerprint_8hex(&mnemonic);
 
-    if dioxus::core::Runtime::try_current().is_some() {
+    if auth_store::session_current(session_gen) && dioxus::core::Runtime::try_current().is_some() {
         let store = BCH_WALLET.resolve();
         if *store.status().peek() != BchWalletStatus::Ready {
             store.status().set(BchWalletStatus::Loading);
@@ -209,6 +214,9 @@ pub async fn init_wallet() -> Result<(), String> {
         Ok(BchWorkerResponse::Snapshot { snapshot }) => snapshot,
         Ok(_) => return Err("Unexpected response from BCH Init".to_string()),
         Err(msg) => {
+            if !auth_store::session_current(session_gen) {
+                return Ok(());
+            }
             if dioxus::core::Runtime::try_current().is_some() {
                 BCH_WALLET
                     .resolve()
@@ -253,7 +261,9 @@ pub async fn init_wallet() -> Result<(), String> {
         Ok(_) => {}
         Err(e) => {
             log::warn!("BCH initial Fulcrum sync failed (cached balance preserved): {e}");
-            if dioxus::core::Runtime::try_current().is_some() {
+            if auth_store::session_current(session_gen)
+                && dioxus::core::Runtime::try_current().is_some()
+            {
                 BCH_WALLET.resolve().last_error().set(Some(e));
             }
         }

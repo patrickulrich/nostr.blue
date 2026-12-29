@@ -7,7 +7,7 @@ use scruple_cash_core::{
     compute_federation_id, compute_mint_quote_attestation_digest_for, epoch_attestation_digest,
     merkle_leaf_hash, merkle_node_hash, validate_bft_quorum_numbers, validate_federation_quorum,
     validate_guardian_descriptors, FederationInfo, GuardianSignature, Hash32, MerklePath,
-    MerkleRootResponse, MerkleSubtreeResponse, MintQuote, MintResponse, SwapResponse,
+    MerkleRootResponse, MerkleSubtreeResponse, MintQuote, MintResponse, SwapResponse, TreeState,
     MLDSA65_BFT_CONTEXT, TREE_DEPTH,
 };
 
@@ -320,12 +320,56 @@ pub fn verify_mint_quote_sigs(info: &FederationInfo, quote: &MintQuote) -> Scrup
     )
 }
 
+/// Verify the ML-DSA-65 guardian quorum attestation on `GET /v1/merkle/root/{tree_id}`,
+/// strictly enforcing `expected_tree_id` matching, rejecting `TreeState::Pruned` and unknown
+/// trees, and enforcing `TreeState::Active` whenever `require_active` is set or `tree_id` is
+/// the federation's active tree.
 pub fn verify_merkle_root_response(
     info: &FederationInfo,
     resp: &MerkleRootResponse,
+    expected_tree_id: Option<u32>,
+    require_active: bool,
     min_epoch_id: Option<u64>,
     min_epoch_timestamp: Option<u64>,
 ) -> ScrupleResult<()> {
+    if let Some(tid) = expected_tree_id
+        && resp.tree_id != tid
+    {
+        return Err(ScrupleError::InvalidAttestation(format!(
+            "merkle root response tree_id {} != expected {tid}",
+            resp.tree_id
+        )));
+    }
+    if resp.state == TreeState::Pruned {
+        return Err(ScrupleError::InvalidAttestation(format!(
+            "merkle root response for tree {} has Pruned state",
+            resp.tree_id
+        )));
+    }
+    if require_active && resp.state != TreeState::Active {
+        return Err(ScrupleError::InvalidAttestation(format!(
+            "merkle root response for tree {} has non-Active state {:?}",
+            resp.tree_id, resp.state
+        )));
+    }
+    if resp.tree_id == info.trees.active_tree_id {
+        if resp.state != TreeState::Active {
+            return Err(ScrupleError::InvalidAttestation(format!(
+                "active tree {} root response has non-Active state {:?}",
+                resp.tree_id, resp.state
+            )));
+        }
+    } else if !info
+        .trees
+        .retired_trees
+        .iter()
+        .any(|t| t.tree_id == resp.tree_id)
+    {
+        return Err(ScrupleError::InvalidAttestation(format!(
+            "merkle root response references unknown tree_id {}",
+            resp.tree_id
+        )));
+    }
     verify_quorum_epoch_attestation(
         info,
         resp.epoch_id,
@@ -505,7 +549,15 @@ pub fn verify_and_extract_subtree_path(
         )));
     }
 
-    verify_merkle_root_response(info, attested_root, min_epoch_id, min_epoch_timestamp)?;
+    let require_active = subtree.tree_id == info.trees.active_tree_id;
+    verify_merkle_root_response(
+        info,
+        attested_root,
+        Some(subtree.tree_id),
+        require_active,
+        min_epoch_id,
+        min_epoch_timestamp,
+    )?;
     if subtree.tree_id != attested_root.tree_id {
         return Err(ScrupleError::InvalidSubtree(format!(
             "subtree tree_id {} != attested root tree_id {}",

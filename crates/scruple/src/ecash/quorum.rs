@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 use scruple_cash_core::{
     CheckStateRequest, CheckStateResponse, FederationInfo, Hash32,
     MerklePath, MerkleRootResponse, MerkleSubtreeResponse, Network,
-    NullifierState, MAX_CHECKSTATE_BATCH,
+    NullifierState, TreeState, MAX_CHECKSTATE_BATCH,
 };
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -337,6 +337,8 @@ where
     ) -> ScrupleResult<MerkleRootResponse> {
         const MAX_ROOT_ATTEMPTS: usize = 5;
         let path = format!("/v1/merkle/root/{tree_id}");
+        let require_active = tree_id == info.trees.active_tree_id;
+        let threshold = usize::from(info.custody.threshold).max(1);
         let min_honest = if info.custody.guardians_total > 1 && urls.len() > 1 {
             usize::from(
                 info.custody
@@ -358,7 +360,14 @@ where
                     .await
                 {
                     Ok(r) => {
-                        match verify_merkle_root_response(info, &r, min_epoch_id, min_epoch_ts) {
+                        match verify_merkle_root_response(
+                            info,
+                            &r,
+                            Some(tree_id),
+                            require_active,
+                            min_epoch_id,
+                            min_epoch_ts,
+                        ) {
                             Ok(()) => return Ok(r),
                             Err(e) => last_err = Some(e),
                         }
@@ -372,13 +381,25 @@ where
                 .get_json_fanout::<MerkleRootResponse>(urls, cors_proxy, &path, false)
                 .await;
             let mut verified: Vec<MerkleRootResponse> = Vec::new();
+            let mut non_active_count = 0usize;
             for (_u, res) in results {
                 match res {
-                    Ok(r) => match verify_merkle_root_response(info, &r, min_epoch_id, min_epoch_ts)
-                    {
-                        Ok(()) => verified.push(r),
-                        Err(e) => last_err = Some(e),
-                    },
+                    Ok(r) => {
+                        if require_active && r.tree_id == tree_id && r.state != TreeState::Active {
+                            non_active_count += 1;
+                        }
+                        match verify_merkle_root_response(
+                            info,
+                            &r,
+                            Some(tree_id),
+                            require_active,
+                            min_epoch_id,
+                            min_epoch_ts,
+                        ) {
+                            Ok(()) => verified.push(r),
+                            Err(e) => last_err = Some(e),
+                        }
+                    }
                     Err(e) => last_err = Some(e),
                 }
             }
@@ -394,8 +415,15 @@ where
                         let probe_url = Self::build_request_url(&urls[probe_idx], &path, eff_proxy);
                         if let Ok(resp) = self.transport.get(&probe_url).await
                             && let Ok(r) = decode_gateway_response::<MerkleRootResponse>(resp)
-                            && verify_merkle_root_response(info, &r, min_epoch_id, min_epoch_ts)
-                                .is_ok()
+                            && verify_merkle_root_response(
+                                info,
+                                &r,
+                                Some(tree_id),
+                                require_active,
+                                min_epoch_id,
+                                min_epoch_ts,
+                            )
+                            .is_ok()
                             && r.epoch_id > 0
                         {
                             return Ok(r);
@@ -403,6 +431,10 @@ where
                     }
                     return Ok(best);
                 }
+            }
+            // Bail early when >= M guardians already report the active tree rotated to Retired/Pruned.
+            if require_active && non_active_count >= threshold {
+                break;
             }
         }
         Err(last_err.unwrap_or_else(|| {
@@ -943,6 +975,7 @@ where
         min_epoch_ts: Option<u64>,
     ) -> ScrupleResult<MerkleRootResponse> {
         let path = format!("/v1/merkle/root/{tree_id}");
+        let require_active = tree_id == info.trees.active_tree_id;
         let eff_proxy = self.effective_cors_proxy(cors_proxy);
         let order = self.ordered_guardian_indices(urls.len());
         let mut last_err: Option<ScrupleError> = None;
@@ -964,7 +997,14 @@ where
                     continue;
                 }
             };
-            match verify_merkle_root_response(info, &parsed, min_epoch_id, min_epoch_ts) {
+            match verify_merkle_root_response(
+                info,
+                &parsed,
+                Some(tree_id),
+                require_active,
+                min_epoch_id,
+                min_epoch_ts,
+            ) {
                 Ok(()) => {
                     if pos > 0 {
                         self.guardian_cursor.store(idx, Ordering::Relaxed);

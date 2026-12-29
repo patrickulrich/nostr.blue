@@ -9,6 +9,8 @@ use crate::components::LightningInvoicePanel;
 use crate::hooks::use_stale_guard::{use_stale_guard, StaleGuard};
 use crate::hooks::ProviderStateSync;
 use crate::platform;
+#[cfg(feature = "direct_digital_payments")]
+use crate::platform::spawn::spawn_forever_catch_unwind;
 use crate::services::routstr::{
     self, RoutstrBalance, RoutstrHistoryEntry, RoutstrNodeListing,
     ROUTSTR_PROVIDER_ANNOUNCEMENT_KIND,
@@ -19,12 +21,20 @@ use crate::stores::nostr_client;
 use dioxus::prelude::*;
 use nostr_sdk::prelude::{Filter, Kind};
 #[cfg(feature = "direct_digital_payments")]
+use nostrblue_ui::toast::{consume_toast, ToastOptions};
+#[cfg(feature = "direct_digital_payments")]
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "direct_digital_payments")]
+use std::time::Duration;
 
 #[cfg(feature = "direct_digital_payments")]
 const ROUTSTR_PENDING_REFUND_PREFIX: &str = "nostr_blue_routstr_pending_refund_";
 #[cfg(feature = "direct_digital_payments")]
 const ROUTSTR_PENDING_INVOICE_PREFIX: &str = "nostr_blue_routstr_pending_invoice_";
+#[cfg(feature = "direct_digital_payments")]
+const ROUTSTR_PENDING_RECOVERY_BOLT11_PREFIX: &str = "nostr_blue_routstr_recovery_bolt11_";
+#[cfg(all(feature = "cashu", feature = "direct_digital_payments"))]
+const ROUTSTR_PENDING_CASHU_TOKEN_PREFIX: &str = "nostr_blue_routstr_pending_cashu_token_";
 #[cfg(feature = "direct_digital_payments")]
 const PENDING_INVOICE_MAX_AGE_MS: u64 = 2 * 60 * 60 * 1000;
 #[cfg(feature = "direct_digital_payments")]
@@ -37,6 +47,16 @@ struct PersistedRoutstrInvoice {
     saved_at_ms: u64,
 }
 
+#[cfg(all(feature = "cashu", feature = "direct_digital_payments"))]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct PersistedPendingCashuToken {
+    token: String,
+    amount_sats: u64,
+    purpose: String,
+    base_url: Option<String>,
+    saved_at_ms: u64,
+}
+
 #[cfg(feature = "direct_digital_payments")]
 fn pending_refund_storage_key(account_key: &str) -> String {
     format!("{ROUTSTR_PENDING_REFUND_PREFIX}{account_key}")
@@ -45,6 +65,101 @@ fn pending_refund_storage_key(account_key: &str) -> String {
 #[cfg(feature = "direct_digital_payments")]
 fn pending_invoice_storage_key(purpose: &str, account_key: &str) -> String {
     format!("{ROUTSTR_PENDING_INVOICE_PREFIX}{purpose}_{account_key}")
+}
+
+#[cfg(feature = "direct_digital_payments")]
+fn pending_recovery_bolt11_storage_key(account_key: &str) -> String {
+    format!("{ROUTSTR_PENDING_RECOVERY_BOLT11_PREFIX}{account_key}")
+}
+
+#[cfg(all(feature = "cashu", feature = "direct_digital_payments"))]
+fn pending_cashu_token_storage_key(account_key: &str) -> String {
+    format!("{ROUTSTR_PENDING_CASHU_TOKEN_PREFIX}{account_key}")
+}
+
+#[cfg(feature = "direct_digital_payments")]
+fn load_pending_recovery_bolt11(account_key: &str) -> Option<String> {
+    platform::secure_storage::get_secret(&pending_recovery_bolt11_storage_key(account_key))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+#[cfg(feature = "direct_digital_payments")]
+async fn save_pending_recovery_bolt11(account_key: &str, bolt11: &str) {
+    let trimmed = bolt11.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if let Err(e) = platform::secure_storage::set_secret_async(
+        &pending_recovery_bolt11_storage_key(account_key),
+        trimmed,
+    )
+    .await
+    {
+        log::warn!("Failed to persist Routstr recovery BOLT11 invoice: {e}");
+    }
+}
+
+#[cfg(feature = "direct_digital_payments")]
+async fn clear_pending_recovery_bolt11(account_key: &str) {
+    if let Err(e) = platform::secure_storage::delete_secret_async(
+        &pending_recovery_bolt11_storage_key(account_key),
+    )
+    .await
+    {
+        log::warn!("Failed to clear persisted Routstr recovery BOLT11 invoice: {e}");
+    }
+}
+
+#[cfg(all(feature = "cashu", feature = "direct_digital_payments"))]
+fn load_pending_cashu_token(account_key: &str) -> Option<PersistedPendingCashuToken> {
+    let raw = platform::secure_storage::get_secret(&pending_cashu_token_storage_key(account_key))?;
+    let parsed: PersistedPendingCashuToken = serde_json::from_str(&raw).ok()?;
+    if parsed.token.trim().is_empty() {
+        return None;
+    }
+    Some(parsed)
+}
+
+#[cfg(all(feature = "cashu", feature = "direct_digital_payments"))]
+async fn save_pending_cashu_token(account_key: &str, record: &PersistedPendingCashuToken) {
+    if let Ok(json) = serde_json::to_string(record)
+        && let Err(e) = platform::secure_storage::set_secret_async(
+            &pending_cashu_token_storage_key(account_key),
+            &json,
+        )
+        .await
+    {
+        log::warn!("Failed to persist pending Routstr Cashu bearer token: {e}");
+    }
+}
+
+#[cfg(all(feature = "cashu", feature = "direct_digital_payments"))]
+async fn clear_pending_cashu_token(account_key: &str) {
+    if let Err(e) = platform::secure_storage::delete_secret_async(
+        &pending_cashu_token_storage_key(account_key),
+    )
+    .await
+    {
+        log::warn!("Failed to clear persisted pending Routstr Cashu bearer token: {e}");
+    }
+}
+
+#[cfg(feature = "direct_digital_payments")]
+async fn persist_routstr_api_key_detached(new_key: String, base_url: Option<String>) {
+    let mut next = crate::stores::ai_provider_store::load_provider_state()
+        .await
+        .unwrap_or_else(|_| {
+            crate::stores::ai_provider_store::load_cached_provider_state().unwrap_or_default()
+        });
+    next.routstr_api_key = Some(new_key);
+    if next.routstr_base_url.is_none() && base_url.is_some() {
+        next.routstr_base_url = base_url;
+    }
+    if let Err(e) = crate::stores::ai_provider_store::cache_provider_state(&next) {
+        log::warn!("Failed caching detached Routstr API key: {e}");
+    }
+    crate::stores::ai_provider_store::schedule_provider_state_save(next);
 }
 
 #[cfg(feature = "direct_digital_payments")]
@@ -117,6 +232,9 @@ pub(crate) async fn save_pending_routstr_invoice(
     {
         log::warn!("Failed to persist pending Routstr invoice: {e}");
     }
+    if let Some(bolt11) = invoice.bolt11.as_deref() {
+        save_pending_recovery_bolt11(account_key, bolt11).await;
+    }
 }
 
 #[cfg(feature = "direct_digital_payments")]
@@ -181,14 +299,34 @@ pub fn RoutstrSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool)
     let mut wallet_fund_loading = use_signal(|| false);
     #[cfg(all(feature = "cashu", feature = "direct_digital_payments"))]
     let mut wallet_claim_loading = use_signal(|| false);
+    #[cfg(all(feature = "cashu", feature = "direct_digital_payments"))]
+    let mut pending_cashu_token = use_signal(|| {
+        let account_key = crate::stores::ai_chat_store::current_account_key();
+        load_pending_cashu_token(&account_key)
+    });
+    #[cfg(all(feature = "cashu", feature = "direct_digital_payments"))]
+    let mut pending_cashu_copied = use_signal(|| false);
+    #[cfg(all(feature = "cashu", feature = "direct_digital_payments"))]
+    let mut pending_cashu_action_loading = use_signal(|| false);
+    #[cfg(all(feature = "cashu", feature = "direct_digital_payments"))]
+    let mut pending_cashu_error = use_signal(|| None::<String>);
     #[cfg(feature = "direct_digital_payments")]
-    let mut recover_hash_input = use_signal(String::new);
+    let mut saved_recovery_bolt11 = use_signal(|| {
+        let account_key = crate::stores::ai_chat_store::current_account_key();
+        load_pending_recovery_bolt11(&account_key)
+    });
+    #[cfg(feature = "direct_digital_payments")]
+    let mut recover_bolt11_input = use_signal(|| {
+        saved_recovery_bolt11.peek().clone().unwrap_or_default()
+    });
     #[cfg(feature = "direct_digital_payments")]
     let mut recover_loading = use_signal(|| false);
     #[cfg(feature = "direct_digital_payments")]
     let mut recover_error = use_signal(|| None::<String>);
     #[cfg(feature = "direct_digital_payments")]
     let mut recover_success = use_signal(|| None::<String>);
+    #[cfg(feature = "direct_digital_payments")]
+    let toast = consume_toast();
     #[cfg(feature = "direct_digital_payments")]
     let mut refund_result = use_signal(|| {
         let account_key = crate::stores::ai_chat_store::current_account_key();
@@ -227,6 +365,15 @@ pub fn RoutstrSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool)
                 topup_poll_paused.set(false);
                 refund_result.set(load_pending_routstr_refund(&account_key));
                 refund_copied.set(false);
+                let next_bolt11 = load_pending_recovery_bolt11(&account_key);
+                recover_bolt11_input.set(next_bolt11.clone().unwrap_or_default());
+                saved_recovery_bolt11.set(next_bolt11);
+                #[cfg(feature = "cashu")]
+                {
+                    pending_cashu_token.set(load_pending_cashu_token(&account_key));
+                    pending_cashu_copied.set(false);
+                    pending_cashu_error.set(None);
+                }
             }
         });
     }
@@ -316,6 +463,8 @@ pub fn RoutstrSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool)
                 {
                     if status.status.as_deref() == Some("paid") {
                         clear_pending_routstr_invoice("topup", &account_key).await;
+                        clear_pending_recovery_bolt11(&account_key).await;
+                        saved_recovery_bolt11.set(None);
                         topup_invoice.set(None);
                         topup_poll_paused.set(false);
                         topup_error.set(None);
@@ -362,6 +511,8 @@ pub fn RoutstrSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool)
     let topup_invoice_display = topup_invoice.read().clone();
     #[cfg(feature = "direct_digital_payments")]
     let refund_display = refund_result.read().clone();
+    #[cfg(all(feature = "cashu", feature = "direct_digital_payments"))]
+    let pending_cashu_display = pending_cashu_token.read().clone();
 
     #[cfg(all(feature = "cashu", feature = "direct_digital_payments"))]
     let available_mints: Vec<(String, u64)> = {
@@ -623,21 +774,53 @@ pub fn RoutstrSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool)
                                                     onclick: move |_| {
                                                         let tok = token_for_claim.clone();
                                                         let account_key = crate::stores::ai_chat_store::current_account_key();
+                                                        let session_gen = crate::stores::auth_store::session_generation();
+                                                        let toast_api = toast;
                                                         wallet_claim_loading.set(true);
                                                         refund_error.set(None);
-                                                        spawn(async move {
-                                                            match match nostrblue_core::lifecycle::cashu_ecash_port() {
+                                                        spawn_forever_catch_unwind("routstr_cashu_claim_refund", async move {
+                                                            let outcome = match nostrblue_core::lifecycle::cashu_ecash_port() {
                                                                 Some(p) => p.receive_tokens(tok).await,
                                                                 None => Err("Cashu wallet is not available".to_string()),
-                                                            } {
+                                                            };
+                                                            if !crate::stores::auth_store::session_current(session_gen) {
+                                                                return;
+                                                            }
+                                                            match outcome {
                                                                 Ok(sats) => {
                                                                     clear_pending_routstr_refund(&account_key).await;
-                                                                    refund_result.set(None);
-                                                                    cashu_success.set(Some(format!("Claimed {sats} sats into your built-in Cashu wallet.")));
+                                                                    if let Ok(mut w) = refund_result.try_write() {
+                                                                        *w = None;
+                                                                    }
+                                                                    let msg = format!("Claimed {sats} sats into your built-in Cashu wallet.");
+                                                                    let mounted = cashu_success
+                                                                        .try_write()
+                                                                        .map(|mut w| *w = Some(msg.clone()))
+                                                                        .is_ok();
+                                                                    if !mounted {
+                                                                        toast_api.success(
+                                                                            msg,
+                                                                            ToastOptions::new().duration(Duration::from_secs(4)),
+                                                                        );
+                                                                    }
                                                                 }
-                                                                Err(e) => refund_error.set(Some(format!("Wallet claim failed: {e}"))),
+                                                                Err(e) => {
+                                                                    let msg = format!("Wallet claim failed: {e}");
+                                                                    let mounted = refund_error
+                                                                        .try_write()
+                                                                        .map(|mut w| *w = Some(msg.clone()))
+                                                                        .is_ok();
+                                                                    if !mounted {
+                                                                        toast_api.error(
+                                                                            msg,
+                                                                            ToastOptions::new().duration(Duration::from_secs(5)),
+                                                                        );
+                                                                    }
+                                                                }
                                                             }
-                                                            wallet_claim_loading.set(false);
+                                                            if let Ok(mut w) = wallet_claim_loading.try_write() {
+                                                                *w = false;
+                                                            }
                                                         });
                                                     },
                                                     WalletIcon { class: "w-3.5 h-3.5".to_string() }
@@ -689,6 +872,258 @@ pub fn RoutstrSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool)
                     }
                 }
                 #[cfg(not(feature = "direct_digital_payments"))]
+                {
+                    rsx! {}
+                }
+            }
+
+            // Orphaned Pending Cashu Bearer Token Recovery Banner (persisted BEFORE Routstr HTTP call)
+            {
+                #[cfg(all(feature = "cashu", feature = "direct_digital_payments"))]
+                {
+                    rsx! {
+                        if let Some(pending) = pending_cashu_display.as_ref()
+                            && !*wallet_fund_loading.read()
+                        {
+                            {
+                                let token_for_reclaim = pending.token.clone();
+                                let token_for_retry = pending.token.clone();
+                                let token_for_copy = pending.token.clone();
+                                let pending_purpose = pending.purpose.clone();
+                                let purpose_for_retry = pending.purpose.clone();
+                                let pending_amount = pending.amount_sats;
+                                let pending_base = pending.base_url.clone();
+                                let can_retry = (pending_purpose == "create" && active_key.is_none())
+                                    || (pending_purpose == "topup" && active_key.is_some());
+                                rsx! {
+                                    div { class: "rounded-lg border border-amber-500/30 bg-amber-500/10 p-4 space-y-2",
+                                        p { class: "text-sm font-semibold text-foreground",
+                                            "Unconfirmed Routstr Cashu Token ({pending_amount} sats)"
+                                        }
+                                        p { class: "text-xs text-muted-foreground",
+                                            "This bearer token was minted for a Routstr {pending_purpose} before confirmation completed. Reclaim it into your wallet, retry sending it to Routstr, or copy it for safekeeping."
+                                        }
+                                        p { class: "break-all rounded border border-border bg-background p-2 font-mono text-xs text-foreground",
+                                            "{pending.token}"
+                                        }
+                                        if let Some(err) = pending_cashu_error.read().as_ref() {
+                                            p { class: "text-xs text-destructive break-all", "{err}" }
+                                        }
+                                        div { class: "flex flex-wrap items-center gap-2",
+                                            button {
+                                                r#type: "button",
+                                                disabled: *pending_cashu_action_loading.read(),
+                                                class: "inline-flex items-center gap-1.5 rounded-lg bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground hover:bg-primary/90 transition cursor-pointer disabled:opacity-60",
+                                                onclick: move |_| {
+                                                    let tok = token_for_reclaim.clone();
+                                                    let account_key = crate::stores::ai_chat_store::current_account_key();
+                                                    let session_gen = crate::stores::auth_store::session_generation();
+                                                    let toast_api = toast;
+                                                    pending_cashu_action_loading.set(true);
+                                                    pending_cashu_error.set(None);
+                                                    spawn_forever_catch_unwind("routstr_cashu_reclaim_pending", async move {
+                                                        let outcome = match nostrblue_core::lifecycle::cashu_ecash_port() {
+                                                            Some(p) => p.receive_tokens(tok).await,
+                                                            None => Err("Cashu wallet is not available".to_string()),
+                                                        };
+                                                        if !crate::stores::auth_store::session_current(session_gen) {
+                                                            return;
+                                                        }
+                                                        match outcome {
+                                                            Ok(sats) => {
+                                                                clear_pending_cashu_token(&account_key).await;
+                                                                if let Ok(mut w) = pending_cashu_token.try_write() {
+                                                                    *w = None;
+                                                                }
+                                                                let msg = format!("Reclaimed {sats} sats back into your built-in Cashu wallet.");
+                                                                let mounted = cashu_success
+                                                                    .try_write()
+                                                                    .map(|mut w| *w = Some(msg.clone()))
+                                                                    .is_ok();
+                                                                if !mounted {
+                                                                    toast_api.success(
+                                                                        msg,
+                                                                        ToastOptions::new().duration(Duration::from_secs(4)),
+                                                                    );
+                                                                }
+                                                            }
+                                                            Err(e) => {
+                                                                let msg = format!("Reclaim failed: {e}");
+                                                                let mounted = pending_cashu_error
+                                                                    .try_write()
+                                                                    .map(|mut w| *w = Some(msg.clone()))
+                                                                    .is_ok();
+                                                                if !mounted {
+                                                                    toast_api.error(
+                                                                        msg,
+                                                                        ToastOptions::new().duration(Duration::from_secs(5)),
+                                                                    );
+                                                                }
+                                                            }
+                                                        }
+                                                        if let Ok(mut w) = pending_cashu_action_loading.try_write() {
+                                                            *w = false;
+                                                        }
+                                                    });
+                                                },
+                                                WalletIcon { class: "w-3.5 h-3.5".to_string() }
+                                                if *pending_cashu_action_loading.read() { "Working..." } else { "Reclaim to Wallet" }
+                                            }
+                                            if can_retry {
+                                                button {
+                                                    r#type: "button",
+                                                    disabled: *pending_cashu_action_loading.read(),
+                                                    class: "rounded-lg border border-border bg-background px-3 py-1.5 text-xs font-medium transition hover:bg-accent cursor-pointer disabled:opacity-60",
+                                                    onclick: move |_| {
+                                                        let tok = token_for_retry.clone();
+                                                        let purpose = purpose_for_retry.clone();
+                                                        let base_url = pending_base
+                                                            .clone()
+                                                            .or_else(|| state.peek().routstr_base_url.clone());
+                                                        let api_key = state.peek().routstr_api_key.clone().unwrap_or_default();
+                                                        let account_key = crate::stores::ai_chat_store::current_account_key();
+                                                        let session_gen = crate::stores::auth_store::session_generation();
+                                                        let toast_api = toast;
+                                                        pending_cashu_action_loading.set(true);
+                                                        pending_cashu_error.set(None);
+                                                        spawn_forever_catch_unwind("routstr_cashu_retry_pending", async move {
+                                                            if purpose == "create" {
+                                                                let outcome = routstr::create_key_from_cashu_with_base(
+                                                                    base_url.as_deref(),
+                                                                    &tok,
+                                                                )
+                                                                .await;
+                                                                if !crate::stores::auth_store::session_current(session_gen) {
+                                                                    return;
+                                                                }
+                                                                match outcome {
+                                                                    Ok(new_key) => {
+                                                                        clear_pending_cashu_token(&account_key).await;
+                                                                        if let Ok(mut w) = pending_cashu_token.try_write() {
+                                                                            *w = None;
+                                                                        }
+                                                                        if let Ok(current_state) = state.try_peek().map(|s| s.clone()) {
+                                                                            let mut next = current_state;
+                                                                            next.routstr_api_key = Some(new_key);
+                                                                            save.call((next, None));
+                                                                        } else {
+                                                                            persist_routstr_api_key_detached(new_key, base_url).await;
+                                                                            toast_api.success(
+                                                                                "Routstr API key created from saved Cashu token.".to_string(),
+                                                                                ToastOptions::new().duration(Duration::from_secs(4)),
+                                                                            );
+                                                                        }
+                                                                    }
+                                                                    Err(err) => {
+                                                                        let msg = format!("Retry failed: {err}");
+                                                                        let mounted = pending_cashu_error
+                                                                            .try_write()
+                                                                            .map(|mut w| *w = Some(msg.clone()))
+                                                                            .is_ok();
+                                                                        if !mounted {
+                                                                            toast_api.error(
+                                                                                msg,
+                                                                                ToastOptions::new().duration(Duration::from_secs(5)),
+                                                                            );
+                                                                        }
+                                                                    }
+                                                                }
+                                                            } else {
+                                                                let outcome = routstr::topup_with_cashu_with_base(
+                                                                    base_url.as_deref(),
+                                                                    &api_key,
+                                                                    &tok,
+                                                                )
+                                                                .await;
+                                                                if !crate::stores::auth_store::session_current(session_gen) {
+                                                                    return;
+                                                                }
+                                                                match outcome {
+                                                                    Ok(res) => {
+                                                                        clear_pending_cashu_token(&account_key).await;
+                                                                        if let Ok(mut w) = pending_cashu_token.try_write() {
+                                                                            *w = None;
+                                                                        }
+                                                                        let sats = res.msats.map(|m| m / 1000).unwrap_or(pending_amount);
+                                                                        let msg = format!("Added {sats} sats from saved Cashu token.");
+                                                                        let mounted = cashu_success
+                                                                            .try_write()
+                                                                            .map(|mut w| *w = Some(msg.clone()))
+                                                                            .is_ok();
+                                                                        if mounted {
+                                                                            load_routstr_balance(
+                                                                                balance,
+                                                                                balance_loading,
+                                                                                balance_error,
+                                                                                base_url,
+                                                                                api_key,
+                                                                                None,
+                                                                            );
+                                                                        } else {
+                                                                            toast_api.success(
+                                                                                msg,
+                                                                                ToastOptions::new().duration(Duration::from_secs(4)),
+                                                                            );
+                                                                        }
+                                                                    }
+                                                                    Err(err) => {
+                                                                        let msg = format!("Retry failed: {err}");
+                                                                        let mounted = pending_cashu_error
+                                                                            .try_write()
+                                                                            .map(|mut w| *w = Some(msg.clone()))
+                                                                            .is_ok();
+                                                                        if !mounted {
+                                                                            toast_api.error(
+                                                                                msg,
+                                                                                ToastOptions::new().duration(Duration::from_secs(5)),
+                                                                            );
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                            if let Ok(mut w) = pending_cashu_action_loading.try_write() {
+                                                                *w = false;
+                                                            }
+                                                        });
+                                                    },
+                                                    "Retry Routstr"
+                                                }
+                                            }
+                                            button {
+                                                r#type: "button",
+                                                class: "rounded-lg border border-border bg-background px-3 py-1.5 text-xs font-medium transition hover:bg-accent cursor-pointer",
+                                                onclick: move |_| {
+                                                    let tok = token_for_copy.clone();
+                                                    spawn(async move {
+                                                        if platform::clipboard::copy_to_clipboard(&tok).await.is_ok() {
+                                                            pending_cashu_copied.set(true);
+                                                        }
+                                                    });
+                                                },
+                                                if *pending_cashu_copied.read() { "Copied!" } else { "Copy Token" }
+                                            }
+                                            button {
+                                                r#type: "button",
+                                                class: "rounded-lg border border-destructive/30 px-3 py-1.5 text-xs text-destructive transition hover:bg-destructive/10 cursor-pointer",
+                                                onclick: move |_| {
+                                                    let account_key = crate::stores::ai_chat_store::current_account_key();
+                                                    pending_cashu_token.set(None);
+                                                    pending_cashu_copied.set(false);
+                                                    pending_cashu_error.set(None);
+                                                    spawn(async move {
+                                                        clear_pending_cashu_token(&account_key).await;
+                                                    });
+                                                },
+                                                "Dismiss (Saved)"
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                #[cfg(not(all(feature = "cashu", feature = "direct_digital_payments")))]
                 {
                     rsx! {}
                 }
@@ -817,37 +1252,106 @@ pub fn RoutstrSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool)
                                                             return;
                                                         }
                                                     };
+                                                    let account_key = crate::stores::ai_chat_store::current_account_key();
+                                                    if load_pending_cashu_token(&account_key).is_some() {
+                                                        key_error.set(Some(
+                                                            "Resolve your saved unconfirmed Cashu token above before minting a new one."
+                                                                .to_string(),
+                                                        ));
+                                                        return;
+                                                    }
                                                     let mint = default_mint.clone();
-                                                    let base_url = state.read().routstr_base_url.clone();
+                                                    let base_url = state.peek().routstr_base_url.clone();
+                                                    let session_gen = crate::stores::auth_store::session_generation();
+                                                    let toast_api = toast;
                                                     wallet_fund_loading.set(true);
                                                     key_error.set(None);
-                                                    spawn(async move {
-                                                        match match nostrblue_core::lifecycle::cashu_ecash_port() {
+                                                    spawn_forever_catch_unwind("routstr_cashu_create_key", async move {
+                                                        let send_outcome = match nostrblue_core::lifecycle::cashu_ecash_port() {
                                                             Some(p) => p.send_tokens(mint, amount).await,
                                                             None => Err("Cashu wallet is not available".to_string()),
-                                                        } {
+                                                        };
+                                                        match send_outcome {
                                                             Ok(token) => {
-                                                                match routstr::create_key_from_cashu_with_base(
+                                                                // Persist bearer token to secure storage BEFORE sending
+                                                                // the HTTP request so closing the panel or network errors
+                                                                // can never lose minted ecash.
+                                                                let record = PersistedPendingCashuToken {
+                                                                    token: token.clone(),
+                                                                    amount_sats: amount,
+                                                                    purpose: "create".to_string(),
+                                                                    base_url: base_url.clone(),
+                                                                    saved_at_ms: platform::timestamp::now_millis(),
+                                                                };
+                                                                save_pending_cashu_token(&account_key, &record).await;
+                                                                if crate::stores::auth_store::session_current(session_gen)
+                                                                    && let Ok(mut w) = pending_cashu_token.try_write()
+                                                                {
+                                                                    *w = Some(record);
+                                                                }
+                                                                let create_outcome = routstr::create_key_from_cashu_with_base(
                                                                     base_url.as_deref(),
                                                                     &token,
                                                                 )
-                                                                .await
-                                                                {
+                                                                .await;
+                                                                if !crate::stores::auth_store::session_current(session_gen) {
+                                                                    return;
+                                                                }
+                                                                match create_outcome {
                                                                     Ok(new_key) => {
-                                                                        let mut next = state.read().clone();
-                                                                        next.routstr_api_key = Some(new_key);
-                                                                        save.call((next, None));
+                                                                        clear_pending_cashu_token(&account_key).await;
+                                                                        if let Ok(mut w) = pending_cashu_token.try_write() {
+                                                                            *w = None;
+                                                                        }
+                                                                        if let Ok(current_state) = state.try_peek().map(|s| s.clone()) {
+                                                                            let mut next = current_state;
+                                                                            next.routstr_api_key = Some(new_key);
+                                                                            save.call((next, None));
+                                                                        } else {
+                                                                            persist_routstr_api_key_detached(new_key, base_url).await;
+                                                                            toast_api.success(
+                                                                                format!("Created Routstr API key funded with {amount} sats."),
+                                                                                ToastOptions::new().duration(Duration::from_secs(4)),
+                                                                            );
+                                                                        }
                                                                     }
                                                                     Err(err) => {
-                                                                        key_error.set(Some(format!(
-                                                                            "Routstr rejected token ({err}). Copy this Cashu token to reclaim it: {token}"
-                                                                        )));
+                                                                        let msg = format!(
+                                                                            "Routstr rejected token ({err}). Your Cashu token is saved above so you can reclaim or retry it."
+                                                                        );
+                                                                        let mounted = key_error
+                                                                            .try_write()
+                                                                            .map(|mut w| *w = Some(msg.clone()))
+                                                                            .is_ok();
+                                                                        if !mounted {
+                                                                            toast_api.error(
+                                                                                msg,
+                                                                                ToastOptions::new().duration(Duration::from_secs(6)),
+                                                                            );
+                                                                        }
                                                                     }
                                                                 }
                                                             }
-                                                            Err(err) => key_error.set(Some(err)),
+                                                            Err(err) => {
+                                                                if crate::stores::auth_store::session_current(session_gen) {
+                                                                    let mounted = key_error
+                                                                        .try_write()
+                                                                        .map(|mut w| *w = Some(err.clone()))
+                                                                        .is_ok();
+                                                                    if !mounted {
+                                                                        toast_api.error(
+                                                                            format!("Cashu send failed: {err}"),
+                                                                            ToastOptions::new().duration(Duration::from_secs(5)),
+                                                                        );
+                                                                    }
+                                                                }
+                                                            }
                                                         }
-                                                        wallet_fund_loading.set(false);
+                                                        if crate::stores::auth_store::session_current(session_gen)
+                                                            && let Ok(mut w) = wallet_fund_loading.try_write()
+                                                        {
+                                                            *w = false;
+                                                        }
                                                     });
                                                 },
                                                 if *wallet_fund_loading.read() { "Funding..." } else { "Fund & Create Key" }
@@ -865,54 +1369,127 @@ pub fn RoutstrSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool)
                         }
                     }
 
-                    // Key Recovery via POST /lightning/recover
+                    // Key Recovery via POST /lightning/recover (requires paid BOLT11 invoice)
                     {
                         #[cfg(feature = "direct_digital_payments")]
                         {
+                            let saved_bolt11 = saved_recovery_bolt11.read().clone();
                             rsx! {
                                 details { class: "rounded-lg border border-border p-3 text-xs space-y-2",
                                     summary { class: "cursor-pointer font-medium text-muted-foreground hover:text-foreground inline-flex items-center gap-1.5",
                                         KeyIcon { class: "w-3.5 h-3.5".to_string() }
-                                        "Lost your key? Recover from Lightning Payment Hash"
+                                        "Lost your key? Recover from Paid BOLT11 Invoice"
+                                    }
+                                    if let Some(ref saved) = saved_bolt11 {
+                                        {
+                                            let saved_for_fill = saved.clone();
+                                            rsx! {
+                                                div { class: "mt-2 rounded border border-amber-500/30 bg-amber-500/10 p-2 flex flex-wrap items-center justify-between gap-2",
+                                                    span { class: "text-[11px] text-foreground",
+                                                        "A pending Lightning invoice from this device is saved for recovery."
+                                                    }
+                                                    div { class: "flex items-center gap-1.5",
+                                                        button {
+                                                            r#type: "button",
+                                                            class: "rounded border border-border bg-background px-2 py-0.5 text-[11px] hover:bg-accent transition cursor-pointer",
+                                                            onclick: move |_| {
+                                                                recover_bolt11_input.set(saved_for_fill.clone());
+                                                                recover_error.set(None);
+                                                            },
+                                                            "Use Saved BOLT11"
+                                                        }
+                                                        button {
+                                                            r#type: "button",
+                                                            class: "rounded border border-destructive/30 px-2 py-0.5 text-[11px] text-destructive hover:bg-destructive/10 transition cursor-pointer",
+                                                            onclick: move |_| {
+                                                                let account_key = crate::stores::ai_chat_store::current_account_key();
+                                                                saved_recovery_bolt11.set(None);
+                                                                spawn(async move {
+                                                                    clear_pending_recovery_bolt11(&account_key).await;
+                                                                });
+                                                            },
+                                                            "Dismiss"
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
                                     div { class: "pt-2 flex flex-col sm:flex-row gap-2",
                                         input {
                                             r#type: "text",
                                             class: "flex-1 rounded-lg border border-border bg-background px-3 py-1.5 text-xs font-mono",
-                                            placeholder: "payment_hash or invoice_id",
-                                            value: "{recover_hash_input}",
+                                            placeholder: "lnbc... (paid BOLT11 Lightning invoice)",
+                                            value: "{recover_bolt11_input}",
                                             oninput: move |e| {
-                                                recover_hash_input.set(e.value());
+                                                recover_bolt11_input.set(e.value());
                                                 recover_error.set(None);
                                                 recover_success.set(None);
                                             },
                                         }
                                         button {
                                             r#type: "button",
-                                            disabled: *recover_loading.read() || recover_hash_input.read().trim().is_empty(),
+                                            disabled: *recover_loading.read() || recover_bolt11_input.read().trim().is_empty(),
                                             class: "rounded-lg border border-border px-3 py-1.5 text-xs font-medium hover:bg-accent transition cursor-pointer disabled:opacity-50",
                                             onclick: move |_| {
-                                                let hash = recover_hash_input.read().trim().to_string();
-                                                let base = state.read().routstr_base_url.clone();
+                                                let bolt11 = recover_bolt11_input.peek().trim().to_string();
+                                                let base = state.peek().routstr_base_url.clone();
+                                                let account_key = crate::stores::ai_chat_store::current_account_key();
+                                                let session_gen = crate::stores::auth_store::session_generation();
+                                                let toast_api = toast;
                                                 recover_loading.set(true);
                                                 recover_error.set(None);
                                                 recover_success.set(None);
-                                                spawn(async move {
-                                                    match routstr::recover_lightning_key(base.as_deref(), &hash).await {
+                                                spawn_forever_catch_unwind("routstr_lightning_recover", async move {
+                                                    let outcome = routstr::recover_lightning_key(base.as_deref(), &bolt11).await;
+                                                    if !crate::stores::auth_store::session_current(session_gen) {
+                                                        return;
+                                                    }
+                                                    match outcome {
                                                         Ok(status) => {
                                                             if let Some(recovered_key) = status.api_key {
-                                                                let mut next = state.read().clone();
-                                                                next.routstr_api_key = Some(recovered_key);
-                                                                save.call((next, None));
-                                                                recover_hash_input.set(String::new());
-                                                                recover_success.set(Some("Recovered Routstr API key!".to_string()));
-                                                            } else {
-                                                                recover_error.set(Some("Node returned no API key for that payment hash.".to_string()));
+                                                                clear_pending_recovery_bolt11(&account_key).await;
+                                                                clear_pending_routstr_invoice("create", &account_key).await;
+                                                                if let Ok(mut w) = saved_recovery_bolt11.try_write() {
+                                                                    *w = None;
+                                                                }
+                                                                if let Ok(mut w) = recover_bolt11_input.try_write() {
+                                                                    w.clear();
+                                                                }
+                                                                if let Ok(current_state) = state.try_peek().map(|s| s.clone()) {
+                                                                    let mut next = current_state;
+                                                                    next.routstr_api_key = Some(recovered_key);
+                                                                    save.call((next, None));
+                                                                    if let Ok(mut w) = recover_success.try_write() {
+                                                                        *w = Some("Recovered Routstr API key!".to_string());
+                                                                    }
+                                                                } else {
+                                                                    persist_routstr_api_key_detached(recovered_key, base).await;
+                                                                    toast_api.success(
+                                                                        "Recovered Routstr API key!".to_string(),
+                                                                        ToastOptions::new().duration(Duration::from_secs(4)),
+                                                                    );
+                                                                }
+                                                            } else if let Ok(mut w) = recover_error.try_write() {
+                                                                *w = Some("Node returned no API key for that BOLT11 invoice.".to_string());
                                                             }
                                                         }
-                                                        Err(err) => recover_error.set(Some(err)),
+                                                        Err(err) => {
+                                                            let mounted = recover_error
+                                                                .try_write()
+                                                                .map(|mut w| *w = Some(err.clone()))
+                                                                .is_ok();
+                                                            if !mounted {
+                                                                toast_api.error(
+                                                                    format!("Routstr recovery failed: {err}"),
+                                                                    ToastOptions::new().duration(Duration::from_secs(5)),
+                                                                );
+                                                            }
+                                                        }
                                                     }
-                                                    recover_loading.set(false);
+                                                    if let Ok(mut w) = recover_loading.try_write() {
+                                                        *w = false;
+                                                    }
                                                 });
                                             },
                                             if *recover_loading.read() { "Recovering..." } else { "Recover Key" }
@@ -1084,47 +1661,118 @@ pub fn RoutstrSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool)
                                                                         return;
                                                                     }
                                                                 };
+                                                                let account_key = crate::stores::ai_chat_store::current_account_key();
+                                                                if load_pending_cashu_token(&account_key).is_some() {
+                                                                    cashu_error.set(Some(
+                                                                        "Resolve your saved unconfirmed Cashu token above before minting a new one."
+                                                                            .to_string(),
+                                                                    ));
+                                                                    return;
+                                                                }
                                                                 let mint = default_mint.clone();
-                                                                let api_key = state.read().routstr_api_key.clone().unwrap_or_default();
-                                                                let base = state.read().routstr_base_url.clone();
+                                                                let api_key = state.peek().routstr_api_key.clone().unwrap_or_default();
+                                                                let base = state.peek().routstr_base_url.clone();
+                                                                let session_gen = crate::stores::auth_store::session_generation();
+                                                                let toast_api = toast;
                                                                 wallet_fund_loading.set(true);
                                                                 cashu_error.set(None);
                                                                 cashu_success.set(None);
-                                                                spawn(async move {
-                                                                    match match nostrblue_core::lifecycle::cashu_ecash_port() {
-                                                            Some(p) => p.send_tokens(mint, amount).await,
-                                                            None => Err("Cashu wallet is not available".to_string()),
-                                                        } {
+                                                                spawn_forever_catch_unwind("routstr_cashu_topup", async move {
+                                                                    let send_outcome = match nostrblue_core::lifecycle::cashu_ecash_port() {
+                                                                        Some(p) => p.send_tokens(mint, amount).await,
+                                                                        None => Err("Cashu wallet is not available".to_string()),
+                                                                    };
+                                                                    match send_outcome {
                                                                         Ok(token) => {
-                                                                            match routstr::topup_with_cashu_with_base(
+                                                                            // Persist bearer token BEFORE calling Routstr HTTP endpoint
+                                                                            // so unmount or network errors never lose ecash.
+                                                                            let record = PersistedPendingCashuToken {
+                                                                                token: token.clone(),
+                                                                                amount_sats: amount,
+                                                                                purpose: "topup".to_string(),
+                                                                                base_url: base.clone(),
+                                                                                saved_at_ms: platform::timestamp::now_millis(),
+                                                                            };
+                                                                            save_pending_cashu_token(&account_key, &record).await;
+                                                                            if crate::stores::auth_store::session_current(session_gen)
+                                                                                && let Ok(mut w) = pending_cashu_token.try_write()
+                                                                            {
+                                                                                *w = Some(record);
+                                                                            }
+                                                                            let topup_outcome = routstr::topup_with_cashu_with_base(
                                                                                 base.as_deref(),
                                                                                 &api_key,
                                                                                 &token,
                                                                             )
-                                                                            .await
-                                                                            {
+                                                                            .await;
+                                                                            if !crate::stores::auth_store::session_current(session_gen) {
+                                                                                return;
+                                                                            }
+                                                                            match topup_outcome {
                                                                                 Ok(res) => {
+                                                                                    clear_pending_cashu_token(&account_key).await;
+                                                                                    if let Ok(mut w) = pending_cashu_token.try_write() {
+                                                                                        *w = None;
+                                                                                    }
                                                                                     let sats = res.msats.map(|m| m / 1000).unwrap_or(amount);
-                                                                                    cashu_success.set(Some(format!("Added {sats} sats from built-in Cashu wallet.")));
-                                                                                    load_routstr_balance(
-                                                                                        balance,
-                                                                                        balance_loading,
-                                                                                        balance_error,
-                                                                                        base,
-                                                                                        api_key,
-                                                                                        None,
-                                                                                    );
+                                                                                    let msg = format!("Added {sats} sats from built-in Cashu wallet.");
+                                                                                    let mounted = cashu_success
+                                                                                        .try_write()
+                                                                                        .map(|mut w| *w = Some(msg.clone()))
+                                                                                        .is_ok();
+                                                                                    if mounted {
+                                                                                        load_routstr_balance(
+                                                                                            balance,
+                                                                                            balance_loading,
+                                                                                            balance_error,
+                                                                                            base,
+                                                                                            api_key,
+                                                                                            None,
+                                                                                        );
+                                                                                    } else {
+                                                                                        toast_api.success(
+                                                                                            msg,
+                                                                                            ToastOptions::new().duration(Duration::from_secs(4)),
+                                                                                        );
+                                                                                    }
                                                                                 }
                                                                                 Err(err) => {
-                                                                                    cashu_error.set(Some(format!(
-                                                                                        "Top-up failed ({err}). Reclaim token: {token}"
-                                                                                    )));
+                                                                                    let msg = format!(
+                                                                                        "Top-up failed ({err}). Your Cashu token is saved above so you can reclaim or retry it."
+                                                                                    );
+                                                                                    let mounted = cashu_error
+                                                                                        .try_write()
+                                                                                        .map(|mut w| *w = Some(msg.clone()))
+                                                                                        .is_ok();
+                                                                                    if !mounted {
+                                                                                        toast_api.error(
+                                                                                            msg,
+                                                                                            ToastOptions::new().duration(Duration::from_secs(6)),
+                                                                                        );
+                                                                                    }
                                                                                 }
                                                                             }
                                                                         }
-                                                                        Err(err) => cashu_error.set(Some(err)),
+                                                                        Err(err) => {
+                                                                            if crate::stores::auth_store::session_current(session_gen) {
+                                                                                let mounted = cashu_error
+                                                                                    .try_write()
+                                                                                    .map(|mut w| *w = Some(err.clone()))
+                                                                                    .is_ok();
+                                                                                if !mounted {
+                                                                                    toast_api.error(
+                                                                                        format!("Cashu send failed: {err}"),
+                                                                                        ToastOptions::new().duration(Duration::from_secs(5)),
+                                                                                    );
+                                                                                }
+                                                                            }
+                                                                        }
                                                                     }
-                                                                    wallet_fund_loading.set(false);
+                                                                    if crate::stores::auth_store::session_current(session_gen)
+                                                                        && let Ok(mut w) = wallet_fund_loading.try_write()
+                                                                    {
+                                                                        *w = false;
+                                                                    }
                                                                 });
                                                             },
                                                             if *wallet_fund_loading.read() { "Sending..." } else { "Top Up" }
@@ -1180,6 +1828,9 @@ pub fn RoutstrSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool)
                                                     {
                                                         Ok(invoice) => {
                                                             save_pending_routstr_invoice("topup", &account_key, &invoice).await;
+                                                            if let Some(ref bolt11) = invoice.bolt11 {
+                                                                saved_recovery_bolt11.set(Some(bolt11.clone()));
+                                                            }
                                                             topup_poll_paused.set(false);
                                                             topup_invoice.set(Some(invoice));
                                                         }
@@ -1225,6 +1876,8 @@ pub fn RoutstrSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool)
                                                             Ok(status) => {
                                                                 if status.status.as_deref() == Some("paid") {
                                                                     clear_pending_routstr_invoice("topup", &account_key).await;
+                                                                    clear_pending_recovery_bolt11(&account_key).await;
+                                                                    saved_recovery_bolt11.set(None);
                                                                     topup_invoice.set(None);
                                                                     topup_poll_paused.set(false);
                                                                     if let Some(key) = state.read().routstr_api_key.clone().as_deref()
@@ -1333,31 +1986,76 @@ pub fn RoutstrSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool)
                                         class: "rounded-lg border border-destructive/30 px-4 py-2 text-sm text-destructive transition hover:bg-destructive/10 disabled:opacity-60 cursor-pointer",
                                         disabled: *refund_loading.read(),
                                         onclick: move |_| {
-                                            let api_key = state.read().routstr_api_key.clone().unwrap_or_default();
-                                            let base = state.read().routstr_base_url.clone();
+                                            let api_key = state.peek().routstr_api_key.clone().unwrap_or_default();
+                                            let base = state.peek().routstr_base_url.clone();
                                             let account_key = crate::stores::ai_chat_store::current_account_key();
+                                            let session_gen = crate::stores::auth_store::session_generation();
+                                            let toast_api = toast;
                                             refund_loading.set(true);
-                                            spawn(async move {
-                                                match routstr::refund_with_base(base.as_deref(), &api_key).await {
+                                            refund_error.set(None);
+                                            spawn_forever_catch_unwind("routstr_cashu_withdraw", async move {
+                                                let outcome = routstr::refund_with_base(base.as_deref(), &api_key).await;
+                                                match outcome {
                                                     Ok(result) => {
-                                                        if result.token.as_ref().is_some_and(|t| !t.trim().is_empty()) {
+                                                        // Persist refund bearer token unconditionally BEFORE checking UI
+                                                        // mount state so navigating away mid-withdraw can never lose funds.
+                                                        let has_token = result
+                                                            .token
+                                                            .as_ref()
+                                                            .is_some_and(|t| !t.trim().is_empty());
+                                                        if has_token {
                                                             save_pending_routstr_refund(&account_key, &result).await;
                                                         }
-                                                        refund_copied.set(false);
-                                                        refund_result.set(Some(result));
-                                                        refund_error.set(None);
-                                                        load_routstr_balance(
-                                                            balance,
-                                                            balance_loading,
-                                                            balance_error,
-                                                            base,
-                                                            api_key,
-                                                            None,
-                                                        );
+                                                        if !crate::stores::auth_store::session_current(session_gen) {
+                                                            return;
+                                                        }
+                                                        if let Ok(mut w) = refund_copied.try_write() {
+                                                            *w = false;
+                                                        }
+                                                        let mounted = refund_result
+                                                            .try_write()
+                                                            .map(|mut w| *w = Some(result))
+                                                            .is_ok();
+                                                        if let Ok(mut w) = refund_error.try_write() {
+                                                            *w = None;
+                                                        }
+                                                        if mounted {
+                                                            load_routstr_balance(
+                                                                balance,
+                                                                balance_loading,
+                                                                balance_error,
+                                                                base,
+                                                                api_key,
+                                                                None,
+                                                            );
+                                                        } else if has_token {
+                                                            toast_api.info(
+                                                                "Routstr refund token saved — open AI Settings → Routstr to claim it."
+                                                                    .to_string(),
+                                                                ToastOptions::new().duration(Duration::from_secs(6)),
+                                                            );
+                                                        }
                                                     }
-                                                    Err(err) => refund_error.set(Some(err)),
+                                                    Err(err) => {
+                                                        if crate::stores::auth_store::session_current(session_gen) {
+                                                            let mounted = refund_error
+                                                                .try_write()
+                                                                .map(|mut w| *w = Some(err.clone()))
+                                                                .is_ok();
+                                                            if !mounted {
+                                                                toast_api.error(
+                                                                    format!("Routstr withdraw failed: {err}"),
+                                                                    ToastOptions::new().duration(Duration::from_secs(5)),
+                                                                );
+                                                            }
+                                                        }
+                                                    }
                                                 }
-                                                refund_loading.set(false);
+                                                if crate::stores::auth_store::session_current(session_gen)
+                                                    && let Ok(mut w) = refund_loading.try_write()
+                                                {
+                                                    *w = false;
+                                                }
                                             });
                                         },
                                         if *refund_loading.read() { "Processing..." } else { "Withdraw Remaining Balance" }
@@ -1415,8 +2113,12 @@ fn load_routstr_balance(
     api_key: String,
     request_generation: Option<(StaleGuard, u64)>,
 ) {
-    balance_loading.set(true);
-    balance_error.set(None);
+    if let Ok(mut w) = balance_loading.try_write() {
+        *w = true;
+    }
+    if let Ok(mut w) = balance_error.try_write() {
+        *w = None;
+    }
     spawn(async move {
         let current = || {
             request_generation
@@ -1425,18 +2127,24 @@ fn load_routstr_balance(
         };
         match routstr::get_balance_with_base(base_url.as_deref(), &api_key).await {
             Ok(result) => {
-                if current() {
-                    balance.set(Some(result));
+                if current()
+                    && let Ok(mut w) = balance.try_write()
+                {
+                    *w = Some(result);
                 }
             }
             Err(err) => {
-                if current() {
-                    balance_error.set(Some(err));
+                if current()
+                    && let Ok(mut w) = balance_error.try_write()
+                {
+                    *w = Some(err);
                 }
             }
         }
-        if current() {
-            balance_loading.set(false);
+        if current()
+            && let Ok(mut w) = balance_loading.try_write()
+        {
+            *w = false;
         }
     });
 }

@@ -37,6 +37,45 @@ pub const MAX_SCRUPLEPAY_JSON_BYTES: usize = 256 * 1024;
 pub const MAX_SCRUPLEPAY_SSE_LINE_BYTES: usize = 64 * 1024;
 /// Extra SSE grace window past `expires_at` (`15 minutes`).
 pub const SCRUPLEPAY_SSE_POST_EXPIRY_GRACE_SECS: u64 = 15 * 60;
+/// Canonical prefix for hosted ScruplePay checkout settlement proofs passed to `on_settled`
+/// callers (e.g. Marketplace orders), formatted as `scruplepay_settled:<invoice_id>:<request_id>`
+/// or `scruplepay_settled:<invoice_id>`.
+pub const SCRUPLEPAY_SETTLED_PROOF_PREFIX: &str = "scruplepay_settled:";
+
+/// Format a canonical hosted ScruplePay settlement proof string for `on_settled` callers.
+pub fn format_scruplepay_settled_proof(
+    invoice_id: &str,
+    receipt_request_id: Option<&str>,
+) -> String {
+    let inv = invoice_id.trim();
+    match receipt_request_id.map(str::trim).filter(|r| !r.is_empty()) {
+        Some(req_id) if req_id != inv => {
+            format!("{SCRUPLEPAY_SETTLED_PROOF_PREFIX}{inv}:{req_id}")
+        }
+        _ => format!("{SCRUPLEPAY_SETTLED_PROOF_PREFIX}{inv}"),
+    }
+}
+
+/// Build the canonical `(medium, proof)` callback payload for a settled checkout snapshot.
+pub fn checkout_settlement_callback_payload(snap: &ScruplePayCheckoutSnapshot) -> (String, String) {
+    let paid_method = snap
+        .paid_method
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let is_onchain = paid_method.is_some_and(|m| m.eq_ignore_ascii_case("onchain"))
+        || (paid_method.is_none() && snap.onchain_enabled && !snap.ecash_enabled);
+    if is_onchain {
+        let proof = snap
+            .detected_l1_txid()
+            .map(str::to_string)
+            .unwrap_or_else(|| format_scruplepay_settled_proof(&snap.id, None));
+        ("scruple_onchain".to_string(), proof)
+    } else {
+        let proof = format_scruplepay_settled_proof(&snap.id, snap.detected_ecash_request_id());
+        ("scruple_ecash".to_string(), proof)
+    }
+}
 
 const CHECKOUT_HTTP_TIMEOUT: Duration = Duration::from_secs(25);
 
@@ -66,6 +105,20 @@ pub struct ScruplePayEcashDetails {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScruplePayInvoicePayment {
+    #[serde(default)]
+    pub method: Option<String>,
+    #[serde(default)]
+    pub txid: Option<String>,
+    #[serde(default)]
+    pub request_id: Option<String>,
+    #[serde(default)]
+    pub amount_grains: Option<u64>,
+    #[serde(default)]
+    pub confirmations: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScruplePayCheckoutSnapshot {
     pub id: String,
     #[serde(default)]
@@ -78,6 +131,10 @@ pub struct ScruplePayCheckoutSnapshot {
     pub amount_xsl: Option<String>,
     #[serde(default)]
     pub received_grains: u64,
+    #[serde(default)]
+    pub paid_grains: Option<u64>,
+    #[serde(default)]
+    pub remaining_grains: Option<u64>,
     #[serde(default)]
     pub default_payment_method: Option<String>,
     #[serde(default)]
@@ -97,6 +154,12 @@ pub struct ScruplePayCheckoutSnapshot {
     #[serde(default)]
     pub status: String,
     #[serde(default)]
+    pub status_reason: Option<String>,
+    #[serde(default)]
+    pub txid: Option<String>,
+    #[serde(default)]
+    pub payments: Vec<ScruplePayInvoicePayment>,
+    #[serde(default)]
     pub confirmations: u32,
     #[serde(default)]
     pub required_confirmations: u32,
@@ -110,13 +173,100 @@ pub struct ScruplePayCheckoutSnapshot {
 
 impl ScruplePayCheckoutSnapshot {
     pub fn is_settled(&self) -> bool {
-        self.status.eq_ignore_ascii_case("settled")
+        self.status.trim().eq_ignore_ascii_case("settled")
+    }
+
+    pub fn is_processing(&self) -> bool {
+        self.status.trim().eq_ignore_ascii_case("processing")
+    }
+
+    pub fn is_invalid(&self) -> bool {
+        self.status.trim().eq_ignore_ascii_case("invalid")
+    }
+
+    pub fn is_expired(&self) -> bool {
+        self.status.trim().eq_ignore_ascii_case("expired")
+    }
+
+    /// Returns `true` if the snapshot reports an unpaid remaining balance.
+    pub fn has_remaining_balance(&self) -> bool {
+        if let Some(rem) = self.remaining_grains {
+            return rem > 0;
+        }
+        if self.amount_grains > 0 {
+            let paid = self
+                .paid_grains
+                .or((self.received_grains > 0).then_some(self.received_grains));
+            if let Some(p) = paid {
+                return p < self.amount_grains;
+            }
+        }
+        false
+    }
+
+    /// Effective paid amount in grains from `paid_grains` / `received_grains`.
+    pub fn effective_paid_grains(&self) -> u64 {
+        self.paid_grains
+            .unwrap_or(self.received_grains)
+            .max(self.received_grains)
+    }
+
+    /// Effective remaining balance in grains.
+    pub fn effective_remaining_grains(&self) -> u64 {
+        if let Some(rem) = self.remaining_grains {
+            return rem;
+        }
+        if self.amount_grains == 0 {
+            return 0;
+        }
+        if self.is_settled() && self.paid_grains.is_none() && self.received_grains == 0 {
+            return 0;
+        }
+        self.amount_grains
+            .saturating_sub(self.effective_paid_grains())
+    }
+
+    /// Extract a valid 64-hex L1 txid from `self.txid` or `self.payments[]`, if present.
+    pub fn detected_l1_txid(&self) -> Option<&str> {
+        fn is_hex_txid(s: &str) -> bool {
+            s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+        }
+        if let Some(txid) = self.txid.as_deref().map(str::trim)
+            && is_hex_txid(txid)
+        {
+            return Some(txid);
+        }
+        self.payments.iter().find_map(|p| {
+            p.txid
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| is_hex_txid(s))
+        })
+    }
+
+    /// Extract the ScruplePay eCash receipt `request_id` from `self.payments[]`, if present.
+    pub fn detected_ecash_request_id(&self) -> Option<&str> {
+        self.payments.iter().find_map(|p| {
+            let is_ecash = p
+                .method
+                .as_deref()
+                .is_none_or(|m| m.trim().eq_ignore_ascii_case("ecash"));
+            if !is_ecash {
+                return None;
+            }
+            p.request_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
     }
 
     /// Returns `true` only when the checkout server explicitly reports this
-    /// invoice as settled by eCash (not a concurrent L1/on-chain payment).
+    /// invoice as fully settled by eCash (with zero remaining balance and
+    /// `paid_method == "ecash"`, never a concurrent L1/on-chain payment).
     pub fn is_settled_by_ecash(&self) -> bool {
         self.is_settled()
+            && !self.has_remaining_balance()
             && self
                 .paid_method
                 .as_deref()
@@ -124,8 +274,7 @@ impl ScruplePayCheckoutSnapshot {
     }
 
     pub fn is_expired_or_invalid(&self) -> bool {
-        let s = self.status.to_ascii_lowercase();
-        s == "expired" || s == "invalid"
+        self.is_expired() || self.is_invalid()
     }
 
     /// Effective expiry Unix timestamp (seconds), falling back to `now + 15m` when absent.
@@ -172,6 +321,16 @@ struct ScruplePayEcashSubmitResponse {
     pub invoice: Option<ScruplePayCheckoutSnapshot>,
     #[serde(default)]
     pub receipt: Option<ScruplePayEcashReceipt>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub paid_method: Option<String>,
+    #[serde(default)]
+    pub paid_grains: Option<u64>,
+    #[serde(default)]
+    pub received_grains: Option<u64>,
+    #[serde(default)]
+    pub remaining_grains: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -266,6 +425,16 @@ pub enum ScruplePayEcashOutcome {
         snapshot: Option<Box<ScruplePayCheckoutSnapshot>>,
         receipt: Option<ScruplePayEcashReceipt>,
         reconciled_after_timeout: bool,
+    },
+    /// Server accepted the HTTP 2xx request but reported a non-settled or partial state
+    /// (`processing` / `partial` / `remaining_grains > 0`), so callers must NOT mark the
+    /// invoice settled yet.
+    PendingOrPartial {
+        status: String,
+        snapshot: Option<Box<ScruplePayCheckoutSnapshot>>,
+        receipt: Option<ScruplePayEcashReceipt>,
+        paid_grains: u64,
+        remaining_grains: u64,
     },
     ConflictAfterSwap {
         request_id: String,
@@ -433,6 +602,58 @@ async fn scruplepay_http_json(
     }
 }
 
+/// Validate that a ScruplePay checkout snapshot targets `mainnet` (even on ecash-only
+/// invoices where `payment_address` is absent) and that any present L1 address has `xsl` HRP.
+pub(crate) fn validate_checkout_snapshot_mainnet(
+    snap: &ScruplePayCheckoutSnapshot,
+) -> Result<(), String> {
+    match snap.network.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(net) if net.eq_ignore_ascii_case("mainnet") => {}
+        Some(net) => {
+            return Err(format!(
+                "ScruplePay checkout targets non-mainnet network '{net}' (only mainnet is supported)"
+            ));
+        }
+        None => {
+            return Err(
+                "ScruplePay checkout response omitted required 'network' field (expected 'mainnet')"
+                    .to_string(),
+            );
+        }
+    }
+    if let Some(ref addr) = snap.payment_address
+        && !addr.trim().is_empty()
+    {
+        let (hrp, _, _) = parse_scruple_l1_address(addr.trim())
+            .map_err(|e| format!("Checkout returned invalid Bech32m L1 address: {e}"))?;
+        if hrp != "xsl" {
+            return Err(format!(
+                "Checkout returned non-mainnet Scruple address prefix '{hrp}'"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validate optional network/address fields on an SSE snapshot update (which may be a compact
+/// payload without `network`, after `fetch_checkout_snapshot` already verified mainnet).
+fn validate_sse_snapshot_network(snap: &ScruplePayCheckoutSnapshot) -> bool {
+    if let Some(net) = snap.network.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        && !net.eq_ignore_ascii_case("mainnet")
+    {
+        return false;
+    }
+    if let Some(ref addr) = snap.payment_address
+        && !addr.trim().is_empty()
+    {
+        match parse_scruple_l1_address(addr.trim()) {
+            Ok((hrp, _, _)) if hrp == "xsl" => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// Fetch `GET <origin>/api/v1/checkout/<invoice_id>` with strict SSRF, zero-redirect, and `256 KiB` cap.
 pub async fn fetch_checkout_snapshot(
     origin: &str,
@@ -453,18 +674,164 @@ pub async fn fetch_checkout_snapshot(
     }
     let snap: ScruplePayCheckoutSnapshot = serde_json::from_slice(&body)
         .map_err(|e| format!("Malformed ScruplePay checkout JSON: {e}"))?;
-    if let Some(ref addr) = snap.payment_address
-        && !addr.trim().is_empty()
-    {
-        let (hrp, _, _) = parse_scruple_l1_address(addr.trim())
-            .map_err(|e| format!("Checkout returned invalid Bech32m L1 address: {e}"))?;
-        if hrp != "xsl" {
-            return Err(format!(
-                "Checkout returned non-mainnet Scruple address prefix '{hrp}'"
-            ));
-        }
-    }
+    validate_checkout_snapshot_mainnet(&snap)?;
     Ok(snap)
+}
+
+#[derive(Debug)]
+enum EcashSubmit2xxClass {
+    Settled {
+        snapshot: Option<Box<ScruplePayCheckoutSnapshot>>,
+        receipt: Option<ScruplePayEcashReceipt>,
+    },
+    PendingOrPartial {
+        status: String,
+        snapshot: Option<Box<ScruplePayCheckoutSnapshot>>,
+        receipt: Option<ScruplePayEcashReceipt>,
+        paid_grains: u64,
+        remaining_grains: u64,
+    },
+    Ambiguous {
+        code: String,
+        detail: String,
+    },
+}
+
+/// Strictly inspect a 2xx `POST /checkout/{id}/ecash` response body so HTTP 2xx is NEVER
+/// blindly treated as `Settled` when JSON is malformed, status is non-settled, `paid_method`
+/// is non-ecash, or a remaining balance (`remaining_grains > 0` / `paid_grains < amount`) exists.
+fn classify_ecash_submit_2xx(body: &[u8], expected_amount_grains: u64) -> EcashSubmit2xxClass {
+    let parsed = match serde_json::from_slice::<ScruplePayEcashSubmitResponse>(body) {
+        Ok(p) => p,
+        Err(e) => {
+            return EcashSubmit2xxClass::Ambiguous {
+                code: "MALFORMED_2XX".to_string(),
+                detail: format!("Malformed 2xx JSON from ScruplePay ecash endpoint: {e}"),
+            };
+        }
+    };
+
+    if let Some(ref inv) = parsed.invoice
+        && !validate_sse_snapshot_network(inv)
+    {
+        return EcashSubmit2xxClass::Ambiguous {
+            code: "NETWORK_MISMATCH".to_string(),
+            detail: "ScruplePay 2xx response referenced a non-mainnet network or address"
+                .to_string(),
+        };
+    }
+
+    let status_opt = parsed
+        .invoice
+        .as_ref()
+        .map(|i| i.status.trim())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            parsed
+                .status
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .map(str::to_string);
+
+    let Some(status_str) = status_opt else {
+        return EcashSubmit2xxClass::Ambiguous {
+            code: "MISSING_STATUS".to_string(),
+            detail: "ScruplePay 2xx ecash response omitted invoice status".to_string(),
+        };
+    };
+
+    let paid_method = parsed
+        .invoice
+        .as_ref()
+        .and_then(|i| i.paid_method.as_deref())
+        .or(parsed.paid_method.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let invoice_amount = parsed
+        .invoice
+        .as_ref()
+        .map(|i| i.amount_grains)
+        .filter(|&a| a > 0)
+        .unwrap_or(expected_amount_grains);
+
+    let explicit_remaining = parsed
+        .remaining_grains
+        .or_else(|| parsed.invoice.as_ref().and_then(|i| i.remaining_grains));
+    let explicit_paid = parsed
+        .paid_grains
+        .or(parsed.received_grains)
+        .or_else(|| {
+            parsed.invoice.as_ref().and_then(|i| {
+                i.paid_grains
+                    .or((i.received_grains > 0).then_some(i.received_grains))
+            })
+        });
+
+    let remaining_grains = explicit_remaining
+        .or_else(|| explicit_paid.map(|p| invoice_amount.saturating_sub(p)))
+        .unwrap_or(0);
+    let paid_grains = explicit_paid.unwrap_or_else(|| {
+        if let Some(rem) = explicit_remaining {
+            invoice_amount.saturating_sub(rem)
+        } else if status_str.eq_ignore_ascii_case("settled") && remaining_grains == 0 {
+            parsed
+                .receipt
+                .as_ref()
+                .map(|r| r.gross_grains)
+                .filter(|&g| g > 0)
+                .unwrap_or(invoice_amount)
+        } else {
+            0
+        }
+    });
+
+    if status_str.eq_ignore_ascii_case("settled") {
+        if let Some(pm) = paid_method
+            && !pm.eq_ignore_ascii_case("ecash")
+        {
+            return EcashSubmit2xxClass::Ambiguous {
+                code: "PAID_METHOD_MISMATCH".to_string(),
+                detail: format!(
+                    "ScruplePay 2xx ecash response reported paid_method='{pm}' instead of 'ecash'"
+                ),
+            };
+        }
+        if remaining_grains > 0 {
+            return EcashSubmit2xxClass::PendingOrPartial {
+                status: status_str,
+                snapshot: parsed.invoice.map(Box::new),
+                receipt: parsed.receipt,
+                paid_grains,
+                remaining_grains,
+            };
+        }
+        return EcashSubmit2xxClass::Settled {
+            snapshot: parsed.invoice.map(Box::new),
+            receipt: parsed.receipt,
+        };
+    }
+
+    if status_str.eq_ignore_ascii_case("processing")
+        || status_str.eq_ignore_ascii_case("partial")
+        || status_str.eq_ignore_ascii_case("pending")
+        || status_str.eq_ignore_ascii_case("new")
+    {
+        return EcashSubmit2xxClass::PendingOrPartial {
+            status: status_str,
+            snapshot: parsed.invoice.map(Box::new),
+            receipt: parsed.receipt,
+            paid_grains,
+            remaining_grains,
+        };
+    }
+
+    EcashSubmit2xxClass::Ambiguous {
+        code: format!("UNEXPECTED_STATUS_{}", status_str.to_ascii_uppercase()),
+        detail: format!("ScruplePay 2xx ecash response returned unexpected status '{status_str}'"),
+    }
 }
 
 fn parse_error_summary(body: &[u8], status: u16) -> String {
@@ -545,24 +912,63 @@ pub async fn submit_checkout_ecash_payment(
 
         match http_res {
             Ok((status, body)) if (200..300).contains(&status) => {
-                let parsed = serde_json::from_slice::<ScruplePayEcashSubmitResponse>(&body).ok();
-                let receipt = parsed.as_ref().and_then(|r| r.receipt.clone());
-                let snapshot = parsed.and_then(|r| r.invoice);
-                if let Some(ref rcpt) = receipt {
-                    record_scruplepay_receipt_activity(
-                        session_gen,
-                        &canon_origin,
-                        &clean_id,
-                        rcpt,
-                        false,
-                    )
-                    .await;
+                match classify_ecash_submit_2xx(&body, amount_grains) {
+                    EcashSubmit2xxClass::Settled { snapshot, receipt } => {
+                        if let Some(ref rcpt) = receipt {
+                            record_scruplepay_receipt_activity(
+                                session_gen,
+                                &canon_origin,
+                                &clean_id,
+                                rcpt,
+                                false,
+                            )
+                            .await;
+                        }
+                        Ok(ScruplePayEcashOutcome::Settled {
+                            snapshot,
+                            receipt,
+                            reconciled_after_timeout: false,
+                        })
+                    }
+                    EcashSubmit2xxClass::PendingOrPartial {
+                        status: inv_status,
+                        snapshot,
+                        receipt,
+                        paid_grains,
+                        remaining_grains,
+                    } => {
+                        if let Some(ref rcpt) = receipt {
+                            record_scruplepay_receipt_activity(
+                                session_gen,
+                                &canon_origin,
+                                &clean_id,
+                                rcpt,
+                                false,
+                            )
+                            .await;
+                        }
+                        Ok(ScruplePayEcashOutcome::PendingOrPartial {
+                            status: inv_status,
+                            snapshot,
+                            receipt,
+                            paid_grains,
+                            remaining_grains,
+                        })
+                    }
+                    EcashSubmit2xxClass::Ambiguous { code, detail } => {
+                        reconcile_ambiguous_ecash_checkout(
+                            session_gen,
+                            &canon_origin,
+                            &clean_id,
+                            &sent.token,
+                            &sent.fed_id_hex,
+                            amount_grains,
+                            &code,
+                            &detail,
+                        )
+                        .await
+                    }
                 }
-                Ok(ScruplePayEcashOutcome::Settled {
-                    snapshot: snapshot.map(Box::new),
-                    receipt,
-                    reconciled_after_timeout: false,
-                })
             }
             Ok((status, body)) => {
                 let eb = serde_json::from_slice::<ScruplePayErrorBody>(&body).ok();
@@ -663,47 +1069,21 @@ async fn reconcile_ambiguous_ecash_checkout(
     detail: &str,
 ) -> Result<ScruplePayEcashOutcome, String> {
     // Step 2a: Poll `GET /checkout/{id}` up to 2 times in case merchant settled right as connection dropped.
+    // Strictly require `snap.paid_method == Some("ecash")` (`is_settled_by_ecash`) so a concurrent
+    // on-chain payment is NEVER misattributed as an eCash reconciliation.
     for attempt in 0..2u32 {
         if attempt > 0 {
             crate::platform::timer::sleep_ms(750).await;
         }
-        if let Ok(snap) = fetch_checkout_snapshot(origin, invoice_id).await
-            && snap.is_settled_by_ecash()
-        {
-            let synthetic = ScruplePayEcashReceipt {
-                federation_id: fed_id_hex.to_string(),
-                request_id: format!("settled_{invoice_id}"),
-                gross_grains: amount_grains,
-                fee_grains: 0,
-                net_grains: amount_grains,
-                settled_at: None,
-            };
-            record_scruplepay_receipt_activity(session_gen, origin, invoice_id, &synthetic, false)
-                .await;
-            return Ok(ScruplePayEcashOutcome::Settled {
-                snapshot: Some(Box::new(snap)),
-                receipt: Some(synthetic),
-                reconciled_after_timeout: true,
-            });
-        }
-    }
-
-    // Step 2b: Invoice not yet reported settled -> attempt bearer token auto-reclaim.
-    match super::init::receive_ecash_token(raw_token).await {
-        Ok(note) => Ok(ScruplePayEcashOutcome::RejectedAndReclaimed {
-            code: code.to_string(),
-            detail: detail.to_string(),
-            reclaimed_grains: note.amount,
-        }),
-        Err(reclaim_err) if is_already_spent_reclaim_err(&reclaim_err) => {
-            // Step 2c: Reclaim returned 4002/already-spent -> poll GET /checkout/{id} one final time
-            // to distinguish late settlement from conflict-after-swap!
-            if let Ok(snap) = fetch_checkout_snapshot(origin, invoice_id).await
-                && snap.is_settled_by_ecash()
-            {
+        if let Ok(snap) = fetch_checkout_snapshot(origin, invoice_id).await {
+            if snap.is_settled_by_ecash() {
+                let req_id = snap
+                    .detected_ecash_request_id()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("settled_{invoice_id}"));
                 let synthetic = ScruplePayEcashReceipt {
                     federation_id: fed_id_hex.to_string(),
-                    request_id: format!("settled_{invoice_id}"),
+                    request_id: req_id,
                     gross_grains: amount_grains,
                     fee_grains: 0,
                     net_grains: amount_grains,
@@ -723,10 +1103,68 @@ async fn reconcile_ambiguous_ecash_checkout(
                     reconciled_after_timeout: true,
                 });
             }
+            if snap.is_settled() || snap.is_expired_or_invalid() {
+                // Invoice settled by another rail (e.g. onchain) or terminated — skip second poll
+                // and proceed immediately to bearer token auto-reclaim.
+                break;
+            }
+        }
+    }
+
+    // Step 2b: Invoice not yet reported settled by eCash -> attempt bearer token auto-reclaim.
+    match super::init::receive_ecash_token(raw_token).await {
+        Ok(note) => Ok(ScruplePayEcashOutcome::RejectedAndReclaimed {
+            code: code.to_string(),
+            detail: detail.to_string(),
+            reclaimed_grains: note.amount,
+        }),
+        Err(reclaim_err) if is_already_spent_reclaim_err(&reclaim_err) => {
+            // Step 2c: Reclaim returned 4002/already-spent -> poll GET /checkout/{id} one final time
+            // to distinguish late eCash settlement from conflict-after-swap!
+            let final_snap = fetch_checkout_snapshot(origin, invoice_id).await.ok();
+            if let Some(snap) = final_snap.as_ref()
+                && snap.is_settled_by_ecash()
+            {
+                let req_id = snap
+                    .detected_ecash_request_id()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("settled_{invoice_id}"));
+                let synthetic = ScruplePayEcashReceipt {
+                    federation_id: fed_id_hex.to_string(),
+                    request_id: req_id,
+                    gross_grains: amount_grains,
+                    fee_grains: 0,
+                    net_grains: amount_grains,
+                    settled_at: None,
+                };
+                record_scruplepay_receipt_activity(
+                    session_gen,
+                    origin,
+                    invoice_id,
+                    &synthetic,
+                    false,
+                )
+                .await;
+                return Ok(ScruplePayEcashOutcome::Settled {
+                    snapshot: Some(Box::new(snap.clone())),
+                    receipt: Some(synthetic),
+                    reconciled_after_timeout: true,
+                });
+            }
+            let extra_ctx = final_snap
+                .as_ref()
+                .filter(|s| s.is_settled())
+                .map(|s| {
+                    format!(
+                        " Invoice was settled via '{}' rather than eCash.",
+                        s.paid_method.as_deref().unwrap_or("unknown")
+                    )
+                })
+                .unwrap_or_default();
             Ok(ScruplePayEcashOutcome::ConflictAfterSwap {
                 request_id: format!("conflict_{invoice_id}"),
                 detail: format!(
-                    "Token was spent on the mint during an ambiguous response ({detail}), but the checkout server has not marked invoice {invoice_id} settled. Contact the merchant with invoice ID {invoice_id}."
+                    "Token was spent on the mint during an ambiguous response ({detail}), but the checkout server has not confirmed eCash settlement for invoice {invoice_id}.{extra_ctx} Contact the merchant with invoice ID {invoice_id}."
                 ),
             })
         }
@@ -862,12 +1300,13 @@ where
             let (tx, mut rx) = futures::channel::mpsc::unbounded::<ScruplePayCheckoutSnapshot>();
             let tx_inv = tx.clone();
             let on_inv = Closure::wrap(Box::new(move |ev: MessageEvent| {
-                if let Some(s) = ev.data().as_string()
-                    && s.len() <= MAX_SCRUPLEPAY_SSE_LINE_BYTES
-                    && let Ok(snap) = serde_json::from_str::<ScruplePayCheckoutSnapshot>(&s)
-                {
-                    let _ = tx_inv.unbounded_send(snap);
-                }
+                    if let Some(s) = ev.data().as_string()
+                        && s.len() <= MAX_SCRUPLEPAY_SSE_LINE_BYTES
+                        && let Ok(snap) = serde_json::from_str::<ScruplePayCheckoutSnapshot>(&s)
+                        && validate_sse_snapshot_network(&snap)
+                    {
+                        let _ = tx_inv.unbounded_send(snap);
+                    }
             }) as Box<dyn FnMut(MessageEvent)>);
             let _ = es_target
                 .add_event_listener_with_callback("invoice", on_inv.as_ref().unchecked_ref());
@@ -985,6 +1424,7 @@ where
                             if !data_accum.is_empty() {
                                 if let Ok(snap) =
                                     serde_json::from_str::<ScruplePayCheckoutSnapshot>(&data_accum)
+                                    && validate_sse_snapshot_network(&snap)
                                 {
                                     let done = snap.is_settled() || snap.is_expired_or_invalid();
                                     on_snapshot(snap);
@@ -1122,6 +1562,36 @@ pub async fn clear_merchant_scruplepay_connector() -> Result<(), String> {
     Ok(())
 }
 
+/// Build the JSON payload for `POST /api/v1/stores/{store_id}/invoices`.
+///
+/// Omits `payment_methods` and `default_payment_method` by default so single-rail stores
+/// (e.g. onchain-only or ecash-only) inherit their configured defaults without failing with
+/// `400 ECASH_NOT_ENABLED`. Only specifies ecash-only when `amount_grains` is below the L1
+/// dust floor and therefore cannot be paid on-chain.
+#[cfg(any(feature = "marketplace", test))]
+pub(crate) fn build_merchant_invoice_payload(
+    order_id: &str,
+    amount_grains: u64,
+    description: &str,
+) -> serde_json::Value {
+    let mut map = serde_json::Map::new();
+    map.insert(
+        "amount_grains".to_string(),
+        serde_json::json!(amount_grains),
+    );
+    map.insert("order_id".to_string(), serde_json::json!(order_id));
+    map.insert("description".to_string(), serde_json::json!(description));
+    map.insert("expiry_secs".to_string(), serde_json::json!(900));
+    if amount_grains < nostrblue_protocol::scruple_types::L1_DUST_FLOOR_GRAINS {
+        map.insert("payment_methods".to_string(), serde_json::json!(["ecash"]));
+        map.insert(
+            "default_payment_method".to_string(),
+            serde_json::json!("ecash"),
+        );
+    }
+    serde_json::Value::Object(map)
+}
+
 /// Create a live ScruplePay invoice (`POST /api/v1/stores/{store_id}/invoices`) for a Marketplace
 /// order using the merchant's encrypted vault connector, returning the hosted `https://<host>/i/<id>` URL.
 #[cfg(feature = "marketplace")]
@@ -1151,20 +1621,7 @@ pub async fn create_merchant_scruplepay_invoice(
     let canon_url = validate_scruplepay_origin(&connector.base_url)?;
     let clean_store_id = validate_store_id(&connector.store_id)?;
     let url = format!("{canon_url}/api/v1/stores/{clean_store_id}/invoices");
-    let methods: Vec<&str> = if amount_grains >= nostrblue_protocol::scruple_types::L1_DUST_FLOOR_GRAINS {
-        vec!["ecash", "onchain"]
-    } else {
-        vec!["ecash"]
-    };
-    let payload = serde_json::json!({
-        "amount_grains": amount_grains,
-        "order_id": order_id,
-        "description": description,
-        "payment_methods": methods,
-        "default_payment_method": "ecash",
-        "expiry_secs": 900,
-    })
-    .to_string();
+    let payload = build_merchant_invoice_payload(order_id, amount_grains, description).to_string();
 
     let (status, body) =
         scruplepay_http_json("POST", &url, Some(&payload), Some(&connector.api_key)).await?;
@@ -1285,5 +1742,157 @@ mod tests {
         )
         .unwrap();
         assert!(ecash_snap.is_settled_by_ecash());
+
+        let missing_method_snap: ScruplePayCheckoutSnapshot = serde_json::from_str(
+            r#"{"id":"inv_3","status":"settled"}"#,
+        )
+        .unwrap();
+        assert!(!missing_method_snap.is_settled_by_ecash());
+
+        let partial_snap: ScruplePayCheckoutSnapshot = serde_json::from_str(
+            r#"{"id":"inv_4","status":"settled","paid_method":"ecash","amount_grains":10000,"remaining_grains":2000}"#,
+        )
+        .unwrap();
+        assert!(!partial_snap.is_settled_by_ecash());
+    }
+
+    #[test]
+    fn merchant_invoice_payload_inherits_store_defaults_unless_sub_dust() {
+        let normal = build_merchant_invoice_payload("ord_1", 10_000, "Coffee");
+        assert_eq!(normal.get("amount_grains").and_then(|v| v.as_u64()), Some(10_000));
+        assert!(
+            normal.get("payment_methods").is_none(),
+            "normal-amount invoices must omit payment_methods to inherit single-rail store defaults"
+        );
+        assert!(
+            normal.get("default_payment_method").is_none(),
+            "normal-amount invoices must omit default_payment_method"
+        );
+
+        let sub_dust = build_merchant_invoice_payload("ord_2", 500, "Tip");
+        assert_eq!(
+            sub_dust.get("payment_methods"),
+            Some(&serde_json::json!(["ecash"]))
+        );
+        assert_eq!(
+            sub_dust.get("default_payment_method"),
+            Some(&serde_json::json!("ecash"))
+        );
+    }
+
+    #[test]
+    fn checkout_snapshot_validates_mainnet_even_on_ecash_only_invoices() {
+        let ok_ecash_only: ScruplePayCheckoutSnapshot = serde_json::from_str(
+            r#"{"id":"inv_ec","status":"new","network":"mainnet","ecash_enabled":true,"onchain_enabled":false}"#,
+        )
+        .unwrap();
+        assert!(validate_checkout_snapshot_mainnet(&ok_ecash_only).is_ok());
+
+        let testnet_ecash_only: ScruplePayCheckoutSnapshot = serde_json::from_str(
+            r#"{"id":"inv_tn","status":"new","network":"testnet","ecash_enabled":true,"onchain_enabled":false}"#,
+        )
+        .unwrap();
+        assert!(validate_checkout_snapshot_mainnet(&testnet_ecash_only).is_err());
+
+        let missing_net_ecash_only: ScruplePayCheckoutSnapshot = serde_json::from_str(
+            r#"{"id":"inv_mn","status":"new","ecash_enabled":true,"onchain_enabled":false}"#,
+        )
+        .unwrap();
+        assert!(validate_checkout_snapshot_mainnet(&missing_net_ecash_only).is_err());
+    }
+
+    #[test]
+    fn checkout_snapshot_distinguishes_processing_invalid_and_expired() {
+        let proc_snap: ScruplePayCheckoutSnapshot = serde_json::from_str(
+            r#"{"id":"inv_p","status":"processing","confirmations":1,"required_confirmations":3}"#,
+        )
+        .unwrap();
+        assert!(proc_snap.is_processing());
+        assert!(!proc_snap.is_settled());
+        assert!(!proc_snap.is_expired_or_invalid());
+
+        let inv_snap: ScruplePayCheckoutSnapshot =
+            serde_json::from_str(r#"{"id":"inv_i","status":"invalid"}"#).unwrap();
+        assert!(inv_snap.is_invalid());
+        assert!(!inv_snap.is_expired());
+        assert!(inv_snap.is_expired_or_invalid());
+
+        let exp_snap: ScruplePayCheckoutSnapshot =
+            serde_json::from_str(r#"{"id":"inv_e","status":"expired"}"#).unwrap();
+        assert!(exp_snap.is_expired());
+        assert!(!exp_snap.is_invalid());
+        assert!(exp_snap.is_expired_or_invalid());
+    }
+
+    #[test]
+    fn classify_ecash_submit_2xx_rejects_blind_settled_on_partial_processing_or_malformed() {
+        assert!(matches!(
+            classify_ecash_submit_2xx(b"<html>proxy</html>", 10_000),
+            EcashSubmit2xxClass::Ambiguous { .. }
+        ));
+        assert!(matches!(
+            classify_ecash_submit_2xx(br#"{"receipt":{"request_id":"r1"}}"#, 10_000),
+            EcashSubmit2xxClass::Ambiguous { .. }
+        ));
+        assert!(matches!(
+            classify_ecash_submit_2xx(
+                br#"{"invoice":{"id":"inv_1","status":"settled","paid_method":"onchain"}}"#,
+                10_000
+            ),
+            EcashSubmit2xxClass::Ambiguous { .. }
+        ));
+        assert!(matches!(
+            classify_ecash_submit_2xx(
+                br#"{"invoice":{"id":"inv_1","status":"processing","amount_grains":10000,"received_grains":10000}}"#,
+                10_000
+            ),
+            EcashSubmit2xxClass::PendingOrPartial { ref status, .. } if status == "processing"
+        ));
+        assert!(matches!(
+            classify_ecash_submit_2xx(
+                br#"{"invoice":{"id":"inv_1","status":"settled","paid_method":"ecash","amount_grains":10000,"received_grains":6000,"remaining_grains":4000}}"#,
+                10_000
+            ),
+            EcashSubmit2xxClass::PendingOrPartial { paid_grains: 6000, remaining_grains: 4000, .. }
+        ));
+        assert!(matches!(
+            classify_ecash_submit_2xx(
+                br#"{"invoice":{"id":"inv_1","status":"settled","paid_method":"ecash"},"receipt":{"federation_id":"aa","request_id":"req_42","gross_grains":10000,"fee_grains":1,"net_grains":9999}}"#,
+                10_000
+            ),
+            EcashSubmit2xxClass::Settled { .. }
+        ));
+    }
+
+    #[test]
+    fn settled_proof_and_callback_payload_preserve_l1_txid_and_format_ecash_proof() {
+        assert_eq!(
+            format_scruplepay_settled_proof("inv_123", Some("req_999")),
+            "scruplepay_settled:inv_123:req_999"
+        );
+        assert_eq!(
+            format_scruplepay_settled_proof("inv_123", None),
+            "scruplepay_settled:inv_123"
+        );
+        let txid = "ab".repeat(32);
+        let l1_snap: ScruplePayCheckoutSnapshot = serde_json::from_str(&format!(
+            r#"{{"id":"inv_l1","status":"settled","paid_method":"onchain","txid":"{txid}"}}"#
+        ))
+        .unwrap();
+        assert_eq!(
+            checkout_settlement_callback_payload(&l1_snap),
+            ("scruple_onchain".to_string(), txid)
+        );
+        let ecash_snap: ScruplePayCheckoutSnapshot = serde_json::from_str(
+            r#"{"id":"inv_ec","status":"settled","paid_method":"ecash","payments":[{"method":"ecash","request_id":"req_abc"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            checkout_settlement_callback_payload(&ecash_snap),
+            (
+                "scruple_ecash".to_string(),
+                "scruplepay_settled:inv_ec:req_abc".to_string()
+            )
+        );
     }
 }

@@ -213,6 +213,9 @@ pub struct CashuMintInfoDto {
     pub supports_onchain_mint: bool,
     pub supports_onchain_melt: bool,
     pub supports_bolt12_melt: bool,
+    /// NUT-05 supported melt `(method, unit)` pairs (lowercase), empty when melting is disabled.
+    #[serde(default)]
+    pub melt_methods: Vec<(String, String)>,
 }
 
 /// Keyset info wire DTO.
@@ -521,8 +524,8 @@ pub fn parse_cashu_p2pk_pubkey_hex(input: &str) -> Result<String, String> {
     if trimmed.is_empty() {
         return Err("Empty P2PK public key".into());
     }
-    if trimmed.starts_with("npub1") {
-        let pk = nostr::key::PublicKey::parse(trimmed)
+    if trimmed.len() > 5 && trimmed[..5].eq_ignore_ascii_case("npub1") {
+        let pk = <nostr::key::PublicKey as nostr::nips::nip19::FromBech32>::from_bech32(trimmed)
             .map_err(|e| format!("Invalid npub public key: {e}"))?;
         let candidate = format!("02{}", pk.to_hex());
         let bytes = hex::decode(&candidate).map_err(|e| format!("Invalid pubkey hex: {e}"))?;
@@ -1174,5 +1177,49 @@ mod tests {
         assert_eq!(nutzap_pk.len(), 66);
         let sig = sign_cashu_message_schnorr(&sk_hex, b"secret-msg").expect("sign");
         assert_eq!(sig.len(), 128);
+    }
+
+    #[test]
+    fn parse_cashu_p2pk_pubkey_hex_accepts_xonly_compressed_and_npub() {
+        use nostr::nips::nip19::ToBech32;
+
+        let sk_hex = "11".repeat(32);
+        let compressed = derive_cashu_compressed_pubkey_hex(&sk_hex).expect("derive compressed");
+        assert_eq!(compressed.len(), 66);
+        let xonly_hex = &compressed[2..];
+        assert_eq!(xonly_hex.len(), 64);
+
+        // 64-char x-only hex (lowercase & uppercase + whitespace) -> canonical "02" + lowercase
+        let from_xonly = parse_cashu_p2pk_pubkey_hex(xonly_hex).expect("64-char x-only hex");
+        assert_eq!(from_xonly, format!("02{xonly_hex}"));
+        let from_upper_xonly = parse_cashu_p2pk_pubkey_hex(&format!("  {}  ", xonly_hex.to_ascii_uppercase()))
+            .expect("uppercase 64-char x-only hex");
+        assert_eq!(from_upper_xonly, format!("02{xonly_hex}"));
+
+        // 66-char compressed hex (both 02 and 03 prefixes)
+        let from_compressed = parse_cashu_p2pk_pubkey_hex(&compressed).expect("66-char compressed");
+        assert_eq!(from_compressed, compressed);
+        let odd_compressed = format!("03{xonly_hex}");
+        let from_odd = parse_cashu_p2pk_pubkey_hex(&odd_compressed).expect("03-prefixed compressed");
+        assert_eq!(from_odd, odd_compressed);
+
+        // npub1... (lowercase and uppercase)
+        let nostr_pk = nostr::key::PublicKey::from_hex(xonly_hex).expect("nostr pk");
+        let npub = nostr_pk.to_bech32().expect("to_bech32");
+        assert_eq!(
+            parse_cashu_p2pk_pubkey_hex(&npub).expect("npub1"),
+            format!("02{xonly_hex}")
+        );
+        assert_eq!(
+            parse_cashu_p2pk_pubkey_hex(&npub.to_ascii_uppercase()).expect("NPUB1"),
+            format!("02{xonly_hex}")
+        );
+
+        // Invalid inputs rejected
+        assert!(parse_cashu_p2pk_pubkey_hex("").is_err());
+        assert!(parse_cashu_p2pk_pubkey_hex("1234").is_err());
+        assert!(parse_cashu_p2pk_pubkey_hex(&format!("04{xonly_hex}")).is_err());
+        assert!(parse_cashu_p2pk_pubkey_hex(&"zz".repeat(32)).is_err());
+        assert!(parse_cashu_p2pk_pubkey_hex(&"ff".repeat(32)).is_err());
     }
 }

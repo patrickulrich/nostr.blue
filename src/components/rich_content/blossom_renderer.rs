@@ -95,6 +95,7 @@ fn BlossomImage(uri: BlossomUri) -> Element {
     let mut phase = use_signal(|| ImagePhase::Trying);
     let mut error_note = use_signal(|| None::<String>);
     let mut paywall = use_signal(|| None::<(String, blossom_payment::PaymentPrompt)>);
+    let mut tried_urls = use_signal(Vec::<String>::new);
 
     let url_now = candidates.read().get(*current.read()).cloned();
     let phase_now = *phase.read();
@@ -125,12 +126,25 @@ fn BlossomImage(uri: BlossomUri) -> Element {
                             if next < candidates.read().len() {
                                 current.set(next);
                             } else if *phase.read() == ImagePhase::Trying {
+                                // Record every URL already attempted by <img> so deep_resolve
+                                // preserves `xs=` hints for 402 paywall detection without
+                                // re-returning already-failed URLs into an infinite loop.
+                                let attempted = candidates.read().clone();
+                                {
+                                    let mut tried_mut = tried_urls.write();
+                                    for u in attempted {
+                                        if !tried_mut.contains(&u) {
+                                            tried_mut.push(u);
+                                        }
+                                    }
+                                }
+                                let already_tried = tried_urls.read().clone();
                                 // Exhausted the cheap chain — go deep.
                                 phase.set(ImagePhase::Resolving);
                                 let uri = uri_for_error.clone();
                                 let sha_hex = sha_hex.clone();
                                 spawn(async move {
-                                    match deep_resolve(&uri, &sha_hex).await {
+                                    match deep_resolve(&uri, &sha_hex, &already_tried).await {
                                         DeepOutcome::Resolved(url) => {
                                             record_hit(&sha_hex, &url);
                                             candidates.write().clear();
@@ -180,17 +194,28 @@ fn BlossomImage(uri: BlossomUri) -> Element {
                             onclick: move |_| {
                                 let pay_url = pay_url.clone();
                                 let prompt = prompt.clone();
+                                let server = prompt.server.clone();
                                 let sha_hex = sha_for_pay.clone();
                                 let ext = ext.clone();
                                 if prompt_for_payment(prompt) {
                                     phase.set(ImagePhase::Resolving);
                                     spawn(async move {
-                                        let server = origin_of(&pay_url).unwrap_or_default();
-                                        if let Some(proof) =
-                                            blossom_payment::wait_for_proof(&server, &sha_hex).await
+                                        if let Some(proof) = blossom_payment::wait_for_proof(
+                                            &server,
+                                            &sha_hex,
+                                            blossom_payment::PaymentOperation::Download,
+                                            None,
+                                        )
+                                        .await
                                         {
                                             match fetch_with_proof(&pay_url, &sha_hex, &proof).await {
                                                 Ok(data) => {
+                                                    blossom_payment::clear_answered_prompt(
+                                                        &server,
+                                                        &sha_hex,
+                                                        blossom_payment::PaymentOperation::Download,
+                                                        None,
+                                                    );
                                                     let resolved = data_url(&data, &ext);
                                                     candidates.write().clear();
                                                     candidates.write().push(resolved);
@@ -244,33 +269,39 @@ enum DeepOutcome {
     Failed(String),
 }
 
-/// Full BUD-10 resolution order once the cheap chain is exhausted: probe
-/// remaining candidates (author-list phase first), fall back to trusting an
-/// unprobeable URL, and surface payment challenges via the global modal.
-async fn deep_resolve(uri: &BlossomUri, sha_hex: &str) -> DeepOutcome {
+/// Full BUD-10 resolution order once the cheap `<img>` chain is exhausted:
+/// preserves `initial_candidates` (including `xs=` server hints) so paid `xs=`
+/// servers are probed for `402 Payment Required` paywalls, appends `as=`
+/// authors' `kind:10063` server lists, and avoids re-returning URLs already
+/// attempted by `<img>` to prevent reload loops.
+async fn deep_resolve(
+    uri: &BlossomUri,
+    sha_hex: &str,
+    already_tried: &[String],
+) -> DeepOutcome {
     // Author server lists (kind 10063) — only fetched now, on demand.
     let mut candidates = if uri.authors.is_empty() {
         initial_candidates(uri)
     } else {
-        let mut servers: Vec<Url> = Vec::new();
-        for author in &uri.authors {
-            servers.extend(blossom_uri::fetch_author_servers(author).await);
-        }
+        let servers = fetch_all_author_servers(uri).await;
         blossom_uri::candidates_with_authors(uri, &servers)
     };
-    // Skip URLs already tried by the img chain (the first N).
-    let tried = initial_candidates(uri);
-    candidates.retain(|c| !tried.contains(c));
-    if let Some(cached) = cached_url(sha_hex) {
+    if let Some(cached) = cached_url(sha_hex)
+        && !candidates.contains(&cached)
+    {
         candidates.insert(0, cached);
     }
 
     let mut last_error = String::new();
+    let mut first_unknown: Option<String> = None;
     let mut first_paywall: Option<(String, blossom_payment::PaymentPrompt)> = None;
     for url in &candidates {
+        let was_tried_in_img = already_tried.iter().any(|t| t == url);
         match head_probe(url, uri.size).await {
             ProbeOutcome::Available { size_matches: true } => {
-                return DeepOutcome::Resolved(url.clone());
+                if !was_tried_in_img {
+                    return DeepOutcome::Resolved(url.clone());
+                }
             }
             // Wrong Content-Length = a mirror serving different bytes.
             ProbeOutcome::Available { size_matches: false } => {
@@ -286,16 +317,23 @@ async fn deep_resolve(uri: &BlossomUri, sha_hex: &str) -> DeepOutcome {
                         operation: blossom_payment::PaymentOperation::Download,
                         requests,
                         reason,
+                        cursor: None,
                     };
                     first_paywall = Some((url.clone(), prompt));
                 }
             }
             ProbeOutcome::Unknown(note) => {
-                // CORS-opaque or 5xx: might still work in a plain <img>.
+                // CORS-opaque or 5xx: might still work in a plain <img>, unless
+                // <img> already attempted this exact URL and fired `onerror`.
                 log::debug!("probe inconclusive for {url}: {note}");
-                return DeepOutcome::Resolved(url.clone());
+                if !was_tried_in_img {
+                    first_unknown.get_or_insert_with(|| url.clone());
+                }
             }
         }
+    }
+    if let Some(url) = first_unknown {
+        return DeepOutcome::Resolved(url);
     }
     if let Some((url, prompt)) = first_paywall {
         return DeepOutcome::Paywall { url, prompt };
@@ -384,17 +422,34 @@ fn BlossomMedia(uri: BlossomUri) -> Element {
                             if prompt_for_payment(pay_prompt.clone()) {
                                 state.set(MediaState::Resolving);
                                 spawn(async move {
-                                    if let Some(proof) =
-                                        blossom_payment::wait_for_proof(&server, &sha_hex).await
+                                    if let Some(proof) = blossom_payment::wait_for_proof(
+                                        &server,
+                                        &sha_hex,
+                                        blossom_payment::PaymentOperation::Download,
+                                        None,
+                                    )
+                                    .await
                                     {
                                         match fetch_with_proof(&pay_url, &sha_hex, &proof).await {
                                             Ok(data) if data.len() as u64 <= DATA_URL_MEDIA_CAP => {
+                                                blossom_payment::clear_answered_prompt(
+                                                    &server,
+                                                    &sha_hex,
+                                                    blossom_payment::PaymentOperation::Download,
+                                                    None,
+                                                );
                                                 state.set(MediaState::Ready {
                                                     url: data_url(&data, &ext),
                                                 });
                                                 return;
                                             }
                                             Ok(_) => {
+                                                blossom_payment::clear_answered_prompt(
+                                                    &server,
+                                                    &sha_hex,
+                                                    blossom_payment::PaymentOperation::Download,
+                                                    None,
+                                                );
                                                 blossom_payment::reclaim_unspent_cashu_proof(&proof)
                                                     .await;
                                                 state.set(MediaState::Failed(
@@ -435,24 +490,26 @@ enum MediaOutcome {
     Failed(String),
 }
 
-/// Probe the candidate chain for a URL the media element can stream.
+/// Probe the candidate chain (including `as=` authors' `kind:10063` server
+/// lists on demand) for a URL the media element can stream.
 /// Unprobeable candidates (CORS-opaque HEAD) are trusted as a last resort —
 /// the media element itself is not CORS-restricted for playback.
 async fn resolve_streamable_url(uri: &BlossomUri, sha_hex: &str) -> MediaOutcome {
     if let Some(cached) = cached_url(sha_hex) {
         return MediaOutcome::Ready(cached);
     }
-    let candidates = initial_candidates(uri);
+    let initial = initial_candidates(uri);
+    let mut probed_count = initial.len();
     let mut first_unknown: Option<String> = None;
     let mut first_paywall: Option<(String, blossom_payment::PaymentPrompt)> = None;
-    for url in &candidates {
+
+    for url in &initial {
         match head_probe(url, uri.size).await {
             ProbeOutcome::Available { size_matches: true } => {
                 record_hit(sha_hex, url);
                 return MediaOutcome::Ready(url.clone());
             }
-            ProbeOutcome::Available { size_matches: false }
-            | ProbeOutcome::NotFound => {}
+            ProbeOutcome::Available { size_matches: false } | ProbeOutcome::NotFound => {}
             ProbeOutcome::PaymentRequired { requests, reason } => {
                 // Pre-check DATA_URL_MEDIA_CAP before offering inline payment so
                 // the user is never charged for media that exceeds the inline cap.
@@ -470,6 +527,7 @@ async fn resolve_streamable_url(uri: &BlossomUri, sha_hex: &str) -> MediaOutcome
                         operation: blossom_payment::PaymentOperation::Download,
                         requests,
                         reason,
+                        cursor: None,
                     };
                     first_paywall = Some((url.clone(), prompt));
                 }
@@ -479,6 +537,49 @@ async fn resolve_streamable_url(uri: &BlossomUri, sha_hex: &str) -> MediaOutcome
             }
         }
     }
+
+    // Phase 2 (BUD-10): resolve `as=` author pubkeys' `kind:10063` Blossom server lists.
+    if !uri.authors.is_empty() {
+        let author_servers = fetch_all_author_servers(uri).await;
+        if !author_servers.is_empty() {
+            let expanded = blossom_uri::candidates_with_authors(uri, &author_servers);
+            for url in expanded.iter().filter(|u| !initial.contains(u)) {
+                probed_count += 1;
+                match head_probe(url, uri.size).await {
+                    ProbeOutcome::Available { size_matches: true } => {
+                        record_hit(sha_hex, url);
+                        return MediaOutcome::Ready(url.clone());
+                    }
+                    ProbeOutcome::Available { size_matches: false }
+                    | ProbeOutcome::NotFound => {}
+                    ProbeOutcome::PaymentRequired { requests, reason } => {
+                        if uri.size.is_some_and(|s| s > DATA_URL_MEDIA_CAP) {
+                            return MediaOutcome::Failed(
+                                "paid media exceeds inline playback size limit; download directly instead"
+                                    .to_string(),
+                            );
+                        }
+                        if first_paywall.is_none() {
+                            let server = origin_of(url).unwrap_or_else(|| url.clone());
+                            let prompt = blossom_payment::PaymentPrompt {
+                                server,
+                                sha256: sha_hex.to_string(),
+                                operation: blossom_payment::PaymentOperation::Download,
+                                requests,
+                                reason,
+                                cursor: None,
+                            };
+                            first_paywall = Some((url.clone(), prompt));
+                        }
+                    }
+                    ProbeOutcome::Unknown(_) => {
+                        first_unknown.get_or_insert_with(|| url.clone());
+                    }
+                }
+            }
+        }
+    }
+
     if let Some(url) = first_unknown {
         return MediaOutcome::Ready(url);
     }
@@ -486,8 +587,7 @@ async fn resolve_streamable_url(uri: &BlossomUri, sha_hex: &str) -> MediaOutcome
         return MediaOutcome::Paywall { url, prompt };
     }
     MediaOutcome::Failed(format!(
-        "not found on any of {} candidate server(s)",
-        candidates.len()
+        "not found on any of {probed_count} candidate server(s)"
     ))
 }
 
@@ -551,11 +651,27 @@ async fn resolve_and_download(uri: &BlossomUri) -> Result<(), String> {
                 operation: blossom_payment::PaymentOperation::Download,
                 requests,
                 reason,
+                cursor: None,
             };
             if prompt_for_payment(prompt) {
-                if let Some(proof) = blossom_payment::wait_for_proof(&server, &sha_hex).await {
+                if let Some(proof) = blossom_payment::wait_for_proof(
+                    &server,
+                    &sha_hex,
+                    blossom_payment::PaymentOperation::Download,
+                    None,
+                )
+                .await
+                {
                     let data = match fetch_with_proof(url, sha_hex.as_str(), &proof).await {
-                        Ok(d) => d,
+                        Ok(d) => {
+                            blossom_payment::clear_answered_prompt(
+                                &server,
+                                &sha_hex,
+                                blossom_payment::PaymentOperation::Download,
+                                None,
+                            );
+                            d
+                        }
                         Err(e) => {
                             blossom_payment::reclaim_unspent_cashu_proof(&proof).await;
                             return Err(e);
@@ -611,11 +727,24 @@ async fn resolve_verified(
         .into_iter()
         .filter(blossom_uri::is_safe_remote_blossom_url)
         .collect();
-    let anchor = author_servers
-        .iter()
-        .chain(fallback.iter())
-        .next()
-        .cloned()
+    let xs_anchor = sanitized_uri.servers.iter().find_map(|s| {
+        let candidate = if s.contains("://") {
+            s.to_string()
+        } else {
+            format!("https://{s}/")
+        };
+        Url::parse(&candidate)
+            .ok()
+            .filter(blossom_uri::is_safe_remote_blossom_url)
+    });
+    let anchor = xs_anchor
+        .or_else(|| {
+            author_servers
+                .iter()
+                .chain(fallback.iter())
+                .next()
+                .cloned()
+        })
         .ok_or("no safe public candidate servers to resolve the blob from")?;
     let http = crate::platform::http::http_client_cloned()?;
     let client = nostr_blossom::client::BlossomClient::with_client(anchor, http);

@@ -33,6 +33,8 @@ const SERVER_COOLDOWN_SECS: u64 = 120;
 
 static NEXT_RPC_ID: AtomicU64 = AtomicU64::new(1);
 static FULCRUM_GEN: AtomicU64 = AtomicU64::new(0);
+static NEXT_WS_ID: AtomicU64 = AtomicU64::new(1);
+static ACTIVE_WS_ID: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
     static SERVER_COOLDOWNS: RefCell<HashMap<String, u64>> = RefCell::new(HashMap::new());
@@ -97,7 +99,7 @@ fn active_transport_cell() -> Arc<AsyncMutex<Option<WorkerFulcrumTransport>>> {
 
 #[allow(dead_code)]
 struct ActiveWebSocket {
-    ws_gen: u64,
+    ws_id: u64,
     socket: WebSocket,
     _onopen: Closure<dyn FnMut(web_sys::Event)>,
     _onmessage: Closure<dyn FnMut(MessageEvent)>,
@@ -105,11 +107,11 @@ struct ActiveWebSocket {
     _onclose: Closure<dyn FnMut(CloseEvent)>,
 }
 
-fn close_web_socket(expected_gen: Option<u64>) {
+fn close_web_socket(expected_ws_id: Option<u64>) {
     let prev = ACTIVE_WEB_WS.with(|cell| {
         let mut slot = cell.borrow_mut();
-        let should_take = match (expected_gen, slot.as_ref()) {
-            (Some(expected), Some(active)) => active.ws_gen == expected,
+        let should_take = match (expected_ws_id, slot.as_ref()) {
+            (Some(expected), Some(active)) => active.ws_id == expected,
             (None, Some(_)) => true,
             _ => false,
         };
@@ -143,6 +145,7 @@ enum FulcrumCmd {
 
 #[derive(Clone)]
 pub struct WorkerFulcrumTransport {
+    ws_id: u64,
     server_url: String,
     handshake: Arc<StdMutex<Option<FulcrumHandshake>>>,
     tx: mpsc::UnboundedSender<FulcrumCmd>,
@@ -224,7 +227,11 @@ impl BchFulcrumTransport for WorkerFulcrumTransport {
             Ok(Err(_)) => Err(BchError::Transport("Fulcrum RPC channel closed".into())),
             Err(_) => {
                 self.close();
-                evict_dead_transport(&self.server_url, true);
+                if ACTIVE_WS_ID.load(Ordering::SeqCst) == self.ws_id {
+                    evict_dead_transport(&self.server_url, true);
+                } else {
+                    mark_server_unhealthy(&self.server_url);
+                }
                 Err(BchError::Transport(format!(
                     "Fulcrum RPC '{method}' timed out after {}s",
                     RPC_TIMEOUT_MS / 1000
@@ -278,7 +285,11 @@ impl BchFulcrumTransport for WorkerFulcrumTransport {
             Ok(out) => Ok(out),
             Err(_) => {
                 self.close();
-                evict_dead_transport(&self.server_url, true);
+                if ACTIVE_WS_ID.load(Ordering::SeqCst) == self.ws_id {
+                    evict_dead_transport(&self.server_url, true);
+                } else {
+                    mark_server_unhealthy(&self.server_url);
+                }
                 Err(BchError::Transport("Fulcrum batch RPC timed out".into()))
             }
         }
@@ -326,6 +337,7 @@ pub fn try_get_active_transport() -> Option<WorkerFulcrumTransport> {
 
 pub async fn disconnect_fulcrum_ws() {
     FULCRUM_GEN.fetch_add(1, Ordering::SeqCst);
+    ACTIVE_WS_ID.store(0, Ordering::SeqCst);
     let cell = active_transport_cell();
     let mut guard = cell.lock().await;
     if let Some(tr) = guard.take() {
@@ -375,18 +387,19 @@ pub async fn get_or_connect_transport(
         server_url: None,
     });
 
-    let ws_gen = FULCRUM_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    let session_gen = FULCRUM_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     let servers = candidate_fulcrum_servers(custom_server);
     let mut last_err = BchError::Transport("no Fulcrum servers available".into());
 
     for url in servers {
-        if FULCRUM_GEN.load(Ordering::SeqCst) != ws_gen {
+        if FULCRUM_GEN.load(Ordering::SeqCst) != session_gen {
             return Err(BchError::Transport("Fulcrum connection superseded".into()));
         }
-        match connect_and_verify_server(&url, ws_gen).await {
+        match connect_and_verify_server(&url, session_gen).await {
             Ok(transport) => {
-                if FULCRUM_GEN.load(Ordering::SeqCst) != ws_gen {
+                if FULCRUM_GEN.load(Ordering::SeqCst) != session_gen {
                     transport.close();
+                    close_web_socket(Some(transport.ws_id));
                     return Err(BchError::Transport("Fulcrum connection superseded".into()));
                 }
                 mark_server_healthy(&url);
@@ -411,13 +424,14 @@ pub async fn get_or_connect_transport(
     Err(last_err)
 }
 
-async fn connect_and_verify_server(url: &str, ws_gen: u64) -> BchResult<WorkerFulcrumTransport> {
-    let transport = connect_ws(url, ws_gen).await?;
+async fn connect_and_verify_server(url: &str, session_gen: u64) -> BchResult<WorkerFulcrumTransport> {
+    let transport = connect_ws(url, session_gen).await?;
     let client = FulcrumClient::new(&transport);
     match client.ensure_handshake(BchNetwork::Mainnet).await {
         Ok(_hs) => Ok(transport),
         Err(e) => {
             transport.close();
+            close_web_socket(Some(transport.ws_id));
             Err(e)
         }
     }
@@ -548,7 +562,11 @@ fn build_ping_payload() -> (u64, String) {
     (id, payload)
 }
 
-async fn connect_ws(ws_url: &str, ws_gen: u64) -> BchResult<WorkerFulcrumTransport> {
+async fn connect_ws(ws_url: &str, session_gen: u64) -> BchResult<WorkerFulcrumTransport> {
+    // Allocate a unique per-connection monotonic ID BEFORE opening the new WebSocket
+    // so an exiting pump from a failed failover server can never close a subsequent healthy server.
+    let ws_id = NEXT_WS_ID.fetch_add(1, Ordering::SeqCst);
+    ACTIVE_WS_ID.store(ws_id, Ordering::SeqCst);
     close_web_socket(None);
     let ws = WebSocket::new(ws_url)
         .map_err(|_| BchError::Transport(format!("Failed to open WebSocket to {ws_url}")))?;
@@ -566,6 +584,9 @@ async fn connect_ws(ws_url: &str, ws_gen: u64) -> BchResult<WorkerFulcrumTranspo
 
     let msg_tx_in = msg_tx.clone();
     let onmessage = Closure::wrap(Box::new(move |ev: MessageEvent| {
+        if ACTIVE_WS_ID.load(Ordering::SeqCst) != ws_id {
+            return;
+        }
         if let Some(txt) = ev.data().as_string() {
             let _ = msg_tx_in.send(Some(txt));
         }
@@ -595,7 +616,7 @@ async fn connect_ws(ws_url: &str, ws_gen: u64) -> BchResult<WorkerFulcrumTranspo
 
     ACTIVE_WEB_WS.with(|cell| {
         *cell.borrow_mut() = Some(ActiveWebSocket {
-            ws_gen,
+            ws_id,
             socket: ws.clone(),
             _onopen: onopen,
             _onmessage: onmessage,
@@ -607,11 +628,11 @@ async fn connect_ws(ws_url: &str, ws_gen: u64) -> BchResult<WorkerFulcrumTranspo
     match with_timeout_ms(open_rx, WS_CONNECT_TIMEOUT_MS).await {
         Ok(Ok(Ok(()))) => {}
         Ok(Ok(Err(e))) => {
-            close_web_socket(Some(ws_gen));
+            close_web_socket(Some(ws_id));
             return Err(BchError::Transport(e));
         }
         _ => {
-            close_web_socket(Some(ws_gen));
+            close_web_socket(Some(ws_id));
             return Err(BchError::Transport("Worker WebSocket open timed out".into()));
         }
     }
@@ -620,6 +641,7 @@ async fn connect_ws(ws_url: &str, ws_gen: u64) -> BchResult<WorkerFulcrumTranspo
     let alive = Arc::new(AtomicBool::new(true));
     let handshake = Arc::new(StdMutex::new(None));
     let transport = WorkerFulcrumTransport {
+        ws_id,
         server_url: ws_url.to_string(),
         handshake: handshake.clone(),
         tx: cmd_tx,
@@ -637,7 +659,9 @@ async fn connect_ws(ws_url: &str, ws_gen: u64) -> BchResult<WorkerFulcrumTranspo
         let mut deliberate_close = false;
 
         'pump: loop {
-            if FULCRUM_GEN.load(Ordering::SeqCst) != ws_gen {
+            if FULCRUM_GEN.load(Ordering::SeqCst) != session_gen
+                || ACTIVE_WS_ID.load(Ordering::SeqCst) != ws_id
+            {
                 deliberate_close = true;
                 break 'pump;
             }
@@ -700,11 +724,14 @@ async fn connect_ws(ws_url: &str, ws_gen: u64) -> BchResult<WorkerFulcrumTranspo
             }
         }
         alive_pump.store(false, Ordering::SeqCst);
-        close_web_socket(Some(ws_gen));
+        close_web_socket(Some(ws_id));
         for (_, tx) in pending.drain() {
             let _ = tx.send(Err(BchError::Transport("Fulcrum worker WSS closed".into())));
         }
-        if !deliberate_close && FULCRUM_GEN.load(Ordering::SeqCst) == ws_gen {
+        if !deliberate_close
+            && FULCRUM_GEN.load(Ordering::SeqCst) == session_gen
+            && ACTIVE_WS_ID.load(Ordering::SeqCst) == ws_id
+        {
             evict_dead_transport(&server_url_pump, true);
         }
     });

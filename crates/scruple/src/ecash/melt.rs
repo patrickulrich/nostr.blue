@@ -406,7 +406,7 @@ where
         };
 
         let fed_rec = self.federation_rec(&fed_id)?.clone();
-        let resp: MeltResponse = self
+        let resp: MeltResponse = match self
             .post_json_failover(
                 &fed_rec.guardian_urls,
                 fed_rec.cors_proxy_url.as_deref(),
@@ -414,7 +414,29 @@ where
                 &melt_req,
                 false,
             )
-            .await?;
+            .await
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                let is_ambiguous_err = matches!(
+                    err,
+                    ScrupleError::Transport(_) | ScrupleError::CorsBlocked { .. }
+                ) || matches!(
+                    err,
+                    ScrupleError::Api { status, .. } if status >= 500 || status == 408 || status == 429
+                );
+                if is_ambiguous_err {
+                    return Err(ScrupleError::OutcomeAmbiguous {
+                        detail: format!(
+                            "Melt submission outcome unknown for quote {} ({err}); WAL lock preserved for automatic recovery",
+                            rec.quote_id
+                        ),
+                        recovery_ref: Some(rec.quote_id.clone()),
+                    });
+                }
+                return Err(err);
+            }
+        };
 
         // Persist `submitted = true` IMMEDIATELY after `POST /v1/melt/xsl` succeeds and
         // BEFORE any follow-up `GET /v1/melt/quote/xsl/{id}` so transient GET failures
@@ -508,6 +530,188 @@ where
             return Ok(true);
         }
         Ok(false)
+    }
+
+    /// Reconcile an unsubmitted `PendingMeltRecord` via quorum `GET /v1/melt/quote/xsl/{qid}`
+    /// followed by per-note quorum `/v1/checkstate` (ported from upstream `scruple-cash-wallet`):
+    ///
+    /// - If quorum `GET /v1/melt/quote/xsl/{qid}` shows OUR quote actually progressed past
+    ///   `Unpaid` / `Expired` (e.g. dropped HTTP response after commit), marks `submitted = true`
+    ///   and returns `Ok(false)` so the caller proceeds directly to `poll_melt` (preserving
+    ///   pending change/refund note finalization).
+    /// - If quorum `GET /v1/melt/quote/xsl/{qid}` confirms OUR quote is still `Unpaid`,
+    ///   `Expired`, or `404` AND quorum `/v1/checkstate` definitively resolves EVERY input
+    ///   (`Spent` / `Pruned` / `Unspent`) — with at least one spent elsewhere OR the quote
+    ///   expired/404 OR `allow_all_unspent_rollback` after a submit conflict — reconciles EACH
+    ///   input note individually (marking `Spent`/`Pruned` inputs `Spent` and restoring still-
+    ///   `Unspent` inputs to `Unspent`), removes the stale `PendingMeltRecord`, and returns
+    ///   `Ok(true)`.
+    /// - If any input is still `Pending` or lacks quorum agreement (or quote state is unknown),
+    ///   retains `PendingMeltRecord` intact so no note is ever orphaned in `PendingMelt`.
+    pub(crate) async fn try_reconcile_conflicted_unsubmitted_melt(
+        &mut self,
+        fed_id: &Hash32,
+        rec: &PendingMeltRecord,
+        allow_all_unspent_rollback: bool,
+    ) -> ScrupleResult<bool> {
+        enum QuoteStatus {
+            NeverSubmitted { expired_or_gone: bool },
+            AlreadySubmitted(MeltState),
+            Unknown,
+        }
+
+        let fed_rec = self.federation_rec(fed_id)?.clone();
+        let path = format!("/v1/melt/quote/xsl/{}", rec.quote_id);
+        let threshold = usize::from(fed_rec.info.custody.threshold).max(1);
+
+        let status = if fed_rec.info.custody.guardians_total > 1 && fed_rec.guardian_urls.len() > 1 {
+            let fanout = self
+                .get_json_fanout::<MeltQuote>(
+                    &fed_rec.guardian_urls,
+                    fed_rec.cors_proxy_url.as_deref(),
+                    &path,
+                    false,
+                )
+                .await;
+            let mut never_count = 0usize;
+            let mut expired_or_gone_count = 0usize;
+            let mut submitted_count = 0usize;
+            let mut submitted_state = MeltState::Pending;
+            let mut resolved = QuoteStatus::Unknown;
+            for (_u, res) in fanout {
+                match res {
+                    Ok(q) if q.quote_id == rec.quote_id => match q.state {
+                        MeltState::Unpaid => {
+                            never_count += 1;
+                        }
+                        MeltState::Expired => {
+                            never_count += 1;
+                            expired_or_gone_count += 1;
+                        }
+                        other => {
+                            submitted_count += 1;
+                            submitted_state = other;
+                        }
+                    },
+                    Err(ScrupleError::Api { status: 404, .. }) => {
+                        never_count += 1;
+                        expired_or_gone_count += 1;
+                    }
+                    _ => {}
+                }
+                if never_count >= threshold {
+                    resolved = QuoteStatus::NeverSubmitted {
+                        expired_or_gone: expired_or_gone_count >= threshold,
+                    };
+                    break;
+                }
+                if submitted_count >= threshold {
+                    resolved = QuoteStatus::AlreadySubmitted(submitted_state);
+                    break;
+                }
+            }
+            resolved
+        } else {
+            match self
+                .get_json_failover::<MeltQuote>(
+                    &fed_rec.guardian_urls,
+                    fed_rec.cors_proxy_url.as_deref(),
+                    &path,
+                    false,
+                )
+                .await
+            {
+                Ok(q) if q.quote_id == rec.quote_id => match q.state {
+                    MeltState::Unpaid => QuoteStatus::NeverSubmitted {
+                        expired_or_gone: false,
+                    },
+                    MeltState::Expired => QuoteStatus::NeverSubmitted {
+                        expired_or_gone: true,
+                    },
+                    other => QuoteStatus::AlreadySubmitted(other),
+                },
+                Err(ScrupleError::Api { status: 404, .. }) => QuoteStatus::NeverSubmitted {
+                    expired_or_gone: true,
+                },
+                _ => QuoteStatus::Unknown,
+            }
+        };
+
+        let quote_expired_or_gone = match status {
+            QuoteStatus::AlreadySubmitted(st) => {
+                if let Some(m) = self.state.pending_melts.get_mut(&rec.quote_id) {
+                    m.submitted = true;
+                    m.state = st;
+                }
+                self.save().await?;
+                return Ok(false);
+            }
+            QuoteStatus::Unknown => return Ok(false),
+            QuoteStatus::NeverSubmitted { expired_or_gone } => expired_or_gone,
+        };
+
+        let mut note_nf_pairs: Vec<(String, Hash32)> = Vec::with_capacity(rec.input_note_ids.len());
+        if rec.input_nullifiers.len() == rec.input_note_ids.len()
+            && !rec.input_nullifiers.is_empty()
+        {
+            for (id, &nf) in rec.input_note_ids.iter().zip(&rec.input_nullifiers) {
+                note_nf_pairs.push((id.clone(), nf));
+            }
+        } else {
+            for id in &rec.input_note_ids {
+                if let Some(note) = self.state.notes.iter().find(|n| n.id == *id) {
+                    note_nf_pairs.push((id.clone(), note.nullifier()?));
+                }
+            }
+        }
+        if note_nf_pairs.is_empty() {
+            return Ok(false);
+        }
+
+        let nfs: Vec<Hash32> = note_nf_pairs.iter().map(|(_, nf)| *nf).collect();
+        let states = match self
+            .checkstate_quorum_agreed(fed_id, rec.in_tree_id, &nfs, None)
+            .await
+        {
+            Ok(s) => s,
+            Err(_) => return Ok(false),
+        };
+        if states.len() != note_nf_pairs.len() {
+            return Ok(false);
+        }
+
+        let any_spent_elsewhere = states
+            .iter()
+            .any(|s| matches!(s, Some(NullifierState::Spent | NullifierState::Pruned)));
+        let all_resolved = states.iter().all(|s| {
+            matches!(
+                s,
+                Some(NullifierState::Spent | NullifierState::Pruned | NullifierState::Unspent)
+            )
+        });
+        if !all_resolved {
+            return Ok(false);
+        }
+        if !any_spent_elsewhere && !quote_expired_or_gone && !allow_all_unspent_rollback {
+            return Ok(false);
+        }
+
+        for ((note_id, _), st) in note_nf_pairs.iter().zip(states.iter()) {
+            if let Some(note) = self.state.notes.iter_mut().find(|n| n.id == *note_id) {
+                match st {
+                    Some(NullifierState::Spent | NullifierState::Pruned) => {
+                        note.state = EcashNoteState::Spent;
+                    }
+                    Some(NullifierState::Unspent) => {
+                        note.state = EcashNoteState::Unspent;
+                    }
+                    _ => unreachable!("all_resolved verified every input"),
+                }
+            }
+        }
+        self.state.pending_melts.remove(&rec.quote_id);
+        self.save().await?;
+        Ok(true)
     }
 
     /// Poll a submitted melt quote across guardian quorum and finalize change/refund notes on

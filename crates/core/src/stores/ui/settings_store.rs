@@ -2202,12 +2202,16 @@ pub async fn update_proxy_url(proxy_url: Option<String>) -> Result<(), String> {
     if let Err(e) = crate::stores::auth_store::reapply_proxy_to_remote_signer().await {
         log::warn!("Failed to reapply proxy to NIP-46 remote signer (detached fail-closed): {e}");
     }
-    crate::stores::nostr_client::apply_proxy_change().await?;
-    if let Err(e) = crate::stores::nwc_store::reapply_proxy().await {
-        log::warn!("Failed to reapply proxy to NWC wallet transport: {e}");
+    let relay_result = crate::stores::nostr_client::apply_proxy_change().await;
+    let nwc_result = crate::stores::nwc_store::reapply_proxy().await;
+    if let Err(ref e) = nwc_result {
+        log::warn!(
+            "Failed to reapply proxy to NWC wallet transport (disconnected fail-closed): {e}"
+        );
     }
     crate::lifecycle::run_proxy_change_hooks().await;
-    Ok(())
+    relay_result?;
+    nwc_result
 }
 
 #[cfg(test)]

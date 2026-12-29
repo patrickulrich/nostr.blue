@@ -3,7 +3,7 @@
 //! Music/Podcast V4V `lnaddress` splits, and `LightningInvoicePanel`.
 //!
 //! Strictly respects `SETTINGS.payments.effective_ordered_rails_for_asset(BtcSats)`
-//! across Spark, NWC (NIP-47), Cashu → Lightning, and WebLN, and NEVER falls
+//! across Spark, NWC (NIP-47), CLINK Debit, Cashu → Lightning, and WebLN, and NEVER falls
 //! through to a secondary rail after an `Ambiguous` payment outcome.
 
 use dioxus::prelude::ReadableExt;
@@ -46,7 +46,7 @@ fn rail_display_label(rail_id: &str) -> &'static str {
 }
 
 /// Reactive check (`reads` signals) returning `true` if at least one instant
-/// BOLT11 rail (`Spark`, `NWC`, `Cashu → Lightning`, or optionally `WebLN`) is
+/// BOLT11 rail (`Spark`, `NWC`, `CLINK Debit`, `Cashu → Lightning`, or optionally `WebLN`) is
 /// enabled and currently ready to pay.
 pub fn has_any_ready_instant_rail(allow_webln: bool) -> bool {
     let settings = settings_store::SETTINGS.read().clone();
@@ -65,6 +65,19 @@ pub fn has_any_ready_instant_rail(allow_webln: bool) -> bool {
             rail_ids::NWC => {
                 let _status_tick = nwc_store::NWC_STATUS.read();
                 if nwc_store::is_connected() {
+                    return true;
+                }
+            }
+            #[cfg(any(
+                feature = "cashu",
+                feature = "scruple",
+                feature = "bch",
+                feature = "spark"
+            ))]
+            rail_ids::CLINK_DEBIT => {
+                if *crate::stores::nostr_client::HAS_SIGNER.read()
+                    && crate::stores::clink_store::active_debit_entry_tracked().is_some()
+                {
                     return true;
                 }
             }
@@ -100,6 +113,16 @@ pub fn ordered_ready_instant_rails(amount_sats: u64, allow_webln: bool) -> Vec<S
                 let bal_sats = (*nwc_store::NWC_BALANCE.peek()).map(|msat| msat / 1000);
                 nwc_store::is_connected() && bal_sats.is_none_or(|b| b >= amount_sats)
             }
+            #[cfg(any(
+                feature = "cashu",
+                feature = "scruple",
+                feature = "bch",
+                feature = "spark"
+            ))]
+            rail_ids::CLINK_DEBIT => {
+                *crate::stores::nostr_client::HAS_SIGNER.peek()
+                    && crate::stores::clink_store::active_debit_entry().is_some()
+            }
             #[cfg(feature = "cashu")]
             rail_ids::CASHU_LIGHTNING => coordinator::cashu_lightning_ready(amount_sats),
             rail_ids::WEBLN => allow_webln && lightning::webln_available(),
@@ -113,7 +136,7 @@ pub fn ordered_ready_instant_rails(amount_sats: u64, allow_webln: bool) -> Vec<S
 }
 
 /// Pay a validated `BOLT11` invoice across the user's ranked instant Bitcoin
-/// Lightning rails (`Spark`, `NWC`, `Cashu → Lightning`, optionally `WebLN`).
+/// Lightning rails (`Spark`, `NWC`, `CLINK Debit`, `Cashu → Lightning`, optionally `WebLN`).
 ///
 /// - Re-validates the invoice cryptographically against `amount_sats` (mainnet,
 ///   exact amount, unexpired) before touching any rail.
@@ -196,6 +219,16 @@ pub fn top_ready_instant_rail_label(amount_sats: u64, allow_webln: bool) -> Opti
                 let _status_tick = nwc_store::NWC_STATUS.read();
                 let bal_sats = (*nwc_store::NWC_BALANCE.read()).map(|msat| msat / 1000);
                 nwc_store::is_connected() && bal_sats.is_none_or(|b| b >= amount_sats)
+            }
+            #[cfg(any(
+                feature = "cashu",
+                feature = "scruple",
+                feature = "bch",
+                feature = "spark"
+            ))]
+            rail_ids::CLINK_DEBIT => {
+                *crate::stores::nostr_client::HAS_SIGNER.read()
+                    && crate::stores::clink_store::active_debit_entry_tracked().is_some()
             }
             #[cfg(feature = "cashu")]
             rail_ids::CASHU_LIGHTNING => coordinator::cashu_lightning_ready(amount_sats),

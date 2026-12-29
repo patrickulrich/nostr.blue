@@ -31,15 +31,33 @@ pub struct InvoiceExpectation<'a> {
 
 impl<'a> InvoiceExpectation<'a> {
     /// Expectation for a plain (non-zap) payment of `amount_sats` whole
-    /// satoshis — the amount the user was shown. Sats are converted with a
-    /// checked multiply so an overflow is an error, never a wrapped amount.
+    /// satoshis — the amount the user was shown (rounding fractional-sat
+    /// invoices up via `div_ceil(1000)`). Sats are converted with a checked
+    /// multiply so an overflow is an error, never a wrapped amount, and zero
+    /// amounts are rejected.
     pub fn for_sats(amount_sats: u64) -> Result<Self, String> {
+        if amount_sats == 0 {
+            return Err("Expected amount must be greater than 0 sats".to_string());
+        }
         Ok(Self {
             expected_msats: Some(
                 amount_sats
                     .checked_mul(1000)
                     .ok_or_else(|| format!("Amount {amount_sats} sats is too large"))?,
             ),
+            zap_request_json: None,
+            allowed_currencies: None,
+        })
+    }
+
+    /// Expectation for an exact millisatoshi payment (including fractional-sat
+    /// invoices such as NIP-90 DVM quotes). Rejects zero-msat expectations.
+    pub fn for_msats(amount_msats: u64) -> Result<Self, String> {
+        if amount_msats == 0 {
+            return Err("Expected amount must be greater than 0 msats".to_string());
+        }
+        Ok(Self {
+            expected_msats: Some(amount_msats),
             zap_request_json: None,
             allowed_currencies: None,
         })
@@ -119,7 +137,21 @@ pub fn validate_invoice(
     // 4. Amount.
     if let Some(expected_msats) = expected.expected_msats {
         match invoice.amount_milli_satoshis() {
+            Some(0) => {
+                return Err(format!(
+                    "Invoice amount (0 msats) does not match the approved amount ({expected_msats} msats)"
+                ));
+            }
             Some(actual_msats) if actual_msats == expected_msats => {}
+            // For non-zap whole-sat expectations (`for_sats(n)`), accept
+            // fractional-sat invoices that round up (`div_ceil(1000)`) to the
+            // approved whole satoshi count (strictly `((n - 1) * 1000)..=n*1000`
+            // without ever permitting an overcharge above `expected_msats`).
+            Some(actual_msats)
+                if expected.zap_request_json.is_none()
+                    && expected_msats > 0
+                    && expected_msats.is_multiple_of(1000)
+                    && actual_msats.div_ceil(1000) == expected_msats / 1000 => {}
             Some(actual_msats) => {
                 return Err(format!(
                     "Invoice amount ({actual_msats} msats) does not match the approved amount ({expected_msats} msats)"
@@ -334,10 +366,51 @@ mod tests {
                     "Invoice amount ({actual} msats) does not match the approved amount ({approved} msats)"
                 )
             );
-            // The amount rule applies to plain payments identically.
-            let expectation = InvoiceExpectation::for_sats(21).unwrap();
-            assert!(validate_invoice(&pr, expectation).is_err());
         }
+        // Plain whole-sat expectations still reject zero, under-sat, and ANY
+        // overcharge (even 1 msat above the approved sat ceiling).
+        for actual in [0, 1_000, 20_000, 21_001, 1_000_000] {
+            let pr = build(Spec {
+                msats: Some(actual),
+                ..Spec::default().ageing(0, 3_600)
+            });
+            let expectation = InvoiceExpectation::for_sats(21).unwrap();
+            assert!(
+                validate_invoice(&pr, expectation).is_err(),
+                "expected for_sats(21) to reject {actual} msats"
+            );
+        }
+    }
+
+    #[test]
+    fn fractional_sat_msat_invoices_validated_accurately() {
+        // Sub-sat DVM invoice (500 msats = 0.5 sats): passes for_sats(1) and
+        // exact for_msats(500), but fails for_sats(2) and mismatched msats.
+        let sub_sat = build(Spec {
+            msats: Some(500),
+            description: Desc::Direct("DVM sub-sat job"),
+            ..Spec::default().ageing(0, 3_600)
+        });
+        assert!(validate_invoice(&sub_sat, InvoiceExpectation::for_sats(1).unwrap()).is_ok());
+        assert!(validate_invoice(&sub_sat, InvoiceExpectation::for_sats(2).unwrap()).is_err());
+        assert!(validate_invoice(&sub_sat, InvoiceExpectation::for_msats(500).unwrap()).is_ok());
+        assert!(validate_invoice(&sub_sat, InvoiceExpectation::for_msats(501).unwrap()).is_err());
+
+        // Fractional-sat DVM invoice (10_500 msats = 10.5 sats): rounds up to 11 sats.
+        let frac_sat = build(Spec {
+            msats: Some(10_500),
+            description: Desc::Direct("DVM fractional-sat job"),
+            ..Spec::default().ageing(0, 3_600)
+        });
+        assert!(validate_invoice(&frac_sat, InvoiceExpectation::for_sats(11).unwrap()).is_ok());
+        // Never allow 10.5 sats to pass a 10-sat ceiling (would overcharge).
+        assert!(validate_invoice(&frac_sat, InvoiceExpectation::for_sats(10).unwrap()).is_err());
+        assert!(validate_invoice(&frac_sat, InvoiceExpectation::for_msats(10_500).unwrap()).is_ok());
+        assert!(validate_invoice(&frac_sat, InvoiceExpectation::for_msats(10_000).unwrap()).is_err());
+
+        // Zero expectations are rejected upfront.
+        assert!(InvoiceExpectation::for_sats(0).is_err());
+        assert!(InvoiceExpectation::for_msats(0).is_err());
     }
 
     #[test]

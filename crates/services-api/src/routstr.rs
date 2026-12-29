@@ -434,23 +434,43 @@ pub async fn get_lightning_invoice_status_with_base(
     Ok(parse_invoice_status(&value))
 }
 
-/// Recover a lost Routstr API key using a previously paid Lightning invoice's
-/// `payment_hash` (or `invoice_id`) via `POST /lightning/recover`.
+/// Build the JSON request body for `POST /lightning/recover`.
+///
+/// Routstr expects `{"bolt11": "<paid BOLT11 invoice>"}`; sending any other
+/// field name causes HTTP 422.
+fn build_recover_lightning_key_body(bolt11: &str) -> Result<Value, String> {
+    let trimmed = bolt11.trim();
+    let stripped = if trimmed.len() >= 10 && trimmed[..10].eq_ignore_ascii_case("lightning:") {
+        trimmed[10..].trim()
+    } else {
+        trimmed
+    };
+    if stripped.is_empty() {
+        return Err("Enter the paid BOLT11 Lightning invoice (lnbc...)".to_string());
+    }
+    let lower_prefix = stripped
+        .get(..2)
+        .map(|p| p.to_ascii_lowercase())
+        .unwrap_or_default();
+    if lower_prefix != "ln" {
+        return Err(
+            "Enter a valid BOLT11 Lightning invoice (starts with lnbc...), not a payment hash or invoice ID"
+                .to_string(),
+        );
+    }
+    Ok(json!({ "bolt11": stripped }))
+}
+
+/// Recover a lost Routstr API key using a previously paid BOLT11 Lightning
+/// invoice via `POST /lightning/recover`.
 pub async fn recover_lightning_key(
     base_url: Option<&str>,
-    payment_hash_or_invoice_id: &str,
+    bolt11: &str,
 ) -> Result<RoutstrInvoiceStatus, String> {
-    let trimmed = payment_hash_or_invoice_id.trim();
-    if trimmed.is_empty() {
-        return Err("Enter a Lightning payment hash or invoice ID".to_string());
-    }
+    let body = build_recover_lightning_key_body(bolt11)?;
     let root = normalize_routstr_root(base_url);
     validate_routstr_base_url(&root)?;
     let url = format!("{root}/lightning/recover");
-    let body = json!({
-        "payment_hash": trimmed,
-        "invoice_id": trimmed,
-    });
     let value = send_request(Method::POST, &url, None, Some(body)).await?;
     Ok(parse_invoice_status(&value))
 }
@@ -705,5 +725,29 @@ mod tests {
             raw_json: pretty_json(&value),
         };
         assert_eq!(topup.msats, Some(1000000));
+    }
+
+    #[test]
+    fn recover_lightning_key_body_sends_only_bolt11_field() {
+        let invoice = "lnbc10u1p3exampleinvoice";
+        let body = build_recover_lightning_key_body(&format!("  lightning:{invoice}  "))
+            .expect("valid BOLT11 with lightning: URI prefix");
+        let obj = body.as_object().expect("JSON object body");
+        assert_eq!(obj.len(), 1);
+        assert_eq!(obj.get("bolt11").and_then(Value::as_str), Some(invoice));
+        assert!(!obj.contains_key("payment_hash"));
+        assert!(!obj.contains_key("invoice_id"));
+
+        // Uppercase BOLT11 (e.g. from QR codes) is accepted
+        let upper = build_recover_lightning_key_body("LNBC10U1P3EXAMPLE").expect("uppercase BOLT11");
+        assert_eq!(
+            upper.get("bolt11").and_then(Value::as_str),
+            Some("LNBC10U1P3EXAMPLE")
+        );
+
+        // Empty strings and raw hex payment hashes are rejected
+        assert!(build_recover_lightning_key_body("").is_err());
+        assert!(build_recover_lightning_key_body("   ").is_err());
+        assert!(build_recover_lightning_key_body(&"ab".repeat(32)).is_err());
     }
 }

@@ -6,14 +6,16 @@
 //! Uses `nostrblue_protocol`'s pure-Rust NUT-18/NUT-26 payment-request codec
 //! and dispatches proof swaps/sends to the Cashu engine sidecar.
 use dioxus::prelude::*;
-use nostr::prelude::{EventId, PublicKey};
+use nostr::prelude::PublicKey;
 use nostrblue_protocol::cashu_types::{
-    CashuCurrencyUnit, CashuProofDto, CashuWorkerRequest, CashuWorkerResponse,
+    decode_cashu_token_offline, CashuCurrencyUnit, CashuProofDto, CashuWorkerRequest,
+    CashuWorkerResponse,
 };
 pub use nostrblue_protocol::nips::cashu_req::{
-    CashuPaymentRequest as PaymentRequest, CashuTransport as Transport,
-    CashuTransportType as TransportType,
+    CashuPaymentRequest as PaymentRequest, CashuSupportedMethod as SupportedMethod,
+    CashuTransport as Transport, CashuTransportType as TransportType,
 };
+use std::collections::HashMap;
 use std::str::FromStr;
 
 use crate::platform::http::http_client;
@@ -39,7 +41,7 @@ use super::utils::{mint_matches, normalize_mint_url};
 use crate::utils::format::safe_slice;
 use crate::utils::shorten_url;
 
-/// NUT-18 payment request payload delivered over Nostr NIP-17 or HTTP POST.
+/// Legacy NUT-18 payment request payload delivered over Nostr NIP-17 or HTTP POST.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct PaymentRequestPayload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -49,6 +51,62 @@ struct PaymentRequestPayload {
     mint: String,
     unit: String,
     proofs: Vec<serde_json::Value>,
+}
+
+/// Incoming NUT-18 payment request payload supporting both:
+/// - Modern format: `{"id": "...", "token": "cashuB.../cashuA..."}`
+/// - Legacy format: `{"id": "...", "memo": "...", "mint": "...", "unit": "...", "proofs": [...]}`
+#[derive(Debug, Clone)]
+enum IncomingPaymentPayload {
+    Token {
+        id: Option<String>,
+        token: String,
+    },
+    Legacy(PaymentRequestPayload),
+}
+
+/// Parse an incoming NUT-18 payment payload JSON string, supporting both the
+/// modern `{"id", "token"}` format and the legacy `{"id", "memo", "mint", "unit", "proofs"}` format.
+///
+/// Per NUT-18, a payload MUST NOT combine `token` with legacy payload fields
+/// (`mint`, `unit`, `proofs`, `memo`); such mixed payloads are rejected.
+fn parse_incoming_payment_payload(raw: &str) -> Result<IncomingPaymentPayload, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| format!("Invalid payment payload JSON: {e}"))?;
+    let obj = value
+        .as_object()
+        .ok_or_else(|| "Payment payload must be a JSON object".to_string())?;
+    let has_token = obj.get("token").is_some_and(|v| !v.is_null());
+    if has_token {
+        for legacy_key in ["mint", "unit", "proofs", "memo"] {
+            if obj.get(legacy_key).is_some_and(|v| !v.is_null()) {
+                return Err(format!(
+                    "Payment payload must not combine 'token' with legacy field '{legacy_key}'"
+                ));
+            }
+        }
+        let token = obj
+            .get("token")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "Payment payload 'token' must be a non-empty string".to_string())?;
+        if token.len() >= 6 && token[..6].eq_ignore_ascii_case("cashu:") {
+            return Err("Payment payload 'token' must not include a 'cashu:' URI prefix".to_string());
+        }
+        let id = match obj.get("id") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(s)) => Some(s.clone()),
+            Some(_) => return Err("Payment payload 'id' must be a string or null".to_string()),
+        };
+        return Ok(IncomingPaymentPayload::Token {
+            id,
+            token: token.to_string(),
+        });
+    }
+    let legacy: PaymentRequestPayload = serde_json::from_value(value)
+        .map_err(|e| format!("Invalid legacy payment payload: {e}"))?;
+    Ok(IncomingPaymentPayload::Legacy(legacy))
 }
 
 /// Create a payment request (NUT-18)
@@ -224,6 +282,307 @@ fn validate_incoming_payment_payload(
     }
     Ok(gross_amount)
 }
+
+/// Validate either a modern `{"id", "token"}` or legacy NUT-18 incoming payload.
+fn validate_incoming_payment(
+    incoming: &IncomingPaymentPayload,
+    expected_request_id: &str,
+    expected_unit: &CashuCurrencyUnit,
+    expected_amount: Option<u64>,
+    accepted_mints: &[String],
+) -> Result<u64, String> {
+    match incoming {
+        IncomingPaymentPayload::Legacy(payload) => validate_incoming_payment_payload(
+            payload,
+            expected_request_id,
+            expected_unit,
+            expected_amount,
+            accepted_mints,
+        ),
+        IncomingPaymentPayload::Token { id, token } => {
+            if id.as_deref() != Some(expected_request_id) {
+                return Err(format!(
+                    "Payment payload ID mismatch: expected {:?}, got {:?}",
+                    Some(expected_request_id),
+                    id
+                ));
+            }
+            let decoded = decode_cashu_token_offline(token)
+                .map_err(|e| format!("Invalid token in payment payload: {e}"))?;
+            if &decoded.unit != expected_unit {
+                return Err(format!(
+                    "Payment payload unit mismatch: expected {}, got {}",
+                    expected_unit, decoded.unit
+                ));
+            }
+            if decoded.secrets.is_empty() {
+                return Err("Payment payload token contains no proofs".to_string());
+            }
+            let mint_norm = normalize_mint_url(&decoded.mint_url);
+            if !accepted_mints.is_empty()
+                && !accepted_mints.iter().any(|m| mint_matches(m, &mint_norm))
+            {
+                return Err(format!(
+                    "Payment payload mint {} is not in the accepted mints list",
+                    mint_norm
+                ));
+            }
+            if let Some(min_sats) = expected_amount
+                && decoded.total_amount < min_sats
+            {
+                return Err(format!(
+                    "Payment payload amount {} sats is below requested {} sats",
+                    decoded.total_amount, min_sats
+                ));
+            }
+            Ok(decoded.total_amount)
+        }
+    }
+}
+
+/// Parse a NUT-18 Nostr transport target (`nprofile1...`, `npub1...`, or 64-char hex pubkey)
+/// plus any explicit relay URLs carried in `nprofile` or transport tags (`["r", ...]` / `["relay", ...]`).
+fn parse_nostr_transport_target(transport: &Transport) -> Result<(PublicKey, Vec<String>), String> {
+    use nostr::nips::nip19::{FromBech32, Nip19Profile};
+    let target = transport.target.trim();
+    if target.is_empty() {
+        return Err("Nostr payment transport target is empty".to_string());
+    }
+    let (pubkey, mut relays) = if let Ok(nprofile) = Nip19Profile::from_bech32(target) {
+        let relays: Vec<String> = nprofile.relays.into_iter().map(|r| r.to_string()).collect();
+        (nprofile.public_key, relays)
+    } else if let Ok(pk) = PublicKey::parse(target) {
+        (pk, Vec::new())
+    } else {
+        return Err(format!(
+            "Invalid Nostr payment transport target (expected nprofile1, npub1, or hex pubkey): {}",
+            safe_slice(target, 32)
+        ));
+    };
+    for tag in &transport.tags {
+        if tag.len() >= 2
+            && (tag[0] == "r" || tag[0] == "relay")
+            && let Ok(parsed_url) = nostr::types::url::RelayUrl::parse(tag[1].trim())
+        {
+            let url_str = parsed_url.to_string();
+            if !relays.contains(&url_str) {
+                relays.push(url_str);
+            }
+        }
+    }
+    Ok((pubkey, relays))
+}
+
+/// Resolve relays for a Nostr payment transport target: prefers explicit relays
+/// from `nprofile`/tags, then discovers recipient `kind:10050` DM inbox relays
+/// or `kind:10002` read relays via indexers, falling back to the user's relays.
+async fn resolve_nostr_transport_relays(
+    pubkey: PublicKey,
+    explicit_relays: Vec<String>,
+) -> Result<Vec<String>, String> {
+    if !explicit_relays.is_empty() {
+        return Ok(explicit_relays);
+    }
+    if let Some(client) = crate::stores::nostr_client::get_client() {
+        let filter = nostr::prelude::Filter::new()
+            .author(pubkey)
+            .kinds([
+                nostr::prelude::Kind::from(10050),
+                nostr::prelude::Kind::from(10002),
+            ]);
+        if let Ok(events) = crate::stores::relay::nip65::fetch_events_from_indexers(
+            &client,
+            filter,
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        {
+            if let Some(dm_event) = events
+                .iter()
+                .filter(|e| e.kind == nostr::prelude::Kind::from(10050))
+                .max_by_key(|e| e.created_at)
+            {
+                let dm_relays = crate::stores::relay::nip65::parse_dm_relay_list(dm_event);
+                if !dm_relays.is_empty() {
+                    return Ok(dm_relays);
+                }
+            }
+            if let Some(nip65_event) = events
+                .iter()
+                .filter(|e| e.kind == nostr::prelude::Kind::from(10002))
+                .max_by_key(|e| e.created_at)
+            {
+                let read_relays: Vec<String> =
+                    crate::stores::relay::nip65::parse_relay_list_event(nip65_event)
+                        .into_iter()
+                        .filter(|r| r.read)
+                        .map(|r| r.url)
+                        .collect();
+                if !read_relays.is_empty() {
+                    return Ok(read_relays);
+                }
+            }
+        }
+    }
+    let fallback = crate::services::profile_search::get_user_relays().await;
+    if !fallback.is_empty() {
+        return Ok(fallback);
+    }
+    Err("No relay URLs found for Nostr payment transport".to_string())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SelectedPaymentMint {
+    mint_url: String,
+    method_fee: u64,
+    total_amount: u64,
+}
+
+/// Select the best wallet mint for a NUT-18 payment request, honoring:
+/// - `m` + `mp` (`mint_preferred`: strict when omitted/`false`, advisory when `true`)
+/// - `sm` / `mf` (`supported_methods` and lowest matching per-method fee for
+///   non-preferred mints or requests with no mint list).
+fn select_payment_mint(
+    our_mints: &[(String, u64)],
+    request_mints: &[String],
+    mint_preferred: Option<bool>,
+    supported_methods: &[SupportedMethod],
+    mint_sat_melt_methods: &HashMap<String, Vec<String>>,
+    base_amount: u64,
+) -> Result<SelectedPaymentMint, String> {
+    let is_strict_mints = !request_mints.is_empty() && mint_preferred != Some(true);
+    let mut funded: Vec<(bool, u64, u64, String)> = Vec::new();
+    let mut underfunded_best: Option<(bool, u64, u64, String)> = None;
+
+    for (raw_mint, balance) in our_mints {
+        let mint_norm = normalize_mint_url(raw_mint);
+        let is_listed = !request_mints.is_empty()
+            && request_mints.iter().any(|am| mint_matches(&mint_norm, am));
+        if is_strict_mints && !is_listed {
+            continue;
+        }
+        let method_fee = if supported_methods.is_empty() {
+            0u64
+        } else {
+            let Some(mint_methods) = mint_sat_melt_methods.get(&mint_norm) else {
+                continue;
+            };
+            let matching_fees: Vec<u64> = supported_methods
+                .iter()
+                .filter(|sm| {
+                    let wanted = sm.method.trim().to_ascii_lowercase();
+                    mint_methods.iter().any(|m| m == &wanted)
+                })
+                .map(|sm| sm.fee.unwrap_or(0))
+                .collect();
+            if matching_fees.is_empty() {
+                continue;
+            }
+            // Per NUT-18: per-method fee applies ONLY to mints outside `m` (or any mint when `m` is empty).
+            if is_listed {
+                0u64
+            } else {
+                matching_fees.into_iter().min().unwrap_or(0)
+            }
+        };
+
+        let required = base_amount
+            .checked_add(method_fee)
+            .ok_or_else(|| "Payment request amount + method fee overflow".to_string())?;
+        if *balance >= required {
+            funded.push((is_listed, method_fee, *balance, mint_norm));
+        } else if underfunded_best
+            .as_ref()
+            .is_none_or(|(_, _, best_bal, _)| *balance > *best_bal)
+        {
+            underfunded_best = Some((is_listed, method_fee, *balance, mint_norm));
+        }
+    }
+
+    if let Some((_, method_fee, _, mint_url)) = funded.into_iter().min_by(|a, b| {
+        // Prefer listed mints first (is_listed == true), then lowest method_fee, then highest balance.
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| b.2.cmp(&a.2))
+    }) {
+        let total_amount = base_amount
+            .checked_add(method_fee)
+            .ok_or_else(|| "Payment request amount + method fee overflow".to_string())?;
+        return Ok(SelectedPaymentMint {
+            mint_url,
+            method_fee,
+            total_amount,
+        });
+    }
+
+    if let Some((_, method_fee, balance, mint_url)) = underfunded_best {
+        let required = base_amount.saturating_add(method_fee);
+        if method_fee > 0 {
+            return Err(format!(
+                "Insufficient spendable balance at {}. Have: {} sats, need: {} sats ({} + {} method fee)",
+                shorten_url(&mint_url, 30),
+                balance,
+                required,
+                base_amount,
+                method_fee,
+            ));
+        }
+        return Err(format!(
+            "Insufficient spendable balance at {}. Have: {} sats, need: {} sats",
+            shorten_url(&mint_url, 30),
+            balance,
+            required,
+        ));
+    }
+
+    if !supported_methods.is_empty() {
+        let names: Vec<&str> = supported_methods.iter().map(|m| m.method.as_str()).collect();
+        return Err(format!(
+            "No compatible mint found supporting required melt methods ({})",
+            names.join(", ")
+        ));
+    }
+    Err("No compatible mint found. You don't have tokens from any of the accepted mints.".to_string())
+}
+
+/// Fetch NUT-05 supported melt method names (for unit `"sat"`) for each candidate mint.
+async fn fetch_mint_sat_melt_methods(mints: &[String]) -> HashMap<String, Vec<String>> {
+    let mut map = HashMap::new();
+    for mint in mints {
+        let norm = normalize_mint_url(mint);
+        if map.contains_key(&norm) {
+            continue;
+        }
+        if let Ok(CashuWorkerResponse::MintInfo { info: Some(info) }) =
+            engine_client::call_cashu_engine_str(CashuWorkerRequest::FetchMintInfo {
+                mint_url: norm.clone(),
+                read_only: false,
+                proxy_url: None,
+            })
+            .await
+        {
+            let mut methods: Vec<String> = info
+                .melt_methods
+                .into_iter()
+                .filter(|(_, unit)| unit == "sat")
+                .map(|(method, _)| method)
+                .collect();
+            if methods.is_empty() && info.supported_nuts.contains(&5) {
+                methods.push("bolt11".to_string());
+                if info.supports_bolt12_melt {
+                    methods.push("bolt12".to_string());
+                }
+                if info.supports_onchain_melt {
+                    methods.push("onchain".to_string());
+                }
+            }
+            methods.sort();
+            methods.dedup();
+            map.insert(norm, methods);
+        }
+    }
+    map
+}
 /// Build the kind-14 rumor that carries the payment payload inside a gift wrap.
 ///
 /// NIP-59 requires the rumor to be authored by the *sender*: the receiver
@@ -245,8 +604,6 @@ pub async fn pay_payment_request(
     request_string: String,
     custom_amount: Option<u64>,
 ) -> Result<u64, String> {
-    use nostr::nips::nip19::Nip19Profile;
-    use nostr::nips::nip19::FromBech32;
     log::info!("Paying payment request");
     let request = parse_payment_request(&request_string)?;
     if let Some(ref unit) = request.unit
@@ -275,7 +632,10 @@ pub async fn pay_payment_request(
     // Validate transport selection and target BEFORE acquiring the mint lock or
     // reserving/confirming proofs so invalid requests never strand `PendingSpent` proofs.
     enum ValidatedTransport {
-        Nostr(Nip19Profile),
+        Nostr {
+            pubkey: PublicKey,
+            relays: Vec<String>,
+        },
         HttpPost(String),
     }
     let transport = request
@@ -293,14 +653,9 @@ pub async fn pay_payment_request(
         })?;
     let validated_transport = match transport._type {
         TransportType::Nostr => {
-            let nprofile = Nip19Profile::from_bech32(&transport.target)
-                .map_err(|e| format!("Invalid nprofile: {}", e))?;
-            if nprofile.relays.is_empty() {
-                return Err(
-                    "Nostr payment transport nprofile has no relay URLs".to_string(),
-                );
-            }
-            ValidatedTransport::Nostr(nprofile)
+            let (pubkey, explicit_relays) = parse_nostr_transport_target(transport)?;
+            let relays = resolve_nostr_transport_relays(pubkey, explicit_relays).await?;
+            ValidatedTransport::Nostr { pubkey, relays }
         }
         TransportType::HttpPost => {
             if let Some(reason) = payment_transport_url_error(&transport.target) {
@@ -310,40 +665,32 @@ pub async fn pay_payment_request(
         }
     };
     let our_mints = get_mints();
-    let candidates: Vec<String> = if !request.mints.is_empty() {
-        let accepted_strings: Vec<String> = request.mints.iter().map(|m| m.to_string()).collect();
-        our_mints
-            .into_iter()
-            .filter(|m| accepted_strings.iter().any(|am| mint_matches(m, am)))
-            .collect()
-    } else {
-        our_mints
-    };
-    // Pick a compatible mint with spendable balance >= amount (preferring the
-    // highest balance); if none covers the amount, pick the highest-balance
-    // compatible mint so the error message reports the user's best available balance.
-    let compatible_mint = candidates
+    let our_mints_with_balances: Vec<(String, u64)> = our_mints
         .iter()
-        .map(|m| (m, get_mint_spendable_balance(m)))
-        .filter(|(_, bal)| *bal >= amount)
-        .max_by_key(|(_, bal)| *bal)
-        .or_else(|| {
-            candidates
-                .iter()
-                .map(|m| (m, get_mint_spendable_balance(m)))
-                .max_by_key(|(_, bal)| *bal)
-        })
-        .map(|(m, _)| normalize_mint_url(m));
-    let mint_url = compatible_mint
-        .ok_or("No compatible mint found. You don't have tokens from any of the accepted mints.")?;
-    let balance = get_mint_spendable_balance(&mint_url);
-    if balance < amount {
-        return Err(format!(
-            "Insufficient spendable balance at {}. Have: {} sats, need: {} sats",
-            shorten_url(&mint_url, 30),
-            balance,
-            amount,
-        ));
+        .map(|m| (m.clone(), get_mint_spendable_balance(m)))
+        .collect();
+    let mint_sat_melt_methods = if request.supported_methods.is_empty() {
+        HashMap::new()
+    } else {
+        fetch_mint_sat_melt_methods(&our_mints).await
+    };
+    let selected = select_payment_mint(
+        &our_mints_with_balances,
+        &request.mints,
+        request.mint_preferred,
+        &request.supported_methods,
+        &mint_sat_melt_methods,
+        amount,
+    )?;
+    let mint_url = selected.mint_url;
+    let send_amount = selected.total_amount;
+    if selected.method_fee > 0 {
+        log::info!(
+            "Applying NUT-18 per-method fee of {} sats on unlisted mint {} (total {} sats)",
+            selected.method_fee,
+            mint_url,
+            send_amount
+        );
     }
     let _lock = try_acquire_mint_lock(&mint_url)
         .ok_or_else(|| format!("Another operation is in progress for mint: {}", mint_url))?;
@@ -373,7 +720,7 @@ pub async fn pay_payment_request(
     let send_res = match engine_client::call_cashu_engine_str(CashuWorkerRequest::SendTokens {
         mint_url: mint_url.clone(),
         unit: "sat".to_string(),
-        amount,
+        amount: send_amount,
         proofs: all_proofs,
         conditions: None,
         signing_keys_hex: vec![],
@@ -429,17 +776,12 @@ pub async fn pay_payment_request(
         super::proofs::register_proofs_pending_at_mint(&token_proof_secrets);
         registered_pending_secrets = token_proof_secrets.clone();
         match &validated_transport {
-            ValidatedTransport::Nostr(nprofile) => {
+            ValidatedTransport::Nostr { pubkey, relays } => {
                 log::info!("Sending payment via Nostr transport");
                 let ephemeral_keys = nostr::key::Keys::generate();
-                let relay_urls: Vec<String> = nprofile
-                    .relays
-                    .iter()
-                    .map(|r| r.to_string())
-                    .collect();
                 let client = crate::stores::nostr_client::ephemeral::ephemeral_client(
                     Some(ephemeral_keys.clone()),
-                    &relay_urls,
+                    relays,
                     nostr_sdk::relay::RelayCapabilities::WRITE,
                 )
                 .await
@@ -450,7 +792,7 @@ pub async fn pay_payment_request(
                     let rumor = build_payment_rumor(payload_json, ephemeral_keys.public_key());
                     let gift_wrap = {
                         use nostr::event::FinalizeEventAsync;
-                        nostr::nips::nip59::GiftWrapBuilder::new(nprofile.public_key, rumor)
+                        nostr::nips::nip59::GiftWrapBuilder::new(*pubkey, rumor)
                             .finalize_async(&ephemeral_keys)
                             .await
                             .map_err(|e| format!("Failed to send gift wrap: {}", e))?
@@ -598,19 +940,14 @@ pub async fn pay_payment_request(
         &non_spent.protected_secrets,
         publish_succeeded,
     );
-    if !safe_deletions.is_empty() {
-        let deleted: Vec<EventId> = safe_deletions
-            .iter()
-            .filter_map(|id| EventId::parse(id).ok())
-            .collect();
-        if !deleted.is_empty()
-            && let Err(e) = super::events::publish_deletion_request(&deleted, "").await
-        {
-            log::warn!(
-                "Failed to publish deletion request for replaced payment-request tokens: {}",
-                e
-            );
-        }
+    if !safe_deletions.is_empty()
+        && let Err(e) =
+            super::events::publish_token_deletion(&safe_deletions, "Payment request spend").await
+    {
+        log::warn!(
+            "Failed to publish deletion request for replaced payment-request tokens: {}",
+            e
+        );
     }
     {
         let mut replacement_tokens = build_preserved_non_unspent_tokens(
@@ -658,7 +995,7 @@ pub async fn pay_payment_request(
         .collect();
     if let Err(e) = super::lightning::create_history_event_with_type(
         "out",
-        amount,
+        send_amount,
         created_ids,
         destroyed_ids,
         Some("payment_request_pay"),
@@ -668,8 +1005,8 @@ pub async fn pay_payment_request(
     {
         log::warn!("Failed to create payment request pay history event: {}", e);
     }
-    log::info!("Payment request paid: {} sats", amount);
-    Ok(amount)
+    log::info!("Payment request paid: {} sats", send_amount);
+    Ok(send_amount)
 }
 /// Wait for a Nostr payment for a created request
 ///
@@ -737,10 +1074,10 @@ pub async fn wait_for_nostr_payment(request_id: String, timeout_secs: u64) -> Re
                     match crate::stores::signer::unwrap_gift_wrap_typed(&keys, &event, true).await {
                         Ok(unwrapped) => {
                             let rumor = unwrapped.rumor;
-                            match serde_json::from_str::<PaymentRequestPayload>(&rumor.content) {
-                                Ok(payload) => {
-                                    if let Err(reason) = validate_incoming_payment_payload(
-                                        &payload,
+                            match parse_incoming_payment_payload(&rumor.content) {
+                                Ok(incoming) => {
+                                    if let Err(reason) = validate_incoming_payment(
+                                        &incoming,
                                         &expected_request_id,
                                         &expected_unit,
                                         expected_amount,
@@ -749,21 +1086,41 @@ pub async fn wait_for_nostr_payment(request_id: String, timeout_secs: u64) -> Re
                                         log::warn!("Ignoring invalid payment payload: {}", reason);
                                         return None;
                                     }
-                                    log::info!(
-                                        "Received payment payload: {} proofs",
-                                        payload.proofs.len()
-                                    );
-                                    match receive_payment_proofs(
-                                        &payload.mint,
-                                        payload.proofs,
-                                        payload.memo,
-                                    )
-                                    .await
-                                    {
-                                        Ok(net_amount) => Some(net_amount),
-                                        Err(e) => {
-                                            log::error!("Failed to receive payment proofs: {}", e);
-                                            None
+                                    match incoming {
+                                        IncomingPaymentPayload::Legacy(payload) => {
+                                            log::info!(
+                                                "Received legacy payment payload: {} proofs",
+                                                payload.proofs.len()
+                                            );
+                                            match receive_payment_proofs(
+                                                &payload.mint,
+                                                payload.proofs,
+                                                payload.memo,
+                                            )
+                                            .await
+                                            {
+                                                Ok(net_amount) => Some(net_amount),
+                                                Err(e) => {
+                                                    log::error!(
+                                                        "Failed to receive payment proofs: {}",
+                                                        e
+                                                    );
+                                                    None
+                                                }
+                                            }
+                                        }
+                                        IncomingPaymentPayload::Token { token, .. } => {
+                                            log::info!("Received modern NUT-18 token payment payload");
+                                            match super::receive::receive_tokens(token).await {
+                                                Ok(net_amount) => Some(net_amount),
+                                                Err(e) => {
+                                                    log::error!(
+                                                        "Failed to receive payment token: {}",
+                                                        e
+                                                    );
+                                                    None
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -1012,5 +1369,213 @@ mod tests {
             payment_transport_url_error("http://pay.example.com/hook").is_some(),
             "cleartext http:// must be rejected"
         );
+    }
+
+    #[test]
+    fn incoming_payment_payload_parses_modern_token_and_rejects_mixed_fields() {
+        use super::{
+            parse_incoming_payment_payload, validate_incoming_payment, IncomingPaymentPayload,
+        };
+        use base64::Engine as _;
+        use nostrblue_protocol::cashu_types::CashuCurrencyUnit;
+
+        let v3_json = serde_json::json!({
+            "token": [{
+                "mint": "https://mint.example.com",
+                "proofs": [{
+                    "id": "009a1f293253e41e",
+                    "amount": 50,
+                    "secret": "sec-modern-1",
+                    "C": format!("02{}", "11".repeat(32))
+                }]
+            }],
+            "unit": "sat"
+        });
+        let tok = format!(
+            "cashuA{}",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(serde_json::to_vec(&v3_json).unwrap())
+        );
+
+        let modern_json = serde_json::json!({ "id": "req-1234", "token": tok }).to_string();
+        let parsed = parse_incoming_payment_payload(&modern_json).expect("modern payload");
+        assert!(matches!(parsed, IncomingPaymentPayload::Token { .. }));
+        let gross = validate_incoming_payment(
+            &parsed,
+            "req-1234",
+            &CashuCurrencyUnit::Sat,
+            Some(50),
+            &["https://mint.example.com".to_string()],
+        )
+        .expect("modern payload validates");
+        assert_eq!(gross, 50);
+
+        // Wrong mint rejected
+        assert!(validate_incoming_payment(
+            &parsed,
+            "req-1234",
+            &CashuCurrencyUnit::Sat,
+            Some(50),
+            &["https://other.example.com".to_string()],
+        )
+        .is_err());
+
+        // Mixed token + legacy field MUST be rejected per NUT-18
+        let mixed_json = serde_json::json!({
+            "id": "req-1234",
+            "token": tok,
+            "mint": "https://mint.example.com"
+        })
+        .to_string();
+        assert!(parse_incoming_payment_payload(&mixed_json).is_err());
+    }
+
+    #[test]
+    fn nostr_transport_target_accepts_npub_hex_and_nprofile_with_tags() {
+        use super::{parse_nostr_transport_target, Transport, TransportType};
+        use nostr::nips::nip19::{Nip19Profile, ToBech32};
+
+        let keys = Keys::generate();
+        let npub = keys.public_key().to_bech32().unwrap();
+        let (pk, relays) = parse_nostr_transport_target(&Transport {
+            _type: TransportType::Nostr,
+            target: npub,
+            tags: vec![
+                vec!["n".into(), "17".into()],
+                vec!["r".into(), "wss://relay.example.com".into()],
+            ],
+        })
+        .expect("npub target with r tag");
+        assert_eq!(pk, keys.public_key());
+        assert_eq!(relays, vec!["wss://relay.example.com"]);
+
+        let (pk_hex, relays_hex) = parse_nostr_transport_target(&Transport {
+            _type: TransportType::Nostr,
+            target: keys.public_key().to_hex(),
+            tags: vec![],
+        })
+        .expect("hex target");
+        assert_eq!(pk_hex, keys.public_key());
+        assert!(relays_hex.is_empty());
+
+        let nprofile = Nip19Profile::new(
+            keys.public_key(),
+            vec![nostr::types::url::RelayUrl::parse("wss://nprofile.example.com").unwrap()],
+        )
+        .to_bech32()
+        .unwrap();
+        let (pk_np, relays_np) = parse_nostr_transport_target(&Transport {
+            _type: TransportType::Nostr,
+            target: nprofile,
+            tags: vec![],
+        })
+        .expect("nprofile target");
+        assert_eq!(pk_np, keys.public_key());
+        assert_eq!(relays_np, vec!["wss://nprofile.example.com"]);
+    }
+
+    #[test]
+    fn select_payment_mint_honors_mint_preferred_and_supported_methods_fees() {
+        use super::{select_payment_mint, SupportedMethod};
+        use std::collections::HashMap;
+
+        let mint_a = "https://mint-a.example.com".to_string();
+        let mint_b = "https://mint-b.example.com".to_string();
+        let ours = vec![(mint_a.clone(), 100), (mint_b.clone(), 500)];
+
+        // Strict mint list (mp = None): only mint_a allowed; fails when amount > 100
+        assert!(select_payment_mint(
+            &ours,
+            std::slice::from_ref(&mint_a),
+            None,
+            &[],
+            &HashMap::new(),
+            200,
+        )
+        .is_err());
+
+        // Preferred mint list (mp = Some(true)): prefers mint_a when funded...
+        let sel_pref = select_payment_mint(
+            &ours,
+            std::slice::from_ref(&mint_a),
+            Some(true),
+            &[],
+            &HashMap::new(),
+            50,
+        )
+        .expect("prefers listed mint when funded");
+        assert_eq!(sel_pref.mint_url, mint_a);
+        assert_eq!(sel_pref.method_fee, 0);
+
+        // ...and falls back to unlisted mint_b when mint_a lacks balance
+        let sel_fallback = select_payment_mint(
+            &ours,
+            std::slice::from_ref(&mint_a),
+            Some(true),
+            &[],
+            &HashMap::new(),
+            200,
+        )
+        .expect("falls back to unlisted mint when mp=true");
+        assert_eq!(sel_fallback.mint_url, mint_b);
+        assert_eq!(sel_fallback.total_amount, 200);
+
+        // sm + mf: listed mint pays 0 method fee; unlisted mint pays lowest matching mf
+        let mut melt_methods = HashMap::new();
+        melt_methods.insert(mint_a.clone(), vec!["bolt11".to_string()]);
+        melt_methods.insert(mint_b.clone(), vec!["onchain".to_string()]);
+        let sm = vec![
+            SupportedMethod {
+                method: "bolt11".into(),
+                fee: Some(5),
+            },
+            SupportedMethod {
+                method: "onchain".into(),
+                fee: Some(25),
+            },
+        ];
+
+        // Listed mint_a pays 0 fee (even though bolt11 lists mf=5)
+        let sel_listed_sm = select_payment_mint(
+            &ours,
+            std::slice::from_ref(&mint_a),
+            Some(true),
+            &sm,
+            &melt_methods,
+            80,
+        )
+        .expect("listed mint owes no mf");
+        assert_eq!(sel_listed_sm.mint_url, mint_a);
+        assert_eq!(sel_listed_sm.method_fee, 0);
+        assert_eq!(sel_listed_sm.total_amount, 80);
+
+        // Unlisted mint_b only supports onchain (mf=25) -> owes 200 + 25 = 225
+        let sel_unlisted_sm = select_payment_mint(
+            &ours,
+            std::slice::from_ref(&mint_a),
+            Some(true),
+            &sm,
+            &melt_methods,
+            200,
+        )
+        .expect("unlisted mint applies lowest matching mf");
+        assert_eq!(sel_unlisted_sm.mint_url, mint_b);
+        assert_eq!(sel_unlisted_sm.method_fee, 25);
+        assert_eq!(sel_unlisted_sm.total_amount, 225);
+
+        // Mint supporting none of sm is rejected
+        let bolt12_only = vec![SupportedMethod {
+            method: "bolt12".into(),
+            fee: Some(10),
+        }];
+        assert!(select_payment_mint(
+            &ours,
+            &[],
+            None,
+            &bolt12_only,
+            &melt_methods,
+            50,
+        )
+        .is_err());
     }
 }

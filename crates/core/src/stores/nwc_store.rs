@@ -33,6 +33,11 @@ pub static NWC_INFO: GlobalSignal<Option<NwcWalletInfo>> = Signal::global(|| Non
 static NWC_STORAGE_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
     std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
 static NWC_STORAGE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Tracks whether the currently active NWC session was established with
+/// `remember_wallet = true` so `reapply_proxy()` preserves ephemeral sessions
+/// without accidentally persisting their URI to storage.
+static NWC_REMEMBER_WALLET: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 fn load_nwc_uri_secure() -> Option<String> {
     if let Some(val) = crate::platform::secure_storage::get_or_migrate(STORAGE_KEY_NWC_URI) {
@@ -170,7 +175,13 @@ pub async fn connect_nwc(
                 info.alias.as_deref().unwrap_or("Unknown")
             );
             if remember_wallet {
-                save_nwc_uri_secure_async(uri_string.trim()).await?;
+                if let Err(e) = save_nwc_uri_secure_async(uri_string.trim()).await {
+                    nwc.shutdown().await;
+                    if crate::stores::auth_store::session_current(session_gen) {
+                        *NWC_STATUS.write() = ConnectionStatus::Error(e.clone());
+                    }
+                    return Err(e);
+                }
             } else {
                 delete_nwc_uri_secure_async().await;
             }
@@ -184,6 +195,7 @@ pub async fn connect_nwc(
                 network: info.network.clone(),
                 pubkey: info.pubkey.clone(),
             };
+            NWC_REMEMBER_WALLET.store(remember_wallet, std::sync::atomic::Ordering::SeqCst);
             let prev = NWC_CLIENT.write().replace(Arc::new(nwc));
             if let Some(old) = prev {
                 crate::platform::spawn::spawn_forever_catch_unwind("nwc_shutdown", async move {
@@ -208,14 +220,56 @@ pub async fn connect_nwc(
 }
 /// Reconnect the active NWC wallet transport after a native SOCKS5/Tor proxy
 /// change so subsequent wallet RPCs use the updated proxy.
+///
+/// Extracts the URI directly from the live `NWC_CLIENT` when connected so
+/// ephemeral (`remember_wallet = false`) sessions are also reconnected through
+/// the proxy without persisting their URI to storage, and shuts down/clears the
+/// pre-proxy client BEFORE reconnecting so proxy failures fail closed.
 pub async fn reapply_proxy() -> std::result::Result<(), String> {
-    if NWC_CLIENT.peek().is_none() {
-        return Ok(());
-    }
-    let Some(uri) = load_nwc_uri_secure_async().await.or_else(load_nwc_uri) else {
-        return Ok(());
+    let session_gen = crate::stores::auth_store::session_generation();
+    let active_client = NWC_CLIENT.write().take();
+    let (uri, remember_wallet) = if let Some(old_client) = active_client {
+        let active_uri = old_client.uri().to_string();
+        let remember = NWC_REMEMBER_WALLET.load(std::sync::atomic::Ordering::SeqCst);
+        // Fail-closed: clear live status/metadata and shut down the old
+        // pre-proxy client BEFORE reconnecting so clearnet traffic can never
+        // stay live if the proxy reconnect fails.
+        *NWC_BALANCE.write() = None;
+        *NWC_INFO.write() = None;
+        *NWC_STATUS.write() = ConnectionStatus::Connecting;
+        old_client.shutdown().await;
+        if !crate::stores::auth_store::session_current(session_gen) {
+            return Ok(());
+        }
+        (active_uri, remember)
+    } else {
+        if !crate::stores::auth_store::is_authenticated() {
+            return Ok(());
+        }
+        let Some(stored_uri) = load_nwc_uri_secure_async().await.or_else(load_nwc_uri) else {
+            return Ok(());
+        };
+        if !crate::stores::auth_store::session_current(session_gen) {
+            return Ok(());
+        }
+        (stored_uri, true)
     };
-    connect_nwc(&uri, true).await
+
+    match connect_nwc(&uri, remember_wallet).await {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let msg = format!(
+                "NWC wallet disconnected after proxy change (reconnect failed: {e})"
+            );
+            if crate::stores::auth_store::session_current(session_gen) {
+                *NWC_CLIENT.write() = None;
+                *NWC_BALANCE.write() = None;
+                *NWC_INFO.write() = None;
+                *NWC_STATUS.write() = ConnectionStatus::Error(msg.clone());
+            }
+            Err(msg)
+        }
+    }
 }
 
 /// Disconnect from NWC asynchronously, awaiting secure-storage deletion so
@@ -231,6 +285,7 @@ pub async fn disconnect_nwc_async(preserve_storage: bool) {
     *NWC_BALANCE.write() = None;
     *NWC_INFO.write() = None;
     if !preserve_storage {
+        NWC_REMEMBER_WALLET.store(false, std::sync::atomic::Ordering::SeqCst);
         crate::stores::wallet_balance_cache::clear_nwc_sats();
         NWC_STORAGE_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         delete_nwc_uri_secure_async().await;
@@ -251,6 +306,7 @@ pub fn disconnect_nwc(preserve_storage: bool) {
     *NWC_BALANCE.write() = None;
     *NWC_INFO.write() = None;
     if !preserve_storage {
+        NWC_REMEMBER_WALLET.store(false, std::sync::atomic::Ordering::SeqCst);
         crate::stores::wallet_balance_cache::clear_nwc_sats();
         let gen_stamp = NWC_STORAGE_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         delete_nwc_uri();
@@ -264,6 +320,7 @@ pub fn disconnect_nwc(preserve_storage: bool) {
 /// Pure-memory reset for `NWC_INFO` during logout (`account_reset.rs`).
 /// Performs zero storage or network I/O.
 pub fn reset_nwc_info_memory() {
+    NWC_REMEMBER_WALLET.store(false, std::sync::atomic::Ordering::SeqCst);
     if dioxus::core::Runtime::try_current().is_some() {
         *NWC_INFO.write() = None;
     }

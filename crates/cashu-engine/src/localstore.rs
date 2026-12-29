@@ -123,6 +123,11 @@ impl EngineLocalstore {
             )
             .await
             .map_err(|e| format!("Wallet localstore open task failed: {e}"))??;
+            // CDK 0.18.8 workaround: `WalletRedbDatabase::new` omits `SAGAS_TABLE`
+            // on fresh v6 databases, causing `get_incomplete_sagas()` and saga
+            // recovery to fail with `TableDoesNotExist` until a write transaction
+            // creates the table. Materialize it eagerly with a benign nil delete.
+            ensure_redb_sagas_table(&store).await?;
             let arc = Arc::new(store);
             Ok((
                 Self {
@@ -299,5 +304,50 @@ fn migrate_legacy_redb(data_dir: &std::path::Path, account_path: &std::path::Pat
                 account_path.display()
             ),
         }
+    }
+}
+
+#[cfg(feature = "native")]
+async fn ensure_redb_sagas_table(db: &cdk_redb::WalletRedbDatabase) -> Result<(), String> {
+    db.delete_saga(&uuid::Uuid::nil())
+        .await
+        .map_err(|e| format!("Failed to initialize wallet sagas table: {e}"))
+}
+
+#[cfg(all(test, feature = "native"))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn fresh_native_localstore_initializes_sagas_table_for_recovery() {
+        let dir = std::env::temp_dir().join(format!(
+            "nostrblue-sagas-init-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let dir_str = dir.to_string_lossy().into_owned();
+        let pk = "ab".repeat(32);
+
+        let (ls, stamp) =
+            EngineLocalstore::open(Some(&pk), Some("deadbeef"), Some(&dir_str), false, false)
+                .await
+                .expect("open fresh native localstore");
+        assert!(stamp.is_none());
+
+        let sagas = ls
+            .erased()
+            .get_incomplete_sagas()
+            .await
+            .expect("get_incomplete_sagas must succeed on a fresh DB without TableDoesNotExist");
+        assert!(sagas.is_empty());
+
+        let missing = ls
+            .erased()
+            .get_saga(&uuid::Uuid::new_v4())
+            .await
+            .expect("get_saga must succeed on a fresh DB");
+        assert!(missing.is_none());
+
+        drop(ls);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

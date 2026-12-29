@@ -77,6 +77,17 @@ impl CashuEngineHost {
             .and_then(|id| id.account_pubkey_hex.as_deref())
     }
 
+    /// Synchronously drop the active `WalletRepository` and close/drop the
+    /// underlying `EngineLocalstore` (releasing any native redb file lock).
+    pub fn close_sync(&mut self) {
+        self.repo = None;
+        if let Some(ls) = self.localstore.take() {
+            ls.close();
+        }
+        self.localstore_identity = None;
+        self.proxy_url = None;
+    }
+
     #[cfg(feature = "native")]
     pub fn wallet_repo(&self) -> Option<Arc<WalletRepository>> {
         self.repo.clone()
@@ -118,12 +129,7 @@ impl CashuEngineHost {
                 .await
             }
             CashuWorkerRequest::Close => {
-                self.repo = None;
-                if let Some(ls) = self.localstore.take() {
-                    ls.close();
-                }
-                self.localstore_identity = None;
-                self.proxy_url = None;
+                self.close_sync();
                 Ok(CashuWorkerResponse::Unit)
             }
             CashuWorkerRequest::HasMint { mint_url } => {
@@ -836,30 +842,43 @@ impl CashuEngineHost {
             .as_deref()
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty());
+        let norm_seed_tag = seed_tag
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let norm_data_dir = data_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let desired_identity = LocalstoreIdentity {
             account_pubkey_hex: norm_account.clone(),
-            seed_tag: seed_tag.clone(),
-            data_dir: data_dir.clone(),
+            seed_tag: norm_seed_tag.clone(),
+            data_dir: norm_data_dir.clone(),
         };
+
+        // Always drop the previous repository before rebuilding so a failed
+        // re-init can never leave a stale repository behind.
+        self.repo = None;
 
         // Close and reopen localstore whenever the account, seed tag, or data_dir changes
         // (e.g. account switch or 12->24 Funding Key rotation without an intermediate Close).
         if self.localstore.is_some()
             && self.localstore_identity.as_ref() != Some(&desired_identity)
         {
-            self.repo = None;
             if let Some(ls) = self.localstore.take() {
                 ls.close();
             }
             self.localstore_identity = None;
         }
 
-        // Reuse existing localstore only when identity matches; otherwise open it now.
+        // Reuse existing localstore only when identity matches (e.g. same-account
+        // proxy reapply); otherwise open a fresh store for `desired_identity`.
         let legacy_claim_stamp = if self.localstore.is_none() {
             let (ls, stamp) = EngineLocalstore::open(
                 norm_account.as_deref(),
-                seed_tag.as_deref(),
-                data_dir.as_deref(),
+                norm_seed_tag.as_deref(),
+                norm_data_dir.as_deref(),
                 legacy_claimed_on_host,
                 legacy_per_account_claimed_on_host,
             )
@@ -922,8 +941,13 @@ impl CashuEngineHost {
                 let repo = self.require_repo()?;
                 if !repo.has_mint(&parsed).await {
                     let cfg = wallet_config_for_mint(&parsed);
-                    if let Err(e) = repo.add_wallet_with_config(parsed, Some(cfg)).await {
-                        log::warn!("Failed to add initial mint {norm}: {e}");
+                    // Offline-capable wallet registration: avoid network-blocking
+                    // `add_wallet_with_config` so unreachable mints never stall cold boot.
+                    if let Err(e) = repo
+                        .get_or_create_wallet(parsed, CurrencyUnit::Sat, Some(cfg))
+                        .await
+                    {
+                        log::warn!("Failed to register initial mint {norm}: {e}");
                     }
                 }
             }
@@ -1516,19 +1540,22 @@ impl CashuEngineHost {
         our_pubkeys_hex: &[String],
         signing_keys_hex: &[String],
     ) -> Result<CashuWorkerResponse, CashuEngineError> {
-        let token = Token::from_str(token_str)
+        let token_to_parse = auto_pad_token_base64(token_str.trim());
+        let token = Token::from_str(&token_to_parse)
             .map_err(|e| CashuEngineError::generic(format!("Failed to parse token: {e}")))?;
-        let repo = self.require_repo()?;
-        let token_data = repo
-            .get_token_data(&token)
-            .await
-            .map_err(|e| cdk_err_to_engine("Failed to get token data", e))?;
-        let value: u64 = token_data.proofs.iter().map(|p| u64::from(p.amount)).sum();
-        let unit = token
-            .unit()
-            .map(|u| u.to_string())
-            .unwrap_or_else(|| "sat".to_string());
-        let memo = token_data.memo.map(|m| {
+        let mint_url = token
+            .mint_url()
+            .map_err(|e| CashuEngineError::generic(format!("Failed to extract mint URL from token: {e}")))?;
+        let unit_enum = token.unit().unwrap_or_default();
+        let unit = unit_enum.to_string();
+        let value = u64::from(
+            token
+                .value()
+                .map_err(|e| CashuEngineError::generic(format!("Invalid token value: {e}")))?,
+        );
+        let raw_entries = token_secrets_and_p2pk_e(&token);
+        let proof_count = raw_entries.len();
+        let memo = token.memo().clone().map(|m| {
             if m.len() > 256 {
                 let mut end = 0;
                 for (i, c) in m.char_indices() {
@@ -1543,53 +1570,32 @@ impl CashuEngineHost {
                 m
             }
         });
-        let mint_url_str = token_data.mint_url.to_string();
-        let is_new_mint = !repo.has_mint(&token_data.mint_url).await;
-
-        let our_set: HashSet<String> = our_pubkeys_hex
-            .iter()
-            .map(|s| s.trim().to_ascii_lowercase())
-            .collect();
-        let mut p2pk_locked = token_data.proofs.first().and_then(|proof| {
-            let conditions: Option<SpendingConditions> = (&proof.secret).try_into().ok();
-            let has_p2bk = proof.p2pk_e.is_some();
-            conditions.and_then(|c| {
-                c.pubkeys().and_then(|pks| pks.first().cloned()).map(|pk| {
-                    let pk_hex = pk.to_hex();
-                    let is_ours = our_set.contains(&pk_hex.to_ascii_lowercase());
-                    CashuP2pkLockDto {
-                        lock_pubkey_hex: pk_hex,
-                        is_ours,
-                        is_p2bk: has_p2bk,
-                    }
-                })
-            })
-        });
-        if let Some(ref info) = p2pk_locked
-            && !info.is_ours
-            && info.is_p2bk
-        {
-            let signing_keys = parse_signing_keys(signing_keys_hex);
-            let blinded_pubkey = CdkPublicKey::from_hex(&info.lock_pubkey_hex).ok();
-            let ephemeral_key = token_data.proofs.first().and_then(|p| p.p2pk_e);
-            let is_p2bk_ours = match (blinded_pubkey, ephemeral_key) {
-                (Some(bp), Some(ek)) => signing_keys.iter().any(|sk| {
-                    cdk::nuts::nut28::ecdh_kdf(sk, &ek, 0)
-                        .ok()
-                        .and_then(|r| {
-                            cdk::nuts::nut28::blind_public_key(&sk.public_key(), &r).ok()
-                        })
-                        .is_some_and(|computed| computed.to_hex() == bp.to_hex())
-                }),
-                _ => false,
+        let mint_url_str = normalize_mint_url(&mint_url.to_string());
+        let (is_new_mint, redeem_fee) = if let Some(repo) = &self.repo {
+            let known_mint = repo.has_mint(&mint_url).await
+                || repo
+                    .get_wallets()
+                    .await
+                    .iter()
+                    .any(|w| mint_matches(&w.mint_url.to_string(), &mint_url_str));
+            // Only query `repo.get_token_data` for redeem fee when the exact `(mint, unit)`
+            // wallet is already registered in `repo`; unknown mints and unadded units stay
+            // strictly offline so preview + "New mint" warnings never fail with UnknownWallet.
+            let fee = if known_mint && repo.get_wallet(&mint_url, &unit_enum).await.is_ok() {
+                repo.get_token_data(&token)
+                    .await
+                    .ok()
+                    .and_then(|td| td.redeem_fee.map(u64::from))
+            } else {
+                None
             };
-            if is_p2bk_ours {
-                p2pk_locked = Some(CashuP2pkLockDto {
-                    is_ours: true,
-                    ..info.clone()
-                });
-            }
-        }
+            (!known_mint, fee)
+        } else {
+            (true, None)
+        };
+
+        let p2pk_locked =
+            extract_p2pk_lock_preview(&raw_entries, our_pubkeys_hex, signing_keys_hex);
 
         Ok(CashuWorkerResponse::TokenPreview {
             preview: CashuTokenPreviewDto {
@@ -1597,8 +1603,8 @@ impl CashuEngineHost {
                 value,
                 unit,
                 memo,
-                redeem_fee: token_data.redeem_fee.map(u64::from),
-                proof_count: token_data.proofs.len(),
+                redeem_fee,
+                proof_count,
                 is_new_mint,
                 p2pk_locked,
             },
@@ -2654,7 +2660,9 @@ impl CashuEngineHost {
         let parsed = parse_mint_url(&normalize_mint_url(mint_url))?;
         if !repo.has_mint(&parsed).await {
             let cfg = wallet_config_for_mint(&parsed);
-            repo.add_wallet_with_config(parsed, Some(cfg))
+            // Offline-capable wallet registration so offline balance/proof reads
+            // and unreachable mints never block or fail with UnknownWallet.
+            repo.get_or_create_wallet(parsed, CurrencyUnit::Sat, Some(cfg))
                 .await
                 .map_err(|e| cdk_err_to_engine("Failed to add mint", e))?;
         }
@@ -2799,7 +2807,8 @@ impl CashuEngineHost {
         validate_format: bool,
     ) -> Result<(), CashuEngineError> {
         let norm_mint = normalize_mint_url(mint_url);
-        self.ensure_mint_added(&norm_mint).await?;
+        let effective_unit = if unit.trim().is_empty() { "sat" } else { unit };
+        let _ = self.get_or_create_wallet(&norm_mint, effective_unit).await?;
         if proofs.is_empty() {
             return Ok(());
         }
@@ -3246,6 +3255,22 @@ fn mint_info_to_dto(mint_info: MintInfo) -> CashuMintInfoDto {
         .methods
         .iter()
         .any(|m| m.method == PaymentMethod::BOLT12);
+    let melt_methods: Vec<(String, String)> = if mint_info.nuts.nut05.disabled {
+        Vec::new()
+    } else {
+        mint_info
+            .nuts
+            .nut05
+            .methods
+            .iter()
+            .map(|m| {
+                (
+                    m.method.to_string().to_ascii_lowercase(),
+                    m.unit.to_string().to_ascii_lowercase(),
+                )
+            })
+            .collect()
+    };
     let contact = mint_info
         .contact
         .unwrap_or_default()
@@ -3265,6 +3290,7 @@ fn mint_info_to_dto(mint_info: MintInfo) -> CashuMintInfoDto {
         supports_onchain_mint,
         supports_onchain_melt,
         supports_bolt12_melt,
+        melt_methods,
     }
 }
 
@@ -3308,6 +3334,69 @@ async fn wallet_keyset_infos(wallet: &Wallet) -> Result<Vec<KeySetInfo>, cdk::Er
             final_expiry: k.final_expiry,
         })
         .collect())
+}
+
+fn token_secrets_and_p2pk_e(token: &Token) -> Vec<(&Secret, Option<CdkPublicKey>)> {
+    match token {
+        Token::TokenV3(t) => t
+            .token
+            .iter()
+            .flat_map(|kt| kt.proofs.iter().map(|p| (&p.secret, None)))
+            .collect(),
+        Token::TokenV4(t) => t
+            .token
+            .iter()
+            .flat_map(|kt| kt.proofs.iter().map(|p| (&p.secret, p.p2pk_e)))
+            .collect(),
+    }
+}
+
+fn extract_p2pk_lock_preview(
+    entries: &[(&Secret, Option<CdkPublicKey>)],
+    our_pubkeys_hex: &[String],
+    signing_keys_hex: &[String],
+) -> Option<CashuP2pkLockDto> {
+    let our_set: HashSet<String> = our_pubkeys_hex
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .collect();
+    let (mut p2pk_locked, ephemeral_key) = entries.iter().find_map(|(secret, p2pk_e)| {
+        let conditions: Option<SpendingConditions> = (*secret).try_into().ok();
+        let has_p2bk = p2pk_e.is_some();
+        conditions.and_then(|c| {
+            c.pubkeys().and_then(|pks| pks.first().cloned()).map(|pk| {
+                let pk_hex = pk.to_hex();
+                let is_ours = our_set.contains(&pk_hex.to_ascii_lowercase());
+                (
+                    CashuP2pkLockDto {
+                        lock_pubkey_hex: pk_hex,
+                        is_ours,
+                        is_p2bk: has_p2bk,
+                    },
+                    *p2pk_e,
+                )
+            })
+        })
+    })?;
+
+    if !p2pk_locked.is_ours && p2pk_locked.is_p2bk {
+        let signing_keys = parse_signing_keys(signing_keys_hex);
+        let blinded_pubkey = CdkPublicKey::from_hex(&p2pk_locked.lock_pubkey_hex).ok();
+        let is_p2bk_ours = match (blinded_pubkey, ephemeral_key) {
+            (Some(bp), Some(ek)) => signing_keys.iter().any(|sk| {
+                cdk::nuts::nut28::ecdh_kdf(sk, &ek, 0)
+                    .ok()
+                    .and_then(|r| cdk::nuts::nut28::blind_public_key(&sk.public_key(), &r).ok())
+                    .is_some_and(|computed| computed.to_hex() == bp.to_hex())
+            }),
+            _ => false,
+        };
+        if is_p2bk_ours {
+            p2pk_locked.is_ours = true;
+        }
+    }
+
+    Some(p2pk_locked)
 }
 
 fn auto_pad_token_base64(token_string: &str) -> String {
@@ -3794,5 +3883,184 @@ mod tests {
             "pre-existing valid seller signature must not be duplicated"
         );
         proofs[0].verify_p2pk().expect("deduped pre-existing sig verifies");
+    }
+
+    #[test]
+    fn offline_token_preview_extracts_p2pk_and_p2bk_without_repo() {
+        let recv_sk = CdkSecretKey::generate();
+        let eph_sk = CdkSecretKey::generate();
+        let r = cdk::nuts::nut28::ecdh_kdf(&eph_sk, &recv_sk.public_key(), 0).unwrap();
+        let blinded_pk = cdk::nuts::nut28::blind_public_key(&recv_sk.public_key(), &r).unwrap();
+
+        let ks = Id::from_str("009a1f293253e41e").unwrap();
+        let mint: MintUrl = "https://unknown-mint.invalid".parse().unwrap();
+        let mut proof = Proof::new(
+            Amount::from(50),
+            ks,
+            Secret::try_from(SpendingConditions::new_p2pk(blinded_pk, None)).unwrap(),
+            CdkSecretKey::generate().public_key(),
+        );
+        proof.p2pk_e = Some(eph_sk.public_key());
+
+        let token = Token::new(mint, vec![proof], Some("p2bk memo".into()), CurrencyUnit::Usd);
+        let entries = token_secrets_and_p2pk_e(&token);
+        assert_eq!(entries.len(), 1);
+        let lock = extract_p2pk_lock_preview(&entries, &[], &[recv_sk.to_secret_hex()])
+            .expect("must detect P2BK lock offline");
+        assert!(lock.is_p2bk);
+        assert!(lock.is_ours);
+    }
+
+    #[cfg(feature = "native")]
+    #[tokio::test]
+    async fn native_host_init_offline_preview_and_identity_switch() {
+        let dir = std::env::temp_dir().join(format!(
+            "nostrblue-host-p1-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let dir_str = dir.to_string_lossy().into_owned();
+        let seed_hex = "11".repeat(64);
+        let pk_a = "aa".repeat(32);
+        let pk_b = "bb".repeat(32);
+
+        let mut host = CashuEngineHost::new();
+
+        // P1-32: Init with an unreachable initial mint must succeed offline (no network stall).
+        let init_a = host
+            .dispatch(CashuWorkerRequest::Init {
+                seed_hex: seed_hex.clone(),
+                account_pubkey_hex: Some(pk_a.clone()),
+                seed_tag: None,
+                initial_mints: vec!["https://unreachable-mint-a.invalid".into()],
+                proxy_url: None,
+                data_dir: Some(dir_str.clone()),
+                legacy_claimed_on_host: false,
+                legacy_per_account_claimed_on_host: false,
+            })
+            .await;
+        assert!(
+            matches!(init_a, CashuWorkerOutcome::Ok { .. }),
+            "offline init must succeed: {init_a:?}"
+        );
+
+        // P1-30: Saga recovery & orphaned reservation cleanup must succeed on fresh native DB.
+        let rec = host
+            .dispatch(CashuWorkerRequest::RecoverIncompleteSagas {
+                mint_urls: Vec::new(),
+            })
+            .await;
+        assert!(matches!(
+            rec,
+            CashuWorkerOutcome::Ok {
+                response: CashuWorkerResponse::SagaRecovery { ref result }
+            } if result.failed == 0
+        ));
+        let rel = host
+            .dispatch(CashuWorkerRequest::ReleaseOrphanedMintQuoteReservations)
+            .await;
+        assert!(matches!(rel, CashuWorkerOutcome::Ok { .. }));
+
+        // P1-31: PreviewToken must succeed for unknown mints AND unadded units (reporting is_new_mint).
+        let ks = Id::from_str("009a1f293253e41e").unwrap();
+        let unknown_mint: MintUrl = "https://brand-new-mint.invalid".parse().unwrap();
+        let proof = Proof::new(
+            Amount::from(21),
+            ks,
+            Secret::generate(),
+            CdkSecretKey::generate().public_key(),
+        );
+        let v4_token = Token::new(
+            unknown_mint,
+            vec![proof.clone()],
+            Some("hello unknown".into()),
+            CurrencyUnit::Usd,
+        );
+        let preview_out = host
+            .dispatch(CashuWorkerRequest::PreviewToken {
+                token_str: v4_token.to_string(),
+                our_pubkeys_hex: Vec::new(),
+                signing_keys_hex: Vec::new(),
+            })
+            .await;
+        match preview_out {
+            CashuWorkerOutcome::Ok {
+                response: CashuWorkerResponse::TokenPreview { preview },
+            } => {
+                assert!(preview.is_new_mint);
+                assert_eq!(preview.value, 21);
+                assert_eq!(preview.unit, "usd");
+                assert_eq!(preview.memo.as_deref(), Some("hello unknown"));
+                assert_eq!(preview.proof_count, 1);
+                assert_eq!(preview.redeem_fee, None);
+            }
+            other => panic!("expected offline TokenPreview for unknown mint, got {other:?}"),
+        }
+
+        // Known mint with an unadded unit (usd when only sat is loaded) must also preview cleanly.
+        let known_unadded_unit = Token::new(
+            "https://unreachable-mint-a.invalid".parse().unwrap(),
+            vec![proof],
+            None,
+            CurrencyUnit::Usd,
+        );
+        let preview_unit = host
+            .dispatch(CashuWorkerRequest::PreviewToken {
+                token_str: known_unadded_unit.to_string(),
+                our_pubkeys_hex: Vec::new(),
+                signing_keys_hex: Vec::new(),
+            })
+            .await;
+        match preview_unit {
+            CashuWorkerOutcome::Ok {
+                response: CashuWorkerResponse::TokenPreview { preview },
+            } => {
+                assert!(!preview.is_new_mint);
+                assert_eq!(preview.value, 21);
+                assert_eq!(preview.unit, "usd");
+            }
+            other => panic!("expected offline TokenPreview for unadded unit, got {other:?}"),
+        }
+
+        // P1-29: Switching seed_tag (v1 -> v2) or account must NOT reuse previous localstore.
+        let init_a_v2 = host
+            .dispatch(CashuWorkerRequest::Init {
+                seed_hex: seed_hex.clone(),
+                account_pubkey_hex: Some(pk_a.clone()),
+                seed_tag: Some("1234abcd".into()),
+                initial_mints: Vec::new(),
+                proxy_url: None,
+                data_dir: Some(dir_str.clone()),
+                legacy_claimed_on_host: false,
+                legacy_per_account_claimed_on_host: false,
+            })
+            .await;
+        assert!(matches!(init_a_v2, CashuWorkerOutcome::Ok { .. }));
+        assert_eq!(host.owner_pubkey(), Some(pk_a.as_str()));
+        assert!(
+            dir.join(format!("wallet_{}_1234abcd.redb", &pk_a[..16])).exists(),
+            "v2 seed_tag must open its own redb file instead of reusing v1"
+        );
+
+        let init_b = host
+            .dispatch(CashuWorkerRequest::Init {
+                seed_hex,
+                account_pubkey_hex: Some(pk_b.clone()),
+                seed_tag: Some("abcd5678".into()),
+                initial_mints: Vec::new(),
+                proxy_url: None,
+                data_dir: Some(dir_str.clone()),
+                legacy_claimed_on_host: false,
+                legacy_per_account_claimed_on_host: false,
+            })
+            .await;
+        assert!(matches!(init_b, CashuWorkerOutcome::Ok { .. }));
+        assert_eq!(host.owner_pubkey(), Some(pk_b.as_str()));
+        assert!(
+            dir.join(format!("wallet_{}_abcd5678.redb", &pk_b[..16])).exists(),
+            "account B must open its own redb file instead of reusing account A"
+        );
+
+        host.close_sync();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

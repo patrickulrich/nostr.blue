@@ -160,6 +160,10 @@ pub struct PendingSendRecord {
     pub input_nullifiers: Vec<Hash32>,
     pub change_counter: Option<u32>,
     pub change_amount: u64,
+    /// Deterministic `scruple-ecash-send-secret-v1` counter when the recipient secret was derived
+    /// from the master seed (`None` for explicit context-bound `secret_override` or self-swaps).
+    #[serde(default)]
+    pub send_counter: Option<u32>,
     #[serde(with = "hex32")]
     pub recipient_secret: Hash32,
     pub recipient_amount: u64,
@@ -474,6 +478,10 @@ pub struct EcashWalletState {
     pub network: Network,
     pub default_soft_balance_cap_grains: u64,
     pub counters: MonotonicCounterTracker,
+    /// Independent monotonic send-secret counters per `(fed_id, tree_id)` for SIP-0002
+    /// deterministic `scruple-ecash-send-secret-v1` outgoing token derivation & Outbox restore.
+    #[serde(default)]
+    pub send_counters: MonotonicCounterTracker,
     pub federations: BTreeMap<String, FederationRecord>,
     pub notes: Vec<EcashNote>,
     #[serde(default)]
@@ -525,6 +533,7 @@ impl EcashWalletState {
             network,
             default_soft_balance_cap_grains: DEFAULT_SOFT_BALANCE_CAP_GRAINS,
             counters: MonotonicCounterTracker::new(),
+            send_counters: MonotonicCounterTracker::new(),
             federations: BTreeMap::new(),
             notes: Vec::new(),
             pending_mint_quotes: BTreeMap::new(),

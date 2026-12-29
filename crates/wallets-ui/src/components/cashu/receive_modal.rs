@@ -89,7 +89,17 @@ pub fn CashuReceiveModal(on_close: EventHandler<()>) -> Element {
                 }
                 match outcome {
                     Ok(amount) => {
-                        let msg = format!("Successfully received {} sats!", amount);
+                        let unit_label = preview_snapshot
+                            .as_ref()
+                            .map(|p| {
+                                if p.unit.eq_ignore_ascii_case("sat") {
+                                    "sats".to_string()
+                                } else {
+                                    p.unit.clone()
+                                }
+                            })
+                            .unwrap_or_else(|| "sats".to_string());
+                        let msg = format!("Successfully received {} {}!", amount, unit_label);
                         let mounted = success_message
                             .try_write()
                             .map(|mut w| *w = Some(msg.clone()))
@@ -301,7 +311,7 @@ pub fn CashuReceiveModal(on_close: EventHandler<()>) -> Element {
                             if p.is_new_mint {
                                 div { class: "flex items-center gap-1.5",
                                     span { class: "text-xs px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-600 dark:text-amber-400 font-medium",
-                                        "New mint"
+                                        "New mint — not in your wallet yet"
                                     }
                                 }
                             }
@@ -452,24 +462,32 @@ pub fn CashuReceiveModal(on_close: EventHandler<()>) -> Element {
                     }
                     token_string.set(trimmed.clone());
                     preview.set(None);
+                    trust_prompt_mint.set(None);
+                    show_trust_prompt.set(false);
                     error_message.set(None);
+                    if let Some(task) = preview_task.peek().as_ref() {
+                        task.cancel();
+                    }
                     is_previewing.set(true);
-                    spawn(async move {
+                    let new_task = spawn(async move {
                         match cashu::preview_token(trimmed.clone()).await {
                             Ok(p) => {
                                 if token_string.read().trim() == trimmed {
                                     preview.set(Some(p));
+                                    error_message.set(None);
                                     is_previewing.set(false);
                                 }
                             }
                             Err(e) => {
                                 if token_string.read().trim() == trimmed {
+                                    preview.set(None);
                                     error_message.set(Some(e));
                                     is_previewing.set(false);
                                 }
                             }
                         }
                     });
+                    preview_task.set(Some(new_task));
                 },
             }
         }

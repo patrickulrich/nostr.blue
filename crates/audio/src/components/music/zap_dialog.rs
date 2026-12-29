@@ -7,7 +7,7 @@ use crate::stores::nostr_music::TrackSource;
 use crate::stores::nwc_store;
 use crate::stores::profiles;
 use crate::utils::audio::v4v_payment::{
-    self, BoostContext, RecipientPaymentStatus, RecipientSplit,
+    self, RecipientPaymentStatus, RecipientSplit,
 };
 use crate::utils::nips::dip03::{self, ZapVisibility};
 use crate::utils::podcast::ValueBlock;
@@ -155,15 +155,19 @@ pub fn MusicZapDialog() -> Element {
     );
     let track_for_boostagram = track.clone();
     let track_id = track.id.clone();
-    let track_title = track.title.clone();
-    let track_artist = track.artist.clone();
     let track_source = track.source.clone();
     let track_value_block = track.value_block.clone();
+    let has_v4v_instant_rail = is_v4v_track
+        && (nwc_store::is_connected()
+            || (track_value_block.as_ref().is_some_and(|vb| {
+                vb.recipients.iter().any(|r| {
+                    r.recipient_type.trim().eq_ignore_ascii_case("lnaddress")
+                        || r.address.contains('@')
+                })
+            }) && lightning_dispatch::has_any_ready_instant_rail(false)));
     let generate_invoice = move |e: Event<MouseData>| {
         e.stop_propagation();
         let track_id = track_id.clone();
-        let track_title = track_title.clone();
-        let track_artist = track_artist.clone();
         let track_source = track_source.clone();
         let track_value_block = track_value_block.clone();
         let track_for_boostagram = track_for_boostagram.clone();
@@ -233,22 +237,32 @@ pub fn MusicZapDialog() -> Element {
                     .await
                     .map(|inv| InvoiceResult::Invoice(inv, amount_value))
                 }
-                TrackSource::RssPodcast { .. } => {
+                TrackSource::RssPodcast { .. } | TrackSource::RssMusic { .. } => {
                     if let Some(ref value_block) = track_value_block {
-                        let has_lnaddress_split = value_block
-                            .recipients
-                            .iter()
-                            .any(|r| r.recipient_type.trim().eq_ignore_ascii_case("lnaddress"));
-                        let can_direct_pay = nwc_store::is_connected()
-                            || (has_lnaddress_split
-                                && lightning_dispatch::has_any_ready_instant_rail(false));
+                        let has_lnaddress_split = value_block.recipients.iter().any(|r| {
+                            r.recipient_type.trim().eq_ignore_ascii_case("lnaddress")
+                                || r.address.contains('@')
+                        });
+                        let nwc_ready_for_amount = nwc_store::is_connected()
+                            && (*nwc_store::NWC_BALANCE.peek())
+                                .map(|msat| msat / 1000)
+                                .is_none_or(|b| b >= amount_value);
+                        let has_instant_ln_rail = has_lnaddress_split
+                            && !lightning_dispatch::ordered_ready_instant_rails(
+                                amount_value.max(1),
+                                false,
+                            )
+                            .is_empty();
+                        let can_direct_pay = nwc_ready_for_amount || has_instant_ln_rail;
+                        let single_lnaddress_fallback =
+                            value_block.recipients.len() == 1 && has_lnaddress_split;
+
                         if can_direct_pay {
-                            execute_v4v_boost_with_status(
+                            match execute_v4v_boost_with_status(
                                 value_block,
                                 amount_value,
                                 &comment_value,
-                                &track_title,
-                                &track_artist,
+                                &track_for_boostagram,
                                 v4v_statuses,
                                 v4v_splits,
                                 boost_guard,
@@ -256,48 +270,51 @@ pub fn MusicZapDialog() -> Element {
                                 session_gen,
                             )
                             .await
-                            .map(|()| InvoiceResult::V4vDirectPaid)
+                            {
+                                Ok(()) => Ok(InvoiceResult::V4vDirectPaid),
+                                Err(direct_err) => {
+                                    // If a single-recipient `lnaddress` boost failed definitively
+                                    // with zero paid/uncertain legs, safely fall back to displaying
+                                    // the BOLT11 invoice (QR / copy / WebLN / other rails).
+                                    let any_paid_or_uncertain = v4v_statuses.peek().iter().any(|s| {
+                                        matches!(
+                                            s,
+                                            RecipientPaymentStatus::Success
+                                                | RecipientPaymentStatus::Uncertain(_)
+                                        )
+                                    });
+                                    if single_lnaddress_fallback
+                                        && !any_paid_or_uncertain
+                                        && !boost_guard.is_stale(boost_token)
+                                        && crate::stores::auth_store::session_current(session_gen)
+                                    {
+                                        log::warn!(
+                                            "Direct V4V boost failed definitively ({direct_err}); falling back to single-recipient invoice"
+                                        );
+                                        v4v_statuses.set(Vec::new());
+                                        v4v_splits.set(Vec::new());
+                                        generate_v4v_single_invoice(
+                                            value_block,
+                                            amount_value,
+                                            &comment_value,
+                                        )
+                                        .await
+                                        .map(|(inv, sats)| InvoiceResult::Invoice(inv, sats))
+                                    } else {
+                                        Err(direct_err)
+                                    }
+                                }
+                            }
                         } else {
                             generate_v4v_single_invoice(value_block, amount_value, &comment_value)
                                 .await
                                 .map(|(inv, sats)| InvoiceResult::Invoice(inv, sats))
                         }
-                    } else {
+                    } else if matches!(track_source, TrackSource::RssPodcast { .. }) {
                         Err(
                             "This podcast doesn't have V4V payment info configured. Contact the podcast creator to enable Lightning payments."
                                 .to_string(),
                         )
-                    }
-                }
-                TrackSource::RssMusic { .. } => {
-                    if let Some(ref value_block) = track_value_block {
-                        let has_lnaddress_split = value_block
-                            .recipients
-                            .iter()
-                            .any(|r| r.recipient_type.trim().eq_ignore_ascii_case("lnaddress"));
-                        let can_direct_pay = nwc_store::is_connected()
-                            || (has_lnaddress_split
-                                && lightning_dispatch::has_any_ready_instant_rail(false));
-                        if can_direct_pay {
-                            execute_v4v_boost_with_status(
-                                value_block,
-                                amount_value,
-                                &comment_value,
-                                &track_title,
-                                &track_artist,
-                                v4v_statuses,
-                                v4v_splits,
-                                boost_guard,
-                                boost_token,
-                                session_gen,
-                            )
-                            .await
-                            .map(|()| InvoiceResult::V4vDirectPaid)
-                        } else {
-                            generate_v4v_single_invoice(value_block, amount_value, &comment_value)
-                                .await
-                                .map(|(inv, sats)| InvoiceResult::Invoice(inv, sats))
-                        }
                     } else {
                         Err(
                             "This music doesn't have V4V payment info configured. Contact the artist to enable Lightning payments."
@@ -472,7 +489,7 @@ pub fn MusicZapDialog() -> Element {
                                     oninput: move |evt| comment.set(evt.value()),
                                 }
                             }
-                            if is_v4v_track && nwc_store::is_connected() {
+                            if has_v4v_instant_rail {
                                 {
                                     let stream_state = crate::stores::audio::v4v_stream::V4V_STREAM.read().clone();
                                     rsx! {
@@ -546,12 +563,12 @@ pub fn MusicZapDialog() -> Element {
                                     || v4v_statuses.read().iter().any(|s| matches!(s, RecipientPaymentStatus::Uncertain(_))),
                                 onclick: generate_invoice,
                                 if *is_generating.read() {
-                                    if is_v4v_track && nwc_store::is_connected() {
+                                    if has_v4v_instant_rail {
                                         "Sending Boost..."
                                     } else {
                                         "Generating Invoice..."
                                     }
-                                } else if is_v4v_track && nwc_store::is_connected() {
+                                } else if has_v4v_instant_rail {
                                     "Boost {amount} sats"
                                 } else if is_radio_track {
                                     "Generate Station Zap ({amount} sats)"
@@ -885,29 +902,19 @@ async fn execute_v4v_boost_with_status(
     value_block: &ValueBlock,
     amount_sats: u64,
     comment: &str,
-    track_title: &str,
-    track_artist: &str,
+    track: &music_player::MusicTrack,
     mut v4v_statuses: Signal<Vec<RecipientPaymentStatus>>,
     mut v4v_splits: Signal<Vec<RecipientSplit>>,
     boost_guard: crate::hooks::StaleGuard,
     boost_token: u64,
     session_gen: u64,
 ) -> Result<(), String> {
-    let ctx = BoostContext {
-        podcast_name: Some(track_artist.to_string()),
-        episode_name: Some(track_title.to_string()),
-        feed_guid: None,
-        episode_guid: None,
-        feed_url: None,
-        sender_name: None,
-        message: if comment.is_empty() {
-            None
-        } else {
-            Some(comment.to_string())
-        },
-        action: Some("boost".to_string()),
-        timestamp_secs: Some(*MUSIC_PLAYER.resolve().current_time().peek() as u64),
-    };
+    let ctx = v4v_payment::build_boost_context(
+        track,
+        "boost",
+        (!comment.is_empty()).then_some(comment),
+        Some(*MUSIC_PLAYER.resolve().current_time().peek() as u64),
+    );
     let splits = v4v_payment::calculate_splits(value_block, amount_sats);
     if splits.is_empty() {
         return Err("No valid payment splits calculated".to_string());
@@ -926,9 +933,12 @@ async fn execute_v4v_boost_with_status(
         .try_fold(0u64, |acc, r| acc.checked_add(r.split as u64))
         .unwrap_or(0);
     for (idx, split) in splits.iter().enumerate() {
+        let has_instant_rail = nwc_store::is_connected()
+            || !lightning_dispatch::ordered_ready_instant_rails(split.amount_sats.max(1), false)
+                .is_empty();
         if boost_guard.is_stale(boost_token)
             || !crate::stores::auth_store::session_current(session_gen)
-            || !nwc_store::is_connected()
+            || !has_instant_rail
         {
             return Err("Boost cancelled (dialog closed or wallet session changed)".to_string());
         }
@@ -1007,13 +1017,19 @@ async fn generate_v4v_single_invoice(
         return Err("No payment recipients configured".to_string());
     }
     if value_block.recipients.len() > 1 {
-        return Err(
-            "Multi-recipient V4V boosts require a wallet connection (NWC). Please connect your wallet in Settings to boost this podcast."
-                .to_string(),
-        );
+        let has_lnaddress = value_block.recipients.iter().any(|r| {
+            r.recipient_type.trim().eq_ignore_ascii_case("lnaddress") || r.address.contains('@')
+        });
+        let msg = if has_lnaddress {
+            "Multi-recipient V4V boosts require an instant Lightning wallet (Spark, NWC, CLINK Debit, or Cashu). Configure a wallet in Payments Settings to boost this feed."
+        } else {
+            "Multi-recipient keysend V4V boosts require a connected NWC wallet. Please connect NWC in Payments Settings to boost this feed."
+        };
+        return Err(msg.to_string());
     }
     let recipient = &value_block.recipients[0];
-    let is_lnaddress = recipient.recipient_type == "lnaddress" || recipient.address.contains('@');
+    let is_lnaddress = recipient.recipient_type.trim().eq_ignore_ascii_case("lnaddress")
+        || recipient.address.contains('@');
     if !is_lnaddress {
         return Err(format!(
             "Direct keysend payments to node {} require a wallet connection (NWC). Please connect your wallet in Settings.",
@@ -1056,7 +1072,8 @@ async fn generate_v4v_single_invoice(
     let separator = if callback_url.contains('?') { "&" } else { "?" };
     callback_url.push_str(&format!("{}amount={}", separator, amount_msats));
     if !full_comment.is_empty()
-        && let Some(max_comment) = pay_info.comment_allowed {
+        && let Some(max_comment) = pay_info.comment_allowed.filter(|&m| m > 0)
+    {
             let max = max_comment as usize;
             let char_count = full_comment.chars().count();
             let text = if char_count <= max {
