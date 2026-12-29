@@ -226,7 +226,7 @@ pub fn ShippingStep(
                         input {
                             r#type: "text",
                             class: "w-full px-3 py-2 rounded-xl border border-border bg-background text-sm",
-                            placeholder: "TX",
+                            placeholder: "TX or Texas",
                             value: "{form.state_region()}",
                             oninput: move |e| form.state_region().set(e.value()),
                         }

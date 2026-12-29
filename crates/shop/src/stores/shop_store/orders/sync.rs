@@ -5,7 +5,7 @@
 use nostrblue_protocol::CompactSortExt;
 use super::codec::{
     compute_authoritative_seller_total, parse_order_message_from_rumor,
-    verify_incoming_seller_payment, OrderMessageContent, SellerPriceError,
+    verify_incoming_seller_payment, OrderMessageContent, SellerPriceError, SellerTotalContext,
 };
 use super::*;
 use crate::utils::event::first_tag_value;
@@ -50,6 +50,7 @@ pub async fn process_order_message_with_id(
     if matches!(
         msg.get_type(),
         Some(OrderMessageType::PaymentRequest)
+            | Some(OrderMessageType::PaymentReceipt)
             | Some(OrderMessageType::StatusUpdate)
             | Some(OrderMessageType::ShippingUpdate)
     ) && let Some(order) = BUYER_ORDERS.read().iter().find(|o| o.order_id == *order_id)
@@ -154,18 +155,38 @@ pub async fn process_order_message_with_id(
                 } else {
                     crate::services::payments::asset::PaymentAsset::BtcSats
                 };
+                let shipping_quote_json = msg
+                    .payload
+                    .get("shipping_quote_json")
+                    .and_then(|v| v.as_str())
+                    .map(String::from);
+                let fulfillment_mode = msg
+                    .payload
+                    .get("fulfillment_mode")
+                    .and_then(|v| v.as_str())
+                    .map(String::from);
+                let event_market_coord = msg
+                    .payload
+                    .get("event_market_coord")
+                    .and_then(|v| v.as_str())
+                    .map(String::from);
                 let mut note = msg
                     .payload
                     .get("note")
                     .and_then(|v| v.as_str())
                     .map(String::from);
                 let mut price_unverified = false;
-                match compute_authoritative_seller_total(
-                    &items,
-                    shipping_option.as_deref(),
-                    &merchant_pubkey,
-                    order_asset,
-                ) {
+                let total_ctx = SellerTotalContext {
+                    items: &items,
+                    shipping_option: shipping_option.as_deref(),
+                    shipping_address: shipping_address.as_deref(),
+                    shipping_quote_json: shipping_quote_json.as_deref(),
+                    fulfillment_mode: fulfillment_mode.as_deref(),
+                    event_market_coord: event_market_coord.as_deref(),
+                    merchant_pubkey: &merchant_pubkey,
+                    asset: order_asset,
+                };
+                match compute_authoritative_seller_total(&total_ctx) {
                     Ok((authoritative, is_fiat_quoted)) => {
                         // For fiat-denominated listings settled via live FX quote, allow a 2%
                         // slippage floor so minor rate movement between checkout and receipt does
@@ -237,11 +258,6 @@ pub async fn process_order_message_with_id(
                     .get("shipping_currency")
                     .and_then(|v| v.as_str())
                     .map(String::from);
-                let shipping_quote_json = msg
-                    .payload
-                    .get("shipping_quote_json")
-                    .and_then(|v| v.as_str())
-                    .map(String::from);
                 let mut order = ShopOrder {
                     order_id: order_id.clone(),
                     buyer_pubkey: buyer.to_string(),
@@ -261,21 +277,13 @@ pub async fn process_order_message_with_id(
                     shipping_currency,
                     shipping_quote_json,
                     price_unverified,
-                    event_market_coord: msg
-                        .payload
-                        .get("event_market_coord")
-                        .and_then(|v| v.as_str())
-                        .map(String::from),
+                    event_market_coord,
                     event_occurrence_coord: msg
                         .payload
                         .get("event_occurrence_coord")
                         .and_then(|v| v.as_str())
                         .map(String::from),
-                    fulfillment_mode: msg
-                        .payload
-                        .get("fulfillment_mode")
-                        .and_then(|v| v.as_str())
-                        .map(String::from),
+                    fulfillment_mode,
                     pickup_claim_code: msg
                         .payload
                         .get("pickup_claim_code")
@@ -388,7 +396,11 @@ pub async fn process_order_message_with_id(
                             && sender_is_merchant(&o.merchant_pubkey, sender_pubkey)
                     })
                     .map(|order| {
-                        if looks_like_invoice {
+                        // Never auto-confirm an unpaid order on an incoming Kind-16 PaymentRequest;
+                        // explicit merchant payment receipts arrive via `OrderMessageType::PaymentReceipt`
+                        // or verified Kind-17 / StatusUpdate("paid"|"confirmed").
+                        if looks_like_invoice || proof_or_req.is_some() || !parsed_options.is_empty()
+                        {
                             order.payment_request = proof_or_req.clone();
                             order.payment_method = method.clone();
                             if !parsed_options.is_empty() {
@@ -411,30 +423,6 @@ pub async fn process_order_message_with_id(
                                     kind: OrderMessageKind::PaymentRequest,
                                     status: None,
                                     summary: "Merchant sent payment request".into(),
-                                    reopens_event_id: None,
-                                    tracking_number: None,
-                                    carrier: None,
-                                },
-                            );
-                        } else {
-                            order.status = OrderStatus::Confirmed;
-                            order.paid_at = Some(msg.timestamp);
-                            order.payment_verified_at = Some(msg.timestamp);
-                            if let Some(ref p) = proof_or_req {
-                                order.payment_proof = Some(p.clone());
-                            }
-                            if let Some(ref m) = method {
-                                order.payment_method = Some(m.clone());
-                            }
-                            push_timeline_entry(
-                                order,
-                                OrderTimelineEntry {
-                                    event_id: synthetic_id.clone(),
-                                    timestamp: msg.timestamp,
-                                    actor_pubkey: actor.clone(),
-                                    kind: OrderMessageKind::PaymentReceipt,
-                                    status: Some("confirmed".into()),
-                                    summary: "Merchant confirmed payment".into(),
                                     reopens_event_id: None,
                                     tracking_number: None,
                                     carrier: None,
@@ -532,6 +520,55 @@ pub async fn process_order_message_with_id(
                 }
             }
         }
+        Some(OrderMessageType::PaymentReceipt) => {
+            let proof = msg
+                .payload
+                .get("proof")
+                .or_else(|| msg.payload.get("payment_hash"))
+                .or_else(|| msg.payload.get("reference"))
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            let method = msg
+                .payload
+                .get("method")
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            let mut orders = BUYER_ORDERS.write();
+            orders
+                .iter_mut()
+                .find(|o| {
+                    o.order_id == *order_id && sender_is_merchant(&o.merchant_pubkey, sender_pubkey)
+                })
+                .map(|order| {
+                    if !matches!(order.status, OrderStatus::Completed | OrderStatus::Cancelled) {
+                        order.status = OrderStatus::Confirmed;
+                    }
+                    order.paid_at = order.paid_at.or(Some(msg.timestamp));
+                    order.payment_verified_at = Some(msg.timestamp);
+                    if let Some(ref p) = proof {
+                        order.payment_proof = Some(p.clone());
+                    }
+                    if let Some(ref m) = method {
+                        order.payment_method = Some(m.clone());
+                    }
+                    order.updated_at = order.updated_at.max(msg.timestamp);
+                    push_timeline_entry(
+                        order,
+                        OrderTimelineEntry {
+                            event_id: synthetic_id,
+                            timestamp: msg.timestamp,
+                            actor_pubkey: actor,
+                            kind: OrderMessageKind::PaymentReceipt,
+                            status: Some("confirmed".into()),
+                            summary: "Merchant confirmed payment receipt".into(),
+                            reopens_event_id: None,
+                            tracking_number: None,
+                            carrier: None,
+                        },
+                    );
+                    order.clone()
+                })
+        }
         Some(OrderMessageType::StatusUpdate) => {
             let reopens_id = msg
                 .payload
@@ -539,6 +576,68 @@ pub async fn process_order_message_with_id(
                 .and_then(|v| v.as_str())
                 .map(String::from);
             let status_str = msg.payload.get("status").and_then(|v| v.as_str());
+            if status_str.is_some_and(|s| s.trim().eq_ignore_ascii_case("refund_requested")) {
+                // Handle refund_requested distinctly on both buyer and seller views without
+                // dropping it as an unknown OrderStatus.
+                let buyer_hit = {
+                    let mut orders = BUYER_ORDERS.write();
+                    orders
+                        .iter_mut()
+                        .find(|o| {
+                            o.order_id == *order_id
+                                && sender_is_merchant(&o.merchant_pubkey, sender_pubkey)
+                        })
+                        .map(|order| {
+                            order.refund_requested = true;
+                            order.updated_at = order.updated_at.max(msg.timestamp);
+                            push_timeline_entry(
+                                order,
+                                OrderTimelineEntry {
+                                    event_id: synthetic_id.clone(),
+                                    timestamp: msg.timestamp,
+                                    actor_pubkey: actor.clone(),
+                                    kind: OrderMessageKind::StatusUpdate,
+                                    status: Some("refund_requested".into()),
+                                    summary: "Refund requested".into(),
+                                    reopens_event_id: None,
+                                    tracking_number: None,
+                                    carrier: None,
+                                },
+                            );
+                            order.clone()
+                        })
+                };
+                if buyer_hit.is_some() {
+                    buyer_hit
+                } else {
+                    let mut s_orders = SELLER_ORDERS.write();
+                    s_orders
+                        .iter_mut()
+                        .find(|o| {
+                            o.order_id == *order_id
+                                && sender_is_buyer(&o.buyer_pubkey, sender_pubkey)
+                        })
+                        .map(|order| {
+                            order.refund_requested = true;
+                            order.updated_at = order.updated_at.max(msg.timestamp);
+                            push_timeline_entry(
+                                order,
+                                OrderTimelineEntry {
+                                    event_id: synthetic_id,
+                                    timestamp: msg.timestamp,
+                                    actor_pubkey: actor,
+                                    kind: OrderMessageKind::StatusUpdate,
+                                    status: Some("refund_requested".into()),
+                                    summary: "Buyer requested a refund".into(),
+                                    reopens_event_id: None,
+                                    tracking_number: None,
+                                    carrier: None,
+                                },
+                            );
+                            order.clone()
+                        })
+                }
+            } else {
             let mut orders = BUYER_ORDERS.write();
             if let Some(s) = status_str
                 && let Some(new_status) = OrderStatus::from_str(s)
@@ -559,6 +658,10 @@ pub async fn process_order_message_with_id(
                     if reopens_id.is_some() {
                         order.reopened_from = reopens_id.clone();
                     }
+                    if s.trim().eq_ignore_ascii_case("shipped") {
+                        order.shipping_status = Some(ShippingStatus::Shipped);
+                        order.shipped_at = order.shipped_at.or(Some(msg.timestamp));
+                    }
                     if matches!(new_status, OrderStatus::Confirmed | OrderStatus::Processing)
                         && order.paid_at.is_some()
                     {
@@ -572,8 +675,14 @@ pub async fn process_order_message_with_id(
                     .get("message")
                     .and_then(|v| v.as_str())
                     .filter(|m| !m.trim().is_empty());
+                let raw_label = s.trim().to_ascii_lowercase();
                 let summary = if reopens_id.is_some() {
                     format!("Order reopened ({})", new_status.as_str())
+                } else if raw_label == "accepted" {
+                    match note_msg {
+                        Some(note) => format!("Merchant accepted order ({note})"),
+                        None => "Merchant accepted order".to_string(),
+                    }
                 } else if let Some(note) = note_msg {
                     format!("Status → {} ({note})", new_status.as_str())
                 } else {
@@ -586,7 +695,11 @@ pub async fn process_order_message_with_id(
                         timestamp: msg.timestamp,
                         actor_pubkey: actor,
                         kind: OrderMessageKind::StatusUpdate,
-                        status: Some(new_status.as_str().to_string()),
+                        status: Some(if raw_label == "accepted" {
+                            "accepted".to_string()
+                        } else {
+                            new_status.as_str().to_string()
+                        }),
                         summary,
                         reopens_event_id: reopens_id,
                         tracking_number: None,
@@ -595,7 +708,7 @@ pub async fn process_order_message_with_id(
                 );
                 Some(order.clone())
             } else {
-                // Buyer-sent cancellation on a pending seller order
+                // Buyer-sent cancellation on an unpaid seller order
                 drop(orders);
                 if status_str.is_some_and(|s| s.eq_ignore_ascii_case("cancelled")) {
                     let mut s_orders = SELLER_ORDERS.write();
@@ -604,8 +717,9 @@ pub async fn process_order_message_with_id(
                         .find(|o| {
                             o.order_id == *order_id
                                 && sender_is_buyer(&o.buyer_pubkey, sender_pubkey)
-                                && o.status == OrderStatus::Pending
                                 && o.paid_at.is_none()
+                                && o.payment_verified_at.is_none()
+                                && !matches!(o.status, OrderStatus::Cancelled | OrderStatus::Completed)
                         })
                         .map(|order| {
                             order.status = OrderStatus::Cancelled;
@@ -630,6 +744,7 @@ pub async fn process_order_message_with_id(
                     None
                 }
             }
+            }
         }
         Some(OrderMessageType::ShippingUpdate) => {
             let tracking = msg.payload.get("tracking_number").and_then(|v| v.as_str());
@@ -640,14 +755,18 @@ pub async fn process_order_message_with_id(
             let content_hash = msg.payload.get("content_hash").and_then(|v| v.as_str());
 
             let mut orders = BUYER_ORDERS.write();
-            if let Some(order) = orders.iter_mut().find(|o| o.order_id == *order_id) {
+            if let Some(order) = orders.iter_mut().find(|o| {
+                o.order_id == *order_id && sender_is_merchant(&o.merchant_pubkey, sender_pubkey)
+            }) {
                 if let Some(t) = tracking.filter(|s| !s.trim().is_empty()) {
                     order.tracking_number = Some(t.to_string());
                 }
                 if let Some(c) = carrier.filter(|s| !s.trim().is_empty()) {
                     order.carrier = Some(c.to_string());
                 }
-                if let Some(u) = download_url.filter(|s| !s.trim().is_empty()) {
+                if let Some(u) = download_url
+                    .filter(|s| nostrblue_protocol::validation::is_valid_http_url(s))
+                {
                     order.download_url = Some(u.to_string());
                 }
                 if let Some(k) = license_key.filter(|s| !s.trim().is_empty()) {
@@ -656,12 +775,17 @@ pub async fn process_order_message_with_id(
                 if let Some(h) = content_hash.filter(|s| !s.trim().is_empty()) {
                     order.digital_content_hash = Some(h.to_string());
                 }
-                if let Some(s) = status_str
-                    && let Some(ship_status) = ShippingStatus::from_str(s)
-                {
+                let effective_ship_status = status_str
+                    .and_then(ShippingStatus::from_str)
+                    .or_else(|| {
+                        (tracking.is_some_and(|s| !s.trim().is_empty())
+                            || carrier.is_some_and(|s| !s.trim().is_empty()))
+                        .then_some(ShippingStatus::Shipped)
+                    });
+                if let Some(ship_status) = effective_ship_status {
                     order.shipping_status = Some(ship_status);
                     if ship_status == ShippingStatus::Shipped {
-                        order.shipped_at = Some(msg.timestamp);
+                        order.shipped_at = order.shipped_at.or(Some(msg.timestamp));
                     } else if ship_status == ShippingStatus::Delivered {
                         order.delivered_at = Some(msg.timestamp);
                         if order.download_url.is_some() || order.license_key.is_some() {
@@ -990,9 +1114,25 @@ async fn apply_commerce_rumor(rumor: &nostr::event::UnsignedEvent) -> Result<()>
 
     if kind_num == KIND_ORDER_MESSAGE {
         let rumor_id = rumor.id.map(|id| id.to_hex());
-        let parsed = serde_json::from_str::<OrderMessageContent>(&rumor.content)
-            .ok()
-            .or_else(|| parse_order_message_from_rumor(rumor));
+        let has_type_tag = rumor
+            .tags
+            .iter()
+            .any(|t| t.as_slice().first().map(|s| s.as_str()) == Some("type"));
+        // When a `type` tag is present, decode via `parse_order_message_from_rumor` FIRST so
+        // tag-vs-JSON conflicts are rejected and string-typed Kind-16 rumors unpack properly.
+        let parsed = if has_type_tag {
+            serde_json::from_str::<OrderMessageContent>(&rumor.content)
+                .ok()
+                .filter(|c| {
+                    let tag_oid = first_tag_value(&rumor.tags, "order").unwrap_or_default();
+                    tag_oid.is_empty() || c.order_id == tag_oid
+                })
+                .or_else(|| parse_order_message_from_rumor(rumor))
+        } else {
+            serde_json::from_str::<OrderMessageContent>(&rumor.content)
+                .ok()
+                .or_else(|| parse_order_message_from_rumor(rumor))
+        };
         let Some(msg) = parsed else {
             return Ok(());
         };

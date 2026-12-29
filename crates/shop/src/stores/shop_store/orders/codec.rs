@@ -286,6 +286,7 @@ pub(super) fn build_order_message_tags(msg: &OrderMessageContent) -> Vec<Tag> {
     let subject = match msg.get_type() {
         Some(OrderMessageType::OrderCreation) => Some("Order Created"),
         Some(OrderMessageType::PaymentRequest) => Some("Payment Request"),
+        Some(OrderMessageType::PaymentReceipt) => Some("Payment Receipt"),
         Some(OrderMessageType::StatusUpdate) => Some("Order Status Update"),
         Some(OrderMessageType::ShippingUpdate) => Some("Shipping Update"),
         _ => None,
@@ -371,7 +372,7 @@ pub(super) fn build_order_message_tags(msg: &OrderMessageContent) -> Vec<Tag> {
                 tags.push(Tag::custom("pickup_claim_code", vec![code.to_string()]));
             }
         }
-        Some(OrderMessageType::PaymentRequest) => {
+        Some(OrderMessageType::PaymentRequest) | Some(OrderMessageType::PaymentReceipt) => {
             if let Some(opts) = msg
                 .payload
                 .get("payment_options")
@@ -487,8 +488,10 @@ pub(super) fn build_order_message_tags(msg: &OrderMessageContent) -> Vec<Tag> {
     tags
 }
 
-/// Parse a market-spec kind-16 order message from a foreign rumor's tags (and optional
-/// structured extension tag or plain-text Type-5 chat content).
+/// Parse a market-spec kind-16 order message from a rumor's tags and optional
+/// structured JSON `rumor.content` (supporting both numeric `1`..`5` tags and
+/// string-typed `order`/`payment_request`/`payment_proof`/`status_update`/
+/// `shipping_update`/`receipt`/`message` JSON payloads while rejecting conflicts).
 pub(super) fn parse_order_message_from_rumor(
     rumor: &nostr::event::UnsignedEvent,
 ) -> Option<OrderMessageContent> {
@@ -499,7 +502,16 @@ pub(super) fn parse_order_message_from_rumor(
         .and_then(|t| t.as_slice().get(1))
         .map(|s| s.as_str());
 
+    let content_json = rumor
+        .content
+        .trim()
+        .starts_with('{')
+        .then(|| serde_json::from_str::<serde_json::Value>(rumor.content.trim()).ok())
+        .flatten();
+    let content_obj = content_json.as_ref().and_then(|v| v.as_object());
+
     let ext = parse_commerce_extension_tag(rumor).ok().flatten();
+    let raw_type_lower = type_str.map(|s| s.trim().to_ascii_lowercase());
     let message_type = match type_str {
         Some(raw) => raw
             .parse::<u8>()
@@ -507,10 +519,69 @@ pub(super) fn parse_order_message_from_rumor(
             .and_then(OrderMessageType::from_u8)
             .or_else(|| OrderMessageType::from_str(raw))?,
         None if ext.is_some() => OrderMessageType::Message,
-        None => return None,
+        None => {
+            // Fallback to JSON `type` / `message_type` when `type` tag is absent.
+            let json_type = content_obj
+                .and_then(|o| {
+                    o.get("type")
+                        .or_else(|| o.get("message_type"))
+                        .and_then(|v| v.as_str())
+                })?;
+            json_type
+                .parse::<u8>()
+                .ok()
+                .and_then(OrderMessageType::from_u8)
+                .or_else(|| OrderMessageType::from_str(json_type))?
+        }
     };
 
-    let order_id = first_tag_value(&rumor.tags, "order").unwrap_or_default();
+    // Reject tag-vs-JSON type conflicts when both specify a type.
+    if let (Some(tag_t), Some(json_t)) = (
+        type_str,
+        content_obj.and_then(|o| {
+            o.get("type")
+                .or_else(|| o.get("message_type"))
+                .and_then(|v| v.as_str())
+        }),
+    ) {
+        let parsed_tag = tag_t
+            .parse::<u8>()
+            .ok()
+            .and_then(OrderMessageType::from_u8)
+            .or_else(|| OrderMessageType::from_str(tag_t));
+        let parsed_json = json_t
+            .parse::<u8>()
+            .ok()
+            .and_then(OrderMessageType::from_u8)
+            .or_else(|| OrderMessageType::from_str(json_t));
+        if parsed_tag.is_some() && parsed_json.is_some() && parsed_tag != parsed_json {
+            return None;
+        }
+    }
+
+    let tag_order_id = first_tag_value(&rumor.tags, "order").unwrap_or_default();
+    let json_order_id = content_obj
+        .and_then(|o| {
+            o.get("orderId")
+                .or_else(|| o.get("order_id"))
+                .or_else(|| o.get("id"))
+                .and_then(|v| v.as_str())
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if !tag_order_id.is_empty()
+        && let Some(j_oid) = json_order_id
+        && j_oid != tag_order_id
+    {
+        // Reject conflicting order IDs between tags and JSON body.
+        return None;
+    }
+    let order_id = if !tag_order_id.is_empty() {
+        tag_order_id
+    } else {
+        json_order_id.unwrap_or_default().to_string()
+    };
+
     let mut payload = serde_json::Map::new();
 
     if let Some(ext_parsed) = ext {
@@ -520,6 +591,203 @@ pub(super) fn parse_order_message_from_rumor(
         );
         if let Some(note) = ext_parsed.payload.get("note").and_then(|v| v.as_str()) {
             payload.insert("text".into(), serde_json::Value::String(note.to_string()));
+        }
+    }
+
+    // Parse standard string-typed Kind-16 JSON `rumor.content` fields first (tags override if present).
+    if let Some(obj) = content_obj {
+        let json_str = |keys: &[&str]| -> Option<String> {
+            for k in keys {
+                if let Some(s) = obj
+                    .get(*k)
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(s.to_string());
+                }
+            }
+            None
+        };
+        let json_u64 = |keys: &[&str]| -> Option<u64> {
+            for k in keys {
+                if let Some(v) = obj.get(*k) {
+                    if let Some(n) = v.as_u64() {
+                        return Some(n);
+                    }
+                    if let Some(n) = v.as_str().and_then(|s| s.trim().parse::<u64>().ok()) {
+                        return Some(n);
+                    }
+                }
+            }
+            None
+        };
+
+        match message_type {
+            OrderMessageType::OrderCreation => {
+                if let Some(addr) = json_str(&["shippingAddress", "shipping_address", "address"]) {
+                    payload.insert("shipping_address".into(), addr.into());
+                }
+                if let Some(note) = json_str(&["note", "message", "text"]) {
+                    payload.insert("note".into(), note.into());
+                }
+                if let Some(ship_opt) = json_str(&["shippingOption", "shipping_option", "shipping"])
+                {
+                    payload.insert("shipping_option".into(), ship_opt.into());
+                }
+                if let Some(quote_val) = obj.get("shippingQuote").or_else(|| obj.get("shipping_quote"))
+                    && let Ok(q_str) = serde_json::to_string(quote_val)
+                {
+                    payload.insert("shipping_quote_json".into(), q_str.into());
+                }
+                if let Some(amt) = json_u64(&["amountSats", "amount_sats", "totalSats", "amount"]) {
+                    payload.insert("amount_sats".into(), amt.into());
+                }
+                if let Some(arr) = obj.get("items").and_then(|v| v.as_array()) {
+                    let parsed_items: Vec<serde_json::Value> = arr
+                        .iter()
+                        .filter_map(|entry| {
+                            let o = entry.as_object()?;
+                            let coord = o
+                                .get("product_coordinate")
+                                .or_else(|| o.get("productCoordinate"))
+                                .or_else(|| o.get("coordinate"))
+                                .or_else(|| o.get("productId"))
+                                .and_then(|v| v.as_str())?
+                                .trim();
+                            let qty = o
+                                .get("quantity")
+                                .or_else(|| o.get("qty"))
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(1) as u32;
+                            if coord.is_empty() {
+                                return None;
+                            }
+                            Some(serde_json::json!({
+                                "product_coordinate": coord,
+                                "quantity": qty
+                            }))
+                        })
+                        .collect();
+                    if !parsed_items.is_empty() {
+                        payload.insert("items".into(), serde_json::Value::Array(parsed_items));
+                    }
+                }
+            }
+            OrderMessageType::PaymentRequest => {
+                let is_proof = raw_type_lower.as_deref() == Some("payment_proof")
+                    || obj.contains_key("preimage")
+                    || obj.contains_key("txid")
+                    || obj.contains_key("token");
+                if is_proof {
+                    if let Some(preimage) = json_str(&["preimage", "paymentPreimage"]) {
+                        payload.insert("proof".into(), preimage.into());
+                        payload.insert("method".into(), "lightning".into());
+                    } else if let Some(tok) = json_str(&["token", "proof"]) {
+                        payload.insert("proof".into(), tok.into());
+                    } else if let Some(txid) = json_str(&["txid", "txHash"]) {
+                        payload.insert("proof".into(), txid.into());
+                    }
+                    if let Some(inv) = json_str(&["invoice", "bolt11", "paymentRequest"]) {
+                        payload.insert("reference".into(), inv.into());
+                    }
+                    if let Some(ph) = json_str(&["paymentHash", "payment_hash"]) {
+                        payload.insert("payment_hash".into(), ph.into());
+                    }
+                    if let Some(m) = json_str(&["method", "medium"]) {
+                        payload.insert("method".into(), m.into());
+                    }
+                } else {
+                    payload.insert("kind".into(), "payment_request".into());
+                    if let Some(inv) = json_str(&["invoice", "bolt11", "paymentRequest", "payment_request"]) {
+                        payload.insert("reference".into(), inv.clone().into());
+                        payload.insert("proof".into(), inv.clone().into());
+                        if !payload.contains_key("method") {
+                            let inferred = if inv.to_ascii_lowercase().starts_with("lnbc")
+                                || inv.to_ascii_lowercase().starts_with("lntb")
+                            {
+                                "lightning"
+                            } else {
+                                "payment"
+                            };
+                            payload.insert("method".into(), inferred.into());
+                        }
+                    }
+                    if let Some(m) = json_str(&["method", "medium"]) {
+                        payload.insert("method".into(), m.into());
+                    }
+                    if let Some(amt) = json_u64(&["amountSats", "amount_sats", "amount"]) {
+                        payload.insert("amount_sats".into(), amt.into());
+                    }
+                    if let Some(opts) = obj.get("paymentOptions").or_else(|| obj.get("payment_options")) {
+                        payload.insert("payment_options".into(), opts.clone());
+                    }
+                }
+            }
+            OrderMessageType::PaymentReceipt => {
+                payload.insert("kind".into(), "payment_receipt".into());
+                if let Some(preimage) = json_str(&["preimage", "paymentPreimage", "proof"]) {
+                    payload.insert("proof".into(), preimage.into());
+                }
+                if let Some(ph) = json_str(&["paymentHash", "payment_hash"]) {
+                    payload.insert("payment_hash".into(), ph.into());
+                }
+                if let Some(inv) = json_str(&["invoice", "bolt11", "reference"]) {
+                    payload.insert("reference".into(), inv.into());
+                }
+                if let Some(m) = json_str(&["method", "medium"]) {
+                    payload.insert("method".into(), m.into());
+                }
+                if let Some(st) = json_str(&["status"]) {
+                    payload.insert("status".into(), st.into());
+                }
+                if let Some(amt) = json_u64(&["amountSats", "amount_sats", "amount"]) {
+                    payload.insert("amount_sats".into(), amt.into());
+                }
+            }
+            OrderMessageType::StatusUpdate => {
+                if let Some(st) = json_str(&["status"]) {
+                    payload.insert("status".into(), st.into());
+                }
+                if let Some(m) = json_str(&["message", "note", "reason", "text"]) {
+                    payload.insert("message".into(), m.into());
+                }
+                if let Some(reopens) = json_str(&["reopens", "reopensEventId"]) {
+                    payload.insert("reopens".into(), reopens.into());
+                }
+            }
+            OrderMessageType::ShippingUpdate => {
+                if let Some(st) = json_str(&["status"]) {
+                    payload.insert("status".into(), st.into());
+                }
+                if let Some(c) = json_str(&["carrier"]) {
+                    payload.insert("carrier".into(), c.into());
+                }
+                if let Some(t) = json_str(&["trackingNumber", "tracking_number", "tracking"]) {
+                    payload.insert("tracking_number".into(), t.into());
+                }
+                if let Some(url) = json_str(&["trackingUrl", "tracking_url"])
+                    && nostrblue_protocol::validation::is_valid_http_url(&url)
+                {
+                    payload.insert("tracking_url".into(), url.into());
+                }
+                if let Some(dl) = json_str(&["downloadUrl", "download_url", "download"])
+                    && nostrblue_protocol::validation::is_valid_http_url(&dl)
+                {
+                    payload.insert("download_url".into(), dl.into());
+                }
+                if let Some(lic) = json_str(&["licenseKey", "license_key", "license"]) {
+                    payload.insert("license_key".into(), lic.into());
+                }
+                if let Some(m) = json_str(&["message", "note"]) {
+                    payload.insert("message".into(), m.into());
+                }
+            }
+            OrderMessageType::Message => {
+                if let Some(text) = json_str(&["note", "text", "message"]) {
+                    payload.insert("text".into(), text.into());
+                }
+            }
         }
     }
 
@@ -582,8 +850,21 @@ pub(super) fn parse_order_message_from_rumor(
         ("license_key", "license"),
     ] {
         if let Some(v) = first_tag_value(&rumor.tags, tag_name) {
+            if payload_key == "download_url"
+                && !nostrblue_protocol::validation::is_valid_http_url(&v)
+            {
+                continue;
+            }
             payload.insert(payload_key.into(), v.into());
         }
+    }
+    if message_type == OrderMessageType::ShippingUpdate
+        && !payload.contains_key("status")
+        && (payload.contains_key("carrier")
+            || payload.contains_key("tracking_number")
+            || payload.contains_key("tracking_url"))
+    {
+        payload.insert("status".into(), "shipped".into());
     }
     // Extract ALL payment tags (`["payment", medium, reference, proof?]`)
     let payment_tags = nostrblue_protocol::nip99_commerce::parse_commerce_payment_tags(rumor);
@@ -609,8 +890,16 @@ pub(super) fn parse_order_message_from_rumor(
             payload.insert("proof".into(), first_pay.reference.clone().into());
         }
     }
+    let out_type = if raw_type_lower.as_deref() == Some("payment_proof") {
+        "payment_proof".to_string()
+    } else if raw_type_lower.as_deref() == Some("payment_request") {
+        payload.insert("kind".into(), "payment_request".into());
+        OrderMessageType::PaymentRequest.as_str().to_string()
+    } else {
+        message_type.as_str().to_string()
+    };
     Some(OrderMessageContent {
-        message_type: message_type.as_str().to_string(),
+        message_type: out_type,
         order_id,
         payload: serde_json::Value::Object(payload),
         timestamp: rumor.created_at.as_secs(),
@@ -702,42 +991,184 @@ pub(super) enum SellerPriceError {
     Unresolved(String),
 }
 
-/// Returns `Ok((authoritative_minor_units, is_fiat_quoted))` or a fail-closed `SellerPriceError`:
-/// - `is_fiat_quoted == false` for native currency listings (exact match enforced).
-/// - `is_fiat_quoted == true` when a fiat-denominated listing is settled in BCH or BTC
-///   via live FX rates (allowing a small FX slippage tolerance during verification).
-pub(super) fn compute_authoritative_seller_total(
-    items: &[OrderItem],
-    shipping_option: Option<&str>,
-    merchant_pubkey: &str,
+/// Order context required for fail-closed authoritative seller total evaluation.
+pub(super) struct SellerTotalContext<'a> {
+    pub items: &'a [OrderItem],
+    pub shipping_option: Option<&'a str>,
+    pub shipping_address: Option<&'a str>,
+    pub shipping_quote_json: Option<&'a str>,
+    pub fulfillment_mode: Option<&'a str>,
+    pub event_market_coord: Option<&'a str>,
+    pub merchant_pubkey: &'a str,
+    pub asset: crate::services::payments::asset::PaymentAsset,
+}
+
+fn parse_destination_from_shipping_address(
+    addr: &str,
+) -> Option<nostrblue_protocol::nip99_commerce::ShippingDestination> {
+    let lines: Vec<&str> = addr
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("Tel:") && !l.starts_with("Note:"))
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let country_idx = lines
+        .iter()
+        .rposition(|l| l.len() == 2 && l.bytes().all(|b| b.is_ascii_alphabetic()))?;
+    let country = lines[country_idx].to_ascii_uppercase();
+    let (mut subdivision, mut postal_code) = (None, None);
+    if country_idx > 0 {
+        let parts: Vec<&str> = lines[country_idx - 1]
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        match parts.as_slice() {
+            [_, sub, postal] => {
+                subdivision = Some((*sub).to_string());
+                postal_code = Some((*postal).to_string());
+            }
+            [_, second] => {
+                if second.chars().any(|c| c.is_ascii_digit()) {
+                    postal_code = Some((*second).to_string());
+                } else {
+                    subdivision = Some((*second).to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(nostrblue_protocol::nip99_commerce::ShippingDestination {
+        country,
+        subdivision,
+        postal_code,
+    })
+}
+
+fn build_seller_shipping_rates() -> nostrblue_protocol::nip99_commerce::ShippingPricingRates {
+    use crate::services::btc_price::{BCH_PRICES, BTC_PRICES, RateTableStoreExt};
+    if dioxus::core::Runtime::try_current().is_none() {
+        return nostrblue_protocol::nip99_commerce::ShippingPricingRates::default();
+    }
+    let btc_map = BTC_PRICES.resolve().data().peek().clone();
+    let bch_map = BCH_PRICES.resolve().data().peek().clone();
+    let btc_usd = btc_map.get("USD").copied().filter(|&v| v > 0.0);
+    let bch_usd = bch_map.get("USD").copied().filter(|&v| v > 0.0);
+    let mut fiat_usd_rates = std::collections::BTreeMap::new();
+    fiat_usd_rates.insert("USD".to_string(), 1.0);
+    if let Some(usd_per_btc) = btc_usd {
+        for (code, fiat_per_btc) in &btc_map {
+            if *fiat_per_btc > 0.0 && code != "USD" {
+                fiat_usd_rates.insert(code.to_ascii_uppercase(), usd_per_btc / fiat_per_btc);
+            }
+        }
+    }
+    nostrblue_protocol::nip99_commerce::ShippingPricingRates {
+        btc_usd,
+        bch_usd,
+        fiat_usd_rates,
+    }
+}
+
+fn convert_amount_to_asset(
+    amount: f64,
+    currency: &str,
     asset: crate::services::payments::asset::PaymentAsset,
+    rates: &nostrblue_protocol::nip99_commerce::ShippingPricingRates,
+) -> Option<(u64, bool)> {
+    use crate::services::payments::asset::PaymentAsset;
+    use nostrblue_protocol::nip99_commerce::{
+        convert_shipping_minor_exact, money_to_minor_units, normalize_currency_identity,
+    };
+    if !amount.is_finite() || amount < 0.0 {
+        return None;
+    }
+    if amount == 0.0 {
+        return Some((0, false));
+    }
+    let norm = normalize_currency_identity(currency);
+    let minor = money_to_minor_units(amount, &norm)?;
+    let target_currency = match asset {
+        PaymentAsset::BtcSats => "SATS",
+        PaymentAsset::BchSats => "BCH-SAT",
+        PaymentAsset::ScrupleGrains => "GRAINS",
+    };
+    let is_fiat = !matches!(
+        norm.as_str(),
+        "BTC" | "SATS" | "MSATS" | "BCH" | "BCH-SAT" | "XSL" | "GRAINS"
+    );
+    if let Ok(conv) = convert_shipping_minor_exact(minor, &norm, target_currency, rates) {
+        return Some((conv, is_fiat));
+    }
+    // Fallback to crate::services::btc_price helpers when rates snapshot is empty (e.g. unit tests)
+    match asset {
+        PaymentAsset::BtcSats if is_fiat => {
+            crate::services::btc_price::fiat_to_sats(amount, currency).map(|s| (s, true))
+        }
+        PaymentAsset::BchSats if is_fiat => {
+            crate::services::btc_price::fiat_to_bch_sats(amount, currency).map(|s| (s, true))
+        }
+        _ => None,
+    }
+}
+
+/// Pure, testable seller authoritative total evaluator operating on resolved catalog,
+/// shipping option, FX rates, and Event Market authorization state.
+pub(super) fn evaluate_authoritative_seller_total(
+    ctx: &SellerTotalContext<'_>,
+    resolved_products: &[(OrderItem, Product)],
+    resolved_shipping: Option<&ShippingOption>,
+    inherited_collection_shipping: &HashSet<String>,
+    verified_event_pickup: bool,
+    rates: &nostrblue_protocol::nip99_commerce::ShippingPricingRates,
 ) -> std::result::Result<(u64, bool), SellerPriceError> {
     use crate::services::payments::asset::PaymentAsset;
-    if items.is_empty() {
+    use nostrblue_protocol::nip99_commerce::{
+        convert_shipping_minor_exact, money_to_minor_units, quote_shipping_policy,
+        QuoteItemFulfillment, ShippingPolicyQuote, ShippingQuoteItem, SHIPPING_POLICY_DTAG,
+    };
+
+    if resolved_products.is_empty() {
         return Err(SellerPriceError::Unresolved("order has no items".into()));
     }
-    let my_products = MY_PRODUCTS.peek().clone();
+
     let mut total: u64 = 0;
     let mut any_fiat_quoted = false;
-    for item in items {
+    let mut has_physical_items = false;
+
+    for (item, product) in resolved_products {
         if item.quantity == 0 {
             return Err(SellerPriceError::Unresolved("item quantity is zero".into()));
         }
-        let Some(product) = my_products
-            .iter()
-            .find(|p| {
-                p.coordinate == item.product_coordinate
-                    && p.pubkey.eq_ignore_ascii_case(merchant_pubkey)
-            })
-            .cloned()
-            .or_else(|| get_cached_product_by_coord(&item.product_coordinate))
-        else {
+        if product.price_evidence_malformed {
             return Err(SellerPriceError::Unresolved(format!(
-                "listing '{}' not cached locally",
-                item.product_coordinate
+                "listing '{}' has malformed price evidence",
+                product.title
             )));
-        };
-        let unit_minor = match asset {
+        }
+        if product.shipping_adjustments_malformed {
+            return Err(SellerPriceError::Unresolved(format!(
+                "listing '{}' has malformed shipping adjustments",
+                product.title
+            )));
+        }
+        if product
+            .shipping_option_refs
+            .iter()
+            .any(|r| r.extra_cost_malformed)
+        {
+            return Err(SellerPriceError::Unresolved(format!(
+                "listing '{}' has malformed shipping extra_cost",
+                product.title
+            )));
+        }
+        if !product.format.is_digital() {
+            has_physical_items = true;
+        }
+
+        let unit_minor = match ctx.asset {
             PaymentAsset::ScrupleGrains => match product.price.to_grains() {
                 Some(g) => g,
                 None => {
@@ -752,10 +1183,13 @@ pub(super) fn compute_authoritative_seller_total(
                     native_bch
                 } else if product.price.is_fiat() {
                     any_fiat_quoted = true;
-                    crate::services::btc_price::fiat_to_bch_sats(
+                    convert_amount_to_asset(
                         product.price.amount,
                         &product.price.currency,
+                        PaymentAsset::BchSats,
+                        rates,
                     )
+                    .map(|(v, _)| v)
                     .ok_or_else(|| {
                         SellerPriceError::Unresolved(format!(
                             "BCH FX rate unavailable for {}",
@@ -779,12 +1213,24 @@ pub(super) fn compute_authoritative_seller_total(
                 if product.price.is_fiat() {
                     any_fiat_quoted = true;
                 }
-                product.price.to_sats().ok_or_else(|| {
-                    SellerPriceError::Unresolved(format!(
-                        "BTC FX rate unavailable for {}",
-                        product.price.currency
-                    ))
-                })?
+                product
+                    .price
+                    .to_sats()
+                    .or_else(|| {
+                        convert_amount_to_asset(
+                            product.price.amount,
+                            &product.price.currency,
+                            PaymentAsset::BtcSats,
+                            rates,
+                        )
+                        .map(|(v, _)| v)
+                    })
+                    .ok_or_else(|| {
+                        SellerPriceError::Unresolved(format!(
+                            "BTC FX rate unavailable for {}",
+                            product.price.currency
+                        ))
+                    })?
             }
         };
         let line_total = unit_minor
@@ -794,39 +1240,327 @@ pub(super) fn compute_authoritative_seller_total(
             .checked_add(line_total)
             .ok_or_else(|| SellerPriceError::Unresolved("order total arithmetic overflow".into()))?;
     }
-    if let Some(ship_ref) = shipping_option.map(str::trim).filter(|s| !s.is_empty()) {
-        let Some(shipping) = get_cached_shipping(ship_ref) else {
-            return Err(SellerPriceError::Unresolved(format!(
-                "shipping option '{ship_ref}' not cached locally"
-            )));
-        };
-        let ship_cost = match asset {
-            PaymentAsset::ScrupleGrains => shipping.to_grains(),
-            PaymentAsset::BchSats => {
-                if let Some(native_bch) = shipping.to_bch_sats() {
-                    Some(native_bch)
-                } else if shipping.base_price == 0.0 {
-                    Some(0)
-                } else {
+
+    let selected_ship_ref = ctx.shipping_option.map(str::trim).filter(|s| !s.is_empty());
+    match selected_ship_ref {
+        Some(ship_ref) => {
+            let norm_ship = normalize_shop_coord(ship_ref);
+            let Some(shipping) = resolved_shipping else {
+                return Err(SellerPriceError::Unresolved(format!(
+                    "shipping option '{ship_ref}' not cached locally"
+                )));
+            };
+
+            // Verify shipping coordinate authorization against ordered products, inherited
+            // Kind-30405 collections, or merchant's own weight-banded policy table.
+            // Third-party-authored `kind:30406` options referenced by the merchant's product
+            // or collection are explicitly valid per market-spec.
+            let referenced_by_product = resolved_products.iter().any(|(_, p)| {
+                p.shipping_options
+                    .iter()
+                    .any(|s| normalize_shop_coord(s) == norm_ship)
+                    || p.shipping_option_refs
+                        .iter()
+                        .any(|r| normalize_shop_coord(&r.coordinate) == norm_ship)
+            });
+            let referenced_by_collection = inherited_collection_shipping.contains(&norm_ship);
+            let is_merchant_policy_table = shipping.is_policy_table()
+                && shipping.pubkey.eq_ignore_ascii_case(ctx.merchant_pubkey)
+                && shipping.d_tag == SHIPPING_POLICY_DTAG;
+
+            if !referenced_by_product && !referenced_by_collection && !is_merchant_policy_table {
+                return Err(SellerPriceError::Unresolved(format!(
+                    "shipping option '{ship_ref}' is not referenced by ordered products or collections"
+                )));
+            }
+
+            if let Some(ref policy) = shipping.policy_table {
+                // Recompute deterministic weight-banded quote from signed policy + product weights
+                // + destination + FX rates (NEVER trust buyer-claimed shipping or shortcut to 0).
+                let addr_dest = ctx
+                    .shipping_address
+                    .and_then(parse_destination_from_shipping_address);
+                let quote_dest = ctx
+                    .shipping_quote_json
+                    .and_then(|raw| serde_json::from_str::<ShippingPolicyQuote>(raw).ok())
+                    .map(|q| q.destination);
+                let destination = match (addr_dest, quote_dest) {
+                    (Some(a), Some(q)) => {
+                        if !a.country.eq_ignore_ascii_case(&q.country) {
+                            return Err(SellerPriceError::Unresolved(
+                                "shipping quote country conflicts with shipping address".into(),
+                            ));
+                        }
+                        // Prefer structured subdivision/postal from address when present, falling back to quote
+                        nostrblue_protocol::nip99_commerce::ShippingDestination {
+                            country: a.country,
+                            subdivision: a.subdivision.or(q.subdivision),
+                            postal_code: a.postal_code.or(q.postal_code),
+                        }
+                    }
+                    (Some(a), None) => a,
+                    (None, Some(q)) => q,
+                    (None, None) => {
+                        return Err(SellerPriceError::Unresolved(
+                            "weight-banded shipping policy requires buyer destination country"
+                                .into(),
+                        ));
+                    }
+                };
+
+                let mut quote_items = Vec::with_capacity(resolved_products.len());
+                for (item, product) in resolved_products {
+                    let unit_minor = money_to_minor_units(product.price.amount, &product.price.currency)
+                        .ok_or_else(|| {
+                            SellerPriceError::Unresolved(format!(
+                                "invalid price minor units for '{}'",
+                                product.title
+                            ))
+                        })?;
+                    let subtotal_minor = unit_minor
+                        .checked_mul(item.quantity as u64)
+                        .ok_or_else(|| SellerPriceError::Unresolved("subtotal overflow".into()))?;
+                    quote_items.push(ShippingQuoteItem {
+                        is_digital: product.format.is_digital(),
+                        fulfillment: if product.format.is_digital() {
+                            QuoteItemFulfillment::Digital
+                        } else {
+                            QuoteItemFulfillment::Shipping
+                        },
+                        quantity: item.quantity,
+                        weight_grams: product.weight_grams(),
+                        shipping_weight_allowance_grams: product
+                            .shipping_adjustments
+                            .as_ref()
+                            .and_then(|a| a.weight_allowance_grams),
+                        shipping_handling: product
+                            .shipping_adjustments
+                            .as_ref()
+                            .and_then(|a| a.handling.clone()),
+                        currency: product.price.currency.clone(),
+                        subtotal_minor,
+                    });
+                }
+
+                let policy_quote =
+                    quote_shipping_policy(policy, &quote_items, &destination, rates).map_err(
+                        |err| {
+                            SellerPriceError::Unresolved(format!(
+                                "weight-banded shipping quote failed ({err:?})"
+                            ))
+                        },
+                    )?;
+                let target_currency = match ctx.asset {
+                    PaymentAsset::BtcSats => "SATS",
+                    PaymentAsset::BchSats => "BCH-SAT",
+                    PaymentAsset::ScrupleGrains => "GRAINS",
+                };
+                if !matches!(
+                    policy.currency.as_str(),
+                    "BTC" | "SATS" | "MSATS" | "BCH" | "BCH-SAT" | "XSL" | "GRAINS"
+                ) {
                     any_fiat_quoted = true;
-                    crate::services::btc_price::fiat_to_bch_sats(
-                        shipping.base_price,
-                        &shipping.currency,
-                    )
+                }
+                let ship_cost = convert_shipping_minor_exact(
+                    policy_quote.amount_minor,
+                    &policy_quote.currency,
+                    target_currency,
+                    rates,
+                )
+                .map_err(|err| {
+                    SellerPriceError::Unresolved(format!(
+                        "shipping policy currency conversion failed ({err:?})"
+                    ))
+                })?;
+                total = total
+                    .checked_add(ship_cost)
+                    .ok_or_else(|| SellerPriceError::Unresolved("shipping total overflow".into()))?;
+            } else {
+                // Flat Kind-30406 shipping option + per-product `extra_cost`.
+                let ship_cost = match ctx.asset {
+                    PaymentAsset::ScrupleGrains => shipping.to_grains(),
+                    PaymentAsset::BchSats => {
+                        if let Some(native_bch) = shipping.to_bch_sats() {
+                            Some(native_bch)
+                        } else {
+                            convert_amount_to_asset(
+                                shipping.base_price,
+                                &shipping.currency,
+                                PaymentAsset::BchSats,
+                                rates,
+                            )
+                            .map(|(v, fiat)| {
+                                if fiat {
+                                    any_fiat_quoted = true;
+                                }
+                                v
+                            })
+                        }
+                    }
+                    PaymentAsset::BtcSats => shipping.to_sats().or_else(|| {
+                        convert_amount_to_asset(
+                            shipping.base_price,
+                            &shipping.currency,
+                            PaymentAsset::BtcSats,
+                            rates,
+                        )
+                        .map(|(v, fiat)| {
+                            if fiat {
+                                any_fiat_quoted = true;
+                            }
+                            v
+                        })
+                    }),
+                }
+                .ok_or_else(|| {
+                    SellerPriceError::Unresolved(format!(
+                        "shipping option '{ship_ref}' could not be converted to settlement asset"
+                    ))
+                })?;
+                total = total
+                    .checked_add(ship_cost)
+                    .ok_or_else(|| SellerPriceError::Unresolved("shipping total overflow".into()))?;
+
+                // Add per-product `extra_cost` declared on matching `shipping_option` tags.
+                for (item, product) in resolved_products {
+                    if let Some(opt_ref) = product
+                        .shipping_option_refs
+                        .iter()
+                        .find(|r| normalize_shop_coord(&r.coordinate) == norm_ship)
+                        && let Some(extra) = opt_ref.extra_cost
+                        && extra > 0.0
+                    {
+                        let extra_currency = if !shipping.currency.trim().is_empty() {
+                            shipping.currency.as_str()
+                        } else {
+                            product.price.currency.as_str()
+                        };
+                        let (unit_extra, fiat) =
+                            convert_amount_to_asset(extra, extra_currency, ctx.asset, rates)
+                                .ok_or_else(|| {
+                                    SellerPriceError::Unresolved(format!(
+                                        "failed to convert extra_cost for '{}'",
+                                        product.title
+                                    ))
+                                })?;
+                        if fiat {
+                            any_fiat_quoted = true;
+                        }
+                        let line_extra = unit_extra
+                            .checked_mul(item.quantity as u64)
+                            .ok_or_else(|| {
+                                SellerPriceError::Unresolved("extra_cost overflow".into())
+                            })?;
+                        total = total.checked_add(line_extra).ok_or_else(|| {
+                            SellerPriceError::Unresolved("extra_cost total overflow".into())
+                        })?;
+                    }
                 }
             }
-            PaymentAsset::BtcSats => shipping.to_sats(),
         }
-        .ok_or_else(|| {
-            SellerPriceError::Unresolved(format!(
-                "shipping option '{ship_ref}' could not be converted to settlement asset"
-            ))
-        })?;
-        total = total
-            .checked_add(ship_cost)
-            .ok_or_else(|| SellerPriceError::Unresolved("shipping total overflow".into()))?;
+        None if has_physical_items => {
+            // Legitimate Event Market pickup orders omit shipping_option and carry 0 shipping
+            // ONLY once verified against authorized Event Market evidence; all other physical
+            // orders omitting shipping_option MUST fail closed.
+            if !verified_event_pickup {
+                return Err(SellerPriceError::Unresolved(
+                    "physical order omits shipping_option without verified Event Market pickup authorization"
+                        .into(),
+                ));
+            }
+        }
+        None => {}
     }
+
     Ok((total, any_fiat_quoted))
+}
+
+/// Returns `Ok((authoritative_minor_units, is_fiat_quoted))` or a fail-closed `SellerPriceError`:
+/// - `is_fiat_quoted == false` for native currency listings (exact match enforced).
+/// - `is_fiat_quoted == true` when a fiat-denominated listing is settled in BCH or BTC
+///   via live FX rates (allowing a small FX slippage tolerance during verification).
+pub(super) fn compute_authoritative_seller_total(
+    ctx: &SellerTotalContext<'_>,
+) -> std::result::Result<(u64, bool), SellerPriceError> {
+    if ctx.items.is_empty() {
+        return Err(SellerPriceError::Unresolved("order has no items".into()));
+    }
+    let my_products = if dioxus::core::Runtime::try_current().is_some() {
+        MY_PRODUCTS.peek().clone()
+    } else {
+        Vec::new()
+    };
+
+    let mut resolved_products = Vec::with_capacity(ctx.items.len());
+    let mut inherited_collection_shipping: HashSet<String> = HashSet::new();
+    for item in ctx.items {
+        let item_coord = normalize_shop_coord(&item.product_coordinate);
+        let Some(product) = my_products
+            .iter()
+            .find(|p| {
+                normalize_shop_coord(&p.coordinate) == item_coord
+                    && p.pubkey.eq_ignore_ascii_case(ctx.merchant_pubkey)
+            })
+            .cloned()
+            .or_else(|| get_cached_product_by_coord(&item_coord))
+        else {
+            return Err(SellerPriceError::Unresolved(format!(
+                "listing '{}' not cached locally",
+                item.product_coordinate
+            )));
+        };
+        // Collect inherited Kind-30406 coordinates from cached Kind-30405 collections.
+        if dioxus::core::Runtime::try_current().is_some() && !product.collections.is_empty() {
+            let my_cols = MY_COLLECTIONS.peek().clone();
+            let all_cols = ALL_COLLECTIONS.peek().clone();
+            for col_coord in &product.collections {
+                let norm_col = normalize_shop_coord(col_coord);
+                if let Some(col) = my_cols
+                    .iter()
+                    .chain(all_cols.iter())
+                    .find(|c| normalize_shop_coord(&c.coordinate) == norm_col)
+                {
+                    for s in &col.shipping_options {
+                        inherited_collection_shipping.insert(normalize_shop_coord(s));
+                    }
+                }
+            }
+        }
+        resolved_products.push((item.clone(), product));
+    }
+
+    let resolved_shipping = ctx
+        .shipping_option
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(get_cached_shipping);
+
+    let verified_event_pickup = ctx
+        .fulfillment_mode
+        .is_some_and(|m| m.eq_ignore_ascii_case("pickup"))
+        && ctx.event_market_coord.is_some_and(|mkt| {
+            let key = normalize_shop_coord(mkt);
+            dioxus::core::Runtime::try_current().is_some()
+                && EVENT_MARKETS_STORE
+                    .resolve()
+                    .peek_entry(&key)
+                    .is_some_and(|bundle| {
+                        bundle
+                            .authorized_merchants
+                            .iter()
+                            .any(|pk| pk.eq_ignore_ascii_case(ctx.merchant_pubkey))
+                    })
+        });
+
+    let rates = build_seller_shipping_rates();
+    evaluate_authoritative_seller_total(
+        ctx,
+        &resolved_products,
+        resolved_shipping.as_ref(),
+        &inherited_collection_shipping,
+        verified_event_pickup,
+        &rates,
+    )
 }
 
 /// Cryptographically / economically verify an incoming buyer payment proof across
@@ -1370,5 +2104,286 @@ mod merchant_check_tests {
         assert!(validate_payment_proof("lightning", "spark_settled:short").is_err());
         assert!(validate_payment_proof("bch_onchain", "manual_bch_payment").is_ok());
         assert!(validate_payment_proof("scruple_onchain", "manual_scruple_payment").is_ok());
+    }
+
+    #[test]
+    fn authoritative_seller_total_enforces_weight_banded_policy_extra_cost_and_physical_shipping() {
+        use crate::services::payments::asset::PaymentAsset;
+        use crate::utils::nip99::{ProductFormat, ProductPrice, ProductType, ProductVisibility, ShippingService};
+        use nostrblue_protocol::nip99_commerce::{
+            ProductShippingOptionRef, ShippingDestinationRule, ShippingPolicyTable,
+            ShippingPricingRates, ShippingWeightBand, ShippingZoneTable, SHIPPING_POLICY_DTAG,
+        };
+
+        let third_party = "77".repeat(32);
+        let tp_ship_coord = format!("30406:{third_party}:FedEx-Express");
+        let policy_coord = format!("30406:{MERCHANT}:{SHIPPING_POLICY_DTAG}");
+
+        let product = Product {
+            d_tag: "CoffeeBag".into(),
+            event_id: "11".repeat(32),
+            pubkey: MERCHANT.into(),
+            naddr: "naddr1test".into(),
+            coordinate: format!("30402:{MERCHANT}:CoffeeBag"),
+            created_at: 100,
+            published_at: None,
+            title: "Coffee Bag".into(),
+            price: ProductPrice::new(20_000.0, "sats"),
+            description: None,
+            summary: None,
+            product_type: ProductType::Simple,
+            format: ProductFormat::Physical,
+            visibility: ProductVisibility::OnSale,
+            stock: Some(10),
+            images: Vec::new(),
+            specs: Vec::new(),
+            categories: Vec::new(),
+            shipping_options: vec![tp_ship_coord.clone()],
+            shipping_option_refs: vec![ProductShippingOptionRef {
+                coordinate: tp_ship_coord.clone(),
+                d_tag: Some("FedEx-Express".into()),
+                extra_cost: Some(1_500.0),
+                extra_cost_malformed: false,
+            }],
+            shipping_adjustments: None,
+            shipping_adjustments_malformed: false,
+            price_evidence_malformed: false,
+            collections: Vec::new(),
+            parent_product: None,
+            location: None,
+            geohash: None,
+            weight: Some((500.0, "g".into())),
+            dimensions: None,
+            condition: None,
+            download_url: None,
+            license_key: None,
+            content_hash: None,
+            file_size: None,
+            file_type: None,
+            status: None,
+            content_warning: None,
+        };
+
+        let item = OrderItem {
+            product_coordinate: product.coordinate.clone(),
+            quantity: 2,
+        };
+        let rates = ShippingPricingRates {
+            btc_usd: Some(100_000.0),
+            bch_usd: Some(500.0),
+            fiat_usd_rates: std::collections::BTreeMap::from([("USD".into(), 1.0)]),
+        };
+
+        // 1. Omitted shipping_option on physical non-pickup order MUST fail closed.
+        let ctx_no_ship = SellerTotalContext {
+            items: std::slice::from_ref(&item),
+            shipping_option: None,
+            shipping_address: Some("Alice\n123 Main\nAustin, TX, 78701\nUS"),
+            shipping_quote_json: None,
+            fulfillment_mode: None,
+            event_market_coord: None,
+            merchant_pubkey: MERCHANT,
+            asset: PaymentAsset::BtcSats,
+        };
+        assert!(matches!(
+            evaluate_authoritative_seller_total(
+                &ctx_no_ship,
+                &[(item.clone(), product.clone())],
+                None,
+                &HashSet::new(),
+                false,
+                &rates,
+            ),
+            Err(SellerPriceError::Unresolved(_))
+        ));
+
+        // 2. Verified Event Market pickup allows omitted shipping_option (total = 40_000 sats).
+        let (pickup_total, _) = evaluate_authoritative_seller_total(
+            &ctx_no_ship,
+            &[(item.clone(), product.clone())],
+            None,
+            &HashSet::new(),
+            true,
+            &rates,
+        )
+        .expect("verified Event Market pickup succeeds");
+        assert_eq!(pickup_total, 40_000);
+
+        // 3. Weight-banded policy table evaluates real band price (never 0!)
+        let policy = ShippingPolicyTable {
+            version: 2,
+            title: Some("Weight Policy".into()),
+            currency: "USD".into(),
+            origin_country: "US".into(),
+            weight_allowance_grams: 0,
+            handling_minor: 0,
+            domestic: Some(ShippingZoneTable {
+                free_shipping_threshold_minor: None,
+                rules: vec![ShippingDestinationRule {
+                    country: "US".into(),
+                    subdivision: None,
+                    postal_prefix: None,
+                    bands: vec![ShippingWeightBand {
+                        max_weight_grams: 2_000,
+                        price_minor: 1_000, // $10.00 = 10_000 sats @ $100k/BTC
+                    }],
+                }],
+            }),
+            international: None,
+        };
+        let policy_opt = ShippingOption {
+            d_tag: SHIPPING_POLICY_DTAG.into(),
+            event_id: "22".repeat(32),
+            pubkey: MERCHANT.into(),
+            naddr: "naddr1pol".into(),
+            coordinate: policy_coord.clone(),
+            created_at: 100,
+            title: "Weight Policy".into(),
+            base_price: 0.0,
+            currency: "USD".into(),
+            countries: vec!["US".into()],
+            service: ShippingService::Standard,
+            policy_table: Some(policy),
+            ..Default::default()
+        };
+        assert_eq!(policy_opt.to_sats(), None);
+        assert_eq!(policy_opt.to_bch_sats(), None);
+        assert_eq!(policy_opt.to_grains(), None);
+
+        let ctx_policy = SellerTotalContext {
+            items: std::slice::from_ref(&item),
+            shipping_option: Some(&policy_coord),
+            shipping_address: Some("Alice\n123 Main\nAustin, TX, 78701\nUS"),
+            shipping_quote_json: None,
+            fulfillment_mode: Some("shipping"),
+            event_market_coord: None,
+            merchant_pubkey: MERCHANT,
+            asset: PaymentAsset::BtcSats,
+        };
+        let (policy_total, is_fiat) = evaluate_authoritative_seller_total(
+            &ctx_policy,
+            &[(item.clone(), product.clone())],
+            Some(&policy_opt),
+            &HashSet::new(),
+            false,
+            &rates,
+        )
+        .expect("weight-banded policy evaluates exact band cost");
+        assert!(is_fiat);
+        assert_eq!(policy_total, 40_000 + 10_000);
+
+        // 4. Third-party authored flat Kind-30406 referenced by product + per-item extra_cost.
+        let tp_opt = ShippingOption {
+            d_tag: "FedEx-Express".into(),
+            event_id: "33".repeat(32),
+            pubkey: third_party,
+            naddr: "naddr1tp".into(),
+            coordinate: tp_ship_coord.clone(),
+            created_at: 100,
+            title: "FedEx Express".into(),
+            base_price: 5_000.0,
+            currency: "sats".into(),
+            countries: vec!["US".into()],
+            service: ShippingService::Express,
+            carrier: Some("FedEx".into()),
+            policy_table: None,
+            ..Default::default()
+        };
+        let ctx_tp = SellerTotalContext {
+            items: std::slice::from_ref(&item),
+            shipping_option: Some(&tp_ship_coord),
+            shipping_address: Some("Alice\n123 Main\nAustin, TX, 78701\nUS"),
+            shipping_quote_json: None,
+            fulfillment_mode: Some("shipping"),
+            event_market_coord: None,
+            merchant_pubkey: MERCHANT,
+            asset: PaymentAsset::BtcSats,
+        };
+        let (tp_total, _) = evaluate_authoritative_seller_total(
+            &ctx_tp,
+            &[(item.clone(), product)],
+            Some(&tp_opt),
+            &HashSet::new(),
+            false,
+            &rates,
+        )
+        .expect("third-party referenced 30406 + extra_cost succeeds");
+        assert_eq!(tp_total, 40_000 + 5_000 + (1_500 * 2));
+    }
+
+    #[test]
+    fn parse_string_typed_kind16_json_rumors_and_reject_conflicts() {
+        use nostr::event::{Kind, Tag, UnsignedEvent};
+        use nostr::key::Keys;
+        use nostr::types::Timestamp;
+
+        let keys = Keys::generate();
+        let make_rumor = |content: &str, tags: Vec<Tag>| {
+            UnsignedEvent::new(
+                keys.public_key(),
+                Timestamp::from(1_700_000_000),
+                Kind::Custom(16),
+                tags,
+                content,
+            )
+        };
+        // 1. payment_request JSON rumor carries invoice in content and flags kind="payment_request"
+        let pr_rumor = make_rumor(
+            r#"{"invoice":"lnbc100n1ptest","amountSats":10,"note":"Pay soon"}"#,
+            vec![
+                Tag::custom("type", vec!["payment_request".to_string()]),
+                Tag::custom("order", vec!["ord-99".to_string()]),
+            ],
+        );
+        let parsed_pr = parse_order_message_from_rumor(&pr_rumor).expect("payment_request parses");
+        assert_eq!(parsed_pr.get_type(), Some(OrderMessageType::PaymentRequest));
+        assert_eq!(
+            parsed_pr.payload.get("kind").and_then(|v| v.as_str()),
+            Some("payment_request")
+        );
+        assert_eq!(
+            parsed_pr.payload.get("reference").and_then(|v| v.as_str()),
+            Some("lnbc100n1ptest")
+        );
+
+        // 2. shipping_update without status tag defaults to "shipped" when carrier/tracking present
+        let ship_rumor = make_rumor(
+            r#"{"carrier":"USPS","trackingNumber":"9400111899","trackingUrl":"https://tools.usps.com/go/TrackConfirmAction?tLabels=9400111899"}"#,
+            vec![
+                Tag::custom("type", vec!["shipping_update".to_string()]),
+                Tag::custom("order", vec!["ord-99".to_string()]),
+            ],
+        );
+        let parsed_ship = parse_order_message_from_rumor(&ship_rumor).expect("shipping_update parses");
+        assert_eq!(parsed_ship.get_type(), Some(OrderMessageType::ShippingUpdate));
+        assert_eq!(
+            parsed_ship.payload.get("status").and_then(|v| v.as_str()),
+            Some("shipped")
+        );
+        assert_eq!(
+            parsed_ship.payload.get("tracking_number").and_then(|v| v.as_str()),
+            Some("9400111899")
+        );
+
+        // 3. receipt maps distinctly to PaymentReceipt (not Message)
+        let rcpt_rumor = make_rumor(
+            r#"{"preimage":"aa","paymentHash":"bb","status":"paid"}"#,
+            vec![
+                Tag::custom("type", vec!["receipt".to_string()]),
+                Tag::custom("order", vec!["ord-99".to_string()]),
+            ],
+        );
+        let parsed_rcpt = parse_order_message_from_rumor(&rcpt_rumor).expect("receipt parses");
+        assert_eq!(parsed_rcpt.get_type(), Some(OrderMessageType::PaymentReceipt));
+
+        // 4. Conflicting orderId between tag and JSON is rejected
+        let conflict_rumor = make_rumor(
+            r#"{"orderId":"ord-OTHER","status":"confirmed"}"#,
+            vec![
+                Tag::custom("type", vec!["status_update".to_string()]),
+                Tag::custom("order", vec!["ord-99".to_string()]),
+            ],
+        );
+        assert!(parse_order_message_from_rumor(&conflict_rumor).is_none());
     }
 }

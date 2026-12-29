@@ -1259,8 +1259,11 @@ pub async fn cancel_buyer_pending_order(order_id: &str, reason: Option<&str>) ->
             .iter_mut()
             .find(|o| o.order_id == order_id)
             .ok_or("Order not found")?;
-        if order.status != OrderStatus::Pending || order.paid_at.is_some() {
-            return Err("Only unpaid pending orders can be cancelled directly by the buyer".into());
+        if order.paid_at.is_some()
+            || order.payment_verified_at.is_some()
+            || matches!(order.status, OrderStatus::Cancelled | OrderStatus::Completed)
+        {
+            return Err("Only unpaid open orders can be cancelled directly by the buyer".into());
         }
         order.status = OrderStatus::Cancelled;
         order.updated_at = now;

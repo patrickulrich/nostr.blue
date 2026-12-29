@@ -792,7 +792,10 @@ pub fn reduce_event_market_auth_dag(
 }
 
 /// Resolve the set of merchants authorized via v2 organizer-signed `kind 3841`
-/// DAG transitions (with automatic fallback to legacy v1 merchant-signed `3841`).
+/// DAG transitions. Legacy v1 merchant-signed `3841` fallback is strictly
+/// restricted to v1 rosters (`roster.protocol_version < 2`); v2 rosters require
+/// real organizer-signed `seq=0` DAG grants for EVERY merchant (including a
+/// self-selling organizer).
 pub fn resolve_authorized_merchants_v2(
     roster: &EventMarketRoster,
     transitions: &[EventMarketAuthTransition],
@@ -800,17 +803,6 @@ pub fn resolve_authorized_merchants_v2(
 ) -> HashMap<String, EventAuthReductionState> {
     let mut results = HashMap::new();
     for pk in &roster.merchant_pubkeys {
-        if pk == &roster.organizer_pubkey {
-            results.insert(
-                pk.clone(),
-                EventAuthReductionState::Active {
-                    tip_id: roster.event_id.clone(),
-                    seq: 0,
-                },
-            );
-            continue;
-        }
-
         let state = reduce_event_market_auth_dag(
             &roster.coordinate,
             &roster.organizer_pubkey,
@@ -818,8 +810,8 @@ pub fn resolve_authorized_merchants_v2(
             transitions,
             deleted_event_ids,
         );
-        if matches!(state, EventAuthReductionState::Missing) {
-            // Legacy v1 fallback: latest merchant-signed 3841 for this market
+        if roster.protocol_version < 2 && matches!(state, EventAuthReductionState::Missing) {
+            // Legacy v1 fallback ONLY on v1 rosters: latest merchant-signed 3841 for this market
             let latest_v1 = transitions
                 .iter()
                 .filter(|t| {
@@ -1623,6 +1615,60 @@ mod tests {
             repaired,
             EventAuthReductionState::Active { seq: 2, .. }
         ));
+
+        // P0-29: v2 roster MUST reject merchant self-signed v1 Kind-3841 fallback
+        // AND must require a real seq=0 Kind-3841 for a self-selling organizer.
+        let v1_self_ev = EventBuilder::new(Kind::Custom(KIND_EVENT_MARKET_AUTH), "")
+            .tags(build_event_market_auth_tags(
+                &market_coord,
+                &org_pk,
+                EventMarketAuthState::Active,
+            ))
+            .finalize(&merchant)
+            .unwrap();
+        let v1_self_transition = parse_event_market_auth_v2(&v1_self_ev).unwrap();
+        assert!(!v1_self_transition.is_v2);
+
+        let v2_roster = EventMarketRoster {
+            event_id: "1".repeat(64),
+            d_tag: "mkt".into(),
+            coordinate: market_coord.clone(),
+            naddr: "naddr1mkt".into(),
+            organizer_pubkey: org_pk.clone(),
+            schedule_coordinate: Some(format!("31923:{org_pk}:sched")),
+            status: EventMarketStatus::Open,
+            title: "Test Market".into(),
+            summary: None,
+            description: None,
+            banner: None,
+            location: None,
+            geohash: None,
+            pickup_instructions: None,
+            merchant_pubkeys: vec![org_pk.clone(), merch_pk.clone()],
+            merchants: Vec::new(),
+            tags: Vec::new(),
+            protocol_version: 2,
+            prev_event_id: None,
+            organizer_fee: None,
+            created_at: 100,
+        };
+        let v2_states = resolve_authorized_merchants_v2(
+            &v2_roster,
+            std::slice::from_ref(&v1_self_transition),
+            &HashSet::new(),
+        );
+        assert_eq!(v2_states.get(&merch_pk), Some(&EventAuthReductionState::Missing));
+        assert_eq!(v2_states.get(&org_pk), Some(&EventAuthReductionState::Missing));
+
+        // v1 roster still allows legacy v1 merchant-signed fallback
+        let mut v1_roster = v2_roster.clone();
+        v1_roster.protocol_version = 1;
+        let v1_states = resolve_authorized_merchants_v2(
+            &v1_roster,
+            std::slice::from_ref(&v1_self_transition),
+            &HashSet::new(),
+        );
+        assert!(v1_states.get(&merch_pk).is_some_and(EventAuthReductionState::is_active));
     }
 
     #[test]

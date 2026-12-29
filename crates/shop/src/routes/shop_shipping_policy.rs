@@ -34,6 +34,7 @@ const POLICY_CURRENCIES: &[(&str, &str)] = &[
 fn default_policy() -> ShippingPolicyTable {
     ShippingPolicyTable {
         version: 2,
+        title: Some("Standard Shipping Policy".to_string()),
         currency: "USD".to_string(),
         origin_country: "US".to_string(),
         weight_allowance_grams: 0,
@@ -164,6 +165,10 @@ pub fn ShopShippingPolicy() -> Element {
         let i_free = intl_free_minor.read().trim().parse::<u64>().ok();
         ShippingPolicyTable {
             version: 2,
+            title: {
+                let t = title.read().trim().to_string();
+                (!t.is_empty()).then_some(t)
+            },
             currency: currency.read().clone(),
             origin_country: origin_country.read().trim().to_ascii_uppercase(),
             weight_allowance_grams: 0,
@@ -540,7 +545,7 @@ fn ZoneRulesEditor(
                                     label { class: "text-[11px] font-semibold text-muted-foreground", "Subdivision (opt)" }
                                     input {
                                         r#type: "text",
-                                        placeholder: "e.g., AK, HI",
+                                        placeholder: "e.g., USAK, USHI (or AK, HI)",
                                         class: "w-full px-2.5 py-1.5 rounded-lg border border-border bg-background",
                                         value: "{rule.subdivision.clone().unwrap_or_default()}",
                                         oninput: move |e| {

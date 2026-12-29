@@ -371,9 +371,16 @@ pub fn get_cached_products() -> Vec<Product> {
         .collect()
 }
 
+/// Normalize an addressable coordinate (`kind:pubkey:d-tag`) by lowercasing ONLY
+/// the 64-hex pubkey while preserving exact NIP-01 case sensitivity of the `d`-tag.
+pub fn normalize_shop_coord(coord: &str) -> String {
+    nostrblue_protocol::nip99_commerce::normalize_coordinate(coord)
+        .unwrap_or_else(|| coord.trim().to_string())
+}
+
 /// Get a product from O(1) `PRODUCTS_STORE` (or fallback cache) by coordinate.
 pub fn get_cached_product_by_coord(coordinate: &str) -> Option<Product> {
-    let key = coordinate.trim().to_ascii_lowercase();
+    let key = normalize_shop_coord(coordinate);
     if dioxus::core::Runtime::try_current().is_some()
         && let Some(p) = PRODUCTS_STORE.resolve().peek_entry(&key)
     {
@@ -383,20 +390,20 @@ pub fn get_cached_product_by_coord(coordinate: &str) -> Option<Product> {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
-        .find(|(_, p)| p.coordinate.eq_ignore_ascii_case(&key))
+        .find(|(_, p)| normalize_shop_coord(&p.coordinate) == key)
         .map(|(_, p)| p.clone())
 }
 
 /// Tracked O(1) read of a product's reactive review summary bucket (for `ProductCard`).
 pub fn get_product_reviews_tracked(product_coordinate: &str) -> Option<ReviewSummaryBucket> {
     dioxus::core::Runtime::try_current()?;
-    let key = product_coordinate.trim().to_ascii_lowercase();
+    let key = normalize_shop_coord(product_coordinate);
     PRODUCT_REVIEWS_STORE.resolve().get_tracked(&key)
 }
 
 /// Cache a product into both O(1) `PRODUCTS_STORE` and `PRODUCTS_CACHE` (newest-wins).
 pub fn cache_product(product: Product) {
-    let coord_key = product.coordinate.to_ascii_lowercase();
+    let coord_key = normalize_shop_coord(&product.coordinate);
     if dioxus::core::Runtime::try_current().is_some() {
         let store = PRODUCTS_STORE.resolve();
         let should_insert = store
@@ -435,7 +442,7 @@ pub fn evict_cached_product(naddr: &str, coordinate: &str) {
         .unwrap_or_else(|e| e.into_inner())
         .pop(&naddr.to_string());
     if dioxus::core::Runtime::try_current().is_some() {
-        let key = coordinate.trim().to_ascii_lowercase();
+        let key = normalize_shop_coord(coordinate);
         let _ = PRODUCTS_STORE.resolve().remove_entry(&key);
     }
 }
@@ -450,7 +457,7 @@ pub fn get_cached_shipping(naddr_or_coord: &str) -> Option<ShippingOption> {
     {
         return Some(opt);
     }
-    let key = naddr_or_coord.trim().to_ascii_lowercase();
+    let key = normalize_shop_coord(naddr_or_coord);
     if dioxus::core::Runtime::try_current().is_some()
         && let Some(opt) = SHIPPING_STORE.resolve().peek_entry(&key)
     {
@@ -461,14 +468,14 @@ pub fn get_cached_shipping(naddr_or_coord: &str) -> Option<ShippingOption> {
         .unwrap_or_else(|e| e.into_inner())
         .iter()
         .find(|(_, opt)| {
-            opt.coordinate.eq_ignore_ascii_case(&key) || opt.naddr.eq_ignore_ascii_case(&key)
+            normalize_shop_coord(&opt.coordinate) == key || opt.naddr.eq_ignore_ascii_case(&key)
         })
         .map(|(_, opt)| opt.clone())
 }
 
 /// Cache a shipping option into both `SHIPPING_STORE` and `SHIPPING_CACHE`.
 pub fn cache_shipping(shipping: ShippingOption) {
-    let coord_key = shipping.coordinate.to_ascii_lowercase();
+    let coord_key = normalize_shop_coord(&shipping.coordinate);
     if dioxus::core::Runtime::try_current().is_some() {
         let store = SHIPPING_STORE.resolve();
         let should_insert = store
@@ -486,7 +493,7 @@ pub fn cache_shipping(shipping: ShippingOption) {
 /// Cache an Event Market bundle into `EVENT_MARKETS_STORE`.
 pub fn cache_event_market_bundle(bundle: EventMarketBundle) {
     if dioxus::core::Runtime::try_current().is_some() {
-        let key = bundle.roster.coordinate.to_ascii_lowercase();
+        let key = normalize_shop_coord(&bundle.roster.coordinate);
         EVENT_MARKETS_STORE.resolve().insert_entry(key, bundle);
     }
 }
@@ -503,14 +510,14 @@ pub async fn fetch_shipping_options(coordinates: &[String]) -> Result<Vec<Shippi
     let mut seen_coords = HashSet::new();
 
     for coord in coordinates {
-        let key = coord.trim().to_ascii_lowercase();
+        let key = normalize_shop_coord(coord);
         if !seen_coords.insert(key.clone()) {
             continue;
         }
         if let Some(hit) = get_cached_shipping(&key) {
             cached_hits.push(hit);
         }
-        let parts: Vec<&str> = coord.split(':').collect();
+        let parts: Vec<&str> = coord.trim().split(':').collect();
         if parts.len() >= 3
             && parts[0] == "30406"
             && let Ok(pubkey) = PublicKey::from_hex(parts[1])
@@ -533,7 +540,7 @@ pub async fn fetch_shipping_options(coordinates: &[String]) -> Result<Vec<Shippi
     let now = now_secs();
     let mut by_coord: HashMap<String, ShippingOption> = cached_hits
         .into_iter()
-        .map(|o| (o.coordinate.to_ascii_lowercase(), o))
+        .map(|o| (normalize_shop_coord(&o.coordinate), o))
         .collect();
 
     if let Ok(events) = nostr_client::fetch_with_client(
@@ -549,7 +556,7 @@ pub async fn fetch_shipping_options(coordinates: &[String]) -> Result<Vec<Shippi
             }
             if let Ok(shipping) = parse_shipping(&event) {
                 cache_shipping(shipping.clone());
-                let key = shipping.coordinate.to_ascii_lowercase();
+                let key = normalize_shop_coord(&shipping.coordinate);
                 by_coord
                     .entry(key)
                     .and_modify(|prev| {
@@ -1404,7 +1411,7 @@ pub async fn delete_shipping_option(d_tag: &str) -> Result<()> {
     if dioxus::core::Runtime::try_current().is_some() {
         let _ = SHIPPING_STORE
             .resolve()
-            .remove_entry(&coordinate.to_ascii_lowercase());
+            .remove_entry(&normalize_shop_coord(&coordinate));
     }
     Ok(())
 }

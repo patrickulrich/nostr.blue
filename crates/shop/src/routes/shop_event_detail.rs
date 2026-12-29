@@ -138,12 +138,9 @@ pub fn ShopEventDetail(naddr: String) -> Element {
                         let _ = profiles::fetch_profiles_batch(prefetch).await;
                     });
 
-                    // Fetch products for authorized merchants (or all invited merchants if auths pending).
-                    let vendors: Vec<String> = if !b.authorized_merchants.is_empty() {
-                        b.authorized_merchants.iter().cloned().collect()
-                    } else {
-                        b.roster.merchant_pubkeys.clone()
-                    };
+                    // Fetch products ONLY for organizer-authorized merchants (never fall back
+                    // to unapproved/revoked roster entries).
+                    let vendors: Vec<String> = b.authorized_merchants.iter().cloned().collect();
                     let mut loaded_prods = Vec::new();
                     for vpk in vendors.into_iter().take(16) {
                         if let Ok(list) = shop_store::fetch_products_by_merchant(&vpk, 40).await {

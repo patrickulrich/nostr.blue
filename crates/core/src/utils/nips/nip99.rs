@@ -212,8 +212,10 @@ impl OrderStatus {
     #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Option<Self> {
         match s.trim().to_lowercase().as_str() {
-            "pending" | "invoiced" => Some(OrderStatus::Pending),
-            "confirmed" | "accepted" | "paid" => Some(OrderStatus::Confirmed),
+            // Merchant "accepted" / "invoiced" on a Pay-Later order does NOT imply
+            // payment settlement; keep unpaid orders in Pending so Pay/Cancel UI stays live.
+            "pending" | "invoiced" | "accepted" => Some(OrderStatus::Pending),
+            "confirmed" | "paid" => Some(OrderStatus::Confirmed),
             "processing" | "shipped" => Some(OrderStatus::Processing),
             "completed" | "complete" | "delivered" => Some(OrderStatus::Completed),
             "cancelled" | "canceled" => Some(OrderStatus::Cancelled),
@@ -275,6 +277,8 @@ pub enum OrderMessageType {
     StatusUpdate = 3,
     ShippingUpdate = 4,
     Message = 5,
+    /// Distinct payment confirmation / receipt (`"receipt"` / `"payment_receipt"`).
+    PaymentReceipt = 6,
 }
 impl OrderMessageType {
     /// Parse from numeric type value (per market-spec protocol)
@@ -286,20 +290,22 @@ impl OrderMessageType {
             3 => Some(OrderMessageType::StatusUpdate),
             4 => Some(OrderMessageType::ShippingUpdate),
             5 => Some(OrderMessageType::Message),
+            6 => Some(OrderMessageType::PaymentReceipt),
             _ => None,
         }
     }
     /// Parse from string representation
     #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Option<Self> {
-        match s.to_lowercase().as_str() {
+        match s.trim().to_lowercase().as_str() {
             "order" | "order_creation" => Some(OrderMessageType::OrderCreation),
             "payment" | "payment_request" | "payment_proof" => {
                 Some(OrderMessageType::PaymentRequest)
             }
             "status" | "status_update" => Some(OrderMessageType::StatusUpdate),
             "shipping" | "shipping_update" => Some(OrderMessageType::ShippingUpdate),
-            "message" | "receipt" => Some(OrderMessageType::Message),
+            "message" => Some(OrderMessageType::Message),
+            "receipt" | "payment_receipt" => Some(OrderMessageType::PaymentReceipt),
             _ => None,
         }
     }
@@ -311,6 +317,7 @@ impl OrderMessageType {
             OrderMessageType::StatusUpdate => 3,
             OrderMessageType::ShippingUpdate => 4,
             OrderMessageType::Message => 5,
+            OrderMessageType::PaymentReceipt => 2,
         }
     }
     /// Convert to string for JSON serialization
@@ -321,6 +328,7 @@ impl OrderMessageType {
             OrderMessageType::StatusUpdate => "status",
             OrderMessageType::ShippingUpdate => "shipping",
             OrderMessageType::Message => "message",
+            OrderMessageType::PaymentReceipt => "receipt",
         }
     }
 }
@@ -553,6 +561,9 @@ pub struct Product {
     /// Optional per-product weight allowance and handling adjustments (v2 shipping policies).
     #[serde(default)]
     pub shipping_adjustments: Option<ProductShippingAdjustments>,
+    /// True if the listing carries a malformed or duplicate `shipping_adjustments` tag.
+    #[serde(default)]
+    pub shipping_adjustments_malformed: bool,
     /// True if the listing carries duplicate `price` tags or conflicting legacy JSON price fields.
     #[serde(default)]
     pub price_evidence_malformed: bool,
@@ -748,8 +759,12 @@ impl ShippingOption {
             || self.currency.eq_ignore_ascii_case("bch_sat")
     }
     /// Convert shipping price to Bitcoin Cash satoshis.
-    /// Free shipping (`base_price == 0.0`) returns `Some(0)` regardless of currency.
+    /// Weight-banded policy tables MUST be quoted via `quote_shipping_policy` (always `None` here).
+    /// Free flat shipping (`base_price == 0.0`) returns `Some(0)` regardless of currency.
     pub fn to_bch_sats(&self) -> Option<u64> {
+        if self.is_policy_table() {
+            return None;
+        }
         if self.base_price < 0.0 || !self.base_price.is_finite() {
             return None;
         }
@@ -771,8 +786,12 @@ impl ShippingOption {
         None
     }
     /// Convert shipping price to Scruple grains.
-    /// Free shipping (`base_price == 0.0`) returns `Some(0)` regardless of currency.
+    /// Weight-banded policy tables MUST be quoted via `quote_shipping_policy` (always `None` here).
+    /// Free flat shipping (`base_price == 0.0`) returns `Some(0)` regardless of currency.
     pub fn to_grains(&self) -> Option<u64> {
+        if self.is_policy_table() {
+            return None;
+        }
         if self.base_price < 0.0 || !self.base_price.is_finite() {
             return None;
         }
@@ -793,9 +812,13 @@ impl ShippingOption {
         }
         None
     }
-    /// Convert shipping price to satoshis
-    /// Returns None if currency is not supported or conversion fails
+    /// Convert shipping price to satoshis.
+    /// Weight-banded policy tables MUST be quoted via `quote_shipping_policy` (always `None` here).
+    /// Returns None if currency is not supported or conversion fails.
     pub fn to_sats(&self) -> Option<u64> {
+        if self.is_policy_table() {
+            return None;
+        }
         if self.base_price < 0.0 || !self.base_price.is_finite() {
             return None;
         }
@@ -1223,10 +1246,10 @@ pub fn parse_product(event: &Event) -> Result<Product, String> {
     // plus lenient fallback to legacy flat `shipping` region tags.
     let shipping_option_refs =
         nostrblue_protocol::nip99_commerce::parse_product_shipping_option_refs(event);
-    let shipping_adjustments =
-        nostrblue_protocol::nip99_commerce::parse_product_shipping_adjustments(event)
-            .ok()
-            .flatten();
+    let shipping_adjustments_res =
+        nostrblue_protocol::nip99_commerce::parse_product_shipping_adjustments(event);
+    let shipping_adjustments_malformed = shipping_adjustments_res.is_err();
+    let shipping_adjustments = shipping_adjustments_res.ok().flatten();
     let mut shipping_options: Vec<String> = shipping_option_refs
         .iter()
         .map(|r| r.coordinate.clone())
@@ -1287,6 +1310,7 @@ pub fn parse_product(event: &Event) -> Result<Product, String> {
         shipping_options,
         shipping_option_refs,
         shipping_adjustments,
+        shipping_adjustments_malformed,
         price_evidence_malformed,
         collections,
         parent_product,

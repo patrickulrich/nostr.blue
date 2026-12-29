@@ -63,6 +63,14 @@ pub enum ProductAuthorityIssue {
     MissingMerchantInbox {
         merchant_pubkey: String,
     },
+    UnverifiedListing {
+        title: String,
+        coordinate: String,
+        reason: String,
+    },
+    UnavailableAuthority {
+        reason: String,
+    },
 }
 
 impl ProductAuthorityIssue {
@@ -113,6 +121,10 @@ impl ProductAuthorityIssue {
                     crate::utils::format::format_npub_short(merchant_pubkey)
                 )
             }
+            Self::UnverifiedListing { title, reason, .. } => {
+                format!("\"{title}\" could not be verified live on relays ({reason}).")
+            }
+            Self::UnavailableAuthority { reason } => reason.clone(),
         }
     }
 }
@@ -187,19 +199,51 @@ pub async fn run_checkout_authority_preflight(
         discovery_authors.push(bpk);
     }
 
-    // 1. Build parallel filters: live products, deletions, shipping options, and indexer discovery.
+    // 1. Build parallel filters: live products, deletions, shipping options (including third-party
+    //    referenced `30406:` coords per market-spec), and indexer discovery.
+    let mut shipping_authors: Vec<PublicKey> = merchant_pks.clone();
+    let mut shipping_author_hex: HashSet<String> = merchant_hex_set.clone();
+    let mut third_party_shipping_filters: Vec<Filter> = Vec::new();
+    let mut seen_tp_coords: HashSet<String> = HashSet::new();
+    for item in items {
+        for raw_coord in &item.product.shipping_options {
+            let norm = normalize_shop_coord(raw_coord);
+            let parts: Vec<&str> = norm.splitn(3, ':').collect();
+            if parts.len() == 3
+                && parts[0] == "30406"
+                && let Ok(ship_pk) = PublicKey::from_hex(parts[1])
+                && !merchant_hex_set.contains(parts[1])
+                && seen_tp_coords.insert(norm.clone())
+            {
+                if shipping_author_hex.insert(parts[1].to_string()) {
+                    shipping_authors.push(ship_pk);
+                }
+                third_party_shipping_filters.push(
+                    Filter::new()
+                        .kind(Kind::Custom(KIND_SHIPPING))
+                        .author(ship_pk)
+                        .identifier(parts[2])
+                        .limit(1),
+                );
+            }
+        }
+    }
+
     let del_filter = Filter::new()
         .kind(Kind::EventDeletion)
-        .authors(merchant_pks.clone())
+        .authors(shipping_authors)
         .custom_tags(
             SingleLetterTag::from_char('k').unwrap(),
             [KIND_PRODUCT.to_string(), KIND_SHIPPING.to_string()],
         )
         .limit(200);
-    let shipping_filter = Filter::new()
-        .kind(Kind::Custom(KIND_SHIPPING))
-        .authors(merchant_pks.clone())
-        .limit(100);
+    let mut shipping_filters = vec![
+        Filter::new()
+            .kind(Kind::Custom(KIND_SHIPPING))
+            .authors(merchant_pks.clone())
+            .limit(100),
+    ];
+    shipping_filters.extend(third_party_shipping_filters);
     let indexer_filter = Filter::new()
         .kinds([
             Kind::Metadata,
@@ -218,8 +262,14 @@ pub async fn run_checkout_authority_preflight(
         .filter_map(|u| nostr::types::url::RelayUrl::parse(u.as_str()).ok())
         .map(|u| (u, prod_filters.clone()))
         .collect();
+    let has_commerce_prod_targets = !commerce_prod_targets.is_empty();
+    let commerce_ship_targets: Vec<_> = marketplace_urls
+        .iter()
+        .filter_map(|u| nostr::types::url::RelayUrl::parse(u.as_str()).ok())
+        .map(|u| (u, shipping_filters.clone()))
+        .collect();
 
-    let (pool_prods, commerce_prods, del_res, ship_res, discovery_res) = futures::join!(
+    let (pool_prods, commerce_prods, del_res, ship_res, commerce_ship_res, discovery_res) = futures::join!(
         nostr_client::fetch_with_client(
             &client,
             nostr_client::FetchTarget::Auto(prod_filters),
@@ -244,9 +294,21 @@ pub async fn run_checkout_authority_preflight(
         ),
         nostr_client::fetch_with_client(
             &client,
-            nostr_client::FetchTarget::Auto(vec![shipping_filter]),
+            nostr_client::FetchTarget::Auto(shipping_filters),
             nostr_client::FetchProfile::Ui,
         ),
+        async {
+            if commerce_ship_targets.is_empty() {
+                Ok(Vec::new())
+            } else {
+                nostr_client::fetch_with_client(
+                    &client,
+                    nostr_client::FetchTarget::Targeted(commerce_ship_targets),
+                    nostr_client::FetchProfile::Discovery,
+                )
+                .await
+            }
+        },
         crate::stores::relay::nip65::fetch_events_from_indexers(
             &client,
             indexer_filter,
@@ -254,12 +316,29 @@ pub async fn run_checkout_authority_preflight(
         ),
     );
 
-    // 2. Build fresh deletion index & feed central event_cache
-    let del_events: Vec<NostrEvent> = del_res.unwrap_or_default();
+    let mut transport_issues: Vec<ProductAuthorityIssue> = Vec::new();
+    let del_events: Vec<NostrEvent> = match del_res {
+        Ok(evs) => evs,
+        Err(e) => {
+            log::warn!("Checkout authority deletion fetch failed: {e}");
+            transport_issues.push(ProductAuthorityIssue::UnavailableAuthority {
+                reason: "Could not verify merchant deletion status from relays. Retry before paying.".to_string(),
+            });
+            Vec::new()
+        }
+    };
     crate::stores::event_cache::warm_events_from_db(&del_events);
     let deletion_index = ProductDeletionIndex::from_events(&del_events);
 
-    // 3. Collect newest verified product revision per coordinate
+    let pool_prods_failed = pool_prods.is_err();
+    let commerce_prods_failed = has_commerce_prod_targets && commerce_prods.is_err();
+    if pool_prods_failed && (!has_commerce_prod_targets || commerce_prods_failed) {
+        transport_issues.push(ProductAuthorityIssue::UnavailableAuthority {
+            reason: "Could not fetch live product listings from relays. Check your connection and retry.".to_string(),
+        });
+    }
+
+    // 3. Collect newest verified product revision per exact-case-d-tag normalized coordinate
     let mut newest_event_by_coord: HashMap<String, NostrEvent> = HashMap::new();
     for batch in [pool_prods.unwrap_or_default(), commerce_prods.unwrap_or_default()] {
         for ev in batch {
@@ -267,7 +346,7 @@ pub async fn run_checkout_authority_preflight(
                 continue;
             }
             if let Ok(parsed) = parse_product(&ev) {
-                let key = parsed.coordinate.to_ascii_lowercase();
+                let key = normalize_shop_coord(&parsed.coordinate);
                 newest_event_by_coord
                     .entry(key)
                     .and_modify(|prev| {
@@ -280,36 +359,47 @@ pub async fn run_checkout_authority_preflight(
         }
     }
 
-    // 4. Parse merchant shipping policies & flat options
+    // 4. Parse merchant & third-party shipping policies & flat options
     let mut shipping_by_merchant: HashMap<String, HashMap<String, ShippingOption>> = HashMap::new();
-    for ev in ship_res.unwrap_or_default() {
-        if nostrblue_protocol::event::is_event_expired_at(&ev, now_ts.as_secs())
-            || ev.verify().is_err()
-        {
-            continue;
-        }
-        if let Ok(opt) = parse_shipping(&ev) {
-            let coord_key = opt.coordinate.to_ascii_lowercase();
-            let deleted = deletion_index.is_deleted(&DeletionCandidate {
-                event_id: opt.event_id.clone(),
-                author_pubkey: opt.pubkey.clone(),
-                coordinate: Some(coord_key.clone()),
-                created_at: opt.created_at,
-            });
-            if deleted {
+    let mut all_live_shipping_by_coord: HashMap<String, ShippingOption> = HashMap::new();
+    for batch in [ship_res.unwrap_or_default(), commerce_ship_res.unwrap_or_default()] {
+        for ev in batch {
+            if nostrblue_protocol::event::is_event_expired_at(&ev, now_ts.as_secs())
+                || ev.verify().is_err()
+            {
                 continue;
             }
-            cache_shipping(opt.clone());
-            shipping_by_merchant
-                .entry(opt.pubkey.to_ascii_lowercase())
-                .or_default()
-                .entry(opt.d_tag.clone())
-                .and_modify(|prev| {
-                    if opt.created_at > prev.created_at {
-                        *prev = opt.clone();
-                    }
-                })
-                .or_insert(opt);
+            if let Ok(opt) = parse_shipping(&ev) {
+                let coord_key = normalize_shop_coord(&opt.coordinate);
+                let deleted = deletion_index.is_deleted(&DeletionCandidate {
+                    event_id: opt.event_id.clone(),
+                    author_pubkey: opt.pubkey.clone(),
+                    coordinate: Some(coord_key.clone()),
+                    created_at: opt.created_at,
+                });
+                if deleted {
+                    continue;
+                }
+                cache_shipping(opt.clone());
+                all_live_shipping_by_coord
+                    .entry(coord_key)
+                    .and_modify(|prev| {
+                        if opt.created_at > prev.created_at {
+                            *prev = opt.clone();
+                        }
+                    })
+                    .or_insert_with(|| opt.clone());
+                shipping_by_merchant
+                    .entry(opt.pubkey.to_ascii_lowercase())
+                    .or_default()
+                    .entry(opt.d_tag.clone())
+                    .and_modify(|prev| {
+                        if opt.created_at > prev.created_at {
+                            *prev = opt.clone();
+                        }
+                    })
+                    .or_insert(opt);
+            }
         }
     }
 
@@ -335,6 +425,21 @@ pub async fn run_checkout_authority_preflight(
                     }
                 } else {
                     auth.flat_shipping_options.push(opt);
+                }
+            }
+        }
+        // Also attach any verified third-party Kind-30406 flat options referenced by this merchant's items.
+        for item in items.iter().filter(|i| i.product.pubkey.eq_ignore_ascii_case(pk_hex)) {
+            for raw_coord in &item.product.shipping_options {
+                let norm = normalize_shop_coord(raw_coord);
+                if let Some(opt) = all_live_shipping_by_coord.get(&norm)
+                    && !opt.is_policy_table()
+                    && !auth
+                        .flat_shipping_options
+                        .iter()
+                        .any(|existing| normalize_shop_coord(&existing.coordinate) == norm)
+                {
+                    auth.flat_shipping_options.push(opt.clone());
                 }
             }
         }
@@ -391,7 +496,7 @@ pub async fn run_checkout_authority_preflight(
     }
 
     // 6. Evaluate every cart item against live revisions, tombstones, expiration, and stock
-    let mut issues: Vec<ProductAuthorityIssue> = Vec::new();
+    let mut issues: Vec<ProductAuthorityIssue> = transport_issues;
     let mut refreshed_products: HashMap<String, Product> = HashMap::new();
 
     if buyer_pk.is_some() && !buyer_has_dm_inbox {
@@ -406,26 +511,54 @@ pub async fn run_checkout_authority_preflight(
     }
 
     for item in items {
-        let coord_lower = item.product.coordinate.to_ascii_lowercase();
-        let live_ev = newest_event_by_coord.get(&coord_lower);
+        let coord_key = normalize_shop_coord(&item.product.coordinate);
+        let live_ev = newest_event_by_coord.get(&coord_key);
 
-        let (live_product, is_expired) = if let Some(ev) = live_ev {
-            let expired = nostrblue_protocol::event::is_event_expired_at(ev, now_ts.as_secs());
-            match parse_product(ev) {
-                Ok(p) => {
-                    cache_product(p.clone());
-                    (p, expired)
-                }
-                Err(_) => (item.product.clone(), expired),
+        // Check tombstones against the cached snapshot first so a deleted listing that relays
+        // already purged surfaces clearly as Deleted rather than generic UnverifiedListing.
+        let cached_deleted = deletion_index.is_deleted(&DeletionCandidate {
+            event_id: item.product.event_id.clone(),
+            author_pubkey: item.product.pubkey.clone(),
+            coordinate: Some(coord_key.clone()),
+            created_at: item.product.created_at,
+        }) || crate::stores::shop_store::feeds::is_product_deleted_in_cache(&item.product);
+        if cached_deleted && live_ev.is_none() {
+            issues.push(ProductAuthorityIssue::Deleted {
+                title: item.product.title.clone(),
+                coordinate: item.product.coordinate.clone(),
+            });
+            continue;
+        }
+
+        let Some(ev) = live_ev else {
+            issues.push(ProductAuthorityIssue::UnverifiedListing {
+                title: item.product.title.clone(),
+                coordinate: item.product.coordinate.clone(),
+                reason: "live listing event not found on connected relays".to_string(),
+            });
+            continue;
+        };
+
+        let is_expired = nostrblue_protocol::event::is_event_expired_at(ev, now_ts.as_secs());
+        let live_product = match parse_product(ev) {
+            Ok(p) => {
+                cache_product(p.clone());
+                p
             }
-        } else {
-            (item.product.clone(), false)
+            Err(e) => {
+                issues.push(ProductAuthorityIssue::UnverifiedListing {
+                    title: item.product.title.clone(),
+                    coordinate: item.product.coordinate.clone(),
+                    reason: format!("live listing failed validation: {e}"),
+                });
+                continue;
+            }
         };
 
         let is_deleted = deletion_index.is_deleted(&DeletionCandidate {
             event_id: live_product.event_id.clone(),
             author_pubkey: live_product.pubkey.clone(),
-            coordinate: Some(coord_lower.clone()),
+            coordinate: Some(coord_key.clone()),
             created_at: live_product.created_at,
         }) || crate::stores::shop_store::feeds::is_product_deleted_in_cache(&live_product);
 
@@ -478,7 +611,7 @@ pub async fn run_checkout_authority_preflight(
             });
         }
 
-        refreshed_products.insert(coord_lower, live_product);
+        refreshed_products.insert(coord_key, live_product);
     }
 
     let ok = !issues.iter().any(ProductAuthorityIssue::is_blocking);

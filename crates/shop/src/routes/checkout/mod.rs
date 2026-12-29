@@ -41,6 +41,7 @@ pub fn ShopCheckout() -> Element {
     let form = use_store(CheckoutFormState::default);
     use_context_provider(|| form);
     let mut preflight = use_signal(|| Option::<shop_store::CheckoutPreflightReport>::None);
+    let mut preflight_error = use_signal(|| Option::<String>::None);
     let mut verifying = use_signal(|| false);
     let mut merchant_payments = use_signal(Vec::<MerchantPayment>::new);
     let mut all_merchants_have_route = use_signal(|| false);
@@ -93,8 +94,9 @@ pub fn ShopCheckout() -> Element {
     let active_items_for_preflight = active_items.clone();
     use_effect(use_reactive(&preflight_dep, move |_| {
         let items_now = active_items_for_preflight.clone();
+        preflight.set(None);
+        preflight_error.set(None);
         if items_now.is_empty() {
-            preflight.set(None);
             verifying.set(false);
             return;
         }
@@ -109,6 +111,9 @@ pub fn ShopCheckout() -> Element {
                 }
                 Err(e) => {
                     log::warn!("Checkout authority preflight failed: {e}");
+                    if !preflight_guard.is_stale(stamp) {
+                        preflight_error.set(Some(e));
+                    }
                 }
             }
             if !preflight_guard.is_stale(stamp) {
@@ -540,6 +545,7 @@ pub fn ShopCheckout() -> Element {
                                     has_physical_shipping,
                                     has_disallowed_digital,
                                     preflight: preflight.read().clone(),
+                                    preflight_error: preflight_error.read().clone(),
                                     verifying: *verifying.read(),
                                     on_reverify: move |_| { preflight_nonce.bump(); },
                                 }

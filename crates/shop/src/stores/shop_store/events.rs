@@ -783,6 +783,28 @@ pub async fn publish_event_market(data: EventMarketFormData) -> Result<String> {
     .await
     .map_err(|e| format!("Failed to publish event market roster: {e}"))?;
 
+    // 3. Publish a real organizer-signed `seq = 0` Active Kind-3841 grant for the
+    //    self-selling organizer so v2 clients and subsequent revocations have a valid root.
+    let market_coord = format!("{KIND_EVENT_MARKET}:{pubkey}:{d_tag}");
+    if merchants
+        .iter()
+        .any(|m| m.pubkey.eq_ignore_ascii_case(&pubkey))
+    {
+        let auth_tags = build_event_market_auth_v2_tags(
+            &market_coord,
+            &pubkey,
+            EventMarketAuthState::Active,
+            0,
+            &[],
+            None,
+        );
+        publish_commerce_builder(
+            EventBuilder::new(Kind::Custom(KIND_EVENT_MARKET_AUTH), "").tags(auth_tags),
+        )
+        .await
+        .map_err(|e| format!("Failed to publish organizer self-authorization: {e}"))?;
+    }
+
     let naddr = nostrblue_protocol::event::build_naddr(KIND_EVENT_MARKET, &pubkey, &d_tag)
         .unwrap_or_default();
     Ok(naddr)

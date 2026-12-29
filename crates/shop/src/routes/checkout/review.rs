@@ -27,6 +27,7 @@ pub fn ReviewStep(
     has_physical_shipping: bool,
     has_disallowed_digital: bool,
     preflight: Option<shop_store::CheckoutPreflightReport>,
+    preflight_error: Option<String>,
     verifying: bool,
     on_reverify: EventHandler<()>,
 ) -> Element {
@@ -36,6 +37,12 @@ pub fn ReviewStep(
     let has_blocking = preflight
         .as_ref()
         .is_some_and(|r| !r.blocking_issues().is_empty());
+    let can_continue = !verifying
+        && preflight.is_some()
+        && preflight_error.is_none()
+        && !has_blocking
+        && !has_disallowed_digital
+        && !active_items.is_empty();
 
     rsx! {
         div { class: "space-y-5",
@@ -77,6 +84,7 @@ pub fn ReviewStep(
             // Live authority pre-flight verification banner
             CheckoutAuthorityBanner {
                 report: preflight,
+                error: preflight_error,
                 verifying,
                 on_reverify,
             }
@@ -228,16 +236,21 @@ pub fn ReviewStep(
 
             button {
                 r#type: "button",
-                disabled: has_blocking || has_disallowed_digital || active_items.is_empty(),
+                disabled: !can_continue,
                 class: "w-full py-3.5 rounded-2xl text-sm font-semibold bg-primary text-primary-foreground hover:bg-primary/90 disabled:opacity-50 transition cursor-pointer",
                 onclick: move |_| {
+                    if !can_continue {
+                        return;
+                    }
                     if has_physical_shipping {
                         form.step().set(CheckoutStep::Shipping);
                     } else {
                         form.step().set(CheckoutStep::Payment);
                     }
                 },
-                if has_physical_shipping {
+                if verifying {
+                    "Verifying Live Listings..."
+                } else if has_physical_shipping {
                     "Continue to Shipping & Presets"
                 } else {
                     "Continue to Payment"

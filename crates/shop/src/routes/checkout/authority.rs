@@ -9,6 +9,7 @@ use dioxus::prelude::*;
 #[component]
 pub fn CheckoutAuthorityBanner(
     report: Option<CheckoutPreflightReport>,
+    #[props(default)] error: Option<String>,
     verifying: bool,
     on_reverify: EventHandler<()>,
 ) -> Element {
@@ -17,6 +18,28 @@ pub fn CheckoutAuthorityBanner(
             div { class: "rounded-2xl border border-border/80 bg-card px-4 py-3 flex items-center gap-2.5 text-xs text-muted-foreground",
                 SpinnerIcon { class: "w-4 h-4 animate-spin text-primary shrink-0" }
                 span { "Verifying live listing availability, stock, pricing, and merchant NIP-17 inboxes..." }
+            }
+        };
+    }
+
+    if let Some(err) = error {
+        return rsx! {
+            div { class: "rounded-2xl border border-destructive/40 bg-destructive/10 p-4 space-y-2 text-xs",
+                div { class: "flex items-center justify-between gap-2",
+                    div { class: "flex items-center gap-2 font-bold text-destructive",
+                        AlertTriangleIcon { class: "w-4 h-4 shrink-0" }
+                        span { "Live Listing Verification Failed" }
+                    }
+                    button {
+                        r#type: "button",
+                        disabled: verifying,
+                        class: "inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-destructive text-destructive-foreground font-semibold cursor-pointer",
+                        onclick: move |_| on_reverify.call(()),
+                        RefreshIcon { class: "w-3 h-3" }
+                        "Retry Verification"
+                    }
+                }
+                p { class: "text-destructive/90", "{err}" }
             }
         };
     }

@@ -42,24 +42,79 @@ pub struct ShippingZoneTable {
     pub rules: Vec<ShippingDestinationRule>,
 }
 
-/// Merchant weight-banded shipping policy (`kind 30406`, `conduit_shipping_table` v1/v2).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Merchant weight-banded shipping policy (`kind 30406` v1/v2).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShippingPolicyTable {
     #[serde(default = "default_policy_version")]
     pub version: u8,
+    #[serde(default)]
+    pub title: Option<String>,
     pub currency: String,
     pub origin_country: String,
-    /// v1 policy-level packing allowance (0 in v2, where products carry per-item allowance).
+    /// v1 policy-level packing allowance (forbidden on v2 wire payloads).
     #[serde(default)]
     pub weight_allowance_grams: u64,
-    /// v1 policy-level handling fee in minor units (0 in v2, where products carry per-item handling).
+    /// v1 policy-level handling fee in minor units (forbidden on v2 wire payloads).
     #[serde(default)]
     pub handling_minor: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub domestic: Option<ShippingZoneTable>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub international: Option<ShippingZoneTable>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WireShippingPolicyV1<'a> {
+    version: u8,
+    title: &'a str,
+    currency: &'a str,
+    origin_country: &'a str,
+    weight_allowance_grams: u64,
+    handling_minor: u64,
+    domestic: &'a Option<ShippingZoneTable>,
+    international: &'a Option<ShippingZoneTable>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WireShippingPolicyV2<'a> {
+    version: u8,
+    title: &'a str,
+    currency: &'a str,
+    origin_country: &'a str,
+    domestic: &'a Option<ShippingZoneTable>,
+    international: &'a Option<ShippingZoneTable>,
+}
+
+impl Serialize for ShippingPolicyTable {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let title = self.title.as_deref().map(str::trim).unwrap_or("");
+        if self.version == 1 {
+            WireShippingPolicyV1 {
+                version: 1,
+                title,
+                currency: &self.currency,
+                origin_country: &self.origin_country,
+                weight_allowance_grams: self.weight_allowance_grams,
+                handling_minor: self.handling_minor,
+                domestic: &self.domestic,
+                international: &self.international,
+            }
+            .serialize(serializer)
+        } else {
+            WireShippingPolicyV2 {
+                version: self.version,
+                title,
+                currency: &self.currency,
+                origin_country: &self.origin_country,
+                domestic: &self.domestic,
+                international: &self.international,
+            }
+            .serialize(serializer)
+        }
+    }
 }
 
 fn default_policy_version() -> u8 {
@@ -81,7 +136,10 @@ impl ShippingPolicyTable {
         set.into_iter().collect()
     }
 
-    /// Normalize country/subdivision/postal fields and sort weight bands ascending.
+    /// Normalize country/subdivision/postal fields, enforce Open Markets v1/v2
+    /// structural invariants (zone partitioning, unique destinations, strictly
+    /// increasing weight bands, country-prefixed ISO 3166-2 subdivisions), and
+    /// validate band ordering.
     pub fn normalized(&self) -> Result<Self, String> {
         if self.version != 1 && self.version != 2 {
             return Err(format!("Unsupported shipping policy version {}", self.version));
@@ -94,33 +152,83 @@ impl ShippingPolicyTable {
         if origin_country.len() != 2 || !origin_country.chars().all(|c| c.is_ascii_alphabetic()) {
             return Err("Invalid origin country ISO code".to_string());
         }
-        let normalize_zone = |zone: &ShippingZoneTable| -> Result<ShippingZoneTable, String> {
+        let title = self
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let normalize_zone = |zone: &ShippingZoneTable,
+                              is_domestic: bool|
+         -> Result<ShippingZoneTable, String> {
             let mut rules = Vec::with_capacity(zone.rules.len());
+            let mut seen_destinations: BTreeSet<(String, Option<String>, Option<String>)> =
+                BTreeSet::new();
             for rule in &zone.rules {
                 let country = rule.country.trim().to_ascii_uppercase();
                 if country.len() != 2 || !country.chars().all(|c| c.is_ascii_alphabetic()) {
                     return Err(format!("Invalid rule country '{}'", rule.country));
+                }
+                if is_domestic && country != origin_country {
+                    return Err(format!(
+                        "Domestic rule country '{country}' must match originCountry '{origin_country}'"
+                    ));
+                }
+                if !is_domestic && country == origin_country {
+                    return Err(format!(
+                        "International rule country '{country}' must not match originCountry '{origin_country}'"
+                    ));
                 }
                 if rule.bands.is_empty() {
                     return Err(format!("Rule for {country} has no weight bands"));
                 }
                 let mut bands = rule.bands.clone();
                 bands.sort_compact_by_key(|b| b.max_weight_grams);
-                if bands.iter().any(|b| b.max_weight_grams == 0) {
-                    return Err("Band max_weight_grams must be > 0".to_string());
+                let mut prev_max = 0u64;
+                for b in &bands {
+                    if b.max_weight_grams == 0 {
+                        return Err("Band max_weight_grams must be > 0".to_string());
+                    }
+                    if b.max_weight_grams <= prev_max {
+                        return Err(format!(
+                            "Rule for {country} has duplicate or non-increasing maxWeightGrams ({})",
+                            b.max_weight_grams
+                        ));
+                    }
+                    prev_max = b.max_weight_grams;
+                }
+                let subdivision = match rule.subdivision.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(raw_sub) => {
+                        let norm = normalize_subdivision_for_country(&country, raw_sub);
+                        if !is_valid_prefixed_subdivision(&country, &norm) {
+                            return Err(format!(
+                                "Invalid subdivision '{}' for country '{country}' (expected {country}<CODE>)",
+                                raw_sub
+                            ));
+                        }
+                        Some(norm)
+                    }
+                    None => None,
+                };
+                let postal_prefix = rule
+                    .postal_prefix
+                    .as_deref()
+                    .map(normalize_postal)
+                    .filter(|s| !s.is_empty());
+                if !seen_destinations.insert((
+                    country.clone(),
+                    subdivision.clone(),
+                    postal_prefix.clone(),
+                )) {
+                    return Err(format!(
+                        "Duplicate destination rule for {country}/{:?}/{:?}",
+                        subdivision, postal_prefix
+                    ));
                 }
                 rules.push(ShippingDestinationRule {
                     country,
-                    subdivision: rule
-                        .subdivision
-                        .as_deref()
-                        .map(normalize_subdivision)
-                        .filter(|s| !s.is_empty()),
-                    postal_prefix: rule
-                        .postal_prefix
-                        .as_deref()
-                        .map(normalize_postal)
-                        .filter(|s| !s.is_empty()),
+                    subdivision,
+                    postal_prefix,
                     bands,
                 });
             }
@@ -129,11 +237,15 @@ impl ShippingPolicyTable {
                 rules,
             })
         };
-        let domestic = self.domestic.as_ref().map(normalize_zone).transpose()?;
+        let domestic = self
+            .domestic
+            .as_ref()
+            .map(|z| normalize_zone(z, true))
+            .transpose()?;
         let international = self
             .international
             .as_ref()
-            .map(normalize_zone)
+            .map(|z| normalize_zone(z, false))
             .transpose()?;
         if domestic.as_ref().is_none_or(|z| z.rules.is_empty())
             && international.as_ref().is_none_or(|z| z.rules.is_empty())
@@ -142,6 +254,7 @@ impl ShippingPolicyTable {
         }
         Ok(Self {
             version: self.version,
+            title,
             currency,
             origin_country,
             weight_allowance_grams: if self.version == 1 {
@@ -160,7 +273,8 @@ impl ShippingPolicyTable {
     }
 }
 
-/// Parse an optional weight-banded [`ShippingPolicyTable`] from a `kind 30406` event.
+/// Parse an optional weight-banded [`ShippingPolicyTable`] from a `kind 30406` event,
+/// enforcing Kind-30406 wire schema & structural invariants.
 pub fn parse_shipping_policy_table(event: &Event) -> Result<Option<ShippingPolicyTable>, String> {
     let tags: Vec<&[String]> = event
         .tags
@@ -174,6 +288,39 @@ pub fn parse_shipping_policy_table(event: &Event) -> Result<Option<ShippingPolic
     if tags.len() > 1 {
         return Err("Duplicate shipping policy table tag".to_string());
     }
+    let d_tag = event
+        .tags
+        .iter()
+        .find(|t| t.as_slice().first().map(String::as_str) == Some("d"))
+        .and_then(|t| t.as_slice().get(1))
+        .map(|s| s.trim())
+        .unwrap_or("");
+    if d_tag != SHIPPING_POLICY_DTAG {
+        return Err(format!(
+            "Shipping policy d-tag must be '{SHIPPING_POLICY_DTAG}', got '{d_tag}'"
+        ));
+    }
+    let service_tag = event
+        .tags
+        .iter()
+        .find(|t| t.as_slice().first().map(String::as_str) == Some("service"))
+        .and_then(|t| t.as_slice().get(1))
+        .map(|s| s.trim())
+        .unwrap_or("");
+    if !service_tag.eq_ignore_ascii_case("standard") {
+        return Err(format!(
+            "Shipping policy service tag must be 'standard', got '{service_tag}'"
+        ));
+    }
+    let title_tag = event
+        .tags
+        .iter()
+        .find(|t| t.as_slice().first().map(String::as_str) == Some("title"))
+        .and_then(|t| t.as_slice().get(1))
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .ok_or("Missing required 'title' tag on shipping policy")?;
+
     let slice = tags[0];
     let ver: u8 = slice
         .get(1)
@@ -183,27 +330,53 @@ pub fn parse_shipping_policy_table(event: &Event) -> Result<Option<ShippingPolic
         return Err(format!("Unsupported shipping policy table version {ver}"));
     }
     let raw_json = slice.get(2).ok_or("Missing shipping policy table JSON")?;
+    let raw_val: serde_json::Value = serde_json::from_str(raw_json)
+        .map_err(|e| format!("Invalid shipping policy JSON: {e}"))?;
+    let obj = raw_val
+        .as_object()
+        .ok_or("Shipping policy JSON payload must be an object")?;
+    if ver == 2 && (obj.contains_key("weightAllowanceGrams") || obj.contains_key("handlingMinor")) {
+        return Err(
+            "v2 shipping policy JSON must not contain v1-only weightAllowanceGrams/handlingMinor"
+                .to_string(),
+        );
+    }
     let mut parsed: ShippingPolicyTable =
-        serde_json::from_str(raw_json).map_err(|e| format!("Invalid shipping policy JSON: {e}"))?;
+        serde_json::from_value(raw_val).map_err(|e| format!("Invalid shipping policy JSON: {e}"))?;
     parsed.version = ver;
+    if parsed
+        .title
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .is_empty()
+    {
+        parsed.title = Some(title_tag.to_string());
+    }
     parsed.normalized().map(Some)
 }
 
 /// Build compliant `kind 30406` tags for publishing a weight-banded [`ShippingPolicyTable`].
 ///
-/// Intentionally omits top-level `["price", ...]` so flat-only legacy clients do not mischarge band #1.
+/// Intentionally omits top-level `["price", ...]` (so flat-only legacy clients do not
+/// mischarge band #1) and omits non-standard `alt` tags.
 pub fn build_shipping_policy_tags(
     title: &str,
     policy: &ShippingPolicyTable,
 ) -> Result<Vec<Tag>, String> {
-    let normalized = policy.normalized()?;
+    let trimmed_title = title.trim();
+    if trimmed_title.is_empty() {
+        return Err("Shipping policy title is required".to_string());
+    }
+    let mut with_title = policy.clone();
+    with_title.title = Some(trimmed_title.to_string());
+    let normalized = with_title.normalized()?;
     let countries = normalized.advertised_countries();
     let json = serde_json::to_string(&normalized)
         .map_err(|e| format!("Failed to serialize shipping policy: {e}"))?;
     let mut tags = vec![
         Tag::identifier(SHIPPING_POLICY_DTAG),
-        Tag::custom("title", vec![title.trim().to_string()]),
-        Tag::custom("alt", vec![format!("Shipping policy: {}", title.trim())]),
+        Tag::custom("title", vec![trimmed_title.to_string()]),
         Tag::custom("service", vec!["standard".to_string()]),
         Tag::custom(
             WIRE_TAG_SHIPPING_TABLE,
@@ -465,14 +638,182 @@ pub fn money_to_minor_units(amount: f64, currency: &str) -> Option<u64> {
     Some(minor as u64)
 }
 
-fn normalize_subdivision(raw: &str) -> String {
-    raw.trim()
-        .to_ascii_uppercase()
+fn is_valid_prefixed_subdivision(country: &str, normalized: &str) -> bool {
+    let cc = country.trim().to_ascii_uppercase();
+    cc.len() == 2
+        && normalized.starts_with(&cc)
+        && (3..=8).contains(&normalized.len())
+        && normalized.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+}
+
+/// Normalize a subdivision (state / province / territory) into canonical
+/// country-prefixed ISO 3166-2 compact form (`<CC><SUBDIV>`, matching
+/// `/^[A-Z]{2}[A-Z0-9]{1,6}$/`, e.g. `"USAK"`, `"USHI"`, `"CAON"`).
+///
+/// Accepts full state/province names (`"Alaska"` -> `"USAK"`), bare codes
+/// (`"AK"` -> `"USAK"`), hyphenated ISO 3166-2 (`"US-AK"` -> `"USAK"`), or
+/// already-prefixed compact codes (`"USAK"` -> `"USAK"`).
+pub fn normalize_subdivision_for_country(country: &str, raw: &str) -> String {
+    let cc = country.trim().to_ascii_uppercase();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || cc.len() != 2 || !cc.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return String::new();
+    }
+
+    // 1. Check hyphenated ISO 3166-2 first (`US-AK`, `CA-ON`, `AU-NSW`, `DE-BY`).
+    if let Some((prefix, rest)) = trimmed.split_once('-') {
+        let p = prefix.trim().to_ascii_uppercase();
+        let r: String = rest
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .map(|c| c.to_ascii_uppercase())
+            .collect();
+        if p == cc && (1..=6).contains(&r.len()) {
+            return format!("{cc}{r}");
+        }
+    }
+
+    // 2. Normalize full names for common multi-region countries before compacting.
+    let collapsed_name: String = trimmed
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    let named_code: Option<&'static str> = match cc.as_str() {
+        "US" => match collapsed_name.as_str() {
+            "alabama" => Some("AL"),
+            "alaska" => Some("AK"),
+            "arizona" => Some("AZ"),
+            "arkansas" => Some("AR"),
+            "california" => Some("CA"),
+            "colorado" => Some("CO"),
+            "connecticut" => Some("CT"),
+            "delaware" => Some("DE"),
+            "district of columbia" | "washington dc" | "washington, dc" | "washington d.c." => Some("DC"),
+            "florida" => Some("FL"),
+            "georgia" => Some("GA"),
+            "hawaii" | "hawai'i" => Some("HI"),
+            "idaho" => Some("ID"),
+            "illinois" => Some("IL"),
+            "indiana" => Some("IN"),
+            "iowa" => Some("IA"),
+            "kansas" => Some("KS"),
+            "kentucky" => Some("KY"),
+            "louisiana" => Some("LA"),
+            "maine" => Some("ME"),
+            "maryland" => Some("MD"),
+            "massachusetts" => Some("MA"),
+            "michigan" => Some("MI"),
+            "minnesota" => Some("MN"),
+            "mississippi" => Some("MS"),
+            "missouri" => Some("MO"),
+            "montana" => Some("MT"),
+            "nebraska" => Some("NE"),
+            "nevada" => Some("NV"),
+            "new hampshire" => Some("NH"),
+            "new jersey" => Some("NJ"),
+            "new mexico" => Some("NM"),
+            "new york" => Some("NY"),
+            "north carolina" => Some("NC"),
+            "north dakota" => Some("ND"),
+            "ohio" => Some("OH"),
+            "oklahoma" => Some("OK"),
+            "oregon" => Some("OR"),
+            "pennsylvania" => Some("PA"),
+            "rhode island" => Some("RI"),
+            "south carolina" => Some("SC"),
+            "south dakota" => Some("SD"),
+            "tennessee" => Some("TN"),
+            "texas" => Some("TX"),
+            "utah" => Some("UT"),
+            "vermont" => Some("VT"),
+            "virginia" => Some("VA"),
+            "washington" => Some("WA"),
+            "west virginia" => Some("WV"),
+            "wisconsin" => Some("WI"),
+            "wyoming" => Some("WY"),
+            "puerto rico" => Some("PR"),
+            "guam" => Some("GU"),
+            "american samoa" => Some("AS"),
+            "u.s. virgin islands" | "us virgin islands" | "virgin islands" => Some("VI"),
+            "northern mariana islands" => Some("MP"),
+            _ => None,
+        },
+        "CA" => match collapsed_name.as_str() {
+            "alberta" => Some("AB"),
+            "british columbia" => Some("BC"),
+            "manitoba" => Some("MB"),
+            "new brunswick" => Some("NB"),
+            "newfoundland and labrador" | "newfoundland" => Some("NL"),
+            "northwest territories" => Some("NT"),
+            "nova scotia" => Some("NS"),
+            "nunavut" => Some("NU"),
+            "ontario" => Some("ON"),
+            "prince edward island" => Some("PE"),
+            "quebec" | "québec" => Some("QC"),
+            "saskatchewan" => Some("SK"),
+            "yukon" => Some("YT"),
+            _ => None,
+        },
+        "AU" => match collapsed_name.as_str() {
+            "australian capital territory" => Some("ACT"),
+            "new south wales" => Some("NSW"),
+            "northern territory" => Some("NT"),
+            "queensland" => Some("QLD"),
+            "south australia" => Some("SA"),
+            "tasmania" => Some("TAS"),
+            "victoria" => Some("VIC"),
+            "western australia" => Some("WA"),
+            _ => None,
+        },
+        "GB" => match collapsed_name.as_str() {
+            "england" => Some("ENG"),
+            "northern ireland" => Some("NIR"),
+            "scotland" => Some("SCT"),
+            "wales" => Some("WLS"),
+            _ => None,
+        },
+        "DE" => match collapsed_name.as_str() {
+            "baden-wuerttemberg" | "baden-württemberg" => Some("BW"),
+            "bavaria" | "bayern" => Some("BY"),
+            "berlin" => Some("BE"),
+            "brandenburg" => Some("BB"),
+            "bremen" => Some("HB"),
+            "hamburg" => Some("HH"),
+            "hesse" | "hessen" => Some("HE"),
+            "lower saxony" | "niedersachsen" => Some("NI"),
+            "mecklenburg-vorpommern" => Some("MV"),
+            "north rhine-westphalia" | "nordrhein-westfalen" => Some("NW"),
+            "rhineland-palatinate" | "rheinland-pfalz" => Some("RP"),
+            "saarland" => Some("SL"),
+            "saxony" | "sachsen" => Some("SN"),
+            "saxony-anhalt" | "sachsen-anhalt" => Some("ST"),
+            "schleswig-holstein" => Some("SH"),
+            "thuringia" | "thüringen" => Some("TH"),
+            _ => None,
+        },
+        _ => None,
+    };
+    if let Some(code) = named_code {
+        return format!("{cc}{code}");
+    }
+
+    // 3. Compact alphanumeric form: already prefixed (`USAK`) or bare (`AK` -> `USAK`).
+    let compact: String = trimmed
         .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == ' ')
-        .collect::<String>()
-        .trim()
-        .to_string()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    if compact.is_empty() {
+        return String::new();
+    }
+    if compact.starts_with(&cc) && (3..=8).contains(&compact.len()) {
+        return compact;
+    }
+    if (1..=6).contains(&compact.len()) {
+        return format!("{cc}{compact}");
+    }
+    compact
 }
 
 fn normalize_postal(raw: &str) -> String {
@@ -525,12 +866,13 @@ pub fn quote_shipping_policy(
         }
     }
 
+    let dest_country = destination.country.trim().to_ascii_uppercase();
     let dest = ShippingDestination {
-        country: destination.country.trim().to_ascii_uppercase(),
+        country: dest_country.clone(),
         subdivision: destination
             .subdivision
             .as_deref()
-            .map(normalize_subdivision)
+            .map(|s| normalize_subdivision_for_country(&dest_country, s))
             .filter(|s| !s.is_empty()),
         postal_code: destination
             .postal_code
@@ -724,6 +1066,7 @@ mod tests {
     fn sample_policy() -> ShippingPolicyTable {
         ShippingPolicyTable {
             version: 2,
+            title: Some("Standard Policy".into()),
             currency: "USD".into(),
             origin_country: "US".into(),
             weight_allowance_grams: 0,
@@ -785,8 +1128,24 @@ mod tests {
     fn test_shipping_policy_roundtrip_and_precedence() {
         let policy = sample_policy();
         let tags = build_shipping_policy_tags("Standard Policy", &policy).unwrap();
-        // Top-level price tag MUST be omitted
+        // Top-level price tag and non-standard alt tag MUST be omitted
         assert!(!tags.iter().any(|t| t.kind() == "price"));
+        assert!(!tags.iter().any(|t| t.kind() == "alt"));
+        let table_json = tags
+            .iter()
+            .find(|t| t.as_slice().first().map(String::as_str) == Some(WIRE_TAG_SHIPPING_TABLE))
+            .and_then(|t| t.as_slice().get(2))
+            .expect("shipping table JSON tag");
+        let wire: serde_json::Value = serde_json::from_str(table_json).unwrap();
+        assert_eq!(wire.get("title").and_then(|v| v.as_str()), Some("Standard Policy"));
+        assert!(wire.get("weightAllowanceGrams").is_none());
+        assert!(wire.get("handlingMinor").is_none());
+        // Subdivisions serialize in canonical country-prefixed ISO 3166-2 form ("USAK").
+        assert_eq!(
+            wire["domestic"]["rules"][1]["subdivision"].as_str(),
+            Some("USAK")
+        );
+
         let keys = Keys::generate();
         let ev = EventBuilder::new(Kind::Custom(KIND_SHIPPING), "")
             .tags(tags)
@@ -794,6 +1153,20 @@ mod tests {
             .unwrap();
         let parsed = parse_shipping_policy_table(&ev).unwrap().unwrap();
         assert_eq!(parsed.advertised_countries(), vec!["CA", "US"]);
+        assert_eq!(parsed.title.as_deref(), Some("Standard Policy"));
+
+        // Verify explicit null emission when international is absent
+        let mut domestic_only = policy.clone();
+        domestic_only.international = None;
+        let dom_tags = build_shipping_policy_tags("Domestic Only", &domestic_only).unwrap();
+        let dom_json = dom_tags
+            .iter()
+            .find(|t| t.as_slice().first().map(String::as_str) == Some(WIRE_TAG_SHIPPING_TABLE))
+            .and_then(|t| t.as_slice().get(2))
+            .unwrap();
+        let dom_wire: serde_json::Value = serde_json::from_str(dom_json).unwrap();
+        assert!(dom_wire.as_object().unwrap().contains_key("international"));
+        assert!(dom_wire.get("international").unwrap().is_null());
 
         let rates = ShippingPricingRates {
             btc_usd: Some(100_000.0),
@@ -814,13 +1187,28 @@ mod tests {
             subtotal_minor: 5_000,
         };
 
+        // Full state name "Alaska" or bare "ak" or "US-AK" matches "USAK" remote rate!
+        let q_alaska_full = quote_shipping_policy(
+            &parsed,
+            std::slice::from_ref(&item),
+            &ShippingDestination {
+                country: "us".into(),
+                subdivision: Some("Alaska".into()),
+                postal_code: None,
+            },
+            &rates,
+        )
+        .unwrap();
+        assert_eq!(q_alaska_full.band_price_minor, 1900);
+        assert_eq!(q_alaska_full.rule.subdivision.as_deref(), Some("USAK"));
+
         // Postal prefix 995 beats AK subdivision which beats US default
         let q_ak_zip = quote_shipping_policy(
             &parsed,
             std::slice::from_ref(&item),
             &ShippingDestination {
                 country: "us".into(),
-                subdivision: Some("ak".into()),
+                subdivision: Some("US-AK".into()),
                 postal_code: Some("99501".into()),
             },
             &rates,
@@ -830,6 +1218,28 @@ mod tests {
         assert_eq!(q_ak_zip.handling_minor, 150);
         assert_eq!(q_ak_zip.amount_minor, 1650);
         assert_eq!(q_ak_zip.amount_sats, Some(16_500)); // $16.50 @ $100k/BTC
+
+        // Structural validation rejects forbidden v2 fields, wrong d-tag, and cross-zone countries
+        let mut bad_zone = policy.clone();
+        bad_zone.domestic.as_mut().unwrap().rules[0].country = "CA".into();
+        assert!(bad_zone.normalized().is_err());
+
+        let v2_with_v1_fields = EventBuilder::new(Kind::Custom(KIND_SHIPPING), "")
+            .tags(vec![
+                Tag::identifier(SHIPPING_POLICY_DTAG),
+                Tag::custom("title", vec!["Bad v2".to_string()]),
+                Tag::custom("service", vec!["standard".to_string()]),
+                Tag::custom(
+                    WIRE_TAG_SHIPPING_TABLE,
+                    vec![
+                        "2".to_string(),
+                        r#"{"version":2,"title":"Bad v2","currency":"USD","originCountry":"US","weightAllowanceGrams":10,"domestic":{"rules":[{"country":"US","bands":[{"maxWeightGrams":500,"priceMinor":500}]}]},"international":null}"#.to_string(),
+                    ],
+                ),
+            ])
+            .finalize(&keys)
+            .unwrap();
+        assert!(parse_shipping_policy_table(&v2_with_v1_fields).is_err());
 
         // Free shipping kicks in at $100 subtotal
         let mut big = item.clone();

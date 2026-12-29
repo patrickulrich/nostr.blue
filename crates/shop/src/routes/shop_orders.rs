@@ -273,7 +273,11 @@ pub fn ShopOrders() -> Element {
                                                 .unwrap_or_else(|| format_npub_short(&merchant_pk));
                                             let (flow_lbl, flow_cls) = flow_kind_badge(order.flow_kind());
                                             let is_unpaid = order.paid_at.is_none()
-                                                && order.status == OrderStatus::Pending;
+                                                && order.payment_verified_at.is_none()
+                                                && !matches!(
+                                                    order.status,
+                                                    OrderStatus::Cancelled | OrderStatus::Completed
+                                                );
                                             let can_cancel = is_unpaid;
                                             let can_request_refund = order.paid_at.is_some()
                                                 && !order.refund_requested
@@ -629,14 +633,38 @@ fn BuyerPendingPaymentBox(
     #[cfg(feature = "scruple")]
     let mut scruplepay_modal_open = use_signal(|| false);
     let has_bch_request = bch_addr.is_some();
-    let bolt11 = order
+    let raw_bolt11 = order
         .payment_request
         .as_deref()
+        .map(str::trim)
         .filter(|s| {
             let l = s.to_ascii_lowercase();
             l.starts_with("lnbc") || l.starts_with("lntb")
-        })
-        .map(str::to_string);
+        });
+    let (bolt11, bolt11_validation_error): (Option<String>, Option<String>) = match raw_bolt11 {
+        Some(raw) => {
+            if order.amount_sats == 0 {
+                (
+                    None,
+                    Some("Refusing merchant BOLT11 invoice: order satoshi total is 0.".to_string()),
+                )
+            } else {
+                match crate::utils::bolt11::InvoiceExpectation::for_sats(order.amount_sats)
+                    .and_then(|exp| crate::utils::bolt11::validate_invoice(raw, exp))
+                {
+                    Ok(_) => (Some(raw.to_string()), None),
+                    Err(err) => (
+                        None,
+                        Some(format!(
+                            "Merchant Lightning invoice failed pre-payment verification: {err}"
+                        )),
+                    ),
+                }
+            }
+        }
+        None => (None, None),
+    };
+    let mut pending_proof_retry = use_signal(|| Option::<(String, String, String)>::None);
 
     let target = if is_scruple_order {
         let recipient_feds = if let Some((fid, _)) = scruple_ecash.as_ref() {
@@ -709,6 +737,66 @@ fn BuyerPendingPaymentBox(
                         "Seller Requested Payment"
                     } else {
                         "Awaiting Seller Invoice"
+                    }
+                }
+            }
+
+            if let Some(ref inv_err) = bolt11_validation_error {
+                div { class: "text-xs text-destructive bg-destructive/10 border border-destructive/30 p-3 rounded-xl space-y-1",
+                    p { class: "font-semibold", "Merchant Invoice Rejected" }
+                    p { "{inv_err}" }
+                    p { class: "text-[11px] opacity-85",
+                        "Payment is blocked until the merchant sends a valid, non-expired mainnet invoice matching the exact order amount."
+                    }
+                }
+            }
+
+            if let Some((ref retry_oid, ref retry_med, ref retry_proof)) = *pending_proof_retry.read() {
+                {
+                    let roid = retry_oid.clone();
+                    let rmed = retry_med.clone();
+                    let rprf = retry_proof.clone();
+                    rsx! {
+                        div { class: "text-xs text-amber-700 dark:text-amber-300 bg-amber-500/10 border border-amber-500/40 p-3 rounded-xl space-y-2",
+                            p { class: "font-semibold", "Payment Sent — Proof Delivery Needs Retry" }
+                            p { "Your wallet payment succeeded and was saved locally, but delivering the encrypted proof to the merchant failed. Click below to resend without paying again." }
+                            button {
+                                r#type: "button",
+                                class: "px-3 py-1.5 rounded-lg bg-amber-600 text-white font-semibold hover:bg-amber-700 cursor-pointer",
+                                onclick: move |_| {
+                                    let roid_c = roid.clone();
+                                    let rmed_c = rmed.clone();
+                                    let rprf_c = rprf.clone();
+                                    crate::platform::spawn::spawn_forever_catch_unwind(
+                                        "retry_order_payment_proof",
+                                        async move {
+                                            match shop_store::record_buyer_order_payment(
+                                                &roid_c, &rmed_c, &rprf_c,
+                                            )
+                                            .await
+                                            {
+                                                Ok(()) => {
+                                                    let _ = shop_store::remove_crash_receipt(&format!("paylater:{roid_c}")).await;
+                                                    if let Ok(mut w) = pending_proof_retry.try_write() {
+                                                        *w = None;
+                                                    }
+                                                    if let Ok(mut w) = pay_order_error.try_write() {
+                                                        *w = None;
+                                                    }
+                                                    on_paid.call(());
+                                                }
+                                                Err(e) => {
+                                                    if let Ok(mut w) = pay_order_error.try_write() {
+                                                        *w = Some(format!("Proof delivery retry failed: {e}"));
+                                                    }
+                                                }
+                                            }
+                                        },
+                                    );
+                                },
+                                "Resend Payment Proof"
+                            }
+                        }
                     }
                 }
             }
@@ -800,12 +888,30 @@ fn BuyerPendingPaymentBox(
                                         "manual_payment".to_string()
                                     };
                                     let oid_c = oid.clone();
-                                    spawn(async move {
-                                        let _ = shop_store::record_buyer_order_payment(&oid_c, "bch_onchain", &proof).await;
-                                        show_manual_bch.set(None);
-                                        manual_bch_txid.set(String::new());
-                                        on_paid.call(());
-                                    });
+                                    crate::platform::spawn::spawn_forever_catch_unwind(
+                                        "record_manual_bch_payment",
+                                        async move {
+                                            match shop_store::record_buyer_order_payment(&oid_c, "bch_onchain", &proof).await {
+                                                Ok(()) => {
+                                                    if let Ok(mut w) = show_manual_bch.try_write() {
+                                                        *w = None;
+                                                    }
+                                                    if let Ok(mut w) = manual_bch_txid.try_write() {
+                                                        w.clear();
+                                                    }
+                                                    on_paid.call(());
+                                                }
+                                                Err(e) => {
+                                                    if let Ok(mut w) = pending_proof_retry.try_write() {
+                                                        *w = Some((oid_c, "bch_onchain".to_string(), proof));
+                                                    }
+                                                    if let Ok(mut w) = pay_order_error.try_write() {
+                                                        *w = Some(format!("Failed to deliver payment proof to merchant: {e}"));
+                                                    }
+                                                }
+                                            }
+                                        },
+                                    );
                                 },
                                 "I've Sent Bitcoin Cash Payment"
                             }
@@ -858,12 +964,30 @@ fn BuyerPendingPaymentBox(
                                         "manual_payment".to_string()
                                     };
                                     let oid_c = oid.clone();
-                                    spawn(async move {
-                                        let _ = shop_store::record_buyer_order_payment(&oid_c, "scruple_onchain", &proof).await;
-                                        show_manual_scruple_l1.set(None);
-                                        manual_scruple_txid.set(String::new());
-                                        on_paid.call(());
-                                    });
+                                    crate::platform::spawn::spawn_forever_catch_unwind(
+                                        "record_manual_scruple_payment",
+                                        async move {
+                                            match shop_store::record_buyer_order_payment(&oid_c, "scruple_onchain", &proof).await {
+                                                Ok(()) => {
+                                                    if let Ok(mut w) = show_manual_scruple_l1.try_write() {
+                                                        *w = None;
+                                                    }
+                                                    if let Ok(mut w) = manual_scruple_txid.try_write() {
+                                                        w.clear();
+                                                    }
+                                                    on_paid.call(());
+                                                }
+                                                Err(e) => {
+                                                    if let Ok(mut w) = pending_proof_retry.try_write() {
+                                                        *w = Some((oid_c, "scruple_onchain".to_string(), proof));
+                                                    }
+                                                    if let Ok(mut w) = pay_order_error.try_write() {
+                                                        *w = Some(format!("Failed to deliver payment proof to merchant: {e}"));
+                                                    }
+                                                }
+                                            }
+                                        },
+                                    );
                                 },
                                 "I've Sent Scruple Payment"
                             }
@@ -879,11 +1003,27 @@ fn BuyerPendingPaymentBox(
                             expected_sats: Some(order.amount_sats),
                             on_paid: move |_| {
                                 let oid_c = oid.clone();
-                                spawn(async move {
-                                    let _ = shop_store::record_buyer_order_payment(&oid_c, "lightning", "manual_payment").await;
-                                    show_manual_invoice.set(None);
-                                    on_paid.call(());
-                                });
+                                crate::platform::spawn::spawn_forever_catch_unwind(
+                                    "record_manual_lightning_payment",
+                                    async move {
+                                        match shop_store::record_buyer_order_payment(&oid_c, "lightning", "manual_payment").await {
+                                            Ok(()) => {
+                                                if let Ok(mut w) = show_manual_invoice.try_write() {
+                                                    *w = None;
+                                                }
+                                                on_paid.call(());
+                                            }
+                                            Err(e) => {
+                                                if let Ok(mut w) = pending_proof_retry.try_write() {
+                                                    *w = Some((oid_c, "lightning".to_string(), "manual_payment".to_string()));
+                                                }
+                                                if let Ok(mut w) = pay_order_error.try_write() {
+                                                    *w = Some(format!("Failed to notify merchant of manual payment: {e}"));
+                                                }
+                                            }
+                                        }
+                                    },
+                                );
                             },
                         }
                     }
@@ -915,10 +1055,22 @@ fn BuyerPendingPaymentBox(
                                     on_close: move |_| scruplepay_modal_open.set(false),
                                     on_settled: move |(medium, proof): (String, String)| {
                                         let oid_c = oid_sp.clone();
-                                        spawn(async move {
-                                            let _ = shop_store::record_buyer_order_payment(&oid_c, &medium, &proof).await;
-                                            on_paid.call(());
-                                        });
+                                        crate::platform::spawn::spawn_forever_catch_unwind(
+                                            "record_scruplepay_order_payment",
+                                            async move {
+                                                match shop_store::record_buyer_order_payment(&oid_c, &medium, &proof).await {
+                                                    Ok(()) => on_paid.call(()),
+                                                    Err(e) => {
+                                                        if let Ok(mut w) = pending_proof_retry.try_write() {
+                                                            *w = Some((oid_c, medium, proof));
+                                                        }
+                                                        if let Ok(mut w) = pay_order_error.try_write() {
+                                                            *w = Some(format!("ScruplePay succeeded but proof delivery failed: {e}"));
+                                                        }
+                                                    }
+                                                }
+                                            },
+                                        );
                                     },
                                 }
                             }
@@ -956,6 +1108,22 @@ fn BuyerPendingPaymentBox(
                     let l1_for_btn = effective_scruple_l1.clone();
                     let target_for_btn = target.clone();
                     let oid_for_btn = order.order_id.clone();
+                    let merchant_pk_for_btn = order.merchant_pubkey.clone();
+                    let expected_sats_for_btn = order.amount_sats;
+                    let expected_minor_for_btn = if is_scruple_order {
+                        order.amount_grains.unwrap_or(0)
+                    } else if is_bch_order {
+                        order.amount_bch_sats.unwrap_or(0)
+                    } else {
+                        order.amount_sats
+                    };
+                    let asset_label_for_btn = if is_scruple_order {
+                        "xsl"
+                    } else if is_bch_order {
+                        "bch"
+                    } else {
+                        "btc"
+                    };
                     rsx! {
                         WalletRailPicker {
                             options,
@@ -966,10 +1134,30 @@ fn BuyerPendingPaymentBox(
                         }
                         button {
                             r#type: "button",
-                            disabled: *paying_order.read() || is_ambiguous_locked || rail_to_run.is_none(),
+                            disabled: *paying_order.read()
+                                || is_ambiguous_locked
+                                || rail_to_run.is_none()
+                                || bolt11_validation_error.is_some(),
                             class: "w-full py-2.5 rounded-xl font-semibold bg-primary text-primary-foreground hover:bg-primary/90 disabled:opacity-50 transition cursor-pointer",
                             onclick: move |_| {
                                 let Some(rail) = rail_to_run.clone() else { return; };
+                                if !is_bch_order && !is_scruple_order {
+                                    // Re-validate BOLT11 right before paying (amount, expiry, mainnet, signature).
+                                    let Some(ref inv) = inv_for_btn else {
+                                        pay_order_error.set(Some("No validated Lightning invoice available.".to_string()));
+                                        return;
+                                    };
+                                    if expected_sats_for_btn == 0 {
+                                        pay_order_error.set(Some("Refusing to pay 0-sat order invoice.".to_string()));
+                                        return;
+                                    }
+                                    if let Err(err) = crate::utils::bolt11::InvoiceExpectation::for_sats(expected_sats_for_btn)
+                                        .and_then(|exp| crate::utils::bolt11::validate_invoice(inv, exp))
+                                    {
+                                        pay_order_error.set(Some(format!("Invoice verification failed: {err}")));
+                                        return;
+                                    }
+                                }
                                 if is_bch_order && (rail == rail_ids::NIP_A3_PAYTO || rail == rail_ids::EXTERNAL_QR) {
                                     if let Some(addr) = bch_for_btn.clone() {
                                         show_manual_bch.set(Some(addr));
@@ -992,22 +1180,76 @@ fn BuyerPendingPaymentBox(
                                 pay_order_error.set(None);
                                 let t = target_for_btn.clone();
                                 let oid = oid_for_btn.clone();
-                                spawn(async move {
-                                    match coordinator::pay_via_rail(&rail, &t, None).await {
-                                        CoordinatorPayOutcome::Paid { proof_medium, proof, .. } => {
-                                            let _ = shop_store::record_buyer_order_payment(&oid, &proof_medium, &proof).await;
-                                            on_paid.call(());
+                                let mpk = merchant_pk_for_btn.clone();
+                                let inv_ref = inv_for_btn.clone();
+                                crate::platform::spawn::spawn_forever_catch_unwind(
+                                    "pay_later_order_settlement",
+                                    async move {
+                                        let receipt_id = format!("paylater:{oid}");
+                                        // Persist a durable pre-payment receipt record BEFORE wallet debit.
+                                        let pre_receipt = crate::stores::shop_database::PersistedShopReceipt {
+                                            id: receipt_id.clone(),
+                                            merchant_pubkey: mpk.clone(),
+                                            merchant_name: String::new(),
+                                            asset: asset_label_for_btn.to_string(),
+                                            amount_minor: expected_minor_for_btn,
+                                            proof_medium: rail.clone(),
+                                            proof: "in_flight".to_string(),
+                                            reference: inv_ref.clone().or_else(|| Some(oid.clone())),
+                                            paid_at: crate::platform::timestamp::now_secs(),
+                                        };
+                                        if let Err(e) = shop_store::save_crash_receipt(&pre_receipt).await {
+                                            log::warn!("Failed to persist pre-payment receipt for {oid}: {e}");
                                         }
-                                        CoordinatorPayOutcome::Ambiguous { reason, .. } => {
-                                            ambiguous_order_lock.set(Some((oid, reason.clone())));
-                                            pay_order_error.set(Some(reason));
+                                        match coordinator::pay_via_rail(&rail, &t, None).await {
+                                            CoordinatorPayOutcome::Paid { proof_medium, proof, .. } => {
+                                                let paid_receipt = crate::stores::shop_database::PersistedShopReceipt {
+                                                    proof_medium: proof_medium.clone(),
+                                                    proof: proof.clone(),
+                                                    paid_at: crate::platform::timestamp::now_secs(),
+                                                    ..pre_receipt
+                                                };
+                                                let _ = shop_store::save_crash_receipt(&paid_receipt).await;
+                                                match shop_store::record_buyer_order_payment(&oid, &proof_medium, &proof).await {
+                                                    Ok(()) => {
+                                                        let _ = shop_store::remove_crash_receipt(&receipt_id).await;
+                                                        if let Ok(mut w) = pending_proof_retry.try_write() {
+                                                            *w = None;
+                                                        }
+                                                        on_paid.call(());
+                                                    }
+                                                    Err(e) => {
+                                                        if let Ok(mut w) = pending_proof_retry.try_write() {
+                                                            *w = Some((oid.clone(), proof_medium, proof));
+                                                        }
+                                                        if let Ok(mut w) = pay_order_error.try_write() {
+                                                            *w = Some(format!(
+                                                                "Payment succeeded and receipt was saved, but proof delivery failed: {e}"
+                                                            ));
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            CoordinatorPayOutcome::Ambiguous { reason, .. } => {
+                                                if let Ok(mut w) = ambiguous_order_lock.try_write() {
+                                                    *w = Some((oid, reason.clone()));
+                                                }
+                                                if let Ok(mut w) = pay_order_error.try_write() {
+                                                    *w = Some(reason);
+                                                }
+                                            }
+                                            CoordinatorPayOutcome::Failed { reason, .. } => {
+                                                let _ = shop_store::remove_crash_receipt(&receipt_id).await;
+                                                if let Ok(mut w) = pay_order_error.try_write() {
+                                                    *w = Some(reason);
+                                                }
+                                            }
                                         }
-                                        CoordinatorPayOutcome::Failed { reason, .. } => {
-                                            pay_order_error.set(Some(reason));
+                                        if let Ok(mut w) = paying_order.try_write() {
+                                            *w = false;
                                         }
-                                    }
-                                    paying_order.set(false);
-                                });
+                                    },
+                                );
                             },
                             if *paying_order.read() { "Paying..." } else { "Pay Order Now" }
                         }
