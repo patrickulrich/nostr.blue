@@ -42,8 +42,9 @@ pub fn BadgeAwardSheet(
     // Notify caller once action succeeds
     let mut notified = use_signal(|| false);
     use_effect(move || {
-        if let Some(Ok(count_sig)) = award_action.value()
-            && !*notified.peek()
+        let already_notified = *notified.peek();
+        if !already_notified
+            && let Some(Ok(count_sig)) = award_action.value()
         {
             notified.set(true);
             let n = *count_sig.read();

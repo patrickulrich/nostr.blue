@@ -182,10 +182,16 @@ pub fn CashuReceiveLightningModal(on_close: EventHandler<()>) -> Element {
     let mut copy_error = use_signal(|| Option::<String>::None);
     let toast = consume_toast();
     use_effect(move || {
-        if let Some(q) = quote_info.read().as_ref()
-            && !*is_polling.read() && success_message.read().is_none() {
-                let quote_id = q.quote_id.clone();
-                let mint_url = q.mint_url.clone();
+        let quote_target = quote_info
+            .read()
+            .as_ref()
+            .map(|q| (q.quote_id.clone(), q.mint_url.clone()));
+        let polling_now = *is_polling.read();
+        let has_success = success_message.read().is_some();
+        if let Some((quote_id, mint_url)) = quote_target
+            && !polling_now
+            && !has_success
+        {
                 is_polling.set(true);
                 mint_status.set(Some("Connecting...".to_string()));
                 let is_polling_clone = is_polling;

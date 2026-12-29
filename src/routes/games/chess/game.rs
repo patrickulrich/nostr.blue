@@ -504,7 +504,8 @@ pub fn ChessGameDetail(game_id: String) -> Element {
                     ("Black".to_string(), black_name),
                 ];
 
-                if let Ok(pgn_text) = game_state.read().to_pgn(tags) {
+                let pgn_res = game_state.read().to_pgn(tags);
+                if let Ok(pgn_text) = pgn_res {
                     let _ = crate::stores::chess::publish::publish_pgn_game(
                         pgn_text,
                         Some(opp_pk),

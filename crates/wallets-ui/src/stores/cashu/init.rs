@@ -452,9 +452,11 @@ pub async fn init_wallet() -> Result<(), String> {
     loading_guard.disarm();
     if let Err(ref err) = result
         && auth_store::session_current(session_gen)
-        && matches!(*WALLET_STATUS.peek(), WalletStatus::Loading)
     {
-        *WALLET_STATUS.write() = WalletStatus::Error(err.clone());
+        let still_loading = matches!(*WALLET_STATUS.peek(), WalletStatus::Loading);
+        if still_loading {
+            *WALLET_STATUS.write() = WalletStatus::Error(err.clone());
+        }
     }
     result
 }

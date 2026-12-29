@@ -206,10 +206,11 @@ pub fn StoryNew() -> Element {
         if let Some((seed_caption, seed_file)) =
             crate::stores::ui::incoming_share::take_story_seed()
         {
-            if let Some(c) = seed_caption
-                && caption.peek().trim().is_empty()
-            {
-                caption.set(c);
+            if let Some(c) = seed_caption {
+                let caption_empty = caption.peek().trim().is_empty();
+                if caption_empty {
+                    caption.set(c);
+                }
             }
             let vid = seed_file.mime_type.to_ascii_lowercase().starts_with("video/");
             mode.set(if vid { PickMode::Video } else { PickMode::Photo });

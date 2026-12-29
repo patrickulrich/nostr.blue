@@ -864,20 +864,25 @@ pub fn Home(list: String) -> Element {
             if sy.get() > 120.0 {
                 return;
             }
-            if let DataState::Loaded(ref current) = *feed_state.peek() {
-                let mut reordered = current.to_vec();
-                crate::feeds::planner::sort_custom_feed_items(
-                    &mut reordered,
-                    FeedSortOrder::Engagement,
-                );
-                let order_changed = reordered
-                    .iter()
-                    .zip(current.iter())
-                    .any(|(a, b)| a.event().id != b.event().id);
-                if order_changed {
-                    let mut fs = feed_state;
-                    fs.set(DataState::Loaded(Rc::new(reordered)));
+            let reordered_update = {
+                if let DataState::Loaded(ref current) = *feed_state.peek() {
+                    let mut reordered = current.to_vec();
+                    crate::feeds::planner::sort_custom_feed_items(
+                        &mut reordered,
+                        FeedSortOrder::Engagement,
+                    );
+                    let order_changed = reordered
+                        .iter()
+                        .zip(current.iter())
+                        .any(|(a, b)| a.event().id != b.event().id);
+                    order_changed.then_some(reordered)
+                } else {
+                    None
                 }
+            };
+            if let Some(reordered) = reordered_update {
+                let mut fs = feed_state;
+                fs.set(DataState::Loaded(Rc::new(reordered)));
             }
         });
         spawn_count_flush_round(

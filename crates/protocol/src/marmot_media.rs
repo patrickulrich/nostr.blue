@@ -451,6 +451,248 @@ fn is_valid_thumbhash(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_'))
 }
 
+/// Verified safe inline rendering classification for a decrypted Marmot attachment.
+///
+/// Never trusts the sender-declared `imeta` MIME type alone: magic bytes of the
+/// decrypted payload must match a safe, non-scriptable media format in the same
+/// family. Active web types (`image/svg+xml`, `text/html`, `application/xhtml+xml`,
+/// scripts) and mismatched payloads always downgrade to [`Self::DownloadOnly`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VerifiedMarmotMediaKind {
+    Image(&'static str),
+    Video(&'static str),
+    Audio(&'static str),
+    DownloadOnly,
+}
+
+impl VerifiedMarmotMediaKind {
+    /// Returns the verified safe MIME type for inline rendering, or `None` when
+    /// the payload must be offered as a safe download only.
+    pub fn inline_mime(self) -> Option<&'static str> {
+        match self {
+            Self::Image(m) | Self::Video(m) | Self::Audio(m) => Some(m),
+            Self::DownloadOnly => None,
+        }
+    }
+}
+
+fn is_invisible_or_bidi_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{115F}'
+            | '\u{1160}'
+            | '\u{17B4}'
+            | '\u{17B5}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{3164}'
+            | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{FFF9}'..='\u{FFFB}'
+    )
+}
+
+/// Sanitize an untrusted sender-supplied attachment filename for UI display and
+/// local file save: keeps only the final path component, strips path separators,
+/// `:`, control characters, and Unicode bidi/invisible formatting overrides
+/// (e.g. RLO `U+202E`), trims leading/trailing dots/whitespace, and caps length
+/// to 128 UTF-8 bytes.
+pub fn sanitize_marmot_filename(raw: &str) -> String {
+    const MAX_BYTES: usize = 128;
+    const FALLBACK: &str = "attachment";
+
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or_default();
+    let cleaned: String = base
+        .chars()
+        .filter(|c| !c.is_control() && !is_invisible_or_bidi_format(*c) && *c != ':')
+        .collect();
+    let trimmed = cleaned.trim_matches(|c: char| c == '.' || c.is_whitespace());
+    if trimmed.is_empty() {
+        return FALLBACK.to_string();
+    }
+    if trimmed.len() <= MAX_BYTES {
+        return trimmed.to_string();
+    }
+    if let Some((stem, ext)) = trimmed.rsplit_once('.')
+        && !stem.trim_end_matches('.').is_empty()
+        && (1..=16).contains(&ext.len())
+        && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        let reserved = ext.len() + 1;
+        let mut cut = stem.len().min(MAX_BYTES.saturating_sub(reserved));
+        while cut > 0 && !stem.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        let short_stem = stem[..cut].trim_end_matches(|c: char| c == '.' || c.is_whitespace());
+        let final_stem = if short_stem.is_empty() {
+            FALLBACK
+        } else {
+            short_stem
+        };
+        return format!("{final_stem}.{ext}");
+    }
+    let mut cut = MAX_BYTES.min(trimmed.len());
+    while cut > 0 && !trimmed.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let out = trimmed[..cut].trim_end_matches(|c: char| c == '.' || c.is_whitespace());
+    if out.is_empty() {
+        FALLBACK.to_string()
+    } else {
+        out.to_string()
+    }
+}
+
+fn sniff_iso_bmff_brand(bytes: &[u8]) -> Option<&[u8; 4]> {
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        bytes[8..12].try_into().ok()
+    } else {
+        None
+    }
+}
+
+fn is_mp3_frame_sync(bytes: &[u8]) -> bool {
+    if bytes.len() < 3 || bytes[0] != 0xFF || (bytes[1] & 0xE0) != 0xE0 {
+        return false;
+    }
+    let version = (bytes[1] >> 3) & 0x03;
+    let layer = (bytes[1] >> 1) & 0x03;
+    let bitrate_idx = (bytes[2] >> 4) & 0x0F;
+    let sample_rate_idx = (bytes[2] >> 2) & 0x03;
+    version != 1 && layer != 0 && bitrate_idx != 0x0F && sample_rate_idx != 0x03
+}
+
+/// Sniff decrypted attachment bytes and cross-check them against the sender's
+/// declared `imeta` MIME type using a strict allowlist of non-scriptable media formats.
+///
+/// Always returns [`VerifiedMarmotMediaKind::DownloadOnly`] for SVG, HTML, XML,
+/// scripts, unrecognized payloads, or any declared-vs-sniffed family mismatch.
+pub fn verify_marmot_media_for_inline(
+    declared_mime: &str,
+    bytes: &[u8],
+) -> VerifiedMarmotMediaKind {
+    let base_declared = declared_mime
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+
+    if base_declared.is_empty()
+        || base_declared == "image/svg+xml"
+        || base_declared.contains("svg")
+        || base_declared.contains("html")
+        || base_declared.contains("xml")
+        || base_declared.contains("javascript")
+    {
+        return VerifiedMarmotMediaKind::DownloadOnly;
+    }
+
+    if matches!(
+        base_declared.as_str(),
+        "image/jpeg"
+            | "image/jpg"
+            | "image/png"
+            | "image/gif"
+            | "image/webp"
+            | "image/avif"
+            | "image/bmp"
+    ) {
+        if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+            return VerifiedMarmotMediaKind::Image("image/jpeg");
+        }
+        if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+            return VerifiedMarmotMediaKind::Image("image/png");
+        }
+        if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+            return VerifiedMarmotMediaKind::Image("image/gif");
+        }
+        if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+            return VerifiedMarmotMediaKind::Image("image/webp");
+        }
+        if let Some(brand) = sniff_iso_bmff_brand(bytes)
+            && (brand == b"avif" || brand == b"avis")
+        {
+            return VerifiedMarmotMediaKind::Image("image/avif");
+        }
+        if bytes.len() >= 14 && bytes.starts_with(b"BM") {
+            return VerifiedMarmotMediaKind::Image("image/bmp");
+        }
+        return VerifiedMarmotMediaKind::DownloadOnly;
+    }
+
+    if matches!(
+        base_declared.as_str(),
+        "video/mp4" | "video/quicktime" | "video/webm" | "video/ogg"
+    ) {
+        if let Some(brand) = sniff_iso_bmff_brand(bytes) {
+            if brand == b"avif" || brand == b"avis" || brand == b"heic" || brand == b"mif1" {
+                return VerifiedMarmotMediaKind::DownloadOnly;
+            }
+            if brand == b"qt  " {
+                return VerifiedMarmotMediaKind::Video("video/quicktime");
+            }
+            return VerifiedMarmotMediaKind::Video("video/mp4");
+        }
+        if bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+            return VerifiedMarmotMediaKind::Video("video/webm");
+        }
+        if bytes.starts_with(b"OggS") {
+            return VerifiedMarmotMediaKind::Video("video/ogg");
+        }
+        return VerifiedMarmotMediaKind::DownloadOnly;
+    }
+
+    if matches!(
+        base_declared.as_str(),
+        "audio/mpeg"
+            | "audio/mp3"
+            | "audio/mp4"
+            | "audio/m4a"
+            | "audio/x-m4a"
+            | "audio/aac"
+            | "audio/ogg"
+            | "audio/opus"
+            | "audio/wav"
+            | "audio/x-wav"
+            | "audio/wave"
+            | "audio/flac"
+            | "audio/webm"
+    ) {
+        if bytes.starts_with(b"ID3") || is_mp3_frame_sync(bytes) {
+            return VerifiedMarmotMediaKind::Audio("audio/mpeg");
+        }
+        if let Some(brand) = sniff_iso_bmff_brand(bytes)
+            && !(brand == b"avif" || brand == b"avis" || brand == b"heic" || brand == b"mif1")
+        {
+            return VerifiedMarmotMediaKind::Audio("audio/mp4");
+        }
+        if bytes.len() >= 2 && bytes[0] == 0xFF && (bytes[1] == 0xF1 || bytes[1] == 0xF9) {
+            return VerifiedMarmotMediaKind::Audio("audio/aac");
+        }
+        if bytes.starts_with(b"OggS") {
+            return VerifiedMarmotMediaKind::Audio("audio/ogg");
+        }
+        if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+            return VerifiedMarmotMediaKind::Audio("audio/wav");
+        }
+        if bytes.starts_with(b"fLaC") {
+            return VerifiedMarmotMediaKind::Audio("audio/flac");
+        }
+        if bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+            return VerifiedMarmotMediaKind::Audio("audio/webm");
+        }
+        return VerifiedMarmotMediaKind::DownloadOnly;
+    }
+
+    VerifiedMarmotMediaKind::DownloadOnly
+}
+
 /// Parse one `imeta` tag array into a validated [`MarmotMediaAttachment`].
 ///
 /// Enforces MIP-04 strict receive validation:
@@ -643,6 +885,56 @@ mod tests {
             hex::decode("3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf").unwrap();
         let actual = hkdf_sha256_expand_32(&prk, &info);
         assert_eq!(actual.as_slice(), expected.as_slice());
+    }
+
+    #[test]
+    fn verify_marmot_media_rejects_svg_html_and_magic_byte_spoofing() {
+        let png = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0];
+        let svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\" onload=\"alert(1)\"/>";
+        let html = b"<!DOCTYPE html><script>alert(1)</script>";
+
+        assert_eq!(
+            verify_marmot_media_for_inline("image/png", &png),
+            VerifiedMarmotMediaKind::Image("image/png")
+        );
+        assert_eq!(
+            verify_marmot_media_for_inline("image/svg+xml", svg),
+            VerifiedMarmotMediaKind::DownloadOnly
+        );
+        assert_eq!(
+            verify_marmot_media_for_inline("image/png", svg),
+            VerifiedMarmotMediaKind::DownloadOnly
+        );
+        assert_eq!(
+            verify_marmot_media_for_inline("image/jpeg", html),
+            VerifiedMarmotMediaKind::DownloadOnly
+        );
+        assert_eq!(
+            verify_marmot_media_for_inline("text/html", html),
+            VerifiedMarmotMediaKind::DownloadOnly
+        );
+        let jpeg = [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+        assert_eq!(
+            verify_marmot_media_for_inline("image/png", &jpeg),
+            VerifiedMarmotMediaKind::Image("image/jpeg")
+        );
+    }
+
+    #[test]
+    fn sanitize_marmot_filename_strips_bidi_rlo_paths_and_controls() {
+        assert_eq!(
+            sanitize_marmot_filename("../../etc/safe\u{202E}gnp.exe"),
+            "safegnp.exe"
+        );
+        assert_eq!(
+            sanitize_marmot_filename("C:\\Users\\evil\\..\\..\\.hidden\x00.txt"),
+            "hidden.txt"
+        );
+        assert_eq!(sanitize_marmot_filename("   ...  "), "attachment");
+        let long = format!("{}.png", "a".repeat(200));
+        let sanitized = sanitize_marmot_filename(&long);
+        assert!(sanitized.len() <= 128);
+        assert!(sanitized.ends_with(".png"));
     }
 
     #[test]

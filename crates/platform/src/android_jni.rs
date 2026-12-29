@@ -23,7 +23,7 @@
 //! This code only runs on a device; `cargo check --target
 //! aarch64-linux-android` is what compiles it for the Android-only pieces.
 
-use jni::objects::{JClass, JObject, JValue};
+use jni::objects::{GlobalRef, JClass, JObject, JValue};
 use std::sync::OnceLock;
 
 /// Local references one bridge call may create (a class lookup, the context,
@@ -37,6 +37,7 @@ pub const LOCAL_FRAME_CAPACITY: i32 = 16;
 pub const MAIN_ACTIVITY_CLASS: &str = "dev.dioxus.main.MainActivity";
 
 static JNI_VM: OnceLock<Result<jni::JavaVM, jni::errors::Error>> = OnceLock::new();
+static APP_CONTEXT_GLOBAL: OnceLock<GlobalRef> = OnceLock::new();
 
 /// The process's Java VM, resolved once from `ndk-context`.
 pub fn get_jvm() -> Option<&'static jni::JavaVM> {
@@ -49,10 +50,55 @@ pub fn get_jvm() -> Option<&'static jni::JavaVM> {
         .ok()
 }
 
+/// Ensure a process-lifetime JNI `GlobalRef` to `context.getApplicationContext()`
+/// is cached so background services (`MediaPlaybackService`, `NotificationRelayService`,
+/// `NestForegroundService`) never dereference a destroyed `Activity` `GlobalRef`
+/// during the `onDestroy` -> `onCreate` recreation window.
+pub fn ensure_app_context_cached(env: &mut jni::JNIEnv<'_>) {
+    if APP_CONTEXT_GLOBAL.get().is_some() {
+        return;
+    }
+    let raw_ctx = ndk_context::android_context().context();
+    if raw_ctx.is_null() {
+        return;
+    }
+    let _ = env.with_local_frame(8, |env| -> Result<(), jni::errors::Error> {
+        let activity_or_ctx = unsafe { JObject::from_raw(raw_ctx.cast()) };
+        match env.call_method(
+            &activity_or_ctx,
+            "getApplicationContext",
+            "()Landroid/content/Context;",
+            &[],
+        ) {
+            Ok(val) => {
+                if let Ok(app_obj) = val.l()
+                    && !app_obj.is_null()
+                    && let Ok(global_ref) = env.new_global_ref(&app_obj)
+                {
+                    let _ = APP_CONTEXT_GLOBAL.set(global_ref);
+                }
+            }
+            Err(_) => {
+                clear_pending_exception(env);
+            }
+        }
+        Ok(())
+    });
+}
+
 /// The application `Context` handed to every `MainActivity` method.
+///
+/// Prefers the independently owned process-lifetime `Application` `GlobalRef`
+/// once cached (surviving Activity destruction/recreation), falling back to the
+/// latest refreshed `ndk-context` handle during earliest startup.
 pub fn app_context() -> JObject<'static> {
-    // SAFETY: the context handle from ndk-context is a global reference that
-    // lives for the whole process; it is only read here, never deleted.
+    if let Some(global_ref) = APP_CONTEXT_GLOBAL.get() {
+        // SAFETY: `APP_CONTEXT_GLOBAL` is a static `OnceLock<GlobalRef>` that
+        // lives for the entire process; callers only borrow it, never delete it.
+        return unsafe { JObject::from_raw(global_ref.as_raw()) };
+    }
+    // SAFETY: `ndk_context` refreshes its handle on every Activity `onCreate`;
+    // `with_attached_env` promotes it to `APP_CONTEXT_GLOBAL` on first attach.
     unsafe { JObject::from_raw(ndk_context::android_context().context().cast()) }
 }
 
@@ -95,6 +141,7 @@ pub fn with_attached_env<T>(
     let mut env = vm
         .attach_current_thread()
         .map_err(|e| format!("JNI attach failed: {}", e))?;
+    ensure_app_context_cached(&mut env);
     let context = app_context();
 
     // The frame call itself fails only when the frame cannot be pushed (a

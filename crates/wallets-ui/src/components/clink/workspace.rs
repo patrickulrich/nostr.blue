@@ -61,29 +61,33 @@ pub fn ClinkDebitWorkspace(
     });
 
     // Consume external prefill intents from `/wallet` Universal QR / deep links.
-    if let Some(ext) = external_prefill
-        && let Some(action) = ext.read().clone()
-    {
-        let mut ext_mut = ext;
-        ext_mut.set(None);
-        match action {
-            ClinkPrefillAction::ConnectDebit(ptr) => {
-                add_initial_pointer.set(Some(ptr));
-                add_modal_open.set(true);
-            }
-            ClinkPrefillAction::PayOffer {
-                offer_bech32,
-                recipient_pubkey,
-            } => {
-                offer_sheet_bech32.set(offer_bech32);
-                offer_sheet_recipient.set(recipient_pubkey);
-                offer_sheet_open.set(true);
-            }
-            ClinkPrefillAction::PayInvoice(inv) => {
-                pay_input.set(inv);
+    use_effect(move || {
+        let Some(mut ext) = external_prefill else {
+            return;
+        };
+        if ext.read().is_none() {
+            return;
+        }
+        if let Some(action) = ext.take() {
+            match action {
+                ClinkPrefillAction::ConnectDebit(ptr) => {
+                    add_initial_pointer.set(Some(ptr));
+                    add_modal_open.set(true);
+                }
+                ClinkPrefillAction::PayOffer {
+                    offer_bech32,
+                    recipient_pubkey,
+                } => {
+                    offer_sheet_bech32.set(offer_bech32);
+                    offer_sheet_recipient.set(recipient_pubkey);
+                    offer_sheet_open.set(true);
+                }
+                ClinkPrefillAction::PayInvoice(inv) => {
+                    pay_input.set(inv);
+                }
             }
         }
-    }
+    });
 
     let store = CLINK_DEBITS.resolve();
     let entries = store.entries().read().clone();

@@ -121,7 +121,8 @@ pub fn Layout() -> Element {
             if *back_navigation::ACCOUNT_SWITCHER_OPEN.peek() {
                 *back_navigation::ACCOUNT_SWITCHER_OPEN.write() = false;
             }
-            if let Some(intent) = *back_navigation::PENDING_CREATE_MODAL.peek()
+            let pending_intent = *back_navigation::PENDING_CREATE_MODAL.peek();
+            if let Some(intent) = pending_intent
                 && !back_navigation::intent_matches_route(intent, &active_route)
             {
                 *back_navigation::PENDING_CREATE_MODAL.write() = None;

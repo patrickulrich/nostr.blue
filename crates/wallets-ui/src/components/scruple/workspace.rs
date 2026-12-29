@@ -180,17 +180,21 @@ pub fn ScrupleWalletWorkspace(
     });
 
     // Route external prefill actions coming from `/wallet`'s universal QR scanner or `?uri=`.
-    if let Some(ext_sig) = external_prefill
-        && let Some(action) = ext_sig.read().clone()
-    {
+    use_effect(move || {
+        let Some(mut ext_sig) = external_prefill else {
+            return;
+        };
+        let maybe_action = ext_sig.read().clone();
+        let Some(action) = maybe_action else {
+            return;
+        };
         match action {
             ScruplePrefillAction::OpenScruplePayCheckout {
                 origin,
                 invoice_id,
                 ..
             } => {
-                let mut ext_mut = ext_sig;
-                ext_mut.set(None);
+                ext_sig.set(None);
                 scruplepay_target.set(Some((origin, invoice_id)));
                 scruplepay_modal_open.set(true);
             }
@@ -206,12 +210,12 @@ pub fn ScrupleWalletWorkspace(
                     ScruplePrefillAction::JoinMintUrl(_) => ScrupleWalletTab::Settings,
                     ScruplePrefillAction::OpenScruplePayCheckout { .. } => ScrupleWalletTab::Home,
                 };
-                if active_tab != dest {
+                if *local_tab.peek() != dest {
                     local_tab.set(dest);
                 }
             }
         }
-    }
+    });
 
     // Handle incoming deep-link URI payloads (`scruple:`, `scash:`, `scruple-ecash:`).
     let deep_link_uri = uri.filter(|s| !s.trim().is_empty());

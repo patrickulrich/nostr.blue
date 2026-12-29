@@ -670,8 +670,9 @@ async fn init_dms_inner() -> Result<(), String> {
     }
 
     // Frame-0 local DB hydration BEFORE waiting on slow network relays.
-    if let Some(early_client) = nostr_client::get_client()
-        && *LAST_DM_SYNC.resolve().data().peek() == Timestamp::from(0)
+    let needs_initial_db_hydrate = *LAST_DM_SYNC.resolve().data().peek() == Timestamp::from(0);
+    if needs_initial_db_hydrate
+        && let Some(early_client) = nostr_client::get_client()
     {
         hydrate_dms_from_local_db(&early_client, pubkey, &our_hex, session_gen).await;
         if !auth_store::session_current(session_gen) {

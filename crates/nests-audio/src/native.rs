@@ -259,7 +259,7 @@ fn replace_entry<T>(
 ///   `tail`) that it was written, and publishes `head` (Release) only after
 ///   the data is read.
 struct SpscSampleRing {
-    slots: UnsafeCell<Box<[f32]>>,
+    slots: Box<[UnsafeCell<f32>]>,
     /// `capacity - 1`; the capacity is a power of two.
     mask: usize,
     /// Index of the oldest sample not yet read (consumer-owned).
@@ -275,8 +275,12 @@ impl SpscSampleRing {
     /// of two so the index wrap is a mask).
     fn with_capacity_samples(min_samples: usize) -> Self {
         let capacity = min_samples.max(2).next_power_of_two();
+        let slots = (0..capacity)
+            .map(|_| UnsafeCell::new(0.0))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
         Self {
-            slots: UnsafeCell::new(vec![0.0; capacity].into_boxed_slice()),
+            slots,
             mask: capacity - 1,
             head: AtomicUsize::new(0),
             tail: AtomicUsize::new(0),
@@ -314,9 +318,13 @@ impl SpscSampleRing {
         let head = self.head.load(Ordering::Acquire);
         let free = self.capacity() - tail.wrapping_sub(head);
         let accepted = samples.len().min(free);
-        let slots = unsafe { &mut *self.slots.get() };
         for (i, &sample) in samples.iter().take(accepted).enumerate() {
-            slots[tail.wrapping_add(i) & self.mask] = sample;
+            // SAFETY: Single producer exclusively owns slots `[tail, tail + accepted)`
+            // after observing consumer's `head` with Acquire ordering; per-slot
+            // `UnsafeCell<f32>` avoids aliasing whole-slice `&mut`/`&` references.
+            unsafe {
+                *self.slots[tail.wrapping_add(i) & self.mask].get() = sample;
+            }
         }
         // Publishes the writes above to the consumer.
         self.tail
@@ -344,10 +352,11 @@ impl SpscSampleRing {
             self.head.store(head, Ordering::Release);
         }
         let available = tail.wrapping_sub(head).min(out.len());
-        let slots = unsafe { &*self.slots.get() };
         for (i, slot) in out.iter_mut().enumerate() {
             *slot = if i < available {
-                slots[head.wrapping_add(i) & self.mask]
+                // SAFETY: Single consumer exclusively owns slots `[head, head + available)`
+                // after observing producer's `tail` with Acquire ordering.
+                unsafe { *self.slots[head.wrapping_add(i) & self.mask].get() }
             } else {
                 0.0
             };
@@ -1539,36 +1548,48 @@ impl Engine {
             };
             let mut track = track_consumer;
             let mut output = vec![0f32; MAX_DECODE_SAMPLES];
+            // Publishers batch `FRAMES_PER_GROUP` (50) 20ms Opus frames per MoQ group;
+            // drain every frame of every group via `next_group()` -> `group.read_frame()`
+            // rather than `track.read_frame()`, which only yields frame 0 of each group.
             loop {
-                match track.read_frame().await {
-                    Ok(Some(frame)) => {
-                        match decode_with_fallback(&mut decoder, &frame, &mut output) {
-                            Ok(len) => {
-                                if let Ok(mut map) = last_frame_map.lock() {
-                                    map.insert(pubkey_for_level.clone(), now_unix_ms());
-                                }
-                                let peak = output[..len]
-                                    .iter()
-                                    .fold(0.0f32, |acc, &s| acc.max(s.abs()));
-                                if let Ok(mut map) = levels_map.lock() {
-                                    map.insert(pubkey_for_level.clone(), peak);
-                                }
-                                let accepted = ring_buf_dec.push_slice(&output[..len]);
-                                if accepted < len {
-                                    log::debug!(
-                                        "Nests: playback ring full, dropped {} samples",
-                                        len - accepted
-                                    );
+                match track.next_group().await {
+                    Ok(Some(mut group)) => loop {
+                        match group.read_frame().await {
+                            Ok(Some(frame)) => {
+                                match decode_with_fallback(&mut decoder, &frame, &mut output) {
+                                    Ok(len) => {
+                                        if let Ok(mut map) = last_frame_map.lock() {
+                                            map.insert(pubkey_for_level.clone(), now_unix_ms());
+                                        }
+                                        let peak = output[..len]
+                                            .iter()
+                                            .fold(0.0f32, |acc, &s| acc.max(s.abs()));
+                                        if let Ok(mut map) = levels_map.lock() {
+                                            map.insert(pubkey_for_level.clone(), peak);
+                                        }
+                                        let accepted = ring_buf_dec.push_slice(&output[..len]);
+                                        if accepted < len {
+                                            log::debug!(
+                                                "Nests: playback ring full, dropped {} samples",
+                                                len - accepted
+                                            );
+                                        }
+                                    }
+                                    Err(e) => {
+                                        log::warn!("Opus decode error: {}", e);
+                                    }
                                 }
                             }
+                            Ok(None) => break,
                             Err(e) => {
-                                log::warn!("Opus decode error: {}", e);
+                                log::warn!("Group frame read error: {}", e);
+                                break;
                             }
                         }
-                    }
+                    },
                     Ok(None) => break,
                     Err(e) => {
-                        log::warn!("Track read error: {}", e);
+                        log::warn!("Track group read error: {}", e);
                         break;
                     }
                 }
@@ -2193,5 +2214,37 @@ mod tests {
         assert!(!is_hex_pubkey("catalog.json"));
         assert!(!is_hex_pubkey("audio/data"));
         assert!(!is_hex_pubkey(&"zz".repeat(32)));
+    }
+
+    #[tokio::test]
+    async fn moq_multi_frame_group_drains_all_frames_not_just_frame_zero() {
+        let mut producer = moq_lite::Track::new("audio").produce();
+        let mut consumer = producer.consume();
+
+        // Publish 2 groups of 50 frames each (matching publisher FRAMES_PER_GROUP = 50).
+        let mut expected_frames: Vec<Vec<u8>> = Vec::new();
+        for g in 0u8..2 {
+            let mut group = producer.append_group().expect("append group");
+            for f in 0u8..50 {
+                let payload = vec![g, f];
+                expected_frames.push(payload.clone());
+                group.write_frame(payload).expect("write frame");
+            }
+            let _ = group.finish();
+        }
+        let _ = producer.finish();
+
+        let mut received: Vec<Vec<u8>> = Vec::new();
+        while let Ok(Some(mut group)) = consumer.next_group().await {
+            while let Ok(Some(frame)) = group.read_frame().await {
+                received.push(frame.to_vec());
+            }
+        }
+        assert_eq!(
+            received.len(),
+            100,
+            "every frame in every multi-frame MoQ group must be consumed"
+        );
+        assert_eq!(received, expected_frames);
     }
 }

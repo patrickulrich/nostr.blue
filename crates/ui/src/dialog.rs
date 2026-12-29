@@ -274,10 +274,11 @@ pub fn DialogTitle(props: DialogTitleProps) -> Element {
 
     let id_for_effect = resolved_id.clone();
     use_effect(move || {
-        if let Some(mut c) = ctx
-            && c.title_id.peek().as_ref() != id_for_effect.as_ref()
-        {
-            c.title_id.set(id_for_effect.clone());
+        if let Some(mut c) = ctx {
+            let differs = c.title_id.peek().as_ref() != id_for_effect.as_ref();
+            if differs {
+                c.title_id.set(id_for_effect.clone());
+            }
         }
     });
     use_drop(move || {
@@ -312,10 +313,11 @@ pub fn DialogDescription(props: DialogDescriptionProps) -> Element {
 
     let id_for_effect = resolved_id.clone();
     use_effect(move || {
-        if let Some(mut c) = ctx
-            && c.description_id.peek().as_ref() != id_for_effect.as_ref()
-        {
-            c.description_id.set(id_for_effect.clone());
+        if let Some(mut c) = ctx {
+            let differs = c.description_id.peek().as_ref() != id_for_effect.as_ref();
+            if differs {
+                c.description_id.set(id_for_effect.clone());
+            }
         }
     });
     use_drop(move || {

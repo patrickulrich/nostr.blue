@@ -242,7 +242,8 @@ pub fn Photos() -> Element {
         }
         let token = stream_guard.bump();
         spawn(async move {
-            if let Some(prev) = interaction_stream.write().take() {
+            let prev = interaction_stream.take();
+            if let Some(prev) = prev {
                 prev.unsubscribe().await;
             }
             if stream_guard.is_stale(token) {

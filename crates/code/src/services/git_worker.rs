@@ -306,7 +306,9 @@ impl GitWorkerManager {
             .map_err(|e| format!("Missing gitWorkerManager.call: {:?}", e))?
             .dyn_into::<js_sys::Function>()
             .map_err(|_| "gitWorkerManager.call is not a function".to_string())?;
-        let params_js = serde_wasm_bindgen::to_value(params)
+        use serde::Serialize as _;
+        let params_js = params
+            .serialize(&serde_wasm_bindgen::Serializer::json_compatible())
             .map_err(|e| format!("Failed to serialize worker params: {:?}", e))?;
         let promise = call_fn
             .call2(&mgr, &JsValue::from_str(method), &params_js)
@@ -355,7 +357,9 @@ impl GitWorkerManager {
             "type": "updateGraspServers",
             "servers": servers,
         });
-        let Ok(payload_js) = serde_wasm_bindgen::to_value(&payload) else {
+        use serde::Serialize as _;
+        let Ok(payload_js) = payload.serialize(&serde_wasm_bindgen::Serializer::json_compatible())
+        else {
             return;
         };
         if let Err(e) = post_msg.call1(&worker, &payload_js) {

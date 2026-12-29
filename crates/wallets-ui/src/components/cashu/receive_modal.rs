@@ -216,8 +216,9 @@ pub fn CashuReceiveModal(on_close: EventHandler<()>) -> Element {
                 }
             }
         };
+        let prompt_open = *show_trust_prompt.read();
         if let Some(mint_url) = untrusted_mint
-            && !*show_trust_prompt.read()
+            && !prompt_open
         {
             trust_prompt_mint.set(Some(mint_url));
             show_trust_prompt.set(true);

@@ -339,14 +339,16 @@ pub fn GroupWorkspace(
                         cache_members(&sub_relay, &sub_gid, set);
                         if let Some(me) = auth_store::get_pubkey()
                             && mems.iter().any(|m| m.eq_ignore_ascii_case(&me))
-                            && matches!(
+                        {
+                            let should_promote = matches!(
                                 *membership.peek(),
                                 GroupMembershipStatus::NotInGroup
                                     | GroupMembershipStatus::Pending
                                     | GroupMembershipStatus::NotInGroupButKnown
-                            )
-                        {
-                            membership.set(GroupMembershipStatus::Member);
+                            );
+                            if should_promote {
+                                membership.set(GroupMembershipStatus::Member);
+                            }
                         }
                         members_list.set(mems);
                     }

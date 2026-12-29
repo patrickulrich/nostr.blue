@@ -160,11 +160,15 @@ pub fn CodePullNew(naddr: String) -> Element {
 
     // Prefill clone URL from repository when loaded (if user hasn't typed one yet)
     use_effect(move || {
-        if let Some(Ok(r)) = &*repo_result.read()
-            && clone_urls_input.peek().trim().is_empty()
-            && !r.clone.is_empty()
-        {
-            clone_urls_input.set(r.clone.join("\n"));
+        let clone_urls = match &*repo_result.read() {
+            Some(Ok(r)) if !r.clone.is_empty() => Some(r.clone.join("\n")),
+            _ => None,
+        };
+        if let Some(urls) = clone_urls {
+            let input_empty = clone_urls_input.peek().trim().is_empty();
+            if input_empty {
+                clone_urls_input.set(urls);
+            }
         }
     });
 

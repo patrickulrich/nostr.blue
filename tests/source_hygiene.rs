@@ -1722,12 +1722,6 @@ fn composer_routes_use_semantic_tokens_and_unified_signer_gates() {
 // `GLOBAL.read()`/`peek()`/`write()` guard across `.await` panics deterministically
 // with `AlreadyBorrowedError` whenever anything awaited writes the same global.
 
-fn is_screaming_snake_global(ident: &str) -> bool {
-    ident.len() >= 3
-        && ident.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
-        && ident.bytes().any(|b| b.is_ascii_uppercase())
-}
-
 fn find_scrutinee_block_start(masked: &str, after_kw: usize) -> Option<usize> {
     let bytes = masked.as_bytes();
     let mut paren = 0i32;
@@ -1760,8 +1754,197 @@ fn find_scrutinee_block_start(masked: &str, after_kw: usize) -> Option<usize> {
     None
 }
 
+fn extract_signal_borrow_root(scrutinee: &str, method_pos: usize) -> Option<String> {
+    // Walk backward across `.resolve()` / `.field()` chains to capture the root receiver
+    // (e.g. `NEST_ROOM` for `NEST_ROOM.resolve().participant_volumes().peek()`, or `ext` for `ext.read()`).
+    let prefix = scrutinee[..method_pos].trim_end();
+    if let Some(ident) = preceding_ident(scrutinee, method_pos) {
+        return Some(ident.to_string());
+    }
+    // Chained call ending in `)`: walk backward to matching `(` and take the chain root.
+    if prefix.ends_with(')') {
+        let bytes = prefix.as_bytes();
+        let mut depth = 0i32;
+        let mut i = bytes.len();
+        while i > 0 {
+            i -= 1;
+            match bytes[i] {
+                b')' => depth += 1,
+                b'(' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        // Look for the first identifier before `.resolve(` or chained calls.
+                        let before = prefix[..i].trim_end();
+                        let chain_start = before
+                            .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == ':' || c == '(' || c == ')'))
+                            .map_or(0, |idx| idx + 1);
+                        let chain = before[chain_start..].trim();
+                        let first_seg = chain
+                            .split('.')
+                            .next()
+                            .unwrap_or("")
+                            .rsplit("::")
+                            .next()
+                            .unwrap_or("")
+                            .trim();
+                        if !first_seg.is_empty()
+                            && first_seg.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                        {
+                            return Some(first_seg.to_string());
+                        }
+                        return None;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+fn body_mutates_signal(block_body: &str, ident: &str) -> bool {
+    let direct_patterns = [
+        format!("{ident}.write("),
+        format!("{ident}.try_write("),
+        format!("{ident}.set("),
+        format!("{ident}.take("),
+        format!("{ident}.replace("),
+    ];
+    if direct_patterns.iter().any(|p| block_body.contains(p.as_str())) {
+        return true;
+    }
+    // Also detect simple alias copies: `let mut alias = ident;` followed by `alias.set(` / `.write(`.
+    for line in block_body.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("let mut ")
+            && let Some((alias, rhs)) = rest.split_once('=')
+        {
+            let alias = alias.trim();
+            let rhs = rhs.trim().trim_end_matches(';').trim();
+            if rhs == ident
+                && !alias.is_empty()
+                && alias.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                for suffix in [".write(", ".try_write(", ".set(", ".take(", ".replace("] {
+                    if block_body.contains(&format!("{alias}{suffix}")) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn strip_nested_closures_and_async_blocks(body: &str) -> String {
+    // Strip bodies of `async [move] { ... }` and `[move] |...| { ... }` / `[move] |...| expr`
+    // so `.await` inside `spawn(async move { ... })` or `sig.set(...)` inside an RSX
+    // `onclick: move |_| sig.set(...)` handler does not false-positive on outer `if let` borrows.
+    let bytes = body.as_bytes();
+    let mut out = String::with_capacity(body.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let rest = &body[i..];
+        // 1. `async {` or `async move {`
+        if rest.starts_with("async")
+            && (i == 0 || !is_ident_char(bytes[i - 1]))
+            && rest.as_bytes().get(5).is_some_and(|b| b.is_ascii_whitespace())
+        {
+            let mut j = i + 5;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if body[j..].starts_with("move")
+                && body[j + 4..].as_bytes().first().is_some_and(|b| b.is_ascii_whitespace() || *b == b'{')
+            {
+                j += 4;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+            }
+            if j < bytes.len() && bytes[j] == b'{' {
+                let block = delimited(body, j);
+                i = j + block.len();
+                out.push(' ');
+                continue;
+            }
+        }
+        // 2. Closure `[move] |params|`
+        let is_move_closure = rest.starts_with("move")
+            && (i == 0 || !is_ident_char(bytes[i - 1]))
+            && rest.as_bytes().get(4).is_some_and(|b| b.is_ascii_whitespace() || *b == b'|');
+        let pipe_start = if is_move_closure {
+            let mut j = i + 4;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'|' {
+                Some(j)
+            } else {
+                None
+            }
+        } else if bytes[i] == b'|' && bytes.get(i + 1) != Some(&b'|') && (i == 0 || bytes[i - 1] != b'|') {
+            // Heuristic: treat single `|` as closure start when preceded by whitespace, `(`, `,`, `:`, `=`, `{`, `=>`
+            let prev = body[..i].trim_end().as_bytes().last().copied();
+            if matches!(prev, None | Some(b'(' | b',' | b':' | b'=' | b'{' | b'>')) {
+                Some(i)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(p_start) = pipe_start
+            && let Some(rel_end) = body[p_start + 1..].find('|')
+        {
+            let mut j = p_start + 1 + rel_end + 1;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            // Optional return type `-> Type`
+            if body[j..].starts_with("->") {
+                j += 2;
+                while j < bytes.len() && bytes[j] != b'{' {
+                    j += 1;
+                }
+            }
+            if j < bytes.len() && bytes[j] == b'{' {
+                let block = delimited(body, j);
+                i = j + block.len();
+                out.push(' ');
+                continue;
+            }
+            // Expression closure (e.g. `onclick: move |_| sig.set(None),`): skip to balanced `,` / `)` / `;` / `}`
+            let mut paren = 0i32;
+            let mut bracket = 0i32;
+            let mut brace = 0i32;
+            while j < bytes.len() {
+                match bytes[j] {
+                    b'(' => paren += 1,
+                    b')' if paren > 0 => paren -= 1,
+                    b'[' => bracket += 1,
+                    b']' if bracket > 0 => bracket -= 1,
+                    b'{' => brace += 1,
+                    b'}' if brace > 0 => brace -= 1,
+                    b',' | b')' | b';' | b'}' if paren == 0 && bracket == 0 && brace == 0 => break,
+                    _ => {}
+                }
+                j += 1;
+            }
+            i = j;
+            out.push(' ');
+            continue;
+        }
+        let ch = rest.chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 fn global_signal_if_let_scrutinee_borrows_across_await(root: &Path) -> Vec<Violation> {
-    const REASON: &str = "temporaries in `if let` / `while let` scrutinees outlive `.await` in the block and panic with AlreadyBorrowed; bind `let val = GLOBAL.read().clone();` in a separate statement first";
+    const REASON_AWAIT: &str = "temporaries in `if let` / `while let` scrutinees outlive `.await` in the block and panic with AlreadyBorrowed; bind `let val = sig.read().clone();` (or `sig.take()`) in a separate statement first";
+    const REASON_MUT: &str = "temporaries in `if let` / `while let` scrutinees stay borrowed across `.write()`/`.set()` on the same signal in Rust Edition 2024 and panic with AlreadyBorrowed; bind or `.take()` in a separate statement first";
     let mut found = Vec::new();
     for (path, text) in &source(root) {
         let masked = mask_strings_and_comments(text);
@@ -1776,26 +1959,26 @@ fn global_signal_if_let_scrutinee_borrows_across_await(root: &Path) -> Vec<Viola
                     continue;
                 };
                 let scrutinee = &masked[pos + kw.len()..block_open];
-                let mut borrows_global = false;
-                for method in [".read(", ".peek(", ".write(", ".try_read(", ".try_write("] {
+                let mut borrowed_idents: Vec<String> = Vec::new();
+                for method in [".read()", ".peek()", ".write()", ".try_read()", ".try_write()"] {
                     for (m_pos, _) in scrutinee.match_indices(method) {
-                        if let Some(ident) = preceding_ident(scrutinee, m_pos)
-                            && is_screaming_snake_global(ident)
-                        {
-                            borrows_global = true;
-                            break;
+                        if let Some(root_ident) = extract_signal_borrow_root(scrutinee, m_pos) {
+                            borrowed_idents.push(root_ident);
                         }
                     }
-                    if borrows_global {
-                        break;
-                    }
                 }
-                if !borrows_global {
+                if borrowed_idents.is_empty() {
                     continue;
                 }
-                let block_body = delimited(&masked, block_open);
-                if block_body.contains(".await") {
-                    found.push(Violation::new(path, line_of(&masked, pos), REASON));
+                let raw_block_body = delimited(&masked, block_open);
+                let sync_body = strip_nested_closures_and_async_blocks(raw_block_body);
+                if sync_body.contains(".await") {
+                    found.push(Violation::new(path, line_of(&masked, pos), REASON_AWAIT));
+                } else if borrowed_idents
+                    .iter()
+                    .any(|ident| body_mutates_signal(&sync_body, ident))
+                {
+                    found.push(Violation::new(path, line_of(&masked, pos), REASON_MUT));
                 }
             }
         }

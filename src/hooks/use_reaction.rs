@@ -193,14 +193,18 @@ pub fn use_reaction_with_batch(
                     like_count.set(count);
                 }
             }
-            if let Some(liked) = liked_opt
-                && *is_liked.peek() != liked {
+            if let Some(liked) = liked_opt {
+                let current_liked = *is_liked.peek();
+                if current_liked != liked {
                     is_liked.set(liked);
                 }
-            if let Some(reaction) = reaction_opt
-                && user_reaction.peek().as_ref() != Some(&reaction) {
+            }
+            if let Some(reaction) = reaction_opt {
+                let differs = user_reaction.peek().as_ref() != Some(&reaction);
+                if differs {
                     user_reaction.set(Some(reaction.clone()));
                 }
+            }
         },
     ));
     let event_id_fetch = event_id.clone();
@@ -222,10 +226,12 @@ pub fn use_reaction_with_batch(
             if *like_count.peek() != global_counts.likes {
                 like_count.set(global_counts.likes);
             }
-            if let Some(liked) = global_counts.user_liked
-                && *is_liked.peek() != liked {
+            if let Some(liked) = global_counts.user_liked {
+                let current_liked = *is_liked.peek();
+                if current_liked != liked {
                     is_liked.set(liked);
                 }
+            }
             let mapped_emoji = reaction_emoji_from_counts(&global_counts);
             if global_counts.user_liked == Some(false) {
                 if user_reaction.peek().is_some() {

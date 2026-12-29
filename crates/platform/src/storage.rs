@@ -471,10 +471,13 @@ pub fn cache_dir() -> std::path::PathBuf {
 
 #[cfg(all(target_os = "android", feature = "mobile_platform"))]
 fn get_android_files_dir() -> Option<std::path::PathBuf> {
-    use crate::android_jni::{app_context, get_jvm, jni_err, LOCAL_FRAME_CAPACITY};
+    use crate::android_jni::{
+        app_context, ensure_app_context_cached, get_jvm, jni_err, LOCAL_FRAME_CAPACITY,
+    };
 
     let vm = get_jvm()?;
     let mut env = vm.attach_current_thread().ok()?;
+    ensure_app_context_cached(&mut env);
     let context = app_context();
 
     // Call context.getFilesDir().getAbsolutePath() directly through JNI. No

@@ -136,10 +136,12 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
                             }
                             if let Some(ref kind0_bch) = profile.bch_address
                                 && let Ok(norm) = normalize_cashaddr(kind0_bch)
-                                && bch_address_input.peek().trim().is_empty()
                             {
-                                bch_address_input.set(norm.clone());
-                                original_bch_address.set(norm);
+                                let bch_empty = bch_address_input.peek().trim().is_empty();
+                                if bch_empty {
+                                    bch_address_input.set(norm.clone());
+                                    original_bch_address.set(norm);
+                                }
                             }
                             is_bot.set(profile.bot.unwrap_or(false));
                             if let Some(bday) = profile.birthday {
@@ -227,10 +229,12 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
                             crate::stores::bch::fetch_recipient_bch_info(&pubkey, false).await
                             && *modal_session.read() == session
                             && let Some(addr) = info.primary_address()
-                            && bch_address_input.peek().trim().is_empty()
                         {
-                            bch_address_input.set(addr.to_string());
-                            original_bch_address.set(addr.to_string());
+                            let bch_empty = bch_address_input.peek().trim().is_empty();
+                            if bch_empty {
+                                bch_address_input.set(addr.to_string());
+                                original_bch_address.set(addr.to_string());
+                            }
                         }
                     }
                     payto_row_seq.set(other_targets.len() as u32);

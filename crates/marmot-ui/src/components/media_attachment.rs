@@ -10,7 +10,10 @@ use nostrblue_core::hooks::use_stale_guard;
 use nostrblue_core::lifecycle::marmot_ui_port;
 use nostrblue_icons::{DownloadIcon, FileIcon, LockIcon, SpinnerIcon};
 use nostrblue_platform::download::{create_object_url, revoke_object_url, save_bytes};
-use nostrblue_protocol::marmot_media::MarmotMediaAttachment;
+use nostrblue_protocol::marmot_media::{
+    MarmotMediaAttachment, VerifiedMarmotMediaKind, sanitize_marmot_filename,
+    verify_marmot_media_for_inline,
+};
 use nostrblue_ui::toast::{ToastOptions, consume_toast};
 
 #[derive(Clone, PartialEq)]
@@ -18,7 +21,8 @@ enum MediaState {
     Idle,
     Loading,
     Ready {
-        src: String,
+        kind: VerifiedMarmotMediaKind,
+        src: Option<String>,
         is_object_url: bool,
         bytes: Vec<u8>,
     },
@@ -38,7 +42,7 @@ pub fn MarmotMediaAttachmentView(
 
     use_drop(move || {
         if let MediaState::Ready {
-            src,
+            src: Some(src),
             is_object_url: true,
             ..
         } = state.peek().clone()
@@ -71,15 +75,25 @@ pub fn MarmotMediaAttachmentView(
                         if stale.is_stale(stamp) {
                             return;
                         }
-                        let (src, is_object_url) =
-                            if let Some(url) = create_object_url(&bytes, &att.media_type) {
-                                (url, true)
+                        let verified_kind =
+                            verify_marmot_media_for_inline(&att.media_type, &bytes);
+                        let (src, is_object_url) = if let Some(safe_mime) =
+                            verified_kind.inline_mime()
+                        {
+                            if let Some(url) = create_object_url(&bytes, safe_mime) {
+                                (Some(url), true)
                             } else {
                                 use base64::Engine as _;
                                 let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-                                (format!("data:{};base64,{b64}", att.media_type), false)
-                            };
+                                (Some(format!("data:{safe_mime};base64,{b64}")), false)
+                            }
+                        } else {
+                            // Never create a same-origin blob: or data: URI for unverified,
+                            // mismatched, or active document types (SVG/HTML/scripts).
+                            (None, false)
+                        };
                         state.set(MediaState::Ready {
+                            kind: verified_kind,
                             src,
                             is_object_url,
                             bytes,
@@ -103,12 +117,7 @@ pub fn MarmotMediaAttachmentView(
         }
     }));
 
-    let mime = attachment.media_type.to_ascii_lowercase();
-    let filename = if attachment.filename.trim().is_empty() {
-        "attachment".to_string()
-    } else {
-        attachment.filename.clone()
-    };
+    let filename = sanitize_marmot_filename(&attachment.filename);
 
     match state.read().clone() {
         MediaState::Idle => rsx! {
@@ -147,8 +156,10 @@ pub fn MarmotMediaAttachmentView(
                 }
             }
         },
-        MediaState::Ready { src, bytes, .. } => {
-            if mime.starts_with("image/") {
+        MediaState::Ready {
+            kind, src, bytes, ..
+        } => match (kind, src) {
+            (VerifiedMarmotMediaKind::Image(safe_mime), Some(src)) => {
                 if compact_emoji {
                     return rsx! {
                         img {
@@ -170,7 +181,7 @@ pub fn MarmotMediaAttachmentView(
                             title: "Download",
                             class: "absolute top-2 right-2 p-1.5 rounded-lg bg-background/85 backdrop-blur-xs border border-border/70 text-foreground opacity-0 group-hover:opacity-100 transition cursor-pointer",
                             onclick: move |_| {
-                                if let Err(e) = save_bytes(&filename, &bytes, &mime) {
+                                if let Err(e) = save_bytes(&filename, &bytes, safe_mime) {
                                     toast.error(format!("Download failed: {e}"), ToastOptions::new());
                                 }
                             },
@@ -178,7 +189,8 @@ pub fn MarmotMediaAttachmentView(
                         }
                     }
                 }
-            } else if mime.starts_with("video/") {
+            }
+            (VerifiedMarmotMediaKind::Video(_), Some(src)) => {
                 rsx! {
                     video {
                         src: "{src}",
@@ -186,7 +198,8 @@ pub fn MarmotMediaAttachmentView(
                         class: "max-h-72 max-w-full rounded-xl border border-border/60 bg-black",
                     }
                 }
-            } else if mime.starts_with("audio/") {
+            }
+            (VerifiedMarmotMediaKind::Audio(_), Some(src)) => {
                 rsx! {
                     audio {
                         src: "{src}",
@@ -194,7 +207,8 @@ pub fn MarmotMediaAttachmentView(
                         class: "max-w-full",
                     }
                 }
-            } else {
+            }
+            _ => {
                 rsx! {
                     div { class: "inline-flex items-center gap-2.5 px-3 py-2 rounded-xl border border-border bg-card max-w-xs",
                         FileIcon { class: "w-4 h-4 text-primary shrink-0".to_string() }
@@ -204,7 +218,7 @@ pub fn MarmotMediaAttachmentView(
                             class: "p-1.5 rounded-lg hover:bg-accent text-muted-foreground hover:text-foreground transition cursor-pointer shrink-0",
                             title: "Save file",
                             onclick: move |_| {
-                                if let Err(e) = save_bytes(&filename, &bytes, &mime) {
+                                if let Err(e) = save_bytes(&filename, &bytes, "application/octet-stream") {
                                     toast.error(format!("Download failed: {e}"), ToastOptions::new());
                                 }
                             },
@@ -213,6 +227,6 @@ pub fn MarmotMediaAttachmentView(
                     }
                 }
             }
-        }
+        },
     }
 }

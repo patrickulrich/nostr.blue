@@ -137,7 +137,8 @@ pub fn Explore(dvm: Option<String>) -> Element {
                             handle.unsubscribe().await;
                             return;
                         }
-                        if let Some(prev) = interaction_stream_handle.write().replace(handle) {
+                        let prev = interaction_stream_handle.replace(Some(handle));
+                        if let Some(prev) = prev {
                             prev.unsubscribe().await;
                         }
                     }

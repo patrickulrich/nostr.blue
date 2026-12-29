@@ -26,19 +26,19 @@
 //! ```
 #![deny(unsafe_op_in_unsafe_fn)]
 use std::ffi::c_void;
-use std::sync::OnceLock;
+use std::sync::RwLock;
 
-/// Wrapper allowing `AndroidContext` raw JNI handles (`JavaVM*` and a
-/// process-lifetime global `jobject` reference) to be stored safely in `OnceLock`.
+/// Wrapper allowing `AndroidContext` raw JNI handles (`JavaVM*` and an active
+/// `jobject` GlobalRef) to be refreshed across Android Activity recreation.
 #[derive(Clone, Copy, Debug)]
 struct SendSyncAndroidContext(AndroidContext);
 
 // SAFETY: `JavaVM*` is process-global and thread-safe per JNI specification;
-// `context_jobject` is a JNI GlobalRef held for the process lifetime.
+// `context_jobject` is a JNI GlobalRef managed by the windowing layer.
 unsafe impl Send for SendSyncAndroidContext {}
 unsafe impl Sync for SendSyncAndroidContext {}
 
-static ANDROID_CONTEXT: OnceLock<SendSyncAndroidContext> = OnceLock::new();
+static ANDROID_CONTEXT: RwLock<Option<SendSyncAndroidContext>> = RwLock::new(None);
 
 /// [`AndroidContext`] provides the pointers required to interface with the jni on Android
 /// platforms.
@@ -88,7 +88,8 @@ impl AndroidContext {
 /// Main entry point to this crate. Returns an [`AndroidContext`].
 pub fn android_context() -> AndroidContext {
     ANDROID_CONTEXT
-        .get()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
         .expect("android context was not initialized")
         .0
 }
@@ -101,18 +102,18 @@ pub fn android_context() -> AndroidContext {
 /// The pointers must be valid and this function must be called at least once before `main` is
 /// called.
 ///
-/// nostr.blue modification: idempotent. Android may re-create the Activity
-/// (theme change, rotation, memory pressure); the new activity's `onCreate`
-/// runs BEFORE the old activity's `onDestroy` releases the context, so
-/// upstream's `assert!(previous.is_none())` aborts the process on every
-/// re-entry. First initialization wins; later calls are no-ops (the JavaVM
-/// pointer is identical for the process lifetime and the context pointer is
-/// a GlobalRef held for process lifetime by the windowing layer).
+/// nostr.blue modification: overwrites the stored context on re-entry instead of
+/// asserting `previous.is_none()` or freezing Activity #1 in a `OnceLock`. When
+/// Android recreates an Activity (theme change, rotation, memory pressure),
+/// `MainPipe` deletes Activity #1's JNI `GlobalRef` on `OnDestroy`; overwriting
+/// with Activity #2's fresh `GlobalRef` prevents JNI Use-After-Free / CheckJNI
+/// aborts on subsequent JNI calls.
 pub unsafe fn initialize_android_context(java_vm: *mut c_void, context_jobject: *mut c_void) {
-    let _ = ANDROID_CONTEXT.set(SendSyncAndroidContext(AndroidContext {
-        java_vm,
-        context_jobject,
-    }));
+    *ANDROID_CONTEXT.write().unwrap_or_else(|e| e.into_inner()) =
+        Some(SendSyncAndroidContext(AndroidContext {
+            java_vm,
+            context_jobject,
+        }));
 }
 
 /// Removes the [`AndroidContext`]. It is released by [__ndk-glue__](https://crates.io/crates/ndk-glue)

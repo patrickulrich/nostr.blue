@@ -500,19 +500,20 @@ pub fn CalendarEventViewer(naddr: String, from: Option<String>) -> Element {
                     if let Ok(eid) = nostr::event::EventId::from_hex(&ev_id) {
                         seen_comment_ids.write().insert(eid);
                     }
-                    if let Some(my_pk) = auth_store::get_pubkey()
-                        && !comments.peek().iter().any(|c| c.event_id == ev_id)
-                    {
-                        let optimistic = CalendarEventComment {
-                            event_id: ev_id,
-                            pubkey: my_pk,
-                            content,
-                            created_at: crate::platform::timestamp::now_secs(),
-                            is_organizer_update: false,
-                        };
-                        let mut cur = comments.peek().clone();
-                        cur.insert(0, optimistic);
-                        comments.set(cur);
+                    if let Some(my_pk) = auth_store::get_pubkey() {
+                        let already_present = comments.peek().iter().any(|c| c.event_id == ev_id);
+                        if !already_present {
+                            let optimistic = CalendarEventComment {
+                                event_id: ev_id,
+                                pubkey: my_pk,
+                                content,
+                                created_at: crate::platform::timestamp::now_secs(),
+                                is_organizer_update: false,
+                            };
+                            let mut cur = comments.peek().clone();
+                            cur.insert(0, optimistic);
+                            comments.set(cur);
+                        }
                     }
                 }
                 Err(e) => comment_error.set(Some(format!("Failed to post comment: {e}"))),
@@ -1199,19 +1200,21 @@ pub fn CalendarEventViewer(naddr: String, from: Option<String>) -> Element {
                             if let Ok(eid) = nostr::event::EventId::from_hex(&ev_id) {
                                 seen_comment_ids.write().insert(eid);
                             }
-                            if let Some(pk) = auth_store::get_pubkey()
-                                && !comments.peek().iter().any(|c| c.event_id == ev_id)
-                            {
-                                comments.write().insert(
-                                    0,
-                                    CalendarEventComment {
-                                        event_id: ev_id,
-                                        pubkey: pk,
-                                        content: msg,
-                                        created_at: crate::platform::timestamp::now_secs(),
-                                        is_organizer_update: true,
-                                    },
-                                );
+                            if let Some(pk) = auth_store::get_pubkey() {
+                                let already_present =
+                                    comments.peek().iter().any(|c| c.event_id == ev_id);
+                                if !already_present {
+                                    comments.write().insert(
+                                        0,
+                                        CalendarEventComment {
+                                            event_id: ev_id,
+                                            pubkey: pk,
+                                            content: msg,
+                                            created_at: crate::platform::timestamp::now_secs(),
+                                            is_organizer_update: true,
+                                        },
+                                    );
+                                }
                             }
                             show_org_update_modal.set(false);
                         },

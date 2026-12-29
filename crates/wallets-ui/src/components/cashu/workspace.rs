@@ -115,29 +115,33 @@ pub fn CashuWalletWorkspace(
     let mut claiming = use_signal(|| false);
 
     // Handle incoming prefill actions from `/wallet` Universal QR.
-    if let Some(ext) = external_prefill
-        && let Some(action) = ext.read().clone()
-    {
-        let mut ext_mut = ext;
-        ext_mut.set(None);
-        match action {
-            CashuPrefillAction::ClaimToken(tok) => {
-                claim_banner_token.set(Some(tok));
-                active_tab.set(CashuWalletTab::Transfer);
-            }
-            CashuPrefillAction::PayRequest(req) => {
-                pay_request_prefill.set(Some(req));
-                show_pay_request_modal.set(true);
-            }
-            CashuPrefillAction::SendLightning(inv) => {
-                lightning_prefill_invoice.set(Some(inv));
-                show_lightning_withdraw_modal.set(true);
-            }
-            CashuPrefillAction::ReceiveLightning => {
-                show_lightning_deposit_modal.set(true);
+    use_effect(move || {
+        let Some(mut ext) = external_prefill else {
+            return;
+        };
+        if ext.read().is_none() {
+            return;
+        }
+        if let Some(action) = ext.take() {
+            match action {
+                CashuPrefillAction::ClaimToken(tok) => {
+                    claim_banner_token.set(Some(tok));
+                    active_tab.set(CashuWalletTab::Transfer);
+                }
+                CashuPrefillAction::PayRequest(req) => {
+                    pay_request_prefill.set(Some(req));
+                    show_pay_request_modal.set(true);
+                }
+                CashuPrefillAction::SendLightning(inv) => {
+                    lightning_prefill_invoice.set(Some(inv));
+                    show_lightning_withdraw_modal.set(true);
+                }
+                CashuPrefillAction::ReceiveLightning => {
+                    show_lightning_deposit_modal.set(true);
+                }
             }
         }
-    }
+    });
 
     // Auto-initialize once authenticated, signer ready, relays applied, and terms accepted.
     use_effect(move || {

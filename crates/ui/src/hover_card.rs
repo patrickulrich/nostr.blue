@@ -36,9 +36,11 @@ pub fn HoverCard(
     let mut is_open = use_signal(|| false);
     if let Some(controlled) = open
         && let Some(val) = *controlled.read()
-        && *is_open.peek() != val
     {
-        is_open.set(val);
+        let current = *is_open.peek();
+        if current != val {
+            is_open.set(val);
+        }
     }
 
     use_context_provider(|| HoverCardContext { is_open });

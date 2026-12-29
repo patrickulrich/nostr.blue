@@ -137,23 +137,27 @@ pub fn NwcWalletWorkspace(
     let tx_fetch_guard = use_stale_guard();
 
     // Route incoming prefill actions from `/wallet` Universal QR.
-    if let Some(ext) = external_prefill
-        && let Some(action) = ext.read().clone()
-    {
-        let mut ext_mut = ext;
-        ext_mut.set(None);
-        match action {
-            NwcPrefillAction::PayInvoice(inv) => {
-                invoice_input.set(inv);
-                transfer_mode_receive.set(false);
-                active_tab.set(NwcWalletTab::Transfer);
-            }
-            NwcPrefillAction::Receive => {
-                transfer_mode_receive.set(true);
-                active_tab.set(NwcWalletTab::Transfer);
+    use_effect(move || {
+        let Some(mut ext) = external_prefill else {
+            return;
+        };
+        if ext.read().is_none() {
+            return;
+        }
+        if let Some(action) = ext.take() {
+            match action {
+                NwcPrefillAction::PayInvoice(inv) => {
+                    invoice_input.set(inv);
+                    transfer_mode_receive.set(false);
+                    active_tab.set(NwcWalletTab::Transfer);
+                }
+                NwcPrefillAction::Receive => {
+                    transfer_mode_receive.set(true);
+                    active_tab.set(NwcWalletTab::Transfer);
+                }
             }
         }
-    }
+    });
 
     let status = NWC_STATUS.read().clone();
     let is_connected = nwc_store::is_connected();

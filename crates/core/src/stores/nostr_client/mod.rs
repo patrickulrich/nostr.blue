@@ -1410,10 +1410,12 @@ pub async fn initialize_client() -> std::result::Result<Arc<Client>, String> {
             log::info!("Background relay connections completed (success={})", success);
         });
         spawn_forever(async move {
-            if let Some(success) = rx.recv().await
-                && success && !*RELAY_CONNECTED.peek() {
+            if let Some(true) = rx.recv().await {
+                let already_connected = *RELAY_CONNECTED.peek();
+                if !already_connected {
                     *RELAY_CONNECTED.write() = true;
                 }
+            }
         });
     }
     // Bump generation on initial client creation too so hooks/watchers keyed on

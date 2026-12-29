@@ -366,12 +366,13 @@ pub fn NestSessionHost() -> Element {
                 for pk in to_subscribe {
                     match nests_audio::room::subscribe_to_participant(&pid, &pk).await {
                         Ok(()) => {
-                            if let Some(&vol) = NEST_ROOM
+                            let vol = NEST_ROOM
                                 .resolve()
                                 .participant_volumes()
                                 .peek()
                                 .get(&pk)
-                            {
+                                .copied();
+                            if let Some(vol) = vol {
                                 let _ = nests_audio::room::set_local_hush(&pid, &pk, vol).await;
                             }
                             succeeded.push(pk);
