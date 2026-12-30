@@ -9,6 +9,18 @@ use nostr::types::Url;
 
 use crate::error::{Error, ErrorKind};
 
+/// Maximum allowed BUD-10 file extension length (without leading dot).
+const MAX_EXTENSION_LEN: usize = 16;
+
+/// Validates a BUD-10 file extension: non-empty, bounded length, and strictly
+/// ASCII alphanumeric (rejecting path separators, dots, percent-encoding,
+/// whitespace, query/fragment delimiters, and control characters).
+pub fn is_valid_extension(ext: &str) -> bool {
+    !ext.is_empty()
+        && ext.len() <= MAX_EXTENSION_LEN
+        && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
 /// A content-addressed Blossom URI with ordered discovery hints.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlossomUri {
@@ -25,7 +37,7 @@ pub struct BlossomUri {
 }
 
 impl BlossomUri {
-    /// Constructs a minimal URI, using `bin` when the extension is unknown.
+    /// Constructs a minimal URI, using `bin` when the extension is unknown or invalid.
     pub fn new<S>(sha256: Sha256Hash, extension: S) -> Self
     where
         S: Into<String>,
@@ -33,10 +45,10 @@ impl BlossomUri {
         let extension = extension.into();
         Self {
             sha256,
-            extension: if extension.is_empty() {
-                "bin".to_owned()
-            } else {
+            extension: if is_valid_extension(&extension) {
                 extension
+            } else {
+                "bin".to_owned()
             },
             servers: Vec::new(),
             authors: Vec::new(),
@@ -52,7 +64,12 @@ impl BlossomUri {
         author_servers: impl IntoIterator<Item = Url>,
         fallback_servers: impl IntoIterator<Item = Url>,
     ) -> Vec<Url> {
-        let path = format!("{}.{}", self.sha256, self.extension);
+        let safe_ext = if is_valid_extension(&self.extension) {
+            self.extension.as_str()
+        } else {
+            "bin"
+        };
+        let path = format!("{}.{}", self.sha256, safe_ext);
         let mut candidates = Vec::new();
         for server in &self.servers {
             if server.contains("://") {
@@ -110,7 +127,12 @@ impl FromStr for BlossomUri {
         let body = value.strip_prefix("blossom:").ok_or_else(|| {
             Error::with_static_message(ErrorKind::Malformed, "Missing blossom URI scheme")
         })?;
-        let (path, query) = body.split_once('?').unwrap_or((body, ""));
+        // Strip any `#fragment` before splitting `path` and `?query` so fragments
+        // never leak into the file extension or query parameters.
+        let body_without_fragment = body.split_once('#').map_or(body, |(before, _)| before);
+        let (path, query) = body_without_fragment
+            .split_once('?')
+            .unwrap_or((body_without_fragment, ""));
         let (hash, extension) = path.split_once('.').ok_or_else(|| {
             Error::with_static_message(ErrorKind::Malformed, "Missing blossom URI extension")
         })?;
@@ -118,6 +140,12 @@ impl FromStr for BlossomUri {
             return Err(Error::with_static_message(
                 ErrorKind::Malformed,
                 "Empty blossom URI extension",
+            ));
+        }
+        if !is_valid_extension(extension) {
+            return Err(Error::with_static_message(
+                ErrorKind::Malformed,
+                "Invalid blossom URI extension",
             ));
         }
         let sha256 = hash.parse().map_err(|_| {
@@ -206,5 +234,42 @@ mod tests {
 
         assert_eq!(candidates[0].scheme(), "https");
         assert_eq!(candidates[1].scheme(), "http");
+    }
+
+    #[test]
+    fn strips_fragment_and_rejects_malicious_extensions() {
+        let with_frag: BlossomUri = format!("blossom:{HASH}.png#section").parse().unwrap();
+        assert_eq!(with_frag.extension, "png");
+
+        let with_query_and_frag: BlossomUri =
+            format!("blossom:{HASH}.webp?xs=cdn.example.com#top")
+                .parse()
+                .unwrap();
+        assert_eq!(with_query_and_frag.extension, "webp");
+        assert_eq!(with_query_and_frag.servers, ["cdn.example.com"]);
+
+        for bad in [
+            format!("blossom:{HASH}.png/../evil"),
+            format!("blossom:{HASH}.png/evil"),
+            format!("blossom:{HASH}.png\\evil"),
+            format!("blossom:{HASH}.png%2f.."),
+            format!("blossom:{HASH}.tar.gz"),
+            format!("blossom:{HASH}.png evil"),
+            format!("blossom:{HASH}.png\r\n"),
+            format!("blossom:{HASH}.{}", "a".repeat(MAX_EXTENSION_LEN + 1)),
+        ] {
+            assert!(
+                bad.parse::<BlossomUri>().is_err(),
+                "expected invalid extension to be rejected: {bad:?}"
+            );
+        }
+
+        // Manual struct mutation cannot smuggle path traversal into candidate URLs.
+        let mut forged = BlossomUri::new(HASH.parse().unwrap(), "../etc/passwd");
+        assert_eq!(forged.extension, "bin");
+        forged.extension = "png/../../secret".to_owned();
+        forged.servers.push("cdn.example.com".to_owned());
+        let urls = forged.candidate_urls([], []);
+        assert_eq!(urls[0].path(), format!("/{HASH}.bin"));
     }
 }

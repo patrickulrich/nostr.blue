@@ -16,6 +16,7 @@ use uuid::Uuid;
 use super::client::{
     apply_mostro_action_from, ensure_node_relays_connected,
     resolve_effective_pow_for_action, send_mostro_message, unwrap_mostro_response_from,
+    validate_correlated_rpc_reply,
 };
 use super::discovery::validate_daemon_relays;
 use super::flow;
@@ -56,6 +57,77 @@ fn acquire_in_flight_take(order_id: &str) -> Result<InFlightTakeGuard, String> {
         return Err("Already taking this order — please wait a moment.".to_string());
     }
     Ok(InFlightTakeGuard { order_id: key })
+}
+
+/// Pure, testable matcher for `take_order`'s `ReqWatcher` (`P2-29` / `P2-46`).
+///
+/// Uses `mostro_core::prelude::validate_response` (via [`validate_correlated_rpc_reply`])
+/// and rejects unsolicited `request_id: None` / `Payload::Peer` reputation notices
+/// so they never prematurely terminate the watcher or downgrade `TakeSell`
+/// `AddInvoice` verification from `ExactRequired` to `ExactOrUpperBound`.
+fn matches_take_order_reply(
+    message: &Message,
+    expected_request_id: Option<u64>,
+    order_uuid: Uuid,
+) -> bool {
+    let inner = message.get_inner_message_kind();
+    if matches!(inner.action, Action::AddInvoice | Action::PayInvoice)
+        && matches!(inner.payload, Some(Payload::Peer(_)))
+    {
+        return false;
+    }
+    if validate_correlated_rpc_reply(message, expected_request_id, false).is_err() {
+        return false;
+    }
+    if expected_request_id.is_some() && inner.request_id.is_none() {
+        return inner.id == Some(order_uuid)
+            && matches!(
+                inner.action,
+                Action::WaitingSellerToPay
+                    | Action::WaitingBuyerInvoice
+                    | Action::HoldInvoicePaymentAccepted
+            );
+    }
+    true
+}
+
+/// Pure guard (`P2-28`) validating the payload shape of a daemon-sent `Action::AddInvoice`
+/// reply during `take_order` before `apply_mostro_action_from` runs.
+fn validate_take_add_invoice_reply(
+    order: &P2POrder,
+    payload: Option<&Payload>,
+    range_fiat_amount: Option<i64>,
+    node_fee: Option<f64>,
+) -> Result<Option<String>, String> {
+    if matches!(payload, Some(Payload::PaymentRequest(_, _, _))) {
+        return Err(
+            "Daemon sent unexpected AddInvoice(PaymentRequest) payload (rejected per MOSTRO-078)"
+                .to_string(),
+        );
+    }
+    if matches!(order.order_type, crate::utils::nip69::OrderType::Sell) {
+        match payload {
+            Some(Payload::Order(returned_order)) => {
+                let (_trusted_net, drift_warning) =
+                    super::client::validate_take_sell_add_invoice_reply(
+                        order,
+                        returned_order,
+                        range_fiat_amount,
+                        node_fee,
+                        super::client::AddInvoiceFeeCheck::ExactRequired,
+                    )?;
+                return Ok(drift_warning);
+            }
+            _ if order.amount_sats > 0 && range_fiat_amount.is_none() => {
+                return Err(
+                    "Daemon AddInvoice reply missing Order payload required for fixed-price quote verification"
+                        .to_string(),
+                );
+            }
+            _ => {}
+        }
+    }
+    Ok(None)
 }
 
 /// Pure validation helper for range-order take amounts.
@@ -614,11 +686,7 @@ where
                         Ok(Some(u)) => u,
                         _ => return None,
                     };
-                    let inner = unwrapped.message.get_inner_message_kind();
-                    if let (Some(expected), Some(actual)) = (sent_request_id, inner.request_id)
-                        && actual != expected
-                        && inner.id != Some(order_uuid)
-                    {
+                    if !matches_take_order_reply(&unwrapped.message, sent_request_id, order_uuid) {
                         return None;
                     }
                     let action = unwrapped
@@ -663,20 +731,17 @@ where
             }
 
             if let Some(mut live_trade) = trade_store::find_by_order_id(&stable_id) {
-                // MOSTRO-078: strictly validate sync TakeSell AddInvoice replies against
-                // the book order BEFORE applying status or persisting `buyer_net_sats`.
-                if action == Action::AddInvoice
-                    && matches!(req.order.order_type, crate::utils::nip69::OrderType::Sell)
-                    && let Some(Payload::Order(ref returned_order)) = inner.payload
-                {
-                    match super::client::validate_take_sell_add_invoice_reply(
+                // MOSTRO-078 + P2-28: strictly reject daemon-sent AddInvoice(PaymentRequest)
+                // and validate sync TakeSell AddInvoice quotes against the book order BEFORE
+                // applying status or persisting `buyer_net_sats`.
+                if action == Action::AddInvoice {
+                    match validate_take_add_invoice_reply(
                         &req.order,
-                        returned_order,
+                        inner.payload.as_ref(),
                         range_fiat_amount,
                         node.fee,
-                        super::client::AddInvoiceFeeCheck::ExactRequired,
                     ) {
-                        Ok((_trusted_net, drift_warning)) => {
+                        Ok(drift_warning) => {
                             live_trade.add_invoice_drift_warning = drift_warning;
                         }
                         Err(reason) => {
@@ -960,5 +1025,134 @@ mod tests {
         assert!(validate_order_takeable(&order, 1_700_000_000).is_err());
         order.status = OrderStatus::Expired;
         assert!(validate_order_takeable(&order, 1_700_000_000).is_err());
+    }
+
+    #[test]
+    fn take_req_watcher_rejects_unsolicited_peer_and_mismatched_request_ids() {
+        let oid = Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").unwrap();
+        let req_id = Some(42u64);
+
+        // Unsolicited `notify_taker_reputation` (`request_id: None`, `Payload::Peer`) MUST NOT
+        // prematurely terminate `take_order`'s `ReqWatcher` (P2-29).
+        let peer_notice_add = Message::new_order(
+            Some(oid),
+            None,
+            None,
+            Action::AddInvoice,
+            Some(Payload::Peer(Peer::new(String::new(), None))),
+        );
+        assert!(!matches_take_order_reply(&peer_notice_add, req_id, oid));
+
+        let peer_notice_pay = Message::new_order(
+            Some(oid),
+            None,
+            None,
+            Action::PayInvoice,
+            Some(Payload::Peer(Peer::new(String::new(), None))),
+        );
+        assert!(!matches_take_order_reply(&peer_notice_pay, req_id, oid));
+
+        // Even with matching `request_id`, a pure `Payload::Peer` notice on `AddInvoice`
+        // must not short-circuit the watcher before the real quote arrives.
+        let peer_with_id = Message::new_order(
+            Some(oid),
+            req_id,
+            None,
+            Action::AddInvoice,
+            Some(Payload::Peer(Peer::new(String::new(), None))),
+        );
+        assert!(!matches_take_order_reply(&peer_with_id, req_id, oid));
+
+        // Wrong `request_id` MUST be rejected even when `inner.id == Some(oid)`!
+        let wrong_req = Message::new_order(
+            Some(oid),
+            Some(99),
+            None,
+            Action::AddInvoice,
+            Some(Payload::Order(SmallOrder::default())),
+        );
+        assert!(!matches_take_order_reply(&wrong_req, req_id, oid));
+
+        // Uncorrelated `CantDo` (`request_id: None` or wrong id) MUST be rejected.
+        let bad_cant_do = Message::cant_do(
+            Some(oid),
+            None,
+            Some(Payload::CantDo(Some(CantDoReason::NotFound))),
+        );
+        assert!(!matches_take_order_reply(&bad_cant_do, req_id, oid));
+
+        // Correlated `AddInvoice(Payload::Order)` and correlated `CantDo` MUST be accepted.
+        let valid_add = Message::new_order(
+            Some(oid),
+            req_id,
+            None,
+            Action::AddInvoice,
+            Some(Payload::Order(SmallOrder::default())),
+        );
+        assert!(matches_take_order_reply(&valid_add, req_id, oid));
+
+        let valid_cant_do = Message::cant_do(
+            Some(oid),
+            req_id,
+            Some(Payload::CantDo(Some(CantDoReason::PriceTooStale))),
+        );
+        assert!(matches_take_order_reply(&valid_cant_do, req_id, oid));
+
+        // Server-push `WaitingSellerToPay` for THIS exact order UUID is accepted,
+        // while another order's push or unrelated `SendDm` is ignored.
+        let wait_seller =
+            Message::new_order(Some(oid), None, None, Action::WaitingSellerToPay, None);
+        assert!(matches_take_order_reply(&wait_seller, req_id, oid));
+
+        let other_oid = Uuid::new_v4();
+        let other_wait =
+            Message::new_order(Some(other_oid), None, None, Action::WaitingSellerToPay, None);
+        assert!(!matches_take_order_reply(&other_wait, req_id, oid));
+
+        let dm_push = Message::new_order(Some(oid), None, None, Action::SendDm, None);
+        assert!(!matches_take_order_reply(&dm_push, req_id, oid));
+    }
+
+    #[test]
+    fn take_add_invoice_validation_rejects_smuggled_payment_request_and_missing_order() {
+        let order = sample_order_sell();
+        let oid = Uuid::parse_str(&order.order_id).unwrap();
+
+        // Smuggled `Payload::PaymentRequest` on `Action::AddInvoice` MUST fail closed (`P2-28`).
+        let forged = SmallOrder {
+            id: Some(oid),
+            kind: Some(mostro_core::order::Kind::Sell),
+            status: Some(mostro_core::order::Status::WaitingBuyerInvoice),
+            amount: 10_000,
+            fiat_code: "EUR".to_string(),
+            fiat_amount: 50,
+            ..Default::default()
+        };
+        let smuggled_payload = Payload::PaymentRequest(Some(forged), "lnbc1evil".to_string(), None);
+        assert!(
+            validate_take_add_invoice_reply(&order, Some(&smuggled_payload), None, Some(0.006))
+                .is_err()
+        );
+
+        // Fixed-price `TakeSell` `AddInvoice` with `None` payload MUST fail closed.
+        assert!(validate_take_add_invoice_reply(&order, None, None, Some(0.006)).is_err());
+
+        // Valid `Payload::Order` with exact split-fee net sats (`100_000 - 300 = 99_700`) passes.
+        let valid_quote = SmallOrder {
+            id: Some(oid),
+            kind: Some(mostro_core::order::Kind::Sell),
+            status: Some(mostro_core::order::Status::WaitingBuyerInvoice),
+            amount: 99_700,
+            fiat_code: "EUR".to_string(),
+            fiat_amount: 50,
+            ..Default::default()
+        };
+        assert!(validate_take_add_invoice_reply(
+            &order,
+            Some(&Payload::Order(valid_quote)),
+            None,
+            Some(0.006),
+        )
+        .is_ok());
     }
 }

@@ -12,7 +12,7 @@ use nostrblue_core::services::payments::coordinator::{
     self, AvailableRailOption, CoordinatorPayOutcome, PaymentTarget,
 };
 use nostrblue_protocol::clink::{
-    ClinkPointerParser, OfferPriceType, SatRange, CLINK_OFFER_MAX_DESCRIPTION_CHARS,
+    ClinkPointerParser, NOffer, OfferPriceType, SatRange, CLINK_OFFER_MAX_DESCRIPTION_CHARS,
 };
 use nostrblue_protocol::nip99_commerce::format_sats_exact;
 use nostrblue_protocol::wallet_keys::rail_ids;
@@ -25,7 +25,9 @@ use crate::components::{
     LightningInvoicePanel, Sheet, SheetContent, SheetDescription, SheetHeader, SheetSide,
     SheetTitle, UserAvatar, WotAuthorCue,
 };
-use crate::stores::clink_store::{self, OfferInvoiceCheck, OfferRequestOutcome};
+use crate::stores::clink_store::{
+    self, OfferInvoiceCheck, OfferRedirectChanges, OfferRequestOutcome,
+};
 use crate::stores::profiles;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -34,6 +36,36 @@ struct ResolvedOfferInvoice {
     sats: u64,
     needs_approval: bool,
     payment_hash: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingOfferRedirect {
+    original_offer: NOffer,
+    redirected_offer: NOffer,
+    redirected_bech32: String,
+    changes: OfferRedirectChanges,
+    message: Option<String>,
+    requested_amount_sats: Option<u64>,
+    requested_description: Option<String>,
+}
+
+fn format_offer_price_label(offer: &NOffer) -> String {
+    let base = match (offer.price_type, offer.price_sats) {
+        (OfferPriceType::Fixed, Some(s)) => format!("Fixed · {}", format_sats_exact(s)),
+        (OfferPriceType::Fixed, None) => "Fixed Price".to_string(),
+        (OfferPriceType::Variable, Some(s)) => format!("Variable · {}", format_sats_exact(s)),
+        (OfferPriceType::Variable, None) => "Variable Amount".to_string(),
+        (OfferPriceType::Spontaneous, _) => "Tip / Spontaneous".to_string(),
+    };
+    match offer
+        .currency
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(cur) => format!("{base} ({})", cur.to_ascii_uppercase()),
+        None => base,
+    }
 }
 
 #[component]
@@ -52,6 +84,8 @@ pub fn ClinkOfferPaySheet(
     let mut requesting = use_signal(|| false);
     let mut range_hint = use_signal(|| Option::<SatRange>::None);
     let mut error_msg = use_signal(|| Option::<String>::None);
+    let mut pending_redirect = use_signal(|| Option::<PendingOfferRedirect>::None);
+    let mut active_offer_bech32 = use_signal(|| offer_bech32.clone());
     let mut resolved = use_signal(|| Option::<ResolvedOfferInvoice>::None);
     let mut selected_rail = use_signal(|| Option::<String>::None);
     let mut show_qr_fallback = use_signal(|| false);
@@ -63,10 +97,12 @@ pub fn ClinkOfferPaySheet(
     let mut last_offer = use_signal(|| offer_bech32.clone());
     if *last_offer.peek() != offer_bech32 {
         last_offer.set(offer_bech32.clone());
+        active_offer_bech32.set(offer_bech32.clone());
         amount_sats.set(initial_price);
         description.set(String::new());
         range_hint.set(None);
         error_msg.set(None);
+        pending_redirect.set(None);
         resolved.set(None);
         selected_rail.set(None);
         show_qr_fallback.set(false);
@@ -82,7 +118,9 @@ pub fn ClinkOfferPaySheet(
     let desc_chars = description.read().chars().count();
 
     // Evaluate instant BTC rails once an invoice is resolved.
+    let current_redirect = pending_redirect.read().clone();
     let current_resolved = resolved.read().clone();
+    let current_offer_bech32 = active_offer_bech32.read().clone();
     let instant_rails: Vec<AvailableRailOption> = if let Some(ref inv) = current_resolved {
         let eval_target = PaymentTarget {
             asset: PaymentAsset::BtcSats,
@@ -138,7 +176,7 @@ pub fn ClinkOfferPaySheet(
                                     "Pay CLINK Offer"
                                 }
                                 SheetDescription { class: "text-xs text-muted-foreground truncate font-mono",
-                                    "{truncate_middle(&offer_bech32, 12, 8)}"
+                                    "{truncate_middle(&current_offer_bech32, 12, 8)}"
                                 }
                             }
                         }
@@ -300,7 +338,7 @@ pub fn ClinkOfferPaySheet(
                                             let inv_sats = inv.sats;
                                             let inv_hash = inv.payment_hash.clone();
                                             let rec_pk = recipient_pubkey.clone();
-                                            let offer_str = offer_bech32.clone();
+                                            let offer_str = current_offer_bech32.clone();
                                             let rail_id = rail.rail_id.clone();
                                             let rail_label = rail.label.clone();
                                             let rail_mint = rail.selected_mint.clone();
@@ -378,6 +416,194 @@ pub fn ClinkOfferPaySheet(
                                             class: "w-full py-2 rounded-xl border border-border text-xs font-medium text-muted-foreground hover:text-foreground cursor-pointer",
                                             onclick: move |_| show_qr_fallback.set(false),
                                             "Back to Instant Wallet Pay"
+                                        }
+                                    }
+                                }
+                            }
+                        } else if let Some(ref redir) = current_redirect {
+                            // ── Step 1b: Explicit Confirmation for Material Offer Redirect ──
+                            {
+                                let redir_for_confirm = redir.clone();
+                                let orig_price_label = format_offer_price_label(&redir.original_offer);
+                                let new_price_label = format_offer_price_label(&redir.redirected_offer);
+                                rsx! {
+                                    div { class: "space-y-4",
+                                        div { class: "rounded-xl border border-amber-500/45 bg-amber-500/10 p-3.5 space-y-2 text-xs text-amber-800 dark:text-amber-200",
+                                            div { class: "flex items-start gap-2 font-semibold",
+                                                AlertTriangleIcon { class: "w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400".to_string() }
+                                                span { "Offer Redirect Requires Your Confirmation" }
+                                            }
+                                            p {
+                                                "The offer service redirected this payment request to a different offer with changed payment terms. Verify the updated payee and price carefully before continuing."
+                                            }
+                                            if let Some(ref msg) = redir.message {
+                                                p { class: "text-[11px] opacity-90", "Service note: {msg}" }
+                                            }
+                                        }
+
+                                        div { class: "rounded-xl border border-border bg-card p-3.5 space-y-3 text-xs",
+                                            div { class: "space-y-1",
+                                                div { class: "flex items-center justify-between text-muted-foreground",
+                                                    span { "Payee Service Pubkey" }
+                                                    if redir.changes.pubkey_changed {
+                                                        span { class: "px-1.5 py-0.5 rounded bg-destructive/15 text-destructive font-semibold text-[10px]",
+                                                            "CHANGED"
+                                                        }
+                                                    }
+                                                }
+                                                div { class: "font-mono text-[11px] text-muted-foreground",
+                                                    "Original: {truncate_middle(&redir.original_offer.pubkey, 10, 8)}"
+                                                }
+                                                div {
+                                                    class: if redir.changes.pubkey_changed {
+                                                        "font-mono text-[11px] font-semibold text-destructive"
+                                                    } else {
+                                                        "font-mono text-[11px] text-foreground"
+                                                    },
+                                                    "Redirected: {truncate_middle(&redir.redirected_offer.pubkey, 10, 8)}"
+                                                }
+                                            }
+
+                                            div { class: "border-t border-border pt-2.5 space-y-1",
+                                                div { class: "flex items-center justify-between text-muted-foreground",
+                                                    span { "Offer Price & Terms" }
+                                                    if redir.changes.price_type_changed || redir.changes.price_sats_changed || redir.changes.currency_changed {
+                                                        span { class: "px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-700 dark:text-amber-300 font-semibold text-[10px]",
+                                                            "CHANGED"
+                                                        }
+                                                    }
+                                                }
+                                                div { class: "text-[11px] text-muted-foreground",
+                                                    "Original: {orig_price_label}"
+                                                }
+                                                div { class: "text-[11px] font-semibold text-foreground",
+                                                    "Redirected: {new_price_label}"
+                                                }
+                                            }
+
+                                            div { class: "border-t border-border pt-2.5 space-y-1",
+                                                div { class: "text-muted-foreground", "Redirected Offer Pointer" }
+                                                div { class: "font-mono text-[11px] text-foreground break-all",
+                                                    "{truncate_middle(&redir.redirected_bech32, 16, 10)}"
+                                                }
+                                                if let Some(ref ptr) = redir.redirected_offer.pointer {
+                                                    div { class: "font-mono text-[11px] text-muted-foreground",
+                                                        "Pointer ID: #{truncate_middle(ptr, 12, 6)}"
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        if let Some(ref err) = *error_msg.read() {
+                                            div { class: "rounded-xl border border-destructive/35 bg-destructive/10 p-3 text-xs text-destructive",
+                                                "{err}"
+                                            }
+                                        }
+
+                                        div { class: "flex flex-col gap-2",
+                                            button {
+                                                r#type: "button",
+                                                disabled: *requesting.read(),
+                                                class: "w-full py-2.5 px-4 rounded-xl bg-primary text-primary-foreground text-sm font-semibold hover:bg-primary/90 transition cursor-pointer disabled:opacity-50",
+                                                onclick: move |_| {
+                                                    let follow_offer = redir_for_confirm.redirected_offer.clone();
+                                                    let follow_bech32 = redir_for_confirm.redirected_bech32.clone();
+                                                    let follow_amt = if follow_offer.price_type == OfferPriceType::Fixed
+                                                        && follow_offer.price_sats.is_some()
+                                                    {
+                                                        follow_offer.price_sats
+                                                    } else {
+                                                        redir_for_confirm.requested_amount_sats
+                                                    };
+                                                    let follow_desc = redir_for_confirm.requested_description.clone();
+                                                    requesting.set(true);
+                                                    error_msg.set(None);
+                                                    spawn(async move {
+                                                        // Confirmed redirect is executed with 0 remaining redirect hops.
+                                                        match clink_store::request_offer_invoice_with_max_hops(
+                                                            &follow_offer,
+                                                            follow_amt,
+                                                            follow_desc.as_deref(),
+                                                            0,
+                                                        )
+                                                        .await
+                                                        {
+                                                            OfferRequestOutcome::Invoice {
+                                                                bolt11,
+                                                                amount_check,
+                                                                ..
+                                                            } => {
+                                                                pending_redirect.set(None);
+                                                                match amount_check {
+                                                                    OfferInvoiceCheck::Matches { sats } => {
+                                                                        active_offer_bech32.set(follow_bech32);
+                                                                        let hash = bolt11
+                                                                            .parse::<lightning_invoice::Bolt11Invoice>()
+                                                                            .ok()
+                                                                            .map(|i| i.payment_hash().to_string());
+                                                                        resolved.set(Some(ResolvedOfferInvoice {
+                                                                            bolt11,
+                                                                            sats,
+                                                                            needs_approval: true,
+                                                                            payment_hash: hash,
+                                                                        }));
+                                                                    }
+                                                                    OfferInvoiceCheck::NeedsApproval { sats } => {
+                                                                        active_offer_bech32.set(follow_bech32);
+                                                                        let hash = bolt11
+                                                                            .parse::<lightning_invoice::Bolt11Invoice>()
+                                                                            .ok()
+                                                                            .map(|i| i.payment_hash().to_string());
+                                                                        resolved.set(Some(ResolvedOfferInvoice {
+                                                                            bolt11,
+                                                                            sats,
+                                                                            needs_approval: true,
+                                                                            payment_hash: hash,
+                                                                        }));
+                                                                    }
+                                                                    OfferInvoiceCheck::Rejected(reason) => {
+                                                                        error_msg.set(Some(reason));
+                                                                    }
+                                                                }
+                                                            }
+                                                            OfferRequestOutcome::RedirectRequiresConfirmation { .. } => {
+                                                                pending_redirect.set(None);
+                                                                error_msg.set(Some(
+                                                                    "CLINK offer redirect limit exceeded".to_string(),
+                                                                ));
+                                                            }
+                                                            OfferRequestOutcome::InvalidAmount {
+                                                                message,
+                                                                range,
+                                                            } => {
+                                                                pending_redirect.set(None);
+                                                                range_hint.set(range);
+                                                                error_msg.set(Some(message));
+                                                            }
+                                                            OfferRequestOutcome::Error(err) => {
+                                                                pending_redirect.set(None);
+                                                                error_msg.set(Some(err));
+                                                            }
+                                                        }
+                                                        requesting.set(false);
+                                                    });
+                                                },
+                                                if *requesting.read() {
+                                                    "Requesting From Redirected Offer…"
+                                                } else {
+                                                    "Accept Redirect & Request Invoice"
+                                                }
+                                            }
+                                            button {
+                                                r#type: "button",
+                                                disabled: *requesting.read(),
+                                                class: "w-full py-2 px-4 rounded-xl border border-border bg-background hover:bg-accent text-xs font-medium text-muted-foreground hover:text-foreground cursor-pointer disabled:opacity-50",
+                                                onclick: move |_| {
+                                                    pending_redirect.set(None);
+                                                    error_msg.set(None);
+                                                },
+                                                "Cancel Redirect"
+                                            }
                                         }
                                     }
                                 }
@@ -497,6 +723,25 @@ pub fn ClinkOfferPaySheet(
                                                                 error_msg.set(Some(reason));
                                                             }
                                                         },
+                                                        OfferRequestOutcome::RedirectRequiresConfirmation {
+                                                            original_offer,
+                                                            redirected_offer,
+                                                            redirected_bech32,
+                                                            changes,
+                                                            message,
+                                                        } => {
+                                                            pending_redirect.set(Some(
+                                                                PendingOfferRedirect {
+                                                                    original_offer,
+                                                                    redirected_offer,
+                                                                    redirected_bech32,
+                                                                    changes,
+                                                                    message,
+                                                                    requested_amount_sats: amt,
+                                                                    requested_description: desc_opt,
+                                                                },
+                                                            ));
+                                                        }
                                                         OfferRequestOutcome::InvalidAmount {
                                                             message,
                                                             range,

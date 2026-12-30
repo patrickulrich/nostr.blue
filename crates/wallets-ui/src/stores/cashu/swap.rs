@@ -59,6 +59,12 @@ pub async fn execute_swap_with_nip60(
     if input_proofs.is_empty() {
         return Err("No input proofs provided".to_string());
     }
+    if options.amount == Some(0) {
+        return Err("Swap amount must be greater than 0".to_string());
+    }
+    if options.amount.is_none() && options.conditions.is_some() {
+        return Err("Spending conditions require an explicit swap amount".to_string());
+    }
     let mint_url = normalize_mint_url(mint_url);
     let _lock = try_acquire_mint_lock(&mint_url)
         .ok_or_else(|| format!("Another operation in progress for {}", mint_url))?;

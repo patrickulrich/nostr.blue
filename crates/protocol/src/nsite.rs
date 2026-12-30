@@ -271,6 +271,37 @@ pub fn normalize_and_validate_path(raw: &str) -> Result<String, String> {
     }
 }
 
+/// Maximum `d`-tag length for canonical NIP-5A named sites (`50`-char base36
+/// pubkey + `1..=13`-char `d` tag <= `63`-char RFC 1123 DNS label cap).
+pub const MAX_NSITE_DTAG_LEN: usize = 13;
+
+/// Maximum length of a single RFC 1123 DNS label.
+pub const MAX_DNS_LABEL_LEN: usize = 63;
+
+/// Validate a strict lowercase RFC 1123 single DNS label (`^[a-z0-9]([a-z0-9-]*[a-z0-9])?$`)
+/// bounded to `1..=max_len` (where `max_len <= 63`).
+///
+/// Rejects dots, slashes, `@`, `:`, uppercase, whitespace, control characters,
+/// leading/trailing hyphens, empty strings, and overlong labels.
+pub fn is_valid_dns_label(label: &str, max_len: usize) -> bool {
+    if label.is_empty() || label.len() > max_len || max_len > MAX_DNS_LABEL_LEN {
+        return false;
+    }
+    let bytes = label.as_bytes();
+    if bytes.first() == Some(&b'-') || bytes.last() == Some(&b'-') {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+}
+
+/// Validate a canonical NIP-5A named-site `d` tag (`1..=13` chars, strict RFC 1123
+/// lowercase DNS label so `<50-char pubkeyB36><dTag>` is always a safe single DNS label).
+pub fn is_valid_nsite_d_tag(d_tag: &str) -> bool {
+    is_valid_dns_label(d_tag, MAX_NSITE_DTAG_LEN)
+}
+
 /// Validate a 64-char hex SHA-256 string.
 pub fn is_valid_sha256_hex(hash: &str) -> bool {
     hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())
@@ -594,6 +625,7 @@ pub fn parse_manifest_event(event: &Event) -> Option<NsiteManifest> {
     }
 
     let mut d_tag = None;
+    let mut d_tag_seen = false;
     let mut paths = Vec::new();
     let mut servers = Vec::new();
     let mut relays = Vec::new();
@@ -615,8 +647,18 @@ pub fn parse_manifest_event(event: &Event) -> Option<NsiteManifest> {
         };
         match tag_name {
             "d" => {
-                if let Some(v) = slice.get(1).map(|s| s.trim()).filter(|s| !s.is_empty()) {
-                    d_tag = Some(v.to_string());
+                if !d_tag_seen && is_named_kind(kind) {
+                    d_tag_seen = true;
+                    if let Some(raw) = slice.get(1) {
+                        let valid = if kind == KIND_NSITE_NAMED {
+                            is_valid_nsite_d_tag(raw)
+                        } else {
+                            is_valid_dns_label(raw, MAX_DNS_LABEL_LEN)
+                        };
+                        if valid {
+                            d_tag = Some(raw.to_string());
+                        }
+                    }
                 }
             }
             "path" => {
@@ -748,6 +790,10 @@ pub fn parse_manifest_event(event: &Event) -> Option<NsiteManifest> {
         }
     }
 
+    if is_named_kind(kind) && d_tag.is_none() {
+        return None;
+    }
+
     Some(NsiteManifest {
         kind,
         event_id: event.id.to_hex(),
@@ -789,7 +835,14 @@ pub fn build_nsite_manifest_tags(
     if is_named_kind(kind)
         && let Some(d) = d_tag.map(str::trim).filter(|s| !s.is_empty())
     {
-        tags.push(Tag::identifier(d.to_string()));
+        let valid = if kind == KIND_NSITE_NAMED {
+            is_valid_nsite_d_tag(d)
+        } else {
+            is_valid_dns_label(d, MAX_DNS_LABEL_LEN)
+        };
+        if valid {
+            tags.push(Tag::identifier(d.to_string()));
+        }
     }
     let mut validated_paths = Vec::new();
     for (p, h) in paths {
@@ -1035,5 +1088,63 @@ mod tests {
             vec!["31990:1111111111111111111111111111111111111111111111111111111111111111:demo"]
         );
         assert_eq!(parsed.tags, vec!["docs"]);
+    }
+
+    #[test]
+    fn named_site_rejects_malicious_or_non_rfc1123_d_tags() {
+        let keys = Keys::generate();
+        let h = "11".repeat(32);
+
+        for bad_d in [
+            "",
+            " ",
+            "@evil.com#",
+            "evil.com",
+            "a/b",
+            "foo:8080",
+            "UPPER",
+            "MixedCase",
+            "-leading",
+            "trailing-",
+            "bad\nline",
+            "bad\0nul",
+            "under_score",
+            "fourteen-chars", // > 13 chars for kind 35128
+            &"a".repeat(64),
+        ] {
+            assert!(!is_valid_nsite_d_tag(bad_d), "should reject d_tag={bad_d:?}");
+            let ev = EventBuilder::new(Kind::from(KIND_NSITE_NAMED), "")
+                .tag(Tag::identifier(bad_d))
+                .tag(Tag::custom("path", ["/index.html", h.as_str()]))
+                .finalize(&keys)
+                .unwrap();
+            assert!(
+                parse_manifest_event(&ev).is_none(),
+                "kind 35128 with invalid d_tag={bad_d:?} must be rejected"
+            );
+        }
+
+        // Valid NIP-5A named site d_tags pass (1..=13 chars, lowercase alphanumeric/hyphen).
+        for good_d in ["a", "blog", "my-site-1", "a234567890123"] {
+            assert!(is_valid_nsite_d_tag(good_d), "should accept d_tag={good_d:?}");
+            let ev = EventBuilder::new(Kind::from(KIND_NSITE_NAMED), "")
+                .tag(Tag::identifier(good_d))
+                .tag(Tag::custom("path", ["/index.html", h.as_str()]))
+                .finalize(&keys)
+                .unwrap();
+            let parsed = parse_manifest_event(&ev).expect("valid kind 35128 manifest");
+            assert_eq!(parsed.d_tag.as_deref(), Some(good_d));
+        }
+
+        // Missing d tag on kind 35128 is rejected.
+        let missing_d = EventBuilder::new(Kind::from(KIND_NSITE_NAMED), "")
+            .tag(Tag::custom("path", ["/index.html", h.as_str()]))
+            .finalize(&keys)
+            .unwrap();
+        assert!(parse_manifest_event(&missing_d).is_none());
+
+        // Kind 35129 napplets allow RFC 1123 single DNS labels up to 63 chars, reject >63 or hostile.
+        assert!(is_valid_dns_label(&"a".repeat(63), MAX_DNS_LABEL_LEN));
+        assert!(!is_valid_dns_label(&"a".repeat(64), MAX_DNS_LABEL_LEN));
     }
 }

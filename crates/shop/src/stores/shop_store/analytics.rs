@@ -197,25 +197,40 @@ pub struct BuyerTrustEvidence {
     pub completed_orders_with_us: usize,
     pub cancelled_orders_with_us: usize,
     pub wot_trusted: bool,
+    /// `true` ONLY when the buyer's Kind-0 `nip05` identifier has been cryptographically
+    /// / DNS-HTTP verified via the NIP-05 verification store (never true for raw unverified
+    /// Kind-0 strings — `CM-READ-09`).
     pub has_nip05: bool,
+    /// Explicit verified NIP-05 status matching `Nip05Status::Verified` (`CM-READ-09`).
+    pub nip05_verified: bool,
     pub first_order_at: Option<u64>,
     pub total_sats_spent: u64,
     pub total_bch_sats_spent: u64,
     pub total_grains_spent: u64,
 }
 
-/// Collect historical trust evidence for a buyer across the merchant's seller orders.
-pub fn collect_buyer_trust_evidence(
+/// Returns `true` ONLY when NIP-05 verification succeeded (`Nip05Status::Verified`).
+/// Unverified, pending, errored, or impersonator NIP-05 claims NEVER award trust (`CM-READ-09`).
+pub fn is_buyer_nip05_verified(
+    status: Option<crate::services::nip05::Nip05Status>,
+) -> bool {
+    matches!(status, Some(crate::services::nip05::Nip05Status::Verified))
+}
+
+/// Pure testable core of [`collect_buyer_trust_evidence`].
+pub fn collect_buyer_trust_evidence_with_nip05(
     buyer_pubkey: &str,
     seller_orders: &[ShopOrder],
+    wot_trusted: bool,
+    nip05_status: Option<crate::services::nip05::Nip05Status>,
 ) -> BuyerTrustEvidence {
     let target = buyer_pubkey.trim().to_ascii_lowercase();
+    let verified = is_buyer_nip05_verified(nip05_status);
     let mut ev = BuyerTrustEvidence {
         buyer_pubkey: target.clone(),
-        wot_trusted: super::is_wot_trusted(&target),
-        has_nip05: crate::stores::profiles::get_cached_profile(&target)
-            .and_then(|p| p.nip05)
-            .is_some_and(|n| !n.trim().is_empty()),
+        wot_trusted,
+        has_nip05: verified,
+        nip05_verified: verified,
         ..Default::default()
     };
 
@@ -250,6 +265,27 @@ pub fn collect_buyer_trust_evidence(
         }
     }
     ev
+}
+
+/// Collect historical trust evidence for a buyer across the merchant's seller orders.
+/// Consults the NIP-05 verification store so unverified raw Kind-0 `nip05` strings are
+/// never treated as verified trust evidence (`CM-READ-09`).
+pub fn collect_buyer_trust_evidence(
+    buyer_pubkey: &str,
+    seller_orders: &[ShopOrder],
+) -> BuyerTrustEvidence {
+    let target = buyer_pubkey.trim().to_ascii_lowercase();
+    let nip05_status = crate::stores::profiles::get_cached_profile(&target)
+        .and_then(|p| p.nip05)
+        .map(|n| n.trim().to_string())
+        .filter(|n| !n.is_empty())
+        .map(|n| crate::services::nip05::get_nip05_status(&target, &n));
+    collect_buyer_trust_evidence_with_nip05(
+        &target,
+        seller_orders,
+        super::is_wot_trusted(&target),
+        nip05_status,
+    )
 }
 
 /// Single check inside the Seller Studio 5-check Merchant Readiness panel.
@@ -409,5 +445,32 @@ mod tests {
         assert_eq!(rep.ready_count, 4);
         assert_eq!(rep.total_count, 5);
         assert!(!rep.is_fully_ready());
+    }
+
+    #[test]
+    fn buyer_trust_evidence_requires_verified_nip05_status() {
+        use crate::services::nip05::Nip05Status;
+
+        let pk = "a".repeat(64);
+        for unverified in [
+            None,
+            Some(Nip05Status::Unknown),
+            Some(Nip05Status::Verifying),
+            Some(Nip05Status::Impersonator),
+            Some(Nip05Status::Error),
+        ] {
+            let ev = collect_buyer_trust_evidence_with_nip05(&pk, &[], false, unverified);
+            assert!(!ev.has_nip05);
+            assert!(!ev.nip05_verified);
+        }
+
+        let verified = collect_buyer_trust_evidence_with_nip05(
+            &pk,
+            &[],
+            false,
+            Some(Nip05Status::Verified),
+        );
+        assert!(verified.has_nip05);
+        assert!(verified.nip05_verified);
     }
 }

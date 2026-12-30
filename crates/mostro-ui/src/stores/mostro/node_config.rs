@@ -20,7 +20,9 @@ use nostr::prelude::*;
 use nostr_sdk::prelude::{Event as NostrEvent, IntoEventBuilder};
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::result::Result;
+use std::sync::{LazyLock, Mutex};
 
 use crate::platform::storage;
 use crate::stores::auth_store;
@@ -37,6 +39,73 @@ const CACHE_KEY: &str = "mostro_node_config";
 /// Sentinel key set when the user explicitly clears their daemon.
 /// Prevents `init_from_cache()` from re-seeding the default community node.
 const CLEARED_SENTINEL_KEY: &str = "mostro_node_config_cleared";
+
+/// Grace window (seconds) during which a newly rotated (`Action::TradePubkey`)
+/// or range-child (`Payload::NextTrade`) trade pubkey mines `pow_first_contact`.
+///
+/// Upstream `mostro`'s `SpamGate` only calls `add_known()` immediately for
+/// `NewOrder`/`TakeBuy`/`TakeSell`/`AdminTakeDispute`; keys introduced by
+/// `TradePubkey` rotation or `NextTrade` child creation enter the known-keys
+/// cache on the next periodic DB refresh (~60s). A 90s grace window covers the
+/// 60s refresh interval plus clock/relay skew so follow-up actions are never
+/// silently dropped by `SpamGate`.
+pub const SPAM_GATE_FIRST_CONTACT_GRACE_SECS: u64 = 90;
+
+static RECENT_UNRECOGNIZED_TRADE_PUBKEYS: LazyLock<Mutex<HashMap<String, u64>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Record a newly introduced trade pubkey (from `Action::TradePubkey` rotation
+/// or range-child `NextTrade` spawn) so follow-up actions sent from it within
+/// [`SPAM_GATE_FIRST_CONTACT_GRACE_SECS`] clear `pow_first_contact`.
+pub fn mark_trade_pubkey_needs_first_contact_pow(trade_pubkey_hex: &str) {
+    mark_trade_pubkey_needs_first_contact_pow_at(
+        trade_pubkey_hex,
+        crate::platform::timestamp::now_secs(),
+    );
+}
+
+pub fn mark_trade_pubkey_needs_first_contact_pow_at(trade_pubkey_hex: &str, now_secs: u64) {
+    let key = trade_pubkey_hex.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return;
+    }
+    let expires_at = now_secs.saturating_add(SPAM_GATE_FIRST_CONTACT_GRACE_SECS);
+    let mut map = RECENT_UNRECOGNIZED_TRADE_PUBKEYS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    map.retain(|_, &mut exp| exp > now_secs);
+    map.entry(key)
+        .and_modify(|cur| *cur = (*cur).max(expires_at))
+        .or_insert(expires_at);
+}
+
+/// Returns `true` if `trade_pubkey_hex` is still inside its post-rotation /
+/// post-`NextTrade` first-contact `SpamGate` grace window.
+pub fn trade_pubkey_needs_first_contact_pow(trade_pubkey_hex: &str) -> bool {
+    trade_pubkey_needs_first_contact_pow_at(
+        trade_pubkey_hex,
+        crate::platform::timestamp::now_secs(),
+    )
+}
+
+pub fn trade_pubkey_needs_first_contact_pow_at(trade_pubkey_hex: &str, now_secs: u64) -> bool {
+    let key = trade_pubkey_hex.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return false;
+    }
+    let mut map = RECENT_UNRECOGNIZED_TRADE_PUBKEYS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    map.retain(|_, &mut exp| exp > now_secs);
+    map.get(&key).is_some_and(|&exp| now_secs < exp)
+}
+
+pub fn clear_first_contact_trade_pubkeys() {
+    RECENT_UNRECOGNIZED_TRADE_PUBKEYS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
 
 /// Bumped only if the on-wire `MostroNodeConfig` schema changes.
 pub const NODE_CONFIG_VERSION: u32 = 2;
@@ -800,6 +869,40 @@ impl MostroNodeConfig {
             self.pow
         }
     }
+
+    /// Sender-aware NIP-13 PoW difficulty for an outbound Mostro action.
+    ///
+    /// Upgrades any in-flight follow-up action (`Cancel`, `AddInvoice`,
+    /// `FiatSent`, `Release`, `Dispute`, `AddCashuEscrow`, etc.) to
+    /// `max(pow, pow_first_contact)` while `sender_trade_pubkey_hex` is inside
+    /// its post-rotation / range-child `NextTrade` `SpamGate` grace window.
+    pub fn effective_pow_for_action_from_sender(
+        &self,
+        action: &Action,
+        sender_trade_pubkey_hex: Option<&str>,
+    ) -> u8 {
+        self.effective_pow_for_action_from_sender_at(
+            action,
+            sender_trade_pubkey_hex,
+            crate::platform::timestamp::now_secs(),
+        )
+    }
+
+    pub fn effective_pow_for_action_from_sender_at(
+        &self,
+        action: &Action,
+        sender_trade_pubkey_hex: Option<&str>,
+        now_secs: u64,
+    ) -> u8 {
+        let base = self.effective_pow_for_action(action);
+        let needs_first_contact = sender_trade_pubkey_hex
+            .is_some_and(|pk| trade_pubkey_needs_first_contact_pow_at(pk, now_secs));
+        if needs_first_contact {
+            base.max(self.pow_first_contact.unwrap_or(self.pow))
+        } else {
+            base
+        }
+    }
 }
 
 /// Map an advertised `protocol_version` tag value to a [`Transport`].
@@ -1560,6 +1663,7 @@ pub async fn clear_config() -> Result<(), String> {
 /// Clear in-memory daemon config and metadata signals only (pure memory — safe
 /// on Web Vault lock and `account_reset::reset_account_signals`).
 pub fn clear_memory() {
+    clear_first_contact_trade_pubkeys();
     if dioxus::core::Runtime::try_current().is_some() {
         *MOSTRO_NODE_CONFIG.write() = None;
         *MOSTRO_NODE_INFO.write() = None;
@@ -1932,6 +2036,38 @@ mod tests {
                 "expected base pow for in-flight {action:?}"
             );
         }
+
+        // P2-44: follow-up actions sent from a recently rotated (`TradePubkey`) or
+        // range-child (`NextTrade`) pubkey within the daemon's SpamGate grace window
+        // must mine `pow_first_contact` (10) instead of base `pow` (2).
+        let rotated_pk = "bb".repeat(32);
+        let steady_pk = "cc".repeat(32);
+        let t0 = 1_750_000_000u64;
+        mark_trade_pubkey_needs_first_contact_pow_at(&rotated_pk, t0);
+        for action in &in_flight_actions {
+            assert_eq!(
+                cfg.effective_pow_for_action_from_sender_at(action, Some(&rotated_pk), t0 + 30),
+                10,
+                "expected pow_first_contact for {action:?} during post-rotation SpamGate window"
+            );
+            assert_eq!(
+                cfg.effective_pow_for_action_from_sender_at(action, Some(&steady_pk), t0 + 30),
+                2,
+                "unrelated trade pubkey stays on base pow for {action:?}"
+            );
+        }
+        for action in &in_flight_actions {
+            assert_eq!(
+                cfg.effective_pow_for_action_from_sender_at(
+                    action,
+                    Some(&rotated_pk),
+                    t0 + SPAM_GATE_FIRST_CONTACT_GRACE_SECS + 1
+                ),
+                2,
+                "rotated trade pubkey returns to base pow after SpamGate grace window"
+            );
+        }
+        clear_first_contact_trade_pubkeys();
     }
 
     #[test]

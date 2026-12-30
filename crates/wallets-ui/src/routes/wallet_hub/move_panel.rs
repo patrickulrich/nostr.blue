@@ -446,28 +446,67 @@ pub fn BitcoinMovePanel() -> Element {
                         };
                         match coordinator::pay_via_rail(mv.source.rail_id(), &target, None).await {
                             CoordinatorPayOutcome::Paid { .. } => {
-                                // If destination is Cashu, claim minted proofs right away.
+                                // If destination is Cashu, claim minted proofs right away and
+                                // surface any mint/poll failure explicitly instead of reporting
+                                // a misleading green success banner.
+                                #[cfg_attr(not(feature = "cashu"), allow(unused_mut))]
+                                let mut cashu_claim_err: Option<String> = None;
                                 #[cfg(feature = "cashu")]
                                 if let Some((mint_url, quote_id)) = mv.cashu_dest_quote {
-                                    for _ in 0..10u8 {
-                                        if let Ok(state) = crate::stores::cashu::check_mint_quote_status(
+                                    let mut minted_ok = false;
+                                    let mut last_err: Option<String> = None;
+                                    for attempt in 0..10u8 {
+                                        match crate::stores::cashu::check_mint_quote_status(
                                             mint_url.clone(),
                                             quote_id.clone(),
                                         )
                                         .await
-                                            && matches!(
-                                                state,
-                                                crate::stores::cashu::MintQuoteState::Paid
-                                            )
                                         {
-                                            let _ = crate::stores::cashu::mint_tokens_from_quote(
-                                                mint_url.clone(),
-                                                quote_id.clone(),
-                                            )
-                                            .await;
-                                            break;
+                                            Ok(crate::stores::cashu::MintQuoteState::Issued) => {
+                                                minted_ok = true;
+                                                break;
+                                            }
+                                            Ok(crate::stores::cashu::MintQuoteState::Paid) => {
+                                                match crate::stores::cashu::mint_tokens_from_quote(
+                                                    mint_url.clone(),
+                                                    quote_id.clone(),
+                                                )
+                                                .await
+                                                {
+                                                    Ok(_) => {
+                                                        minted_ok = true;
+                                                        break;
+                                                    }
+                                                    Err(e) => {
+                                                        last_err = Some(format!(
+                                                            "Failed to mint Cashu proofs: {e}"
+                                                        ));
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                            Ok(_) => {}
+                                            Err(e) => {
+                                                last_err = Some(format!(
+                                                    "Failed to check Cashu mint quote status: {e}"
+                                                ));
+                                            }
                                         }
-                                        crate::platform::timer::sleep_ms(1200).await;
+                                        if attempt < 9 {
+                                            crate::platform::timer::sleep_ms(1200).await;
+                                        }
+                                    }
+                                    if !minted_ok {
+                                        cashu_claim_err = Some(match last_err {
+                                            Some(detail) => format!(
+                                                "Lightning payment from {} succeeded, but claiming Cashu eCash failed ({detail}). Your paid quote ({quote_id}) is saved — retry pending mint quotes in Cashu Settings.",
+                                                mv.source.label()
+                                            ),
+                                            None => format!(
+                                                "Lightning payment from {} succeeded, but the Cashu mint has not yet marked quote {quote_id} as paid. Check Cashu pending mint quotes shortly to finish claiming.",
+                                                mv.source.label()
+                                            ),
+                                        });
                                     }
                                 }
                                 #[cfg(feature = "spark")]
@@ -477,12 +516,16 @@ pub fn BitcoinMovePanel() -> Element {
                                 if matches!(mv.dest, BtcDest::Nwc) {
                                     let _ = nwc_store::refresh_balance().await;
                                 }
-                                success_msg.set(Some(format!(
-                                    "Moved {} from {} to {}!",
-                                    format_sats_exact(mv.sats),
-                                    mv.source.label(),
-                                    mv.dest.label()
-                                )));
+                                if let Some(claim_err) = cashu_claim_err {
+                                    error_msg.set(Some(claim_err));
+                                } else {
+                                    success_msg.set(Some(format!(
+                                        "Moved {} from {} to {}!",
+                                        format_sats_exact(mv.sats),
+                                        mv.source.label(),
+                                        mv.dest.label()
+                                    )));
+                                }
                                 prepared.set(None);
                                 review_open.set(false);
                             }

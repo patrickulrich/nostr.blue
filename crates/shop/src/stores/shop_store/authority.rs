@@ -345,12 +345,95 @@ pub fn evaluate_live_product_for_cart_item(
 }
 
 fn is_newer_event(candidate: &NostrEvent, existing: &NostrEvent) -> bool {
-    (candidate.created_at, Reverse(candidate.id)) > (existing.created_at, Reverse(existing.id))
+    super::is_newer_replaceable_event(candidate, existing)
 }
 
 fn is_newer_shipping(candidate: &ShippingOption, existing: &ShippingOption) -> bool {
-    (candidate.created_at, Reverse(candidate.event_id.as_str()))
-        > (existing.created_at, Reverse(existing.event_id.as_str()))
+    super::is_newer_replaceable(
+        candidate.created_at,
+        &candidate.event_id,
+        existing.created_at,
+        &existing.event_id,
+    )
+}
+
+/// Outcome of inserting a candidate Kind-30406 shipping option into a coordinate
+/// map using canonical NIP-01 `(created_at, Reverse(event_id))` precedence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShippingDedupOutcome {
+    Inserted,
+    ReplacedNewer,
+    /// Two distinct events shared the exact same `(coordinate, created_at)` —
+    /// resolved deterministically by keeping the lowest `event_id` per NIP-01.
+    EqualTimestampConflict { candidate_won: bool },
+    KeptExisting,
+}
+
+/// Upsert a Kind-30406 shipping option into `map` keyed by normalized coordinate
+/// using canonical NIP-01 `(created_at, Reverse(event_id))` ordering, explicitly
+/// detecting equal-timestamp conflicts between distinct event IDs (`CM-READ-08`).
+pub fn upsert_shipping_option_nip01(
+    map: &mut HashMap<String, ShippingOption>,
+    opt: ShippingOption,
+) -> ShippingDedupOutcome {
+    let key = normalize_shop_coord(&opt.coordinate);
+    match map.entry(key) {
+        std::collections::hash_map::Entry::Vacant(slot) => {
+            slot.insert(opt);
+            ShippingDedupOutcome::Inserted
+        }
+        std::collections::hash_map::Entry::Occupied(mut slot) => {
+            let prev = slot.get();
+            if opt.created_at == prev.created_at
+                && !opt.event_id.eq_ignore_ascii_case(&prev.event_id)
+            {
+                let candidate_won = is_newer_shipping(&opt, prev);
+                if candidate_won {
+                    log::warn!(
+                        "Equal-timestamp Kind-30406 shipping conflict for {}: adopting lower event_id {} over {}",
+                        opt.coordinate,
+                        opt.event_id,
+                        prev.event_id
+                    );
+                    slot.insert(opt);
+                } else {
+                    log::warn!(
+                        "Equal-timestamp Kind-30406 shipping conflict for {}: keeping lower event_id {} over {}",
+                        prev.coordinate,
+                        prev.event_id,
+                        opt.event_id
+                    );
+                }
+                ShippingDedupOutcome::EqualTimestampConflict { candidate_won }
+            } else if is_newer_shipping(&opt, prev) {
+                slot.insert(opt);
+                ShippingDedupOutcome::ReplacedNewer
+            } else {
+                ShippingDedupOutcome::KeptExisting
+            }
+        }
+    }
+}
+
+/// Deduplicate Kind-30406 shipping options using canonical NIP-01 ordering and
+/// return `(deduped_by_coord, conflict_coords)` where `conflict_coords` lists
+/// coordinates that experienced an equal-timestamp conflict between distinct event IDs.
+pub fn deduplicate_shipping_options_nip01(
+    options: impl IntoIterator<Item = ShippingOption>,
+) -> (HashMap<String, ShippingOption>, Vec<String>) {
+    let mut map: HashMap<String, ShippingOption> = HashMap::new();
+    let mut conflicts: Vec<String> = Vec::new();
+    for opt in options {
+        let coord = normalize_shop_coord(&opt.coordinate);
+        if matches!(
+            upsert_shipping_option_nip01(&mut map, opt),
+            ShippingDedupOutcome::EqualTimestampConflict { .. }
+        ) && !conflicts.contains(&coord)
+        {
+            conflicts.push(coord);
+        }
+    }
+    (map, conflicts)
 }
 
 fn extract_30406_ref(raw: &str) -> Option<(String, PublicKey, String)> {
@@ -757,25 +840,27 @@ pub async fn run_checkout_authority_preflight(
             let deleted = del_idx.is_deleted(&DeletionCandidate {
                 event_id: opt.event_id.clone(),
                 author_pubkey: opt.pubkey.clone(),
-                coordinate: Some(coord_key.clone()),
+                coordinate: Some(coord_key),
                 created_at: opt.created_at,
             }) || crate::stores::event_cache::is_event_deleted_peek(
                 &ev.id,
                 &ev.pubkey,
             );
             if deleted {
-                evict_cached_shipping(&opt.coordinate, &opt.naddr);
+                evict_cached_shipping(&opt.naddr, &opt.coordinate);
                 return;
             }
-            cache_shipping(opt.clone());
-            all_live_shipping_by_coord
-                .entry(coord_key)
-                .and_modify(|prev| {
-                    if is_newer_shipping(&opt, prev) {
-                        *prev = opt.clone();
+            let outcome = upsert_shipping_option_nip01(all_live_shipping_by_coord, opt.clone());
+            if matches!(
+                outcome,
+                ShippingDedupOutcome::Inserted
+                    | ShippingDedupOutcome::ReplacedNewer
+                    | ShippingDedupOutcome::EqualTimestampConflict {
+                        candidate_won: true
                     }
-                })
-                .or_insert_with(|| opt.clone());
+            ) {
+                cache_shipping(opt.clone());
+            }
             shipping_by_merchant
                 .entry(opt.pubkey.to_ascii_lowercase())
                 .or_default()
@@ -1674,5 +1759,47 @@ mod tests {
         assert!(issues
             .iter()
             .any(|i| matches!(i, ProductAuthorityIssue::PriceChanged { .. })));
+    }
+
+    #[test]
+    fn deduplicate_shipping_options_nip01_detects_equal_timestamp_conflict_and_picks_lowest_id() {
+        let pk = "a".repeat(64);
+        let coord = format!("30406:{pk}:std");
+        let mk = |event_id: &str, created_at: u64, base_price: f64| ShippingOption {
+            d_tag: "std".into(),
+            event_id: event_id.into(),
+            pubkey: pk.clone(),
+            naddr: String::new(),
+            coordinate: coord.clone(),
+            created_at,
+            title: "Standard".into(),
+            base_price,
+            currency: "USD".into(),
+            countries: vec!["US".into()],
+            service: ShippingService::Standard,
+            ..Default::default()
+        };
+
+        // Higher event_id arrives first, lower event_id arrives second at identical created_at.
+        let high = mk("ffff", 1_700_000_100, 25.0);
+        let low = mk("0001", 1_700_000_100, 10.0);
+        let (deduped, conflicts) = deduplicate_shipping_options_nip01([high.clone(), low.clone()]);
+        assert_eq!(conflicts, vec![coord.clone()]);
+        assert_eq!(deduped.get(&coord).unwrap().event_id, "0001");
+        assert_eq!(deduped.get(&coord).unwrap().base_price, 10.0);
+
+        // Reverse arrival order must yield the exact same deterministic winner.
+        let (deduped_rev, conflicts_rev) = deduplicate_shipping_options_nip01([low, high]);
+        assert_eq!(conflicts_rev, vec![coord.clone()]);
+        assert_eq!(deduped_rev.get(&coord).unwrap().event_id, "0001");
+
+        // Strictly newer created_at beats a lower event_id without flagging a conflict.
+        let older_low = mk("0001", 1_700_000_100, 10.0);
+        let newer_high = mk("ffff", 1_700_000_200, 15.0);
+        let (deduped_new, conflicts_new) =
+            deduplicate_shipping_options_nip01([older_low, newer_high]);
+        assert!(conflicts_new.is_empty());
+        assert_eq!(deduped_new.get(&coord).unwrap().event_id, "ffff");
+        assert_eq!(deduped_new.get(&coord).unwrap().base_price, 15.0);
     }
 }

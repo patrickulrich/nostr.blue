@@ -772,8 +772,16 @@ pub async fn publish_my_l1_payto_address(address: &str) -> Result<String, String
         .or_else(|| trimmed.strip_prefix("SCRUPLE:"))
         .unwrap_or(trimmed)
         .trim();
-    if !nostrblue_protocol::scruple_tips::is_valid_scruple_l1_address(stripped) {
-        return Err("Invalid Scruple L1 address format (expected xsl1p… / xsl1z…)".to_string());
+    match nostrblue_protocol::scruple_tips::parse_scruple_l1_address(stripped) {
+        Ok((hrp, _, _)) if hrp == "xsl" => {}
+        Ok((hrp, _, _)) => {
+            return Err(format!(
+                "Unsupported Scruple network address '{hrp}' (mainnet xsl1p… / xsl1z… required)"
+            ));
+        }
+        Err(_) => {
+            return Err("Invalid Scruple L1 address format (expected xsl1p… / xsl1z…)".to_string());
+        }
     }
     let canonical = stripped.to_ascii_lowercase();
     crate::utils::nips::nipa3::upsert_payment_target("scruple", &canonical).await?;

@@ -237,17 +237,11 @@ mod imp {
                 .artist([artist])
                 .album(album)
                 .length(Time::from_micros((duration * 1e6) as i64));
-            if let Some(art) = artwork_url {
-                b = b.art_url(if art.starts_with("http://") || art.starts_with("https://") {
-                    art.to_string()
-                } else if art.starts_with('/') {
-                    format!("file://{art}")
-                } else {
-                    format!(
-                        "file://{}/{art}",
-                        std::env::current_dir().unwrap_or_default().display()
-                    )
-                });
+            if let Some(art) = super::sanitize_mpris_artwork_url(
+                artwork_url,
+                crate::http::is_full_proxy_active(),
+            ) {
+                b = b.art_url(art);
             }
             *s = (
                 b.build(),
@@ -287,7 +281,72 @@ pub fn update_now_playing(_: &str, _: &str, _: &str, _: f64, _: f64, _: bool, _:
 #[cfg(not(all(target_os = "linux", feature = "desktop")))]
 pub fn update_position(_: f64) {}
 
+#[cfg(any(test, all(target_os = "linux", feature = "desktop")))]
+fn sanitize_mpris_artwork_url(artwork_url: Option<&str>, full_proxy_active: bool) -> Option<String> {
+    // Under a full Tor/SOCKS5 proxy, desktop shells (GNOME/KDE/mpris applets)
+    // fetch `mpris:artUrl` directly over clearnet outside our proxy, leaking the
+    // user's IP address and listening metadata. Suppress remote artwork URLs.
+    if full_proxy_active {
+        return None;
+    }
+    let art = artwork_url?.trim();
+    if art.is_empty() || art.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    // Never synthesize or forward `file://`, relative paths, `data:`, `javascript:`,
+    // credentials, private/LAN hosts, or `.onion` URLs to D-Bus MPRIS consumers.
+    let parsed =
+        nostrblue_protocol::validation::validate_public_media_download_url(art, false).ok()?;
+    if parsed.host_str().is_some_and(|h| {
+        h.strip_suffix('.')
+            .unwrap_or(h)
+            .to_ascii_lowercase()
+            .ends_with(".onion")
+    }) {
+        return None;
+    }
+    Some(art.to_string())
+}
+
 #[cfg(not(all(target_os = "linux", feature = "desktop")))]
 pub fn poll_event() -> Option<MediaEvent> {
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sanitize_mpris_artwork_url;
+
+    #[test]
+    fn mpris_artwork_suppresses_remote_urls_under_proxy_and_never_synthesizes_file_urls() {
+        assert_eq!(
+            sanitize_mpris_artwork_url(Some("https://cdn.example.com/cover.jpg"), false).as_deref(),
+            Some("https://cdn.example.com/cover.jpg")
+        );
+        // Full Tor/SOCKS5 proxy suppresses remote artwork to prevent desktop shell clearnet leaks.
+        assert_eq!(
+            sanitize_mpris_artwork_url(Some("https://cdn.example.com/cover.jpg"), true),
+            None
+        );
+        // Never synthesize file:// URLs or allow private/onion/non-http schemes.
+        for rejected in [
+            "/etc/passwd",
+            "relative/cover.png",
+            "../../secret",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "data:image/png;base64,AAAA",
+            "https://127.0.0.1/cover.jpg",
+            "https://192.168.1.1/cover.jpg",
+            "https://secretservice.onion/cover.jpg",
+            "http://secretservice.onion/cover.jpg",
+            "https://user:pass@cdn.example.com/cover.jpg",
+        ] {
+            assert_eq!(
+                sanitize_mpris_artwork_url(Some(rejected), false),
+                None,
+                "artwork={rejected:?} must be rejected"
+            );
+        }
+    }
 }

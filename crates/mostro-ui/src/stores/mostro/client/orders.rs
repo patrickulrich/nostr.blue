@@ -641,18 +641,7 @@ pub async fn backfill_active_trades_with_force(force_lookback: bool) {
             if action_for_status == mostro_core::prelude::Action::CantDo
                 && let Some(mostro_core::prelude::Payload::CantDo(Some(reason))) = &payload
             {
-                let is_creation_or_take_reject = matches!(
-                    reason,
-                    mostro_core::prelude::CantDoReason::PendingOrderExists
-                        | mostro_core::prelude::CantDoReason::NotFound
-                        | mostro_core::prelude::CantDoReason::InvalidAmount
-                        | mostro_core::prelude::CantDoReason::OutOfRangeSatsAmount
-                        | mostro_core::prelude::CantDoReason::OutOfRangeFiatAmount
-                        | mostro_core::prelude::CantDoReason::InvalidFiatCurrency
-                        | mostro_core::prelude::CantDoReason::InvalidInvoice
-                        | mostro_core::prelude::CantDoReason::InvalidTradeIndex
-                        | mostro_core::prelude::CantDoReason::NotAllowedByStatus
-                );
+                let is_creation_or_take_reject = is_creation_or_take_reject_reason(reason);
                 let is_unconfirmed_taker_pending =
                     trade.role == super::super::trade_store::TradeRole::Taker
                         && trade.status == super::super::trade_store::TradeStatus::Pending
@@ -992,16 +981,55 @@ pub async fn fetch_daemon_pow(node_pubkey: PublicKey, relays: &[String]) -> Opti
         .map(|info| info.pow)
 }
 
+/// Returns `true` when `reason` is a valid `mostro v0.20.5` refusal to an
+/// unconfirmed `NewOrder`, `TakeBuy`, or `TakeSell` request, meaning any
+/// unconfirmed local placeholder or pending taker row should be removed.
+pub fn is_creation_or_take_reject_reason(reason: &CantDoReason) -> bool {
+    matches!(
+        reason,
+        CantDoReason::PendingOrderExists
+            | CantDoReason::NotFound
+            | CantDoReason::InvalidAmount
+            | CantDoReason::OutOfRangeSatsAmount
+            | CantDoReason::OutOfRangeFiatAmount
+            | CantDoReason::InvalidFiatCurrency
+            | CantDoReason::InvalidInvoice
+            | CantDoReason::InvalidPaymentRequest
+            | CantDoReason::InvalidTradeIndex
+            | CantDoReason::InvalidOrderKind
+            | CantDoReason::InvalidOrderStatus
+            | CantDoReason::InvalidPubkey
+            | CantDoReason::InvalidSignature
+            | CantDoReason::InvalidParameters
+            | CantDoReason::InvalidPayload
+            | CantDoReason::InvalidAction
+            | CantDoReason::OrderAlreadyCanceled
+            | CantDoReason::CantCreateUser
+            | CantDoReason::NotAllowedByStatus
+            | CantDoReason::NotAuthorized
+            | CantDoReason::PriceTooStale
+            | CantDoReason::MaintenanceMode
+            | CantDoReason::TooManyRequests
+            | CantDoReason::InvalidMintUrl
+            | CantDoReason::CashuMintUnavailable
+            | CantDoReason::Unknown
+    )
+}
+
 /// Determine the effective PoW difficulty to use when sending a specific
-/// [`Action`] to a Mostro daemon.
+/// [`Action`] to a Mostro daemon from an optional trade pubkey.
 ///
 /// Always hydrates the full kind-38385 info event when `info_updated_at == 0`
 /// or `MOSTRO_NODE_INFO` is unpopulated (never short-circuiting on `pow > 0`
-/// while `pow_first_contact` or capabilities are still unknown).
-pub async fn resolve_effective_pow_for_action(
+/// while `pow_first_contact` or capabilities are still unknown), and upgrades
+/// follow-up actions sent from recently rotated (`Action::TradePubkey`) or
+/// range-child (`NextTrade`) pubkeys to `pow_first_contact` within the daemon's
+/// `SpamGate` refresh window.
+pub async fn resolve_effective_pow_for_action_from_sender(
     node: &super::super::node_config::MostroNodeConfig,
     node_pk: PublicKey,
     action: &Action,
+    sender_trade_pubkey_hex: Option<&str>,
 ) -> u8 {
     let is_active_daemon = super::super::node_config::try_get()
         .is_some_and(|cfg| matches_pubkey(&cfg.pubkey, &node_pk));
@@ -1017,7 +1045,7 @@ pub async fn resolve_effective_pow_for_action(
     if let Some(fresh_cfg) = super::super::node_config::try_get()
         && matches_pubkey(&fresh_cfg.pubkey, &node_pk)
     {
-        return fresh_cfg.effective_pow_for_action(action);
+        return fresh_cfg.effective_pow_for_action_from_sender(action, sender_trade_pubkey_hex);
     }
     if dioxus::core::Runtime::try_current().is_some() {
         use crate::stores::entity_store::EntityStoreExt;
@@ -1026,10 +1054,20 @@ pub async fn resolve_effective_pow_for_action(
             .resolve()
             .peek_entry(&key)
         {
-            return known.effective_pow_for_action(action);
+            return known.effective_pow_for_action_from_sender(action, sender_trade_pubkey_hex);
         }
     }
-    node.effective_pow_for_action(action)
+    node.effective_pow_for_action_from_sender(action, sender_trade_pubkey_hex)
+}
+
+/// Determine the effective PoW difficulty to use when sending a specific
+/// [`Action`] to a Mostro daemon.
+pub async fn resolve_effective_pow_for_action(
+    node: &super::super::node_config::MostroNodeConfig,
+    node_pk: PublicKey,
+    action: &Action,
+) -> u8 {
+    resolve_effective_pow_for_action_from_sender(node, node_pk, action, None).await
 }
 
 /// Determine the effective PoW difficulty for first-contact/general outbound

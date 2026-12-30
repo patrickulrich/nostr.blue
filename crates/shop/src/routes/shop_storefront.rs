@@ -298,7 +298,16 @@ pub fn ShopStorefront(npub: String) -> Element {
                                                 show_address: true,
                                             }
                                         }
-                                        span { class: "tabular-nums", "{data.products.len()} listings" }
+                                        span { class: "tabular-nums",
+                                            {
+                                                let n = shop_store::count_merchant_top_level_listings(&data.products);
+                                                if n == 1 {
+                                                    "1 listing".to_string()
+                                                } else {
+                                                    format!("{n} listings")
+                                                }
+                                            }
+                                        }
                                         if let Some(stars) = avg_stars {
                                             span { class: "inline-flex items-center gap-1 font-semibold text-foreground tabular-nums",
                                                 StarFilledIcon { class: "w-3.5 h-3.5 text-amber-500" }
@@ -605,11 +614,6 @@ pub fn ShopStorefront(npub: String) -> Element {
                                         }
                                         if let Some(ref table) = opt.policy_table {
                                             {
-                                                let divisor = 10f64.powi(
-                                                    nostrblue_protocol::nip99_commerce::currency_fraction_digits(
-                                                        &table.currency,
-                                                    ) as i32,
-                                                );
                                                 let zones: Vec<(&'static str, &nostrblue_protocol::nip99_commerce::ShippingZoneTable)> = [
                                                     table.domestic.as_ref().map(|z| ("Domestic", z)),
                                                     table.international.as_ref().map(|z| ("International", z)),
@@ -632,14 +636,14 @@ pub fn ShopStorefront(npub: String) -> Element {
                                                                             span { "{zone_lbl} · {rule.country}" }
                                                                             if let Some(free) = zone.free_shipping_threshold_minor {
                                                                                 span { class: "text-[11px] text-emerald-700 dark:text-emerald-300",
-                                                                                    {format!("Free over {:.2} {}", free as f64 / divisor, table.currency)}
+                                                                                    {format!("Free over {}", shop_store::format_minor_amount_for_currency(free, &table.currency))}
                                                                                 }
                                                                             }
                                                                         }
                                                                         div { class: "flex flex-wrap gap-1.5 text-[11px] font-mono tabular-nums",
                                                                             for band in rule.bands.iter().take(4) {
                                                                                 span { class: "px-1.5 py-0.5 rounded bg-background border border-border/50",
-                                                                                    {format!("≤{}g: {:.2} {}", band.max_weight_grams, band.price_minor as f64 / divisor, table.currency)}
+                                                                                    {format!("≤{}g: {}", band.max_weight_grams, shop_store::format_minor_amount_for_currency(band.price_minor, &table.currency))}
                                                                                 }
                                                                             }
                                                                         }

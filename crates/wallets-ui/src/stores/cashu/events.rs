@@ -667,6 +667,23 @@ pub async fn create_history_event_full(
     .await
 }
 
+fn build_history_event_tags(
+    redeemed: &[EventId],
+    redeemed_sender_pubkey: Option<PublicKey>,
+) -> Vec<nostr::event::Tag> {
+    let mut tags = Vec::with_capacity(redeemed.len() + usize::from(redeemed_sender_pubkey.is_some()));
+    for event_id in redeemed {
+        tags.push(nostr::event::Tag::custom(
+            "e",
+            [event_id.to_hex(), String::new(), "redeemed".to_string()],
+        ));
+    }
+    if let Some(sender_pk) = redeemed_sender_pubkey {
+        tags.push(nostr::event::Tag::public_key(sender_pk));
+    }
+    tags
+}
+
 /// Create a history event with full control over all fields and explicit currency unit.
 pub async fn create_history_event_full_with_unit(
     direction: &str,
@@ -676,10 +693,45 @@ pub async fn create_history_event_full_with_unit(
     destroyed_tokens: Vec<String>,
     redeemed_tokens: Vec<String>,
 ) -> Result<(), String> {
+    create_history_event_for_redemption(
+        direction,
+        amount,
+        unit,
+        created_tokens,
+        destroyed_tokens,
+        redeemed_tokens,
+        None,
+    )
+    .await
+}
+
+/// Create a NIP-60/NIP-61 `kind:7376` history event, attaching an unencrypted
+/// `["p", sender_pubkey]` tag for redeemed nutzaps per NIP-61 and publishing
+/// both to the user's own relays and (best-effort) to the sender's NIP-65 read
+/// relays so the sender learns the nutzap was claimed.
+pub async fn create_history_event_for_redemption(
+    direction: &str,
+    amount: u64,
+    unit: &str,
+    created_tokens: Vec<String>,
+    destroyed_tokens: Vec<String>,
+    redeemed_tokens: Vec<String>,
+    redeemed_sender_pubkey: Option<&str>,
+) -> Result<(), String> {
     let signer_type = crate::stores::signer::get_signer().ok_or("No signer available")?;
     let signer = signer_type.as_nostr_signer();
     let pubkey_str = auth_store::get_pubkey().ok_or("Not authenticated")?;
     let pubkey = PublicKey::parse(&pubkey_str).map_err(|e| format!("Invalid pubkey: {}", e))?;
+    let sender_pk = redeemed_sender_pubkey
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| match PublicKey::parse(s) {
+            Ok(pk) => Some(pk),
+            Err(e) => {
+                log::warn!("Ignoring invalid redeemed nutzap sender pubkey '{}': {}", s, e);
+                None
+            }
+        });
     let direction_enum = match direction {
         "in" => TransactionDirection::In,
         "out" => TransactionDirection::Out,
@@ -743,27 +795,50 @@ pub async fn create_history_event_full_with_unit(
         .await
         .map_err(|e| format!("Failed to encrypt history event: {}", e))?;
     // SDK 0.45 NIP-60 Prepared* type: emits the kind-7376 builder with the
-    // standardized `e`/redeemed tags for each redeemed event id.
-    // NOTE: the SDK 0.45 NIP-60 Prepared* builders are only constructible
-    // via its prepare-with-SecretKey flow, which doesn't fit the app's
-    // BlueSigner + publish-queue signing. The tags below reproduce the
-    // exact wire format PreparedSpendingHistoryEvent emits.
-    let mut tags = Vec::new();
-    for event_id in &spending_history.redeemed {
-        tags.push(nostr::event::Tag::custom(
-            "e",
-            [event_id.to_hex(), String::new(), "redeemed".to_string()],
-        ));
-    }
+    // standardized `e`/redeemed tags for each redeemed event id, plus the
+    // NIP-61 unencrypted `p` tag identifying the redeemed nutzap's sender.
+    let tags = build_history_event_tags(&spending_history.redeemed, sender_pk);
     let builder =
         nostr::event::EventBuilder::new(Kind::CashuWalletSpendingHistory, encrypted).tags(tags);
-    let event = crate::stores::publish_queue::signing::sign_event_builder_with_signer(builder, signer_type).await?;
+    let event = crate::stores::publish_queue::signing::sign_event_builder_with_signer(
+        builder,
+        signer_type,
+    )
+    .await?;
     crate::stores::publish_queue::enqueue(
-        event,
+        event.clone(),
         crate::stores::publish_queue::types::QueueEventType::Cashu,
         None,
         std::collections::HashMap::new(),
-    ).await;
+    )
+    .await;
+    // NIP-61: Events that redeem a nutzap SHOULD also be published to the
+    // sender's NIP-65 "read" relays.
+    if let Some(sender) = sender_pk
+        && let Some(client) = crate::stores::nostr_client::get_client()
+        && let Ok(meta) = crate::stores::relay::nip65::fetch_relay_list(sender, client).await
+    {
+        let sender_read_relays: Vec<String> = meta
+            .relays
+            .into_iter()
+            .filter(|r| r.read)
+            .map(|r| r.url)
+            .collect();
+        if !sender_read_relays.is_empty()
+            && let Err(e) = crate::stores::publish_queue::enqueue_targeted(
+                event,
+                crate::stores::publish_queue::types::QueueEventType::Cashu,
+                sender_read_relays,
+                std::collections::HashMap::new(),
+            )
+            .await
+        {
+            log::debug!(
+                "Best-effort NIP-61 sender relay delivery for kind:7376 failed: {}",
+                e
+            );
+        }
+    }
     Ok(())
 }
 /// Update a token's event_id after successful background publish
@@ -968,5 +1043,29 @@ mod tests {
         assert!(tag_vecs
             .iter()
             .any(|t| t.len() >= 2 && t[0] == "e" && t[1] == id2_hex));
+    }
+
+    #[test]
+    fn history_redemption_tags_include_nip61_redeemed_e_and_sender_p_tag() {
+        use nostr::key::Keys;
+
+        let sender = Keys::generate();
+        let nutzap_id = EventId::from_hex(&"33".repeat(32)).unwrap();
+        let tags = build_history_event_tags(&[nutzap_id], Some(sender.public_key()));
+        let tag_vecs: Vec<Vec<String>> = tags.iter().map(|t| t.as_slice().to_vec()).collect();
+        assert!(tag_vecs.iter().any(|t| {
+            t.len() == 4
+                && t[0] == "e"
+                && t[1] == nutzap_id.to_hex()
+                && t[2].is_empty()
+                && t[3] == "redeemed"
+        }));
+        assert!(tag_vecs
+            .iter()
+            .any(|t| t.len() >= 2 && t[0] == "p" && t[1] == sender.public_key().to_hex()));
+
+        // Without a sender pubkey (regular history event), no `p` tag is emitted.
+        let plain_tags = build_history_event_tags(&[], None);
+        assert!(plain_tags.is_empty());
     }
 }

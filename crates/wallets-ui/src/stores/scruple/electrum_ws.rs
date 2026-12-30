@@ -118,6 +118,22 @@ pub fn stop_electrum_ws() {
         .set(ElectrumTransportMode::HttpPolling);
 }
 
+/// Session termination outcome used by the reconnect supervisor so terminal
+/// network/genesis pinning mismatches break out of the reconnect loop permanently (`P2-24`).
+#[cfg_attr(
+    not(any(feature = "native", target_arch = "wasm32")),
+    allow(dead_code)
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WsSessionOutcome {
+    /// Connected and verified `server.features` before disconnecting (transient; reset backoff).
+    DisconnectedCleanly,
+    /// Failed before establishing a verified session (transient; exponential backoff).
+    ConnectFailed,
+    /// Server failed Mainnet `network` / `genesis_hash` pinning (terminal; do not reconnect).
+    TerminalGenesisMismatch,
+}
+
 /// Start (or restart) the real-time Electrum WebSocket push task for the active session.
 pub fn start_electrum_ws() {
     let session_gen = auth_store::session_generation();
@@ -148,15 +164,28 @@ pub fn start_electrum_ws() {
             };
 
             let addr_hashes = collect_prioritized_addr_hashes(DEFAULT_MAX_WS_SUBSCRIBED_ADDRESSES).await;
-            let connected_ok = run_ws_session(&ws_url, &addr_hashes, session_gen, ws_gen).await;
+            let outcome = run_ws_session(&ws_url, &addr_hashes, session_gen, ws_gen).await;
             set_live_cmd_tx(None);
             if !is_generation_live(session_gen, ws_gen) {
                 break;
             }
-            if connected_ok {
-                backoff_ms = 2_000;
-            } else {
-                backoff_ms = (backoff_ms.saturating_mul(2)).min(60_000);
+            match outcome {
+                WsSessionOutcome::TerminalGenesisMismatch => {
+                    log::error!(
+                        "Scruple Electrum WS permanently disabled for incompatible endpoint {ws_url} (network/genesis pinning failed); change Electrum URL to reconnect"
+                    );
+                    SCRUPLE_WALLET
+                        .resolve()
+                        .electrum_transport_mode()
+                        .set(ElectrumTransportMode::Offline);
+                    break;
+                }
+                WsSessionOutcome::DisconnectedCleanly => {
+                    backoff_ms = 2_000;
+                }
+                WsSessionOutcome::ConnectFailed => {
+                    backoff_ms = (backoff_ms.saturating_mul(2)).min(60_000);
+                }
             }
             crate::platform::timer::sleep_ms(backoff_ms).await;
         }
@@ -350,43 +379,63 @@ fn handle_single_rpc_value(val: &Value, state: &mut WsSessionState, out: &mut Ve
         };
         if state.features_rpc_id == Some(id) {
             state.features_rpc_id = None;
-            if let Some(res) = val.get("result") {
-                if let Some(net) = res.get("network").and_then(Value::as_str)
-                    && !net.trim().eq_ignore_ascii_case("mainnet")
-                    && !net.trim().eq_ignore_ascii_case("main")
-                {
-                    out.push(WsPushAction::AbortGenesisMismatch(format!(
-                        "Electrum WS server network '{net}' != mainnet"
-                    )));
-                    return;
-                }
-                let expected_gen = hex::encode(expected_genesis_hash(Network::Mainnet));
-                if let Some(srv_gen) = res.get("genesis_hash").and_then(Value::as_str) {
-                    let trimmed = srv_gen.trim();
-                    if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case(&expected_gen) {
-                        out.push(WsPushAction::AbortGenesisMismatch(format!(
-                            "Electrum WS genesis_hash {trimmed} != expected {expected_gen}"
-                        )));
-                        return;
-                    }
-                }
-                let max_batch = res
-                    .get("max_batch_size")
-                    .and_then(Value::as_u64)
-                    .map(|n| (n as usize).clamp(1, WS_MAX_BATCH_LEN))
-                    .unwrap_or(WS_MAX_BATCH_LEN);
-                let max_subs = res
-                    .get("max_subscriptions")
-                    .and_then(Value::as_u64)
-                    .map(|n| (n as usize).clamp(10, 500))
-                    .unwrap_or(DEFAULT_MAX_WS_SUBSCRIBED_ADDRESSES);
-                state.max_batch_size = max_batch;
-                state.max_subscriptions = max_subs;
-                out.push(WsPushAction::FeaturesVerified {
-                    max_batch_size: max_batch,
-                    max_subscriptions: max_subs,
-                });
+            let Some(res) = val.get("result").filter(|v| v.is_object()) else {
+                out.push(WsPushAction::AbortGenesisMismatch(
+                    "Electrum WS server.features returned error or non-object result".into(),
+                ));
+                return;
+            };
+            let Some(net) = res
+                .get("network")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                out.push(WsPushAction::AbortGenesisMismatch(
+                    "Electrum WS server.features missing required network field".into(),
+                ));
+                return;
+            };
+            if !net.eq_ignore_ascii_case("mainnet") && !net.eq_ignore_ascii_case("main") {
+                out.push(WsPushAction::AbortGenesisMismatch(format!(
+                    "Electrum WS server network '{net}' != mainnet"
+                )));
+                return;
             }
+            let expected_gen = hex::encode(expected_genesis_hash(Network::Mainnet));
+            let Some(srv_gen) = res
+                .get("genesis_hash")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                out.push(WsPushAction::AbortGenesisMismatch(
+                    "Electrum WS server.features missing required genesis_hash".into(),
+                ));
+                return;
+            };
+            if !srv_gen.eq_ignore_ascii_case(&expected_gen) {
+                out.push(WsPushAction::AbortGenesisMismatch(format!(
+                    "Electrum WS genesis_hash {srv_gen} != expected {expected_gen}"
+                )));
+                return;
+            }
+            let max_batch = res
+                .get("max_batch_size")
+                .and_then(Value::as_u64)
+                .map(|n| (n as usize).clamp(1, WS_MAX_BATCH_LEN))
+                .unwrap_or(WS_MAX_BATCH_LEN);
+            let max_subs = res
+                .get("max_subscriptions")
+                .and_then(Value::as_u64)
+                .map(|n| (n as usize).clamp(10, 500))
+                .unwrap_or(DEFAULT_MAX_WS_SUBSCRIBED_ADDRESSES);
+            state.max_batch_size = max_batch;
+            state.max_subscriptions = max_subs;
+            out.push(WsPushAction::FeaturesVerified {
+                max_batch_size: max_batch,
+                max_subscriptions: max_subs,
+            });
             return;
         }
         // Correlate initial `blockchain.address.subscribe` responses to prime `addr_status_cache`!
@@ -562,7 +611,7 @@ async fn run_ws_session(
     addr_hashes: &[String],
     session_gen: u64,
     ws_gen: u64,
-) -> bool {
+) -> WsSessionOutcome {
     use crate::platform::http::{active_socks5_proxy, Socks5ProxyTarget};
 
     let parsed = match reqwest::Url::parse(ws_url) {
@@ -572,7 +621,7 @@ async fn run_ws_session(
                 .resolve()
                 .electrum_transport_mode()
                 .set(ElectrumTransportMode::HttpPolling);
-            return false;
+            return WsSessionOutcome::ConnectFailed;
         }
     };
     let target_host = parsed.host_str().unwrap_or_default().to_string();
@@ -587,7 +636,7 @@ async fn run_ws_session(
                 .resolve()
                 .electrum_transport_mode()
                 .set(ElectrumTransportMode::Offline);
-            false
+            WsSessionOutcome::ConnectFailed
         }
         Socks5ProxyTarget::NonSocksProxy => {
             SCRUPLE_WALLET
@@ -595,7 +644,7 @@ async fn run_ws_session(
                 .electrum_transport_mode()
                 .set(ElectrumTransportMode::ProxiedHttpPolling);
             crate::platform::timer::sleep_ms(30_000).await;
-            true
+            WsSessionOutcome::DisconnectedCleanly
         }
         Socks5ProxyTarget::Socks5h {
             host,
@@ -615,7 +664,7 @@ async fn run_ws_session(
                         .resolve()
                         .electrum_transport_mode()
                         .set(ElectrumTransportMode::ProxiedHttpPolling);
-                    return false;
+                    return WsSessionOutcome::ConnectFailed;
                 }
             };
             let stream = match tokio_tungstenite::client_async_tls(ws_url, tcp).await {
@@ -626,7 +675,7 @@ async fn run_ws_session(
                         .resolve()
                         .electrum_transport_mode()
                         .set(ElectrumTransportMode::ProxiedHttpPolling);
-                    return false;
+                    return WsSessionOutcome::ConnectFailed;
                 }
             };
             SCRUPLE_WALLET
@@ -641,7 +690,7 @@ async fn run_ws_session(
                     .resolve()
                     .electrum_transport_mode()
                     .set(ElectrumTransportMode::Offline);
-                return false;
+                return WsSessionOutcome::ConnectFailed;
             }
             let stream = match tokio_tungstenite::connect_async(ws_url).await {
                 Ok((ws, _)) => ws,
@@ -651,7 +700,7 @@ async fn run_ws_session(
                         .resolve()
                         .electrum_transport_mode()
                         .set(ElectrumTransportMode::HttpPolling);
-                    return false;
+                    return WsSessionOutcome::ConnectFailed;
                 }
             };
             SCRUPLE_WALLET
@@ -669,7 +718,7 @@ async fn pump_native_ws<S>(
     initial_addr_hashes: &[String],
     session_gen: u64,
     ws_gen: u64,
-) -> bool
+) -> WsSessionOutcome
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -678,11 +727,12 @@ where
 
     let (features_id, features_payload) = build_features_payload();
     if ws.send(Message::Text(features_payload.into())).await.is_err() {
-        return false;
+        return WsSessionOutcome::ConnectFailed;
     }
 
     let mut state = WsSessionState::new(features_id);
     let mut subscribed = false;
+    let mut genesis_mismatch = false;
     let worker_tx = spawn_ws_sync_worker(session_gen, ws_gen);
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<String>();
     set_live_cmd_tx(Some(cmd_tx));
@@ -692,7 +742,7 @@ where
     loop {
         if !is_generation_live(session_gen, ws_gen) {
             let _ = ws.close(None).await;
-            return true;
+            return WsSessionOutcome::DisconnectedCleanly;
         }
 
         tokio::select! {
@@ -705,6 +755,7 @@ where
                             match act {
                                 WsPushAction::AbortGenesisMismatch(reason) => {
                                     log::warn!("Electrum WS aborted: {reason}");
+                                    genesis_mismatch = true;
                                     abort = true;
                                 }
                                 WsPushAction::FeaturesVerified { max_batch_size, max_subscriptions } => {
@@ -765,7 +816,7 @@ where
             _ = crate::platform::timer::sleep_ms(WS_PING_INTERVAL_MS) => {
                 if !is_generation_live(session_gen, ws_gen) {
                     let _ = ws.close(None).await;
-                    return true;
+                    return WsSessionOutcome::DisconnectedCleanly;
                 }
                 if ws.send(Message::Text(build_ping_payload().into())).await.is_err() {
                     break;
@@ -782,11 +833,22 @@ where
             last_ping_ms = now_ms;
         }
     }
+    if genesis_mismatch {
+        SCRUPLE_WALLET
+            .resolve()
+            .electrum_transport_mode()
+            .set(ElectrumTransportMode::Offline);
+        return WsSessionOutcome::TerminalGenesisMismatch;
+    }
     SCRUPLE_WALLET
         .resolve()
         .electrum_transport_mode()
         .set(ElectrumTransportMode::HttpPolling);
-    true
+    if subscribed {
+        WsSessionOutcome::DisconnectedCleanly
+    } else {
+        WsSessionOutcome::ConnectFailed
+    }
 }
 
 #[cfg(all(feature = "web", target_arch = "wasm32"))]
@@ -829,14 +891,14 @@ mod web_ws {
         initial_addr_hashes: &[String],
         session_gen: u64,
         ws_gen: u64,
-    ) -> bool {
+    ) -> WsSessionOutcome {
         close_active_socket();
         let Ok(ws) = WebSocket::new(ws_url) else {
             SCRUPLE_WALLET
                 .resolve()
                 .electrum_transport_mode()
                 .set(ElectrumTransportMode::HttpPolling);
-            return false;
+            return WsSessionOutcome::ConnectFailed;
         };
 
         let (features_id, features_payload) = build_features_payload();
@@ -884,7 +946,7 @@ mod web_ws {
 
         let mut state = WsSessionState::new(features_id);
         let mut subscribed = false;
-        let mut saw_message_or_open = false;
+        let mut genesis_mismatch = false;
         let worker_tx = spawn_ws_sync_worker(session_gen, ws_gen);
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<String>();
         set_live_cmd_tx(Some(cmd_tx));
@@ -892,7 +954,7 @@ mod web_ws {
         loop {
             if !is_generation_live(session_gen, ws_gen) {
                 close_active_socket();
-                return true;
+                return WsSessionOutcome::DisconnectedCleanly;
             }
             use futures::FutureExt;
             let recv_fut = rx.recv().fuse();
@@ -903,13 +965,13 @@ mod web_ws {
                 msg = recv_fut => {
                     match msg {
                         Some(Some(txt)) => {
-                            saw_message_or_open = true;
                             let actions = handle_ws_message(&txt, &mut state);
                             let mut abort = false;
                             for act in actions {
                                 match act {
                                     WsPushAction::AbortGenesisMismatch(reason) => {
                                         log::warn!("Electrum Web WS aborted: {reason}");
+                                        genesis_mismatch = true;
                                         abort = true;
                                     }
                                     WsPushAction::FeaturesVerified { max_batch_size, max_subscriptions } => {
@@ -966,7 +1028,6 @@ mod web_ws {
                         break;
                     }
                     if ws.ready_state() == WebSocket::OPEN {
-                        saw_message_or_open = true;
                         if ws.send_with_str(&build_ping_payload()).is_err() {
                             break;
                         }
@@ -978,11 +1039,22 @@ mod web_ws {
         }
 
         close_active_socket();
+        if genesis_mismatch {
+            SCRUPLE_WALLET
+                .resolve()
+                .electrum_transport_mode()
+                .set(ElectrumTransportMode::Offline);
+            return WsSessionOutcome::TerminalGenesisMismatch;
+        }
         SCRUPLE_WALLET
             .resolve()
             .electrum_transport_mode()
             .set(ElectrumTransportMode::HttpPolling);
-        saw_message_or_open
+        if subscribed {
+            WsSessionOutcome::DisconnectedCleanly
+        } else {
+            WsSessionOutcome::ConnectFailed
+        }
     }
 }
 
@@ -992,7 +1064,7 @@ async fn run_ws_session(
     addr_hashes: &[String],
     session_gen: u64,
     ws_gen: u64,
-) -> bool {
+) -> WsSessionOutcome {
     web_ws::run_web_ws_session(ws_url, addr_hashes, session_gen, ws_gen).await
 }
 
@@ -1002,13 +1074,13 @@ async fn run_ws_session(
     _addr_hashes: &[String],
     _session_gen: u64,
     _ws_gen: u64,
-) -> bool {
+) -> WsSessionOutcome {
     SCRUPLE_WALLET
         .resolve()
         .electrum_transport_mode()
         .set(ElectrumTransportMode::HttpPolling);
     crate::platform::timer::sleep_ms(30_000).await;
-    false
+    WsSessionOutcome::ConnectFailed
 }
 
 #[cfg(test)]
@@ -1107,5 +1179,58 @@ mod tests {
         .to_string();
         let res = handle_ws_message(&bad_features, &mut state);
         assert!(matches!(res.first(), Some(WsPushAction::AbortGenesisMismatch(_))));
+
+        // 5. Missing/empty `genesis_hash`, missing `network`, and RPC errors all fail CLOSED (`P2-24`).
+        let mut s_missing_gen = WsSessionState::new(778);
+        let res_mg = handle_ws_message(
+            &json!({"jsonrpc":"2.0","id":778,"result":{"network":"mainnet"}}).to_string(),
+            &mut s_missing_gen,
+        );
+        assert!(matches!(res_mg.first(), Some(WsPushAction::AbortGenesisMismatch(_))));
+
+        let mut s_empty_gen = WsSessionState::new(779);
+        let res_eg = handle_ws_message(
+            &json!({"jsonrpc":"2.0","id":779,"result":{"network":"mainnet","genesis_hash":"   "}}).to_string(),
+            &mut s_empty_gen,
+        );
+        assert!(matches!(res_eg.first(), Some(WsPushAction::AbortGenesisMismatch(_))));
+
+        let mut s_missing_net = WsSessionState::new(780);
+        let res_mn = handle_ws_message(
+            &json!({"jsonrpc":"2.0","id":780,"result":{"genesis_hash":hex::encode(expected_genesis_hash(Network::Mainnet))}}).to_string(),
+            &mut s_missing_net,
+        );
+        assert!(matches!(res_mn.first(), Some(WsPushAction::AbortGenesisMismatch(_))));
+
+        let mut s_rpc_err = WsSessionState::new(781);
+        let res_err = handle_ws_message(
+            &json!({"jsonrpc":"2.0","id":781,"error":{"code":-32601,"message":"unsupported"}}).to_string(),
+            &mut s_rpc_err,
+        );
+        assert!(matches!(res_err.first(), Some(WsPushAction::AbortGenesisMismatch(_))));
+
+        // 6. Valid mainnet `network` + pinned `genesis_hash` succeeds.
+        let mut s_ok = WsSessionState::new(782);
+        let res_ok = handle_ws_message(
+            &json!({
+                "jsonrpc":"2.0",
+                "id":782,
+                "result":{
+                    "network":"mainnet",
+                    "genesis_hash":hex::encode(expected_genesis_hash(Network::Mainnet)),
+                    "max_batch_size":50,
+                    "max_subscriptions":200
+                }
+            })
+            .to_string(),
+            &mut s_ok,
+        );
+        assert_eq!(
+            res_ok,
+            vec![WsPushAction::FeaturesVerified {
+                max_batch_size: 50,
+                max_subscriptions: 200
+            }]
+        );
     }
 }

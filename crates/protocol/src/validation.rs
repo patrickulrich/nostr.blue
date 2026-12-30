@@ -186,14 +186,40 @@ pub fn is_public_media_url(input: &str) -> bool {
 ///
 /// Crate-visible so outbound-request helpers can apply the same rules to
 /// remote-controlled URLs instead of hand-rolled blocklists.
+/// Returns `true` iff `ip` is globally routable (public unicast IPv4 or IPv6),
+/// rejecting loopback, unspecified, private, link-local, CGNAT, IETF protocol
+/// assignments (`192.0.0.0/24`), benchmarking, documentation, multicast, reserved
+/// (`240.0.0.0/4`), IPv4-mapped/IPv4-compatible/IPv4-translated IPv6, NAT64
+/// (`64:ff9b::/96` & `64:ff9b:1::/48`), 6to4 (`2002::/16`), and Teredo (`2001::/32`).
+pub fn is_public_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(addr) => is_public_ipv4(&addr),
+        std::net::IpAddr::V6(addr) => {
+            if let Some(v4) = addr.to_ipv4_mapped() {
+                return is_public_ipv4(&v4);
+            }
+            #[allow(deprecated)]
+            if let Some(v4) = addr.to_ipv4() {
+                let _ = v4;
+                // Deprecated IPv4-compatible (::/96) is never globally routable.
+                return false;
+            }
+            is_public_ipv6(&addr)
+        }
+    }
+}
+
+/// Negation of [`is_public_ip`] for convenience with SSRF resolvers expecting an
+/// `is_non_public` predicate.
+pub fn is_non_public_ip(ip: std::net::IpAddr) -> bool {
+    !is_public_ip(ip)
+}
+
 pub fn is_public_host(url: &url::Url) -> bool {
     match url.host() {
         Some(url::Host::Domain(domain)) => is_public_hostname(domain),
         Some(url::Host::Ipv4(addr)) => is_public_ipv4(&addr),
-        Some(url::Host::Ipv6(addr)) => match addr.to_ipv4_mapped() {
-            Some(v4) => is_public_ipv4(&v4),
-            None => is_public_ipv6(&addr),
-        },
+        Some(url::Host::Ipv6(addr)) => is_public_ip(std::net::IpAddr::V6(addr)),
         None => false,
     }
 }
@@ -248,15 +274,57 @@ pub fn validate_public_outbound_url(raw: &str, allow_onion_http: bool) -> Result
     Ok(parsed)
 }
 
+fn is_link_local_or_unspecified_v4(addr: std::net::Ipv4Addr) -> bool {
+    addr.is_link_local() || addr.is_unspecified() || addr.octets()[0] == 0
+}
+
 fn is_link_local_or_unspecified(url: &url::Url) -> bool {
     match url.host() {
-        Some(url::Host::Ipv4(addr)) => addr.is_link_local() || addr.is_unspecified(),
+        Some(url::Host::Ipv4(addr)) => is_link_local_or_unspecified_v4(addr),
         Some(url::Host::Ipv6(addr)) => {
             if let Some(v4) = addr.to_ipv4_mapped() {
-                v4.is_link_local() || v4.is_unspecified()
-            } else {
-                addr.is_unspecified() || (addr.segments()[0] & 0xffc0) == 0xfe80
+                return is_link_local_or_unspecified_v4(v4);
             }
+            #[allow(deprecated)]
+            if let Some(v4) = addr.to_ipv4() {
+                return is_link_local_or_unspecified_v4(v4);
+            }
+            let s = addr.segments();
+            let is_link_local = (s[0] & 0xffc0) == 0xfe80;
+            let is_nat64 = (s[0] == 0x0064
+                && s[1] == 0xff9b
+                && s[2] == 0
+                && s[3] == 0
+                && s[4] == 0
+                && s[5] == 0)
+                || (s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001);
+            let is_ipv4_translated =
+                s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0xffff && s[5] == 0;
+            let is_6to4 = s[0] == 0x2002;
+            let is_teredo = s[0] == 0x2001 && s[1] == 0x0000;
+            if is_nat64 || is_ipv4_translated {
+                let embedded = std::net::Ipv4Addr::new(
+                    (s[6] >> 8) as u8,
+                    s[6] as u8,
+                    (s[7] >> 8) as u8,
+                    s[7] as u8,
+                );
+                if is_link_local_or_unspecified_v4(embedded) {
+                    return true;
+                }
+            }
+            if is_6to4 {
+                let embedded = std::net::Ipv4Addr::new(
+                    (s[1] >> 8) as u8,
+                    s[1] as u8,
+                    (s[2] >> 8) as u8,
+                    s[2] as u8,
+                );
+                if is_link_local_or_unspecified_v4(embedded) {
+                    return true;
+                }
+            }
+            addr.is_unspecified() || is_link_local || is_teredo || is_nat64 || is_6to4 || is_ipv4_translated
         }
         Some(url::Host::Domain(_)) => false,
         None => true,
@@ -367,9 +435,9 @@ pub fn validate_public_domain(raw: &str) -> Result<String, String> {
 /// The name rules of both former blocklists. Numeric-looking hosts reach
 /// [`is_public_ipv4`] instead: the URL parser has already turned every
 /// dotted, abbreviated or hexadecimal IPv4 form into an address.
-fn is_public_hostname(domain: &str) -> bool {
-    let domain = domain.strip_suffix('.').unwrap_or(domain).to_ascii_lowercase();
-    if domain.is_empty() || !domain.contains('.') {
+pub fn is_public_hostname(domain: &str) -> bool {
+    let domain = domain.trim_end_matches('.').to_ascii_lowercase();
+    if domain.is_empty() || !domain.contains('.') || domain.split('.').any(|l| l.is_empty()) {
         return false;
     }
     !(domain == "localhost"
@@ -786,5 +854,48 @@ mod tests {
         assert!(validate_public_media_download_url("file:///etc/passwd", false).is_err());
         assert!(validate_public_media_download_url("http://abcdef123456.onion/rss", false).is_err());
         assert!(validate_public_media_download_url("http://abcdef123456.onion/rss", true).is_ok());
+    }
+
+    #[test]
+    fn public_ip_and_user_configured_url_block_ipv6_transitional_and_special_ranges() {
+        for bad_ip in [
+            "192.0.0.1",
+            "240.0.0.1",
+            "0.1.2.3",
+            "::169.254.169.254",
+            "::127.0.0.1",
+            "::ffff:169.254.169.254",
+            "::ffff:0:169.254.169.254",
+            "64:ff9b::169.254.169.254",
+            "64:ff9b:1::10.0.0.1",
+            "2002:a9fe:a9fe::1",
+            "2001:0000::1",
+        ] {
+            let ip: std::net::IpAddr = bad_ip.parse().unwrap();
+            assert!(is_non_public_ip(ip), "{bad_ip} must be non-public");
+        }
+        assert!(is_public_ip("93.184.216.34".parse().unwrap()));
+        assert!(is_public_ip("2606:4700::6810:84e5".parse().unwrap()));
+
+        // User-configured LAN URLs still reject link-local/metadata via transitional IPv6.
+        for bad_user_url in [
+            "http://169.254.169.254/latest/meta-data",
+            "http://[::169.254.169.254]/",
+            "http://[::ffff:169.254.169.254]/",
+            "http://[::ffff:0:169.254.169.254]/",
+            "http://[64:ff9b::169.254.169.254]/",
+            "http://[64:ff9b:1::169.254.169.254]/",
+            "http://[2002:a9fe:a9fe::1]/",
+            "http://[2001:0000::1]/",
+            "http://0.1.2.3/",
+        ] {
+            assert!(
+                validate_user_configured_http_url(bad_user_url, false).is_err(),
+                "{bad_user_url} must be rejected"
+            );
+        }
+        // Legitimate RFC 1918 LAN and loopback user-configured endpoints remain allowed.
+        assert!(validate_user_configured_http_url("http://192.168.1.50:8080", false).is_ok());
+        assert!(validate_user_configured_http_url("http://127.0.0.1:8080", false).is_ok());
     }
 }

@@ -13,8 +13,9 @@
 
 use nostrblue_protocol::CompactSortExt;
 use super::codec::{
-    canonical_payment_medium, canonicalize_shipping_coord, compute_authoritative_seller_total,
-    is_bolt11_string, is_placeholder_payment_reference, is_valid_scruplepay_settled_proof,
+    build_order_message_wire_parts, canonical_payment_medium, canonicalize_shipping_coord,
+    compute_authoritative_seller_total, has_oversized_commerce_ext_tag, is_bolt11_string,
+    is_placeholder_payment_reference, is_valid_scruplepay_settled_proof,
     looks_like_payment_request_reference, order_verify_mutex, parse_order_message_from_rumor,
     validate_type2_bolt11_invoice, verify_incoming_seller_payment, OrderMessageContent,
     SellerPriceError, SellerTotalBreakdown, SellerTotalContext,
@@ -41,12 +42,78 @@ use nostrblue_protocol::nip99_commerce::{
 static IN_FLIGHT_ORDER_WRAPS: std::sync::LazyLock<std::sync::Mutex<HashSet<String>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(HashSet::new()));
 
+/// Returns `true` if `event_id` is a legacy synthetic local placeholder ID rather than
+/// a deterministic 64-hex Nostr rumor ID (`CM-ORD-10`).
+fn is_synthetic_local_event_id(event_id: &str) -> bool {
+    let trimmed = event_id.trim();
+    if trimmed.is_empty() || is_valid_nostr_event_id_hex(trimmed) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    [
+        "chat:",
+        "status:",
+        "created:",
+        "receipt:",
+        "shipping:",
+        "payment:",
+        "cancel:",
+        "reopen:",
+        "handoff:",
+        "base:",
+        "base_verified:",
+        "local:",
+    ]
+    .iter()
+    .any(|prefix| lower.starts_with(prefix))
+}
+
+fn timeline_entries_semantically_match(a: &OrderTimelineEntry, b: &OrderTimelineEntry) -> bool {
+    if a.kind != b.kind || !a.actor_pubkey.eq_ignore_ascii_case(&b.actor_pubkey) {
+        return false;
+    }
+    if a.timestamp.abs_diff(b.timestamp) > 120 {
+        return false;
+    }
+    if a.kind == OrderMessageKind::StatusUpdate {
+        match (a.status.as_deref(), b.status.as_deref()) {
+            (Some(sa), Some(sb)) => sa.trim().eq_ignore_ascii_case(sb.trim()),
+            _ => true,
+        }
+    } else {
+        true
+    }
+}
+
 pub(super) fn push_timeline_entry(order: &mut ShopOrder, entry: OrderTimelineEntry) {
     if !entry.event_id.is_empty()
         && order
             .timeline
             .iter()
             .any(|e| e.event_id.eq_ignore_ascii_case(&entry.event_id))
+    {
+        return;
+    }
+    if is_valid_nostr_event_id_hex(&entry.event_id) {
+        // Reconcile/upgrade any legacy synthetic local entry matching this real rumor ID
+        // so relay self-copy ingestion never creates duplicate timeline rows (`CM-ORD-10`).
+        if let Some(existing) = order.timeline.iter_mut().find(|e| {
+            is_synthetic_local_event_id(&e.event_id)
+                && timeline_entries_semantically_match(e, &entry)
+        }) {
+            *existing = entry;
+            order.timeline.sort_compact_by(|a, b| {
+                a.timestamp
+                    .cmp(&b.timestamp)
+                    .then_with(|| a.event_id.cmp(&b.event_id))
+            });
+            return;
+        }
+    } else if is_synthetic_local_event_id(&entry.event_id)
+        && order.timeline.iter().any(|e| {
+            is_valid_nostr_event_id_hex(&e.event_id)
+                && timeline_entries_semantically_match(e, &entry)
+        })
     {
         return;
     }
@@ -64,6 +131,33 @@ pub(super) fn push_chat_entry(order: &mut ShopOrder, entry: OrderChatEntry) {
             .chat_messages
             .iter()
             .any(|m| m.event_id.eq_ignore_ascii_case(&entry.event_id))
+    {
+        return;
+    }
+    if is_valid_nostr_event_id_hex(&entry.event_id) {
+        // Upgrade legacy synthetic `"chat:..."` entry in place on relay self-copy sync (`CM-ORD-10`).
+        if let Some(existing) = order.chat_messages.iter_mut().find(|m| {
+            is_synthetic_local_event_id(&m.event_id)
+                && m.sender_pubkey.eq_ignore_ascii_case(&entry.sender_pubkey)
+                && m.body.trim() == entry.body.trim()
+                && m.timestamp.abs_diff(entry.timestamp) <= 120
+        }) {
+            existing.event_id = entry.event_id;
+            existing.timestamp = entry.timestamp;
+            order.chat_messages.sort_compact_by(|a, b| {
+                a.timestamp
+                    .cmp(&b.timestamp)
+                    .then_with(|| a.event_id.cmp(&b.event_id))
+            });
+            return;
+        }
+    } else if is_synthetic_local_event_id(&entry.event_id)
+        && order.chat_messages.iter().any(|m| {
+            is_valid_nostr_event_id_hex(&m.event_id)
+                && m.sender_pubkey.eq_ignore_ascii_case(&entry.sender_pubkey)
+                && m.body.trim() == entry.body.trim()
+                && m.timestamp.abs_diff(entry.timestamp) <= 120
+        })
     {
         return;
     }
@@ -235,6 +329,9 @@ fn decode_validated_kind16_rumor(rumor: &nostr::event::UnsignedEvent) -> Option<
     if rumor.kind.as_u16() != KIND_ORDER_MESSAGE {
         return None;
     }
+    if has_oversized_commerce_ext_tag(rumor) {
+        return None;
+    }
     if parse_commerce_extension_tag(rumor).is_err() {
         return None;
     }
@@ -315,6 +412,123 @@ pub(super) struct PendingSellerPaymentProof {
     pub method: Option<String>,
     pub proof: String,
     pub is_kind17: bool,
+    pub receipt_note: Option<String>,
+}
+
+/// Verify strict two-party counterparty binding on a Kind-17 `PaymentReceipt` rumor:
+/// requires strictly one `p` tag and exact directed match `{sender, p} == {buyer, merchant}`
+/// (`buyer -> merchant` or `merchant -> buyer`) so receipts addressed to/from an unrelated
+/// pubkey can never attach to the order (`CM-ORD-11`).
+fn verify_kind17_counterparty(
+    rumor: &nostr::event::UnsignedEvent,
+    buyer_pubkey: &str,
+    merchant_pubkey: &str,
+) -> bool {
+    let sender = rumor.pubkey.to_hex().to_ascii_lowercase();
+    let p_tags: Vec<String> = rumor
+        .tags
+        .iter()
+        .filter(|t| t.kind() == "p")
+        .filter_map(|t| t.as_slice().get(1))
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if p_tags.len() != 1 {
+        return false;
+    }
+    let recipient = &p_tags[0];
+    let buyer = buyer_pubkey.trim().to_ascii_lowercase();
+    let merchant = merchant_pubkey.trim().to_ascii_lowercase();
+    if buyer.is_empty() || merchant.is_empty() {
+        return false;
+    }
+    (sender == buyer && recipient.as_str() == merchant.as_str())
+        || (sender == merchant && recipient.as_str() == buyer.as_str())
+}
+
+/// Validate the Kind-17 `["amount", ...]` (and optional `["currency", ...]`) tag against
+/// the order's expected asset and total. Rejects missing, malformed, zero, wrong-currency,
+/// or mismatched amounts (`CM-ORD-11`).
+fn validate_kind17_amount_tag(
+    rumor: &nostr::event::UnsignedEvent,
+    order: &ShopOrder,
+) -> std::result::Result<u64, String> {
+    let amount_tag = rumor
+        .tags
+        .iter()
+        .find(|t| t.as_slice().first().map(String::as_str) == Some("amount"))
+        .ok_or_else(|| "Missing required 'amount' tag on Kind-17 receipt".to_string())?;
+    let slice = amount_tag.as_slice();
+    let raw_amt = slice
+        .get(1)
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Empty 'amount' tag on Kind-17 receipt".to_string())?;
+    let amount = raw_amt
+        .parse::<u64>()
+        .map_err(|_| format!("Malformed 'amount' tag '{raw_amt}' on Kind-17 receipt"))?;
+    if amount == 0 {
+        return Err("Zero 'amount' tag on Kind-17 receipt".to_string());
+    }
+
+    let unit_opt = first_tag_value(&rumor.tags, "currency")
+        .or_else(|| slice.get(2).cloned())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    if order.is_scruple() {
+        if let Some(ref u) = unit_opt
+            && !matches!(u.as_str(), "grains" | "grain" | "xsl")
+        {
+            return Err(format!(
+                "Kind-17 receipt currency '{u}' mismatches Scruple order"
+            ));
+        }
+        if let Some(expected) = order.amount_grains.filter(|&v| v > 0)
+            && amount != expected
+        {
+            return Err(format!(
+                "Kind-17 receipt amount {amount} grains != expected {expected} grains"
+            ));
+        }
+    } else if order.is_bch() {
+        if let Some(ref u) = unit_opt
+            && !matches!(u.as_str(), "bch-sat" | "bch_sat" | "bch")
+        {
+            return Err(format!(
+                "Kind-17 receipt currency '{u}' mismatches BCH order"
+            ));
+        }
+        if let Some(expected) = order.amount_bch_sats.filter(|&v| v > 0)
+            && amount != expected
+        {
+            return Err(format!(
+                "Kind-17 receipt amount {amount} bch-sat != expected {expected} bch-sat"
+            ));
+        }
+    } else {
+        if let Some(ref u) = unit_opt
+            && !matches!(u.as_str(), "sat" | "sats" | "btc")
+        {
+            return Err(format!(
+                "Kind-17 receipt currency '{u}' mismatches BTC order"
+            ));
+        }
+        if order.amount_sats > 0 && amount != order.amount_sats {
+            return Err(format!(
+                "Kind-17 receipt amount {amount} sats != expected {} sats",
+                order.amount_sats
+            ));
+        }
+    }
+    Ok(amount)
+}
+
+fn append_receipt_note(base: &str, note: Option<&str>) -> String {
+    match note.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(n) => format!("{base} — {n}"),
+        None => base.to_string(),
+    }
 }
 
 /// Deterministic projection output for a single scoped order.
@@ -478,6 +692,8 @@ where
             shipping_cost_minor: base.shipping_cost_minor,
             shipping_currency: base.shipping_currency.clone(),
             shipping_quote_json: base.shipping_quote_json.clone(),
+            email: base.email.clone(),
+            phone: base.phone.clone(),
             created_at: base.created_at,
             updated_at: base.created_at,
             paid_at: base.paid_at,
@@ -499,8 +715,22 @@ where
             ..Default::default()
         };
         // Preserve any non-rumor-backed local timeline/chat entries (e.g. buyer's
-        // "accepted_amount:...", or legacy orders persisted before rumor log existed).
+        // "accepted_amount:...", or legacy orders persisted before rumor log existed),
+        // skipping legacy synthetic local IDs superseded by a real rumor in `decoded`
+        // so replay never blocks causal transitions or duplicates entries (`CM-ORD-10`).
         for entry in &base.timeline {
+            if is_synthetic_local_event_id(&entry.event_id) {
+                let superseded_by_real_rumor = (creation_idx.is_some()
+                    && entry.kind == OrderMessageKind::Order)
+                    || decoded.iter().any(|r| {
+                        is_valid_nostr_event_id_hex(&r.rumor_id)
+                            && r.sender_pubkey.eq_ignore_ascii_case(&entry.actor_pubkey)
+                            && r.created_at.abs_diff(entry.timestamp) <= 120
+                    });
+                if superseded_by_real_rumor {
+                    continue;
+                }
+            }
             if !seen_ids.contains(&entry.event_id.to_ascii_lowercase()) {
                 push_timeline_entry(&mut seeded, entry.clone());
                 match entry.kind {
@@ -577,8 +807,85 @@ where
         if let Some(c_idx) = creation_idx {
             let c_rec = &decoded[c_idx];
             if let Some(ref msg) = creation_msg {
-                // Fill missing commitment/claim_ref/claim_code from self-copy without ever
-                // clobbering buyer-local `pickup_claim_secret` or existing values (`P1-164`).
+                // Fill missing order/shipping/contact/event metadata from self-copy without ever
+                // clobbering buyer-local `pickup_claim_secret` or existing values (`P1-164`, `CM-ORD-10`).
+                if seeded.shipping_option.is_none() {
+                    seeded.shipping_option = msg
+                        .payload
+                        .get("shipping_option")
+                        .and_then(|v| v.as_str())
+                        .map(canonicalize_shipping_coord)
+                        .filter(|s| !s.is_empty());
+                }
+                if seeded.shipping_address.is_none() {
+                    seeded.shipping_address = msg
+                        .payload
+                        .get("shipping_address")
+                        .and_then(|v| v.as_str())
+                        .map(String::from);
+                }
+                if seeded.shipping_cost_minor.is_none() {
+                    seeded.shipping_cost_minor = msg
+                        .payload
+                        .get("shipping_cost_minor")
+                        .and_then(|v| v.as_u64());
+                }
+                if seeded.shipping_currency.is_none() {
+                    seeded.shipping_currency = msg
+                        .payload
+                        .get("shipping_currency")
+                        .and_then(|v| v.as_str())
+                        .map(String::from);
+                }
+                if seeded.shipping_quote_json.is_none() {
+                    seeded.shipping_quote_json = msg
+                        .payload
+                        .get("shipping_quote_json")
+                        .and_then(|v| v.as_str())
+                        .map(String::from);
+                }
+                if seeded.email.is_none() {
+                    seeded.email = msg
+                        .payload
+                        .get("email")
+                        .and_then(|v| v.as_str())
+                        .map(String::from);
+                }
+                if seeded.phone.is_none() {
+                    seeded.phone = msg
+                        .payload
+                        .get("phone")
+                        .and_then(|v| v.as_str())
+                        .map(String::from);
+                }
+                if seeded.note.is_none() {
+                    seeded.note = msg
+                        .payload
+                        .get("note")
+                        .and_then(|v| v.as_str())
+                        .map(String::from);
+                }
+                if seeded.fulfillment_mode.is_none() {
+                    seeded.fulfillment_mode = msg
+                        .payload
+                        .get("fulfillment_mode")
+                        .and_then(|v| v.as_str())
+                        .map(String::from);
+                }
+                if seeded.event_market_coord.is_none() {
+                    seeded.event_market_coord = msg
+                        .payload
+                        .get("event_market_coord")
+                        .and_then(|v| v.as_str())
+                        .map(String::from);
+                }
+                if seeded.event_occurrence_coord.is_none() {
+                    seeded.event_occurrence_coord = msg
+                        .payload
+                        .get("event_occurrence_coord")
+                        .and_then(|v| v.as_str())
+                        .map(String::from);
+                }
                 if seeded.pickup_receipt_commitment.is_none() {
                     seeded.pickup_receipt_commitment = msg
                         .payload
@@ -832,6 +1139,16 @@ where
                 .and_then(|v| v.as_str())
                 .map(String::from),
             shipping_quote_json,
+            email: msg
+                .payload
+                .get("email")
+                .and_then(|v| v.as_str())
+                .map(String::from),
+            phone: msg
+                .payload
+                .get("phone")
+                .and_then(|v| v.as_str())
+                .map(String::from),
             created_at: c_rec.created_at,
             updated_at: c_rec.created_at,
             note,
@@ -1079,30 +1396,73 @@ where
             continue;
         }
 
-        // 3. Kind-17 PaymentReceipt.
+        // 3. Kind-17 PaymentReceipt (`CM-ORD-11`).
         if kind_num == KIND_PAYMENT_RECEIPT {
             let oid = first_tag_value(&rec.rumor.tags, "order").unwrap_or_default();
             if oid != order.order_id {
                 continue;
             }
+            // Enforce strict `p`-tag counterparty binding against `{buyer, merchant}` so
+            // receipts addressed to/from an unrelated pubkey can never attach to the order.
+            if !verify_kind17_counterparty(&rec.rumor, &order.buyer_pubkey, &order.merchant_pubkey) {
+                log::warn!(
+                    "Ignoring Kind-17 receipt {} on order {}: counterparty p-tag mismatch",
+                    rid,
+                    order.order_id
+                );
+                continue;
+            }
+            // Validate positive integer `["amount", ...]` tag & currency against order total.
+            if let Err(reason) = validate_kind17_amount_tag(&rec.rumor, &order) {
+                log::warn!(
+                    "Ignoring invalid Kind-17 receipt {} on order {}: {}",
+                    rid,
+                    order.order_id,
+                    reason
+                );
+                continue;
+            }
+
+            // Inspect ALL `["payment", ...]` tags — never drop secondary proofs!
             let payments = parse_commerce_payment_tags(&rec.rumor);
-            let first_pay = payments.first();
-            let method = first_pay.map(|p| {
-                if p.medium == "scruple" && p.reference.eq_ignore_ascii_case("ecash") {
+            let mut extracted_payments: Vec<(String, String)> = Vec::new();
+            for p in &payments {
+                let norm_m = if p.medium == "scruple" && p.reference.eq_ignore_ascii_case("ecash") {
                     "scruple_ecash".to_string()
                 } else if p.medium == "scruple" && p.reference.eq_ignore_ascii_case("onchain") {
                     "scruple_onchain".to_string()
                 } else {
                     canonical_payment_medium(&p.medium)
+                };
+                let proof_opt = p
+                    .proof
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        let r = p.reference.trim();
+                        (!r.is_empty() && !is_placeholder_payment_reference(r)).then_some(r)
+                    })
+                    .map(str::to_string);
+                if let Some(pf) = proof_opt {
+                    let pair = (norm_m, pf);
+                    if !extracted_payments.contains(&pair) {
+                        extracted_payments.push(pair);
+                    }
                 }
-            });
-            let proof = first_pay.and_then(|p| p.proof.clone().or_else(|| Some(p.reference.clone())));
+            }
+            let primary_method = extracted_payments.first().map(|(m, _)| m.clone());
+            let primary_proof = extracted_payments.first().map(|(_, p)| p.clone());
+            let receipt_note: Option<String> = {
+                let trimmed = rec.rumor.content.trim();
+                (!trimmed.is_empty()).then(|| trimmed.chars().take(500).collect())
+            };
 
             if sender_is_buyer(&order.buyer_pubkey, Some(sender)) {
-                if let Some(ref m) = method {
+                if let Some(ref m) = primary_method {
                     order.payment_method = Some(m.clone());
                 }
-                if let Some(ref p) = proof {
+                if let Some(ref p) = primary_proof {
                     order.payment_proof = Some(p.clone());
                 }
                 if !is_seller_side {
@@ -1115,19 +1475,28 @@ where
                             actor_pubkey: sender.to_string(),
                             kind: OrderMessageKind::PaymentReceipt,
                             status: None,
-                            summary: "Payment receipt sent".into(),
+                            summary: append_receipt_note(
+                                "Payment receipt sent",
+                                receipt_note.as_deref(),
+                            ),
                             reopens_event_id: None,
                             tracking_number: None,
                             carrier: None,
                         },
                     );
                 } else {
-                    let is_scruplepay_ref = proof
-                        .as_deref()
-                        .is_some_and(is_valid_scruplepay_settled_proof);
                     let already_verified = order.payment_verified_at.is_some();
-                    if is_scruplepay_ref {
+                    let all_scruplepay = !extracted_payments.is_empty()
+                        && extracted_payments
+                            .iter()
+                            .all(|(_, p)| is_valid_scruplepay_settled_proof(p));
+                    if all_scruplepay {
                         // Hosted ScruplePay settlement — DO NOT queue raw bearer token swap (`P1-27`).
+                        let base_summary = if already_verified {
+                            "ScruplePay hosted settlement confirmed"
+                        } else {
+                            "ScruplePay hosted settlement received (confirm in ScruplePay store)"
+                        };
                         push_timeline_entry(
                             &mut order,
                             OrderTimelineEntry {
@@ -1136,31 +1505,36 @@ where
                                 actor_pubkey: sender.to_string(),
                                 kind: OrderMessageKind::PaymentReceipt,
                                 status: already_verified.then(|| "confirmed".into()),
-                                summary: if already_verified {
-                                    "ScruplePay hosted settlement confirmed".into()
-                                } else {
-                                    "ScruplePay hosted settlement received (confirm in ScruplePay store)"
-                                        .into()
-                                },
+                                summary: append_receipt_note(
+                                    base_summary,
+                                    receipt_note.as_deref(),
+                                ),
                                 reopens_event_id: None,
                                 tracking_number: None,
                                 carrier: None,
                             },
                         );
                     } else {
-                        if !already_verified
-                            && let Some(ref p) = proof
-                            && !p.trim().is_empty()
-                        {
-                            pending_seller_proofs.push(PendingSellerPaymentProof {
-                                rumor_id: rid.to_string(),
-                                timestamp: ts,
-                                actor_pubkey: sender.to_string(),
-                                method: method.clone(),
-                                proof: p.clone(),
-                                is_kind17: true,
-                            });
+                        if !already_verified {
+                            for (m, p) in &extracted_payments {
+                                if !p.trim().is_empty() && !is_valid_scruplepay_settled_proof(p) {
+                                    pending_seller_proofs.push(PendingSellerPaymentProof {
+                                        rumor_id: rid.to_string(),
+                                        timestamp: ts,
+                                        actor_pubkey: sender.to_string(),
+                                        method: Some(m.clone()),
+                                        proof: p.clone(),
+                                        is_kind17: true,
+                                        receipt_note: receipt_note.clone(),
+                                    });
+                                }
+                            }
                         }
+                        let base_summary = if already_verified {
+                            "Kind-17 payment receipt verified"
+                        } else {
+                            "Kind-17 payment receipt received (needs verification)"
+                        };
                         push_timeline_entry(
                             &mut order,
                             OrderTimelineEntry {
@@ -1169,11 +1543,10 @@ where
                                 actor_pubkey: sender.to_string(),
                                 kind: OrderMessageKind::PaymentReceipt,
                                 status: already_verified.then(|| "confirmed".into()),
-                                summary: if already_verified {
-                                    "Kind-17 payment receipt verified".into()
-                                } else {
-                                    "Kind-17 payment receipt received (needs verification)".into()
-                                },
+                                summary: append_receipt_note(
+                                    base_summary,
+                                    receipt_note.as_deref(),
+                                ),
                                 reopens_event_id: None,
                                 tracking_number: None,
                                 carrier: None,
@@ -1193,10 +1566,10 @@ where
             } else if sender_is_merchant(&order.merchant_pubkey, Some(sender)) && !is_seller_side {
                 order.paid_at = order.paid_at.or(Some(ts));
                 order.payment_verified_at = order.payment_verified_at.or(Some(ts));
-                if let Some(ref m) = method {
+                if let Some(ref m) = primary_method {
                     order.payment_method = Some(m.clone());
                 }
-                if let Some(ref p) = proof {
+                if let Some(ref p) = primary_proof {
                     order.payment_proof = Some(p.clone());
                 }
                 transitions.push(StatusTransitionRecord {
@@ -1213,7 +1586,10 @@ where
                         actor_pubkey: sender.to_string(),
                         kind: OrderMessageKind::PaymentReceipt,
                         status: Some("confirmed".into()),
-                        summary: "Merchant confirmed payment receipt".into(),
+                        summary: append_receipt_note(
+                            "Merchant confirmed payment receipt",
+                            receipt_note.as_deref(),
+                        ),
                         reopens_event_id: None,
                         tracking_number: None,
                         carrier: None,
@@ -1432,6 +1808,7 @@ where
                             method: method.clone(),
                             proof: p.clone(),
                             is_kind17: false,
+                            receipt_note: None,
                         });
                     }
                     push_timeline_entry(
@@ -1572,6 +1949,16 @@ where
                                 status: "cancelled".into(),
                                 reopens_event_id: None,
                             });
+                            let cancel_reason = msg
+                                .payload
+                                .get("message")
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty());
+                            let cancel_summary = match cancel_reason {
+                                Some(r) => format!("Buyer cancelled unpaid pending order ({r})"),
+                                None => "Buyer cancelled unpaid pending order".into(),
+                            };
                             push_timeline_entry(
                                 &mut order,
                                 OrderTimelineEntry {
@@ -1580,7 +1967,7 @@ where
                                     actor_pubkey: sender.to_string(),
                                     kind: OrderMessageKind::StatusUpdate,
                                     status: Some("cancelled".into()),
-                                    summary: "Buyer cancelled unpaid pending order".into(),
+                                    summary: cancel_summary,
                                     reopens_event_id: None,
                                     tracking_number: None,
                                     carrier: None,
@@ -1780,7 +2167,13 @@ where
                         }
                     }
                 }
-                let summary = if download_url.is_some() || license_key.is_some() {
+                let eta_str = msg
+                    .payload
+                    .get("eta")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let mut summary = if download_url.is_some() || license_key.is_some() {
                     "Digital delivery details received".to_string()
                 } else if let Some(trk) = tracking.filter(|s| !s.trim().is_empty()) {
                     format!(
@@ -1794,6 +2187,9 @@ where
                         status_str.unwrap_or("in progress")
                     )
                 };
+                if let Some(eta) = eta_str {
+                    summary.push_str(&format!(" (ETA: {eta})"));
+                }
                 push_timeline_entry(
                     &mut order,
                     OrderTimelineEntry {
@@ -1959,6 +2355,10 @@ async fn reproject_and_persist_order(
             {
                 outcome.order.paid_at = Some(pending.timestamp);
                 outcome.order.payment_verified_at = Some(pending.timestamp);
+                if let Some(ref verified_method) = pending.method {
+                    outcome.order.payment_method = Some(verified_method.clone());
+                }
+                outcome.order.payment_proof = Some(pending.proof.clone());
                 if outcome.order.status == OrderStatus::Pending {
                     outcome.order.status = OrderStatus::Confirmed;
                     auto_confirmed_buyer = Some((
@@ -1973,11 +2373,12 @@ async fn reproject_and_persist_order(
                     .find(|e| e.event_id.eq_ignore_ascii_case(&pending.rumor_id))
                 {
                     entry.status = Some("confirmed".into());
-                    entry.summary = if pending.is_kind17 {
-                        "Kind-17 payment receipt verified".into()
+                    let base = if pending.is_kind17 {
+                        "Kind-17 payment receipt verified"
                     } else {
-                        "Payment proof cryptographically verified".into()
+                        "Payment proof cryptographically verified"
                     };
+                    entry.summary = append_receipt_note(base, pending.receipt_note.as_deref());
                 }
                 outcome.order.updated_at = outcome.order.updated_at.max(pending.timestamp);
                 break;
@@ -2218,7 +2619,7 @@ pub async fn process_order_message_with_id(
         .map_err(|e| format!("Invalid sender pubkey '{sender_hex}': {e}"))?;
     let my_pk = PublicKey::parse(&my_pubkey)
         .map_err(|e| format!("Invalid local pubkey: {e}"))?;
-    let mut tags = super::codec::build_order_message_tags(msg);
+    let (mut tags, content) = build_order_message_wire_parts(msg);
     if !tags.iter().any(|t| t.kind() == "p") {
         // If sender is us, resolve counterparty from existing scoped order.
         let p_target = if sender_hex.eq_ignore_ascii_case(&my_pubkey) {
@@ -2243,8 +2644,6 @@ pub async fn process_order_message_with_id(
         };
         tags.push(Tag::public_key(p_target));
     }
-    let content = serde_json::to_string(msg)
-        .map_err(|e| format!("Failed to serialize order message: {e}"))?;
     let mut rumor = nostr::event::UnsignedEvent::new(
         sender_pk,
         Timestamp::from(msg.timestamp),
@@ -2691,15 +3090,12 @@ mod order_sync_tests {
         ts: u64,
         msg: &OrderMessageContent,
     ) -> nostr::event::UnsignedEvent {
-        let mut tags = super::codec::build_order_message_tags(msg);
+        let (mut tags, content) = build_order_message_wire_parts(msg);
         tags.push(Tag::public_key(recipient));
-        let mut r = EventBuilder::new(
-            Kind::Custom(KIND_ORDER_MESSAGE),
-            serde_json::to_string(msg).unwrap(),
-        )
-        .tags(tags)
-        .custom_created_at(Timestamp::from(ts))
-        .finalize_unsigned(sender.public_key());
+        let mut r = EventBuilder::new(Kind::Custom(KIND_ORDER_MESSAGE), content)
+            .tags(tags)
+            .custom_created_at(Timestamp::from(ts))
+            .finalize_unsigned(sender.public_key());
         r.ensure_id();
         r
     }
@@ -3243,5 +3639,311 @@ mod order_sync_tests {
             .timeline
             .iter()
             .any(|e| e.status.as_deref() == Some("rejected_invoice")));
+    }
+
+    #[test]
+    fn synthetic_local_ids_reconcile_and_self_copy_preserves_quote_contact_digital_and_cancel() {
+        let buyer = Keys::generate();
+        let merchant = Keys::generate();
+        let buyer_hex = buyer.public_key().to_hex();
+        let merch_hex = merchant.public_key().to_hex();
+        let oid = "ord-multidevice-1";
+        let okey = composite_order_key(oid, &buyer_hex, &merch_hex);
+
+        let item = OrderItem {
+            product_coordinate: format!("30402:{merch_hex}:ebook-bundle"),
+            quantity: 1,
+        };
+        let mut create_msg = OrderMessageContent::new_order(
+            oid,
+            vec![item.clone()],
+            Some("42 Elm St".into()),
+            12_000,
+            Some(format!("30406:{merch_hex}:std")),
+        )
+        .with_order_extras(None, None, None, None, None, Some("Ring bell"))
+        .with_contact(Some("alice@example.com"), Some("+1-555-0199"));
+        if let Some(obj) = create_msg.payload.as_object_mut() {
+            obj.insert("shipping_cost_minor".into(), 750u64.into());
+            obj.insert("shipping_currency".into(), "USD".into());
+            obj.insert("shipping_quote_json".into(), r#"{"zone":"US","minor":750}"#.into());
+        }
+        let r_create = make_kind16(&buyer, merchant.public_key(), 1_000, &create_msg);
+
+        let chat_msg = OrderMessageContent::new_chat_message(oid, "When does it ship?", false);
+        let r_chat = make_kind16(&buyer, merchant.public_key(), 1_010, &chat_msg);
+
+        let cancel_msg =
+            OrderMessageContent::new_status(oid, "cancelled", Some("Changed my mind"));
+        let r_cancel = make_kind16(&buyer, merchant.public_key(), 1_020, &cancel_msg);
+
+        // Legacy local order with synthetic IDs ("created:...", "chat:...", "status:...").
+        let mut legacy_base = ShopOrder {
+            order_id: oid.into(),
+            buyer_pubkey: buyer_hex.clone(),
+            merchant_pubkey: merch_hex.clone(),
+            items: vec![item],
+            amount_sats: 12_000,
+            created_at: 1_000,
+            updated_at: 1_020,
+            ..Default::default()
+        };
+        legacy_base.timeline.push(OrderTimelineEntry {
+            event_id: format!("created:{oid}"),
+            timestamp: 1_000,
+            actor_pubkey: buyer_hex.clone(),
+            kind: OrderMessageKind::Order,
+            status: Some("pending".into()),
+            summary: "Order placed".into(),
+            reopens_event_id: None,
+            tracking_number: None,
+            carrier: None,
+        });
+        legacy_base.timeline.push(OrderTimelineEntry {
+            event_id: format!("chat:{oid}:1010"),
+            timestamp: 1_010,
+            actor_pubkey: buyer_hex.clone(),
+            kind: OrderMessageKind::Message,
+            status: None,
+            summary: "When does it ship?".into(),
+            reopens_event_id: None,
+            tracking_number: None,
+            carrier: None,
+        });
+        legacy_base.chat_messages.push(OrderChatEntry {
+            event_id: format!("chat:{oid}:1010"),
+            sender_pubkey: buyer_hex.clone(),
+            timestamp: 1_010,
+            body: "When does it ship?".into(),
+        });
+        legacy_base.timeline.push(OrderTimelineEntry {
+            event_id: format!("status:{oid}:cancelled"),
+            timestamp: 1_020,
+            actor_pubkey: buyer_hex.clone(),
+            kind: OrderMessageKind::StatusUpdate,
+            status: Some("cancelled".into()),
+            summary: "Cancelled".into(),
+            reopens_event_id: None,
+            tracking_number: None,
+            carrier: None,
+        });
+
+        let logs = vec![
+            persisted_from_rumor(&okey, oid, &buyer_hex, &merch_hex, &r_create),
+            persisted_from_rumor(&okey, oid, &buyer_hex, &merch_hex, &r_chat),
+            persisted_from_rumor(&okey, oid, &buyer_hex, &merch_hex, &r_cancel),
+        ];
+
+        // 1. Re-sync against legacy synthetic base: ZERO duplicate timeline/chat entries,
+        //    all backfilled contact & shipping quote metadata preserved!
+        let merged = project_order_from_rumors(
+            Some(&legacy_base),
+            &logs,
+            &buyer_hex,
+            false,
+            1_700_000_000,
+            exact_total_eval(12_000),
+        )
+        .expect("merged projection succeeds");
+        assert_eq!(merged.order.chat_messages.len(), 1);
+        assert_eq!(
+            merged.order.chat_messages[0].event_id,
+            r_chat.id.unwrap().to_hex()
+        );
+        assert_eq!(merged.order.timeline.len(), 3);
+        assert!(merged
+            .order
+            .timeline
+            .iter()
+            .all(|e| is_valid_nostr_event_id_hex(&e.event_id)));
+        assert_eq!(merged.order.email.as_deref(), Some("alice@example.com"));
+        assert_eq!(merged.order.phone.as_deref(), Some("+1-555-0199"));
+        assert_eq!(merged.order.shipping_cost_minor, Some(750));
+        assert_eq!(merged.order.shipping_currency.as_deref(), Some("USD"));
+        assert_eq!(
+            merged.order.shipping_quote_json.as_deref(),
+            Some(r#"{"zone":"US","minor":750}"#)
+        );
+        assert_eq!(merged.order.status, OrderStatus::Cancelled);
+        assert!(merged
+            .order
+            .timeline
+            .iter()
+            .any(|e| e.summary.contains("Changed my mind")));
+
+        // 2. Fresh second-device projection (no local base) with digital delivery preserves
+        //    email, phone, shipping quote, AND digital delivery payloads!
+        let r_digital = make_kind16(
+            &merchant,
+            buyer.public_key(),
+            1_050,
+            &OrderMessageContent::new_digital_delivery(
+                oid,
+                Some("https://files.example/bundle.zip".into()),
+                Some("KEY-9876".into()),
+                Some("cc".repeat(32)),
+                Some("Enjoy!".into()),
+            ),
+        );
+        let device2_logs = vec![
+            persisted_from_rumor(&okey, oid, &buyer_hex, &merch_hex, &r_create),
+            persisted_from_rumor(&okey, oid, &buyer_hex, &merch_hex, &r_digital),
+        ];
+        let dev2 = project_order_from_rumors(
+            None,
+            &device2_logs,
+            &buyer_hex,
+            false,
+            1_700_000_000,
+            exact_total_eval(12_000),
+        )
+        .expect("second device projection succeeds");
+        assert_eq!(dev2.order.email.as_deref(), Some("alice@example.com"));
+        assert_eq!(dev2.order.phone.as_deref(), Some("+1-555-0199"));
+        assert_eq!(
+            dev2.order.shipping_quote_json.as_deref(),
+            Some(r#"{"zone":"US","minor":750}"#)
+        );
+        assert_eq!(
+            dev2.order.download_url.as_deref(),
+            Some("https://files.example/bundle.zip")
+        );
+        assert_eq!(dev2.order.license_key.as_deref(), Some("KEY-9876"));
+        assert_eq!(
+            dev2.order.digital_content_hash.as_deref(),
+            Some("cc".repeat(32).as_str())
+        );
+    }
+
+    #[test]
+    fn kind17_receipt_inspects_all_payments_validates_amount_counterparty_and_preserves_content() {
+        let buyer = Keys::generate();
+        let merchant = Keys::generate();
+        let unrelated = Keys::generate();
+        let buyer_hex = buyer.public_key().to_hex();
+        let merch_hex = merchant.public_key().to_hex();
+        let oid = "ord-k17-1";
+        let okey = composite_order_key(oid, &buyer_hex, &merch_hex);
+
+        let item = OrderItem {
+            product_coordinate: format!("30402:{merch_hex}:tea"),
+            quantity: 1,
+        };
+        let r_create = make_kind16(
+            &buyer,
+            merchant.public_key(),
+            100,
+            &OrderMessageContent::new_order(oid, vec![item], None, 20_000, None),
+        );
+
+        let p1 = "11".repeat(32);
+        let p2 = "22".repeat(32);
+        let p3 = "33".repeat(32);
+        let p4 = "44".repeat(32);
+        let paa = "aa".repeat(32);
+
+        // 1. Receipt with mismatched `p`-tag counterparty MUST be ignored.
+        let mut wrong_p = EventBuilder::new(Kind::Custom(KIND_PAYMENT_RECEIPT), "wrong recipient")
+            .tags([
+                Tag::public_key(unrelated.public_key()),
+                Tag::custom("order", [oid]),
+                Tag::custom("payment", ["lightning", "lnbc", p1.as_str()]),
+                Tag::custom("amount", ["20000"]),
+            ])
+            .custom_created_at(Timestamp::from(110))
+            .finalize_unsigned(buyer.public_key());
+        wrong_p.ensure_id();
+
+        // 2. Receipt with mismatched / zero / malformed `amount` tag MUST be ignored.
+        let mut bad_amt = EventBuilder::new(Kind::Custom(KIND_PAYMENT_RECEIPT), "underpaid")
+            .tags([
+                Tag::public_key(merchant.public_key()),
+                Tag::custom("order", [oid]),
+                Tag::custom("payment", ["lightning", "lnbc", p2.as_str()]),
+                Tag::custom("amount", ["5000"]),
+            ])
+            .custom_created_at(Timestamp::from(115))
+            .finalize_unsigned(buyer.public_key());
+        bad_amt.ensure_id();
+
+        let mut zero_amt = EventBuilder::new(Kind::Custom(KIND_PAYMENT_RECEIPT), "zero")
+            .tags([
+                Tag::public_key(merchant.public_key()),
+                Tag::custom("order", [oid]),
+                Tag::custom("payment", ["lightning", "lnbc", p3.as_str()]),
+                Tag::custom("amount", ["0"]),
+            ])
+            .custom_created_at(Timestamp::from(116))
+            .finalize_unsigned(buyer.public_key());
+        zero_amt.ensure_id();
+
+        let mut non_numeric_amt = EventBuilder::new(Kind::Custom(KIND_PAYMENT_RECEIPT), "nan")
+            .tags([
+                Tag::public_key(merchant.public_key()),
+                Tag::custom("order", [oid]),
+                Tag::custom("payment", ["lightning", "lnbc", p4.as_str()]),
+                Tag::custom("amount", ["not-a-number"]),
+            ])
+            .custom_created_at(Timestamp::from(117))
+            .finalize_unsigned(buyer.public_key());
+        non_numeric_amt.ensure_id();
+
+        // 3. Valid receipt with TWO payment tags + receipt note preserves BOTH proofs & content!
+        let mut valid_multi = EventBuilder::new(
+            Kind::Custom(KIND_PAYMENT_RECEIPT),
+            "Paid via Lightning backup + Cashu",
+        )
+        .tags([
+            Tag::public_key(merchant.public_key()),
+            Tag::custom("order", [oid]),
+            Tag::custom("payment", ["lightning", "lnbc", paa.as_str()]),
+            Tag::custom("payment", ["ecash", "https://mint.example", "cashuBsecondary"]),
+            Tag::custom("amount", ["20000"]),
+        ])
+        .custom_created_at(Timestamp::from(120))
+        .finalize_unsigned(buyer.public_key());
+        valid_multi.ensure_id();
+
+        let logs = vec![
+            persisted_from_rumor(&okey, oid, &buyer_hex, &merch_hex, &r_create),
+            persisted_from_rumor(&okey, oid, &buyer_hex, &merch_hex, &wrong_p),
+            persisted_from_rumor(&okey, oid, &buyer_hex, &merch_hex, &bad_amt),
+            persisted_from_rumor(&okey, oid, &buyer_hex, &merch_hex, &zero_amt),
+            persisted_from_rumor(&okey, oid, &buyer_hex, &merch_hex, &non_numeric_amt),
+            persisted_from_rumor(&okey, oid, &buyer_hex, &merch_hex, &valid_multi),
+        ];
+
+        let seller_proj = project_order_from_rumors(
+            None,
+            &logs,
+            &merch_hex,
+            true,
+            1_700_000_000,
+            exact_total_eval(20_000),
+        )
+        .expect("seller projection succeeds");
+
+        // Only the valid receipt's TWO proofs were queued; all 4 invalid receipts were rejected!
+        assert_eq!(seller_proj.pending_seller_proofs.len(), 2);
+        assert_eq!(seller_proj.pending_seller_proofs[0].proof, "aa".repeat(32));
+        assert_eq!(
+            seller_proj.pending_seller_proofs[1].proof,
+            "cashuBsecondary"
+        );
+        assert_eq!(
+            seller_proj.pending_seller_proofs[1].method.as_deref(),
+            Some("ecash")
+        );
+        // Receipt `rumor.content` note is preserved in timeline!
+        let rcpt_entries: Vec<&OrderTimelineEntry> = seller_proj
+            .order
+            .timeline
+            .iter()
+            .filter(|e| e.kind == OrderMessageKind::PaymentReceipt)
+            .collect();
+        assert_eq!(rcpt_entries.len(), 1);
+        assert!(rcpt_entries[0]
+            .summary
+            .contains("Paid via Lightning backup + Cashu"));
     }
 }

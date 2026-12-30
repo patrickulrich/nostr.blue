@@ -352,18 +352,8 @@ pub fn use_mostro_session() {
                 if action_for_side_effects == MostroAction::CantDo
                     && let Some(MostroPayload::CantDo(Some(reason))) = &payload_for_notify
                 {
-                    let is_creation_or_take_reject = matches!(
-                        reason,
-                        CantDoReason::PendingOrderExists
-                            | CantDoReason::NotFound
-                            | CantDoReason::InvalidAmount
-                            | CantDoReason::OutOfRangeSatsAmount
-                            | CantDoReason::OutOfRangeFiatAmount
-                            | CantDoReason::InvalidFiatCurrency
-                            | CantDoReason::InvalidInvoice
-                            | CantDoReason::InvalidTradeIndex
-                            | CantDoReason::NotAllowedByStatus
-                    );
+                    let is_creation_or_take_reject =
+                        crate::stores::mostro::is_creation_or_take_reject_reason(reason);
                     let is_unconfirmed_taker_pending = trade.role == TradeRole::Taker
                         && trade.status == TradeStatus::Pending
                         && !crate::stores::mostro::creation_ledger::entries_for_order(

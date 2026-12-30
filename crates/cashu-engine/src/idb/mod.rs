@@ -50,6 +50,8 @@ use cdk_common::wallet::{
 #[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
 use indexed_db_futures::database::Database;
 #[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
+use indexed_db_futures::internals::SystemRepr;
+#[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
 use indexed_db_futures::prelude::*;
 #[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
 use indexed_db_futures::transaction::TransactionMode;
@@ -64,13 +66,39 @@ use std::rc::Rc;
 #[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
 use std::str::FromStr;
 #[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
-use wasm_bindgen::JsValue;
+use wasm_bindgen::closure::Closure;
+#[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
+use wasm_bindgen::{JsCast, JsValue};
+
+/// Keeps the `IDBDatabase.onversionchange` listener alive while the connection
+/// is open so a schema upgrade in another tab/worker never deadlocks on a
+/// `blocked` event, and detaches it cleanly on drop.
+#[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
+struct VersionChangeGuard {
+    db: web_sys::IdbDatabase,
+    _closure: Closure<dyn FnMut(web_sys::IdbVersionChangeEvent)>,
+}
+
+#[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
+impl std::fmt::Debug for VersionChangeGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VersionChangeGuard").finish_non_exhaustive()
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
+impl Drop for VersionChangeGuard {
+    fn drop(&mut self) {
+        self.db.set_onversionchange(None);
+    }
+}
 
 /// IndexedDB-backed implementation of `WalletDatabase`.
 #[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
 #[derive(Clone, Debug)]
 pub struct IndexedDbDatabase {
     db: Rc<Database>,
+    _version_change_guard: Rc<VersionChangeGuard>,
 }
 #[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
 unsafe impl Send for IndexedDbDatabase {}
@@ -80,6 +108,8 @@ unsafe impl Sync for IndexedDbDatabase {}
 #[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
 impl IndexedDbDatabase {
     pub fn close(&self) {
+        let raw_db: &web_sys::IdbDatabase = self.db.as_sys();
+        raw_db.set_onversionchange(None);
         (*self.db).clone().close();
     }
 
@@ -169,8 +199,27 @@ impl IndexedDbDatabase {
             }
             db = open_with_schema(name).await?;
         }
+        let raw_db_ref: &web_sys::IdbDatabase = db.as_sys();
+        let raw_db = raw_db_ref.clone();
+        let db_for_cb = raw_db.clone();
+        let db_name_owned = name.to_string();
+        let on_version_change =
+            Closure::wrap(Box::new(move |_evt: web_sys::IdbVersionChangeEvent| {
+                log::warn!(
+                    "IndexedDB '{db_name_owned}' received versionchange from another tab/worker; closing connection"
+                );
+                db_for_cb.close();
+            }) as Box<dyn FnMut(web_sys::IdbVersionChangeEvent)>);
+        raw_db.set_onversionchange(Some(on_version_change.as_ref().unchecked_ref()));
+        let version_change_guard = Rc::new(VersionChangeGuard {
+            db: raw_db,
+            _closure: on_version_change,
+        });
         log::info!("IndexedDB initialized successfully");
-        Ok(Self { db: Rc::new(db) })
+        Ok(Self {
+            db: Rc::new(db),
+            _version_change_guard: version_change_guard,
+        })
     }
 
     pub(super) async fn get_raw_string(

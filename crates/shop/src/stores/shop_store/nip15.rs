@@ -63,9 +63,14 @@ pub async fn fetch_legacy_nip15_catalog(limit_per_kind: usize) -> Result<Nip15Le
             KIND_STALL => {
                 if let Ok(s) = parse_stall(&ev) {
                     stalls_map
-                        .entry(s.coordinate.clone())
+                        .entry(s.coordinate.to_ascii_lowercase())
                         .and_modify(|prev| {
-                            if s.created_at > prev.created_at {
+                            if super::is_newer_replaceable(
+                                s.created_at,
+                                &s.event_id,
+                                prev.created_at,
+                                &prev.event_id,
+                            ) {
                                 *prev = s.clone();
                             }
                         })
@@ -75,9 +80,14 @@ pub async fn fetch_legacy_nip15_catalog(limit_per_kind: usize) -> Result<Nip15Le
             KIND_NIP15_PRODUCT => {
                 if let Ok(p) = parse_nip15_product(&ev) {
                     products_map
-                        .entry(p.coordinate.clone())
+                        .entry(p.coordinate.to_ascii_lowercase())
                         .and_modify(|prev| {
-                            if p.created_at > prev.created_at {
+                            if super::is_newer_replaceable(
+                                p.created_at,
+                                &p.event_id,
+                                prev.created_at,
+                                &prev.event_id,
+                            ) {
                                 *prev = p.clone();
                             }
                         })
@@ -87,9 +97,14 @@ pub async fn fetch_legacy_nip15_catalog(limit_per_kind: usize) -> Result<Nip15Le
             KIND_AUCTION => {
                 if let Ok(a) = parse_auction(&ev) {
                     auctions_map
-                        .entry(a.coordinate.clone())
+                        .entry(a.coordinate.to_ascii_lowercase())
                         .and_modify(|prev| {
-                            if a.created_at > prev.created_at {
+                            if super::is_newer_replaceable(
+                                a.created_at,
+                                &a.event_id,
+                                prev.created_at,
+                                &prev.event_id,
+                            ) {
                                 *prev = a.clone();
                             }
                         })
@@ -99,9 +114,14 @@ pub async fn fetch_legacy_nip15_catalog(limit_per_kind: usize) -> Result<Nip15Le
             KIND_MARKETPLACE => {
                 if let Ok(m) = parse_marketplace(&ev) {
                     markets_map
-                        .entry(m.coordinate.clone())
+                        .entry(m.coordinate.to_ascii_lowercase())
                         .and_modify(|prev| {
-                            if m.created_at > prev.created_at {
+                            if super::is_newer_replaceable(
+                                m.created_at,
+                                &m.event_id,
+                                prev.created_at,
+                                &prev.event_id,
+                            ) {
                                 *prev = m.clone();
                             }
                         })
@@ -174,26 +194,57 @@ pub async fn fetch_legacy_stall_bundle(naddr_or_coord: &str) -> Result<Option<Ni
     .map_err(|e| format!("Failed to fetch stall: {e}"))?;
 
     let mut stall: Option<Nip15Stall> = None;
-    let mut products = Vec::new();
-    let mut auctions = Vec::new();
+    let mut products_map: HashMap<String, Nip15Product> = HashMap::new();
+    let mut auctions_map: HashMap<String, Nip15Auction> = HashMap::new();
 
     for ev in events {
         match ev.kind.as_u16() {
             KIND_STALL => {
                 if let Ok(s) = parse_stall(&ev)
-                    && stall.as_ref().is_none_or(|prev| s.created_at > prev.created_at)
+                    && stall.as_ref().is_none_or(|prev| {
+                        super::is_newer_replaceable(
+                            s.created_at,
+                            &s.event_id,
+                            prev.created_at,
+                            &prev.event_id,
+                        )
+                    })
                 {
                     stall = Some(s);
                 }
             }
             KIND_NIP15_PRODUCT => {
                 if let Ok(p) = parse_nip15_product(&ev) {
-                    products.push(p);
+                    products_map
+                        .entry(p.coordinate.to_ascii_lowercase())
+                        .and_modify(|prev| {
+                            if super::is_newer_replaceable(
+                                p.created_at,
+                                &p.event_id,
+                                prev.created_at,
+                                &prev.event_id,
+                            ) {
+                                *prev = p.clone();
+                            }
+                        })
+                        .or_insert(p);
                 }
             }
             KIND_AUCTION => {
                 if let Ok(a) = parse_auction(&ev) {
-                    auctions.push(a);
+                    auctions_map
+                        .entry(a.coordinate.to_ascii_lowercase())
+                        .and_modify(|prev| {
+                            if super::is_newer_replaceable(
+                                a.created_at,
+                                &a.event_id,
+                                prev.created_at,
+                                &prev.event_id,
+                            ) {
+                                *prev = a.clone();
+                            }
+                        })
+                        .or_insert(a);
                 }
             }
             _ => {}
@@ -203,6 +254,8 @@ pub async fn fetch_legacy_stall_bundle(naddr_or_coord: &str) -> Result<Option<Ni
     let Some(stall) = stall else {
         return Ok(None);
     };
+    let mut products: Vec<Nip15Product> = products_map.into_values().collect();
+    let mut auctions: Vec<Nip15Auction> = auctions_map.into_values().collect();
 
     // Keep items belonging to this stall (matching stall.id or stall.d_tag).
     products.retain(|p| p.stall_id == stall.id || p.stall_id == stall.d_tag || p.stall_id.is_empty());

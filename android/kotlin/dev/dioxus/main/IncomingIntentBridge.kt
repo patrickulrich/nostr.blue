@@ -227,10 +227,8 @@ object IncomingIntentBridge {
             return errorFileJson(id, "shared_file_$index", fallbackMime, "Only content:// shared files are supported")
         }
 
-        val authority = uri.authority?.lowercase(Locale.ROOT).orEmpty()
-        val ownLower = ownPackage.lowercase(Locale.ROOT)
-        if (authority.isEmpty() || authority == ownLower || authority.startsWith("$ownLower.")) {
-            Log.w(TAG, "Rejected own-package shared URI authority='$authority'")
+        if (isOwnPackageAuthority(uri, ownPackage)) {
+            Log.w(TAG, "Rejected own-package shared URI authority='${uri.authority}' encoded='${uri.encodedAuthority}' host='${uri.host}'")
             return errorFileJson(id, "shared_file_$index", fallbackMime, "Cannot import internal app file")
         }
 
@@ -297,6 +295,47 @@ object IncomingIntentBridge {
             .put("sizeBytes", written)
             .put("stagedBytes", written)
             .put("error", JSONObject.NULL)
+    }
+
+    /**
+     * Rejects empty authorities and any authority targeting our own package,
+     * including Android multi-user `userId@authority` prefixes (e.g.
+     * `content://0@com.nostr.blue.fileprovider/...`) and percent-encoded variants.
+     */
+    private fun isOwnPackageAuthority(uri: Uri, ownPackage: String): Boolean {
+        val ownLower = ownPackage.trim().lowercase(Locale.ROOT)
+        if (ownLower.isEmpty()) return true
+
+        val rawAuthority = uri.authority?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        if (rawAuthority.isEmpty()) return true
+
+        val candidates = mutableListOf<String>()
+        candidates.add(rawAuthority)
+        candidates.add(rawAuthority.substringAfterLast('@'))
+
+        uri.encodedAuthority?.trim()?.lowercase(Locale.ROOT)?.let { enc ->
+            if (enc.isNotEmpty()) {
+                candidates.add(enc)
+                candidates.add(enc.substringAfterLast('@'))
+                val decoded = Uri.decode(enc).trim().lowercase(Locale.ROOT)
+                candidates.add(decoded)
+                candidates.add(decoded.substringAfterLast('@'))
+            }
+        }
+
+        uri.host?.trim()?.lowercase(Locale.ROOT)?.let { host ->
+            if (host.isNotEmpty()) {
+                candidates.add(host)
+                candidates.add(host.substringAfterLast('@'))
+            }
+        }
+
+        return candidates.any { candidate ->
+            val normalized = candidate.substringBefore(':').trimEnd('.')
+            normalized.isEmpty() ||
+                normalized == ownLower ||
+                normalized.startsWith("$ownLower.")
+        }
     }
 
     private fun errorFileJson(id: String, name: String, mimeType: String, error: String): JSONObject =

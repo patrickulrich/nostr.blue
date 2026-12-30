@@ -355,11 +355,20 @@ pub struct LightningDetails {
     pub memo: String,
 }
 
+fn strip_optional_header_quotes(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        trimmed[1..trimmed.len() - 1].trim()
+    } else {
+        trimmed
+    }
+}
+
 /// Parse an `X-Lightning` BOLT11 request, re-deriving the amount from the
 /// invoice (never trust a displayed amount — the invoice is what gets paid).
 /// Refuses amountless invoices and amounts above [`MAX_PAYMENT_SATS`].
 pub fn parse_lightning_request(request: &str) -> Result<LightningDetails, String> {
-    let invoice = request.trim().trim_matches('"');
+    let invoice = strip_optional_header_quotes(request);
     // Validate signature, Bitcoin mainnet currency, and WASM-safe expiry
     // (with 60s safety margin) via the shared BOLT11 validator.
     let inv = crate::utils::bolt11::validate_invoice(
@@ -385,7 +394,7 @@ pub fn parse_lightning_request(request: &str) -> Result<LightningDetails, String
     })
 }
 
-/// Decoded NUT-24 `creqA` cashu payment request.
+/// Decoded NUT-24 `creqA` / NUT-26 `creqb1` cashu payment request.
 /// (Outside the `cashu` feature there is no payer, so this is decode-only.)
 #[cfg_attr(not(feature = "cashu"), allow(dead_code))]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -396,6 +405,99 @@ pub struct CashuDetails {
     /// Mints the server accepts tokens from.
     pub mints: Vec<String>,
     pub description: Option<String>,
+    /// Validated NUT-10 locking condition (e.g. P2PK), preserved so the payer
+    /// never silently sends unlocked bearer ecash when a lock was requested.
+    pub nut10: Option<nostrblue_protocol::nips::cashu_req::CashuNut10SecretRequest>,
+}
+
+#[cfg(feature = "cashu")]
+fn is_valid_nut10_p2pk_pubkey(hex_str: &str) -> bool {
+    use std::str::FromStr;
+
+    match hex_str.len() {
+        64 => {
+            hex_str.bytes().all(|b| b.is_ascii_hexdigit())
+                && bitcoin::secp256k1::XOnlyPublicKey::from_str(hex_str).is_ok()
+        }
+        66 => {
+            (hex_str.starts_with("02") || hex_str.starts_with("03"))
+                && hex_str.bytes().all(|b| b.is_ascii_hexdigit())
+                && bitcoin::secp256k1::PublicKey::from_str(hex_str).is_ok()
+        }
+        _ => false,
+    }
+}
+
+#[cfg(feature = "cashu")]
+fn validate_nut10_condition(
+    cond: &nostrblue_protocol::nips::cashu_req::CashuNut10SecretRequest,
+) -> Result<(), String> {
+    if !cond.kind.eq_ignore_ascii_case("P2PK") {
+        return Err(format!(
+            "Unsupported NUT-10 locking condition '{}' in Cashu payment request",
+            cond.kind
+        ));
+    }
+    if !is_valid_nut10_p2pk_pubkey(&cond.data) {
+        return Err(
+            "Invalid NUT-10 P2PK public key in Cashu payment request".to_string(),
+        );
+    }
+    if let Some(ref tags) = cond.tags {
+        for tag in tags {
+            let Some(key) = tag.first().map(String::as_str) else {
+                return Err(
+                    "Malformed empty tag in NUT-10 P2PK locking condition".to_string(),
+                );
+            };
+            match key {
+                "pubkeys" | "refund" => {
+                    if tag.len() < 2
+                        || !tag[1..].iter().all(|pk| is_valid_nut10_p2pk_pubkey(pk))
+                    {
+                        return Err(format!(
+                            "Invalid NUT-10 P2PK '{key}' tag in Cashu payment request"
+                        ));
+                    }
+                }
+                "locktime" => {
+                    if tag.len() != 2
+                        || tag[1].parse::<u64>().ok().is_none_or(|ts| ts == 0)
+                    {
+                        return Err(
+                            "Invalid NUT-10 P2PK 'locktime' tag in Cashu payment request"
+                                .to_string(),
+                        );
+                    }
+                }
+                "n_sigs" | "n_sigs_refund" => {
+                    if tag.len() != 2
+                        || tag[1].parse::<u64>().ok().is_none_or(|n| n == 0)
+                    {
+                        return Err(format!(
+                            "Invalid NUT-10 P2PK '{key}' tag in Cashu payment request"
+                        ));
+                    }
+                }
+                "sigflag" => {
+                    if tag.len() != 2
+                        || !matches!(tag[1].as_str(), "SIG_INPUTS" | "SIG_ALL")
+                    {
+                        return Err(
+                            "Invalid NUT-10 P2PK 'sigflag' tag in Cashu payment request"
+                                .to_string(),
+                        );
+                    }
+                }
+                other => {
+                    return Err(format!(
+                        "Unsupported NUT-10 P2PK tag '{other}' in Cashu payment request"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Decode a NUT-24 cashu payment request (`creqA…` CBOR+base64 or NUT-26
@@ -408,7 +510,8 @@ pub fn decode_cashu_request(request: &str) -> Result<CashuDetails, String> {
     use nostrblue_protocol::nips::cashu_req::CashuPaymentRequest;
     use std::str::FromStr;
 
-    let parsed = CashuPaymentRequest::from_str(request.trim())
+    let normalized = strip_optional_header_quotes(request);
+    let parsed = CashuPaymentRequest::from_str(normalized)
         .map_err(|e| format!("Invalid cashu payment request: {e}"))?;
     let unit = parsed
         .unit
@@ -431,11 +534,15 @@ pub fn decode_cashu_request(request: &str) -> Result<CashuDetails, String> {
     if parsed.mints.is_empty() {
         return Err("Cashu request lists no mints".to_string());
     }
+    if let Some(ref cond) = parsed.nut10 {
+        validate_nut10_condition(cond)?;
+    }
     Ok(CashuDetails {
         amount,
         unit,
         mints: parsed.mints,
         description: parsed.description.as_deref().map(sanitize_server_text),
+        nut10: parsed.nut10,
     })
 }
 
@@ -451,7 +558,12 @@ pub async fn pay_with_cashu(details: &CashuDetails) -> Result<BlossomPaymentProo
             details.amount
         ));
     }
-    crate::lifecycle::pay_blossom_cashu(details.mints.clone(), details.amount).await
+    crate::lifecycle::pay_blossom_cashu(
+        details.mints.clone(),
+        details.amount,
+        details.nut10.clone(),
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -514,6 +626,108 @@ mod tests {
             )
         };
         assert!(decode_cashu_request(&wrong_unit).is_err());
+    }
+
+    #[cfg(feature = "cashu")]
+    #[test]
+    fn decodes_quoted_cashu_request_and_preserves_validated_p2pk_nut10() {
+        use nostrblue_protocol::nips::cashu_req::{CashuNut10SecretRequest, CashuPaymentRequest};
+
+        let secp = bitcoin::secp256k1::Secp256k1::new();
+        let sk1 = bitcoin::secp256k1::SecretKey::from_slice(&[0x11; 32]).unwrap();
+        let pk1_compressed = bitcoin::secp256k1::PublicKey::from_secret_key(&secp, &sk1).to_string();
+        let sk2 = bitcoin::secp256k1::SecretKey::from_slice(&[0x22; 32]).unwrap();
+        let (pk2_xonly, _) = bitcoin::secp256k1::PublicKey::from_secret_key(&secp, &sk2).x_only_public_key();
+        let pk2_hex = pk2_xonly.to_string();
+
+        let req = CashuPaymentRequest {
+            amount: Some(42),
+            unit: Some("sat".to_string()),
+            mints: vec!["https://mint.example".to_string()],
+            nut10: Some(CashuNut10SecretRequest {
+                kind: "P2PK".to_string(),
+                data: pk1_compressed.clone(),
+                tags: Some(vec![
+                    vec!["pubkeys".to_string(), pk2_hex.clone()],
+                    vec!["locktime".to_string(), "1800000000".to_string()],
+                    vec!["refund".to_string(), pk2_hex],
+                    vec!["n_sigs".to_string(), "1".to_string()],
+                    vec!["sigflag".to_string(), "SIG_INPUTS".to_string()],
+                ]),
+            }),
+            ..Default::default()
+        };
+        let quoted = format!("\"{}\"", req.to_creqa_string());
+        let details = decode_cashu_request(&quoted).expect("valid P2PK request should decode");
+        assert_eq!(details.amount, 42);
+        let nut10 = details.nut10.expect("nut10 locking condition must be preserved");
+        assert_eq!(nut10.kind, "P2PK");
+        assert_eq!(nut10.data, pk1_compressed);
+    }
+
+    #[cfg(feature = "cashu")]
+    #[test]
+    fn rejects_unsupported_or_malformed_nut10_conditions() {
+        use nostrblue_protocol::nips::cashu_req::{CashuNut10SecretRequest, CashuPaymentRequest};
+
+        let secp = bitcoin::secp256k1::Secp256k1::new();
+        let sk = bitcoin::secp256k1::SecretKey::from_slice(&[0x44; 32]).unwrap();
+        let pk = bitcoin::secp256k1::PublicKey::from_secret_key(&secp, &sk).to_string();
+
+        let make_req = |nut10: CashuNut10SecretRequest| {
+            CashuPaymentRequest {
+                amount: Some(15),
+                unit: Some("sat".to_string()),
+                mints: vec!["https://mint.example".to_string()],
+                nut10: Some(nut10),
+                ..Default::default()
+            }
+            .to_creqa_string()
+        };
+
+        // Non-P2PK (e.g. HTLC) must be rejected, never silently dropped.
+        let htlc = make_req(CashuNut10SecretRequest {
+            kind: "HTLC".to_string(),
+            data: "aa".repeat(32),
+            tags: None,
+        });
+        assert!(
+            decode_cashu_request(&htlc)
+                .unwrap_err()
+                .contains("Unsupported NUT-10")
+        );
+
+        // Invalid P2PK pubkey data.
+        let bad_pk = make_req(CashuNut10SecretRequest {
+            kind: "P2PK".to_string(),
+            data: "not-a-pubkey".to_string(),
+            tags: None,
+        });
+        assert!(decode_cashu_request(&bad_pk).is_err());
+
+        // Unknown tag must be rejected so no locking condition is silently dropped.
+        let unknown_tag = make_req(CashuNut10SecretRequest {
+            kind: "P2PK".to_string(),
+            data: pk.clone(),
+            tags: Some(vec![vec!["custom_lock".to_string(), "1".to_string()]]),
+        });
+        assert!(decode_cashu_request(&unknown_tag).is_err());
+
+        // Invalid sigflag value.
+        let bad_sigflag = make_req(CashuNut10SecretRequest {
+            kind: "P2PK".to_string(),
+            data: pk.clone(),
+            tags: Some(vec![vec!["sigflag".to_string(), "SIG_UNKNOWN".to_string()]]),
+        });
+        assert!(decode_cashu_request(&bad_sigflag).is_err());
+
+        // Zero locktime.
+        let zero_locktime = make_req(CashuNut10SecretRequest {
+            kind: "P2PK".to_string(),
+            data: pk,
+            tags: Some(vec![vec!["locktime".to_string(), "0".to_string()]]),
+        });
+        assert!(decode_cashu_request(&zero_locktime).is_err());
     }
 
     #[test]

@@ -47,16 +47,47 @@ fn now_secs() -> u64 {
     (js_sys::Date::now() / 1000.0) as u64
 }
 
+struct TimeoutDropGuard {
+    timer_id: Option<JsValue>,
+}
+
+impl TimeoutDropGuard {
+    fn disarm(&mut self) {
+        self.timer_id = None;
+    }
+}
+
+impl Drop for TimeoutDropGuard {
+    fn drop(&mut self) {
+        if let Some(id) = self.timer_id.take() {
+            let global = js_sys::global();
+            if let Ok(clear_timeout) = Reflect::get(&global, &JsValue::from_str("clearTimeout"))
+                && let Some(func) = clear_timeout.dyn_ref::<Function>()
+            {
+                let _ = func.call1(&global, &id);
+            }
+        }
+    }
+}
+
 async fn sleep_ms(ms: u32) {
+    let mut timer_id: Option<JsValue> = None;
     let promise = Promise::new(&mut |resolve, _reject| {
         let global = js_sys::global();
         if let Ok(set_timeout) = Reflect::get(&global, &JsValue::from_str("setTimeout"))
             && let Some(func) = set_timeout.dyn_ref::<Function>()
+            && let Ok(id) = func.call2(&global, &resolve, &JsValue::from_f64(f64::from(ms)))
+            && !id.is_null()
+            && !id.is_undefined()
         {
-            let _ = func.call2(&global, &resolve, &JsValue::from_f64(f64::from(ms)));
+            timer_id = Some(id);
+        } else {
+            let _ = resolve.call0(&JsValue::NULL);
         }
     });
+    let mut guard = TimeoutDropGuard { timer_id };
     let _ = JsFuture::from(promise).await;
+    guard.disarm();
 }
 
 async fn with_timeout_ms<F, T>(fut: F, ms: u32) -> Result<T, ()>

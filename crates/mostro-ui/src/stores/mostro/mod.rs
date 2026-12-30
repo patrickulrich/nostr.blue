@@ -132,9 +132,10 @@ pub use discovery::{
 #[allow(unused_imports)]
 pub use client::{
     active_trade_filter, backfill_active_trades,
-    ensure_node_relays_connected, fetch_and_apply_daemon_info, resolve_effective_pow,
-    resolve_effective_pow_for_action, send_mostro_message, start_background_trade_monitor,
-    unwrap_mostro_response, validate_pow_ceiling,
+    ensure_node_relays_connected, fetch_and_apply_daemon_info, is_creation_or_take_reject_reason,
+    resolve_effective_pow, resolve_effective_pow_for_action,
+    resolve_effective_pow_for_action_from_sender, send_mostro_message,
+    start_background_trade_monitor, unwrap_mostro_response, validate_pow_ceiling,
 };
 #[allow(unused_imports)]
 pub use flow::{

@@ -692,6 +692,9 @@ pub async fn import_standalone_mnemonic(words: &str) -> Result<(), String> {
         }
     }
     onboarding::store_standalone_spark_mnemonic(&valid)?;
+    crate::platform::secure_storage::flush_web_vault()
+        .await
+        .map_err(|e| format!("Failed to flush imported Spark recovery phrase to secure vault: {e}"))?;
     disconnect_wallet().await;
     if dioxus::core::Runtime::try_current().is_some() {
         let store = SPARK_WALLET.resolve();
@@ -711,6 +714,9 @@ pub async fn import_standalone_mnemonic(words: &str) -> Result<(), String> {
 pub async fn clear_standalone_mnemonic() -> Result<(), String> {
     disconnect_wallet().await;
     onboarding::delete_standalone_spark_mnemonic()?;
+    crate::platform::secure_storage::flush_web_vault()
+        .await
+        .map_err(|e| format!("Failed to flush Spark recovery phrase removal to secure vault: {e}"))?;
     if dioxus::core::Runtime::try_current().is_some() {
         SPARK_WALLET.resolve().has_standalone_key().set(false);
     }

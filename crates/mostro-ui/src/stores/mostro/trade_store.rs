@@ -1547,6 +1547,9 @@ pub fn insert_range_child_placeholder(
     next_trade_pubkey: String,
     next_trade_index: u32,
 ) -> String {
+    // P2-44: range-child `NextTrade` pubkeys are not immediately added to the
+    // daemon's `SpamGate::known` cache until the next periodic DB refresh (~60s).
+    super::node_config::mark_trade_pubkey_needs_first_contact_pow(&next_trade_pubkey);
     if dioxus::core::Runtime::try_current().is_some()
         && let Some(existing) = TRADES.peek().iter().find(|t| {
             t.order_id.starts_with("range-child-pending-")

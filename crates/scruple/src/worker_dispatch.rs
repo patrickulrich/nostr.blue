@@ -15,11 +15,11 @@ use crate::ecash::attest::{
     verify_and_extract_subtree_path, verify_federation_info, verify_merkle_root_response,
 };
 use crate::ecash::{
-    decode_token_offline, validate_untrusted_gateway_url, DecodedLock, EcashNote, EcashTxKind,
-    EcashTxRecord, FederationBalance, GatewayUrlPolicy, MaxAmountQuote, OutgoingTokenStatus,
-    ReceiveOutcome, RecoveryOptions, RecoverySummary, RestoreSummary, ScrupleEcashEngine,
-    ScruplePayMerchantConnectorRecord, SendResult, StoredUnsentTipRecord, TipActivityContext,
-    DEFAULT_RESTORE_GAP_LIMIT,
+    decode_sip0003_sub_seed_token, decode_token_offline, validate_untrusted_gateway_url,
+    DecodedLock, EcashNote, EcashTxKind, EcashTxRecord, FederationBalance, GatewayUrlPolicy,
+    MaxAmountQuote, OutgoingTokenStatus, ReceiveOutcome, RecoveryOptions, RecoverySummary,
+    RestoreSummary, ScrupleEcashEngine, ScruplePayMerchantConnectorRecord, SendResult,
+    StoredUnsentTipRecord, TipActivityContext, DEFAULT_RESTORE_GAP_LIMIT,
 };
 use crate::error::ScrupleError;
 use crate::onchain::{
@@ -805,24 +805,61 @@ where
                 l1_next_change_hwm,
                 legacy_unsent_tips,
                 skip_mint_quote_ids,
+                subseed_index,
+                subseed_token,
             } => {
                 let owner_pubkey = owner_pubkey.trim().to_ascii_lowercase();
                 self.storage.reconcile_orphaned_restore_staging(&owner_pubkey).await;
 
-                let ecash_key = format!("scruple_ecash_{owner_pubkey}");
                 let onchain_key = format!("scruple_onchain_{owner_pubkey}");
+                let trimmed_subseed_token = subseed_token
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
 
-                let mut ecash = ScrupleEcashEngine::open_from_mnemonic(
-                    &mnemonic,
-                    Network::Mainnet,
-                    ecash_key,
-                    Arc::clone(&self.transport),
-                    Arc::clone(&self.storage),
-                    Arc::clone(&self.prover),
-                    Arc::clone(&self.clock),
-                )
-                .await
-                .map_err(|e| (to_proto_error(e), false))?;
+                let mut ecash = if let Some(tok) = trimmed_subseed_token {
+                    let (idx, _) = decode_sip0003_sub_seed_token(tok)
+                        .map_err(|e| (to_proto_error(e), false))?;
+                    let ecash_key = format!("scruple_ecash_{owner_pubkey}_sub{idx}");
+                    ScrupleEcashEngine::open_from_sub_seed_token(
+                        tok,
+                        Network::Mainnet,
+                        ecash_key,
+                        Arc::clone(&self.transport),
+                        Arc::clone(&self.storage),
+                        Arc::clone(&self.prover),
+                        Arc::clone(&self.clock),
+                    )
+                    .await
+                    .map_err(|e| (to_proto_error(e), false))?
+                } else if let Some(idx) = subseed_index {
+                    let ecash_key = format!("scruple_ecash_{owner_pubkey}_sub{idx}");
+                    ScrupleEcashEngine::open_from_mnemonic_with_subseed(
+                        &mnemonic,
+                        Some(idx),
+                        Network::Mainnet,
+                        ecash_key,
+                        Arc::clone(&self.transport),
+                        Arc::clone(&self.storage),
+                        Arc::clone(&self.prover),
+                        Arc::clone(&self.clock),
+                    )
+                    .await
+                    .map_err(|e| (to_proto_error(e), false))?
+                } else {
+                    let ecash_key = format!("scruple_ecash_{owner_pubkey}");
+                    ScrupleEcashEngine::open_from_mnemonic(
+                        &mnemonic,
+                        Network::Mainnet,
+                        ecash_key,
+                        Arc::clone(&self.transport),
+                        Arc::clone(&self.storage),
+                        Arc::clone(&self.prover),
+                        Arc::clone(&self.clock),
+                    )
+                    .await
+                    .map_err(|e| (to_proto_error(e), false))?
+                };
 
                 let mut onchain = ScrupleOnChainEngine::open_from_mnemonic(
                     &mnemonic,
@@ -848,9 +885,13 @@ where
                     }
                 }
 
-                let _ = ecash
-                    .apply_counter_hwms(&ecash_counter_hwm, &mint_claim_counter_hwm)
-                    .await;
+                // Only apply shared NIP-78 root-seed eCash counter HWMs on primary root-seed
+                // vaults; isolated SIP-0003 sub-seed wallets own an independent counter space.
+                if !ecash.is_sub_seed() {
+                    let _ = ecash
+                        .apply_counter_hwms(&ecash_counter_hwm, &mint_claim_counter_hwm)
+                        .await;
+                }
                 let _ = onchain
                     .apply_index_hwms(l1_next_receive_hwm, l1_next_change_hwm)
                     .await;
@@ -901,14 +942,24 @@ where
                         .values()
                         .map(|f| f.info.federation_id)
                         .collect();
+                    let mut restored_any = false;
                     for fid in fids {
-                        let _ = ecash
+                        if let Ok(summary) = ecash
                             .restore_federation(&fid, DEFAULT_RESTORE_GAP_LIMIT)
-                            .await;
+                            .await
+                            && summary.total_hints_found > 0
+                        {
+                            restored_any = true;
+                        }
                     }
-                    let _ = ecash
-                        .apply_counter_hwms(&ecash_counter_hwm, &mint_claim_counter_hwm)
-                        .await;
+                    if !ecash.is_sub_seed() {
+                        let _ = ecash
+                            .apply_counter_hwms(&ecash_counter_hwm, &mint_claim_counter_hwm)
+                            .await;
+                        if restored_any {
+                            let _ = ecash.mark_subseed_index_needs_confirmation().await;
+                        }
+                    }
                 }
 
                 if let Err(e) = onchain.sync().await {
@@ -955,10 +1006,12 @@ where
                 if let Some(ref mut pair) = self.active {
                     pair.ecash.set_allow_onion_http(allow_onion_http);
                     let _ = pair.ecash.set_default_cors_proxy(default_cors_proxy_url);
-                    let _ = pair
-                        .ecash
-                        .apply_counter_hwms(&ecash_counter_hwm, &mint_claim_counter_hwm)
-                        .await;
+                    if !pair.ecash.is_sub_seed() {
+                        let _ = pair
+                            .ecash
+                            .apply_counter_hwms(&ecash_counter_hwm, &mint_claim_counter_hwm)
+                            .await;
+                    }
                     let _ = pair
                         .onchain
                         .apply_index_hwms(l1_next_receive_hwm, l1_next_change_hwm)
@@ -1086,13 +1139,35 @@ where
             }
             Req::JoinFederation {
                 canonical_url,
+                additional_urls,
                 effective_cors_proxy,
+                expected_fed_id_hex,
             } => {
                 self.ensure_fresh().await.map_err(|e| (e, false))?;
+                let expected_fed_id = match expected_fed_id_hex
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(hex_str) => Some(
+                        parse_hash32_hex(hex_str, "expected federation ID")
+                            .map_err(|e| (e, false))?,
+                    ),
+                    None => None,
+                };
+                let mut bootstrap_urls = Vec::with_capacity(1 + additional_urls.len());
+                if !canonical_url.trim().is_empty() {
+                    bootstrap_urls.push(canonical_url);
+                }
+                bootstrap_urls.extend(additional_urls);
                 let pair = self.require_active_mut().map_err(|e| (e, false))?;
                 let rec = pair
                     .ecash
-                    .join_federation(&[canonical_url], effective_cors_proxy)
+                    .join_federation_pinned(
+                        &bootstrap_urls,
+                        effective_cors_proxy,
+                        expected_fed_id.as_ref(),
+                    )
                     .await
                     .map_err(|e| (to_proto_error(e), false))?;
                 let fed_hex = hex::encode(rec.federation_id);
@@ -1862,6 +1937,7 @@ where
                 mint_claim_counter_hwm,
                 l1_next_receive_hwm,
                 l1_next_change_hwm,
+                subseed_index,
             } => {
                 let owner_pk = owner_pubkey.trim().to_ascii_lowercase();
                 let (existing_urls, existing_unsent_tips, existing_cors_proxies, existing_connector) =
@@ -1904,7 +1980,10 @@ where
                     }
                 }
 
-                let ecash_live_key = format!("scruple_ecash_{owner_pk}");
+                let ecash_live_key = match subseed_index {
+                    Some(idx) => format!("scruple_ecash_{owner_pk}_sub{idx}"),
+                    None => format!("scruple_ecash_{owner_pk}"),
+                };
                 let onchain_live_key = format!("scruple_onchain_{owner_pk}");
                 let ecash_stage_key = format!("scruple_ecash_restore_stage_{owner_pk}");
                 let onchain_stage_key = format!("scruple_onchain_restore_stage_{owner_pk}");
@@ -1919,8 +1998,9 @@ where
                 let mut ecash_grains_restored = 0u64;
                 let mut warnings: Vec<String> = Vec::new();
 
-                let mut staged_ecash = ScrupleEcashEngine::open_from_mnemonic(
+                let mut staged_ecash = ScrupleEcashEngine::open_from_mnemonic_with_subseed(
                     &mnemonic,
+                    subseed_index,
                     Network::Mainnet,
                     ecash_stage_key.clone(),
                     Arc::clone(&self.transport),
@@ -2017,9 +2097,12 @@ where
                             }
                         }
                     }
-                    let _ = staged_ecash
-                        .apply_counter_hwms(&ecash_counter_hwm, &mint_claim_counter_hwm)
-                        .await;
+                    if !staged_ecash.is_sub_seed() {
+                        let _ = staged_ecash
+                            .apply_counter_hwms(&ecash_counter_hwm, &mint_claim_counter_hwm)
+                            .await;
+                        let _ = staged_ecash.mark_subseed_index_needs_confirmation().await;
+                    }
 
                     on_label("Syncing Scruple L1 coins…");
                     if let Err(e) = staged_onchain.sync().await {
@@ -2032,8 +2115,9 @@ where
                     let _ = staged_ecash.save().await;
                     let _ = staged_onchain.save().await;
 
-                    let verify_ecash = ScrupleEcashEngine::open_from_mnemonic(
+                    let verify_ecash = ScrupleEcashEngine::open_from_mnemonic_with_subseed(
                         &mnemonic,
+                        subseed_index,
                         Network::Mainnet,
                         ecash_stage_key.clone(),
                         Arc::clone(&self.transport),
@@ -2683,10 +2767,14 @@ async fn verify_l1_stateless<T: ScrupleTransport>(
         .get_chain_info()
         .await
         .map_err(to_proto_error)?;
-    let (expected_ver, expected_hash) =
+    let (expected_hrp, expected_ver, expected_hash) =
         nostrblue_protocol::scruple_tips::parse_scruple_l1_address(expected_address)
-            .map(|(_, v, h)| (v, h))
             .map_err(proto::ScrupleError::InvalidArgument)?;
+    if expected_hrp != "xsl" {
+        return Err(proto::ScrupleError::InvalidArgument(format!(
+            "Unsupported Scruple network address '{expected_hrp}' (mainnet xsl1... required)"
+        )));
+    }
     let expected_hash_hex = hex::encode(expected_hash);
 
     let verbose_opt = client
@@ -2766,7 +2854,8 @@ async fn verify_l1_stateless<T: ScrupleTransport>(
             .iter()
             .filter(|o| o.addr_version == expected_ver && o.addr_hash == expected_hash)
             .map(|o| o.amount)
-            .sum();
+            .try_fold(0u64, u64::checked_add)
+            .ok_or_else(|| proto::ScrupleError::InvalidResponse("output amount overflow".into()))?;
         let hist = client
             .get_address_history(&[expected_hash_hex], 50, 0)
             .await
@@ -2780,6 +2869,12 @@ async fn verify_l1_stateless<T: ScrupleTransport>(
             .and_then(|h| h.timestamp)
             .and_then(|t| i64::try_from(t).ok());
         let confirmations = if let Some(bh) = block_height {
+            if tip.height < bh {
+                return Err(proto::ScrupleError::Transport(format!(
+                    "Electrum tip height ({}) is behind confirmed transaction block height ({bh})",
+                    tip.height
+                )));
+            }
             tip.height
                 .saturating_sub(bh)
                 .saturating_add(1)
@@ -3079,6 +3174,7 @@ where
         mint_claim_counter_hwm: ecash.mint_claim_counter_hwms(),
         l1_next_receive_hwm,
         l1_next_change_hwm,
+        subseed_index: ecash.subseed_index(),
     }
 }
 

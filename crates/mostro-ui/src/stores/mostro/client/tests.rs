@@ -238,14 +238,14 @@ fn test_post_retry_add_invoice_recovers_from_settled_or_success_and_pay_bond_mig
     assert_eq!(placeholder.d_tag, real_uuid.to_string());
 }
 
-/// `AddInvoice` (server-push) should transition to `WaitingBuyerInvoice`
-/// without clobbering `pending_hold_invoice` (which is reserved for seller
-/// hold/bond invoices).
+/// `AddInvoice` (server-push carrying `Payload::Order`) should transition to
+/// `WaitingBuyerInvoice` without clobbering `pending_hold_invoice` (which is
+/// reserved for seller hold/bond invoices).
 #[test]
 fn test_add_invoice_still_transitions() {
     let mut trade = default_test_trade(TradeStatus::Pending);
     let my_pk = "deadbeef".to_string();
-    let payload = Some(P::PaymentRequest(None, "lnbc1stub".to_string(), None));
+    let payload = Some(P::Order(mostro_core::order::SmallOrder::default()));
 
     let (status, _) =
         apply_mostro_action_from(
@@ -549,27 +549,60 @@ fn rejected_addinvoice_on_terminal_restores_pending_hold_invoice() {
     );
 }
 
-/// Regression (`H2`): even an accepted `AddInvoice(PaymentRequest)` must NEVER
-/// clobber `pending_hold_invoice` (which holds the seller's hold invoice).
+/// Regression (`H2` + `P2-28`): valid `AddInvoice(Order)` must NEVER clobber
+/// `pending_hold_invoice`, and hostile/forked daemon `AddInvoice(PaymentRequest)`
+/// must fail closed without mutating `buyer_net_sats`, `status`, or `pending_hold_invoice`.
 #[test]
-fn accepted_addinvoice_payment_request_does_not_overwrite_pending_hold_invoice() {
+fn accepted_addinvoice_order_preserves_hold_invoice_and_payment_request_is_rejected() {
     let mut trade = default_test_trade(TradeStatus::Pending);
     trade.pending_hold_invoice = Some("lnbc1existing_hold".to_string());
+    trade.fixed_price_sats = Some(100_000);
+    trade.sats_amount = Some(100_000);
+    trade.daemon_fee_rate = Some(0.006);
 
-    let mut order = mostro_core::order::SmallOrder::default();
-    order.amount = 49_700;
-    let payload = Some(P::PaymentRequest(Some(order), "lnbc1buyer_req".to_string(), None));
-    let (status, _) = apply_mostro_action_from(
+    // Hostile/forked daemon smuggling a lowball quote inside `Payload::PaymentRequest`
+    // MUST fail closed and leave trade state completely untouched (`P2-28`).
+    let forged_order = mostro_core::order::SmallOrder {
+        id: uuid::Uuid::parse_str(&trade.order_id).ok(),
+        amount: 10_000,
+        ..Default::default()
+    };
+    let smuggled = Some(P::PaymentRequest(
+        Some(forged_order),
+        "lnbc1buyer_req".to_string(),
+        None,
+    ));
+    let (rejected_status, rejected_toasts) = apply_mostro_action_from(
         &mut trade,
         A::AddInvoice,
-        &payload,
+        &smuggled,
         test_sender(),
         &test_sender(),
         "deadbeef",
     );
+    assert_eq!(rejected_status, None, "AddInvoice(PaymentRequest) must be rejected");
+    assert_eq!(trade.status, TradeStatus::Pending);
+    assert_eq!(trade.buyer_net_sats, None, "smuggled quote must not set buyer_net_sats");
+    assert_eq!(trade.pending_hold_invoice.as_deref(), Some("lnbc1existing_hold"));
+    assert!(!rejected_toasts.is_empty());
 
+    // Legitimate daemon `AddInvoice(Payload::Order)` with valid net sats transitions
+    // cleanly without touching `pending_hold_invoice`.
+    let valid_order = mostro_core::order::SmallOrder {
+        id: uuid::Uuid::parse_str(&trade.order_id).ok(),
+        amount: 99_700,
+        ..Default::default()
+    };
+    let (status, _) = apply_mostro_action_from(
+        &mut trade,
+        A::AddInvoice,
+        &Some(P::Order(valid_order)),
+        test_sender(),
+        &test_sender(),
+        "deadbeef",
+    );
     assert_eq!(status, Some(TradeStatus::WaitingBuyerInvoice));
-    assert_eq!(trade.buyer_net_sats, Some(49_700));
+    assert_eq!(trade.buyer_net_sats, Some(99_700));
     assert_eq!(
         trade.pending_hold_invoice.as_deref(),
         Some("lnbc1existing_hold"),
@@ -803,7 +836,7 @@ fn test_conformance_every_action_status_matches_golden_table() {
         (A::TradePubkey, None, None),
         // Actions that DO transition from Pending.
         (A::PayInvoice, Some(P::PaymentRequest(None, "lnbc1x".into(), None)), Some(TradeStatus::WaitingSellerToPay)),
-        (A::AddInvoice, Some(P::PaymentRequest(None, "lnbc1x".into(), None)), Some(TradeStatus::WaitingBuyerInvoice)),
+        (A::AddInvoice, Some(P::Order(mostro_core::order::SmallOrder::default())), Some(TradeStatus::WaitingBuyerInvoice)),
         (A::WaitingSellerToPay, None, Some(TradeStatus::WaitingSellerToPay)),
         (A::WaitingBuyerInvoice, None, Some(TradeStatus::WaitingBuyerInvoice)),
     ];
@@ -1614,4 +1647,63 @@ fn test_dispute_blocks_stale_fiat_sent_and_empty_kind_allows_waiting_progression
         false,
         false,
     ));
+}
+
+#[test]
+fn test_p2_45_creation_or_take_reject_reasons_cover_v0_20_5_variants() {
+    for reason in [
+        CantDoReason::PendingOrderExists,
+        CantDoReason::NotFound,
+        CantDoReason::InvalidAmount,
+        CantDoReason::OutOfRangeSatsAmount,
+        CantDoReason::OutOfRangeFiatAmount,
+        CantDoReason::InvalidFiatCurrency,
+        CantDoReason::InvalidInvoice,
+        CantDoReason::InvalidPaymentRequest,
+        CantDoReason::InvalidTradeIndex,
+        CantDoReason::InvalidOrderKind,
+        CantDoReason::InvalidOrderStatus,
+        CantDoReason::InvalidPubkey,
+        CantDoReason::InvalidSignature,
+        CantDoReason::InvalidParameters,
+        CantDoReason::InvalidPayload,
+        CantDoReason::InvalidAction,
+        CantDoReason::OrderAlreadyCanceled,
+        CantDoReason::CantCreateUser,
+        CantDoReason::NotAllowedByStatus,
+        CantDoReason::NotAuthorized,
+        CantDoReason::PriceTooStale,
+        CantDoReason::MaintenanceMode,
+        CantDoReason::TooManyRequests,
+        CantDoReason::InvalidMintUrl,
+        CantDoReason::CashuMintUnavailable,
+        CantDoReason::Unknown,
+    ] {
+        assert!(
+            is_creation_or_take_reject_reason(&reason),
+            "expected {reason:?} to trigger unconfirmed placeholder cleanup"
+        );
+    }
+
+    for non_create_reason in [
+        CantDoReason::InvalidPeer,
+        CantDoReason::InvalidRating,
+        CantDoReason::InvalidTextMessage,
+        CantDoReason::IsNotYourOrder,
+        CantDoReason::IsNotYourDispute,
+        CantDoReason::DisputeTakenByAdmin,
+        CantDoReason::DisputeCreationError,
+        CantDoReason::InvalidDisputeStatus,
+        CantDoReason::InvalidCashuToken,
+        CantDoReason::CashuEscrowNotLocked,
+        CantDoReason::CashuSignatureMissing,
+        CantDoReason::InvalidPaymentHash,
+        CantDoReason::PayerNotDeclared,
+        CantDoReason::ReputationIdentityRequired,
+    ] {
+        assert!(
+            !is_creation_or_take_reject_reason(&non_create_reason),
+            "did not expect {non_create_reason:?} to be classified as create/take rejection"
+        );
+    }
 }

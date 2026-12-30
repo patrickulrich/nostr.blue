@@ -199,6 +199,9 @@ pub fn Welcome() -> Element {
         onboarding::generate_funds_mnemonic().unwrap_or_default()
     });
     let mut import_funds_input = use_signal(crate::utils::zeroize_string::ZeroizeString::default);
+    let mut revealed_saved_phrase =
+        use_signal(crate::utils::zeroize_string::ZeroizeString::default);
+    let mut funds_vault_flush_pending = use_signal(|| false);
     let mut funds_backup_checked = use_signal(|| false);
     let mut funds_unverified_override = use_signal(|| false);
     let mut funds_backup_retrying = use_signal(|| false);
@@ -211,12 +214,19 @@ pub fn Welcome() -> Element {
     // Top-level reactive guard watching `FUNDS_KEY_READY` & `USER_PREFS_STATE`:
     // if a returning user's synced Funding Key finishes decrypting while they are
     // on Step 3, zeroize the unused generated phrase and keep the restored key.
+    // On Step 3 revisits where no Funding Key is stored yet, re-hydrate/regenerate
+    // the phrase buffer if it was previously zeroized so the word grid is never empty.
     use_effect(move || {
         let on_funds_step = *step.read() == WelcomeStep::FundsKey;
         let is_signup = *was_new_signup.read();
         let key_ready = *onboarding::FUNDS_KEY_READY.read();
         let prefs_state = crate::stores::user_prefs::USER_PREFS_STATE.read().clone();
         if !on_funds_step {
+            if let Ok(mut rev) = revealed_saved_phrase.try_write()
+                && !rev.is_empty()
+            {
+                *rev = crate::utils::zeroize_string::ZeroizeString::default();
+            }
             return;
         }
         // Hydrate Step 3 from synced returning-user preferences once before manual edits.
@@ -239,17 +249,30 @@ pub fn Welcome() -> Element {
             if let Ok(mut imp) = import_funds_input.try_write() {
                 *imp = crate::utils::zeroize_string::ZeroizeString::default();
             }
-            funds_error.set(None);
-        } else if !is_signup
-            && !matches!(
-                prefs_state,
-                crate::stores::ui::sidebar_store::Nip78LoadState::Loaded
-                    | crate::stores::ui::sidebar_store::Nip78LoadState::LoadedDefaults
-            )
-            && !*funds_unverified_override.peek()
-            && *funds_mode.peek() == "generate"
-        {
-            funds_mode.set("import");
+            if !*funds_vault_flush_pending.peek() {
+                funds_error.set(None);
+            }
+        } else {
+            let phrase_empty = generated_funds_phrase.peek().trim().is_empty();
+            if phrase_empty {
+                if matches!(onboarding::try_load_funds_mnemonic(), Ok(Some(_))) {
+                    onboarding::init_for_active_account();
+                } else if let Ok(fresh) = onboarding::generate_funds_mnemonic() {
+                    generated_funds_phrase.set(fresh);
+                    funds_backup_checked.set(false);
+                }
+            }
+            if !is_signup
+                && !matches!(
+                    prefs_state,
+                    crate::stores::ui::sidebar_store::Nip78LoadState::Loaded
+                        | crate::stores::ui::sidebar_store::Nip78LoadState::LoadedDefaults
+                )
+                && !*funds_unverified_override.peek()
+                && *funds_mode.peek() == "generate"
+            {
+                funds_mode.set("import");
+            }
         }
     });
 
@@ -259,6 +282,9 @@ pub fn Welcome() -> Element {
         }
         if let Ok(mut imp) = import_funds_input.try_write() {
             *imp = crate::utils::zeroize_string::ZeroizeString::default();
+        }
+        if let Ok(mut rev) = revealed_saved_phrase.try_write() {
+            *rev = crate::utils::zeroize_string::ZeroizeString::default();
         }
     });
 
@@ -1358,14 +1384,81 @@ pub fn Welcome() -> Element {
                                             }
                                         }
                                         if funds_key_already_ready {
-                                            div { class: "p-3.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 flex items-start gap-2.5 text-xs text-emerald-700 dark:text-emerald-300",
-                                                CheckCircleIcon { class: "w-4 h-4 shrink-0 mt-0.5".to_string() }
-                                                div { class: "space-y-0.5",
-                                                    p { class: "font-semibold",
-                                                        "Existing {existing_word_count}-word Funding Key synced from your account"
-                                                    }
-                                                    p { class: "text-emerald-700/85 dark:text-emerald-300/85",
-                                                        "Your existing recovery phrase was found and preserved — no new phrase needs to be generated."
+                                            {
+                                                let saved_words: Vec<String> = revealed_saved_phrase
+                                                    .read()
+                                                    .split_whitespace()
+                                                    .map(str::to_string)
+                                                    .collect();
+                                                let is_saved_revealed = !saved_words.is_empty();
+                                                rsx! {
+                                                    div { class: "space-y-3",
+                                                        div { class: "p-3.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 flex items-start justify-between gap-2.5 text-xs text-emerald-700 dark:text-emerald-300",
+                                                            div { class: "flex items-start gap-2.5",
+                                                                CheckCircleIcon { class: "w-4 h-4 shrink-0 mt-0.5".to_string() }
+                                                                div { class: "space-y-0.5",
+                                                                    p { class: "font-semibold",
+                                                                        "Existing {existing_word_count}-word Funding Key saved for your account"
+                                                                    }
+                                                                    p { class: "text-emerald-700/85 dark:text-emerald-300/85",
+                                                                        "Your recovery phrase is safely stored — no new phrase needs to be generated."
+                                                                    }
+                                                                }
+                                                            }
+                                                            button {
+                                                                r#type: "button",
+                                                                class: "shrink-0 px-2.5 py-1 rounded-lg border border-emerald-500/35 bg-background/80 hover:bg-background text-foreground font-medium cursor-pointer",
+                                                                onclick: move |_| {
+                                                                    let has_revealed = !revealed_saved_phrase.peek().is_empty();
+                                                                    if has_revealed {
+                                                                        revealed_saved_phrase.set(
+                                                                            crate::utils::zeroize_string::ZeroizeString::default(),
+                                                                        );
+                                                                    } else if let Some(stored) = onboarding::load_funds_mnemonic() {
+                                                                        revealed_saved_phrase.set(stored);
+                                                                    } else {
+                                                                        funds_error.set(Some(
+                                                                            "Unable to read saved Funding Key from secure storage."
+                                                                                .to_string(),
+                                                                        ));
+                                                                    }
+                                                                },
+                                                                if is_saved_revealed { "Hide Phrase" } else { "Reveal Phrase" }
+                                                            }
+                                                        }
+                                                        if is_saved_revealed {
+                                                            div { class: "space-y-2.5",
+                                                                div { class: "grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2 p-3 rounded-xl bg-accent/35 border border-border font-mono text-xs",
+                                                                    for (idx, word) in saved_words.iter().enumerate() {
+                                                                        div {
+                                                                            key: "saved-{idx}",
+                                                                            class: "flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-background border border-border/60",
+                                                                            span { class: "text-muted-foreground select-none w-5 text-right", "{idx + 1}." }
+                                                                            span { class: "font-semibold", "{word}" }
+                                                                        }
+                                                                    }
+                                                                }
+                                                                div { class: "flex items-center gap-2",
+                                                                    button {
+                                                                        r#type: "button",
+                                                                        class: "px-3 py-1.5 text-xs font-medium rounded-lg border border-border hover:bg-accent cursor-pointer",
+                                                                        onclick: move |_| {
+                                                                            let p = revealed_saved_phrase.peek().clone();
+                                                                            if !p.is_empty() {
+                                                                                spawn(async move {
+                                                                                    if crate::platform::clipboard::copy_to_clipboard(&p).await.is_ok() {
+                                                                                        funds_copied.set(true);
+                                                                                        crate::platform::timer::sleep_ms(2000).await;
+                                                                                        funds_copied.set(false);
+                                                                                    }
+                                                                                });
+                                                                            }
+                                                                        },
+                                                                        if *funds_copied.read() { "Copied!" } else { "Copy {existing_word_count} Words" }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
                                                     }
                                                 }
                                             }
@@ -1407,6 +1500,15 @@ pub fn Welcome() -> Element {
                                                     onclick: move |_| {
                                                         funds_mode.set("generate");
                                                         funds_error.set(None);
+                                                        let phrase_empty =
+                                                            generated_funds_phrase.peek().trim().is_empty();
+                                                        if phrase_empty
+                                                            && !matches!(onboarding::try_load_funds_mnemonic(), Ok(Some(_)))
+                                                            && let Ok(fresh) = onboarding::generate_funds_mnemonic()
+                                                        {
+                                                            generated_funds_phrase.set(fresh);
+                                                            funds_backup_checked.set(false);
+                                                        }
                                                     },
                                                     "Generate New 24 Words"
                                                 }
@@ -1552,6 +1654,7 @@ pub fn Welcome() -> Element {
                                             let rails_to_save = welcome_selected_rails.read().clone();
                                             let pay_on = *welcome_payments_enabled.read();
                                             let already_ready = *onboarding::FUNDS_KEY_READY.peek();
+                                            let flush_pending = *funds_vault_flush_pending.peek();
                                             let must_save_key = needs_funding_key && !already_ready;
                                             let phrase = if must_save_key {
                                                 if *funds_mode.read() == "generate" {
@@ -1562,13 +1665,26 @@ pub fn Welcome() -> Element {
                                                         ));
                                                         return;
                                                     }
-                                                    if !*funds_backup_checked.read() {
+                                                    let phrase_empty =
+                                                        generated_funds_phrase.peek().trim().is_empty();
+                                                    if phrase_empty {
+                                                        if let Ok(fresh) = onboarding::generate_funds_mnemonic() {
+                                                            generated_funds_phrase.set(fresh);
+                                                            funds_backup_checked.set(false);
+                                                        }
+                                                        funds_error.set(Some(
+                                                            "A fresh 24-word phrase was generated — please back it up and confirm before continuing."
+                                                                .to_string(),
+                                                        ));
+                                                        return;
+                                                    }
+                                                    if !*funds_backup_checked.peek() {
                                                         funds_error.set(Some("Please confirm you backed up your 24 words.".to_string()));
                                                         return;
                                                     }
-                                                    Some(generated_funds_phrase.read().clone())
+                                                    Some(generated_funds_phrase.peek().clone())
                                                 } else {
-                                                    Some(import_funds_input.read().clone())
+                                                    Some(import_funds_input.peek().clone())
                                                 }
                                             } else {
                                                 None
@@ -1576,23 +1692,54 @@ pub fn Welcome() -> Element {
                                             funds_busy.set(true);
                                             funds_error.set(None);
                                             spawn(async move {
+                                                let had_phrase = phrase.is_some();
+                                                let mut need_vault_flush = flush_pending;
                                                 if let Some(phrase) = phrase {
                                                     // Guard against a concurrent `UserPrefsBlob` restore landing
-                                                    // in the same tick before overwriting local secure storage.
-                                                    if !matches!(onboarding::try_load_funds_mnemonic(), Ok(Some(_))) {
-                                                        if let Err(e) = onboarding::store_funds_mnemonic(&phrase) {
-                                                            funds_error.set(Some(e));
+                                                    // in the same tick before overwriting local secure storage,
+                                                    // and fail closed on storage read errors.
+                                                    match onboarding::try_load_funds_mnemonic() {
+                                                        Ok(Some(_)) => {
+                                                            onboarding::init_for_active_account();
+                                                        }
+                                                        Ok(None) => {
+                                                            if let Err(e) = onboarding::store_funds_mnemonic(&phrase) {
+                                                                funds_error.set(Some(e));
+                                                                funds_busy.set(false);
+                                                                return;
+                                                            }
+                                                            let target_schema = onboarding::schema_version_for_phrase(&phrase);
+                                                            onboarding::set_funds_schema_version(target_schema);
+                                                            funds_vault_flush_pending.set(true);
+                                                            need_vault_flush = true;
+                                                        }
+                                                        Err(e) => {
+                                                            funds_error.set(Some(format!(
+                                                                "Could not verify Funding Key storage ({e}). Please retry before continuing."
+                                                            )));
                                                             funds_busy.set(false);
                                                             return;
                                                         }
-                                                        let target_schema = onboarding::schema_version_for_phrase(&phrase);
-                                                        onboarding::set_funds_schema_version(target_schema);
-                                                        if let Err(e) = crate::platform::secure_storage::flush_web_vault().await {
-                                                            log::warn!("Welcome Step 3: web vault flush failed: {e}");
-                                                        }
                                                     }
+                                                }
+                                                if need_vault_flush {
+                                                    if let Err(e) = crate::platform::secure_storage::flush_web_vault().await {
+                                                        log::error!("Welcome Step 3: web vault flush failed: {e}");
+                                                        funds_error.set(Some(format!(
+                                                            "Failed to persist your Funding Key to secure vault ({e}). Please retry before continuing."
+                                                        )));
+                                                        funds_busy.set(false);
+                                                        return;
+                                                    }
+                                                    funds_vault_flush_pending.set(false);
+                                                }
+                                                if had_phrase {
                                                     generated_funds_phrase.set(crate::utils::zeroize_string::ZeroizeString::default());
                                                     import_funds_input.set(crate::utils::zeroize_string::ZeroizeString::default());
+                                                }
+                                                let has_revealed = !revealed_saved_phrase.peek().is_empty();
+                                                if has_revealed {
+                                                    revealed_saved_phrase.set(crate::utils::zeroize_string::ZeroizeString::default());
                                                 }
                                                 // Sync Step 5 Feature Hubs to match Step 3 provider selections.
                                                 {

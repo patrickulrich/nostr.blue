@@ -62,7 +62,12 @@ fn mime_for_extension(ext: &str) -> String {
 }
 
 fn file_name(uri: &BlossomUri) -> String {
-    format!("{}.{}", uri.sha256, uri.extension)
+    let ext = if nostr_blossom::bud10::is_valid_extension(&uri.extension) {
+        uri.extension.as_str()
+    } else {
+        "bin"
+    };
+    format!("{}.{}", uri.sha256, ext)
 }
 
 // ---------------------------------------------------------------------------

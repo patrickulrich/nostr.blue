@@ -28,15 +28,17 @@ use crate::components::bch::{BchPrefillAction, BchWalletWorkspace};
 use crate::components::cashu::CashuPrefillAction;
 use crate::components::clink::{AddClinkDebitModal, ClinkOfferPaySheet, ClinkPrefillAction};
 use crate::components::icons::{
-    EyeIcon, EyeOffIcon, PlusIcon, QrCodeIcon, RefreshIcon, SettingsIcon, WalletIcon,
+    AlertTriangleIcon, EyeIcon, EyeOffIcon, PlusIcon, QrCodeIcon, RefreshIcon, SettingsIcon,
+    WalletIcon, XIcon,
 };
+use crate::components::modal::{DialogTitle, ModalSize};
 use crate::components::nwc::NwcPrefillAction;
 #[cfg(feature = "scruple")]
 use crate::components::scruple::{ScruplePrefillAction, ScrupleWalletWorkspace};
 #[cfg(feature = "spark")]
 use crate::components::spark::SparkPrefillAction;
-use crate::components::wallet_shared::is_balance_hidden;
-use crate::components::PublishQueueIndicator;
+use crate::components::wallet_shared::{is_balance_hidden, truncate_middle};
+use crate::components::{Modal, PublishQueueIndicator};
 use crate::routes::sidebar::MobileMenuAvatarTrigger;
 use crate::stores::ui::settings_store::{self, AppSettingsStoreExt, SETTINGS};
 use crate::stores::{auth_store, clink_store, nostr_client, nwc_store, wallet_balance_cache};
@@ -141,6 +143,11 @@ pub fn WalletHub(
     let mut offer_sheet_bech32 = use_signal(String::new);
     let mut add_debit_modal_open = use_signal(|| false);
     let mut add_debit_initial = use_signal(|| Option::<String>::None);
+    let mut scanned_nwc_uri = use_signal(|| Option::<String>::None);
+    let mut nwc_modal_open = use_signal(|| false);
+    let mut nwc_connect_remember = use_signal(|| true);
+    let mut nwc_connecting = use_signal(|| false);
+    let mut nwc_connect_error = use_signal(|| Option::<String>::None);
     let mut last_handled_uri = use_signal(|| Option::<String>::None);
     #[cfg(feature = "scruple")]
     let mut scruple_deep_uri = use_signal(|| Option::<String>::None);
@@ -319,8 +326,11 @@ pub fn WalletHub(
         UniversalWalletInput::Clink(ClinkPointer::Manage(_)) => {
             navigate_hub(WalletAssetTab::Bitcoin, Some(BitcoinSubWallet::Clink));
         }
-        UniversalWalletInput::NwcConnectUri { .. } => {
-            navigate_hub(WalletAssetTab::Bitcoin, Some(BitcoinSubWallet::Nwc));
+        UniversalWalletInput::NwcConnectUri { uri } => {
+            nwc_connect_error.set(None);
+            nwc_connect_remember.set(true);
+            scanned_nwc_uri.set(Some(uri));
+            nwc_modal_open.set(true);
         }
         #[cfg(feature = "cashu")]
         UniversalWalletInput::Cashu(ParsedCashuInput::Token { raw_token: tok }) => {
@@ -362,9 +372,22 @@ pub fn WalletHub(
             clink_prefill.set(Some(ClinkPrefillAction::PayInvoice(inv)));
             navigate_hub(WalletAssetTab::Bitcoin, Some(BitcoinSubWallet::Clink));
         }
+        UniversalWalletInput::Lightning(ParsedLightningInput::Bolt12Offer { offer: val }) => {
+            // Cashu NUT-25 (`CashuSendLightningModal`) natively supports BOLT12
+            // offers (`lno1…`), whereas Spark does not.
+            #[cfg(feature = "cashu")]
+            {
+                cashu_prefill.set(Some(CashuPrefillAction::SendLightning(val)));
+                navigate_hub(WalletAssetTab::Bitcoin, Some(BitcoinSubWallet::Cashu));
+            }
+            #[cfg(not(feature = "cashu"))]
+            {
+                let _ = val;
+                navigate_hub(WalletAssetTab::Bitcoin, Some(BitcoinSubWallet::Overview));
+            }
+        }
         UniversalWalletInput::Lightning(ParsedLightningInput::LightningAddress { address: val })
         | UniversalWalletInput::Lightning(ParsedLightningInput::Lnurl { lnurl: val })
-        | UniversalWalletInput::Lightning(ParsedLightningInput::Bolt12Offer { offer: val })
         | UniversalWalletInput::Spark(ParsedSparkInput::SparkBech32m { raw: val, .. })
         | UniversalWalletInput::Spark(ParsedSparkInput::LightningAddress { address: val })
         | UniversalWalletInput::Spark(ParsedSparkInput::Lnurl { lnurl: val })
@@ -382,7 +405,53 @@ pub fn WalletHub(
             }
         }
         UniversalWalletInput::BitcoinUnified(bip) => {
-            let target = bip.lightning.or(bip.onchain_address).unwrap_or(bip.raw);
+            if let Some(inv) = bip.lightning {
+                #[cfg(feature = "spark")]
+                if crate::stores::spark::is_wallet_ready() {
+                    spark_prefill.set(Some(SparkPrefillAction::SendTo(Some(inv))));
+                    navigate_hub(WalletAssetTab::Bitcoin, Some(BitcoinSubWallet::Spark));
+                    return;
+                }
+                if nwc_store::is_connected() {
+                    nwc_prefill.set(Some(NwcPrefillAction::PayInvoice(inv)));
+                    navigate_hub(WalletAssetTab::Bitcoin, Some(BitcoinSubWallet::Nwc));
+                    return;
+                }
+                #[cfg(feature = "cashu")]
+                if matches!(
+                    *crate::stores::cashu::WALLET_STATUS.peek(),
+                    crate::stores::cashu::WalletStatus::Ready
+                ) {
+                    cashu_prefill.set(Some(CashuPrefillAction::SendLightning(inv)));
+                    navigate_hub(WalletAssetTab::Bitcoin, Some(BitcoinSubWallet::Cashu));
+                    return;
+                }
+                #[cfg(feature = "spark")]
+                {
+                    spark_prefill.set(Some(SparkPrefillAction::SendTo(Some(inv))));
+                    navigate_hub(WalletAssetTab::Bitcoin, Some(BitcoinSubWallet::Spark));
+                    return;
+                }
+                #[cfg(not(feature = "spark"))]
+                {
+                    clink_prefill.set(Some(ClinkPrefillAction::PayInvoice(inv)));
+                    navigate_hub(WalletAssetTab::Bitcoin, Some(BitcoinSubWallet::Clink));
+                    return;
+                }
+            }
+            if let Some(offer) = bip.bolt12_offer {
+                #[cfg(feature = "cashu")]
+                {
+                    cashu_prefill.set(Some(CashuPrefillAction::SendLightning(offer)));
+                    navigate_hub(WalletAssetTab::Bitcoin, Some(BitcoinSubWallet::Cashu));
+                    return;
+                }
+                #[cfg(not(feature = "cashu"))]
+                {
+                    let _ = offer;
+                }
+            }
+            let target = bip.raw;
             #[cfg(feature = "spark")]
             {
                 spark_prefill.set(Some(SparkPrefillAction::SendTo(Some(target))));
@@ -801,6 +870,139 @@ pub fn WalletHub(
                 on_added: move |_| {
                     navigate_hub(WalletAssetTab::Bitcoin, Some(BitcoinSubWallet::Clink));
                 },
+            }
+
+            if let Some(pending_uri) = scanned_nwc_uri.read().clone() {
+                {
+                    use std::str::FromStr;
+                    let parsed_nwc =
+                        nostr::nips::nip47::NostrWalletConnectUri::from_str(pending_uri.trim())
+                            .ok();
+                    let already_connected = nwc_store::is_connected();
+                    let uri_to_connect = pending_uri;
+                    rsx! {
+                        Modal {
+                            open: nwc_modal_open,
+                            size: ModalSize::Md,
+                            on_close: move |_| {
+                                if !*nwc_connecting.peek() {
+                                    nwc_modal_open.set(false);
+                                    scanned_nwc_uri.set(None);
+                                    nwc_connect_error.set(None);
+                                }
+                            },
+                            div { class: "px-5 py-4 border-b border-border flex items-center justify-between",
+                                DialogTitle { class: "text-base font-bold text-foreground",
+                                    "Connect Nostr Wallet Connect (NWC)"
+                                }
+                                button {
+                                    r#type: "button",
+                                    aria_label: "Close NWC connect modal",
+                                    disabled: *nwc_connecting.read(),
+                                    class: "p-1.5 rounded-full text-muted-foreground hover:text-foreground hover:bg-accent cursor-pointer disabled:opacity-50",
+                                    onclick: move |_| {
+                                        nwc_modal_open.set(false);
+                                        scanned_nwc_uri.set(None);
+                                        nwc_connect_error.set(None);
+                                    },
+                                    XIcon { class: "w-4 h-4".to_string() }
+                                }
+                            }
+                            div { class: "p-5 space-y-4 text-xs",
+                                if already_connected {
+                                    div { class: "rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 flex items-start gap-2 text-amber-800 dark:text-amber-200",
+                                        AlertTriangleIcon { class: "w-4 h-4 shrink-0 mt-0.5".to_string() }
+                                        span {
+                                            "Connecting this NWC URI will replace your currently connected NWC wallet."
+                                        }
+                                    }
+                                }
+                                if let Some(ref info) = parsed_nwc {
+                                    div { class: "rounded-xl border border-border bg-card p-3.5 space-y-1.5",
+                                        div { class: "flex items-center justify-between gap-2",
+                                            span { class: "text-muted-foreground", "Wallet Service" }
+                                            span { class: "font-mono text-foreground",
+                                                "{truncate_middle(&info.public_key.to_hex(), 10, 8)}"
+                                            }
+                                        }
+                                        div { class: "flex items-center justify-between gap-2",
+                                            span { class: "text-muted-foreground", "Relays" }
+                                            span { class: "text-foreground", "{info.relays.len()} relay(s)" }
+                                        }
+                                        if let Some(ref lud16) = info.lud16 {
+                                            div { class: "flex items-center justify-between gap-2",
+                                                span { class: "text-muted-foreground", "Lightning Address" }
+                                                span { class: "font-mono text-foreground truncate", "{lud16}" }
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    div { class: "rounded-xl border border-destructive/35 bg-destructive/10 p-3 text-destructive",
+                                        "The scanned NWC URI appears malformed and cannot be parsed."
+                                    }
+                                }
+
+                                label { class: "flex items-center gap-2 text-foreground cursor-pointer select-none",
+                                    input {
+                                        r#type: "checkbox",
+                                        checked: *nwc_connect_remember.read(),
+                                        disabled: *nwc_connecting.read(),
+                                        onchange: move |evt| nwc_connect_remember.set(evt.checked()),
+                                    }
+                                    span { "Remember wallet connection securely on this device" }
+                                }
+
+                                if let Some(ref err) = *nwc_connect_error.read() {
+                                    div { class: "rounded-xl border border-destructive/35 bg-destructive/10 p-3 text-destructive",
+                                        "{err}"
+                                    }
+                                }
+
+                                div { class: "flex items-center justify-end gap-2 pt-1",
+                                    button {
+                                        r#type: "button",
+                                        disabled: *nwc_connecting.read(),
+                                        class: "px-4 py-2 rounded-xl border border-border bg-background hover:bg-accent text-xs font-medium text-foreground cursor-pointer disabled:opacity-50",
+                                        onclick: move |_| {
+                                            nwc_modal_open.set(false);
+                                            scanned_nwc_uri.set(None);
+                                            nwc_connect_error.set(None);
+                                        },
+                                        "Cancel"
+                                    }
+                                    button {
+                                        r#type: "button",
+                                        disabled: *nwc_connecting.read() || parsed_nwc.is_none(),
+                                        class: "px-4 py-2 rounded-xl bg-primary text-primary-foreground text-xs font-semibold hover:bg-primary/90 cursor-pointer disabled:opacity-50",
+                                        onclick: move |_| {
+                                            let uri = uri_to_connect.clone();
+                                            let remember = *nwc_connect_remember.peek();
+                                            nwc_connecting.set(true);
+                                            nwc_connect_error.set(None);
+                                            spawn(async move {
+                                                match nwc_store::connect_nwc(&uri, remember).await {
+                                                    Ok(()) => {
+                                                        nwc_modal_open.set(false);
+                                                        scanned_nwc_uri.set(None);
+                                                        navigate_hub(
+                                                            WalletAssetTab::Bitcoin,
+                                                            Some(BitcoinSubWallet::Nwc),
+                                                        );
+                                                    }
+                                                    Err(e) => {
+                                                        nwc_connect_error.set(Some(e));
+                                                    }
+                                                }
+                                                nwc_connecting.set(false);
+                                            });
+                                        },
+                                        if *nwc_connecting.read() { "Connecting…" } else { "Connect Wallet" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }

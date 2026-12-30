@@ -1,6 +1,8 @@
 //! SIP-0002 L1 -> eCash mint quotes, quorum verification, SQIsign claim auth, and top-up discovery (`P3-2`).
 
 
+use std::collections::BTreeSet;
+
 use scruple_cash_core::{
     compute_mint_claim_digest, derive_mint_claim_keypair, parse_bech32m_for_network, sign_message, CustodyMode, Hash32, MintOutputSpec, MintQuote,
     MintQuoteRequest, MintQuoteState, MintRequest, MintResponse, ADDR_VERSION_MULTISIG_SQISIGN_L1, BEARER_LOCK_HASH,
@@ -60,6 +62,9 @@ where
                 .ok_or_else(|| ScrupleError::InvalidArgument("mint claim counter overflow".into()))?;
             idx
         };
+        // Persist allocated mint claim counter BEFORE issuing the network request so a crash
+        // mid-flight can never reuse the same SQIsign claim key on retry (`SCR-07`).
+        self.save().await?;
         let (claim_pubkey, _sk) = derive_mint_claim_keypair(&self.master_seed, fed_id, claim_key_index);
 
         let quote: MintQuote = self
@@ -91,12 +96,19 @@ where
         verify_mint_quote_sigs(&rec.info, &quote)?;
 
         // In federated mode (N > 1), cross-check the freshly created quote across guardians
-        // requiring `>= M` distinct guardians agreeing on `(quote_id, address, amount, claim_pubkey)` (`P1-1`).
+        // with bounded BFT gossip propagation backoff requiring `>= M` distinct guardians
+        // agreeing on `(quote_id, address, amount, expiry_unix, claim_pubkey)` (`P1-1`, `SCR-07`).
         if rec.info.custody.guardians_total > 1 && rec.guardian_urls.len() > 1 {
+            const MINT_CROSS_CHECK_BACKOFFS_MS: &[u64] = &[100, 250, 500];
             let threshold = usize::from(rec.info.custody.threshold).max(1);
             let check_path = format!("/v1/mint/quote/xsl/{}", quote.quote_id);
             let mut agreed = 0usize;
-            for _attempt in 0..3 {
+            for attempt in 0..=MINT_CROSS_CHECK_BACKOFFS_MS.len() {
+                if attempt > 0 {
+                    self.transport
+                        .sleep_ms(MINT_CROSS_CHECK_BACKOFFS_MS[attempt - 1])
+                        .await;
+                }
                 let fanout = self
                     .get_json_fanout::<MintQuote>(
                         &rec.guardian_urls,
@@ -112,8 +124,10 @@ where
                         q.quote_id == quote.quote_id
                             && q.address.eq_ignore_ascii_case(&quote.address)
                             && q.amount_grains == amount_grains
+                            && q.expiry_unix == quote.expiry_unix
                             && q.claim_pubkey == Some(claim_pubkey)
-                            && verify_mint_quote_sigs(&rec.info, q).is_ok()
+                            && (q.guardian_sigs == quote.guardian_sigs
+                                || verify_mint_quote_sigs(&rec.info, q).is_ok())
                     })
                     .count();
                 if agreed >= threshold {
@@ -315,12 +329,21 @@ where
         let expected_claim_pk = quote.claim_pubkey.ok_or_else(|| {
             ScrupleError::LegacyUnboundQuote(format!("quote {quote_id} has no bound claim_pubkey"))
         })?;
-        let claim_sk = self.resolve_mint_claim_secret(
+        let (resolved_claim_idx, claim_sk) = self.resolve_mint_claim_secret(
             fed_id,
             quote_id,
             &expected_claim_pk,
             explicit_claim_key_index,
         )?;
+        let fed_key_for_counter = hex::encode(fed_id);
+        let entry = self
+            .state
+            .mint_claim_counters
+            .entry(fed_key_for_counter)
+            .or_insert(0);
+        if *entry <= resolved_claim_idx {
+            *entry = resolved_claim_idx.saturating_add(1);
+        }
 
         // Never block claiming an already-confirmed Paid (or Issued-retry) L1 deposit with
         // the pocket-change soft cap; funds must land safely in the user's HD wallet first.
@@ -422,7 +445,9 @@ where
                 quote_id: quote_id.to_string(),
                 fed_id: *fed_id,
                 monitor_until_unix: quote.monitor_until_unix,
-                claim_key_index: explicit_claim_key_index.or(saved_claim_idx),
+                claim_key_index: explicit_claim_key_index
+                    .or(saved_claim_idx)
+                    .or(Some(resolved_claim_idx)),
                 issued_at: now_secs,
             },
         );
@@ -448,47 +473,114 @@ where
         quote_id: &str,
         expected_pk: &[u8; PK_LEN],
         explicit_index: Option<u32>,
-    ) -> ScrupleResult<Zeroizing<Vec<u8>>> {
+    ) -> ScrupleResult<(u32, Zeroizing<Vec<u8>>)> {
+        const DEFAULT_MINT_CLAIM_SCAN_RADIUS: u32 = 64;
+        const MAX_MINT_CLAIM_SCAN_BUDGET: u32 = 256;
+
         if let Some(idx) = explicit_index {
             let (pk, sk) = derive_mint_claim_keypair(&self.master_seed, fed_id, idx);
             if pk == *expected_pk {
-                return Ok(sk);
+                return Ok((idx, sk));
             }
             return Err(ScrupleError::MintAuthFailed(format!(
                 "explicit claim key index {idx} does not match quote {quote_id} claim_pubkey"
             )));
         }
+
+        let mut candidates = Vec::with_capacity(4);
+        let mut push_candidate = |idx: u32| {
+            if !candidates.contains(&idx) {
+                candidates.push(idx);
+            }
+        };
         if let Some(idx) = self
             .state
             .pending_mint_quotes
             .get(quote_id)
             .and_then(|r| r.claim_key_index)
-            .or_else(|| {
-                self.state
-                    .recent_issued_mint_quotes
-                    .get(quote_id)
-                    .and_then(|r| r.claim_key_index)
-            })
         {
-            let (pk, sk) = derive_mint_claim_keypair(&self.master_seed, fed_id, idx);
-            if pk == *expected_pk {
-                return Ok(sk);
+            push_candidate(idx);
+        }
+        if let Some(parent_id) = quote_id.split("_ext_").next()
+            && parent_id != quote_id
+        {
+            if let Some(idx) = self
+                .state
+                .pending_mint_quotes
+                .get(parent_id)
+                .and_then(|r| r.claim_key_index)
+            {
+                push_candidate(idx);
+            }
+            if let Some(idx) = self
+                .state
+                .recent_issued_mint_quotes
+                .get(parent_id)
+                .and_then(|r| r.claim_key_index)
+            {
+                push_candidate(idx);
             }
         }
-        // Unbounded sliding window around current counter (`current.saturating_sub(64)..=current.saturating_add(64)`
-        // capped at 256 total derivations) so wallets with >256 mint quotes still recover cleanly (`P1-1`).
+        if let Some(idx) = self
+            .state
+            .recent_issued_mint_quotes
+            .get(quote_id)
+            .and_then(|r| r.claim_key_index)
+        {
+            push_candidate(idx);
+        }
+        for &idx in &candidates {
+            let (pk, sk) = derive_mint_claim_keypair(&self.master_seed, fed_id, idx);
+            if pk == *expected_pk {
+                return Ok((idx, sk));
+            }
+        }
+
+        // Scan outward around `current` (`current`, then `current ± 1..=64`), then continue
+        // downward across older persisted history (`(0..current - 64).rev()`), bounded by
+        // `MAX_MINT_CLAIM_SCAN_BUDGET` derivations so older / `_ext_` quotes beyond
+        // `current - 64` still resolve cleanly (`SCR-07`).
         let current = self
             .state
             .mint_claim_counters
             .get(&hex::encode(fed_id))
             .copied()
             .unwrap_or(0);
-        let start = current.saturating_sub(64);
-        let end = current.saturating_add(64).min(start.saturating_add(255));
-        for idx in start..=end {
+        let mut scan_order: Vec<u32> = Vec::with_capacity(MAX_MINT_CLAIM_SCAN_BUDGET as usize);
+        let mut seen: BTreeSet<u32> = candidates.into_iter().collect();
+        let mut push_scan = |idx: u32| -> bool {
+            if (scan_order.len() as u32) >= MAX_MINT_CLAIM_SCAN_BUDGET {
+                return false;
+            }
+            if seen.insert(idx) {
+                scan_order.push(idx);
+            }
+            (scan_order.len() as u32) < MAX_MINT_CLAIM_SCAN_BUDGET
+        };
+        let _ = push_scan(current);
+        for offset in 1..=DEFAULT_MINT_CLAIM_SCAN_RADIUS {
+            if let Some(below) = current.checked_sub(offset)
+                && !push_scan(below)
+            {
+                break;
+            }
+            if let Some(above) = current.checked_add(offset)
+                && !push_scan(above)
+            {
+                break;
+            }
+        }
+        if current > DEFAULT_MINT_CLAIM_SCAN_RADIUS {
+            for below in (0..current - DEFAULT_MINT_CLAIM_SCAN_RADIUS).rev() {
+                if !push_scan(below) {
+                    break;
+                }
+            }
+        }
+        for idx in scan_order {
             let (pk, sk) = derive_mint_claim_keypair(&self.master_seed, fed_id, idx);
             if pk == *expected_pk {
-                return Ok(sk);
+                return Ok((idx, sk));
             }
         }
         Err(ScrupleError::MintAuthFailed(format!(

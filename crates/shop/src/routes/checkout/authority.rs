@@ -22,14 +22,14 @@ fn coords_match(a: &str, b: &str) -> bool {
 }
 
 fn remove_cart_item_by_coord(coord: &str) {
-    let naddrs: Vec<String> = shop_store::CART_ITEMS
+    let targets: Vec<(String, Option<String>)> = shop_store::CART_ITEMS
         .peek()
         .iter()
         .filter(|i| coords_match(&i.product.coordinate, coord))
-        .map(|i| i.product.naddr.clone())
+        .map(|i| (i.product.naddr.clone(), i.event_occurrence_coord.clone()))
         .collect();
-    for na in naddrs {
-        shop_store::remove_from_cart(&na);
+    for (na, occ) in targets {
+        shop_store::remove_from_cart(&na, occ.as_deref());
     }
 }
 

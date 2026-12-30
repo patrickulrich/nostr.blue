@@ -15,6 +15,8 @@
 //! Strictly gated to FOSS builds (`cashu | scruple | bch | spark`) — compiled
 //! out completely on `playstore`.
 
+use std::collections::HashSet;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use dioxus::prelude::*;
@@ -30,6 +32,7 @@ use nostrblue_protocol::clink::{
     CLINK_KIND_OFFER, CLINK_VERSION_CURRENT, CLINK_VERSION_TAG,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::stores::entity_store::{EntityMap, EntityStoreExt, GlobalEntityStore};
 use crate::stores::nostr_client::ephemeral::{ephemeral_request_response, EphemeralRpcError};
@@ -44,6 +47,66 @@ const MAX_NIP05_RESPONSE_BYTES: usize = 256 * 1024;
 const OFFER_RPC_TIMEOUT: Duration = Duration::from_secs(20);
 const DEBIT_PAY_RPC_TIMEOUT: Duration = Duration::from_secs(60);
 const DEBIT_BUDGET_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+/// Maximum automatic `code: 3` redirect hops allowed per CLINK Offer request.
+pub const MAX_OFFER_REDIRECT_HOPS: u8 = 1;
+
+static IN_FLIGHT_K1S: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+struct InFlightK1Guard {
+    k1: String,
+}
+
+impl InFlightK1Guard {
+    fn try_acquire(k1: &str) -> Option<Self> {
+        let trimmed = k1.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let set = IN_FLIGHT_K1S.get_or_init(|| Mutex::new(HashSet::new()));
+        let mut guard = set.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.insert(trimmed.to_string()) {
+            Some(Self {
+                k1: trimmed.to_string(),
+            })
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for InFlightK1Guard {
+    fn drop(&mut self) {
+        if let Some(set) = IN_FLIGHT_K1S.get() {
+            let mut guard = set.lock().unwrap_or_else(|e| e.into_inner());
+            guard.remove(&self.k1);
+        }
+    }
+}
+
+/// Build a collision-free CLINK Debit connection ID from the service pubkey and
+/// canonical `ndebit1…` pointer (avoids collisions when distinct pointers share
+/// an 8-character prefix).
+fn build_debit_connection_id(
+    service_pubkey: &str,
+    canonical_bech32: &str,
+    existing_ids: &[&str],
+) -> String {
+    let short_pk = service_pubkey.get(..8).unwrap_or(service_pubkey);
+    let digest = Sha256::digest(canonical_bech32.as_bytes());
+    let hash_hex = hex::encode(&digest[..16]);
+    let base = format!("clink_{short_pk}_{hash_hex}");
+    if !existing_ids.contains(&base.as_str()) {
+        return base;
+    }
+    let mut suffix = 2u32;
+    loop {
+        let candidate = format!("{base}_{suffix}");
+        if !existing_ids.contains(&candidate.as_str()) {
+            return candidate;
+        }
+        suffix = suffix.saturating_add(1);
+    }
+}
 
 /// One saved CLINK Debit (`ndebit1…`) connection for the active account.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -229,15 +292,8 @@ pub fn add_debit_connection(
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| format!("CLINK Debit ({short_pk}…)"));
-    let id = format!(
-        "clink_{}_{}",
-        short_pk,
-        parsed
-            .pointer
-            .as_deref()
-            .map(|p| p.chars().take(8).collect::<String>())
-            .unwrap_or_else(|| now.to_string())
-    );
+    let existing_ids: Vec<&str> = state.entries.iter().map(|e| e.id.as_str()).collect();
+    let id = build_debit_connection_id(&parsed.pubkey, &canonical_bech32, &existing_ids);
     let entry = ClinkDebitEntry {
         id: id.clone(),
         alias: clean_alias,
@@ -452,6 +508,59 @@ pub fn validate_offer_invoice(
 // CLINK Offer RPC (`kind:21001`)
 // ---------------------------------------------------------------------------
 
+/// Material differences between an original CLINK Offer (`noffer1…`) and a
+/// `code: 3` (`EXPIRED_OR_MOVED`) redirect target.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OfferRedirectChanges {
+    pub pubkey_changed: bool,
+    pub price_type_changed: bool,
+    pub price_sats_changed: bool,
+    pub currency_changed: bool,
+    pub pointer_changed: bool,
+    pub relays_changed: bool,
+}
+
+impl OfferRedirectChanges {
+    /// Returns `true` whenever the redirect modifies payee identity, pricing
+    /// model, fixed price, or display currency — requiring explicit user
+    /// re-confirmation before following.
+    pub fn requires_user_confirmation(&self) -> bool {
+        self.pubkey_changed
+            || self.price_type_changed
+            || self.price_sats_changed
+            || self.currency_changed
+    }
+}
+
+fn normalized_currency(currency: Option<&str>) -> Option<String> {
+    currency
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_uppercase)
+}
+
+/// Compare an original CLINK Offer against a redirected `code: 3` offer.
+pub fn compare_redirected_offer(original: &NOffer, redirected: &NOffer) -> OfferRedirectChanges {
+    OfferRedirectChanges {
+        pubkey_changed: !original.pubkey.eq_ignore_ascii_case(&redirected.pubkey),
+        price_type_changed: original.price_type != redirected.price_type,
+        price_sats_changed: original.price_sats != redirected.price_sats,
+        currency_changed: normalized_currency(original.currency.as_deref())
+            != normalized_currency(redirected.currency.as_deref()),
+        pointer_changed: original.pointer != redirected.pointer,
+        relays_changed: original.relays != redirected.relays,
+    }
+}
+
+fn is_same_offer_target(a: &NOffer, b: &NOffer) -> bool {
+    a.pubkey.eq_ignore_ascii_case(&b.pubkey)
+        && a.pointer == b.pointer
+        && a.relays == b.relays
+        && a.price_type == b.price_type
+        && a.price_sats == b.price_sats
+        && normalized_currency(a.currency.as_deref()) == normalized_currency(b.currency.as_deref())
+}
+
 /// Outcome of requesting a Lightning invoice from a CLINK Offer (`noffer1…`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OfferRequestOutcome {
@@ -459,6 +568,17 @@ pub enum OfferRequestOutcome {
         bolt11: String,
         active_offer: NOffer,
         amount_check: OfferInvoiceCheck,
+    },
+    /// Service responded `code: 3` (`EXPIRED_OR_MOVED`) pointing to an offer
+    /// with a changed payee pubkey, price, price type, or currency. Never
+    /// followed automatically — UI must display the diff and obtain explicit
+    /// user approval before requesting from `redirected_offer`.
+    RedirectRequiresConfirmation {
+        original_offer: NOffer,
+        redirected_offer: NOffer,
+        redirected_bech32: String,
+        changes: OfferRedirectChanges,
+        message: Option<String>,
     },
     InvalidAmount {
         message: String,
@@ -508,16 +628,35 @@ fn event_matches_reply(
 
 /// Request a BOLT11 Lightning invoice from a CLINK Offer (`noffer1…`).
 ///
-/// Uses a throwaway ephemeral Nostr keypair for privacy (no user signer prompt)
-/// and follows `code: 3` (`EXPIRED_OR_MOVED`) `latest` redirects at most once.
+/// Uses a throwaway ephemeral Nostr keypair for privacy (no user signer prompt).
+/// Benign `code: 3` (`EXPIRED_OR_MOVED`) redirects that preserve payee pubkey,
+/// price type, price amount, and currency are followed at most once; redirects
+/// that change payee or pricing terms stop and return
+/// [`OfferRequestOutcome::RedirectRequiresConfirmation`].
 pub async fn request_offer_invoice(
     offer: &NOffer,
     amount_sats: Option<u64>,
     description: Option<&str>,
 ) -> OfferRequestOutcome {
+    request_offer_invoice_with_max_hops(offer, amount_sats, description, MAX_OFFER_REDIRECT_HOPS)
+        .await
+}
+
+/// Request a BOLT11 Lightning invoice from a CLINK Offer with an explicit
+/// redirect hop limit (clamped to [`MAX_OFFER_REDIRECT_HOPS`]).
+///
+/// Call with `max_redirect_hops = 0` when retrying a user-confirmed redirect so
+/// the total redirect chain remains strictly bounded.
+pub async fn request_offer_invoice_with_max_hops(
+    offer: &NOffer,
+    amount_sats: Option<u64>,
+    description: Option<&str>,
+    max_redirect_hops: u8,
+) -> OfferRequestOutcome {
+    let hop_budget = max_redirect_hops.min(MAX_OFFER_REDIRECT_HOPS);
     let mut current_offer = offer.clone();
 
-    for attempt in 0..2u8 {
+    for hop in 0..=hop_budget {
         let service_pk = match PublicKey::from_hex(&current_offer.pubkey) {
             Ok(pk) => pk,
             Err(e) => {
@@ -616,7 +755,9 @@ pub async fn request_offer_invoice(
         };
 
         if let Some(bolt11) = resp.bolt11.filter(|s| !s.trim().is_empty()) {
-            let amount_check = validate_offer_invoice(&bolt11, &current_offer, amount_sats);
+            // Always validate the invoice against the user's original offer
+            // expectations (never an unconfirmed redirected offer).
+            let amount_check = validate_offer_invoice(&bolt11, offer, amount_sats);
             return OfferRequestOutcome::Invoice {
                 bolt11,
                 active_offer: current_offer,
@@ -625,11 +766,32 @@ pub async fn request_offer_invoice(
         }
 
         if resp.code == Some(offer_error_code::EXPIRED_OR_MOVED)
-            && attempt == 0
-            && let Some(next_bech32) = resp.latest.as_deref()
+            && let Some(next_bech32) = resp.latest.as_deref().map(str::trim).filter(|s| !s.is_empty())
         {
+            if hop >= hop_budget {
+                return OfferRequestOutcome::Error(
+                    "CLINK offer redirect limit exceeded".to_string(),
+                );
+            }
             match ClinkPointerParser::parse_offer(next_bech32) {
                 Some(next_offer) => {
+                    if is_same_offer_target(&current_offer, &next_offer)
+                        || is_same_offer_target(offer, &next_offer)
+                    {
+                        return OfferRequestOutcome::Error(
+                            "CLINK offer redirected back to the same pointer".to_string(),
+                        );
+                    }
+                    let changes = compare_redirected_offer(offer, &next_offer);
+                    if changes.requires_user_confirmation() {
+                        return OfferRequestOutcome::RedirectRequiresConfirmation {
+                            original_offer: offer.clone(),
+                            redirected_offer: next_offer,
+                            redirected_bech32: next_bech32.to_string(),
+                            changes,
+                            message: resp.error,
+                        };
+                    }
                     current_offer = next_offer;
                     continue;
                 }
@@ -752,18 +914,33 @@ async fn execute_debit_rpc(
     .await
 }
 
+fn should_consume_k1_after_rpc(res: &Result<DebitResponse, EphemeralRpcError>) -> bool {
+    match res {
+        Ok(_) => true,
+        Err(EphemeralRpcError::TimedOut | EphemeralRpcError::StreamClosed) => true,
+        Err(
+            EphemeralRpcError::NoRelays
+            | EphemeralRpcError::Connect(_)
+            | EphemeralRpcError::Subscribe(_)
+            | EphemeralRpcError::PublishFailed(_),
+        ) => false,
+    }
+}
+
 /// Pay a BOLT11 Lightning invoice through a CLINK Debit (`ndebit1…`) connection.
 ///
-/// Enforces single-use `k1` pointer replay protection (marking `k1` consumed
-/// before broadcast) and maps post-publish timeouts strictly to
-/// [`ClinkDebitPayOutcome::Ambiguous`] so callers never double-pay.
+/// Enforces single-use `k1` pointer replay protection: blocks concurrent
+/// in-flight reuse and marks `k1` consumed only after the Nostr request event
+/// is actually accepted by relays (leaving `k1` retryable if signing, relay
+/// connection, or publish fails before broadcast). Maps post-publish timeouts
+/// strictly to [`ClinkDebitPayOutcome::Ambiguous`] so callers never double-pay.
 pub async fn pay_invoice_via_clink_debit(
     debit: &NDebit,
     bolt11: &str,
     amount_sats: Option<u64>,
     description: Option<String>,
 ) -> ClinkDebitPayOutcome {
-    if let Some(ref k1) = debit.k1 {
+    let _k1_guard = if let Some(ref k1) = debit.k1 {
         if is_k1_consumed(k1) {
             return ClinkDebitPayOutcome::Failed {
                 before_publish: true,
@@ -771,12 +948,32 @@ pub async fn pay_invoice_via_clink_debit(
                     .to_string(),
             };
         }
-        mark_k1_consumed(k1);
-    }
+        match InFlightK1Guard::try_acquire(k1) {
+            Some(guard) => Some(guard),
+            None => {
+                return ClinkDebitPayOutcome::Failed {
+                    before_publish: true,
+                    reason: "A payment with this single-use CLINK debit pointer (k1) is already in progress."
+                        .to_string(),
+                };
+            }
+        }
+    } else {
+        None
+    };
 
     let request = DebitRequest::pay_invoice(debit, bolt11.to_string(), amount_sats, description);
 
-    match execute_debit_rpc(debit, &request, DEBIT_PAY_RPC_TIMEOUT, "clink_debit_pay").await {
+    let rpc_res =
+        execute_debit_rpc(debit, &request, DEBIT_PAY_RPC_TIMEOUT, "clink_debit_pay").await;
+
+    if should_consume_k1_after_rpc(&rpc_res)
+        && let Some(ref k1) = debit.k1
+    {
+        mark_k1_consumed(k1);
+    }
+
+    match rpc_res {
         Ok(resp) => {
             if resp.is_ok() {
                 ClinkDebitPayOutcome::Paid {
@@ -1042,5 +1239,110 @@ mod tests {
             validate_offer_invoice(&inv, &var, Some(500)),
             OfferInvoiceCheck::Matches { sats: 500 }
         );
+    }
+
+    #[test]
+    fn compare_redirected_offer_flags_material_changes_and_allows_benign_migration() {
+        let orig = sample_offer(OfferPriceType::Fixed, Some(1000));
+
+        // Relay + pointer migration with identical payee & price does not require confirmation.
+        let mut benign = orig.clone();
+        benign.relays = vec!["wss://relay2.example.com".to_string()];
+        benign.pointer = Some("coffee-v2".to_string());
+        let benign_diff = compare_redirected_offer(&orig, &benign);
+        assert!(!benign_diff.requires_user_confirmation());
+        assert!(benign_diff.relays_changed);
+        assert!(benign_diff.pointer_changed);
+        assert!(!is_same_offer_target(&orig, &benign));
+        assert!(is_same_offer_target(&orig, &orig));
+
+        // Swapped payee pubkey MUST require confirmation.
+        let mut swapped_pk = orig.clone();
+        swapped_pk.pubkey = "bb".repeat(32);
+        let pk_diff = compare_redirected_offer(&orig, &swapped_pk);
+        assert!(pk_diff.pubkey_changed);
+        assert!(pk_diff.requires_user_confirmation());
+
+        // Swapped price MUST require confirmation.
+        let mut swapped_price = orig.clone();
+        swapped_price.price_sats = Some(99_000);
+        let price_diff = compare_redirected_offer(&orig, &swapped_price);
+        assert!(price_diff.price_sats_changed);
+        assert!(price_diff.requires_user_confirmation());
+
+        // Swapped price type MUST require confirmation.
+        let mut swapped_type = orig.clone();
+        swapped_type.price_type = OfferPriceType::Variable;
+        let type_diff = compare_redirected_offer(&orig, &swapped_type);
+        assert!(type_diff.price_type_changed);
+        assert!(type_diff.requires_user_confirmation());
+
+        // Swapped currency MUST require confirmation.
+        let mut swapped_currency = orig.clone();
+        swapped_currency.currency = Some("USD".to_string());
+        let curr_diff = compare_redirected_offer(&orig, &swapped_currency);
+        assert!(curr_diff.currency_changed);
+        assert!(curr_diff.requires_user_confirmation());
+    }
+
+    #[test]
+    fn k1_is_not_consumed_on_pre_publish_errors_and_inflight_guard_blocks_races() {
+        assert!(!should_consume_k1_after_rpc(&Err(EphemeralRpcError::NoRelays)));
+        assert!(!should_consume_k1_after_rpc(&Err(
+            EphemeralRpcError::Connect("offline".into())
+        )));
+        assert!(!should_consume_k1_after_rpc(&Err(
+            EphemeralRpcError::Subscribe("sub fail".into())
+        )));
+        assert!(!should_consume_k1_after_rpc(&Err(
+            EphemeralRpcError::PublishFailed("rejected".into())
+        )));
+        assert!(should_consume_k1_after_rpc(&Err(EphemeralRpcError::TimedOut)));
+        assert!(should_consume_k1_after_rpc(&Err(
+            EphemeralRpcError::StreamClosed
+        )));
+        let ok_resp: DebitResponse = serde_json::from_str(r#"{"res":"ok"}"#).unwrap();
+        assert!(should_consume_k1_after_rpc(&Ok(ok_resp)));
+
+        let k1 = "test-k1-race-guard-unique";
+        let g1 = InFlightK1Guard::try_acquire(k1).expect("first acquire succeeds");
+        assert!(
+            InFlightK1Guard::try_acquire(k1).is_none(),
+            "concurrent acquire for same k1 must be blocked"
+        );
+        drop(g1);
+        assert!(
+            InFlightK1Guard::try_acquire(k1).is_some(),
+            "k1 must be re-acquirable after pre-publish drop"
+        );
+    }
+
+    #[test]
+    fn debit_connection_ids_do_not_collide_on_shared_eight_char_prefix() {
+        let pk = "aa".repeat(32);
+        let d1 = NDebit {
+            relays: vec!["wss://relay.example.com".to_string()],
+            pubkey: pk.clone(),
+            pointer: Some("merchant_0001".to_string()),
+            k1: None,
+        };
+        let d2 = NDebit {
+            relays: vec!["wss://relay.example.com".to_string()],
+            pubkey: pk.clone(),
+            pointer: Some("merchant_0002".to_string()),
+            k1: None,
+        };
+        let b1 = d1.encode().unwrap();
+        let b2 = d2.encode().unwrap();
+        let id1 = build_debit_connection_id(&pk, &b1, &[]);
+        let id2 = build_debit_connection_id(&pk, &b2, &[id1.as_str()]);
+        assert_ne!(id1, id2);
+        assert!(id1.starts_with("clink_aaaaaaaa_"));
+        assert!(id2.starts_with("clink_aaaaaaaa_"));
+        // Deterministic for identical canonical pointer when not already present
+        assert_eq!(id1, build_debit_connection_id(&pk, &b1, &[]));
+        // Disambiguates if somehow already present
+        let id1_dup = build_debit_connection_id(&pk, &b1, &[id1.as_str()]);
+        assert_ne!(id1, id1_dup);
     }
 }

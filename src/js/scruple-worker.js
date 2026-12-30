@@ -34,10 +34,24 @@ function openScrupleDb() {
           db.createObjectStore(STORE_NAME);
         }
       };
-      req.onsuccess = () => resolve(req.result);
+      req.onsuccess = () => {
+        const db = req.result;
+        db.onversionchange = () => {
+          try { db.close(); } catch {}
+          dbPromise = null;
+        };
+        db.onclose = () => {
+          dbPromise = null;
+        };
+        resolve(db);
+      };
       req.onerror = () => {
         dbPromise = null;
         reject(req.error || new Error('Failed to open Scruple IndexedDB'));
+      };
+      req.onblocked = () => {
+        dbPromise = null;
+        reject(new Error('Scruple IndexedDB open blocked by another connection'));
       };
     });
   }
@@ -46,22 +60,23 @@ function openScrupleDb() {
 
 function idbGetRaw(db, key) {
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_NAME, 'readonly');
-    const req = tx.objectStore(STORE_NAME).get(key);
-    req.onsuccess = () => resolve(typeof req.result === 'string' ? req.result : null);
-    req.onerror = () => reject(req.error || new Error('Scruple IDB read failed'));
-  });
-}
-
-function idbPutMany(db, entries) {
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_NAME, 'readwrite');
-    const store = tx.objectStore(STORE_NAME);
-    for (const [k, v] of entries) {
-      store.put(v, k);
+    let tx;
+    try {
+      tx = db.transaction(STORE_NAME, 'readonly');
+    } catch (err) {
+      dbPromise = null;
+      reject(err);
+      return;
     }
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error || new Error('Scruple IDB write failed'));
+    const req = tx.objectStore(STORE_NAME).get(key);
+    let result = null;
+    req.onsuccess = () => {
+      result = typeof req.result === 'string' ? req.result : null;
+    };
+    req.onerror = () => reject(req.error || new Error('Scruple IDB read failed'));
+    tx.oncomplete = () => resolve(result);
+    tx.onerror = () => reject(tx.error || new Error('Scruple IDB read failed'));
+    tx.onabort = () => reject(tx.error || new Error('Scruple IDB read aborted'));
   });
 }
 
@@ -79,14 +94,40 @@ function broadcastVaultPing(key, rev) {
 
 async function idbLoad(key) {
   const db = await openScrupleDb();
-  const revStr = await idbGetRaw(db, revKey(key)).catch(() => null);
+  const rk = revKey(key);
+  const { payload, revStr } = await new Promise((resolve, reject) => {
+    let tx;
+    try {
+      tx = db.transaction(STORE_NAME, 'readonly');
+    } catch (err) {
+      dbPromise = null;
+      reject(err);
+      return;
+    }
+    const store = tx.objectStore(STORE_NAME);
+    let payloadVal = null;
+    let revVal = null;
+    const reqPayload = store.get(key);
+    reqPayload.onsuccess = () => {
+      payloadVal = typeof reqPayload.result === 'string' ? reqPayload.result : null;
+    };
+    reqPayload.onerror = () => reject(reqPayload.error || new Error('Scruple IDB load failed'));
+    const reqRev = store.get(rk);
+    reqRev.onsuccess = () => {
+      revVal = typeof reqRev.result === 'string' ? reqRev.result : null;
+    };
+    reqRev.onerror = () => reject(reqRev.error || new Error('Scruple IDB rev read failed'));
+    tx.oncomplete = () => resolve({ payload: payloadVal, revStr: revVal });
+    tx.onerror = () => reject(tx.error || new Error('Scruple IDB load failed'));
+    tx.onabort = () => reject(tx.error || new Error('Scruple IDB load aborted'));
+  });
   if (revStr !== null) {
     const parsed = Number.parseInt(revStr, 10);
     if (Number.isFinite(parsed) && parsed >= 0) {
       tabKnownRevs.set(key, parsed);
     }
   }
-  return idbGetRaw(db, key);
+  return payload;
 }
 
 async function idbLoadBackup(key) {
@@ -98,14 +139,53 @@ async function idbSave(key, b64) {
   const db = await openScrupleDb();
   const bk = bakKey(key);
   const rk = revKey(key);
-  const prevB64 = await idbGetRaw(db, key).catch(() => null);
-  const prevRevStr = await idbGetRaw(db, rk).catch(() => null);
-  const prevRev = prevRevStr ? Number.parseInt(prevRevStr, 10) || 0 : 0;
-  const nextRev = prevRev + 1;
-  const entries = prevB64 !== null
-    ? [[key, b64], [bk, prevB64], [rk, String(nextRev)]]
-    : [[key, b64], [rk, String(nextRev)]];
-  await idbPutMany(db, entries);
+  const nextRev = await new Promise((resolve, reject) => {
+    let tx;
+    try {
+      tx = db.transaction(STORE_NAME, 'readwrite');
+    } catch (err) {
+      dbPromise = null;
+      reject(err);
+      return;
+    }
+    const store = tx.objectStore(STORE_NAME);
+    let prevB64 = null;
+    let prevRevStr = null;
+    let gotPrimary = false;
+    let gotRev = false;
+    let computedRev = 1;
+
+    const maybeWrite = () => {
+      if (!gotPrimary || !gotRev) return;
+      const prevRev = prevRevStr ? Number.parseInt(prevRevStr, 10) || 0 : 0;
+      computedRev = prevRev + 1;
+      if (prevB64 !== null) {
+        store.put(prevB64, bk);
+      }
+      store.put(b64, key);
+      store.put(String(computedRev), rk);
+    };
+
+    const reqPrimary = store.get(key);
+    reqPrimary.onsuccess = () => {
+      prevB64 = typeof reqPrimary.result === 'string' ? reqPrimary.result : null;
+      gotPrimary = true;
+      maybeWrite();
+    };
+    reqPrimary.onerror = () => reject(reqPrimary.error || new Error('Scruple IDB read primary failed'));
+
+    const reqRev = store.get(rk);
+    reqRev.onsuccess = () => {
+      prevRevStr = typeof reqRev.result === 'string' ? reqRev.result : null;
+      gotRev = true;
+      maybeWrite();
+    };
+    reqRev.onerror = () => reject(reqRev.error || new Error('Scruple IDB read rev failed'));
+
+    tx.oncomplete = () => resolve(computedRev);
+    tx.onerror = () => reject(tx.error || new Error('Scruple IDB write failed'));
+    tx.onabort = () => reject(tx.error || new Error('Scruple IDB write aborted'));
+  });
   tabKnownRevs.set(key, nextRev);
   broadcastVaultPing(key, nextRev);
 }
@@ -113,24 +193,159 @@ async function idbSave(key, b64) {
 async function idbRepairPrimary(key, b64) {
   const db = await openScrupleDb();
   const rk = revKey(key);
-  const prevRevStr = await idbGetRaw(db, rk).catch(() => null);
-  const prevRev = prevRevStr ? Number.parseInt(prevRevStr, 10) || 0 : 0;
-  const nextRev = prevRev + 1;
-  await idbPutMany(db, [[key, b64], [rk, String(nextRev)]]);
+  const nextRev = await new Promise((resolve, reject) => {
+    let tx;
+    try {
+      tx = db.transaction(STORE_NAME, 'readwrite');
+    } catch (err) {
+      dbPromise = null;
+      reject(err);
+      return;
+    }
+    const store = tx.objectStore(STORE_NAME);
+    let computedRev = 1;
+    const reqRev = store.get(rk);
+    reqRev.onsuccess = () => {
+      const prevRevStr = typeof reqRev.result === 'string' ? reqRev.result : null;
+      const prevRev = prevRevStr ? Number.parseInt(prevRevStr, 10) || 0 : 0;
+      computedRev = prevRev + 1;
+      store.put(b64, key);
+      store.put(String(computedRev), rk);
+    };
+    reqRev.onerror = () => reject(reqRev.error || new Error('Scruple IDB repair read failed'));
+    tx.oncomplete = () => resolve(computedRev);
+    tx.onerror = () => reject(tx.error || new Error('Scruple IDB repair failed'));
+    tx.onabort = () => reject(tx.error || new Error('Scruple IDB repair aborted'));
+  });
   tabKnownRevs.set(key, nextRev);
+  broadcastVaultPing(key, nextRev);
+}
+
+async function idbPromoteStaged(ecashLiveKey, ecashStageKey, onchainLiveKey, onchainStageKey) {
+  const db = await openScrupleDb();
+  const { nextEcashRev, nextOnchainRev } = await new Promise((resolve, reject) => {
+    let tx;
+    try {
+      tx = db.transaction(STORE_NAME, 'readwrite');
+    } catch (err) {
+      dbPromise = null;
+      reject(err);
+      return;
+    }
+    const store = tx.objectStore(STORE_NAME);
+    const ecashBak = bakKey(ecashLiveKey);
+    const ecashRevK = revKey(ecashLiveKey);
+    const onchainBak = bakKey(onchainLiveKey);
+    const onchainRevK = revKey(onchainLiveKey);
+
+    let ecashStageB64 = null;
+    let onchainStageB64 = null;
+    let prevEcashLive = null;
+    let prevOnchainLive = null;
+    let prevEcashRevStr = null;
+    let prevOnchainRevStr = null;
+    let remaining = 6;
+    let computedEcashRev = 1;
+    let computedOnchainRev = 1;
+    let aborted = false;
+
+    const failTx = (err) => {
+      if (aborted) return;
+      aborted = true;
+      try { tx.abort(); } catch {}
+      reject(err);
+    };
+
+    const onReadDone = () => {
+      remaining -= 1;
+      if (remaining > 0 || aborted) return;
+      if (ecashStageB64 === null) {
+        failTx(new Error('Staged eCash restore blob missing'));
+        return;
+      }
+      if (onchainStageB64 === null) {
+        failTx(new Error('Staged L1 restore blob missing'));
+        return;
+      }
+      const prevEcashRev = prevEcashRevStr ? Number.parseInt(prevEcashRevStr, 10) || 0 : 0;
+      const prevOnchainRev = prevOnchainRevStr ? Number.parseInt(prevOnchainRevStr, 10) || 0 : 0;
+      computedEcashRev = prevEcashRev + 1;
+      computedOnchainRev = prevOnchainRev + 1;
+
+      if (prevEcashLive !== null) {
+        store.put(prevEcashLive, ecashBak);
+      }
+      if (prevOnchainLive !== null) {
+        store.put(prevOnchainLive, onchainBak);
+      }
+      store.put(ecashStageB64, ecashLiveKey);
+      store.put(String(computedEcashRev), ecashRevK);
+      store.put(onchainStageB64, onchainLiveKey);
+      store.put(String(computedOnchainRev), onchainRevK);
+
+      store.delete(ecashStageKey);
+      store.delete(bakKey(ecashStageKey));
+      store.delete(revKey(ecashStageKey));
+      store.delete(onchainStageKey);
+      store.delete(bakKey(onchainStageKey));
+      store.delete(revKey(onchainStageKey));
+    };
+
+    const readOne = (k, assign) => {
+      const r = store.get(k);
+      r.onsuccess = () => {
+        assign(typeof r.result === 'string' ? r.result : null);
+        onReadDone();
+      };
+      r.onerror = () => failTx(r.error || new Error(`Scruple IDB promote read failed (${k})`));
+    };
+
+    readOne(ecashStageKey, (v) => { ecashStageB64 = v; });
+    readOne(onchainStageKey, (v) => { onchainStageB64 = v; });
+    readOne(ecashLiveKey, (v) => { prevEcashLive = v; });
+    readOne(onchainLiveKey, (v) => { prevOnchainLive = v; });
+    readOne(ecashRevK, (v) => { prevEcashRevStr = v; });
+    readOne(onchainRevK, (v) => { prevOnchainRevStr = v; });
+
+    tx.oncomplete = () => resolve({
+      nextEcashRev: computedEcashRev,
+      nextOnchainRev: computedOnchainRev,
+    });
+    tx.onerror = () => {
+      if (!aborted) reject(tx.error || new Error('Scruple IDB atomic promote failed'));
+    };
+    tx.onabort = () => {
+      if (!aborted) reject(tx.error || new Error('Scruple IDB atomic promote aborted'));
+    };
+  });
+
+  tabKnownRevs.delete(ecashStageKey);
+  tabKnownRevs.delete(onchainStageKey);
+  tabKnownRevs.set(ecashLiveKey, nextEcashRev);
+  tabKnownRevs.set(onchainLiveKey, nextOnchainRev);
+  broadcastVaultPing(ecashLiveKey, nextEcashRev);
+  broadcastVaultPing(onchainLiveKey, nextOnchainRev);
 }
 
 async function idbDelete(key) {
   const db = await openScrupleDb();
   tabKnownRevs.delete(key);
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_NAME, 'readwrite');
+    let tx;
+    try {
+      tx = db.transaction(STORE_NAME, 'readwrite');
+    } catch (err) {
+      dbPromise = null;
+      reject(err);
+      return;
+    }
     const store = tx.objectStore(STORE_NAME);
     store.delete(bakKey(key));
     store.delete(revKey(key));
     store.delete(key);
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error || new Error('Scruple IDB delete failed'));
+    tx.onabort = () => reject(tx.error || new Error('Scruple IDB delete aborted'));
   });
 }
 
@@ -266,7 +481,8 @@ async function ensureScrupleWasmLoaded() {
         idbSave,
         idbRepairPrimary,
         idbDelete,
-        idbHasExternalRevBump
+        idbHasExternalRevBump,
+        idbPromoteStaged
       );
       return mod;
     })().catch((err) => {

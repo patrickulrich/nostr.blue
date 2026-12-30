@@ -4,10 +4,33 @@
 
 use crate::stores::nostr_client;
 use crate::stores::subscription_manager::{ReqWatcher, SubTarget};
-use mostro_core::prelude::{Action as MostroAction, Payload as MostroPayload};
+use mostro_core::prelude::{Action as MostroAction, Message, Payload as MostroPayload};
 use nostr::prelude::*;
 use std::time::Duration;
 use uuid::Uuid;
+
+/// Pure reply matcher for `Action::DeclarePayer` ACK (`P2-46`).
+///
+/// Upstream `mostro` echoes the buyer's `request_id` on both `PayerDeclared`
+/// and `CantDo`. Requiring an exact `request_id` match via
+/// `validate_correlated_rpc_reply` (`mostro_core::prelude::validate_response`)
+/// ensures unsolicited `request_id: None` pushes cannot terminate our watcher.
+fn matches_declare_payer_reply(message: &Message, expected_req_id: Option<u64>) -> bool {
+    let inner = message.get_inner_message_kind();
+    matches!(
+        inner.action,
+        MostroAction::PayerDeclared | MostroAction::CantDo
+    ) && super::client::validate_correlated_rpc_reply(message, expected_req_id, true).is_ok()
+}
+
+/// Pure reply matcher for `Action::TradePubkey` rotation confirmation (`P2-46`).
+fn matches_trade_pubkey_reply(message: &Message, expected_req_id: Option<u64>) -> bool {
+    let inner = message.get_inner_message_kind();
+    matches!(
+        inner.action,
+        MostroAction::TradePubkey | MostroAction::CantDo
+    ) && super::client::validate_correlated_rpc_reply(message, expected_req_id, true).is_ok()
+}
 
 /// Submit a buyer's hash-only payer declaration (`Action::DeclarePayer`) for an active
 /// or waiting trade. Automatically applies the privacy contract:
@@ -124,17 +147,7 @@ pub async fn declare_payer_for_trade(order_id: &str, canonical: &str) -> Result<
                     super::client::unwrap_mostro_response_from(&event, &watch_keys, &daemon_pk)
                         .await
                         .ok()??;
-                let inner = unwrapped.message.get_inner_message_kind();
-                if sent_req_id.is_some()
-                    && inner.request_id.is_some()
-                    && inner.request_id != sent_req_id
-                {
-                    return None;
-                }
-                if matches!(
-                    inner.action,
-                    MostroAction::PayerDeclared | MostroAction::CantDo
-                ) {
+                if matches_declare_payer_reply(&unwrapped.message, sent_req_id) {
                     Some((event.id, unwrapped))
                 } else {
                     None
@@ -210,10 +223,12 @@ pub async fn query_payment_history_for_trade(order_id: &str) -> Result<(), Strin
         )
         .await;
     }
-    let pow = super::client::resolve_effective_pow_for_action(
+    let trade_pk_hex = trade_keys.public_key().to_hex();
+    let pow = super::client::resolve_effective_pow_for_action_from_sender(
         &node,
         daemon_pk,
         &MostroAction::PaymentHistory,
+        Some(&trade_pk_hex),
     )
     .await;
     super::client::send_mostro_message(
@@ -357,14 +372,7 @@ pub async fn rotate_maker_trade_pubkey(order_id: &str) -> Result<String, String>
                     super::client::unwrap_mostro_response_from(&event, &watch_keys, &daemon_pk)
                         .await
                         .ok()??;
-                let inner = unwrapped.message.get_inner_message_kind();
-                if sent_req_id.is_some()
-                    && inner.request_id.is_some()
-                    && inner.request_id != sent_req_id
-                {
-                    return None;
-                }
-                if matches!(inner.action, MostroAction::TradePubkey | MostroAction::CantDo) {
+                if matches_trade_pubkey_reply(&unwrapped.message, sent_req_id) {
                     Some((event.id, unwrapped))
                 } else {
                     None
@@ -388,6 +396,11 @@ pub async fn rotate_maker_trade_pubkey(order_id: &str) -> Result<String, String>
     let inner = unwrapped.message.get_inner_message_kind();
     match &inner.action {
         MostroAction::TradePubkey => {
+            // P2-44: upstream `mostro` does not immediately add rotated trade keys
+            // to `SpamGate::known` (`introduces_trade_key` excludes `TradePubkey`).
+            // Mark the new key so follow-up actions within the 60s refresh window
+            // mine `pow_first_contact` and are never silently dropped.
+            super::node_config::mark_trade_pubkey_needs_first_contact_pow(&new_pk_hex);
             if let Some(mut latest) = super::trade_store::find_by_order_id(order_id) {
                 latest.trade_index = Some(new_idx);
                 latest.my_trade_pubkey = Some(new_pk_hex.clone());
@@ -423,5 +436,52 @@ pub async fn rotate_maker_trade_pubkey(order_id: &str) -> Result<String, String>
             Err(reason)
         }
         other => Err(format!("Unexpected daemon response: {other:?}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mostro_core::prelude::CantDoReason;
+
+    #[test]
+    fn declare_payer_and_trade_pubkey_matchers_reject_missing_or_mismatched_request_ids() {
+        let oid = Uuid::new_v4();
+        let req_id = Some(77u64);
+
+        // Exact request_id matches succeed.
+        let ok_payer = Message::new_order(Some(oid), req_id, None, MostroAction::PayerDeclared, None);
+        assert!(matches_declare_payer_reply(&ok_payer, req_id));
+        let ok_rot = Message::new_order(Some(oid), req_id, None, MostroAction::TradePubkey, None);
+        assert!(matches_trade_pubkey_reply(&ok_rot, req_id));
+        let ok_cant_do = Message::cant_do(
+            Some(oid),
+            req_id,
+            Some(MostroPayload::CantDo(Some(CantDoReason::NotAllowedByStatus))),
+        );
+        assert!(matches_declare_payer_reply(&ok_cant_do, req_id));
+        assert!(matches_trade_pubkey_reply(&ok_cant_do, req_id));
+
+        // Missing `request_id: None` (e.g. unsolicited push) MUST be rejected!
+        let no_id_payer =
+            Message::new_order(Some(oid), None, None, MostroAction::PayerDeclared, None);
+        assert!(!matches_declare_payer_reply(&no_id_payer, req_id));
+        let no_id_rot = Message::new_order(Some(oid), None, None, MostroAction::TradePubkey, None);
+        assert!(!matches_trade_pubkey_reply(&no_id_rot, req_id));
+        let no_id_cant_do = Message::cant_do(
+            Some(oid),
+            None,
+            Some(MostroPayload::CantDo(Some(CantDoReason::NotAllowedByStatus))),
+        );
+        assert!(!matches_declare_payer_reply(&no_id_cant_do, req_id));
+        assert!(!matches_trade_pubkey_reply(&no_id_cant_do, req_id));
+
+        // Mismatched `request_id` MUST be rejected.
+        let wrong_payer =
+            Message::new_order(Some(oid), Some(88), None, MostroAction::PayerDeclared, None);
+        assert!(!matches_declare_payer_reply(&wrong_payer, req_id));
+        let wrong_rot =
+            Message::new_order(Some(oid), Some(88), None, MostroAction::TradePubkey, None);
+        assert!(!matches_trade_pubkey_reply(&wrong_rot, req_id));
     }
 }

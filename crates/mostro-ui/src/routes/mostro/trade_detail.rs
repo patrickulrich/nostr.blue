@@ -843,6 +843,7 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
                 // so a send-failure rollback never discards the allocated child key
                 // or causes retries to burn a fresh trade index (`H19`).
                 if let Some((ref next_pk, next_idx)) = next_trade {
+                    mostro::node_config::mark_trade_pubkey_needs_first_contact_pow(next_pk);
                     mostro::upsert_trade(t.clone());
                     let _ = crate::stores::mostro::trade_store::insert_range_child_placeholder(
                         &t,
@@ -993,10 +994,26 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
 
                 // Step 1: Resolve effective PoW BEFORE registering the waiter
                 // timeout so PoW resolution/mining never consumes the 15s reply budget.
+                // P2-44: range-child `NextTrade` orders (even across page reload within the
+                // daemon's 60s `SpamGate` refresh window) and recently rotated `TradePubkey`
+                // identities mine `pow_first_contact` so `SpamGate` never drops follow-ups.
                 let sent_req_id = message.get_inner_message_kind().request_id;
                 let sent_action = message.get_inner_message_kind().action.clone();
-                let pow =
-                    mostro::resolve_effective_pow_for_action(&node, node_pk, &sent_action).await;
+                let trade_pk_hex = trade_keys.public_key().to_hex();
+                if t.parent_order_id.is_some()
+                    && crate::platform::timestamp::now_secs()
+                        .saturating_sub(t.created_at.max(0) as u64)
+                        < mostro::node_config::SPAM_GATE_FIRST_CONTACT_GRACE_SECS
+                {
+                    mostro::node_config::mark_trade_pubkey_needs_first_contact_pow(&trade_pk_hex);
+                }
+                let pow = mostro::resolve_effective_pow_for_action_from_sender(
+                    &node,
+                    node_pk,
+                    &sent_action,
+                    Some(&trade_pk_hex),
+                )
+                .await;
 
                 // Step 2: Register the waiter BEFORE sending so fast daemon ACKs
                 // are captured race-free, without starting the 15s timeout yet.
@@ -1036,7 +1053,12 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
                     {
                         let effective_req = mostro::node_config::try_get()
                             .filter(|c| c.pubkey.eq_ignore_ascii_case(&node_pk.to_hex()))
-                            .map(|c| c.effective_pow_for_action(&sent_action))
+                            .map(|c| {
+                                c.effective_pow_for_action_from_sender(
+                                    &sent_action,
+                                    Some(&trade_pk_hex),
+                                )
+                            })
                             .unwrap_or(required_pow);
                         if effective_req > pow {
                             format!(

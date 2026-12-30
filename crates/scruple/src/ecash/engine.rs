@@ -8,6 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
 
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
 use rand::rngs::OsRng;
 use rand::seq::SliceRandom;
 use rand::RngCore;
@@ -48,6 +50,151 @@ pub(crate) const MAX_REASONABLE_SWAP_FEE_GRAINS: u64 = 100_000;
 pub(crate) const MINT_AUTH_FAILED_CODE: u32 = 1007;
 /// Default BIP-39 gap limit for SIP-0002 privacy-preserving `/v1/restore` scans.
 pub const DEFAULT_RESTORE_GAP_LIMIT: u32 = 200;
+
+/// SIP-0003 normative domain separator for deterministic one-way child sub-seed derivation:
+/// `sub_seed_64 = BLAKE3_XOF("scruple-subseed-v1" || master_seed_64 || u32_le(subseed_index))[0..64]`.
+pub const DOMAIN_SUBSEED: &[u8] = b"scruple-subseed-v1";
+/// SIP-0003 normative domain separator for the 4-byte `xslsubA...` envelope checksum.
+pub const DOMAIN_SUBSEED_TOKEN: &[u8] = b"scruple-subseed-token-v1";
+/// SIP-0003 portable sub-seed envelope prefix.
+pub const SUBSEED_TOKEN_PREFIX: &str = "xslsubA";
+/// SIP-0003 portable sub-seed envelope format version (`0x01`).
+pub const SUBSEED_TOKEN_VERSION_V1: u8 = 0x01;
+/// Exact encoded length of a valid SIP-0003 `xslsubA...` sub-seed envelope (`7 + 98 = 105` chars).
+pub const SUBSEED_TOKEN_LEN: usize = 105;
+
+const SUBSEED_PAYLOAD_BYTES: usize = 1 + 4 + 64;
+const SUBSEED_ENVELOPE_BYTES: usize = SUBSEED_PAYLOAD_BYTES + 4;
+
+/// Derive a deterministic 64-byte SIP-0003 child sub-seed from `master_seed` at `subseed_index >= 1`.
+///
+/// Uses standard BLAKE3 hash mode (`Hasher::new()` + `finalize_xof()`), matching SIP-0003.
+/// Slot `0` is hard-rejected because primary wallets stay on raw `master_seed_64`.
+pub fn derive_sip0003_sub_seed(
+    master_seed: &[u8; 64],
+    subseed_index: u32,
+) -> ScrupleResult<Zeroizing<[u8; 64]>> {
+    if subseed_index == 0 {
+        return Err(ScrupleError::InvalidArgument(
+            "SIP-0003 subseed_index must be >= 1 (index 0 is reserved for the primary master seed)"
+                .into(),
+        ));
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(DOMAIN_SUBSEED);
+    hasher.update(master_seed);
+    hasher.update(&subseed_index.to_le_bytes());
+    let mut out = Zeroizing::new([0u8; 64]);
+    hasher.finalize_xof().fill(out.as_mut());
+    if out.iter().all(|&b| b == 0) {
+        return Err(ScrupleError::InvalidArgument(
+            "derived SIP-0003 sub-seed cannot be all zeros".into(),
+        ));
+    }
+    Ok(out)
+}
+
+/// Encode `(subseed_index, sub_seed)` into the canonical 105-character SIP-0003 `xslsubA...`
+/// portable envelope (`version || u32_le(subseed_index) || sub_seed_64 || blake3_checksum_4`).
+pub fn encode_sip0003_sub_seed_token(
+    subseed_index: u32,
+    sub_seed: &[u8; 64],
+) -> ScrupleResult<Zeroizing<String>> {
+    if subseed_index == 0 {
+        return Err(ScrupleError::InvalidArgument(
+            "SIP-0003 subseed_index must be >= 1".into(),
+        ));
+    }
+    if sub_seed.iter().all(|&b| b == 0) {
+        return Err(ScrupleError::InvalidArgument(
+            "SIP-0003 sub-seed cannot be all zeros".into(),
+        ));
+    }
+    let mut buf = Zeroizing::new([0u8; SUBSEED_ENVELOPE_BYTES]);
+    buf[0] = SUBSEED_TOKEN_VERSION_V1;
+    buf[1..5].copy_from_slice(&subseed_index.to_le_bytes());
+    buf[5..69].copy_from_slice(sub_seed);
+    let mut cksum = blake3::Hasher::new();
+    cksum.update(DOMAIN_SUBSEED_TOKEN);
+    cksum.update(&buf[..SUBSEED_PAYLOAD_BYTES]);
+    let digest = cksum.finalize();
+    buf[69..73].copy_from_slice(&digest.as_bytes()[..4]);
+    let mut token = Zeroizing::new(String::with_capacity(SUBSEED_TOKEN_LEN));
+    token.push_str(SUBSEED_TOKEN_PREFIX);
+    token.push_str(&URL_SAFE_NO_PAD.encode(&buf[..]));
+    Ok(token)
+}
+
+/// Decode and verify a 105-character SIP-0003 `xslsubA...` portable sub-seed envelope,
+/// returning `(subseed_index, sub_seed_64)`.
+pub fn decode_sip0003_sub_seed_token(token: &str) -> ScrupleResult<(u32, Zeroizing<[u8; 64]>)> {
+    let trimmed = token.trim();
+    let Some(b64) = trimmed.strip_prefix(SUBSEED_TOKEN_PREFIX) else {
+        return Err(ScrupleError::InvalidArgument(
+            "SIP-0003 sub-seed token must start with 'xslsubA'".into(),
+        ));
+    };
+    if trimmed.len() != SUBSEED_TOKEN_LEN {
+        return Err(ScrupleError::InvalidArgument(format!(
+            "SIP-0003 sub-seed token length {} != expected {SUBSEED_TOKEN_LEN}",
+            trimmed.len()
+        )));
+    }
+    let raw = Zeroizing::new(
+        URL_SAFE_NO_PAD
+            .decode(b64.as_bytes())
+            .map_err(|e| ScrupleError::InvalidArgument(format!("invalid SIP-0003 base64url: {e}")))?,
+    );
+    if raw.len() != SUBSEED_ENVELOPE_BYTES {
+        return Err(ScrupleError::InvalidArgument(format!(
+            "SIP-0003 payload length {} != expected {SUBSEED_ENVELOPE_BYTES}",
+            raw.len()
+        )));
+    }
+    if raw[0] != SUBSEED_TOKEN_VERSION_V1 {
+        return Err(ScrupleError::InvalidArgument(format!(
+            "unsupported SIP-0003 sub-seed token version 0x{:02x}",
+            raw[0]
+        )));
+    }
+    let mut cksum = blake3::Hasher::new();
+    cksum.update(DOMAIN_SUBSEED_TOKEN);
+    cksum.update(&raw[..SUBSEED_PAYLOAD_BYTES]);
+    let expected = cksum.finalize();
+    let mut diff = 0u8;
+    for (a, b) in raw[69..73].iter().zip(&expected.as_bytes()[..4]) {
+        diff |= a ^ b;
+    }
+    if diff != 0 {
+        return Err(ScrupleError::InvalidArgument(
+            "SIP-0003 sub-seed token checksum mismatch".into(),
+        ));
+    }
+    let subseed_index = u32::from_le_bytes(raw[1..5].try_into().unwrap());
+    if subseed_index == 0 {
+        return Err(ScrupleError::InvalidArgument(
+            "SIP-0003 subseed_index 0 is forbidden".into(),
+        ));
+    }
+    let mut seed = Zeroizing::new([0u8; 64]);
+    seed.copy_from_slice(&raw[5..69]);
+    if seed.iter().all(|&b| b == 0) {
+        return Err(ScrupleError::InvalidArgument(
+            "SIP-0003 sub-seed cannot be all zeros".into(),
+        ));
+    }
+    Ok((subseed_index, seed))
+}
+
+/// Convenience helper deriving `sub_seed_64` at `subseed_index >= 1` and encoding its
+/// portable 105-character `xslsubA...` envelope in one step.
+pub fn derive_sip0003_sub_seed_token(
+    master_seed: &[u8; 64],
+    subseed_index: u32,
+) -> ScrupleResult<Zeroizing<String>> {
+    let sub = derive_sip0003_sub_seed(master_seed, subseed_index)?;
+    encode_sip0003_sub_seed_token(subseed_index, &sub)
+}
 
 /// SIP-0002 normative domain separator for deterministic outgoing send-note secrets.
 ///
@@ -230,6 +377,7 @@ pub struct ScrupleEcashEngine<T, S, P, C> {
     pub(crate) clock: Arc<C>,
     pub(crate) storage_key: String,
     pub(crate) master_seed: Zeroizing<[u8; 64]>,
+    pub(crate) subseed_index: Option<u32>,
     pub(crate) user_lock_pk: [u8; PK_LEN],
     pub(crate) user_lock_sk: Zeroizing<Vec<u8>>,
     pub(crate) guardian_cursor: AtomicUsize,
@@ -246,7 +394,8 @@ where
     P: StarkProverBackend,
     C: ScrupleClock,
 {
-    /// Open or initialize the encrypted SIP-0002 eCash engine from a 24-word BIP-39 phrase.
+    /// Open or initialize the encrypted SIP-0002 eCash engine from a 24-word BIP-39 phrase
+    /// (primary / legacy root seed, `subseed_index = None`).
     pub async fn open_from_mnemonic(
         mnemonic_phrase: &str,
         network: Network,
@@ -256,9 +405,94 @@ where
         prover: Arc<P>,
         clock: Arc<C>,
     ) -> ScrupleResult<Self> {
+        Self::open_from_mnemonic_with_subseed(
+            mnemonic_phrase,
+            None,
+            network,
+            storage_key,
+            transport,
+            storage,
+            prover,
+            clock,
+        )
+        .await
+    }
+
+    /// Open or initialize the encrypted SIP-0002 eCash engine from a 24-word BIP-39 phrase,
+    /// optionally isolating all HD note/send/mint-claim/lock spaces onto a deterministic
+    /// SIP-0003 (`scruple-subseed-v1`) child slot `subseed_index >= 1`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn open_from_mnemonic_with_subseed(
+        mnemonic_phrase: &str,
+        subseed_index: Option<u32>,
+        network: Network,
+        storage_key: String,
+        transport: Arc<T>,
+        storage: Arc<S>,
+        prover: Arc<P>,
+        clock: Arc<C>,
+    ) -> ScrupleResult<Self> {
         let mnemonic = parse_mnemonic_24(mnemonic_phrase)
             .map_err(|e| ScrupleError::InvalidArgument(format!("24-word mnemonic required: {e}")))?;
-        let master_seed = mnemonic_to_master_seed(&mnemonic, "");
+        let root_seed = mnemonic_to_master_seed(&mnemonic, "");
+        let active_seed = match subseed_index {
+            Some(idx) => derive_sip0003_sub_seed(&root_seed, idx)?,
+            None => root_seed,
+        };
+        Self::open_from_seed_material(
+            active_seed,
+            subseed_index,
+            network,
+            storage_key,
+            transport,
+            storage,
+            prover,
+            clock,
+        )
+        .await
+    }
+
+    /// Open or initialize an isolated SIP-0003 sub-seed eCash engine directly from a portable
+    /// 105-character `xslsubA...` envelope (no 24-word master mnemonic required or stored).
+    pub async fn open_from_sub_seed_token(
+        subseed_token: &str,
+        network: Network,
+        storage_key: String,
+        transport: Arc<T>,
+        storage: Arc<S>,
+        prover: Arc<P>,
+        clock: Arc<C>,
+    ) -> ScrupleResult<Self> {
+        let (subseed_index, sub_seed) = decode_sip0003_sub_seed_token(subseed_token)?;
+        Self::open_from_seed_material(
+            sub_seed,
+            Some(subseed_index),
+            network,
+            storage_key,
+            transport,
+            storage,
+            prover,
+            clock,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn open_from_seed_material(
+        master_seed: Zeroizing<[u8; 64]>,
+        subseed_index: Option<u32>,
+        network: Network,
+        storage_key: String,
+        transport: Arc<T>,
+        storage: Arc<S>,
+        prover: Arc<P>,
+        clock: Arc<C>,
+    ) -> ScrupleResult<Self> {
+        if let Some(0) = subseed_index {
+            return Err(ScrupleError::InvalidArgument(
+                "SIP-0003 subseed_index must be >= 1".into(),
+            ));
+        }
         let (state, had_existing_vault) = match load_json_with_backup::<EcashWalletState, _>(
             storage.as_ref(),
             &storage_key,
@@ -267,16 +501,29 @@ where
         )
         .await?
         {
-            Some(loaded) => {
+            Some(mut loaded) => {
                 if loaded.network != network {
                     return Err(ScrupleError::NetworkMismatch {
                         expected: network.to_string(),
                         actual: loaded.network.to_string(),
                     });
                 }
+                if loaded.subseed_index != subseed_index {
+                    return Err(ScrupleError::InvalidArgument(format!(
+                        "vault SIP-0003 subseed_index mismatch: stored {:?}, requested {:?}",
+                        loaded.subseed_index, subseed_index
+                    )));
+                }
+                if loaded.next_subseed_index == 0 {
+                    loaded.next_subseed_index = 1;
+                }
                 (loaded, true)
             }
-            None => (EcashWalletState::new(network), false),
+            None => {
+                let mut fresh = EcashWalletState::new(network);
+                fresh.subseed_index = subseed_index;
+                (fresh, false)
+            }
         };
         let (user_lock_pk, user_lock_sk) = derive_multisig_keypair(
             &master_seed,
@@ -291,6 +538,7 @@ where
             clock,
             storage_key,
             master_seed,
+            subseed_index,
             user_lock_pk,
             user_lock_sk,
             guardian_cursor: AtomicUsize::new(0),
@@ -299,6 +547,82 @@ where
             had_existing_vault,
             state,
         })
+    }
+
+    /// Returns `true` when this engine runs on an isolated SIP-0003 child sub-seed (`>= 1`).
+    pub fn is_sub_seed(&self) -> bool {
+        self.subseed_index.is_some()
+    }
+
+    /// Returns the SIP-0003 child slot index (`Some(idx >= 1)`) or `None` for primary root wallets.
+    pub fn subseed_index(&self) -> Option<u32> {
+        self.subseed_index
+    }
+
+    /// Derive a SIP-0003 `xslsubA...` envelope at explicit `index >= 1` from a primary wallet.
+    /// Hard-refuses nested sub-seed derivation on sub-seed wallets (SIP-0003 §3.5).
+    pub fn derive_sub_seed_token(&self, index: u32) -> ScrupleResult<Zeroizing<String>> {
+        if self.is_sub_seed() {
+            return Err(ScrupleError::InvalidArgument(
+                "nested SIP-0003 sub-seed derivation is forbidden on sub-seed wallets".into(),
+            ));
+        }
+        derive_sip0003_sub_seed_token(&self.master_seed, index)
+    }
+
+    /// Allocate the next sequential SIP-0003 sub-seed slot (`1, 2, ...`) on a primary wallet,
+    /// persisting `next_subseed_index` before returning `(slot_index, xslsubA...)`.
+    pub async fn allocate_next_sub_seed_token(&mut self) -> ScrupleResult<(u32, Zeroizing<String>)> {
+        if self.is_sub_seed() {
+            return Err(ScrupleError::InvalidArgument(
+                "nested SIP-0003 sub-seed allocation is forbidden on sub-seed wallets".into(),
+            ));
+        }
+        if self.state.subseed_index_needs_confirmation {
+            return Err(ScrupleError::InvalidArgument(
+                "restored primary wallet must call confirm_next_subseed_index before sequential sub-seed allocation"
+                    .into(),
+            ));
+        }
+        let idx = self.state.next_subseed_index.max(1);
+        let next = idx.checked_add(1).ok_or_else(|| {
+            ScrupleError::InvalidArgument("SIP-0003 next_subseed_index overflow".into())
+        })?;
+        let token = derive_sip0003_sub_seed_token(&self.master_seed, idx)?;
+        self.state.next_subseed_index = next;
+        self.save().await?;
+        Ok((idx, token))
+    }
+
+    /// Explicitly confirm the starting SIP-0003 `next_subseed_index` after restoring a primary
+    /// wallet from 24 words (monotonically raising `next_subseed_index` and clearing the restore gate).
+    pub async fn confirm_next_subseed_index(&mut self, next_index: u32) -> ScrupleResult<()> {
+        if self.is_sub_seed() {
+            return Err(ScrupleError::InvalidArgument(
+                "confirm_next_subseed_index is only valid on primary mnemonic-backed wallets"
+                    .into(),
+            ));
+        }
+        if next_index == 0 {
+            return Err(ScrupleError::InvalidArgument(
+                "SIP-0003 next_subseed_index must be >= 1".into(),
+            ));
+        }
+        if self.state.next_subseed_index < next_index {
+            self.state.next_subseed_index = next_index;
+        }
+        self.state.subseed_index_needs_confirmation = false;
+        self.save().await
+    }
+
+    /// Mark a freshly restored primary wallet as requiring explicit `confirm_next_subseed_index`
+    /// before allocating new sequential sub-seed slots (SIP-0003 §3.5).
+    pub async fn mark_subseed_index_needs_confirmation(&mut self) -> ScrupleResult<()> {
+        if !self.is_sub_seed() && !self.state.subseed_index_needs_confirmation {
+            self.state.subseed_index_needs_confirmation = true;
+            self.save().await?;
+        }
+        Ok(())
     }
 
     /// Control whether `http://*.onion` guardian URLs are permitted (must ONLY be enabled when
@@ -331,6 +655,12 @@ where
                 expected: self.state.network.to_string(),
                 actual: loaded.network.to_string(),
             });
+        }
+        if loaded.subseed_index != self.subseed_index {
+            return Err(ScrupleError::InvalidArgument(format!(
+                "reloaded vault SIP-0003 subseed_index mismatch: stored {:?}, active {:?}",
+                loaded.subseed_index, self.subseed_index
+            )));
         }
         let lock_idx_changed = loaded.active_lock_key_index != self.state.active_lock_key_index;
         self.state = loaded;
@@ -3705,5 +4035,854 @@ pub(crate) mod tests {
             1 + 1 + MonotonicCounterTracker::RESTORE_SAFETY_MARGIN,
             "send_counters must advance past max discovered send counter (incl. locked) + safety margin"
         );
+    }
+
+    #[tokio::test]
+    async fn scr10_join_federation_pinned_aborts_before_persisting_and_uses_full_url_slice() {
+        let (honest_info, honest_sks) = make_test_3of4_with_keys(100);
+        let (rogue_info, _rogue_sks) = make_test_3of4_with_keys(100);
+        let honest_fed_id = honest_info.federation_id;
+        assert_ne!(honest_fed_id, rogue_info.federation_id);
+
+        let (honest_root, _) = build_valid_bucket0_subtree_and_root(
+            &honest_info,
+            &honest_sks,
+            honest_info.trees.active_tree_id,
+            12,
+            1_750_000_200,
+            &[],
+        );
+
+        struct PinnedJoinTransport {
+            rogue_url: String,
+            rogue_info: FederationInfo,
+            honest_info: FederationInfo,
+            honest_root: MerkleRootResponse,
+        }
+        #[async_trait(?Send)]
+        impl ScrupleTransport for PinnedJoinTransport {
+            async fn get(&self, url: &str) -> Result<HttpResponse, TransportError> {
+                if url.ends_with("/v1/info") {
+                    let info = if url.starts_with(&self.rogue_url) {
+                        &self.rogue_info
+                    } else {
+                        &self.honest_info
+                    };
+                    return Ok(HttpResponse {
+                        status: 200,
+                        body: serde_json::to_vec(info).unwrap(),
+                    });
+                }
+                if url.contains("/v1/merkle/root/") {
+                    return Ok(HttpResponse {
+                        status: 200,
+                        body: serde_json::to_vec(&self.honest_root).unwrap(),
+                    });
+                }
+                Ok(HttpResponse {
+                    status: 404,
+                    body: vec![],
+                })
+            }
+            async fn post_json(&self, _u: &str, _b: &str) -> Result<HttpResponse, TransportError> {
+                Ok(HttpResponse {
+                    status: 404,
+                    body: vec![],
+                })
+            }
+        }
+
+        let transport = Arc::new(PinnedJoinTransport {
+            rogue_url: "https://rogue.mint.example".into(),
+            rogue_info: rogue_info.clone(),
+            honest_info: honest_info.clone(),
+            honest_root,
+        });
+        let storage = Arc::new(MemStorage::default());
+        let mut engine = ScrupleEcashEngine::open_from_mnemonic(
+            GOLDEN_24W,
+            Network::Mainnet,
+            "test_scr10".into(),
+            Arc::clone(&transport),
+            Arc::clone(&storage),
+            Arc::new(DummyProver),
+            Arc::new(FixedClock(1_750_000_500)),
+        )
+        .await
+        .unwrap();
+
+        // 1. Rogue URL alone with pinned `expected_fed_id = honest_fed_id` MUST abort BEFORE
+        //    mutating `self.state.federations` OR persisting anything to encrypted storage!
+        let err = engine
+            .join_federation_pinned(
+                &["https://rogue.mint.example".into()],
+                None,
+                Some(&honest_fed_id),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ScrupleError::InvalidFederation(_)));
+        assert!(engine.state.federations.is_empty());
+        assert!(
+            storage.0.lock().unwrap().is_empty(),
+            "rogue mismatch must never write to encrypted vault"
+        );
+
+        // 2. Passing the full URL slice `[rogue_url, honest_g0, ...]` skips the rogue bootstrap
+        //    URL and joins the pinned honest federation cleanly!
+        let mut full_urls = vec!["https://rogue.mint.example".to_string()];
+        full_urls.extend(honest_info.custody.guardians.iter().map(|g| g.url.clone()));
+        let joined = engine
+            .join_federation_pinned(&full_urls, None, Some(&honest_fed_id))
+            .await
+            .unwrap();
+        assert_eq!(joined.federation_id, honest_fed_id);
+        assert!(engine.state.federations.contains_key(&hex::encode(honest_fed_id)));
+        assert!(!storage.0.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn scr05_max_withdrawable_quote_applies_2x_reserve_for_immediate_melt() {
+        let info = make_test_3of4_fed_info(100);
+        // `make_test_3of4_fed_info` sets `min_melt_fee_reserve_grains = 2_000`, `min_melt_grains = 5_000`.
+        let fed_id = info.federation_id;
+        let transport = Arc::new(BftMockTransport {
+            honest_info: info.clone(),
+            lying_info: info.clone(),
+            lying_url_prefix: "https://none.invalid".into(),
+        });
+        let mut engine = ScrupleEcashEngine::open_from_mnemonic(
+            GOLDEN_24W,
+            Network::Mainnet,
+            "test_scr05".into(),
+            transport,
+            Arc::new(MemStorage::default()),
+            Arc::new(DummyProver),
+            Arc::new(FixedClock(1_750_000_000)),
+        )
+        .await
+        .unwrap();
+        engine.state.federations.insert(
+            hex::encode(fed_id),
+            FederationRecord {
+                info: info.clone(),
+                guardian_urls: vec!["https://g0.mint.example".into()],
+                cors_proxy_url: None,
+                soft_balance_cap_grains: 10_000_000_000,
+                cached_subtrees: BTreeMap::new(),
+                last_attested_epoch_id: 0,
+                last_attested_epoch_timestamp: 0,
+            },
+        );
+
+        // Balance = 50_000: Batched reserves 2_000 -> 48_000; Immediate reserves 4_000 -> 46_000.
+        engine.state.notes = vec![dummy_note(fed_id, 1, 0, 50_000)];
+        let batched = engine.max_withdrawable_quote(&fed_id, MeltSpeed::Batched);
+        let immediate = engine.max_withdrawable_quote(&fed_id, MeltSpeed::Immediate);
+        assert_eq!(batched.estimated_fee_grains, 2_000);
+        assert_eq!(batched.max_grains, 48_000);
+        assert_eq!(immediate.estimated_fee_grains, 4_000);
+        assert_eq!(immediate.max_grains, 46_000);
+
+        // Boundary balance = 8_000: Batched -> 6_000 (>= 5_000 min); Immediate -> 4_000 (< 5_000 -> 0).
+        engine.state.notes = vec![dummy_note(fed_id, 1, 0, 8_000)];
+        let batched_edge = engine.max_withdrawable_quote(&fed_id, MeltSpeed::Batched);
+        let imm_edge = engine.max_withdrawable_quote(&fed_id, MeltSpeed::Immediate);
+        assert_eq!(batched_edge.max_grains, 6_000);
+        assert_eq!(imm_edge.max_grains, 0);
+        assert_eq!(imm_edge.estimated_fee_grains, 4_000);
+    }
+
+    #[tokio::test]
+    async fn scr08_quorum_digest_ignores_mutable_urls_and_mid_rotation_blocks_byzantine_hijack() {
+        use crate::ecash::attest::federation_info_quorum_digest_with_trees;
+
+        let mut base = make_test_3of4_fed_info(100);
+        let mut alt_urls = base.clone();
+        alt_urls.custody.guardians[0].url = "https://mirror-g0.mint.example".into();
+        alt_urls.custody.guardians[1].url = "https://mirror-g1.mint.example".into();
+        assert_eq!(
+            federation_info_quorum_digest_with_trees(&base, true),
+            federation_info_quorum_digest_with_trees(&alt_urls, true),
+            "mutable guardian URLs must not split /v1/info quorum digests"
+        );
+
+        // Mid-rotation scenario (3-of-4, f=1, f+1=2):
+        // g0 & g1 already rotated to active_tree_id = 2, g2 still at 1, Byzantine g3 advertises 999!
+        base.trees.active_tree_id = 1;
+        let mut rotated = base.clone();
+        rotated.trees.active_tree_id = 2;
+        let mut byzantine = base.clone();
+        byzantine.trees.active_tree_id = 999;
+
+        struct MidRotationTransport {
+            by_prefix: Vec<(String, FederationInfo)>,
+        }
+        #[async_trait(?Send)]
+        impl ScrupleTransport for MidRotationTransport {
+            async fn get(&self, url: &str) -> Result<HttpResponse, TransportError> {
+                for (prefix, info) in &self.by_prefix {
+                    if url.starts_with(prefix) {
+                        return Ok(HttpResponse {
+                            status: 200,
+                            body: serde_json::to_vec(info).unwrap(),
+                        });
+                    }
+                }
+                Ok(HttpResponse {
+                    status: 503,
+                    body: vec![],
+                })
+            }
+            async fn post_json(&self, _u: &str, _b: &str) -> Result<HttpResponse, TransportError> {
+                Ok(HttpResponse {
+                    status: 404,
+                    body: vec![],
+                })
+            }
+        }
+
+        let urls: Vec<String> = base.custody.guardians.iter().map(|g| g.url.clone()).collect();
+        let transport = Arc::new(MidRotationTransport {
+            by_prefix: vec![
+                (urls[0].clone(), rotated.clone()),
+                (urls[1].clone(), rotated.clone()),
+                (urls[2].clone(), base.clone()),
+                (urls[3].clone(), byzantine.clone()),
+            ],
+        });
+        let engine = ScrupleEcashEngine::open_from_mnemonic(
+            GOLDEN_24W,
+            Network::Mainnet,
+            "test_scr08_ok".into(),
+            transport,
+            Arc::new(MemStorage::default()),
+            Arc::new(DummyProver),
+            Arc::new(FixedClock(1_750_000_000)),
+        )
+        .await
+        .unwrap();
+        let chosen = engine
+            .fetch_quorum_federation_info(&urls, None, Some(&base.federation_id))
+            .await
+            .unwrap();
+        assert_eq!(
+            chosen.trees.active_tree_id, 2,
+            "f+1=2 honest consensus must win over single Byzantine active_tree_id=999"
+        );
+
+        // 1-1-1 split (only 3 guardians respond: tree 1, tree 2, Byzantine tree 999) MUST reject!
+        let split_transport = Arc::new(MidRotationTransport {
+            by_prefix: vec![
+                (urls[0].clone(), rotated),
+                (urls[1].clone(), base.clone()),
+                (urls[2].clone(), byzantine),
+            ],
+        });
+        let split_engine = ScrupleEcashEngine::open_from_mnemonic(
+            GOLDEN_24W,
+            Network::Mainnet,
+            "test_scr08_split".into(),
+            split_transport,
+            Arc::new(MemStorage::default()),
+            Arc::new(DummyProver),
+            Arc::new(FixedClock(1_750_000_000)),
+        )
+        .await
+        .unwrap();
+        assert!(
+            split_engine
+                .fetch_quorum_federation_info(&urls, None, Some(&base.federation_id))
+                .await
+                .is_err(),
+            "1-1-1 tree split (< f+1 support) must fail closed instead of letting Byzantine tiebreak win"
+        );
+    }
+
+    #[tokio::test]
+    async fn scr06_restore_handles_split_vote_cumulative_claim_counters_and_reconcile_checkstate() {
+        use scruple_cash_core::{
+            derive_note_secret, encrypt_recovery_hint, MonotonicCounterTracker, RestoreHintEntry,
+            RestoreResponse, RetiredTreeInfo, TreeState,
+        };
+
+        let (mut info, sks) = make_test_3of4_with_keys(10);
+        let fed_id = info.federation_id;
+        let urls: Vec<String> = info.custody.guardians.iter().map(|g| g.url.clone()).collect();
+
+        // Derive notes across TWO trees (retired tree 0 at counter 2, active tree 1 at counters 0 and 3).
+        let seed_m = parse_mnemonic_24(GOLDEN_24W).unwrap();
+        let master = mnemonic_to_master_seed(&seed_m, "");
+        let sec_t0_c2 = derive_note_secret(&master, &fed_id, 0, 2);
+        let sec_t1_c0 = derive_note_secret(&master, &fed_id, 1, 0);
+        let sec_t1_c3 = derive_note_secret(&master, &fed_id, 1, 3);
+
+        let cm_t0_c2 = compute_commitment(&fed_id, 0, 11_000, &BEARER_LOCK_HASH, &compute_note_id(&sec_t0_c2)).unwrap();
+        let cm_t1_c0 = compute_commitment(&fed_id, 1, 22_000, &BEARER_LOCK_HASH, &compute_note_id(&sec_t1_c0)).unwrap();
+        let cm_t1_c3 = compute_commitment(&fed_id, 1, 33_000, &BEARER_LOCK_HASH, &compute_note_id(&sec_t1_c3)).unwrap();
+        let nf_t1_c0 = compute_nullifier(&fed_id, 1, &cm_t1_c0, &sec_t1_c0);
+        let nf_t1_c3 = compute_nullifier(&fed_id, 1, &cm_t1_c3, &sec_t1_c3);
+
+        let (mut root_t0, sub_t0) = build_valid_bucket0_subtree_and_root(
+            &info,
+            &sks,
+            0,
+            12,
+            1_750_000_200,
+            &[(0, cm_t0_c2)],
+        );
+        root_t0.state = TreeState::Retired;
+        info.trees.active_tree_id = 1;
+        info.trees.retired_trees = vec![RetiredTreeInfo {
+            tree_id: 0,
+            final_root: root_t0.anchor_root,
+            leaf_count: root_t0.leaf_count,
+            retired_at_epoch: 10,
+            sunset_unix: 1_900_000_000,
+        }];
+        let (root_t1, sub_t1) = build_valid_bucket0_subtree_and_root(
+            &info,
+            &sks,
+            1,
+            12,
+            1_750_000_200,
+            &[(0, cm_t1_c0), (1, cm_t1_c3)],
+        );
+
+        let h0 = encrypt_recovery_hint(&sec_t0_c2, 11_000, &BEARER_LOCK_HASH).unwrap();
+        let h1 = encrypt_recovery_hint(&sec_t1_c0, 22_000, &BEARER_LOCK_HASH).unwrap();
+        let h2 = encrypt_recovery_hint(&sec_t1_c3, 33_000, &BEARER_LOCK_HASH).unwrap();
+        let hints = vec![
+            RestoreHintEntry { tag: h0.tag, tree_id: 0, leaf_index: 0, ciphertext: h0.ciphertext },
+            RestoreHintEntry { tag: h1.tag, tree_id: 1, leaf_index: 0, ciphertext: h1.ciphertext },
+            RestoreHintEntry { tag: h2.tag, tree_id: 1, leaf_index: 1, ciphertext: h2.ciphertext },
+        ];
+
+        struct Scr06RestoreTransport {
+            info: FederationInfo,
+            root_t0: MerkleRootResponse,
+            sub_t0: MerkleSubtreeResponse,
+            root_t1: MerkleRootResponse,
+            sub_t1: MerkleSubtreeResponse,
+            hints: Vec<RestoreHintEntry>,
+            split_nf: Hash32,
+            spent_nf: Hash32,
+        }
+        #[async_trait(?Send)]
+        impl ScrupleTransport for Scr06RestoreTransport {
+            async fn get(&self, url: &str) -> Result<HttpResponse, TransportError> {
+                if url.ends_with("/v1/info") {
+                    return Ok(HttpResponse {
+                        status: 200,
+                        body: serde_json::to_vec(&self.info).unwrap(),
+                    });
+                }
+                if url.ends_with("/v1/merkle/root/0") {
+                    return Ok(HttpResponse {
+                        status: 200,
+                        body: serde_json::to_vec(&self.root_t0).unwrap(),
+                    });
+                }
+                if url.ends_with("/v1/merkle/root/1") {
+                    return Ok(HttpResponse {
+                        status: 200,
+                        body: serde_json::to_vec(&self.root_t1).unwrap(),
+                    });
+                }
+                if url.ends_with("/v1/merkle/subtree/0/0") {
+                    return Ok(HttpResponse {
+                        status: 200,
+                        body: serde_json::to_vec(&self.sub_t0).unwrap(),
+                    });
+                }
+                if url.ends_with("/v1/merkle/subtree/1/0") {
+                    return Ok(HttpResponse {
+                        status: 200,
+                        body: serde_json::to_vec(&self.sub_t1).unwrap(),
+                    });
+                }
+                Ok(HttpResponse { status: 404, body: vec![] })
+            }
+            async fn post_json(&self, url: &str, body_json: &str) -> Result<HttpResponse, TransportError> {
+                if url.ends_with("/v1/restore") {
+                    return Ok(HttpResponse {
+                        status: 200,
+                        body: serde_json::to_vec(&RestoreResponse {
+                            hints: self.hints.clone(),
+                        })
+                        .unwrap(),
+                    });
+                }
+                if url.ends_with("/v1/checkstate") {
+                    let req: CheckStateRequest = serde_json::from_str(body_json).unwrap();
+                    // Split vote on `split_nf`: g0 & g1 say Unspent, g2 & g3 say Spent (2 vs 2 < M=3)!
+                    let is_upper_guardian = url.starts_with("https://g2.") || url.starts_with("https://g3.");
+                    let states: Vec<NullifierState> = req
+                        .nullifiers
+                        .iter()
+                        .map(|nf| {
+                            if *nf == self.spent_nf {
+                                NullifierState::Spent
+                            } else if *nf == self.split_nf {
+                                if is_upper_guardian {
+                                    NullifierState::Spent
+                                } else {
+                                    NullifierState::Unspent
+                                }
+                            } else {
+                                NullifierState::Unspent
+                            }
+                        })
+                        .collect();
+                    return Ok(HttpResponse {
+                        status: 200,
+                        body: serde_json::to_vec(&CheckStateResponse {
+                            tree_id: req.tree_id,
+                            states,
+                        })
+                        .unwrap(),
+                    });
+                }
+                Ok(HttpResponse { status: 404, body: vec![] })
+            }
+        }
+
+        let transport = Arc::new(Scr06RestoreTransport {
+            info: info.clone(),
+            root_t0,
+            sub_t0,
+            root_t1,
+            sub_t1,
+            hints,
+            split_nf: nf_t1_c0,
+            spent_nf: nf_t1_c3,
+        });
+        let mut engine = ScrupleEcashEngine::open_from_mnemonic(
+            GOLDEN_24W,
+            Network::Mainnet,
+            "test_scr06".into(),
+            Arc::clone(&transport),
+            Arc::new(MemStorage::default()),
+            Arc::new(DummyProver),
+            Arc::new(FixedClock(1_750_000_300)),
+        )
+        .await
+        .unwrap();
+        engine.state.federations.insert(
+            hex::encode(fed_id),
+            FederationRecord {
+                info: info.clone(),
+                guardian_urls: urls,
+                cors_proxy_url: None,
+                soft_balance_cap_grains: 10_000_000_000,
+                cached_subtrees: BTreeMap::new(),
+                last_attested_epoch_id: 0,
+                last_attested_epoch_timestamp: 0,
+            },
+        );
+
+        // 1. `restore_federation` MUST NOT abort on the 2-vs-2 split-vote nullifier (`nf_t1_c0`)!
+        let summary = engine.restore_federation(&fed_id, 8).await.unwrap();
+        assert_eq!(summary.unspent_notes_restored, 2);
+        // 2. Cumulative sum across rotated trees:
+        //    Tree 0 max=2 -> next = 2 + 1 + 16 = 19; Tree 1 max=3 -> next = 3 + 1 + 16 = 20.
+        //    Cumulative sum = 19 + 20 = 39 (strictly > max 20!).
+        let expected_t0 = 2 + 1 + MonotonicCounterTracker::RESTORE_SAFETY_MARGIN;
+        let expected_t1 = 3 + 1 + MonotonicCounterTracker::RESTORE_SAFETY_MARGIN;
+        assert_eq!(
+            engine.state.mint_claim_counters.get(&hex::encode(fed_id)).copied(),
+            Some(expected_t0 + expected_t1),
+            "mint_claim_counters must advance to cumulative sum across rotated trees"
+        );
+
+        // 3. `reconcile_hd_output_via_restore` MUST run `checkstate` and refuse to insert
+        //    already-spent note `cm_t1_c3` (`nf_t1_c3 == Spent`)!
+        let notes_before = engine.state.notes.len();
+        let rec_spent = engine
+            .reconcile_hd_output_via_restore(&fed_id, 1, 3, 33_000, &sec_t1_c3, &cm_t1_c3)
+            .await
+            .unwrap();
+        assert!(rec_spent.is_none(), "spent note must never be re-inserted as spendable");
+        assert_eq!(engine.state.notes.len(), notes_before);
+    }
+
+    #[tokio::test]
+    async fn scr07_mint_counter_persisted_pre_request_backoff_and_deep_ext_claim_resolution() {
+        use scruple_cash_core::{
+            compute_mint_quote_attestation_digest_for, format_address_bech32m, MintQuote,
+            MintQuoteRequest, MintQuoteState, ADDR_VERSION_MULTISIG_SQISIGN_L1,
+        };
+
+        let (info, sks) = make_test_3of4_with_keys(10);
+        let fed_id = info.federation_id;
+        let urls: Vec<String> = info.custody.guardians.iter().map(|g| g.url.clone()).collect();
+        let storage = Arc::new(MemStorage::default());
+
+        struct Scr07Transport {
+            info: FederationInfo,
+            sks: Vec<ml_dsa_65::PrivateKey>,
+            storage: Arc<MemStorage>,
+            saved_before_post: Mutex<bool>,
+            poll_count: Mutex<usize>,
+            sleeps_ms: Mutex<Vec<u64>>,
+            last_quote: Mutex<Option<MintQuote>>,
+        }
+        #[async_trait(?Send)]
+        impl ScrupleTransport for Scr07Transport {
+            async fn get(&self, url: &str) -> Result<HttpResponse, TransportError> {
+                if url.contains("/v1/mint/quote/xsl/") {
+                    let mut c = self.poll_count.lock().unwrap();
+                    *c += 1;
+                    // First fanout (4 guardian calls) simulates gossip lag (only 1 agrees -> 404 on rest).
+                    if *c <= 4 && !url.starts_with("https://g0.") {
+                        return Ok(HttpResponse {
+                            status: 404,
+                            body: br#"{"code":3001,"detail":"not yet gossiped"}"#.to_vec(),
+                        });
+                    }
+                    let q = self.last_quote.lock().unwrap().clone().unwrap();
+                    return Ok(HttpResponse {
+                        status: 200,
+                        body: serde_json::to_vec(&q).unwrap(),
+                    });
+                }
+                Ok(HttpResponse { status: 404, body: vec![] })
+            }
+            async fn post_json(&self, url: &str, body_json: &str) -> Result<HttpResponse, TransportError> {
+                if url.ends_with("/v1/mint/quote/xsl") {
+                    // Assert encrypted vault was already persisted with incremented mint_claim_counters
+                    // BEFORE this HTTP request was sent!
+                    *self.saved_before_post.lock().unwrap() = !self.storage.0.lock().unwrap().is_empty();
+                    let req: MintQuoteRequest = serde_json::from_str(body_json).unwrap();
+                    let addr = format_address_bech32m(
+                        Network::Mainnet,
+                        ADDR_VERSION_MULTISIG_SQISIGN_L1,
+                        &[0x55u8; 32],
+                    );
+                    let qid = "mq_scr07_1".to_string();
+                    let digest = compute_mint_quote_attestation_digest_for(
+                        &self.info.federation_id,
+                        &qid,
+                        &addr,
+                        req.amount_grains,
+                        1_750_003_600,
+                        Some(&req.claim_pubkey),
+                    );
+                    let sigs = sign_digest_quorum(&digest, &self.sks, 3);
+                    let quote = MintQuote {
+                        quote_id: qid,
+                        address: addr,
+                        amount_grains: req.amount_grains,
+                        credited_grains: 0,
+                        confirmations: 0,
+                        required_confirmations: 3,
+                        state: MintQuoteState::Unpaid,
+                        expiry_unix: 1_750_003_600,
+                        monitor_until_unix: 1_750_086_400,
+                        l1_txid: None,
+                        claim_pubkey: Some(req.claim_pubkey),
+                        guardian_sigs: sigs,
+                        additional_quote_ids: vec![],
+                    };
+                    *self.last_quote.lock().unwrap() = Some(quote.clone());
+                    return Ok(HttpResponse {
+                        status: 200,
+                        body: serde_json::to_vec(&quote).unwrap(),
+                    });
+                }
+                Ok(HttpResponse { status: 404, body: vec![] })
+            }
+            async fn sleep_ms(&self, ms: u64) {
+                self.sleeps_ms.lock().unwrap().push(ms);
+            }
+        }
+
+        let transport = Arc::new(Scr07Transport {
+            info: info.clone(),
+            sks,
+            storage: Arc::clone(&storage),
+            saved_before_post: Mutex::new(false),
+            poll_count: Mutex::new(0),
+            sleeps_ms: Mutex::new(Vec::new()),
+            last_quote: Mutex::new(None),
+        });
+        let mut engine = ScrupleEcashEngine::open_from_mnemonic(
+            GOLDEN_24W,
+            Network::Mainnet,
+            "test_scr07".into(),
+            Arc::clone(&transport),
+            Arc::clone(&storage),
+            Arc::new(DummyProver),
+            Arc::new(FixedClock(1_750_000_000)),
+        )
+        .await
+        .unwrap();
+        engine.state.federations.insert(
+            hex::encode(fed_id),
+            FederationRecord {
+                info: info.clone(),
+                guardian_urls: urls,
+                cors_proxy_url: None,
+                soft_balance_cap_grains: 10_000_000_000,
+                cached_subtrees: BTreeMap::new(),
+                last_attested_epoch_id: 0,
+                last_attested_epoch_timestamp: 0,
+            },
+        );
+
+        let q = engine.request_mint_quote(&fed_id, 50_000).await.unwrap();
+        assert_eq!(q.quote_id, "mq_scr07_1");
+        assert!(
+            *transport.saved_before_post.lock().unwrap(),
+            "mint_claim_counters must be persisted BEFORE POST /v1/mint/quote/xsl"
+        );
+        assert_eq!(
+            *transport.sleeps_ms.lock().unwrap(),
+            vec![100],
+            "mint quote cross-check must back off with bounded delay on initial BFT gossip lag"
+        );
+
+        // Supplemental `_ext_` quote resolves via parent quote's cached `claim_key_index`.
+        let (pk0, _) = derive_mint_claim_keypair(&engine.master_seed, &fed_id, 0);
+        let (resolved_ext_idx, _) = engine
+            .resolve_mint_claim_secret(&fed_id, "mq_scr07_1_ext_1", &pk0, None)
+            .unwrap();
+        assert_eq!(resolved_ext_idx, 0);
+
+        // Older quote at index 3 when `current = 90` (deeper than `current - 64 = 26`) MUST resolve!
+        engine
+            .state
+            .mint_claim_counters
+            .insert(hex::encode(fed_id), 90);
+        let (pk3, _) = derive_mint_claim_keypair(&engine.master_seed, &fed_id, 3);
+        let (resolved_deep_idx, _) = engine
+            .resolve_mint_claim_secret(&fed_id, "mq_older_quote", &pk3, None)
+            .unwrap();
+        assert_eq!(resolved_deep_idx, 3);
+    }
+
+    #[tokio::test]
+    async fn scr_sip02_sip0003_subseed_isolation_token_roundtrip_and_legacy_recovery() {
+        use scruple_cash_core::{
+            derive_note_secret, encrypt_recovery_hint, RestoreHintEntry, RestoreResponse,
+        };
+
+        let parsed = parse_mnemonic_24(GOLDEN_24W).unwrap();
+        let root_seed = mnemonic_to_master_seed(&parsed, "");
+
+        // 1. Slot 0 is hard-rejected; slots 1 and 2 produce distinct 105-char `xslsubA...` tokens.
+        assert!(derive_sip0003_sub_seed(&root_seed, 0).is_err());
+        let sub1 = derive_sip0003_sub_seed(&root_seed, 1).unwrap();
+        let sub2 = derive_sip0003_sub_seed(&root_seed, 2).unwrap();
+        assert_ne!(*sub1, *root_seed);
+        assert_ne!(*sub2, *root_seed);
+        assert_ne!(*sub1, *sub2);
+
+        let tok1 = derive_sip0003_sub_seed_token(&root_seed, 1).unwrap();
+        assert_eq!(tok1.len(), SUBSEED_TOKEN_LEN);
+        assert!(tok1.starts_with(SUBSEED_TOKEN_PREFIX));
+        let (dec_idx, dec_seed) = decode_sip0003_sub_seed_token(&tok1).unwrap();
+        assert_eq!(dec_idx, 1);
+        assert_eq!(*dec_seed, *sub1);
+
+        // Tampered checksum MUST fail decode!
+        let mut bad_tok = tok1.as_str().to_string();
+        let last = bad_tok.pop().unwrap();
+        bad_tok.push(if last == 'A' { 'B' } else { 'A' });
+        assert!(decode_sip0003_sub_seed_token(&bad_tok).is_err());
+
+        // 2. Primary, Slot 1 (from mnemonic), Slot 1 (from `xslsubA...` token), and Slot 2:
+        let (info, sks) = make_test_3of4_with_keys(10);
+        let fed_id = info.federation_id;
+        let urls: Vec<String> = info.custody.guardians.iter().map(|g| g.url.clone()).collect();
+
+        // Build one legacy root-seed note at (tree 1, counter 0) to prove backward-compatible sweep!
+        let legacy_sec = derive_note_secret(&root_seed, &fed_id, 1, 0);
+        let legacy_cm = compute_commitment(
+            &fed_id,
+            1,
+            42_000,
+            &BEARER_LOCK_HASH,
+            &compute_note_id(&legacy_sec),
+        )
+        .unwrap();
+        let legacy_hint = encrypt_recovery_hint(&legacy_sec, 42_000, &BEARER_LOCK_HASH).unwrap();
+        let (root_t1, sub_t1) = build_valid_bucket0_subtree_and_root(
+            &info,
+            &sks,
+            1,
+            15,
+            1_750_000_250,
+            &[(0, legacy_cm)],
+        );
+
+        struct LegacySweepTransport {
+            info: FederationInfo,
+            root_t1: MerkleRootResponse,
+            sub_t1: MerkleSubtreeResponse,
+            hint: RestoreHintEntry,
+        }
+        #[async_trait(?Send)]
+        impl ScrupleTransport for LegacySweepTransport {
+            async fn get(&self, url: &str) -> Result<HttpResponse, TransportError> {
+                if url.ends_with("/v1/info") {
+                    return Ok(HttpResponse {
+                        status: 200,
+                        body: serde_json::to_vec(&self.info).unwrap(),
+                    });
+                }
+                if url.ends_with("/v1/merkle/root/1") {
+                    return Ok(HttpResponse {
+                        status: 200,
+                        body: serde_json::to_vec(&self.root_t1).unwrap(),
+                    });
+                }
+                if url.ends_with("/v1/merkle/subtree/1/0") {
+                    return Ok(HttpResponse {
+                        status: 200,
+                        body: serde_json::to_vec(&self.sub_t1).unwrap(),
+                    });
+                }
+                Ok(HttpResponse { status: 404, body: vec![] })
+            }
+            async fn post_json(&self, url: &str, body_json: &str) -> Result<HttpResponse, TransportError> {
+                if url.ends_with("/v1/restore") {
+                    return Ok(HttpResponse {
+                        status: 200,
+                        body: serde_json::to_vec(&RestoreResponse {
+                            hints: vec![self.hint.clone()],
+                        })
+                        .unwrap(),
+                    });
+                }
+                if url.ends_with("/v1/checkstate") {
+                    let req: CheckStateRequest = serde_json::from_str(body_json).unwrap();
+                    return Ok(HttpResponse {
+                        status: 200,
+                        body: serde_json::to_vec(&CheckStateResponse {
+                            tree_id: req.tree_id,
+                            states: vec![NullifierState::Unspent; req.nullifiers.len()],
+                        })
+                        .unwrap(),
+                    });
+                }
+                Ok(HttpResponse { status: 404, body: vec![] })
+            }
+        }
+
+        let transport = Arc::new(LegacySweepTransport {
+            info: info.clone(),
+            root_t1,
+            sub_t1,
+            hint: RestoreHintEntry {
+                tag: legacy_hint.tag,
+                tree_id: 1,
+                leaf_index: 0,
+                ciphertext: legacy_hint.ciphertext,
+            },
+        });
+
+        let mut primary = ScrupleEcashEngine::open_from_mnemonic(
+            GOLDEN_24W,
+            Network::Mainnet,
+            "sip0003_primary".into(),
+            Arc::clone(&transport),
+            Arc::new(MemStorage::default()),
+            Arc::new(DummyProver),
+            Arc::new(FixedClock(1_750_000_000)),
+        )
+        .await
+        .unwrap();
+        assert!(!primary.is_sub_seed());
+        assert_eq!(primary.subseed_index(), None);
+
+        // Primary allocates sequential sub-seed slot 1, then enforces restore confirmation gate.
+        let (slot_idx, allocated_tok1) = primary.allocate_next_sub_seed_token().await.unwrap();
+        assert_eq!(slot_idx, 1);
+        assert_eq!(*allocated_tok1, *tok1);
+        primary.mark_subseed_index_needs_confirmation().await.unwrap();
+        assert!(primary.allocate_next_sub_seed_token().await.is_err());
+        primary.confirm_next_subseed_index(5).await.unwrap();
+        let (slot_5, _) = primary.allocate_next_sub_seed_token().await.unwrap();
+        assert_eq!(slot_5, 5);
+
+        let mut dev1_from_tok = ScrupleEcashEngine::open_from_sub_seed_token(
+            &tok1,
+            Network::Mainnet,
+            "sip0003_dev1_tok".into(),
+            Arc::clone(&transport),
+            Arc::new(MemStorage::default()),
+            Arc::new(DummyProver),
+            Arc::new(FixedClock(1_750_000_000)),
+        )
+        .await
+        .unwrap();
+        let dev1_from_mnemonic = ScrupleEcashEngine::open_from_mnemonic_with_subseed(
+            GOLDEN_24W,
+            Some(1),
+            Network::Mainnet,
+            "sip0003_dev1_m".into(),
+            Arc::clone(&transport),
+            Arc::new(MemStorage::default()),
+            Arc::new(DummyProver),
+            Arc::new(FixedClock(1_750_000_000)),
+        )
+        .await
+        .unwrap();
+        let dev2 = ScrupleEcashEngine::open_from_mnemonic_with_subseed(
+            GOLDEN_24W,
+            Some(2),
+            Network::Mainnet,
+            "sip0003_dev2".into(),
+            Arc::clone(&transport),
+            Arc::new(MemStorage::default()),
+            Arc::new(DummyProver),
+            Arc::new(FixedClock(1_750_000_000)),
+        )
+        .await
+        .unwrap();
+
+        // Sub-seed wallet refuses nested derivation and matches mnemonic-derived slot 1 bit-for-bit!
+        assert!(dev1_from_tok.is_sub_seed());
+        assert_eq!(dev1_from_tok.subseed_index(), Some(1));
+        assert!(dev1_from_tok.derive_sub_seed_token(2).is_err());
+        assert_eq!(
+            dev1_from_tok.user_lock_pubkey_hex(),
+            dev1_from_mnemonic.user_lock_pubkey_hex()
+        );
+        // Primary, Device 1, and Device 2 derive completely disjoint note secrets & lock keys!
+        assert_ne!(primary.user_lock_pubkey_hex(), dev1_from_tok.user_lock_pubkey_hex());
+        assert_ne!(dev1_from_tok.user_lock_pubkey_hex(), dev2.user_lock_pubkey_hex());
+        assert_ne!(
+            *derive_note_secret(&primary.master_seed, &fed_id, 1, 0),
+            *derive_note_secret(&dev1_from_tok.master_seed, &fed_id, 1, 0)
+        );
+        assert_ne!(
+            *derive_note_secret(&dev1_from_tok.master_seed, &fed_id, 1, 0),
+            *derive_note_secret(&dev2.master_seed, &fed_id, 1, 0)
+        );
+
+        // Legacy root-seed recovery sweeps unspent legacy notes into a sub-seed wallet WITHOUT
+        // polluting the sub-seed's local monotonic HD counters!
+        dev1_from_tok.state.federations.insert(
+            hex::encode(fed_id),
+            FederationRecord {
+                info: info.clone(),
+                guardian_urls: urls,
+                cors_proxy_url: None,
+                soft_balance_cap_grains: 10_000_000_000,
+                cached_subtrees: BTreeMap::new(),
+                last_attested_epoch_id: 0,
+                last_attested_epoch_timestamp: 0,
+            },
+        );
+        let sweep = dev1_from_tok
+            .restore_legacy_root_seed(&fed_id, GOLDEN_24W, 8)
+            .await
+            .unwrap();
+        assert_eq!(sweep.unspent_notes_restored, 1);
+        assert_eq!(sweep.restored_balance_grains, 42_000);
+        assert_eq!(dev1_from_tok.state.counters.peek(&fed_id, 1), 0);
+        assert_eq!(dev1_from_tok.state.notes[0].hd_counter, None);
     }
 }

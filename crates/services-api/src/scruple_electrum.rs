@@ -17,44 +17,16 @@ use serde_json::{json, Value};
 const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_ADDRESS_DISCOVERY_TXS: usize = 5;
 
-fn is_non_public_ip_addr(ip: std::net::IpAddr) -> bool {
-    match ip {
-        std::net::IpAddr::V4(v4) => {
-            let o = v4.octets();
-            v4.is_private()
-                || v4.is_loopback()
-                || v4.is_link_local()
-                || v4.is_broadcast()
-                || v4.is_documentation()
-                || v4.is_unspecified()
-                || v4.is_multicast()
-                || (o[0] == 100 && (o[1] & 0b1100_0000) == 64) // CGNAT 100.64.0.0/10
-                || (o[0] == 198 && (o[1] == 18 || o[1] == 19)) // Benchmarking
-        }
-        std::net::IpAddr::V6(v6) => {
-            let s = v6.segments();
-            if v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || (s[0] & 0xfe00) == 0xfc00 // ULA fc00::/7
-                || (s[0] & 0xffc0) == 0xfe80 // Link-local fe80::/10
-                || (s[0] == 0x2001 && s[1] == 0x0db8) // Documentation
-                || (s[0] == 0x2001 && s[1] == 0x0000) // Teredo
-                || (s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0) // NAT64
-                || s[0] == 0x2002 // 6to4
-            {
-                return true;
-            }
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                return is_non_public_ip_addr(std::net::IpAddr::V4(mapped));
-            }
-            false
-        }
-    }
+fn is_loopback_electrum_host(host_unbracketed: &str) -> bool {
+    host_unbracketed.eq_ignore_ascii_case("localhost")
+        || host_unbracketed == "127.0.0.1"
+        || host_unbracketed == "::1"
 }
 
-/// Validate a Scruple Electrum endpoint URL against SSRF / unsafe schemes (`P1-2`).
-/// - Rejects embedded credentials (`user:pass@host`) and private/RFC1918/metadata/CGNAT HTTPS IPs.
+/// Validate a Scruple Electrum endpoint URL against SSRF / unsafe schemes (`P1-2`, `P2-11`).
+/// - Rejects embedded credentials (`user:pass@host`), non-public IPv4/IPv6 (including
+///   IPv4-mapped/compatible, NAT64, 6to4, Teredo, IETF `192.0.0.0/24`, reserved `240.0.0.0/4`),
+///   and internal hostnames (`.local`, `.internal`, `.localhost`, `.home.arpa`, single-label hosts).
 /// - Permits public `https://`, loopback `http://localhost`/`127.0.0.1`/`[::1]`, and `http://*.onion`
 ///   when a SOCKS5/Tor proxy is active.
 pub fn validate_electrum_url(raw: &str) -> Result<String, String> {
@@ -74,18 +46,27 @@ pub fn validate_electrum_url(raw: &str) -> Result<String, String> {
         .host_str()
         .ok_or_else(|| "Electrum URL must include a hostname.".to_string())?;
     let host_unbracketed = host.trim_start_matches('[').trim_end_matches(']');
-    let is_loopback = host_unbracketed.eq_ignore_ascii_case("localhost")
-        || host_unbracketed == "127.0.0.1"
-        || host_unbracketed == "::1";
-    let is_onion = host_unbracketed.to_ascii_lowercase().ends_with(".onion");
+    let is_loopback = is_loopback_electrum_host(host_unbracketed);
+    let is_onion = host_unbracketed
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+        .ends_with(".onion");
     match scheme {
         "https" => {
-            if !is_loopback && let Ok(ip) = host_unbracketed.parse::<std::net::IpAddr>()
-                && is_non_public_ip_addr(ip)
-            {
-                return Err(format!(
-                    "Scruple Electrum URL host '{host}' resolves to a private or non-public IP address."
-                ));
+            if !is_loopback {
+                if let Ok(ip) = host_unbracketed.parse::<std::net::IpAddr>() {
+                    if nostrblue_protocol::validation::is_non_public_ip(ip)
+                        || nostrblue_protocol::scruple_types::is_non_public_ip(ip)
+                    {
+                        return Err(format!(
+                            "Scruple Electrum URL host '{host}' resolves to a private or non-public IP address."
+                        ));
+                    }
+                } else if !nostrblue_protocol::validation::is_public_host(&parsed) {
+                    return Err(format!(
+                        "Scruple Electrum URL host '{host}' is a private or internal hostname."
+                    ));
+                }
             }
         }
         "http" if is_loopback => {}
@@ -104,6 +85,52 @@ pub fn validate_electrum_url(raw: &str) -> Result<String, String> {
         }
     }
     Ok(trimmed.trim_end_matches('/').to_string())
+}
+
+/// Build an HTTP client for `base_url` with native DNS resolution & public-IP pinning
+/// (defending against DNS-rebinding SSRF on non-loopback clearnet hosts while honoring
+/// SOCKS5h/Tor proxy routing without local DNS leaks).
+async fn electrum_http_client(base_url: &str) -> Result<reqwest::Client, String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let parsed =
+            url::Url::parse(base_url).map_err(|e| format!("Invalid Electrum URL: {e}"))?;
+        let host = parsed
+            .host_str()
+            .ok_or_else(|| "Electrum URL must include a hostname.".to_string())?;
+        let host_unbracketed = host.trim_start_matches('[').trim_end_matches(']');
+        let is_onion = host_unbracketed
+            .trim_end_matches('.')
+            .to_ascii_lowercase()
+            .ends_with(".onion");
+        if is_loopback_electrum_host(host_unbracketed)
+            || is_onion
+            || nostrblue_platform::http::is_full_proxy_active()
+        {
+            return http_client().map_err(|e| format!("HTTP client error: {e}"));
+        }
+        let port = parsed.port_or_known_default().unwrap_or(443);
+        let addrs = nostrblue_platform::http::resolve_and_validate_public_host(
+            host_unbracketed,
+            port,
+            |ip| {
+                nostrblue_protocol::validation::is_non_public_ip(ip)
+                    || nostrblue_protocol::scruple_types::is_non_public_ip(ip)
+            },
+        )
+        .await?;
+        nostrblue_platform::http::pinned_http_client(
+            host_unbracketed,
+            &addrs,
+            false,
+            nostrblue_platform::http::REQUEST_TIMEOUT,
+        )
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = base_url;
+        http_client().map_err(|e| format!("HTTP client error: {e}"))
+    }
 }
 
 /// Validate a Scruple Block Explorer base URL (`https://` or loopback `http://`).
@@ -391,7 +418,7 @@ pub fn evaluate_tx_for_payment_with_constraints(
 pub async fn get_health(base_url: &str) -> Result<ScrupleHealth, String> {
     let base = validate_electrum_url(base_url)?;
     let url = format!("{base}/health");
-    let client = http_client().map_err(|e| format!("HTTP client error: {e}"))?;
+    let client = electrum_http_client(&base).await?;
     let req = client.request(Method::GET, &url);
     let resp = send_with_timeout(req, "Scruple Electrum /health").await?;
     let status = resp.status();
@@ -538,7 +565,7 @@ pub async fn get_address_activity(
             "params": [address.trim()]
         }
     ]);
-    let client = http_client().map_err(|e| format!("HTTP client error: {e}"))?;
+    let client = electrum_http_client(&base).await?;
     let req = client
         .request(Method::POST, &url)
         .header("Content-Type", "application/json")
@@ -734,7 +761,7 @@ async fn rpc_call(base_url: &str, method: &str, params: Value) -> Result<Value, 
         "method": method,
         "params": params,
     });
-    let client = http_client().map_err(|e| format!("HTTP client error: {e}"))?;
+    let client = electrum_http_client(&base).await?;
     let req = client
         .request(Method::POST, &url)
         .header("Content-Type", "application/json")
@@ -791,6 +818,26 @@ mod tests {
         );
         assert!(validate_electrum_url("http://electrum.scruple.money").is_err());
         assert!(validate_electrum_url("ftp://example.com").is_err());
+        // Reject internal hostnames and IPv6 transitional/special SSRF ranges.
+        for bad in [
+            "https://printer.local",
+            "https://svc.internal",
+            "https://router.home.arpa",
+            "https://intranet",
+            "https://192.0.0.1",
+            "https://240.0.0.1",
+            "https://[64:ff9b::127.0.0.1]",
+            "https://[64:ff9b:1::10.0.0.1]",
+            "https://[2002:7f00:0001::1]",
+            "https://[2001:0000::1]",
+            "https://[::127.0.0.1]",
+            "https://[::ffff:169.254.169.254]",
+        ] {
+            assert!(
+                validate_electrum_url(bad).is_err(),
+                "expected {bad} to be rejected by SSRF validation"
+            );
+        }
         assert_eq!(
             tx_explorer_url("https://explorer.scruple.money", &"ab".repeat(32)).unwrap(),
             format!("https://explorer.scruple.money/tx/{}", "ab".repeat(32))

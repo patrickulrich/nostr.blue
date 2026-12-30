@@ -21,6 +21,55 @@ enum ActivityFilter {
     Btc,
     Bch,
     Xsl,
+    /// Non-BTC denominated Cashu units (e.g. `usd`, `eur`, custom mint units);
+    /// shown under `All` without mislabeling them as BTC/sats.
+    #[cfg(feature = "cashu")]
+    Other,
+}
+
+#[cfg(feature = "cashu")]
+fn format_cashu_history_unit(
+    amount: u64,
+    unit: &str,
+    is_incoming: bool,
+) -> (ActivityFilter, String, String, Option<u64>) {
+    let sign = if is_incoming { "+" } else { "-" };
+    let norm = unit.trim().to_ascii_lowercase();
+    match norm.as_str() {
+        "" | "sat" => (
+            ActivityFilter::Btc,
+            "BTC".to_string(),
+            format!("{sign}{}", format_sats_exact(amount)),
+            Some(amount),
+        ),
+        "msat" => (
+            ActivityFilter::Btc,
+            "BTC".to_string(),
+            format!("{sign}{amount} msat"),
+            Some(amount / 1000),
+        ),
+        "usd" => (
+            ActivityFilter::Other,
+            "USD".to_string(),
+            format!("{sign}${}.{:02} USD", amount / 100, amount % 100),
+            None,
+        ),
+        "eur" => (
+            ActivityFilter::Other,
+            "EUR".to_string(),
+            format!("{sign}€{}.{:02} EUR", amount / 100, amount % 100),
+            None,
+        ),
+        other => {
+            let upper = other.to_ascii_uppercase();
+            (
+                ActivityFilter::Other,
+                upper.clone(),
+                format!("{sign}{amount} {upper}"),
+                None,
+            )
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -122,15 +171,12 @@ pub fn UnifiedActivityFeed() -> Element {
         let history = WALLET_HISTORY.resolve().data().read().clone();
         for h in history.into_iter().take(25) {
             let is_in = matches!(h.direction, TransactionDirection::In);
-            let amt_str = format!(
-                "{}{}",
-                if is_in { "+" } else { "-" },
-                format_sats_exact(h.amount)
-            );
+            let (asset_filter, asset_badge, amt_str, btc_sats_for_fiat) =
+                format_cashu_history_unit(h.amount, &h.unit, is_in);
             rows.push(UnifiedActivityItem {
                 key: format!("cashu-{}", h.event_id),
-                asset: ActivityFilter::Btc,
-                asset_badge: "BTC".to_string(),
+                asset: asset_filter,
+                asset_badge: asset_badge.clone(),
                 rail_label: "Cashu eCash".to_string(),
                 title: if is_in {
                     "Received Cashu eCash".to_string()
@@ -145,10 +191,10 @@ pub fn UnifiedActivityFeed() -> Element {
                     direction_label: if is_in { "Incoming" } else { "Outgoing" }.to_string(),
                     status_label: "Settled".to_string(),
                     is_incoming: is_in,
-                    asset_badge: "BTC".to_string(),
+                    asset_badge,
                     rail_label: "Cashu eCash".to_string(),
                     amount_display: amt_str,
-                    fiat_display: format_btc_fiat_reactive(h.amount),
+                    fiat_display: btc_sats_for_fiat.and_then(format_btc_fiat_reactive),
                     fee_display: None,
                     timestamp: h.created_at,
                     memo: None,
@@ -373,5 +419,45 @@ pub fn UnifiedActivityFeed() -> Element {
                 on_close: move |_| receipt_open.set(false),
             }
         }
+    }
+}
+
+#[cfg(all(test, feature = "cashu"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_cashu_history_unit_preserves_non_sat_units() {
+        let (f_sat, badge_sat, disp_sat, sats_sat) = format_cashu_history_unit(1500, "sat", true);
+        assert_eq!(f_sat, ActivityFilter::Btc);
+        assert_eq!(badge_sat, "BTC");
+        assert!(disp_sat.starts_with('+'));
+        assert_eq!(sats_sat, Some(1500));
+
+        let (f_usd, badge_usd, disp_usd, sats_usd) = format_cashu_history_unit(525, "USD", false);
+        assert_eq!(f_usd, ActivityFilter::Other);
+        assert_eq!(badge_usd, "USD");
+        assert_eq!(disp_usd, "-$5.25 USD");
+        assert_eq!(sats_usd, None);
+
+        let (f_eur, badge_eur, disp_eur, sats_eur) = format_cashu_history_unit(1005, "eur", true);
+        assert_eq!(f_eur, ActivityFilter::Other);
+        assert_eq!(badge_eur, "EUR");
+        assert_eq!(disp_eur, "+€10.05 EUR");
+        assert_eq!(sats_eur, None);
+
+        let (f_msat, badge_msat, disp_msat, sats_msat) =
+            format_cashu_history_unit(2000, "msat", true);
+        assert_eq!(f_msat, ActivityFilter::Btc);
+        assert_eq!(badge_msat, "BTC");
+        assert_eq!(disp_msat, "+2000 msat");
+        assert_eq!(sats_msat, Some(2));
+
+        let (f_custom, badge_custom, disp_custom, sats_custom) =
+            format_cashu_history_unit(42, "chf", false);
+        assert_eq!(f_custom, ActivityFilter::Other);
+        assert_eq!(badge_custom, "CHF");
+        assert_eq!(disp_custom, "-42 CHF");
+        assert_eq!(sats_custom, None);
     }
 }

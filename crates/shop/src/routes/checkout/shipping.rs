@@ -17,10 +17,10 @@ use crate::stores::shop_store::{
     self, canonicalize_shipping_coord, CheckoutPreflightReport, SavedShippingAddress,
 };
 use crate::utils::format::{format_npub_short, format_sats_with_separator};
-use crate::utils::nip99::CartItem;
+use crate::utils::nip99::{CartItem, ShippingService};
 use dioxus::prelude::*;
 use nostrblue_protocol::bch_tips::format_bch_auto;
-use nostrblue_protocol::nip99_commerce::{currency_fraction_digits, shipping_dimension_warnings};
+use nostrblue_protocol::nip99_commerce::shipping_dimension_warnings;
 use nostrblue_protocol::scruple_tips::format_scruple_auto;
 use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use std::time::Duration;
@@ -73,7 +73,10 @@ pub fn ShippingStep(
     });
 
     // Fail-closed shipping validation across EVERY merchant in this batch (`P1-23`).
+    // Track whether any merchant actually requires a street shipping address (`CM-PROD-14`:
+    // Kind-30406 `service == "pickup"` and `NotRequired` do NOT require street address).
     let mut shipping_block_error: Option<String> = None;
+    let mut any_merchant_requires_street_address = false;
 
     rsx! {
         div { class: "space-y-5",
@@ -400,7 +403,12 @@ pub fn ShippingStep(
                         }
                     };
 
-                    if destination.country.len() == 2 && shipping_block_error.is_none() {
+                    if resolved.requires_street_address() {
+                        any_merchant_requires_street_address = true;
+                    }
+                    if (destination.country.len() == 2 || !resolved.requires_street_address())
+                        && shipping_block_error.is_none()
+                    {
                         match &resolved {
                             MerchantShippingQuote::Blocked { reason } => {
                                 shipping_block_error = Some(format!("{name}: {reason}"));
@@ -433,13 +441,18 @@ pub fn ShippingStep(
                                 span { class: "text-muted-foreground", "{shipped_items.len()} shipped item(s)" }
                             }
 
-                            if destination.country.len() != 2 {
+                            if destination.country.len() != 2 && eligible_flats.is_empty() {
                                 p { class: "text-muted-foreground",
                                     "Enter your 2-letter ISO destination country above to view eligible shipping methods and exact rates."
                                 }
                             } else {
+                                if destination.country.len() != 2 {
+                                    p { class: "text-muted-foreground",
+                                        "Select local pickup below (no street address required), or enter your 2-letter ISO country above for delivery rates."
+                                    }
+                                }
                                 // Render scoped weight-banded policies (ONLY for items referencing them — `P1-143`)
-                                if !eligible_policies.is_empty() {
+                                if destination.country.len() == 2 && !eligible_policies.is_empty() {
                                     div { class: "space-y-1.5",
                                         for pol in eligible_policies.iter() {
                                             {
@@ -477,35 +490,29 @@ pub fn ShippingStep(
                                                                 "{pol.title} (Weight-Calculated)"
                                                             }
                                                             if let Some(Ok(ref q)) = quote_preview {
-                                                                {
-                                                                    let divisor = 10f64.powi(currency_fraction_digits(&q.currency) as i32);
-                                                                    rsx! {
-                                                                        span { class: "font-mono font-semibold text-primary tabular-nums",
-                                                                            if q.free_shipping_applied {
-                                                                                "FREE"
-                                                                            } else {
-                                                                                {format!("{:.2} {}", q.amount_minor as f64 / divisor, q.currency)}
-                                                                            }
-                                                                        }
+                                                                span { class: "font-mono font-semibold text-primary tabular-nums",
+                                                                    if q.free_shipping_applied {
+                                                                        "FREE"
+                                                                    } else {
+                                                                        {shop_store::format_minor_amount_for_currency(q.amount_minor, &q.currency)}
                                                                     }
                                                                 }
                                                             }
                                                         }
                                                         match quote_preview {
-                                                            Some(Ok(ref q)) => {
-                                                                let divisor = 10f64.powi(currency_fraction_digits(&q.currency) as i32);
-                                                                rsx! {
-                                                                    p { class: "text-[11px] text-muted-foreground tabular-nums",
-                                                                        "Package weight: {q.combined_weight_grams}g (tier ≤{q.band_max_weight_grams}g · {q.rule.country})"
-                                                                        if q.handling_minor > 0 {
-                                                                            {format!(" · Handling: {:.2} {}", q.handling_minor as f64 / divisor, q.currency)}
-                                                                        }
+                                                            Some(Ok(ref q)) => rsx! {
+                                                                p { class: "text-[11px] text-muted-foreground tabular-nums",
+                                                                    "Package weight: {q.combined_weight_grams}g (tier ≤{q.band_max_weight_grams}g · {q.rule.country})"
+                                                                    if q.handling_minor > 0 {
+                                                                        {format!(" · Handling: {}", shop_store::format_minor_amount_for_currency(q.handling_minor, &q.currency))}
+                                                                    }
+                                                                    if effective_asset == PaymentAsset::BtcSats {
                                                                         if let Some(sats) = q.amount_sats {
                                                                             " · ≈ {sats} sats"
                                                                         }
                                                                     }
                                                                 }
-                                                            }
+                                                            },
                                                             Some(Err(err)) => rsx! {
                                                                 p { class: "text-[11px] text-destructive",
                                                                     "{quote_error_label(err)}"
@@ -559,6 +566,11 @@ pub fn ShippingStep(
                                                                     CheckCircleIcon { class: "w-3.5 h-3.5 text-primary shrink-0" }
                                                                 }
                                                                 "{opt.title}"
+                                                                if opt.service == ShippingService::Pickup {
+                                                                    span { class: "px-1.5 py-0.5 rounded bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 text-[10px] font-semibold",
+                                                                        "Pickup · No address required"
+                                                                    }
+                                                                }
                                                             }
                                                             if let Some(dur) = opt.display_duration() {
                                                                 p { class: "text-[11px] text-muted-foreground", "Est. {dur}" }
@@ -673,7 +685,8 @@ pub fn ShippingStep(
                 }
                 button {
                     r#type: "button",
-                    disabled: !form.read().has_minimum_address() || shipping_block_error.is_some(),
+                    disabled: (any_merchant_requires_street_address && !form.read().has_minimum_address())
+                        || shipping_block_error.is_some(),
                     class: "py-3 rounded-2xl text-sm font-semibold bg-primary text-primary-foreground hover:bg-primary/90 disabled:opacity-50 transition cursor-pointer",
                     onclick: move |_| form.step().set(CheckoutStep::Payment),
                     "Continue to Payment"

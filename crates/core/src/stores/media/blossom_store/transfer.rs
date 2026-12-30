@@ -440,9 +440,14 @@ pub async fn preflight_upload_check(
         Ok(BlossomPreflight::PaymentRequired(requests)) => {
             PreflightStatus::PaymentRequired { requests }
         }
-        Err(e) => PreflightStatus::Rejected {
-            reason: e.to_string(),
-        },
+        Err(e) => {
+            let reason = e.to_string();
+            if reason.contains(" 405 ") || reason.contains(" 501 ") {
+                PreflightStatus::Unsupported
+            } else {
+                PreflightStatus::Rejected { reason }
+            }
+        }
     };
     PreflightCheckResult {
         server: validated,
@@ -1484,6 +1489,39 @@ pub async fn download_blob(url: &str) -> Result<Vec<u8>, String> {
     download_blob_checked(url, None).await
 }
 
+async fn send_public_blob_get(
+    client: &reqwest::Client,
+    url: &str,
+    expected_sha256: Option<&str>,
+) -> Result<reqwest::Response, String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let parsed_url = Url::parse(url).map_err(|e| format!("invalid download URL: {e}"))?;
+        let redirect_sha = expected_sha256
+            .and_then(|s| s.parse::<Sha256Hash>().ok())
+            .or_else(|| nostr_blossom::bud03::extract_sha256(parsed_url.path()));
+        if let Some(sha) = redirect_sha {
+            return nostr_blossom::client::send_following_same_hash_redirects(
+                client,
+                reqwest::Method::GET,
+                parsed_url,
+                reqwest::header::HeaderMap::new(),
+                sha,
+                Some(nostr_blossom::client::BLOB_FETCH_TIMEOUT),
+            )
+            .await
+            .map_err(|e| format!("download failed: {e}"));
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = expected_sha256;
+    client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("download failed: {e}"))
+}
+
 /// Download a public Blossom blob WITHOUT ever attaching a BUD-11
 /// `Authorization: Nostr` header or triggering HTTP 402 payment/signer flows.
 ///
@@ -1516,11 +1554,7 @@ pub async fn download_public_blob_unauthenticated(
         return Ok(bytes);
     }
 
-    let resp = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| format!("download failed: {e}"))?;
+    let resp = send_public_blob_get(&client, url, expected_sha256).await?;
     if !resp.status().is_success() {
         return Err(format!("download HTTP {}", resp.status()));
     }
@@ -1562,11 +1596,7 @@ pub async fn download_blob_checked(
         return Ok(bytes);
     }
 
-    let resp = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| format!("download failed: {e}"))?;
+    let resp = send_public_blob_get(&client, url, expected_sha256).await?;
     if resp.status() == reqwest::StatusCode::PAYMENT_REQUIRED
         && let Some(expected) = expected_sha256
         && let Ok(parsed) = Url::parse(url)

@@ -11,7 +11,7 @@ use crate::components::{Nip05Badge, ResilientImage, WotAuthorCue};
 use crate::hooks::use_stale_guard;
 use crate::stores::{nostr_client, profiles, shop_store};
 use crate::utils::format::format_npub_short;
-use crate::utils::nip99::Product;
+use crate::utils::nip99::{Product, ProductType};
 use dioxus::prelude::*;
 use nostr::prelude::ToBech32;
 use std::collections::HashMap;
@@ -78,7 +78,12 @@ pub fn ShopMerchants() -> Element {
         let q = query.read().trim().to_ascii_lowercase();
 
         let mut by_merchant: HashMap<String, Vec<&Product>> = HashMap::new();
-        for p in all.iter().filter(|p| p.is_visible()) {
+        // Exclude `ProductType::Variation` child listings so variations are not
+        // double-counted alongside their parent listing (`CM-READ-09`).
+        for p in all
+            .iter()
+            .filter(|p| p.is_visible() && p.product_type != ProductType::Variation)
+        {
             by_merchant.entry(p.pubkey.clone()).or_default().push(p);
         }
 

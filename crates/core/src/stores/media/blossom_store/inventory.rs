@@ -510,15 +510,24 @@ fn merge_list_results(
                     if !is_valid_sha256(&sha256_hex) {
                         continue;
                     }
-                    if get_url_origin(blob.url.as_str()) != server_origin {
+                    let Some(blob_url) =
+                        crate::utils::validation::safe_external_href(blob.url.as_str())
+                    else {
+                        log::warn!(
+                            "Skipping Blossom descriptor {} with unsafe or non-http(s) URL from {}",
+                            sha256_hex,
+                            server_url
+                        );
+                        continue;
+                    };
+                    if get_url_origin(&blob_url) != server_origin {
                         log::debug!(
                             "Blob {} served from CDN origin ({} vs {})",
                             sha256_hex,
-                            blob.url,
+                            blob_url,
                             server_url
                         );
                     }
-                    let blob_url = blob.url.to_string();
                     let nip94_tags: Vec<Vec<String>> = blob
                         .nip94
                         .unwrap_or_default()

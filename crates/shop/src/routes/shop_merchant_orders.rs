@@ -785,7 +785,12 @@ pub fn ShopMerchantOrders() -> Element {
                                                                                                 match verify_res {
                                                                                                     Ok(v) if v.double_spend_detected => bch_verify_status.set(Some(Err("DOUBLE-SPEND DETECTED (DSProof)! Do NOT fulfill.".into()))),
                                                                                                     Ok(v) if v.paid_sats < exp_bch => bch_verify_status.set(Some(Err(format!("Underpaid: received {} sats.", v.paid_sats)))),
-                                                                                                    Ok(v) => bch_verify_status.set(Some(Ok(format!("Verified {} ({} conf).", nostrblue_protocol::bch_tips::format_bch_auto(v.paid_sats), v.confirmations)))),
+                                                                                                    Ok(v) => {
+                                                                                                        if v.confirmed {
+                                                                                                            shop_store::record_consumed_proof_for_order(&fp, &oid_inner).await;
+                                                                                                        }
+                                                                                                        bch_verify_status.set(Some(Ok(format!("Verified {} ({} conf).", nostrblue_protocol::bch_tips::format_bch_auto(v.paid_sats), v.confirmations))));
+                                                                                                    }
                                                                                                     Err(e) => bch_verify_status.set(Some(Err(e))),
                                                                                                 }
                                                                                                 bch_verify_busy.set(false);
@@ -867,19 +872,33 @@ pub fn ShopMerchantOrders() -> Element {
                                                                                             scruple_verify_status.set(None);
                                                                                             spawn(async move {
                                                                                                 let port_opt = nostrblue_core::lifecycle::shop_wallet_settlement_port();
-                                                                                                let excluded_nfs: Vec<String> = shop_store::SELLER_ORDERS
-                                                                                                    .peek()
-                                                                                                    .iter()
-                                                                                                    .filter(|o| shop_store::order_composite_key(o) != oid_inner)
-                                                                                                    .filter_map(|o| o.payment_proof.as_deref())
-                                                                                                    .filter(|p| p.trim().starts_with("scashA"))
+                                                                                                let candidate_nfs: Vec<String> = port_opt
+                                                                                                    .as_ref()
+                                                                                                    .map(|port| port.extract_scruple_token_nullifiers_offline(&tok))
+                                                                                                    .unwrap_or_default();
+                                                                                                for nf in &candidate_nfs {
+                                                                                                    let fp = format!("xsl_nf:{nf}");
+                                                                                                    if shop_store::is_proof_consumed_by_other_order(&fp, &oid_inner).await {
+                                                                                                        scruple_verify_status.set(Some(Err("REPLAY DETECTED: this Scruple eCash token was already verified on another order.".into())));
+                                                                                                        scruple_verify_busy.set(false);
+                                                                                                        return;
+                                                                                                    }
+                                                                                                }
+                                                                                                let excluded_nfs: Vec<String> = {
+                                                                                                    let seller_orders_snapshot = shop_store::SELLER_ORDERS.peek();
+                                                                                                    shop_store::collect_verified_scruple_ecash_proofs(
+                                                                                                        seller_orders_snapshot.as_slice(),
+                                                                                                        &oid_inner,
+                                                                                                    )
+                                                                                                    .into_iter()
                                                                                                     .flat_map(|p| {
                                                                                                         port_opt
                                                                                                             .as_ref()
                                                                                                             .map(|port| port.extract_scruple_token_nullifiers_offline(p))
                                                                                                             .unwrap_or_default()
                                                                                                     })
-                                                                                                    .collect();
+                                                                                                    .collect()
+                                                                                                };
                                                                                                 let claim_res = match port_opt {
                                                                                                     Some(port) => port.receive_scruple_ecash_for_settlement(
                                                                                                         tok,
@@ -891,6 +910,9 @@ pub fn ShopMerchantOrders() -> Element {
                                                                                                 };
                                                                                                 match claim_res {
                                                                                                     Ok(claimed_grains) => {
+                                                                                                        for nf in &candidate_nfs {
+                                                                                                            shop_store::record_consumed_proof_for_order(&format!("xsl_nf:{nf}"), &oid_inner).await;
+                                                                                                        }
                                                                                                         let _ = shop_store::mark_seller_payment_verified(&oid_inner).await;
                                                                                                         reload_cb.call(());
                                                                                                         scruple_verify_status.set(Some(Ok(format!(
@@ -954,6 +976,7 @@ pub fn ShopMerchantOrders() -> Element {
                                                                                                         match verify_res {
                                                                                                             Ok(Some(v)) if v.double_spend_detected => scruple_verify_status.set(Some(Err("DOUBLE-SPEND DETECTED!".into()))),
                                                                                                             Ok(Some(v)) => {
+                                                                                                                shop_store::record_consumed_proof_for_order(&fp, &oid_inner).await;
                                                                                                                 let spv = if v.spv_merkle_verified { ", SPV Merkle Verified" } else { "" };
                                                                                                                 scruple_verify_status.set(Some(Ok(format!("Verified {} ({} conf{}).", nostrblue_protocol::scruple_tips::format_scruple_auto(v.paid_grains), v.confirmations, spv))));
                                                                                                             }

@@ -45,7 +45,6 @@ use crate::utils::nip99::{
 use dioxus::prelude::*;
 use dioxus::router::Navigator;
 use nostr::prelude::{Event as NostrEvent, EventBuilder, Filter, Kind, SingleLetterTag, Tag};
-use nostrblue_protocol::nip99_commerce::currency_fraction_digits;
 use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use std::time::Duration;
 
@@ -813,12 +812,11 @@ pub fn ShopProductViewer(naddr: String) -> Element {
                                                                         let rule_count = table.domestic.as_ref().map_or(0, |z| z.rules.len())
                                                                             + table.international.as_ref().map_or(0, |z| z.rules.len());
                                                                         let free_dom = table.domestic.as_ref().and_then(|z| z.free_shipping_threshold_minor);
-                                                                        let divisor = 10f64.powi(currency_fraction_digits(&table.currency) as i32);
                                                                         rsx! {
                                                                             p { class: "text-[11px] text-muted-foreground",
                                                                                 "Ships from {table.origin_country} · {rule_count} destination rule(s)"
                                                                                 if let Some(free) = free_dom {
-                                                                                    {format!(" · Free domestic over {:.2} {}", free as f64 / divisor, table.currency)}
+                                                                                    {format!(" · Free domestic over {}", shop_store::format_minor_amount_for_currency(free, &table.currency))}
                                                                                 }
                                                                             }
                                                                         }

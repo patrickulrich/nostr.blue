@@ -89,20 +89,37 @@ pub fn ShopSearch(q: String) -> Element {
                 }
 
                 streaming.set(true);
-                let mut merged: HashMap<String, Product> = results
-                    .peek()
-                    .iter()
-                    .map(|p| (p.coordinate.to_ascii_lowercase(), p.clone()))
-                    .collect();
+                let mut merged: HashMap<String, Product> = HashMap::new();
+                for p in results.peek().iter() {
+                    let key = shop_store::normalize_shop_coord(&p.coordinate);
+                    merged
+                        .entry(key)
+                        .and_modify(|cur| {
+                            if shop_store::is_newer_replaceable(
+                                p.created_at,
+                                &p.event_id,
+                                cur.created_at,
+                                &cur.event_id,
+                            ) {
+                                *cur = p.clone();
+                            }
+                        })
+                        .or_insert_with(|| p.clone());
+                }
 
                 let stream_res = shop_store::stream_search_products(&trimmed, 120, |prod| {
                     if load_guard.is_stale(stamp) {
                         return;
                     }
-                    let key = prod.coordinate.to_ascii_lowercase();
-                    let replace = merged
-                        .get(&key)
-                        .is_none_or(|cur| prod.created_at >= cur.created_at);
+                    let key = shop_store::normalize_shop_coord(&prod.coordinate);
+                    let replace = merged.get(&key).is_none_or(|cur| {
+                        shop_store::is_newer_replaceable(
+                            prod.created_at,
+                            &prod.event_id,
+                            cur.created_at,
+                            &cur.event_id,
+                        )
+                    });
                     if replace {
                         merged.insert(key, prod);
                         let mut snapshot: Vec<Product> = merged.values().cloned().collect();
@@ -119,10 +136,15 @@ pub fn ShopSearch(q: String) -> Element {
 
                 if let Ok(final_list) = stream_res {
                     for prod in final_list {
-                        let key = prod.coordinate.to_ascii_lowercase();
-                        let replace = merged
-                            .get(&key)
-                            .is_none_or(|cur| prod.created_at >= cur.created_at);
+                        let key = shop_store::normalize_shop_coord(&prod.coordinate);
+                        let replace = merged.get(&key).is_none_or(|cur| {
+                            shop_store::is_newer_replaceable(
+                                prod.created_at,
+                                &prod.event_id,
+                                cur.created_at,
+                                &cur.event_id,
+                            )
+                        });
                         if replace {
                             merged.insert(key, prod);
                         }

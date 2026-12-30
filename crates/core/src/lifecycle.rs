@@ -333,8 +333,11 @@ type VanishedAuthorHook = fn(&PublicKey, u64);
 type GiftWrapOutcomeHook =
     fn(EventId, String, bool, bool, Vec<String>, Option<String>, u64);
 type CashuReclaimHook = fn(BlossomPaymentProof) -> LocalBoxFuture<'static, ()>;
-type CashuBlossomPayHook =
-    fn(Vec<String>, u64) -> LocalBoxFuture<'static, Result<BlossomPaymentProof, String>>;
+type CashuBlossomPayHook = fn(
+    Vec<String>,
+    u64,
+    Option<nostrblue_protocol::nips::cashu_req::CashuNut10SecretRequest>,
+) -> LocalBoxFuture<'static, Result<BlossomPaymentProof, String>>;
 
 static DELETED_EVENTS_HOOKS: LazyLock<Mutex<Vec<DeletedEventsHook>>> =
     LazyLock::new(|| Mutex::new(Vec::new()));
@@ -413,12 +416,13 @@ pub fn register_cashu_blossom_pay_hook(hook: CashuBlossomPayHook) {
 pub async fn pay_blossom_cashu(
     mints: Vec<String>,
     amount: u64,
+    nut10: Option<nostrblue_protocol::nips::cashu_req::CashuNut10SecretRequest>,
 ) -> Result<BlossomPaymentProof, String> {
     let hook = *CASHU_BLOSSOM_PAY_HOOK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     match hook {
-        Some(f) => f(mints, amount).await,
+        Some(f) => f(mints, amount, nut10).await,
         None => Err("Cashu wallet payment handler is not available".to_string()),
     }
 }

@@ -7,8 +7,22 @@ use crate::utils::event::first_tag_value;
 use crate::utils::nip99::sanitize_commerce_http_url;
 use nostrblue_protocol::nip99_commerce::{
     is_valid_fee_lightning_address, is_valid_nostr_event_id_hex, normalize_coordinate,
-    parse_commerce_extension_tag, parse_event_order_tags,
+    parse_commerce_extension_tag, parse_event_order_tags, WIRE_TAG_COMMERCE_EXT,
 };
+
+/// Maximum serialized byte size permitted for the v1 structured commerce extension tag
+/// (`[WIRE_TAG_COMMERCE_EXT, "1", subtype, json]`) on Kind-16 numeric types `1`..=`4` (`MKT-06`).
+pub const MAX_COMMERCE_EXT_BYTES: usize = 32 * 1024;
+
+/// Returns `true` if `rumor` carries a `WIRE_TAG_COMMERCE_EXT` tag whose JSON payload
+/// exceeds [`MAX_COMMERCE_EXT_BYTES`] (`32 KiB`).
+pub(super) fn has_oversized_commerce_ext_tag(rumor: &nostr::event::UnsignedEvent) -> bool {
+    rumor.tags.iter().any(|t| {
+        let s = t.as_slice();
+        s.first().map(String::as_str) == Some(WIRE_TAG_COMMERCE_EXT)
+            && s.get(3).is_some_and(|raw| raw.len() > MAX_COMMERCE_EXT_BYTES)
+    })
+}
 
 /// Per-order async mutex registry preventing concurrent double-claim races
 /// when duplicate or rapid payment proofs arrive for the same composite order key.
@@ -424,6 +438,31 @@ impl OrderMessageContent {
         self
     }
 
+    /// Attach optional buyer contact metadata (`email`, `phone`) emitted via standard
+    /// `["email", ...]` / `["phone", ...]` tags (`MKT-06`).
+    pub fn with_contact(mut self, email: Option<&str>, phone: Option<&str>) -> Self {
+        if let Some(obj) = self.payload.as_object_mut() {
+            if let Some(e) = email.map(str::trim).filter(|s| !s.is_empty()) {
+                obj.insert("email".into(), e.into());
+            }
+            if let Some(p) = phone.map(str::trim).filter(|s| !s.is_empty()) {
+                obj.insert("phone".into(), p.into());
+            }
+        }
+        self
+    }
+
+    /// Attach optional delivery/status ETA emitted via standard `["eta", ...]` tag (`MKT-06`).
+    #[allow(dead_code)]
+    pub fn with_eta(mut self, eta: Option<&str>) -> Self {
+        if let Some(obj) = self.payload.as_object_mut()
+            && let Some(e) = eta.map(str::trim).filter(|s| !s.is_empty())
+        {
+            obj.insert("eta".into(), e.into());
+        }
+        self
+    }
+
     /// Attach optional Event Market organizer fee metadata.
     pub fn with_organizer_fee(
         mut self,
@@ -730,6 +769,24 @@ pub(super) fn build_order_message_tags(msg: &OrderMessageContent) -> Vec<Tag> {
             {
                 tags.push(Tag::custom("address", vec![addr.to_string()]));
             }
+            if let Some(email) = msg
+                .payload
+                .get("email")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                tags.push(Tag::custom("email", vec![email.to_string()]));
+            }
+            if let Some(phone) = msg
+                .payload
+                .get("phone")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                tags.push(Tag::custom("phone", vec![phone.to_string()]));
+            }
             if let Some(ship) = msg.payload.get("shipping_option").and_then(|v| v.as_str()) {
                 let canonical = canonicalize_shipping_coord(ship);
                 if !canonical.is_empty() {
@@ -884,6 +941,15 @@ pub(super) fn build_order_message_tags(msg: &OrderMessageContent) -> Vec<Tag> {
                     vec![reopens.trim().to_ascii_lowercase()],
                 ));
             }
+            if let Some(eta) = msg
+                .payload
+                .get("eta")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                tags.push(Tag::custom("eta", vec![eta.to_string()]));
+            }
         }
         Some(OrderMessageType::ShippingUpdate) => {
             if let Some(s) = msg.payload.get("status").and_then(|v| v.as_str()) {
@@ -906,6 +972,15 @@ pub(super) fn build_order_message_tags(msg: &OrderMessageContent) -> Vec<Tag> {
                 .and_then(sanitize_commerce_http_url)
             {
                 tags.push(Tag::custom("tracking_url", vec![tu]));
+            }
+            if let Some(eta) = msg
+                .payload
+                .get("eta")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                tags.push(Tag::custom("eta", vec![eta.to_string()]));
             }
             if let Some(u) = msg
                 .payload
@@ -931,10 +1006,154 @@ pub(super) fn build_order_message_tags(msg: &OrderMessageContent) -> Vec<Tag> {
                 "subject",
                 vec![format!("Order {} message", msg.order_id)],
             ));
+            if msg
+                .payload
+                .get("refund_request")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                tags.push(Tag::custom("refund_request", vec!["true".to_string()]));
+            }
         }
         None => {}
     }
     tags
+}
+
+/// Build Kind-16 wire `(tags, human_readable_content)` per NIP-99 / market wire interop
+/// (`MKT-06`):
+/// - Keeps `rumor.content` strictly human-readable (buyer note, status message, or chat
+///   body — empty when absent; NEVER dumps raw internal JSON into `rumor.content`).
+/// - Moves extended v1 metadata (e.g. `shipping_quote_json`, `shipping_cost_minor`,
+///   `shipping_currency`, `pickup_receipt_commitment`, `payment_hash`) into a bounded
+///   (`<= 32 KiB`) `[WIRE_TAG_COMMERCE_EXT, "1", subtype, json]` tag strictly for numeric
+///   Kind-16 types `1`..=`4` (never emitted on `type="message"`).
+pub(super) fn build_order_message_wire_parts(msg: &OrderMessageContent) -> (Vec<Tag>, String) {
+    let mut tags = build_order_message_tags(msg);
+    let human_content = match msg.get_type() {
+        Some(OrderMessageType::OrderCreation) => msg
+            .payload
+            .get("note")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string(),
+        Some(OrderMessageType::PaymentRequest)
+        | Some(OrderMessageType::PaymentReceipt)
+        | Some(OrderMessageType::StatusUpdate) => msg
+            .payload
+            .get("message")
+            .or_else(|| msg.payload.get("note"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string(),
+        Some(OrderMessageType::ShippingUpdate) => msg
+            .payload
+            .get("note")
+            .or_else(|| msg.payload.get("message"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string(),
+        Some(OrderMessageType::Message) => msg
+            .payload
+            .get("text")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string(),
+        None => String::new(),
+    };
+
+    // Emit bounded v1 commerce extension tag strictly for numeric Kind-16 types 1..=4.
+    let ext_subtype = match msg.get_type() {
+        Some(OrderMessageType::OrderCreation) => Some("order"),
+        Some(OrderMessageType::PaymentRequest) => Some("payment_request"),
+        Some(OrderMessageType::StatusUpdate) => Some("status_update"),
+        Some(OrderMessageType::ShippingUpdate) => Some("shipping_update"),
+        Some(OrderMessageType::PaymentReceipt) | Some(OrderMessageType::Message) | None => None,
+    };
+
+    if let Some(subtype) = ext_subtype {
+        let mut ext_obj = serde_json::Map::new();
+        match msg.get_type() {
+            Some(OrderMessageType::OrderCreation) => {
+                if let Some(qj) = msg
+                    .payload
+                    .get("shipping_quote_json")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    ext_obj.insert("shipping_quote_json".into(), qj.into());
+                }
+                if let Some(sc) = msg
+                    .payload
+                    .get("shipping_cost_minor")
+                    .and_then(|v| v.as_u64())
+                {
+                    ext_obj.insert("shipping_cost_minor".into(), sc.into());
+                }
+                if let Some(scur) = msg
+                    .payload
+                    .get("shipping_currency")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    ext_obj.insert("shipping_currency".into(), scur.into());
+                }
+                if let Some(comm) = msg
+                    .payload
+                    .get("pickup_receipt_commitment")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    ext_obj.insert(
+                        "pickup_receipt_commitment".into(),
+                        comm.to_ascii_lowercase().into(),
+                    );
+                }
+            }
+            Some(OrderMessageType::PaymentRequest) => {
+                if let Some(ph) = msg
+                    .payload
+                    .get("payment_hash")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    ext_obj.insert("payment_hash".into(), ph.to_ascii_lowercase().into());
+                }
+            }
+            _ => {}
+        }
+
+        if !ext_obj.is_empty() {
+            let mut serialized =
+                serde_json::to_string(&serde_json::Value::Object(ext_obj.clone()))
+                    .unwrap_or_default();
+            if serialized.len() > MAX_COMMERCE_EXT_BYTES {
+                // Shed verbose quote blob first if it would blow the 32 KiB wire cap.
+                ext_obj.remove("shipping_quote_json");
+                serialized = if ext_obj.is_empty() {
+                    String::new()
+                } else {
+                    serde_json::to_string(&serde_json::Value::Object(ext_obj)).unwrap_or_default()
+                };
+            }
+            if !serialized.is_empty() && serialized.len() <= MAX_COMMERCE_EXT_BYTES {
+                tags.push(Tag::custom(
+                    WIRE_TAG_COMMERCE_EXT,
+                    vec!["1".to_string(), subtype.to_string(), serialized],
+                ));
+            }
+        }
+    }
+
+    (tags, human_content)
 }
 
 /// Parse a market-spec kind-16 order message from a rumor's tags and optional
@@ -959,6 +1178,15 @@ pub(super) fn parse_order_message_from_rumor(
         .then(|| serde_json::from_str::<serde_json::Value>(rumor.content.trim()).ok())
         .flatten();
     let content_obj = content_json.as_ref().and_then(|v| v.as_object());
+
+    // Enforce 32 KiB wire cap on v1 commerce extension tags BEFORE parsing JSON (`MKT-06`).
+    if has_oversized_commerce_ext_tag(rumor) {
+        log::warn!(
+            "Rejecting commerce rumor with oversized extension tag (> {} bytes)",
+            MAX_COMMERCE_EXT_BYTES
+        );
+        return None;
+    }
 
     // Strictly enforce WIRE_TAG_COMMERCE_EXT (only valid on Kind-16 numeric 1..=4
     // with tag-vs-JSON consistency checks). Reject malformed or misplaced extension tags.
@@ -1091,10 +1319,60 @@ pub(super) fn parse_order_message_from_rumor(
                         }
                     }
                 }
-                "shipping_quote_json" | "shippingQuote" | "shipping_cost_minor"
-                | "shipping_currency" | "pickup_receipt_commitment" | "pickup_claim_code"
-                | "pickup_claim_ref" | "license_key" | "content_hash" => {
-                    payload.insert(k.clone(), v.clone());
+                "shipping_quote_json" | "shippingQuote" => {
+                    if let Some(q_str) = v.as_str().filter(|s| !s.trim().is_empty()) {
+                        payload.insert("shipping_quote_json".into(), q_str.into());
+                    } else if let Ok(q_str) = serde_json::to_string(v) {
+                        payload.insert("shipping_quote_json".into(), q_str.into());
+                    }
+                }
+                "shipping_cost_minor" | "shippingCostMinor" => {
+                    if let Some(n) = v.as_u64() {
+                        payload.insert("shipping_cost_minor".into(), n.into());
+                    }
+                }
+                "shipping_currency" | "shippingCurrency" => {
+                    if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        payload.insert("shipping_currency".into(), s.into());
+                    }
+                }
+                "pickup_receipt_commitment" | "pickupReceiptCommitment" => {
+                    if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        payload.insert(
+                            "pickup_receipt_commitment".into(),
+                            s.to_ascii_lowercase().into(),
+                        );
+                    }
+                }
+                "pickup_claim_code" | "pickupClaimCode" => {
+                    if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        payload.insert("pickup_claim_code".into(), s.into());
+                    }
+                }
+                "pickup_claim_ref" | "pickupClaimRef" => {
+                    if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        payload.insert("pickup_claim_ref".into(), s.to_ascii_lowercase().into());
+                    }
+                }
+                "payment_hash" | "paymentHash" => {
+                    if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        payload.insert("payment_hash".into(), s.to_ascii_lowercase().into());
+                    }
+                }
+                "eta" | "license_key" | "content_hash" => {
+                    if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        payload.insert(k.clone(), s.into());
+                    }
+                }
+                "organizer_fee_sats" => {
+                    if let Some(n) = v.as_u64() {
+                        payload.insert("organizer_fee_sats".into(), n.into());
+                    }
+                }
+                "organizer_fee_proof" => {
+                    if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        payload.insert("organizer_fee_proof".into(), s.into());
+                    }
                 }
                 _ => {}
             }
@@ -1138,6 +1416,12 @@ pub(super) fn parse_order_message_from_rumor(
             OrderMessageType::OrderCreation => {
                 if let Some(addr) = json_str(&["shippingAddress", "shipping_address", "address"]) {
                     payload.insert("shipping_address".into(), addr.into());
+                }
+                if let Some(email) = json_str(&["email", "buyerEmail", "buyer_email"]) {
+                    payload.insert("email".into(), email.into());
+                }
+                if let Some(phone) = json_str(&["phone", "buyerPhone", "buyer_phone"]) {
+                    payload.insert("phone".into(), phone.into());
                 }
                 if let Some(note) = json_str(&["note", "message", "text"]) {
                     payload.insert("note".into(), note.into());
@@ -1360,6 +1644,9 @@ pub(super) fn parse_order_message_from_rumor(
                 if let Some(reopens) = json_str(&["reopens", "reopensEventId"]) {
                     payload.insert("reopens".into(), reopens.to_ascii_lowercase().into());
                 }
+                if let Some(eta) = json_str(&["eta"]) {
+                    payload.insert("eta".into(), eta.into());
+                }
             }
             OrderMessageType::ShippingUpdate => {
                 if let Some(st) = json_str(&["status"]) {
@@ -1375,6 +1662,9 @@ pub(super) fn parse_order_message_from_rumor(
                     .and_then(|u| sanitize_commerce_http_url(&u))
                 {
                     payload.insert("tracking_url".into(), url.into());
+                }
+                if let Some(eta) = json_str(&["eta"]) {
+                    payload.insert("eta".into(), eta.into());
                 }
                 if let Some(dl) = json_str(&["downloadUrl", "download_url", "download"])
                     .and_then(|u| sanitize_commerce_http_url(&u))
@@ -1406,8 +1696,38 @@ pub(super) fn parse_order_message_from_rumor(
         }
     }
 
-    if message_type == OrderMessageType::Message
-        && !rumor.content.trim().is_empty()
+    // Plain human-readable `rumor.content` (non-JSON wire interop — `MKT-06`).
+    let plain_content = rumor.content.trim();
+    if content_json.is_none() && !plain_content.is_empty() {
+        match message_type {
+            OrderMessageType::OrderCreation => {
+                payload
+                    .entry("note")
+                    .or_insert_with(|| serde_json::Value::String(plain_content.to_string()));
+            }
+            OrderMessageType::PaymentRequest
+            | OrderMessageType::PaymentReceipt
+            | OrderMessageType::StatusUpdate => {
+                payload
+                    .entry("message")
+                    .or_insert_with(|| serde_json::Value::String(plain_content.to_string()));
+            }
+            OrderMessageType::ShippingUpdate => {
+                payload
+                    .entry("message")
+                    .or_insert_with(|| serde_json::Value::String(plain_content.to_string()));
+                payload
+                    .entry("note")
+                    .or_insert_with(|| serde_json::Value::String(plain_content.to_string()));
+            }
+            OrderMessageType::Message => {
+                payload
+                    .entry("text")
+                    .or_insert_with(|| serde_json::Value::String(rumor.content.clone()));
+            }
+        }
+    } else if message_type == OrderMessageType::Message
+        && !plain_content.is_empty()
         && !payload.contains_key("text")
     {
         payload.insert("text".into(), serde_json::Value::String(rumor.content.clone()));
@@ -1481,6 +1801,9 @@ pub(super) fn parse_order_message_from_rumor(
         ("carrier", "carrier"),
         ("tracking_number", "tracking"),
         ("tracking_url", "tracking_url"),
+        ("eta", "eta"),
+        ("email", "email"),
+        ("phone", "phone"),
         ("shipping_address", "address"),
         ("shipping_option", "shipping"),
         ("fulfillment_mode", "fulfillment"),
@@ -1524,6 +1847,26 @@ pub(super) fn parse_order_message_from_rumor(
     }) && let Some(h) = hash_tag.as_slice().get(2).filter(|s| !s.trim().is_empty())
     {
         payload.insert("content_hash".into(), h.trim().into());
+    }
+    if let Some(rr_val) = first_tag_value(&rumor.tags, "refund_request")
+        && matches!(rr_val.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes")
+    {
+        payload.insert("refund_request".into(), true.into());
+    }
+    if let Some(fee_tag) = rumor
+        .tags
+        .iter()
+        .find(|t| t.as_slice().first().map(String::as_str) == Some("organizer_fee"))
+    {
+        let s = fee_tag.as_slice();
+        if let Some(sats) = s.get(1).and_then(|v| v.trim().parse::<u64>().ok())
+            && sats > 0
+        {
+            payload.insert("organizer_fee_sats".into(), sats.into());
+        }
+        if let Some(fp) = s.get(2).map(|v| v.trim()).filter(|v| !v.is_empty()) {
+            payload.insert("organizer_fee_proof".into(), fp.into());
+        }
     }
     if message_type == OrderMessageType::ShippingUpdate
         && !payload.contains_key("status")
@@ -2961,6 +3304,98 @@ pub(super) async fn verify_incoming_seller_payment(
     false
 }
 
+/// Derive canonical durable `consumed_proofs` anti-replay fingerprints for a seller-verified
+/// payment proof across all supported payment rails (Cashu, Scruple eCash/L1/ScruplePay,
+/// BCH L1, Bitcoin L1, Lightning preimage/settlement sentinel/issued invoice hash — `P2-26`).
+///
+/// Matches the exact fingerprint keys recorded by automated `verify_incoming_seller_payment`
+/// so manual and automated verification share one unified anti-replay namespace.
+pub(super) fn proof_anti_replay_fingerprints(order: &ShopOrder, proof: &str) -> Vec<String> {
+    use bitcoin_hashes::sha256::Hash as Sha256;
+
+    let trimmed = proof.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let norm_method = order
+        .payment_method
+        .as_deref()
+        .map(|m| m.trim().to_ascii_lowercase());
+
+    if trimmed == "manual_payment" || trimmed == "manual_scruple_payment" {
+        if !order.is_scruple()
+            && !order.is_bch()
+            && let Some(bolt11) = resolve_issued_order_bolt11(order)
+            && let Ok(invoice) = bolt11.parse::<lightning_invoice::Bolt11Invoice>()
+        {
+            let hash_bytes: &[u8] = invoice.payment_hash().as_ref();
+            return vec![format!("ln:{}", hex::encode(hash_bytes))];
+        }
+        return Vec::new();
+    }
+
+    if trimmed.starts_with("cashu") {
+        return vec![format!("cashu:{}", Sha256::hash(trimmed.as_bytes()))];
+    }
+
+    if trimmed.starts_with("scashA") {
+        #[cfg(feature = "scruple")]
+        if let Some(port) = nostrblue_core::lifecycle::shop_wallet_settlement_port() {
+            let nfs = port.extract_scruple_token_nullifiers_offline(trimmed);
+            if !nfs.is_empty() {
+                return nfs.into_iter().map(|nf| format!("xsl_nf:{nf}")).collect();
+            }
+        }
+        return vec![format!("xsl_tok:{}", Sha256::hash(trimmed.as_bytes()))];
+    }
+
+    if is_valid_scruplepay_settled_proof(trimmed) {
+        return vec![format!("xsl_sp:{}", trimmed.to_ascii_lowercase())];
+    }
+
+    if let Some(sentinel_hash) = trimmed
+        .strip_prefix("nwc_settled:")
+        .or_else(|| trimmed.strip_prefix("spark_settled:"))
+        .or_else(|| trimmed.strip_prefix("manual_settled:"))
+    {
+        let h = sentinel_hash.trim().to_ascii_lowercase();
+        if !h.is_empty() {
+            return vec![format!("ln:{h}")];
+        }
+    }
+
+    if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let lower = trimmed.to_ascii_lowercase();
+        if order.is_scruple()
+            || matches!(norm_method.as_deref(), Some("scruple_onchain") | Some("scruple"))
+        {
+            return vec![format!("xsl_l1:{lower}")];
+        }
+        if order.is_bch()
+            || matches!(
+                norm_method.as_deref(),
+                Some("bch") | Some("bch_onchain") | Some("bitcoincash")
+            )
+        {
+            return vec![format!("bch:{lower}")];
+        }
+        if matches!(
+            norm_method.as_deref(),
+            Some("bitcoin") | Some("btc") | Some("onchain")
+        ) {
+            return vec![format!("btc:{lower}")];
+        }
+        if let Ok(preimage_bytes) = hex::decode(&lower) {
+            let computed = Sha256::hash(&preimage_bytes);
+            let computed_bytes: &[u8] = computed.as_ref();
+            return vec![format!("ln:{}", hex::encode(computed_bytes))];
+        }
+        return vec![format!("ln:{lower}")];
+    }
+
+    vec![format!("proof:{}", Sha256::hash(trimmed.as_bytes()))]
+}
+
 /// Validate payment proof format based on payment method.
 pub(super) fn validate_payment_proof(payment_method: &str, payment_proof: &str) -> Result<()> {
     if payment_proof.trim().is_empty() {
@@ -3808,5 +4243,207 @@ mod merchant_check_tests {
             ],
         );
         assert!(parse_order_message_from_rumor(&bad_evt_rumor).is_none());
+    }
+
+    #[test]
+    fn kind16_wire_interop_uses_human_content_bounded_ext_tag_and_contact_eta_tags() {
+        let buyer = Keys::generate();
+        let merchant = Keys::generate();
+        let merch_hex = merchant.public_key().to_hex();
+        let item = OrderItem {
+            product_coordinate: format!("30402:{merch_hex}:beans"),
+            quantity: 2,
+        };
+        let commit_hex = "ab".repeat(32);
+        let mut create_msg = OrderMessageContent::new_order(
+            "ord-wire-1",
+            vec![item],
+            Some("123 Main St, Austin TX".into()),
+            25_000,
+            Some(format!("30406:{merch_hex}:us-std")),
+        )
+        .with_order_extras(
+            None,
+            None,
+            None,
+            None,
+            Some(commit_hex.as_str()),
+            Some("Leave at porch"),
+        )
+        .with_contact(Some("buyer@example.com"), Some("+1-555-0100"));
+        if let Some(obj) = create_msg.payload.as_object_mut() {
+            obj.insert("shipping_cost_minor".into(), 500u64.into());
+            obj.insert("shipping_currency".into(), "USD".into());
+            obj.insert(
+                "shipping_quote_json".into(),
+                r#"{"zone":"US","cost_minor":500}"#.into(),
+            );
+        }
+
+        let (mut tags, wire_content) = build_order_message_wire_parts(&create_msg);
+        // Human-readable content — NEVER raw JSON!
+        assert_eq!(wire_content, "Leave at porch");
+        assert!(!wire_content.starts_with('{'));
+        assert!(tags.iter().any(|t| t.as_slice() == ["email", "buyer@example.com"]));
+        assert!(tags.iter().any(|t| t.as_slice() == ["phone", "+1-555-0100"]));
+        assert!(tags
+            .iter()
+            .any(|t| t.as_slice().first().map(String::as_str) == Some(WIRE_TAG_COMMERCE_EXT)));
+
+        tags.push(Tag::public_key(merchant.public_key()));
+        let rumor = nostr::event::UnsignedEvent::new(
+            buyer.public_key(),
+            Timestamp::from(1_700_000_000),
+            Kind::Custom(KIND_ORDER_MESSAGE),
+            tags,
+            wire_content,
+        );
+        let parsed = parse_order_message_from_rumor(&rumor).expect("wire rumor round-trips");
+        assert_eq!(
+            parsed.payload.get("note").and_then(|v| v.as_str()),
+            Some("Leave at porch")
+        );
+        assert_eq!(
+            parsed.payload.get("email").and_then(|v| v.as_str()),
+            Some("buyer@example.com")
+        );
+        assert_eq!(
+            parsed.payload.get("phone").and_then(|v| v.as_str()),
+            Some("+1-555-0100")
+        );
+        assert_eq!(
+            parsed.payload.get("shipping_cost_minor").and_then(|v| v.as_u64()),
+            Some(500)
+        );
+        assert_eq!(
+            parsed.payload.get("shipping_currency").and_then(|v| v.as_str()),
+            Some("USD")
+        );
+        assert_eq!(
+            parsed.payload.get("shipping_quote_json").and_then(|v| v.as_str()),
+            Some(r#"{"zone":"US","cost_minor":500}"#)
+        );
+        assert_eq!(
+            parsed
+                .payload
+                .get("pickup_receipt_commitment")
+                .and_then(|v| v.as_str()),
+            Some("ab".repeat(32).as_str())
+        );
+
+        // ShippingUpdate with ETA + plain content round-trips without JSON content.
+        let ship_msg = OrderMessageContent::new_shipping_with_tracking_url(
+            "ord-wire-1",
+            "shipped",
+            "UPS",
+            "1Z999",
+            Some("https://ups.example/1Z999"),
+        )
+        .with_eta(Some("2026-01-05"));
+        let (mut ship_tags, ship_content) = build_order_message_wire_parts(&ship_msg);
+        assert!(ship_content.is_empty());
+        assert!(ship_tags.iter().any(|t| t.as_slice() == ["eta", "2026-01-05"]));
+        ship_tags.push(Tag::public_key(buyer.public_key()));
+        let ship_rumor = nostr::event::UnsignedEvent::new(
+            merchant.public_key(),
+            Timestamp::from(1_700_000_010),
+            Kind::Custom(KIND_ORDER_MESSAGE),
+            ship_tags,
+            ship_content,
+        );
+        let parsed_ship = parse_order_message_from_rumor(&ship_rumor).expect("shipping round-trips");
+        assert_eq!(
+            parsed_ship.payload.get("eta").and_then(|v| v.as_str()),
+            Some("2026-01-05")
+        );
+
+        // Message with refund_request never emits WIRE_TAG_COMMERCE_EXT and keeps plain text.
+        let chat_msg = OrderMessageContent::new_chat_message("ord-wire-1", "Please refund", true);
+        let (mut chat_tags, chat_content) = build_order_message_wire_parts(&chat_msg);
+        assert_eq!(chat_content, "Please refund");
+        assert!(!chat_tags
+            .iter()
+            .any(|t| t.as_slice().first().map(String::as_str) == Some(WIRE_TAG_COMMERCE_EXT)));
+        chat_tags.push(Tag::public_key(merchant.public_key()));
+        let chat_rumor = nostr::event::UnsignedEvent::new(
+            buyer.public_key(),
+            Timestamp::from(1_700_000_020),
+            Kind::Custom(KIND_ORDER_MESSAGE),
+            chat_tags,
+            chat_content,
+        );
+        let parsed_chat = parse_order_message_from_rumor(&chat_rumor).expect("chat round-trips");
+        assert_eq!(
+            parsed_chat.payload.get("text").and_then(|v| v.as_str()),
+            Some("Please refund")
+        );
+        assert_eq!(
+            parsed_chat.payload.get("refund_request").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+
+        // Oversized (> 32 KiB) commerce extension tag MUST be rejected on decode.
+        let huge_blob = "x".repeat(MAX_COMMERCE_EXT_BYTES + 64);
+        let huge_json = format!(r#"{{"shipping_quote_json":"{huge_blob}"}}"#);
+        let oversized_rumor = nostr::event::UnsignedEvent::new(
+            buyer.public_key(),
+            Timestamp::from(1_700_000_030),
+            Kind::Custom(KIND_ORDER_MESSAGE),
+            vec![
+                Tag::custom("type", ["1"]),
+                Tag::custom("order", ["ord-wire-1"]),
+                Tag::custom(WIRE_TAG_COMMERCE_EXT, ["1", "order", huge_json.as_str()]),
+            ],
+            "",
+        );
+        assert!(parse_order_message_from_rumor(&oversized_rumor).is_none());
+    }
+
+    #[test]
+    fn proof_anti_replay_fingerprints_match_rail_namespaces() {
+        let bch_order = ShopOrder {
+            order_id: "ord-bch".into(),
+            currency: Some("bch-sat".into()),
+            amount_bch_sats: Some(50_000),
+            payment_method: Some("bch_onchain".into()),
+            ..Default::default()
+        };
+        let txid = "AB".repeat(32);
+        assert_eq!(
+            proof_anti_replay_fingerprints(&bch_order, &txid),
+            vec![format!("bch:{}", "ab".repeat(32))]
+        );
+
+        let scruple_order = ShopOrder {
+            order_id: "ord-xsl".into(),
+            currency: Some("grains".into()),
+            amount_grains: Some(1_000),
+            payment_method: Some("scruple_onchain".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            proof_anti_replay_fingerprints(&scruple_order, &txid),
+            vec![format!("xsl_l1:{}", "ab".repeat(32))]
+        );
+        assert_eq!(
+            proof_anti_replay_fingerprints(&scruple_order, "scruplepay_settled:INV_1:REQ_1"),
+            vec!["xsl_sp:scruplepay_settled:inv_1:req_1".to_string()]
+        );
+
+        let ln_order = ShopOrder {
+            order_id: "ord-ln".into(),
+            amount_sats: 10_000,
+            payment_method: Some("lightning".into()),
+            ..Default::default()
+        };
+        let preimage = "11".repeat(32);
+        let ln_fps = proof_anti_replay_fingerprints(&ln_order, &preimage);
+        assert_eq!(ln_fps.len(), 1);
+        assert!(ln_fps[0].starts_with("ln:"));
+        assert_eq!(ln_fps[0].len(), 3 + 64);
+
+        let cashu_fps = proof_anti_replay_fingerprints(&ln_order, "cashuBtesttoken");
+        assert_eq!(cashu_fps.len(), 1);
+        assert!(cashu_fps[0].starts_with("cashu:"));
     }
 }

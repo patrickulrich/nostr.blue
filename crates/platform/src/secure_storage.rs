@@ -2546,6 +2546,44 @@ mod backend {
         }
     }
 
+    /// Persist a headless desktop fallback vault passphrase setup/migration without
+    /// discarding `rt.legacy_plaintext` before the durable write succeeds, so a write
+    /// error followed by retry never overwrites stored secrets with an empty map.
+    pub(super) fn persist_desktop_passphrase_migration<F>(
+        rt: &mut DesktopVaultRuntime,
+        cache_slot: &mut Option<BTreeMap<String, ZeroizeString>>,
+        key: Zeroizing<[u8; 32]>,
+        salt: [u8; 16],
+        write_fn: F,
+    ) -> Result<(), String>
+    where
+        F: FnOnce(&[u8]) -> Result<(), String>,
+    {
+        let map = if let Some(ref legacy) = rt.legacy_plaintext {
+            legacy.clone()
+        } else {
+            cache_slot.clone().unwrap_or_default()
+        };
+
+        let json = ZeroizeString(
+            serde_json::to_string(&map)
+                .map_err(|e| format!("Failed to serialize secure vault: {e}"))?,
+        );
+        let encrypted = encrypt_envelope_with_key(json.as_bytes(), &key, &salt)?;
+        write_fn(&encrypted)?;
+
+        // Durable write & fsync succeeded: now promote cache and clear the legacy buffer.
+        *cache_slot = Some(map);
+        rt.legacy_plaintext = None;
+        rt.using_fallback = true;
+        rt.initialized = true;
+        rt.locked = false;
+        rt.needs_migration = false;
+        rt.passphrase_key = Some(key);
+        rt.salt = Some(salt);
+        Ok(())
+    }
+
     /// Set the passphrase on a headless desktop fallback vault (encrypting any
     /// legacy plaintext `vault.secure` in place, or initializing a fresh encrypted file).
     pub fn setup_desktop_passphrase(passphrase: &str) -> Result<(), String> {
@@ -2557,40 +2595,18 @@ mod backend {
             .map_err(|e| format!("CSPRNG failure generating vault salt: {e}"))?;
         let key = derive_key(passphrase, &salt, SCRYPT_LOG_N, SCRYPT_R, SCRYPT_P)?;
 
-        let map = {
-            let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(legacy) = rt.legacy_plaintext.take() {
-                legacy
-            } else {
-                cache()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone()
-                    .unwrap_or_default()
-            }
-        };
-
-        let json = ZeroizeString(
-            serde_json::to_string(&map)
-                .map_err(|e| format!("Failed to serialize secure vault: {e}"))?,
-        );
-        let encrypted = encrypt_envelope_with_key(json.as_bytes(), &key, &salt)?;
         let path = fallback_path();
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        crate::storage::write_private_file(&path, &encrypted)
-            .map_err(|e| format!("Failed to write encrypted vault file: {e}"))?;
 
-        *cache().lock().unwrap_or_else(|e| e.into_inner()) = Some(map);
         {
             let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
-            rt.using_fallback = true;
-            rt.initialized = true;
-            rt.locked = false;
-            rt.needs_migration = false;
-            rt.passphrase_key = Some(key);
-            rt.salt = Some(salt);
+            let mut cache_guard = cache().lock().unwrap_or_else(|e| e.into_inner());
+            persist_desktop_passphrase_migration(&mut rt, &mut cache_guard, key, salt, |bytes| {
+                crate::storage::write_private_file(&path, bytes)
+                    .map_err(|e| format!("Failed to write encrypted vault file: {e}"))
+            })?;
         }
         unlock_notify().notify_waiters();
         Ok(())
@@ -3193,5 +3209,76 @@ mod tests {
         assert!(rt.passphrase_key.is_none());
         assert!(rt.salt.is_none());
         assert!(!rt.locked);
+    }
+
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn desktop_legacy_migration_preserves_secrets_on_write_failure_and_succeeds_on_retry() {
+        let mut legacy = std::collections::BTreeMap::new();
+        legacy.insert(
+            "nostr_nsec".to_string(),
+            nostrblue_protocol::zeroize_string::ZeroizeString("nsec1secretvalue".to_string()),
+        );
+        let mut rt = backend::DesktopVaultRuntime {
+            initialized: true,
+            using_fallback: true,
+            locked: true,
+            needs_migration: true,
+            passphrase_key: None,
+            salt: None,
+            legacy_plaintext: Some(legacy),
+        };
+        let mut cache_slot = None;
+        let salt = [0x33u8; 16];
+        let key = zeroize::Zeroizing::new([0x77u8; 32]);
+
+        // First write fails (e.g. disk full / transient I/O error): legacy secrets MUST survive.
+        let err = backend::persist_desktop_passphrase_migration(
+            &mut rt,
+            &mut cache_slot,
+            zeroize::Zeroizing::new(*key),
+            salt,
+            |_bytes| Err("simulated disk full".to_string()),
+        )
+        .unwrap_err();
+        assert!(err.contains("disk full"));
+        assert!(rt.needs_migration);
+        assert!(rt.locked);
+        assert!(cache_slot.is_none());
+        assert_eq!(
+            rt.legacy_plaintext
+                .as_ref()
+                .and_then(|m| m.get("nostr_nsec"))
+                .map(|s| -> &str { s }),
+            Some("nsec1secretvalue")
+        );
+
+        // Retry succeeds: encrypted payload contains the preserved legacy secrets, and
+        // legacy_plaintext is only cleared after the durable write completes.
+        let mut persisted = Vec::new();
+        backend::persist_desktop_passphrase_migration(
+            &mut rt,
+            &mut cache_slot,
+            zeroize::Zeroizing::new(*key),
+            salt,
+            |bytes| {
+                persisted = bytes.to_vec();
+                Ok(())
+            },
+        )
+        .expect("retry migration succeeds");
+        assert!(rt.legacy_plaintext.is_none());
+        assert!(!rt.needs_migration);
+        assert!(!rt.locked);
+        let decrypted =
+            backend::decrypt_envelope_with_key(&persisted, &key).expect("decrypt migrated vault");
+        assert!(decrypted.contains("nsec1secretvalue"));
+        assert_eq!(
+            cache_slot
+                .as_ref()
+                .and_then(|m| m.get("nostr_nsec"))
+                .map(|s| -> &str { s }),
+            Some("nsec1secretvalue")
+        );
     }
 }

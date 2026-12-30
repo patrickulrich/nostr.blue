@@ -902,15 +902,23 @@ pub fn ShopCartSheet() -> Element {
                                         for item in merchant_items.iter() {
                                             {
                                                 let naddr = item.product.naddr.clone();
+                                                let occ_key = item
+                                                    .event_occurrence_coord
+                                                    .as_deref()
+                                                    .unwrap_or("")
+                                                    .to_string();
                                                 let naddr_dec = naddr.clone();
                                                 let naddr_inc = naddr.clone();
                                                 let naddr_rm = naddr.clone();
+                                                let occ_dec = item.event_occurrence_coord.clone();
+                                                let occ_inc = item.event_occurrence_coord.clone();
+                                                let occ_rm = item.event_occurrence_coord.clone();
                                                 let qty = item.quantity;
                                                 let img = item.product.images.first().map(|i| i.url.clone());
                                                 let is_digital = item.product.format.is_digital();
                                                 rsx! {
                                                     div {
-                                                        key: "cart-item-{naddr}",
+                                                        key: "cart-item-{naddr}:{occ_key}",
                                                         class: "flex items-start gap-2.5",
                                                         if let Some(ref url) = img {
                                                             ResilientImage {
@@ -947,7 +955,7 @@ pub fn ShopCartSheet() -> Element {
                                                                         r#type: "button",
                                                                         class: "px-2 py-0.5 text-xs hover:bg-accent cursor-pointer",
                                                                         onclick: move |_| {
-                                                                            shop_store::update_cart_quantity(&naddr_dec, qty.saturating_sub(1));
+                                                                            shop_store::update_cart_quantity(&naddr_dec, occ_dec.as_deref(), qty.saturating_sub(1));
                                                                         },
                                                                         "-"
                                                                     }
@@ -956,7 +964,7 @@ pub fn ShopCartSheet() -> Element {
                                                                         r#type: "button",
                                                                         class: "px-2 py-0.5 text-xs hover:bg-accent cursor-pointer",
                                                                         onclick: move |_| {
-                                                                            shop_store::update_cart_quantity(&naddr_inc, qty.saturating_add(1));
+                                                                            shop_store::update_cart_quantity(&naddr_inc, occ_inc.as_deref(), qty.saturating_add(1));
                                                                         },
                                                                         "+"
                                                                     }
@@ -965,7 +973,7 @@ pub fn ShopCartSheet() -> Element {
                                                                     r#type: "button",
                                                                     class: "p-1 text-muted-foreground hover:text-destructive transition cursor-pointer",
                                                                     aria_label: "Remove item",
-                                                                    onclick: move |_| shop_store::remove_from_cart(&naddr_rm),
+                                                                    onclick: move |_| shop_store::remove_from_cart(&naddr_rm, occ_rm.as_deref()),
                                                                     TrashIcon { class: "w-3.5 h-3.5" }
                                                                 }
                                                             }

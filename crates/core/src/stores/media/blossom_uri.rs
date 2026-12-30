@@ -353,10 +353,13 @@ pub enum ProbeOutcome {
 /// payment headers additionally need `Access-Control-Expose-Headers`), so
 /// treat `Unknown` as "try anyway / try next", never as proof of absence.
 pub async fn head_probe(url: &str, expected_size: Option<u64>) -> ProbeOutcome {
-    let allowed = is_allowed_local_cache_url(url)
-        || Url::parse(url)
-            .ok()
-            .is_some_and(|u| is_safe_remote_blossom_url(&u));
+    let parsed_url = match Url::parse(url) {
+        Ok(u) => u,
+        Err(_) => {
+            return ProbeOutcome::Unknown("Blocked private or invalid Blossom URL".to_string());
+        }
+    };
+    let allowed = is_allowed_local_cache_url(url) || is_safe_remote_blossom_url(&parsed_url);
     if !allowed {
         return ProbeOutcome::Unknown("Blocked private or invalid Blossom URL".to_string());
     }
@@ -364,6 +367,30 @@ pub async fn head_probe(url: &str, expected_size: Option<u64>) -> ProbeOutcome {
         Ok(c) => c,
         Err(e) => return ProbeOutcome::Unknown(format!("http client: {e}")),
     };
+    #[cfg(not(target_arch = "wasm32"))]
+    let resp = if let Some(sha256) = bud03::extract_sha256(parsed_url.path()) {
+        match nostr_blossom::client::send_following_same_hash_redirects(
+            &client,
+            reqwest::Method::HEAD,
+            parsed_url,
+            reqwest::header::HeaderMap::new(),
+            sha256,
+            Some(nostr_blossom::client::BLOB_PROBE_TIMEOUT),
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(e) => return ProbeOutcome::Unknown(e.to_string()),
+        }
+    } else {
+        match crate::platform::http::send_with_timeout(client.head(url), "probe blossom blob")
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => return ProbeOutcome::Unknown(e),
+        }
+    };
+    #[cfg(target_arch = "wasm32")]
     let resp = match crate::platform::http::send_with_timeout(client.head(url), "probe blossom blob")
         .await
     {

@@ -390,7 +390,7 @@ pub fn UploadSheet(
                                                             },
                                                             PreflightStatus::Unsupported => rsx! {
                                                                 span { class: "px-1.5 py-0.2 rounded bg-muted text-muted-foreground",
-                                                                    "Preflight unsupported"
+                                                                    "Preflight unsupported (can upload)"
                                                                 }
                                                             },
                                                         }

@@ -56,6 +56,7 @@ fn is_restore_current(target: &RestoreTarget) -> bool {
 
 use super::client::{
     resolve_effective_pow, send_mostro_message, unwrap_mostro_response_from,
+    validate_correlated_rpc_reply,
 };
 use super::flow;
 use super::keys;
@@ -281,6 +282,7 @@ pub async fn fetch_own_user_info() -> Result<mostro_core::user::UserInfo, String
         return Err("Session changed while fetching user info".to_string());
     }
     let message = flow::user_info();
+    let expected_req_id = message.get_inner_message_kind().request_id;
     let pow = resolve_effective_pow(&node, daemon_pk).await;
     if !crate::stores::auth_store::session_current(expected_gen) {
         return Err("Session changed while fetching user info".to_string());
@@ -341,9 +343,15 @@ pub async fn fetch_own_user_info() -> Result<mostro_core::user::UserInfo, String
                 if !event.tags.public_keys().any(|pk| pk == ephemeral_pk) {
                     return None;
                 }
-                match unwrap_mostro_response_from(&event, &watch_keys, &daemon_pk).await {
-                    Ok(Some(u)) => Some(u),
-                    _ => None,
+                let unwrapped =
+                    match unwrap_mostro_response_from(&event, &watch_keys, &daemon_pk).await {
+                        Ok(Some(u)) => u,
+                        _ => return None,
+                    };
+                if matches_user_info_rpc_reply(&unwrapped.message, expected_req_id) {
+                    Some(unwrapped)
+                } else {
+                    None
                 }
             }
         })
@@ -469,20 +477,10 @@ pub fn parse_correlated_last_trade_index(
     message: &Message,
     expected_request_id: Option<u64>,
 ) -> Result<Option<u32>, String> {
-    let kind = message.get_inner_message_kind();
-    if let Some(expected) = expected_request_id {
-        match kind.request_id {
-            Some(actual) if actual == expected => {}
-            Some(actual) => {
-                return Err(format!(
-                    "LastTradeIndex request_id mismatch: expected {expected}, got {actual}"
-                ));
-            }
-            None => {
-                return Err("LastTradeIndex reply missing request_id".to_string());
-            }
-        }
+    if let Err(reason) = validate_correlated_rpc_reply(message, expected_request_id, true) {
+        return Err(format!("LastTradeIndex validation failed: {reason}"));
     }
+    let kind = message.get_inner_message_kind();
     match kind.action {
         MostroAction::LastTradeIndex => {
             let raw = kind.trade_index();
@@ -584,13 +582,7 @@ async fn fetch_last_trade_index_stage(
                         Ok(Some(u)) => u,
                         _ => return None,
                     };
-                let inner = unwrapped.message.get_inner_message_kind();
-                if let Some(expected) = expected_req_id
-                    && inner.request_id != Some(expected)
-                {
-                    return None;
-                }
-                if matches!(inner.action, MostroAction::LastTradeIndex | MostroAction::CantDo) {
+                if matches_last_trade_index_rpc_reply(&unwrapped.message, expected_req_id) {
                     Some(unwrapped.message)
                 } else {
                     None
@@ -777,15 +769,40 @@ const RESTORE_FALLBACK_LIMIT: usize = 50;
 /// Upstream `mostrod` builds `RestoreSession` replies via `Message::new_restore(...)`
 /// (which carries `request_id: None`), while `manage_errors` → `enqueue_cant_do_msg`
 /// echoes the caller's `request_id` on `CantDo` refusals (e.g. `MaintenanceMode`).
-/// Keeping `RestoreSession` independent of `request_id` preserves compatibility with
-/// real daemons while correlating `CantDo` by `expected_req_id` enables fast-fail.
+/// Keeping Stage 1 `RestoreSession` excluded from `request_id` matching preserves
+/// compatibility with real daemons while validating `CantDo` through
+/// `mostro_core::prelude::validate_response` (via [`validate_correlated_rpc_reply`]).
 fn matches_restore_stage1_reply(message: &Message, expected_req_id: Option<u64>) -> bool {
     let inner = message.get_inner_message_kind();
     if inner.action == MostroAction::RestoreSession {
         return true;
     }
     inner.action == MostroAction::CantDo
-        && expected_req_id.is_some_and(|req| inner.request_id == Some(req))
+        && expected_req_id.is_some()
+        && validate_correlated_rpc_reply(message, expected_req_id, true).is_ok()
+}
+
+/// Pure reply matcher for `Action::Orders` RPCs (Stage 2 restore, batch/single
+/// recovery, order detail refresh) delegating `request_id` validation to
+/// `mostro_core::prelude::validate_response` (`P2-46`).
+fn matches_orders_rpc_reply(message: &Message, expected_req_id: Option<u64>) -> bool {
+    let inner = message.get_inner_message_kind();
+    matches!(inner.action, MostroAction::Orders | MostroAction::CantDo)
+        && validate_correlated_rpc_reply(message, expected_req_id, true).is_ok()
+}
+
+fn matches_user_info_rpc_reply(message: &Message, expected_req_id: Option<u64>) -> bool {
+    let inner = message.get_inner_message_kind();
+    matches!(inner.action, MostroAction::UserInfo | MostroAction::CantDo)
+        && validate_correlated_rpc_reply(message, expected_req_id, true).is_ok()
+}
+
+fn matches_last_trade_index_rpc_reply(message: &Message, expected_req_id: Option<u64>) -> bool {
+    let inner = message.get_inner_message_kind();
+    matches!(
+        inner.action,
+        MostroAction::LastTradeIndex | MostroAction::CantDo
+    ) && validate_correlated_rpc_reply(message, expected_req_id, true).is_ok()
 }
 
 /// One-shot targeted fetch fallback for a missed Stage 1 `RestoreSession` reply.
@@ -1180,14 +1197,7 @@ async fn fetch_stage2_orders_for_target(
                             Ok(Some(u)) => u,
                             _ => return None,
                         };
-                    let inner = unwrapped.message.get_inner_message_kind();
-                    if let Some(expected) = expected_req_id
-                        && let Some(actual) = inner.request_id
-                        && actual != expected
-                    {
-                        return None;
-                    }
-                    if matches!(inner.action, MostroAction::Orders | MostroAction::CantDo) {
+                    if matches_orders_rpc_reply(&unwrapped.message, expected_req_id) {
                         Some(unwrapped.message)
                     } else {
                         None
@@ -1838,6 +1848,7 @@ fn request_order_details(order_ids: Vec<uuid::Uuid>) {
             }
 
             let message = flow::request_orders(chunk.to_vec());
+            let expected_req_id = message.get_inner_message_kind().request_id;
             if let Err(e) = send_mostro_message(
                 &message,
                 &identity,
@@ -1880,9 +1891,15 @@ fn request_order_details(order_ids: Vec<uuid::Uuid>) {
                         if !event.tags.public_keys().any(|pk| pk == ephemeral_pk) {
                             return None;
                         }
-                        match unwrap_mostro_response_from(&event, &watch_keys, &node_pk).await {
-                            Ok(Some(u)) => Some(u),
-                            _ => None,
+                        let unwrapped =
+                            match unwrap_mostro_response_from(&event, &watch_keys, &node_pk).await {
+                                Ok(Some(u)) => u,
+                                _ => return None,
+                            };
+                        if matches_orders_rpc_reply(&unwrapped.message, expected_req_id) {
+                            Some(unwrapped)
+                        } else {
+                            None
                         }
                     }
                 })
@@ -2528,6 +2545,7 @@ pub async fn recover_orders_batch(order_ids: Vec<uuid::Uuid>) -> Result<usize, S
         return Ok(0);
     }
     let message = flow::request_orders(order_ids);
+    let expected_req_id = message.get_inner_message_kind().request_id;
     let pow = super::client::resolve_effective_pow_for_action(
         &node,
         daemon_pk,
@@ -2592,9 +2610,15 @@ pub async fn recover_orders_batch(order_ids: Vec<uuid::Uuid>) -> Result<usize, S
                 if !event.tags.public_keys().any(|pk| pk == ephemeral_pk) {
                     return None;
                 }
-                match unwrap_mostro_response_from(&event, &watch_keys, &daemon_pk).await {
-                    Ok(Some(u)) => Some(u),
-                    _ => None,
+                let unwrapped =
+                    match unwrap_mostro_response_from(&event, &watch_keys, &daemon_pk).await {
+                        Ok(Some(u)) => u,
+                        _ => return None,
+                    };
+                if matches_orders_rpc_reply(&unwrapped.message, expected_req_id) {
+                    Some(unwrapped)
+                } else {
+                    None
                 }
             }
         })
@@ -2695,6 +2719,7 @@ pub async fn recover_order_by_id_on(
         return Ok(0);
     }
     let message = flow::request_orders(vec![order_id]);
+    let expected_req_id = message.get_inner_message_kind().request_id;
     let pow = super::client::resolve_effective_pow_for_action(
         node,
         daemon_pk,
@@ -2763,6 +2788,9 @@ pub async fn recover_order_by_id_on(
                         Ok(Some(u)) => u,
                         _ => return None,
                     };
+                if !matches_orders_rpc_reply(&unwrapped.message, expected_req_id) {
+                    return None;
+                }
                 let action = unwrapped
                     .message
                     .inner_action()
@@ -3673,5 +3701,78 @@ mod tests {
             None,
         ));
         assert!(!matches_restore_stage1_reply(&lti, Some(rid)));
+    }
+
+    #[test]
+    fn test_p2_46_orders_and_user_info_matchers_enforce_validate_response() {
+        use mostro_core::message::MessageKind;
+
+        let req = flow::request_orders(vec![uuid::Uuid::new_v4()]);
+        let rid = req
+            .get_inner_message_kind()
+            .request_id
+            .expect("request_orders must set request_id");
+
+        // Exact matching `request_id` on `Orders` and `CantDo` passes.
+        let ok_orders = Message::new_order(
+            None,
+            Some(rid),
+            None,
+            MostroAction::Orders,
+            Some(MostroPayload::Orders(Vec::new())),
+        );
+        assert!(matches_orders_rpc_reply(&ok_orders, Some(rid)));
+        let ok_cant_do = Message::cant_do(
+            None,
+            Some(rid),
+            Some(MostroPayload::CantDo(Some(CantDoReason::NotFound))),
+        );
+        assert!(matches_orders_rpc_reply(&ok_cant_do, Some(rid)));
+
+        // `request_id: None` or mismatched `request_id` on `Orders` / `CantDo` MUST be rejected!
+        let missing_id_orders = Message::new_order(
+            None,
+            None,
+            None,
+            MostroAction::Orders,
+            Some(MostroPayload::Orders(Vec::new())),
+        );
+        assert!(!matches_orders_rpc_reply(&missing_id_orders, Some(rid)));
+        let wrong_id_orders = Message::new_order(
+            None,
+            Some(rid.wrapping_add(1)),
+            None,
+            MostroAction::Orders,
+            Some(MostroPayload::Orders(Vec::new())),
+        );
+        assert!(!matches_orders_rpc_reply(&wrong_id_orders, Some(rid)));
+        let missing_id_cant_do = Message::cant_do(
+            None,
+            None,
+            Some(MostroPayload::CantDo(Some(CantDoReason::NotFound))),
+        );
+        assert!(!matches_orders_rpc_reply(&missing_id_cant_do, Some(rid)));
+
+        // Unsolicited push action (`SendDm` with `request_id: None`) MUST be rejected.
+        let dm = Message::new_order(None, None, None, MostroAction::SendDm, None);
+        assert!(!matches_orders_rpc_reply(&dm, Some(rid)));
+
+        // `UserInfo` enforces exact `request_id` as well.
+        let ok_user_info = Message::Restore(MessageKind::new(
+            None,
+            Some(rid),
+            None,
+            MostroAction::UserInfo,
+            Some(MostroPayload::UserInfo(mostro_core::user::UserInfo::default())),
+        ));
+        let missing_user_info = Message::Restore(MessageKind::new(
+            None,
+            None,
+            None,
+            MostroAction::UserInfo,
+            Some(MostroPayload::UserInfo(mostro_core::user::UserInfo::default())),
+        ));
+        assert!(matches_user_info_rpc_reply(&ok_user_info, Some(rid)));
+        assert!(!matches_user_info_rpc_reply(&missing_user_info, Some(rid)));
     }
 }

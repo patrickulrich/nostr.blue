@@ -1,25 +1,15 @@
 use crate::stores::nostr_client::get_client;
-use nostr_sdk::prelude::{EventId, Filter, Kind};
+use nostr_sdk::prelude::{Event, EventId, Filter, Kind};
 use serde::{Deserialize, Serialize};
 
 const NOSTR_WINE_API: &str = "https://api.nostr.wine";
 const MAX_TRENDING_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TrendingNote {
-    pub event: TrendingEvent,
+    pub event: Event,
     pub author: TrendingAuthor,
     pub profile: Option<TrendingProfile>,
     pub stats: Option<TrendingStats>,
-}
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct TrendingEvent {
-    pub id: String,
-    pub pubkey: String,
-    pub created_at: u64,
-    pub kind: u16,
-    pub tags: Vec<Vec<String>>,
-    pub content: String,
-    pub sig: String,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TrendingAuthor {
@@ -117,26 +107,19 @@ pub async fn get_trending_notes(limit: Option<usize>) -> Result<Vec<TrendingNote
         events.into_iter().map(|e| (e.id.to_hex(), e)).collect();
     for item in &trending_items {
         if let Some(event) = events_map.get(&item.event_id) {
+            if event.verify().is_err() {
+                log::warn!(
+                    "Trending: skipping unverified nostr.wine event {}",
+                    event.id.to_hex()
+                );
+                continue;
+            }
             let stats = stats_map.get(&item.event_id).cloned();
-            let tags: Vec<Vec<String>> = event
-                .tags
-                .iter()
-                .map(|tag| tag.as_slice().iter().map(|s| s.to_string()).collect())
-                .collect();
-            let trending_event = TrendingEvent {
-                id: event.id.to_hex(),
-                pubkey: event.pubkey.to_hex(),
-                created_at: event.created_at.as_secs(),
-                kind: event.kind.as_u16(),
-                tags,
-                content: event.content.clone(),
-                sig: event.sig.to_string(),
-            };
             let author = TrendingAuthor {
                 pubkey: event.pubkey.to_hex(),
             };
             trending_notes.push(TrendingNote {
-                event: trending_event,
+                event: event.clone(),
                 author,
                 profile: None,
                 stats,
@@ -156,21 +139,6 @@ pub async fn get_trending_notes(limit: Option<usize>) -> Result<Vec<TrendingNote
         trending_notes.len()
     );
     Ok(trending_notes)
-}
-
-/// Truncate content to a maximum length
-pub fn truncate_content(content: &str, max_length: usize) -> String {
-    if content.len() <= max_length {
-        content.to_string()
-    } else {
-        let truncate_at = content
-            .char_indices()
-            .take_while(|(idx, _)| *idx < max_length)
-            .last()
-            .map(|(idx, ch)| idx + ch.len_utf8())
-            .unwrap_or(0);
-        format!("{}...", content[..truncate_at].trim())
-    }
 }
 
 #[cfg(test)]

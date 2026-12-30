@@ -63,6 +63,13 @@ pub fn filter_spendable_utxos(
     eligible
 }
 
+fn checked_sum_utxos(utxos: &[SpendableUtxo]) -> BchResult<u64> {
+    utxos.iter().try_fold(0u64, |acc, u| {
+        acc.checked_add(u.value_sats)
+            .ok_or_else(|| BchError::InvalidTx("UTXO value sum overflow".into()))
+    })
+}
+
 /// Deterministic coin selection for an exact target send amount (`>= 546 sats`).
 pub fn select_coins(
     utxos: &[SpendableUtxo],
@@ -81,14 +88,16 @@ pub fn select_coins(
     }
     let rate = fee_rate_sat_per_byte.clamp(DEFAULT_MIN_FEE_PER_BYTE, MAX_SAFE_FEE_PER_BYTE);
     let eligible = filter_spendable_utxos(utxos, frozen_outpoints, pending_spent_outpoints, chain_tip);
-    let available: u64 = eligible.iter().map(|u| u.value_sats).sum();
+    let available = checked_sum_utxos(&eligible)?;
 
     let mut selected = Vec::new();
     let mut total_in: u64 = 0;
 
     for utxo in eligible {
         selected.push(utxo.clone());
-        total_in = total_in.saturating_add(utxo.value_sats);
+        total_in = total_in
+            .checked_add(utxo.value_sats)
+            .ok_or_else(|| BchError::InvalidTx("selected UTXO value sum overflow".into()))?;
 
         let bytes_with_change = estimate_tx_bytes(selected.len(), false, output_script_lens, true);
         let fee_with_change = (bytes_with_change as u64).saturating_mul(rate);
@@ -157,7 +166,7 @@ pub fn select_coins_send_max(
             required: BCH_DUST_FLOOR_SATS,
         });
     }
-    let total_in: u64 = eligible.iter().map(|u| u.value_sats).sum();
+    let total_in = checked_sum_utxos(&eligible)?;
     let est_bytes = estimate_tx_bytes(eligible.len(), false, output_script_lens, false);
     let fee = (est_bytes as u64).saturating_mul(rate);
     validate_fee_ceiling(fee, est_bytes)?;
@@ -208,7 +217,7 @@ pub fn select_coins_for_consolidation(
     });
     eligible.truncate(MAX_CONSOLIDATION_INPUTS);
 
-    let total_in: u64 = eligible.iter().map(|u| u.value_sats).sum();
+    let total_in = checked_sum_utxos(&eligible)?;
     let est_bytes = estimate_tx_bytes(eligible.len(), false, &[25], false);
     let fee = (est_bytes as u64).saturating_mul(rate);
     validate_fee_ceiling(fee, est_bytes)?;
@@ -312,5 +321,26 @@ mod tests {
         let sel = select_coins(&utxos, &empty, &empty, 880_010, 10_000, &[25], 1).unwrap();
         assert_eq!(sel.change_sats, 0);
         assert_eq!(sel.fee_sats, 500);
+    }
+
+    #[test]
+    fn checked_utxo_sum_rejects_u64_overflow() {
+        let utxos = vec![
+            mk_utxo(1, u64::MAX - 100, 880_000, false),
+            mk_utxo(2, 5_000, 880_000, false),
+        ];
+        let empty = BTreeSet::new();
+        assert!(matches!(
+            select_coins(&utxos, &empty, &empty, 880_010, 1_000, &[25], 1),
+            Err(BchError::InvalidTx(_))
+        ));
+        assert!(matches!(
+            select_coins_send_max(&utxos, &empty, &empty, 880_010, &[25], 1),
+            Err(BchError::InvalidTx(_))
+        ));
+        assert!(matches!(
+            select_coins_for_consolidation(&utxos, &empty, &empty, 880_010, 1),
+            Err(BchError::InvalidTx(_))
+        ));
     }
 }

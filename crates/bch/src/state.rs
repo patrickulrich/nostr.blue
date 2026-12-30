@@ -20,8 +20,9 @@ use zeroize::Zeroizing;
 use crate::coin_selection::{
     estimate_tx_bytes, outpoint_key, select_coins, select_coins_for_consolidation,
     select_coins_send_max, validate_fee_ceiling, SpendableUtxo, DEFAULT_MIN_FEE_PER_BYTE,
-    MAX_CONSOLIDATION_INPUTS, MAX_SAFE_FEE_PER_BYTE, P2PKH_COMPRESSED_INPUT_BYTES,
-    P2PKH_UNCOMPRESSED_INPUT_BYTES, UTXO_CONSOLIDATION_HINT_THRESHOLD,
+    MAINNET_COINBASE_MATURITY, MAX_CONSOLIDATION_INPUTS, MAX_SAFE_FEE_PER_BYTE,
+    P2PKH_COMPRESSED_INPUT_BYTES, P2PKH_UNCOMPRESSED_INPUT_BYTES,
+    UTXO_CONSOLIDATION_HINT_THRESHOLD,
 };
 use crate::crypto_envelope::{open_json, seal_json};
 use crate::error::{BchError, BchResult};
@@ -168,11 +169,9 @@ impl BchWalletState {
         }
 
         let spendable_sats = confirmed_spendable.saturating_add(unconfirmed_spendable);
-        let pending_outgoing_sats: u64 = self
-            .pending_outgoing
-            .values()
-            .map(|p| p.amount_sats.saturating_add(p.fee_sats))
-            .sum();
+        let pending_outgoing_sats: u64 = self.pending_outgoing.values().fold(0u64, |acc, p| {
+            acc.saturating_add(p.amount_sats).saturating_add(p.fee_sats)
+        });
         let total_sats = spendable_sats
             .saturating_add(frozen_sats)
             .saturating_add(cashtokens_sats);
@@ -716,10 +715,7 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
                 {
                     u.has_cashtokens = true;
                 }
-                if parsed.inputs.len() == 1
-                    && parsed.inputs[0].prev_txid == "00".repeat(32)
-                    && parsed.inputs[0].prev_vout == u32::MAX
-                {
+                if is_coinbase_tx(parsed) {
                     u.is_coinbase = true;
                 }
             } else if !supports_v15_tokens && !u.has_cashtokens {
@@ -1579,9 +1575,10 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
             PendingBroadcastBchTx {
                 txid: signed.txid.clone(),
                 // Self-consolidation outputs are already materialized in `synthetic_change`,
-                // so only the miner fee is outgoing (preventing balance double-counting).
+                // so external outgoing principal is 0 and `pending_outgoing_sats` counts only
+                // `fee_sats` once (preventing 2x fee display).
                 amount_sats: if is_self_consolidation {
-                    sel.fee_sats
+                    0
                 } else {
                     sel.send_amount_sats
                 },
@@ -1673,6 +1670,12 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
         let decoded_wif = decode_wif(wif, self.state.network)?;
         let client = FulcrumClient::new(transport);
         let handshake = client.ensure_handshake(self.state.network).await?;
+        let safe_tip = sanitize_chain_tip(
+            handshake.tip_height,
+            self.state.chain_tip,
+            self.clock.now_secs(),
+            self.state.network,
+        );
         let supports_v15_tokens = handshake.protocol_version >= (1, 5);
         let rate = fee_rate_override
             .unwrap_or(self.state.fee_rate_sat_per_byte)
@@ -1698,12 +1701,14 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
         let mut signing_inputs = Vec::new();
         let mut total_sats = 0u64;
         let mut skipped_tokens = 0usize;
+        let mut skipped_immature_coinbase = 0usize;
 
         for row in rows.into_iter().take(MAX_CONSOLIDATION_INPUTS) {
             if row.value_sats <= per_input_fee {
                 continue;
             }
             let mut has_tokens = row.has_token_data;
+            let mut is_immature_coinbase = false;
             if !has_tokens {
                 match client.get_raw_transaction(&row.txid).await {
                     Ok(parsed) => {
@@ -1711,6 +1716,9 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
                             && out.has_cashtokens
                         {
                             has_tokens = true;
+                        }
+                        if is_coinbase_tx(&parsed) && !is_coinbase_mature(row.height, safe_tip) {
+                            is_immature_coinbase = true;
                         }
                     }
                     Err(e) if !supports_v15_tokens => {
@@ -1726,7 +1734,13 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
                 skipped_tokens += 1;
                 continue;
             }
-            total_sats = total_sats.saturating_add(row.value_sats);
+            if is_immature_coinbase {
+                skipped_immature_coinbase += 1;
+                continue;
+            }
+            total_sats = total_sats
+                .checked_add(row.value_sats)
+                .ok_or_else(|| BchError::InvalidTx("sweep UTXO value sum overflow".into()))?;
             signing_inputs.push(SigningInputSpec {
                 prev_txid: row.txid,
                 prev_vout: row.vout,
@@ -1742,6 +1756,11 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
                 return Err(BchError::CashTokensProtected(
                     "All UTXOs on this WIF carry CashTokens and were quarantined to prevent token burn".into(),
                 ));
+            }
+            if skipped_immature_coinbase > 0 {
+                return Err(BchError::InvalidTx(format!(
+                    "All UTXOs on this WIF are immature coinbase outputs (require {MAINNET_COINBASE_MATURITY} confirmations)"
+                )));
             }
             return Err(BchError::InsufficientFunds {
                 available: 0,
@@ -1769,7 +1788,7 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
             });
         }
 
-        let lock_time = u32::try_from(handshake.tip_height).unwrap_or(0);
+        let lock_time = u32::try_from(safe_tip).unwrap_or(0);
         let signed = build_and_sign_p2pkh_tx(
             &signing_inputs,
             &[TxOutputSpec {
@@ -1828,6 +1847,12 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
         let ext_seed = mnemonic_to_seed(external_mnemonic)?;
         let client = FulcrumClient::new(transport);
         let handshake = client.ensure_handshake(self.state.network).await?;
+        let safe_tip = sanitize_chain_tip(
+            handshake.tip_height,
+            self.state.chain_tip,
+            self.clock.now_secs(),
+            self.state.network,
+        );
         let supports_v15_tokens = handshake.protocol_version >= (1, 5);
         let rate = fee_rate_override
             .unwrap_or(self.state.fee_rate_sat_per_byte)
@@ -1837,6 +1862,7 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
         let mut signing_inputs = Vec::new();
         let mut total_sats = 0u64;
         let mut skipped_tokens = 0usize;
+        let mut skipped_immature_coinbase = 0usize;
 
         for chain in [BchChain::External, BchChain::Change] {
             let mut cursor: u32 = 0;
@@ -1872,6 +1898,7 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
                             continue;
                         }
                         let mut has_tokens = row.has_token_data;
+                        let mut is_immature_coinbase = false;
                         if !has_tokens {
                             match client.get_raw_transaction(&row.txid).await {
                                 Ok(parsed) => {
@@ -1880,6 +1907,11 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
                                         && out.has_cashtokens
                                     {
                                         has_tokens = true;
+                                    }
+                                    if is_coinbase_tx(&parsed)
+                                        && !is_coinbase_mature(row.height, safe_tip)
+                                    {
+                                        is_immature_coinbase = true;
                                     }
                                 }
                                 Err(e) if !supports_v15_tokens => {
@@ -1895,6 +1927,10 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
                             skipped_tokens += 1;
                             continue;
                         }
+                        if is_immature_coinbase {
+                            skipped_immature_coinbase += 1;
+                            continue;
+                        }
                         let (sk, pk_bytes) = derive_bch_signing_key(
                             &ext_seed,
                             self.state.network,
@@ -1902,7 +1938,11 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
                             addr.chain,
                             addr.index,
                         )?;
-                        total_sats = total_sats.saturating_add(row.value_sats);
+                        total_sats = total_sats
+                            .checked_add(row.value_sats)
+                            .ok_or_else(|| {
+                                BchError::InvalidTx("sweep UTXO value sum overflow".into())
+                            })?;
                         signing_inputs.push(SigningInputSpec {
                             prev_txid: row.txid,
                             prev_vout: row.vout,
@@ -1927,6 +1967,11 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
                     "All UTXOs on the source phrase carry CashTokens and were quarantined".into(),
                 ));
             }
+            if skipped_immature_coinbase > 0 {
+                return Err(BchError::InvalidTx(format!(
+                    "All UTXOs on the source phrase are immature coinbase outputs (require {MAINNET_COINBASE_MATURITY} confirmations)"
+                )));
+            }
             return Err(BchError::InsufficientFunds {
                 available: 0,
                 required: BCH_DUST_FLOOR_SATS,
@@ -1948,7 +1993,7 @@ impl<S: BchStorage, C: BchClock> BchWalletEngine<S, C> {
             });
         }
 
-        let lock_time = u32::try_from(handshake.tip_height).unwrap_or(0);
+        let lock_time = u32::try_from(safe_tip).unwrap_or(0);
         let signed = build_and_sign_p2pkh_tx(
             &signing_inputs,
             &[TxOutputSpec {
@@ -2142,12 +2187,30 @@ pub async fn verify_payment_to_address<T: BchFulcrumTransport>(
     })
 }
 
+fn is_coinbase_tx(parsed: &ParsedRawTx) -> bool {
+    parsed.inputs.len() == 1
+        && parsed.inputs[0].prev_txid == "00".repeat(32)
+        && parsed.inputs[0].prev_vout == u32::MAX
+}
+
+fn is_coinbase_mature(utxo_height: u64, safe_tip: u64) -> bool {
+    utxo_height > 0
+        && safe_tip.saturating_sub(utxo_height).saturating_add(1) >= MAINNET_COINBASE_MATURITY
+}
+
 /// Reject absurd untrusted `chain_tip` heights from a rogue Fulcrum server so `nLockTime`
-/// can never be permanently poisoned into an unmineable future block height.
+/// can never be permanently poisoned into an unmineable future block height or cross Bitcoin's
+/// `500_000_000` Unix-timestamp locktime threshold.
 /// Mainnet checkpoint height `792_772` was mined on 2023-05-15 (`1_684_150_000` Unix secs).
 fn sanitize_chain_tip(candidate: u64, current: u64, now_secs: u64, network: BchNetwork) -> u64 {
+    const LOCKTIME_HEIGHT_MAX: u64 = 499_999_999;
     if network != BchNetwork::Mainnet {
-        return candidate.max(current);
+        let safe_current = current.min(LOCKTIME_HEIGHT_MAX);
+        return if candidate <= LOCKTIME_HEIGHT_MAX {
+            candidate.max(safe_current)
+        } else {
+            safe_current
+        };
     }
     const CHECKPOINT_HEIGHT: u64 = 792_772;
     const CHECKPOINT_TIME_SECS: u64 = 1_684_150_000;
@@ -2155,7 +2218,8 @@ fn sanitize_chain_tip(candidate: u64, current: u64, now_secs: u64, network: BchN
     let elapsed_secs = now_secs.saturating_sub(CHECKPOINT_TIME_SECS);
     let max_plausible = CHECKPOINT_HEIGHT
         .saturating_add(elapsed_secs / 300)
-        .saturating_add(20_000);
+        .saturating_add(20_000)
+        .min(LOCKTIME_HEIGHT_MAX);
     let safe_current = if current <= max_plausible {
         current
     } else {
@@ -3013,5 +3077,126 @@ mod tests {
         assert_eq!(settled_bal.spendable_sats, expected_spendable);
         assert!(engine.state().pending_spent_outpoints.is_empty());
         assert!(engine.state().pending_outgoing.is_empty());
+    }
+
+    #[tokio::test]
+    async fn self_consolidation_pending_outgoing_counts_fee_once_and_sweep_hardens_locktime_and_coinbase() {
+        let storage = Arc::new(MemStorage(Mutex::new(HashMap::new())));
+        let clock = Arc::new(FixedClock(1_750_000_000));
+        let mut engine = BchWalletEngine::load_or_create(
+            TEST_MNEMONIC,
+            BchNetwork::Chipnet,
+            "bch_p2_27_test",
+            storage,
+            clock,
+        )
+        .await
+        .unwrap();
+
+        let recv0 = engine.current_receive_address().unwrap();
+        let mock = MockFulcrum::new();
+        mock.unspents.lock().unwrap().insert(
+            recv0.scripthash.clone(),
+            vec![
+                json!({ "tx_hash": "81".repeat(32), "tx_pos": 0, "value": 5_000, "height": 879_990 }),
+                json!({ "tx_hash": "82".repeat(32), "tx_pos": 0, "value": 6_000, "height": 879_991 }),
+            ],
+        );
+        engine.sync(&mock).await.unwrap();
+
+        // 1. Self-consolidation must report 1x fee (NOT 2x fee!) in pending_outgoing_sats.
+        let cons = engine.consolidate_utxos(&mock, Some(1)).await.unwrap();
+        let bal = engine.balance_summary();
+        assert_eq!(
+            bal.pending_outgoing_sats, cons.fee_sats,
+            "self-consolidation pending_outgoing_sats must equal 1x fee"
+        );
+        let wal = engine.state().pending_outgoing.get(&cons.txid).unwrap();
+        assert_eq!(wal.amount_sats, 0);
+        assert_eq!(wal.fee_sats, cons.fee_sats);
+
+        // 2. sanitize_chain_tip caps lock_time strictly below 500_000_000 on every network.
+        assert!(
+            sanitize_chain_tip(600_000_000, 880_000, 1_750_000_000, BchNetwork::Chipnet)
+                < 500_000_000
+        );
+        assert!(
+            sanitize_chain_tip(600_000_000, 880_000, 1_750_000_000, BchNetwork::Mainnet)
+                < 500_000_000
+        );
+
+        // 3. Sweep rejects immature coinbase UTXOs (< 100 confs) and sanitizes absurd tip_height
+        //    in nLockTime.
+        // Build a valid compressed testnet/chipnet WIF via `bitcoin::PrivateKey`.
+        let wif_sk = bitcoin::secp256k1::SecretKey::from_slice(&[0x42u8; 32]).unwrap();
+        let wif = bitcoin::PrivateKey::new(wif_sk, bitcoin::Network::Testnet).to_wif();
+        let decoded_wif = decode_wif(&wif, BchNetwork::Chipnet).unwrap();
+
+        // Craft a minimal valid serialized coinbase transaction paying `decoded_wif.script_pubkey`.
+        let mut raw_cb = Vec::new();
+        raw_cb.extend_from_slice(&2i32.to_le_bytes()); // version
+        raw_cb.push(1); // 1 input
+        raw_cb.extend_from_slice(&[0u8; 32]); // null prev_txid
+        raw_cb.extend_from_slice(&u32::MAX.to_le_bytes()); // coinbase vout 0xffffffff
+        raw_cb.push(4); // scriptSig len
+        raw_cb.extend_from_slice(&[0x03, 0x01, 0x02, 0x03]); // dummy coinbase scriptSig
+        raw_cb.extend_from_slice(&u32::MAX.to_le_bytes()); // sequence
+        raw_cb.push(1); // 1 output
+        raw_cb.extend_from_slice(&50_000u64.to_le_bytes()); // value
+        raw_cb.push(decoded_wif.script_pubkey.len() as u8);
+        raw_cb.extend_from_slice(&decoded_wif.script_pubkey);
+        raw_cb.extend_from_slice(&0u32.to_le_bytes()); // locktime
+        let cb_hex = hex::encode(&raw_cb);
+        let cb_txid = crate::tx::compute_txid_hex(&raw_cb);
+
+        let sweep_mock = MockFulcrum::new();
+        // Inject absurd tip_height > 500_000_000 into cached handshake to verify nLockTime sanitization.
+        *sweep_mock.handshake.lock().unwrap() = Some(FulcrumHandshake {
+            server_software: "Fulcrum 1.9.1".into(),
+            protocol_version: (1, 5),
+            tip_height: 999_999_999,
+            tip_hash: None,
+            checkpoint_verified: true,
+        });
+        sweep_mock
+            .raw_txs
+            .lock()
+            .unwrap()
+            .insert(cb_txid.clone(), cb_hex);
+        // Coinbase mined at height 879_950 while engine.state.chain_tip is 880_000 -> 51 confs (< 100!).
+        sweep_mock.unspents.lock().unwrap().insert(
+            decoded_wif.scripthash.clone(),
+            vec![json!({
+                "tx_hash": cb_txid,
+                "tx_pos": 0,
+                "value": 50_000,
+                "height": 879_950
+            })],
+        );
+
+        let immature_err = engine.sweep_wif(&sweep_mock, &wif, Some(1)).await;
+        assert!(
+            matches!(immature_err, Err(BchError::InvalidTx(ref msg)) if msg.contains("immature coinbase")),
+            "immature coinbase UTXO must be rejected during sweep, got: {immature_err:?}"
+        );
+
+        // Once the same coinbase reaches >= 100 confirmations (height 879_800 vs tip 880_000),
+        // sweep succeeds AND nLockTime is sanitized below 500_000_000!
+        sweep_mock.unspents.lock().unwrap().insert(
+            decoded_wif.scripthash.clone(),
+            vec![json!({
+                "tx_hash": cb_txid,
+                "tx_pos": 0,
+                "value": 50_000,
+                "height": 879_800
+            })],
+        );
+        let swept = engine.sweep_wif(&sweep_mock, &wif, Some(1)).await.unwrap();
+        let parsed_swept =
+            crate::tx::parse_raw_tx_hex(&swept.raw_tx_hex, Some(&swept.txid)).unwrap();
+        assert_eq!(
+            parsed_swept.lock_time, 880_000,
+            "poisoned handshake.tip_height must be sanitized before setting nLockTime"
+        );
     }
 }

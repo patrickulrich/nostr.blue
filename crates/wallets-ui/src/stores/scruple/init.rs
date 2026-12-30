@@ -771,6 +771,8 @@ pub async fn init_wallet() -> Result<(), String> {
             l1_next_change_hwm: prefs.l1_next_change_hwm,
             legacy_unsent_tips,
             skip_mint_quote_ids,
+            subseed_index: None,
+            subseed_token: None,
         },
         |_| {},
     )
@@ -883,17 +885,64 @@ pub async fn join_federation(
     gateway_url: &str,
     cors_proxy_url: Option<&str>,
 ) -> Result<String, String> {
-    let gateway_url = gateway_url.to_string();
+    join_federation_pinned(&[gateway_url.to_string()], cors_proxy_url, None).await
+}
+
+/// Join a SIP-0002 federation from one or more bootstrap guardian URLs with optional
+/// `expected_fed_id_hex` pinning (`SCR-10`). Verifies the derived `federation_id` inside
+/// the engine BEFORE mutating wallet state or persisting to the encrypted vault.
+pub async fn join_federation_pinned(
+    gateway_urls: &[String],
+    cors_proxy_url: Option<&str>,
+    expected_fed_id_hex: Option<&str>,
+) -> Result<String, String> {
+    let raw_urls: Vec<String> = gateway_urls.to_vec();
     let cors_proxy_url = cors_proxy_url.map(str::to_string);
+    let expected_fed_id = expected_fed_id_hex
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase());
     let session_gen = auth_store::session_generation();
     run_detached_wallet_op("scruple_join_federation", async move {
+        if let Some(ref exp) = expected_fed_id
+            && (exp.len() != 64 || !exp.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Err("Expected federation ID must be a 64-character hex string".to_string());
+        }
         let allow_onion = crate::platform::http::is_proxy_active();
-        let canonical = validate_untrusted_gateway_url(
-            &gateway_url,
-            GatewayUrlPolicy::strict_mainnet(allow_onion),
-        )
-        .map_err(|e| record_scruple_error(&e))?;
-        super::transport::verify_untrusted_gateway_dns(&canonical).await?;
+        let mut canonical_urls: Vec<String> = Vec::new();
+        let mut first_err: Option<String> = None;
+        for raw in &raw_urls {
+            match validate_untrusted_gateway_url(raw, GatewayUrlPolicy::strict_mainnet(allow_onion))
+            {
+                Ok(canonical) => {
+                    if canonical_urls.iter().any(|u| u.eq_ignore_ascii_case(&canonical)) {
+                        continue;
+                    }
+                    match super::transport::verify_untrusted_gateway_dns(&canonical).await {
+                        Ok(()) => canonical_urls.push(canonical),
+                        Err(e) => {
+                            if first_err.is_none() {
+                                first_err = Some(e);
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(record_scruple_error(&e));
+                    }
+                }
+            }
+        }
+        let Some((first_canonical, rest_canonical)) = canonical_urls.split_first() else {
+            return Err(first_err.unwrap_or_else(|| {
+                "At least one valid HTTPS guardian URL is required".to_string()
+            }));
+        };
+        let is_default = canonical_urls
+            .iter()
+            .any(|u| u.eq_ignore_ascii_case(DEFAULT_FEDERATION_URL));
 
         let _op = acquire_operation("Joining federation…").await;
         ensure_session_current(session_gen, "join_federation")?;
@@ -914,8 +963,10 @@ pub async fn join_federation(
             });
         let resp = call_scruple_engine_result(
             ScrupleWorkerRequest::JoinFederation {
-                canonical_url: canonical.clone(),
+                canonical_url: first_canonical.clone(),
+                additional_urls: rest_canonical.to_vec(),
                 effective_cors_proxy: effective_proxy,
+                expected_fed_id_hex: expected_fed_id,
             },
             |_| {},
         )
@@ -933,7 +984,6 @@ pub async fn join_federation(
             apply_snapshot_to_signals(*snapshot);
         }
 
-        let is_default = canonical.eq_ignore_ascii_case(DEFAULT_FEDERATION_URL);
         let proxy_owned = cors_proxy_url
             .as_deref()
             .map(str::trim)
@@ -2527,6 +2577,7 @@ pub async fn full_wallet_restore(
                 mint_claim_counter_hwm: prefs.mint_claim_counter_hwm.clone(),
                 l1_next_receive_hwm: prefs.l1_next_receive_hwm,
                 l1_next_change_hwm: prefs.l1_next_change_hwm,
+                subseed_index: None,
             },
             |_| {},
         )

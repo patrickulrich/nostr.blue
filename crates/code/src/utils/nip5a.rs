@@ -133,14 +133,12 @@ pub fn pubkey_hex_to_base36(hex: &str) -> String {
 
 pub fn build_nsite_url(gateway: &str, pubkey: &str, d_tag: Option<&str>) -> String {
     let base = gateway.trim_end_matches('/');
-    let host = match url::Url::parse(base) {
-        Ok(u) => u.host_str().unwrap_or("nsite.lol").to_string(),
-        Err(_) => "nsite.lol".to_string(),
-    };
-    let protocol = if base.starts_with("https://") {
-        "https:"
-    } else {
-        "http:"
+    let (protocol, host) = match url::Url::parse(base) {
+        Ok(u) if matches!(u.scheme(), "https" | "http") => (
+            format!("{}:", u.scheme()),
+            u.host_str().unwrap_or("nsite.lol").to_string(),
+        ),
+        _ => ("https:".to_string(), "nsite.lol".to_string()),
     };
 
     match d_tag {
@@ -157,7 +155,10 @@ pub fn build_nsite_url(gateway: &str, pubkey: &str, d_tag: Option<&str>) -> Stri
         }
         Some(d) => {
             let b36 = pubkey_hex_to_base36(pubkey);
-            if b36.is_empty() {
+            if b36.is_empty()
+                || !nostrblue_protocol::nsite::is_valid_nsite_d_tag(d)
+                || b36.len() + d.len() > nostrblue_protocol::nsite::MAX_DNS_LABEL_LEN
+            {
                 format!("{protocol}//{host}/")
             } else {
                 format!("{protocol}//{b36}{d}.{host}/")
@@ -349,5 +350,39 @@ mod tests {
         assert!(!is_static_file("node_modules/foo.js"));
         assert!(!is_static_file(".git/config"));
         assert!(!is_static_file("README"));
+    }
+
+    #[test]
+    fn test_build_nsite_url_rejects_host_hijacking_d_tags() {
+        let pk = "266815e0c9210dfa324c6cba3573b14bee49da4209a9456f9484e5106cd408a5";
+        let b36 = pubkey_hex_to_base36(pk);
+        assert_eq!(
+            build_nsite_url(DEFAULT_GATEWAY, pk, Some("blog")),
+            format!("https://{b36}blog.nsite.lol/")
+        );
+
+        for hostile in [
+            "@evil.com#",
+            ".evil.com",
+            "a.b",
+            "foo/bar",
+            "foo:8080",
+            "UPPER",
+            "-leading",
+            "trailing-",
+            "a\nb",
+            "a\0b",
+            "too-long-12345",
+            &"a".repeat(64),
+        ] {
+            let url = build_nsite_url(DEFAULT_GATEWAY, pk, Some(hostile));
+            assert_eq!(
+                url, "https://nsite.lol/",
+                "hostile d_tag={hostile:?} must not be interpolated into host"
+            );
+            let parsed = url::Url::parse(&url).expect("valid fallback URL");
+            assert_eq!(parsed.host_str(), Some("nsite.lol"));
+            assert_eq!(parsed.username(), "");
+        }
     }
 }

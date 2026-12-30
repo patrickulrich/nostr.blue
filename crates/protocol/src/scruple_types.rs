@@ -1863,6 +1863,9 @@ pub struct ScrupleProjectedSnapshot {
     pub mint_claim_counter_hwm: BTreeMap<String, u32>,
     pub l1_next_receive_hwm: u32,
     pub l1_next_change_hwm: u32,
+    /// Active SIP-0003 sub-seed slot (`Some(idx >= 1)`) when isolated from the raw 24-word root seed.
+    #[serde(default)]
+    pub subseed_index: Option<u32>,
 }
 
 // ============================================================================
@@ -1915,6 +1918,12 @@ pub enum ScrupleWorkerRequest {
         l1_next_change_hwm: u32,
         legacy_unsent_tips: Vec<StoredUnsentTipRecord>,
         skip_mint_quote_ids: Vec<String>,
+        /// Optional SIP-0003 child sub-seed slot index (`>= 1`) derived from `mnemonic`.
+        #[serde(default)]
+        subseed_index: Option<u32>,
+        /// Optional portable SIP-0003 `xslsubA...` sub-seed envelope (takes precedence over `mnemonic` for eCash).
+        #[serde(default)]
+        subseed_token: Option<String>,
     },
     EnsureFreshAndSnapshot {
         owner_pubkey: String,
@@ -1946,7 +1955,11 @@ pub enum ScrupleWorkerRequest {
     },
     JoinFederation {
         canonical_url: String,
+        #[serde(default)]
+        additional_urls: Vec<String>,
         effective_cors_proxy: Option<String>,
+        #[serde(default)]
+        expected_fed_id_hex: Option<String>,
     },
     RemoveFederation {
         fed_id_hex: String,
@@ -2112,6 +2125,8 @@ pub enum ScrupleWorkerRequest {
         mint_claim_counter_hwm: BTreeMap<String, u32>,
         l1_next_receive_hwm: u32,
         l1_next_change_hwm: u32,
+        #[serde(default)]
+        subseed_index: Option<u32>,
     },
     MergeHistoricalTipActivity {
         records: Vec<EcashTxRecord>,

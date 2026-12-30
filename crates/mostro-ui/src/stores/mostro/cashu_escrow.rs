@@ -4,7 +4,7 @@
 //! `#[cfg(feature = "cashu")]`. Non-`cashu` builds (`playstore`) retain pure
 //! wire helpers, manual 2-of-3 token submission, and P2P signature parsing.
 
-use super::client::{resolve_effective_pow_for_action, send_mostro_message};
+use super::client::{resolve_effective_pow_for_action_from_sender, send_mostro_message};
 use super::flow;
 use super::keys;
 use super::node_config::{self, MostroNodeConfig};
@@ -202,7 +202,14 @@ pub async fn submit_cashu_escrow_proof(
         lock_proof,
     );
     let sent_action = message.get_inner_message_kind().action.clone();
-    let pow = resolve_effective_pow_for_action(&node, node_pk, &sent_action).await;
+    let trade_pk_hex = trade_keys.public_key().to_hex();
+    let pow = resolve_effective_pow_for_action_from_sender(
+        &node,
+        node_pk,
+        &sent_action,
+        Some(&trade_pk_hex),
+    )
+    .await;
     let signing_identity = mostro_keys.signing_identity_keys(&trade_keys, trade.privacy_mode);
 
     if let Some(client) = crate::stores::nostr_client::get_client() {

@@ -193,6 +193,10 @@ fn default_melt_speed() -> MeltSpeed {
     MeltSpeed::Batched
 }
 
+fn default_next_subseed_index() -> u32 {
+    1
+}
+
 /// Serializable representation of a [`CompactNote`] for write-ahead receive recovery.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersistedCompactNote {
@@ -524,6 +528,16 @@ pub struct EcashWalletState {
     pub tx_history: Vec<EcashTxRecord>,
     #[serde(default)]
     pub next_local_seq: u64,
+    /// Optional SIP-0003 child sub-seed slot index (`>= 1`); `None` for primary / legacy root-seed vaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subseed_index: Option<u32>,
+    /// Next sequential SIP-0003 child sub-seed slot to allocate on a primary wallet (`>= 1`).
+    #[serde(default = "default_next_subseed_index")]
+    pub next_subseed_index: u32,
+    /// True after restoring a primary wallet from raw 24 words until the caller explicitly
+    /// confirms the starting sub-seed slot (`confirm_next_subseed_index`, SIP-0003 §3.5).
+    #[serde(default)]
+    pub subseed_index_needs_confirmation: bool,
 }
 
 impl EcashWalletState {
@@ -551,6 +565,9 @@ impl EcashWalletState {
             completed_receives: BTreeMap::new(),
             tx_history: Vec::new(),
             next_local_seq: 1,
+            subseed_index: None,
+            next_subseed_index: 1,
+            subseed_index_needs_confirmation: false,
         }
     }
 

@@ -5,7 +5,7 @@
 //! newest-first globally deduplicated address history, and 0-conf DSProof queries.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use scruple_cash_core::Network;
@@ -15,13 +15,12 @@ use serde_json::{json, Value};
 use crate::error::{ScrupleError, ScrupleResult};
 use crate::onchain::coin_selection::SpendableUtxo;
 use crate::onchain::fees::{FeeHistogramEntry, FeeRatePresets};
-use crate::onchain::tx::{
-    expected_genesis_hash, validate_compact_target_bits, verify_block_header_hex, OutPoint,
-};
+use crate::onchain::tx::{expected_genesis_hash, verify_block_header_hex, OutPoint};
 use crate::traits::ScrupleTransport;
 use crate::{Hash32, L1_DUST_FLOOR_GRAINS, MAINNET_COINBASE_MATURITY, MIN_RELAY_FEE_PER_BYTE};
 
 const DEFAULT_MAX_BATCH_SIZE: usize = 100;
+const MAX_ALLOWED_BATCH_SIZE: usize = 500;
 const DEFAULT_MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const DEFAULT_MAX_FEE_RATE_PER_BYTE: u64 = 10_000;
 
@@ -177,7 +176,7 @@ pub struct BlockHeaderSummary {
 
 impl BlockHeaderSummary {
     /// Cryptographically validate header integrity (`BLAKE3("scruple-header-v1", hex) == hash`,
-    /// canonical compact `target_bits`, and matching fields when `hex` is provided).
+    /// canonical compact `target_bits`, and matching fields). Fails CLOSED if `hex` is absent.
     pub fn verify_integrity(&self) -> Result<(), String> {
         if !is_64_hex(self.hash.trim())
             || !is_64_hex(self.prev_hash.trim())
@@ -185,21 +184,23 @@ impl BlockHeaderSummary {
         {
             return Err("block header contains non-64-hex hash field".into());
         }
-        if let Some(ref hex_str) = self.hex {
-            verify_block_header_hex(
-                hex_str,
-                &self.hash,
-                &self.prev_hash,
-                &self.merkle_root,
-                self.timestamp,
-                self.target_bits,
-                self.nonce,
-            )?;
-        } else if let Some(bits) = self.target_bits
-            && !validate_compact_target_bits(bits)
-        {
-            return Err(format!("invalid compact target_bits 0x{bits:08x}"));
-        }
+        let hex_str = self
+            .hex
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                "block header missing raw hex for cryptographic SPV verification".to_string()
+            })?;
+        verify_block_header_hex(
+            hex_str,
+            &self.hash,
+            &self.prev_hash,
+            &self.merkle_root,
+            self.timestamp,
+            self.target_bits,
+            self.nonce,
+        )?;
         Ok(())
     }
 }
@@ -450,7 +451,7 @@ pub struct ElectrumClient<T: ScrupleTransport> {
     expected_network: Option<Network>,
     transport: Arc<T>,
     next_id: AtomicU64,
-    max_batch_size: usize,
+    max_batch_size: AtomicUsize,
     max_response_bytes: usize,
     max_fee_rate_per_byte: u64,
 }
@@ -463,7 +464,7 @@ impl<T: ScrupleTransport> ElectrumClient<T> {
             expected_network,
             transport,
             next_id: AtomicU64::new(1),
-            max_batch_size: DEFAULT_MAX_BATCH_SIZE,
+            max_batch_size: AtomicUsize::new(DEFAULT_MAX_BATCH_SIZE),
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
             max_fee_rate_per_byte: DEFAULT_MAX_FEE_RATE_PER_BYTE,
         }
@@ -471,6 +472,21 @@ impl<T: ScrupleTransport> ElectrumClient<T> {
 
     pub fn base_url(&self) -> &str {
         &self.base_url
+    }
+
+    /// Current effective JSON-RPC batch chunk size (respecting server-advertised `max_batch_size`).
+    pub fn effective_max_batch_size(&self) -> usize {
+        self.max_batch_size
+            .load(Ordering::Relaxed)
+            .clamp(1, MAX_ALLOWED_BATCH_SIZE)
+    }
+
+    /// Update the client's batch chunk size (clamped to `[1, 500]`).
+    pub fn set_max_batch_size(&self, max_batch_size: usize) {
+        self.max_batch_size.store(
+            max_batch_size.clamp(1, MAX_ALLOWED_BATCH_SIZE),
+            Ordering::Relaxed,
+        );
     }
 
     async fn post_rpc(&self, body: &str) -> ScrupleResult<Vec<u8>> {
@@ -530,8 +546,9 @@ impl<T: ScrupleTransport> ElectrumClient<T> {
         if calls.is_empty() {
             return Ok(Vec::new());
         }
+        let chunk_size = self.effective_max_batch_size();
         let mut out = Vec::with_capacity(calls.len());
-        for chunk in calls.chunks(self.max_batch_size) {
+        for chunk in calls.chunks(chunk_size) {
             let mut ids = Vec::with_capacity(chunk.len());
             let mut payload = Vec::with_capacity(chunk.len());
             for (method, params) in chunk {
@@ -592,36 +609,51 @@ impl<T: ScrupleTransport> ElectrumClient<T> {
             });
         }
         let expected_genesis = hex::encode(expected_genesis_hash(network));
-        if let Some(ref server_genesis) = features.genesis_hash {
-            let trimmed = server_genesis.trim();
-            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case(&expected_genesis) {
-                return Err(ScrupleError::NetworkMismatch {
-                    expected: format!("{} (genesis {expected_genesis})", network_name(network)),
-                    actual: format!("{} (genesis {trimmed})", network_name(network)),
-                });
-            }
+        let server_genesis = features
+            .genesis_hash
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                ScrupleError::InvalidResponse(
+                    "scruple-electrum server.features missing required genesis_hash".into(),
+                )
+            })?;
+        if !server_genesis.eq_ignore_ascii_case(&expected_genesis) {
+            return Err(ScrupleError::NetworkMismatch {
+                expected: format!("{} (genesis {expected_genesis})", network_name(network)),
+                actual: format!("{} (genesis {server_genesis})", network_name(network)),
+            });
+        }
+        if let Some(server_max_batch) = features.max_batch_size {
+            self.set_max_batch_size(server_max_batch);
         }
 
-        let mut height = 0u64;
-        let mut node_height = None;
-        let mut indexer_lagging = false;
-        let mut best_block_hash = None;
-        let mut mempool_count = None;
         let health_url = format!("{}/health", self.base_url);
         // `scruple-electrum` returns valid health JSON on both HTTP 200 and HTTP 503 (when lagging > 10 blocks).
-        if let Ok(resp) = self.transport.get(&health_url).await
-            && ((200..300).contains(&resp.status) || resp.status == 503)
-            && resp.body.len() <= 65_536
-            && let Ok(h) = serde_json::from_slice::<HealthDto>(&resp.body)
-        {
-            if let Some(ht) = h.height {
-                height = ht;
-            }
-            node_height = h.node_height;
-            indexer_lagging = resp.status == 503 || h.synced == Some(false);
-            best_block_hash = h.tip_hash.or(h.best_block_hash);
-            mempool_count = h.mempool_txs;
+        // Never silently report `height = 0` when `/health` fails or omits `height` (`SCR-09`).
+        let resp = self.transport.get(&health_url).await?;
+        if !((200..300).contains(&resp.status) || resp.status == 503) {
+            return Err(ScrupleError::Transport(format!(
+                "electrum GET /health failed with HTTP {}",
+                resp.status
+            )));
         }
+        if resp.body.len() > 65_536 {
+            return Err(ScrupleError::InvalidResponse(format!(
+                "electrum /health response {} bytes exceeds 65536-byte cap",
+                resp.body.len()
+            )));
+        }
+        let h: HealthDto = serde_json::from_slice(&resp.body)
+            .map_err(|e| ScrupleError::InvalidResponse(format!("electrum /health JSON decode: {e}")))?;
+        let height = h.height.ok_or_else(|| {
+            ScrupleError::InvalidResponse("electrum /health response missing chain height".into())
+        })?;
+        let node_height = h.node_height;
+        let indexer_lagging = resp.status == 503 || h.synced == Some(false);
+        let best_block_hash = h.tip_hash.or(h.best_block_hash);
+        let mempool_count = h.mempool_txs;
 
         Ok(ChainTipInfo {
             network,
@@ -635,8 +667,10 @@ impl<T: ScrupleTransport> ElectrumClient<T> {
             min_relay_fee_per_byte: features
                 .min_relay_fee_per_byte
                 .max(MIN_RELAY_FEE_PER_BYTE),
-            genesis_hash: features.genesis_hash.or(Some(expected_genesis)),
-            max_batch_size: features.max_batch_size,
+            genesis_hash: Some(server_genesis.to_ascii_lowercase()),
+            max_batch_size: features
+                .max_batch_size
+                .map(|sz| sz.clamp(1, MAX_ALLOWED_BATCH_SIZE)),
             max_subscriptions: features.max_subscriptions,
             indexer_lagging,
             node_height,
@@ -1059,6 +1093,7 @@ mod tests {
             let result = match method {
                 "server.features" => json!({
                     "network": "mainnet",
+                    "genesis_hash": hex::encode(expected_genesis_hash(Network::Mainnet)),
                     "coinbase_maturity": 24,
                     "dust_floor": 5000,
                     "min_relay_fee_per_byte": 1
@@ -1339,5 +1374,147 @@ mod tests {
         assert_eq!(tip.best_block_hash, None);
         assert_eq!(tip.max_batch_size, Some(100));
         assert_eq!(tip.max_subscriptions, Some(500));
+    }
+
+    #[tokio::test]
+    async fn fails_closed_on_missing_genesis_health_failure_missing_hex_and_clamps_batch() {
+        use std::sync::Mutex;
+
+        // 1. Missing/empty genesis_hash MUST fail closed (`P2-24`).
+        struct MissingGenesisTransport {
+            empty_str: bool,
+        }
+        #[async_trait(?Send)]
+        impl ScrupleTransport for MissingGenesisTransport {
+            async fn get(&self, _url: &str) -> Result<HttpResponse, TransportError> {
+                Ok(HttpResponse {
+                    status: 200,
+                    body: br#"{"height":10,"tip_hash":"aa"}"#.to_vec(),
+                })
+            }
+            async fn post_json(&self, _url: &str, body_json: &str) -> Result<HttpResponse, TransportError> {
+                let v: Value = serde_json::from_str(body_json).unwrap();
+                let id = v["id"].as_u64().unwrap();
+                let res = if self.empty_str {
+                    json!({"network":"mainnet","genesis_hash":"   "})
+                } else {
+                    json!({"network":"mainnet"})
+                };
+                Ok(HttpResponse {
+                    status: 200,
+                    body: serde_json::to_vec(&json!({"jsonrpc":"2.0","id":id,"result":res})).unwrap(),
+                })
+            }
+        }
+        let c_none = ElectrumClient::new(
+            "https://electrum.scruple.money",
+            Some(Network::Mainnet),
+            Arc::new(MissingGenesisTransport { empty_str: false }),
+        );
+        assert!(c_none.get_chain_info().await.is_err());
+        let c_empty = ElectrumClient::new(
+            "https://electrum.scruple.money",
+            Some(Network::Mainnet),
+            Arc::new(MissingGenesisTransport { empty_str: true }),
+        );
+        assert!(c_empty.get_chain_info().await.is_err());
+
+        // 2. SPV BlockHeaderSummary::verify_integrity() MUST fail closed when `hex` is None (`P2-24`).
+        let no_hex = BlockHeaderSummary {
+            height: 10,
+            hash: "11".repeat(32),
+            prev_hash: "22".repeat(32),
+            merkle_root: "33".repeat(32),
+            timestamp: 1_796_421_900,
+            target_bits: Some(0x1e0fffff),
+            nonce: Some(1),
+            hex: None,
+        };
+        assert!(no_hex.verify_integrity().is_err());
+
+        // 3. Failed `/health` MUST return Err instead of silently reporting height = 0 (`P2-37`).
+        struct FailingHealthAndSmallBatchTransport {
+            fail_health: bool,
+            observed_batch_lens: Mutex<Vec<usize>>,
+        }
+        #[async_trait(?Send)]
+        impl ScrupleTransport for FailingHealthAndSmallBatchTransport {
+            async fn get(&self, url: &str) -> Result<HttpResponse, TransportError> {
+                if url.ends_with("/health") {
+                    if self.fail_health {
+                        return Ok(HttpResponse {
+                            status: 502,
+                            body: b"bad gateway".to_vec(),
+                        });
+                    }
+                    return Ok(HttpResponse {
+                        status: 200,
+                        body: br#"{"height":4242,"tip_hash":"abcd"}"#.to_vec(),
+                    });
+                }
+                Ok(HttpResponse { status: 404, body: vec![] })
+            }
+            async fn post_json(&self, _url: &str, body_json: &str) -> Result<HttpResponse, TransportError> {
+                let v: Value = serde_json::from_str(body_json).unwrap();
+                if let Some(arr) = v.as_array() {
+                    self.observed_batch_lens.lock().unwrap().push(arr.len());
+                    let resp: Vec<Value> = arr
+                        .iter()
+                        .map(|item| {
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": item["id"],
+                                "result": []
+                            })
+                        })
+                        .collect();
+                    return Ok(HttpResponse {
+                        status: 200,
+                        body: serde_json::to_vec(&resp).unwrap(),
+                    });
+                }
+                let id = v["id"].as_u64().unwrap();
+                Ok(HttpResponse {
+                    status: 200,
+                    body: serde_json::to_vec(&json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "network": "mainnet",
+                            "genesis_hash": hex::encode(expected_genesis_hash(Network::Mainnet)),
+                            "max_batch_size": 2
+                        }
+                    }))
+                    .unwrap(),
+                })
+            }
+        }
+        let fail_t = Arc::new(FailingHealthAndSmallBatchTransport {
+            fail_health: true,
+            observed_batch_lens: Mutex::new(Vec::new()),
+        });
+        let fail_client = ElectrumClient::new(
+            "https://electrum.scruple.money",
+            Some(Network::Mainnet),
+            fail_t,
+        );
+        assert!(fail_client.get_chain_info().await.is_err());
+
+        // 4. `ElectrumClient` updates & respects server-advertised `max_batch_size = 2` (`P2-37`).
+        let small_t = Arc::new(FailingHealthAndSmallBatchTransport {
+            fail_health: false,
+            observed_batch_lens: Mutex::new(Vec::new()),
+        });
+        let small_client = ElectrumClient::new(
+            "https://electrum.scruple.money",
+            Some(Network::Mainnet),
+            Arc::clone(&small_t),
+        );
+        let tip = small_client.get_chain_info().await.unwrap();
+        assert_eq!(tip.height, 4242);
+        assert_eq!(small_client.effective_max_batch_size(), 2);
+        let addrs: Vec<(String, u32)> = (0..5u32).map(|i| (format!("{i:064x}"), i)).collect();
+        let _ = small_client.get_utxos(&addrs).await.unwrap();
+        assert_eq!(*small_t.observed_batch_lens.lock().unwrap(), vec![2, 2, 1]);
     }
 }

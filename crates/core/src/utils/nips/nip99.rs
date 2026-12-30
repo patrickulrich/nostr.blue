@@ -1381,10 +1381,37 @@ pub fn parse_product(event: &Event) -> Result<Product, String> {
         .filter(|a| a.starts_with("30405:"))
         .map(|a| nostrblue_protocol::nip99_commerce::normalize_coordinate(&a).unwrap_or(a))
         .collect();
-    let parent_product = tag_values(event, "a")
-        .into_iter()
-        .find(|a| a.starts_with("30402:"))
-        .map(|a| nostrblue_protocol::nip99_commerce::normalize_coordinate(&a).unwrap_or(a));
+    // Only bind `parent_product` on genuine `ProductType::Variation` events, and
+    // reject ambiguous/conflicting multi-parent references rather than silently
+    // picking an arbitrary tag (`CM-PROD-15`).
+    let parent_product = if product_type == ProductType::Variation {
+        let own_coord = nostrblue_protocol::nip99_commerce::normalize_coordinate(&coordinate)
+            .unwrap_or_else(|| coordinate.to_ascii_lowercase());
+        let mut distinct_parents: Vec<String> = Vec::new();
+        for raw_a in tag_values(event, "a") {
+            let trimmed = raw_a.trim();
+            if !trimmed.starts_with("30402:") {
+                continue;
+            }
+            let Some(norm) = nostrblue_protocol::nip99_commerce::normalize_coordinate(trimmed)
+            else {
+                continue;
+            };
+            if norm == own_coord {
+                continue;
+            }
+            if !distinct_parents.iter().any(|existing| existing == &norm) {
+                distinct_parents.push(norm);
+            }
+        }
+        if distinct_parents.len() == 1 {
+            distinct_parents.into_iter().next()
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let location = tag_value(event, "location");
     let geohash = tag_value(event, "g");
     let weight = parse_weight_tag(event, "weight");
@@ -1455,7 +1482,16 @@ pub fn parse_collection(event: &Event) -> Result<ProductCollection, String> {
     let title = tag_value(event, "title").ok_or("Missing required 'title' tag")?;
     let products = tag_values(event, "a")
         .into_iter()
-        .filter(|a| a.starts_with("30402:"))
+        .filter_map(|a| {
+            let trimmed = a.trim();
+            if !trimmed.starts_with("30402:") {
+                return None;
+            }
+            Some(
+                nostrblue_protocol::nip99_commerce::normalize_coordinate(trimmed)
+                    .unwrap_or_else(|| trimmed.to_string()),
+            )
+        })
         .collect();
     let coordinate = format!("{}:{}:{}", KIND_COLLECTION, pubkey, d_tag);
     let naddr = build_naddr(KIND_COLLECTION, &pubkey, &d_tag).unwrap_or_default();
@@ -2234,5 +2270,141 @@ mod tests {
         assert!(ship_opt.to_sats().is_none());
         ship_opt.base_price = 0.0;
         assert_eq!(ship_opt.to_sats(), Some(0));
+    }
+
+    #[test]
+    fn parse_collection_validates_http_image_urls_and_normalizes_product_coords() {
+        let merch = Keys::generate();
+        let pk_hex = merch.public_key().to_hex();
+        let upper_pk = pk_hex.to_ascii_uppercase();
+
+        let js_col = EventBuilder::new(Kind::Custom(KIND_COLLECTION), "")
+            .tags([
+                Tag::identifier("col-js"),
+                Tag::custom("title", ["Unsafe JS"]),
+                Tag::custom("image", ["javascript:alert(1)"]),
+                Tag::custom("a", [format!("  30402:{upper_pk}:item-1  ")]),
+            ])
+            .finalize(&merch)
+            .unwrap();
+        let parsed_js = parse_collection(&js_col).unwrap();
+        assert_eq!(parsed_js.image, None);
+        assert_eq!(parsed_js.products, vec![format!("30402:{pk_hex}:item-1")]);
+
+        let data_col = EventBuilder::new(Kind::Custom(KIND_COLLECTION), "")
+            .tags([
+                Tag::identifier("col-data"),
+                Tag::custom("title", ["Unsafe Data"]),
+                Tag::custom("image", ["data:image/svg+xml;base64,PHN2Zz4="]),
+            ])
+            .finalize(&merch)
+            .unwrap();
+        assert_eq!(parse_collection(&data_col).unwrap().image, None);
+
+        let https_col = EventBuilder::new(Kind::Custom(KIND_COLLECTION), "")
+            .tags([
+                Tag::identifier("col-ok"),
+                Tag::custom("title", ["Safe HTTPS"]),
+                Tag::custom("image", ["https://cdn.example.com/banner.webp"]),
+            ])
+            .finalize(&merch)
+            .unwrap();
+        assert_eq!(
+            parse_collection(&https_col).unwrap().image.as_deref(),
+            Some("https://cdn.example.com/banner.webp")
+        );
+
+        let http_col = EventBuilder::new(Kind::Custom(KIND_COLLECTION), "")
+            .tags([
+                Tag::identifier("col-http"),
+                Tag::custom("title", ["Safe HTTP"]),
+                Tag::custom("image", ["http://cdn.example.com/banner.png"]),
+            ])
+            .finalize(&merch)
+            .unwrap();
+        assert_eq!(
+            parse_collection(&http_col).unwrap().image.as_deref(),
+            Some("http://cdn.example.com/banner.png")
+        );
+    }
+
+    #[test]
+    fn parse_product_parent_product_requires_variation_and_rejects_conflicts() {
+        let merch = Keys::generate();
+        let pk_hex = merch.public_key().to_hex();
+        let parent_a = format!("30402:{pk_hex}:parent-shirt");
+        let parent_b = format!("30402:{pk_hex}:other-shirt");
+
+        // Simple product with stray 30402 `a` tag MUST NOT bind parent_product.
+        let simple_ev = EventBuilder::new(Kind::Custom(KIND_PRODUCT), "")
+            .tags([
+                Tag::identifier("simple-1"),
+                Tag::custom("title", ["Simple Item"]),
+                Tag::custom("price", ["10", "USD"]),
+                Tag::custom("type", ["simple"]),
+                Tag::custom("a", [parent_a.as_str()]),
+            ])
+            .finalize(&merch)
+            .unwrap();
+        assert_eq!(parse_product(&simple_ev).unwrap().parent_product, None);
+
+        // Variable parent product with stray 30402 `a` tag MUST NOT bind parent_product.
+        let variable_ev = EventBuilder::new(Kind::Custom(KIND_PRODUCT), "")
+            .tags([
+                Tag::identifier("var-parent"),
+                Tag::custom("title", ["Variable Parent"]),
+                Tag::custom("price", ["10", "USD"]),
+                Tag::custom("type", ["variable"]),
+                Tag::custom("a", [parent_a.as_str()]),
+            ])
+            .finalize(&merch)
+            .unwrap();
+        assert_eq!(parse_product(&variable_ev).unwrap().parent_product, None);
+
+        // Variation with single valid parent (even duplicated with different case) binds cleanly.
+        let upper_parent = format!("30402:{}:parent-shirt", pk_hex.to_ascii_uppercase());
+        let valid_var = EventBuilder::new(Kind::Custom(KIND_PRODUCT), "")
+            .tags([
+                Tag::identifier("shirt-red"),
+                Tag::custom("title", ["Red Shirt"]),
+                Tag::custom("price", ["20", "USD"]),
+                Tag::custom("type", ["variation"]),
+                Tag::custom("a", [parent_a.as_str()]),
+                Tag::custom("a", [upper_parent.as_str()]),
+            ])
+            .finalize(&merch)
+            .unwrap();
+        assert_eq!(
+            parse_product(&valid_var).unwrap().parent_product.as_deref(),
+            Some(parent_a.as_str())
+        );
+
+        // Variation with conflicting multiple 30402 parents MUST reject (return None).
+        let conflict_var = EventBuilder::new(Kind::Custom(KIND_PRODUCT), "")
+            .tags([
+                Tag::identifier("shirt-ambiguous"),
+                Tag::custom("title", ["Ambiguous Shirt"]),
+                Tag::custom("price", ["20", "USD"]),
+                Tag::custom("type", ["variation"]),
+                Tag::custom("a", [parent_a.as_str()]),
+                Tag::custom("a", [parent_b.as_str()]),
+            ])
+            .finalize(&merch)
+            .unwrap();
+        assert_eq!(parse_product(&conflict_var).unwrap().parent_product, None);
+
+        // Self-referencing 30402 `a` tag is ignored.
+        let self_coord = format!("30402:{pk_hex}:shirt-self");
+        let self_var = EventBuilder::new(Kind::Custom(KIND_PRODUCT), "")
+            .tags([
+                Tag::identifier("shirt-self"),
+                Tag::custom("title", ["Self Shirt"]),
+                Tag::custom("price", ["20", "USD"]),
+                Tag::custom("type", ["variation"]),
+                Tag::custom("a", [self_coord.as_str()]),
+            ])
+            .finalize(&merch)
+            .unwrap();
+        assert_eq!(parse_product(&self_var).unwrap().parent_product, None);
     }
 }

@@ -238,16 +238,52 @@ async fn try_pay_bolt11_via_rail(
     Bolt11PayResult::ManualQrRequired
 }
 
+/// Format the shipping cost label for a merchant payment row using the actual settlement
+/// asset (and native shipping currency when distinct), never hardcoding `"sats"` (`CM-ORD-10`).
+fn format_payment_shipping_label(p: &MerchantPayment) -> Option<String> {
+    if p.shipping_sats == 0 {
+        return None;
+    }
+    let asset_str = match p.asset {
+        PaymentAsset::BtcSats => format!("{} sats", format_sats_with_separator(p.shipping_sats)),
+        PaymentAsset::BchSats => format_bch_auto(p.shipping_sats),
+        PaymentAsset::ScrupleGrains => format_scruple_auto(p.shipping_sats),
+    };
+    if let (Some(minor), Some(cur)) = (p.shipping_cost_minor, p.shipping_currency.as_deref()) {
+        let norm_cur = nostrblue_protocol::nip99_commerce::normalize_currency_identity(cur);
+        let same_unit = match p.asset {
+            PaymentAsset::BtcSats => norm_cur == "SATS",
+            PaymentAsset::BchSats => norm_cur == "BCH-SAT",
+            PaymentAsset::ScrupleGrains => norm_cur == "GRAINS",
+        };
+        if minor > 0 && !norm_cur.is_empty() && !same_unit {
+            let native_str = shop_store::format_minor_amount_for_currency(minor, &norm_cur);
+            return Some(format!("(incl. {native_str} / {asset_str} shipping)"));
+        }
+    }
+    Some(format!("(incl. {asset_str} shipping)"))
+}
+
 /// Build complete per-merchant `MerchantCheckoutMeta` carrying canonical `30406:` shipping
-/// coordinates, quote snapshot, real payment method & reference overrides, organizer fee
-/// proof, verified v2 Event Market tags, and deterministic `order_id_override` (`P1-26`,
-/// `P1-116`, `P1-161`, `P1-163`, `P1-165`).
+/// coordinates, quote snapshot, buyer contact (`email`/`phone`), real payment method &
+/// reference overrides, organizer fee proof, verified v2 Event Market tags, and deterministic
+/// `order_id_override` (`P1-26`, `P1-116`, `P1-161`, `P1-163`, `P1-165`, `MKT-06`).
 fn build_merchant_meta(
     asset: PaymentAsset,
     payments: &[MerchantPayment],
     claimed_order_id: Option<&str>,
+    buyer_email: Option<&str>,
+    buyer_phone: Option<&str>,
     is_pay_later: bool,
 ) -> HashMap<String, shop_store::MerchantCheckoutMeta> {
+    let clean_email = buyer_email
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let clean_phone = buyer_phone
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     payments
         .iter()
         .map(|p| {
@@ -290,6 +326,8 @@ fn build_merchant_meta(
                     .policy_quote
                     .as_ref()
                     .and_then(|q| serde_json::to_string(q).ok()),
+                buyer_email: clean_email.clone(),
+                buyer_phone: clean_phone.clone(),
                 payment_method_override: if is_pay_later {
                     None
                 } else {
@@ -313,6 +351,8 @@ async fn submit_paid_shop_order_detached(
     batch_items: Vec<CartItem>,
     payments: Vec<MerchantPayment>,
     shipping_address: Option<String>,
+    buyer_email: Option<String>,
+    buyer_phone: Option<String>,
     claim_fingerprint: String,
     claimed_order_id: Option<String>,
     merchant_payments: Signal<Vec<MerchantPayment>>,
@@ -341,7 +381,14 @@ async fn submit_paid_shop_order_detached(
         .collect();
     let proof = all_preimages.join(",");
 
-    let merchant_meta = build_merchant_meta(asset, &payments, claimed_order_id.as_deref(), false);
+    let merchant_meta = build_merchant_meta(
+        asset,
+        &payments,
+        claimed_order_id.as_deref(),
+        buyer_email.as_deref(),
+        buyer_phone.as_deref(),
+        false,
+    );
     let single_shipping_opt = if payments.len() == 1 {
         payments[0]
             .shipping_option
@@ -477,6 +524,8 @@ async fn process_merchant_payments_detached(
     batch_items: Vec<CartItem>,
     mut payments_state: Vec<MerchantPayment>,
     shipping_address: Option<String>,
+    buyer_email: Option<String>,
+    buyer_phone: Option<String>,
     buyer_note: Option<String>,
     chosen_rail: String,
     merchant_payments: Signal<Vec<MerchantPayment>>,
@@ -546,8 +595,14 @@ async fn process_merchant_payments_detached(
                 .flat_map(|p| p.items.iter().cloned())
                 .collect()
         };
-        let merchant_meta =
-            build_merchant_meta(asset, &payments_state, Some(&claim.order_id), true);
+        let merchant_meta = build_merchant_meta(
+            asset,
+            &payments_state,
+            Some(&claim.order_id),
+            buyer_email.as_deref(),
+            buyer_phone.as_deref(),
+            true,
+        );
         let single_shipping_opt = if payments_state.len() == 1 {
             payments_state[0]
                 .shipping_option
@@ -1042,6 +1097,8 @@ async fn process_merchant_payments_detached(
             batch_items,
             payments_state,
             shipping_address,
+            buyer_email,
+            buyer_phone,
             fingerprint,
             Some(claim.order_id),
             merchant_payments,
@@ -1288,13 +1345,9 @@ pub fn PaymentStep(
                                     CheckCircleIcon { class: "w-4 h-4 text-emerald-500 shrink-0" }
                                 }
                                 span { class: "font-medium text-foreground truncate", "{p.name}" }
-                                if p.shipping_sats > 0 {
+                                if let Some(ship_label) = format_payment_shipping_label(p) {
                                     span { class: "text-[10px] text-muted-foreground",
-                                        match p.asset {
-                                            PaymentAsset::BtcSats => format!("(incl. {} sats shipping)", format_sats_with_separator(p.shipping_sats)),
-                                            PaymentAsset::BchSats => format!("(incl. {} shipping)", format_bch_auto(p.shipping_sats)),
-                                            PaymentAsset::ScrupleGrains => format!("(incl. {} shipping)", format_scruple_auto(p.shipping_sats)),
-                                        }
+                                        "{ship_label}"
                                     }
                                 }
                             }
@@ -1399,6 +1452,14 @@ pub fn PaymentStep(
                                         let items = retry_items.clone();
                                         let payments_now = merchant_payments.peek().clone();
                                         let shipping_addr = form.peek().formatted_shipping_address();
+                                        let buyer_email = {
+                                            let e = form.peek().email.trim().to_string();
+                                            (!e.is_empty()).then_some(e)
+                                        };
+                                        let buyer_phone = {
+                                            let p = form.peek().phone.trim().to_string();
+                                            (!p.is_empty()).then_some(p)
+                                        };
                                         let fp = checkout_batch_fingerprint(
                                             effective_asset,
                                             &payments_now,
@@ -1413,6 +1474,8 @@ pub fn PaymentStep(
                                                 items,
                                                 payments_now,
                                                 shipping_addr,
+                                                buyer_email,
+                                                buyer_phone,
                                                 fp,
                                                 claimed_oid,
                                                 merchant_payments,
@@ -1484,6 +1547,14 @@ pub fn PaymentStep(
                                     let inv_ref = inv_snap.clone();
                                     let mut updated = merchant_payments.peek().clone();
                                     let shipping_addr = form.peek().formatted_shipping_address();
+                                    let buyer_email = {
+                                        let e = form.peek().email.trim().to_string();
+                                        (!e.is_empty()).then_some(e)
+                                    };
+                                    let buyer_phone = {
+                                        let p = form.peek().phone.trim().to_string();
+                                        (!p.is_empty()).then_some(p)
+                                    };
                                     let buyer_note = {
                                         let n = form.peek().delivery_notes.trim().to_string();
                                         (!n.is_empty()).then_some(n)
@@ -1522,6 +1593,8 @@ pub fn PaymentStep(
                                             items_c,
                                             updated,
                                             shipping_addr,
+                                            buyer_email,
+                                            buyer_phone,
                                             buyer_note,
                                             rail,
                                             merchant_payments,
@@ -1635,6 +1708,14 @@ pub fn PaymentStep(
                                     let addr_ref = bch_addr_ref.clone();
                                     let mut updated = merchant_payments.peek().clone();
                                     let shipping_addr = form.peek().formatted_shipping_address();
+                                    let buyer_email = {
+                                        let e = form.peek().email.trim().to_string();
+                                        (!e.is_empty()).then_some(e)
+                                    };
+                                    let buyer_phone = {
+                                        let p = form.peek().phone.trim().to_string();
+                                        (!p.is_empty()).then_some(p)
+                                    };
                                     let buyer_note = {
                                         let n = form.peek().delivery_notes.trim().to_string();
                                         (!n.is_empty()).then_some(n)
@@ -1655,6 +1736,8 @@ pub fn PaymentStep(
                                             items_c,
                                             updated,
                                             shipping_addr,
+                                            buyer_email,
+                                            buyer_phone,
                                             buyer_note,
                                             rail,
                                             merchant_payments,
@@ -1747,6 +1830,14 @@ pub fn PaymentStep(
                                     let addr_ref = l1_addr_ref.clone();
                                     let mut updated = merchant_payments.peek().clone();
                                     let shipping_addr = form.peek().formatted_shipping_address();
+                                    let buyer_email = {
+                                        let e = form.peek().email.trim().to_string();
+                                        (!e.is_empty()).then_some(e)
+                                    };
+                                    let buyer_phone = {
+                                        let p = form.peek().phone.trim().to_string();
+                                        (!p.is_empty()).then_some(p)
+                                    };
                                     let buyer_note = {
                                         let n = form.peek().delivery_notes.trim().to_string();
                                         (!n.is_empty()).then_some(n)
@@ -1767,6 +1858,8 @@ pub fn PaymentStep(
                                             items_c,
                                             updated,
                                             shipping_addr,
+                                            buyer_email,
+                                            buyer_phone,
                                             buyer_note,
                                             rail,
                                             merchant_payments,
@@ -1840,6 +1933,14 @@ pub fn PaymentStep(
                                         let items = run_items.clone();
                                         let payments_now = merchant_payments.peek().clone();
                                         let shipping_addr = form.peek().formatted_shipping_address();
+                                        let buyer_email = {
+                                            let e = form.peek().email.trim().to_string();
+                                            (!e.is_empty()).then_some(e)
+                                        };
+                                        let buyer_phone = {
+                                            let p = form.peek().phone.trim().to_string();
+                                            (!p.is_empty()).then_some(p)
+                                        };
                                         let buyer_note = {
                                             let n = form.peek().delivery_notes.trim().to_string();
                                             (!n.is_empty()).then_some(n)
@@ -1852,6 +1953,8 @@ pub fn PaymentStep(
                                                 items,
                                                 payments_now,
                                                 shipping_addr,
+                                                buyer_email,
+                                                buyer_phone,
                                                 buyer_note,
                                                 rail,
                                                 merchant_payments,
@@ -1944,6 +2047,8 @@ mod tests {
             PaymentAsset::BtcSats,
             std::slice::from_ref(&payment),
             Some("ord-123456"),
+            Some("  buyer@example.com  "),
+            Some("  +1-555-0100  "),
             false,
         );
         let entry = paid_meta.get(&pk_upper).expect("merchant meta present");
@@ -1954,6 +2059,8 @@ mod tests {
         );
         assert_eq!(entry.shipping_cost_minor, Some(2_500));
         assert_eq!(entry.shipping_currency.as_deref(), Some("SATS"));
+        assert_eq!(entry.buyer_email.as_deref(), Some("buyer@example.com"));
+        assert_eq!(entry.buyer_phone.as_deref(), Some("+1-555-0100"));
         assert_eq!(entry.payment_method_override.as_deref(), Some("lightning"));
         assert_eq!(
             entry.payment_reference_override.as_deref(),
@@ -1967,13 +2074,53 @@ mod tests {
             PaymentAsset::BtcSats,
             &[payment],
             Some("ord-123456"),
+            Some("buyer@example.com"),
+            None,
             true,
         );
         let pl_entry = pay_later_meta.get(&pk_upper).expect("pay later meta");
         assert_eq!(pl_entry.shipping_cost_minor, Some(2_500));
+        assert_eq!(pl_entry.buyer_email.as_deref(), Some("buyer@example.com"));
+        assert_eq!(pl_entry.buyer_phone, None);
         assert_eq!(pl_entry.payment_method_override, None);
         assert_eq!(pl_entry.payment_reference_override, None);
         assert_eq!(pl_entry.order_id_override.as_deref(), Some("ord-123456"));
+    }
+
+    #[test]
+    fn format_payment_shipping_label_uses_asset_and_native_currency() {
+        let pk = "a".repeat(64);
+        let btc = sample_merchant_payment(&pk);
+        assert_eq!(
+            format_payment_shipping_label(&btc).as_deref(),
+            Some("(incl. 2,500 sats shipping)")
+        );
+
+        let mut bch = sample_merchant_payment(&pk);
+        bch.asset = PaymentAsset::BchSats;
+        bch.shipping_sats = 500_000;
+        bch.shipping_cost_minor = Some(500_000);
+        bch.shipping_currency = Some("BCH-SAT".into());
+        let bch_lbl = format_payment_shipping_label(&bch).unwrap();
+        assert!(!bch_lbl.contains(" sats "));
+        assert!(bch_lbl.contains("BCH"));
+
+        let mut scruple = sample_merchant_payment(&pk);
+        scruple.asset = PaymentAsset::ScrupleGrains;
+        scruple.shipping_sats = 100_000;
+        scruple.shipping_cost_minor = Some(100_000);
+        scruple.shipping_currency = Some("GRAINS".into());
+        let xsl_lbl = format_payment_shipping_label(&scruple).unwrap();
+        assert!(!xsl_lbl.contains("sats"));
+
+        let mut fiat_bch = sample_merchant_payment(&pk);
+        fiat_bch.asset = PaymentAsset::BchSats;
+        fiat_bch.shipping_sats = 250_000;
+        fiat_bch.shipping_cost_minor = Some(1_050);
+        fiat_bch.shipping_currency = Some("USD".into());
+        let fiat_lbl = format_payment_shipping_label(&fiat_bch).unwrap();
+        assert!(fiat_lbl.contains("$10.50 USD"));
+        assert!(fiat_lbl.contains("BCH"));
     }
 
     #[test]

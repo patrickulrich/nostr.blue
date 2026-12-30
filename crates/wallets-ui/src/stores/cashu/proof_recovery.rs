@@ -4,7 +4,7 @@ use super::internal::{
     build_preserved_non_unspent_tokens, ensure_mint_in_engine, get_non_spent_proofs_for_mint,
     safe_nip09_deletion_event_ids, snapshot_mint_event_secrets,
 };
-use super::proofs::proof_data_to_dto;
+use super::proofs::{dto_to_proof_data, proof_data_to_dto};
 use super::signals::{
     try_acquire_mint_lock, IN_FLIGHT_MELT_REQUESTS, IN_FLIGHT_SEND_REQUESTS, WALLET_TOKENS,
 };
@@ -17,10 +17,11 @@ use crate::platform::timestamp::now_secs;
 use crate::stores::cashu_cdk_bridge;
 use dioxus::prelude::{ReadableExt, WritableExt};
 use nostrblue_protocol::cashu_types::{
-    CashuCurrencyUnit, CashuProofDto, CashuProofState, CashuWorkerRequest, CashuWorkerResponse,
+    cashu_secret_to_y_hex, CashuCurrencyUnit, CashuProofDto, CashuProofState, CashuWorkerRequest,
+    CashuWorkerResponse,
 };
 use nostrblue_protocol::CompactSortExt;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub const RESERVED_TIMEOUT_SECS: u64 = RESERVED_PROOF_TIMEOUT_SECS;
 pub const PENDING_SPENT_TIMEOUT_DEFAULT: u64 = PENDING_SPENT_TIMEOUT_SECS;
@@ -33,8 +34,46 @@ pub struct TrackedProofState {
     pub mint_url: String,
 }
 
+fn collect_in_flight_timestamps_by_secret() -> HashMap<String, u64> {
+    let mut map = HashMap::new();
+    for req in IN_FLIGHT_MELT_REQUESTS.peek().iter() {
+        for p in &req.proofs_used {
+            map.insert(p.secret.clone(), req.created_at);
+        }
+    }
+    for req in IN_FLIGHT_SEND_REQUESTS.peek().iter() {
+        for s in &req.proof_secrets {
+            map.insert(s.clone(), req.created_at);
+        }
+    }
+    map
+}
+
+/// Derive the best available timestamp for a pending proof even when
+/// `proof.state_set_at` was never populated (falling back to tracked in-flight
+/// operation start time, then the owning token's `created_at`).
+fn effective_pending_timestamp(
+    proof: &ProofData,
+    token_created_at: u64,
+    in_flight_ts_by_secret: &HashMap<String, u64>,
+) -> Option<u64> {
+    proof
+        .state_set_at
+        .or_else(|| in_flight_ts_by_secret.get(&proof.secret).copied())
+        .or_else(|| (token_created_at > 0).then_some(token_created_at))
+}
+
+/// Only `Reserved` and `Pending` proofs may ever be reverted to `Unspent`
+/// locally after a mint NUT-07 `Unspent` check. `PendingSpent` proofs belong
+/// to an external bearer/send token and MUST NEVER be flipped locally to
+/// `Unspent` — they must be reclaimed atomically via `wallet.revoke_send` swap.
+fn allow_local_unspent_revert_for_state(state: ProofState) -> bool {
+    matches!(state, ProofState::Reserved | ProofState::Pending)
+}
+
 pub fn detect_stuck_proofs(timeout_secs: u64) -> Vec<TrackedProofState> {
     let now = now_secs();
+    let in_flight_ts = collect_in_flight_timestamps_by_secret();
     let mut stuck_proofs = Vec::new();
     let store = WALLET_TOKENS.resolve();
     let data = store.data();
@@ -42,9 +81,9 @@ pub fn detect_stuck_proofs(timeout_secs: u64) -> Vec<TrackedProofState> {
     for token in tokens.iter() {
         for proof in &token.proofs {
             if proof.state.is_pending() {
-                let is_stuck = match proof.state_set_at {
+                let is_stuck = match effective_pending_timestamp(proof, token.created_at, &in_flight_ts) {
                     Some(set_at) => now.saturating_sub(set_at) > timeout_secs,
-                    None => false,
+                    None => matches!(proof.state, ProofState::Reserved | ProofState::Pending),
                 };
                 if is_stuck {
                     stuck_proofs.push(TrackedProofState {
@@ -401,73 +440,66 @@ pub struct WalletHealthStats {
 
 pub async fn recover_reserved_proofs() -> ProofRecoveryResult {
     use super::signals::PENDING_BY_MINT_SECRETS;
+    let now = now_secs();
+    let mut candidates_by_mint: HashMap<String, Vec<ProofData>> = HashMap::new();
+    let mut seen_secrets: HashSet<String> = HashSet::new();
+
+    // 1. Authoritative source: CDK localstore reserved/pending proofs without an active
+    //    incomplete saga (or exceeding RESERVED_TIMEOUT_SECS).
+    if cashu_cdk_bridge::is_wallet_engine_ready()
+        && let Ok(CashuWorkerResponse::HealthSnapshot { snapshot }) =
+            engine_client::call_cashu_engine_str(CashuWorkerRequest::LoadWalletHealthSnapshot)
+                .await
+    {
+        for info in snapshot.non_unspent_proofs {
+            if !matches!(
+                info.state,
+                CashuProofState::Reserved | CashuProofState::Pending
+            ) {
+                continue;
+            }
+            let age_exceeds = info
+                .used_by_operation
+                .as_deref()
+                .and_then(|op_id| snapshot.saga_created_at.get(op_id).copied())
+                .is_some_and(|ts| now.saturating_sub(ts) > RESERVED_TIMEOUT_SECS);
+            let orphaned = info.used_by_operation.is_none();
+            if !(orphaned || age_exceeds) {
+                continue;
+            }
+            let mut proof = dto_to_proof_data(&info.proof);
+            proof.state = match info.state {
+                CashuProofState::Reserved => ProofState::Reserved,
+                _ => ProofState::Pending,
+            };
+            if seen_secrets.insert(proof.secret.clone()) {
+                candidates_by_mint
+                    .entry(normalize_mint_url(&info.mint_url))
+                    .or_default()
+                    .push(proof);
+            }
+        }
+    }
+
+    // 2. Supplement with any stuck Reserved proofs tracked in WALLET_TOKENS.
     let stuck_proofs = detect_stuck_proofs(RESERVED_TIMEOUT_SECS);
     let reserved_stuck: Vec<_> = stuck_proofs
         .into_iter()
         .filter(|p| matches!(p.state, ProofState::Reserved))
         .collect();
-    if reserved_stuck.is_empty() {
-        return ProofRecoveryResult::default();
-    }
-    let mut safe_to_recover: Vec<_> = {
-        let pending_secrets = PENDING_BY_MINT_SECRETS
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
-        reserved_stuck
-            .into_iter()
-            .filter(|p| !pending_secrets.contains_key(&p.secret))
-            .collect()
-    };
-    {
-        let in_flight = IN_FLIGHT_MELT_REQUESTS.read();
-        let in_flight_secrets: std::collections::HashSet<&str> = in_flight
-            .iter()
-            .flat_map(|req| req.proofs_used.iter().map(|p| p.secret.as_str()))
-            .collect();
-        let before_count = safe_to_recover.len();
-        safe_to_recover.retain(|p| !in_flight_secrets.contains(p.secret.as_str()));
-        let filtered = before_count - safe_to_recover.len();
-        if filtered > 0 {
-            log::debug!("Excluded {} proofs from active melt operations", filtered);
-        }
-    }
-    {
-        let in_flight_sends = IN_FLIGHT_SEND_REQUESTS.read();
-        let send_secrets: std::collections::HashSet<&str> = in_flight_sends
-            .iter()
-            .flat_map(|req| req.proof_secrets.iter().map(|s| s.as_str()))
-            .collect();
-        let before_count = safe_to_recover.len();
-        safe_to_recover.retain(|p| !send_secrets.contains(p.secret.as_str()));
-        let filtered = before_count - safe_to_recover.len();
-        if filtered > 0 {
-            log::debug!(
-                "Excluded {} proofs from active send/swap operations",
-                filtered
-            );
-        }
-    }
-    if safe_to_recover.is_empty() {
-        log::debug!("All reserved proofs are still pending at mint or in active operations");
-        return ProofRecoveryResult::default();
-    }
-    log::info!(
-        "Checking {} timed-out reserved proofs with mints",
-        safe_to_recover.len()
-    );
-    let mut result = ProofRecoveryResult::default();
-    let proof_data_by_mint: HashMap<String, Vec<ProofData>> = {
+    if !reserved_stuck.is_empty() {
         let store = WALLET_TOKENS.resolve();
         let data = store.data();
         let tokens = data.read();
-        let mut by_mint: HashMap<String, Vec<ProofData>> = HashMap::new();
-        for tracked in &safe_to_recover {
+        for tracked in &reserved_stuck {
             for token in tokens.iter() {
                 if super::utils::mint_matches(&token.mint, &tracked.mint_url) {
                     for proof in &token.proofs {
-                        if proof.secret == tracked.secret {
-                            by_mint
-                                .entry(tracked.mint_url.clone())
+                        if proof.secret == tracked.secret
+                            && seen_secrets.insert(proof.secret.clone())
+                        {
+                            candidates_by_mint
+                                .entry(normalize_mint_url(&tracked.mint_url))
                                 .or_default()
                                 .push(proof.clone());
                         }
@@ -475,8 +507,54 @@ pub async fn recover_reserved_proofs() -> ProofRecoveryResult {
                 }
             }
         }
-        by_mint
+    }
+
+    if candidates_by_mint.is_empty() {
+        return ProofRecoveryResult::default();
+    }
+
+    // Exclude proofs currently tracked as pending at the mint or in active local operations.
+    let excluded_secrets: HashSet<String> = {
+        let mut excluded = HashSet::new();
+        {
+            let pending_secrets = PENDING_BY_MINT_SECRETS
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            excluded.extend(pending_secrets.keys().cloned());
+        }
+        for req in IN_FLIGHT_MELT_REQUESTS.peek().iter() {
+            for p in &req.proofs_used {
+                excluded.insert(p.secret.clone());
+            }
+        }
+        for req in IN_FLIGHT_SEND_REQUESTS.peek().iter() {
+            excluded.extend(req.proof_secrets.iter().cloned());
+        }
+        excluded
     };
+
+    let mut proof_data_by_mint: HashMap<String, Vec<ProofData>> = HashMap::new();
+    for (mint_url, proofs) in candidates_by_mint {
+        let filtered: Vec<ProofData> = proofs
+            .into_iter()
+            .filter(|p| !excluded_secrets.contains(&p.secret))
+            .collect();
+        if !filtered.is_empty() {
+            proof_data_by_mint.insert(mint_url, filtered);
+        }
+    }
+
+    if proof_data_by_mint.is_empty() {
+        log::debug!("All reserved proofs are still pending at mint or in active operations");
+        return ProofRecoveryResult::default();
+    }
+
+    let total_candidates: usize = proof_data_by_mint.values().map(Vec::len).sum();
+    log::info!(
+        "Checking {} orphaned/timed-out reserved proofs with mints",
+        total_candidates
+    );
+    let mut result = ProofRecoveryResult::default();
     for (mint_url, proof_data) in proof_data_by_mint {
         let norm_mint = normalize_mint_url(&mint_url);
         let Some(_lock_guard) = try_acquire_mint_lock(&norm_mint) else {
@@ -485,7 +563,7 @@ pub async fn recover_reserved_proofs() -> ProofRecoveryResult {
                 .push(format!("{}: operation already in progress", norm_mint));
             continue;
         };
-        match check_and_recover_proofs(&norm_mint, proof_data).await {
+        match check_and_recover_proofs(&norm_mint, proof_data, true).await {
             Ok(mint_result) => {
                 result.recovered_count += mint_result.recovered_count;
                 result.recovered_value += mint_result.recovered_value;
@@ -509,38 +587,129 @@ pub async fn recover_reserved_proofs() -> ProofRecoveryResult {
     result
 }
 
+/// Reconcile `PendingSpent` proofs against CDK pending send sagas and mint NUT-07 state.
+///
+/// Safety invariant: NEVER locally flip `PendingSpent -> Unspent` when a mint
+/// reports `Unspent`, because the external recipient may still hold the bearer
+/// token and redeem it at any time. Tracked pending sends are checked via
+/// `CheckSendStatus` (cleaning up claimed sends and leaving unclaimed sends for
+/// explicit user revocation via [`reclaim_bearer_send`] / `wallet.revoke_send`);
+/// orphaned `PendingSpent` proofs are checked via NUT-07 solely to prune
+/// confirmed `Spent` proofs.
 pub async fn recover_pending_spent_proofs() -> ProofRecoveryResult {
-    let pending_spent = find_pending_spent_proofs();
-    if pending_spent.is_empty() {
-        return ProofRecoveryResult::default();
-    }
-    log::info!("Checking {} pending spent proofs", pending_spent.len());
     let mut result = ProofRecoveryResult::default();
-    let mut by_mint: HashMap<String, Vec<ProofData>> = HashMap::new();
-    for (mint, proof) in pending_spent {
-        by_mint.entry(mint).or_default().push(proof);
-    }
-    for (mint_url, proofs) in by_mint {
-        let norm_mint = normalize_mint_url(&mint_url);
-        let Some(_lock_guard) = try_acquire_mint_lock(&norm_mint) else {
-            result
-                .errors
-                .push(format!("{}: operation already in progress", norm_mint));
-            continue;
-        };
-        match check_and_recover_proofs(&norm_mint, proofs).await {
-            Ok(mint_result) => {
-                result.recovered_count += mint_result.recovered_count;
-                result.recovered_value += mint_result.recovered_value;
-                result.spent_count += mint_result.spent_count;
-                result.spent_value += mint_result.spent_value;
-                let _ = cashu_cdk_bridge::sync_wallet_state_for_mint(&norm_mint).await;
+    let mut checked_pending_send_ops: HashSet<String> = HashSet::new();
+    let mut orphaned_by_mint: HashMap<String, Vec<ProofData>> = HashMap::new();
+    let mut seen_secrets: HashSet<String> = HashSet::new();
+
+    if cashu_cdk_bridge::is_wallet_engine_ready()
+        && let Ok(CashuWorkerResponse::HealthSnapshot { snapshot }) =
+            engine_client::call_cashu_engine_str(CashuWorkerRequest::LoadWalletHealthSnapshot)
+                .await
+    {
+        for send in snapshot.pending_sends {
+            let norm_mint = normalize_mint_url(&send.mint_url);
+            checked_pending_send_ops.insert(send.operation_id.clone());
+            let Some(_lock_guard) = try_acquire_mint_lock(&norm_mint) else {
+                result
+                    .errors
+                    .push(format!("{}: operation already in progress", norm_mint));
+                continue;
+            };
+            match engine_client::call_cashu_engine_str(CashuWorkerRequest::CheckSendStatus {
+                mint_url: norm_mint.clone(),
+                operation_id: send.operation_id.clone(),
+            })
+            .await
+            {
+                Ok(CashuWorkerResponse::SendClaimed { claimed: true }) => {
+                    result.spent_count += 1;
+                    result.spent_value = result.spent_value.saturating_add(send.amount_sats);
+                    let _ = cashu_cdk_bridge::sync_wallet_state_for_mint(&norm_mint).await;
+                }
+                Ok(CashuWorkerResponse::SendClaimed { claimed: false }) => {
+                    log::debug!(
+                        "Pending send {} ({} sats at {}) is still unclaimed at mint; awaiting recipient claim or explicit revoke_send swap",
+                        send.operation_id,
+                        send.amount_sats,
+                        norm_mint
+                    );
+                }
+                Ok(other) => {
+                    result.errors.push(format!(
+                        "{}: unexpected CheckSendStatus response: {other:?}",
+                        norm_mint
+                    ));
+                }
+                Err(e) => {
+                    result
+                        .errors
+                        .push(format!("{}: failed checking send status: {}", norm_mint, e));
+                }
             }
-            Err(e) => {
-                result.errors.push(format!("{}: {}", norm_mint, e));
+        }
+
+        // Collect any orphaned PendingSpent proofs not bound to a tracked send saga.
+        for info in snapshot.non_unspent_proofs {
+            if info.state != CashuProofState::PendingSpent {
+                continue;
+            }
+            if let Some(ref op_id) = info.used_by_operation
+                && checked_pending_send_ops.contains(op_id)
+            {
+                continue;
+            }
+            let mut proof = dto_to_proof_data(&info.proof);
+            proof.state = ProofState::PendingSpent;
+            if seen_secrets.insert(proof.secret.clone()) {
+                orphaned_by_mint
+                    .entry(normalize_mint_url(&info.mint_url))
+                    .or_default()
+                    .push(proof);
             }
         }
     }
+
+    // Also inspect any PendingSpent proofs lingering in WALLET_TOKENS.
+    for (mint, proof) in find_pending_spent_proofs() {
+        if seen_secrets.insert(proof.secret.clone()) {
+            orphaned_by_mint
+                .entry(normalize_mint_url(&mint))
+                .or_default()
+                .push(proof);
+        }
+    }
+
+    if !orphaned_by_mint.is_empty() {
+        let count: usize = orphaned_by_mint.values().map(Vec::len).sum();
+        log::info!(
+            "Checking {} orphaned PendingSpent proofs via NUT-07 (spent-cleanup only; no unsafe local Unspent flip)",
+            count
+        );
+        for (mint_url, proofs) in orphaned_by_mint {
+            let norm_mint = normalize_mint_url(&mint_url);
+            let Some(_lock_guard) = try_acquire_mint_lock(&norm_mint) else {
+                result
+                    .errors
+                    .push(format!("{}: operation already in progress", norm_mint));
+                continue;
+            };
+            // NEVER allow local PendingSpent -> Unspent revert (`allow_local_unspent_revert = false`).
+            match check_and_recover_proofs(&norm_mint, proofs, false).await {
+                Ok(mint_result) => {
+                    result.spent_count += mint_result.spent_count;
+                    result.spent_value = result
+                        .spent_value
+                        .saturating_add(mint_result.spent_value);
+                    let _ = cashu_cdk_bridge::sync_wallet_state_for_mint(&norm_mint).await;
+                }
+                Err(e) => {
+                    result.errors.push(format!("{}: {}", norm_mint, e));
+                }
+            }
+        }
+    }
+
     recalculate_balance();
     result
 }
@@ -548,14 +717,16 @@ pub async fn recover_pending_spent_proofs() -> ProofRecoveryResult {
 async fn check_and_recover_proofs(
     mint_url: &str,
     proofs: Vec<ProofData>,
+    allow_local_unspent_revert: bool,
 ) -> Result<ProofRecoveryResult, String> {
     if proofs.is_empty() {
         return Ok(ProofRecoveryResult::default());
     }
-    ensure_mint_in_engine(mint_url).await?;
+    let norm_mint = normalize_mint_url(mint_url);
+    ensure_mint_in_engine(&norm_mint).await?;
     let dtos: Vec<CashuProofDto> = proofs.iter().map(proof_data_to_dto).collect();
     let states = match engine_client::call_cashu_engine_str(CashuWorkerRequest::CheckProofsSpent {
-        mint_url: normalize_mint_url(mint_url),
+        mint_url: norm_mint.clone(),
         proofs: dtos,
         fallback_individual: false,
     })
@@ -565,8 +736,10 @@ async fn check_and_recover_proofs(
         CashuWorkerResponse::ProofStates { states } => states,
         other => return Err(format!("Unexpected response checking proof states: {other:?}")),
     };
-    let mut recovered_secrets = Vec::new();
-    let mut spent_secrets = Vec::new();
+    let mut recovered_secrets: HashSet<String> = HashSet::new();
+    let mut recovered_ys: Vec<String> = Vec::new();
+    let mut spent_secrets: HashSet<String> = HashSet::new();
+    let mut spent_ys: Vec<String> = Vec::new();
     let mut recovered_value = 0u64;
     let mut spent_value = 0u64;
     for (proof, state_opt) in
@@ -577,11 +750,24 @@ async fn check_and_recover_proofs(
         };
         match proof_state {
             CashuProofState::Unspent => {
-                recovered_secrets.push(proof.secret.clone());
-                recovered_value = recovered_value.saturating_add(proof.amount);
+                if allow_local_unspent_revert && allow_local_unspent_revert_for_state(proof.state) {
+                    if let Ok(y) = cashu_secret_to_y_hex(&proof.secret) {
+                        recovered_ys.push(y);
+                    }
+                    recovered_secrets.insert(proof.secret.clone());
+                    recovered_value = recovered_value.saturating_add(proof.amount);
+                } else {
+                    log::debug!(
+                        "Mint reports PendingSpent proof ({} sats) still unspent; refusing unsafe local flip to Unspent (requires mint swap / revoke_send)",
+                        proof.amount
+                    );
+                }
             }
             CashuProofState::Spent => {
-                spent_secrets.push(proof.secret.clone());
+                if let Ok(y) = cashu_secret_to_y_hex(&proof.secret) {
+                    spent_ys.push(y);
+                }
+                spent_secrets.insert(proof.secret.clone());
                 spent_value = spent_value.saturating_add(proof.amount);
             }
             CashuProofState::Pending | CashuProofState::PendingSpent => {}
@@ -591,17 +777,42 @@ async fn check_and_recover_proofs(
             }
         }
     }
+
+    // Persist state updates to CDK localstore so sync_wallet_state_for_mint reflects them.
+    if !recovered_ys.is_empty()
+        && let Err(e) =
+            engine_client::call_cashu_engine_str(CashuWorkerRequest::RevertProofsUnspentInDb {
+                mint_url: norm_mint.clone(),
+                y_hexes: recovered_ys,
+            })
+            .await
     {
+        return Err(format!("Failed reverting reserved proofs in localstore: {e}"));
+    }
+    if !spent_ys.is_empty()
+        && let Err(e) =
+            engine_client::call_cashu_engine_str(CashuWorkerRequest::MarkProofsSpentInDb {
+                mint_url: norm_mint.clone(),
+                y_hexes: spent_ys,
+            })
+            .await
+    {
+        log::warn!("Failed marking confirmed spent proofs in localstore: {e}");
+    }
+
+    if !recovered_secrets.is_empty() || !spent_secrets.is_empty() {
         let store = WALLET_TOKENS.resolve();
         let mut data = store.data();
         let mut tokens = data.write();
         for token in tokens.iter_mut() {
-            if super::utils::mint_matches(&token.mint, mint_url) {
+            if super::utils::mint_matches(&token.mint, &norm_mint) {
                 for proof in token.proofs.iter_mut() {
-                    if recovered_secrets.contains(&proof.secret) {
+                    if recovered_secrets.contains(&proof.secret)
+                        && allow_local_unspent_revert_for_state(proof.state)
+                    {
                         proof.state = ProofState::Unspent;
                         proof.transaction_id = None;
-                        log::info!("Recovered proof: {} sats", proof.amount);
+                        log::info!("Recovered reserved proof: {} sats", proof.amount);
                     } else if spent_secrets.contains(&proof.secret) {
                         proof.state = ProofState::Spent;
                         log::info!("Confirmed spent proof: {} sats", proof.amount);
@@ -610,7 +821,7 @@ async fn check_and_recover_proofs(
             }
         }
         for token in tokens.iter_mut() {
-            if super::utils::mint_matches(&token.mint, mint_url) {
+            if super::utils::mint_matches(&token.mint, &norm_mint) {
                 token.proofs.retain(|p| !spent_secrets.contains(&p.secret));
             }
         }
@@ -702,6 +913,7 @@ fn can_recover_proof(state: ProofState, duration_secs: u64) -> bool {
 
 pub fn get_wallet_health_stats() -> WalletHealthStats {
     let now = now_secs();
+    let in_flight_ts = collect_in_flight_timestamps_by_secret();
     let spendable = cashu_cdk_bridge::WALLET_BALANCES.read().available;
     let store = WALLET_TOKENS.resolve();
     let data = store.data();
@@ -712,13 +924,18 @@ pub fn get_wallet_health_stats() -> WalletHealthStats {
     for token in tokens.iter() {
         for proof in &token.proofs {
             if proof.state.is_pending() {
-                let duration = proof
-                    .state_set_at
-                    .map(|t| now.saturating_sub(t))
-                    .unwrap_or(0);
-                let urgency = calculate_urgency(duration);
-                let can_recover = can_recover_proof(proof.state, duration);
-                if duration > TRANSACTION_TIMEOUT_SECS {
+                let effective_ts =
+                    effective_pending_timestamp(proof, token.created_at, &in_flight_ts);
+                let duration = effective_ts.map(|t| now.saturating_sub(t)).unwrap_or(0);
+                let orphaned = effective_ts.is_none()
+                    && matches!(proof.state, ProofState::Reserved | ProofState::Pending);
+                let urgency = if orphaned {
+                    UrgencyLevel::High
+                } else {
+                    calculate_urgency(duration)
+                };
+                let can_recover = orphaned || can_recover_proof(proof.state, duration);
+                if orphaned || duration > TRANSACTION_TIMEOUT_SECS {
                     stuck_proofs.push(StuckProofInfo {
                         hashed_id: hash_proof_id(&proof.secret),
                         mint_url: token.mint.clone(),
@@ -762,5 +979,51 @@ mod tests {
         let result = ProofRecoveryResult::default();
         assert_eq!(result.recovered_count, 0);
         assert_eq!(result.recovered_value, 0);
+    }
+
+    #[test]
+    fn pending_spent_never_allows_local_unspent_revert() {
+        assert!(!allow_local_unspent_revert_for_state(
+            ProofState::PendingSpent
+        ));
+        assert!(!allow_local_unspent_revert_for_state(ProofState::Spent));
+        assert!(!allow_local_unspent_revert_for_state(ProofState::Unspent));
+        assert!(allow_local_unspent_revert_for_state(ProofState::Reserved));
+        assert!(allow_local_unspent_revert_for_state(ProofState::Pending));
+    }
+
+    #[test]
+    fn effective_pending_timestamp_falls_back_when_state_set_at_is_none() {
+        let mut proof = ProofData {
+            id: "009a1f293253e41e".to_string(),
+            amount: 100,
+            secret: "sec-1".to_string(),
+            c: "02".to_string(),
+            witness: None,
+            dleq: None,
+            p2pk_e: None,
+            state: ProofState::Reserved,
+            transaction_id: None,
+            state_set_at: None,
+        };
+        let mut in_flight = HashMap::new();
+        in_flight.insert("sec-1".to_string(), 1_700_000_500);
+
+        // Prefers in-flight map over token.created_at when state_set_at is None
+        assert_eq!(
+            effective_pending_timestamp(&proof, 1_700_000_100, &in_flight),
+            Some(1_700_000_500)
+        );
+        // Falls back to token.created_at when not in in-flight map
+        assert_eq!(
+            effective_pending_timestamp(&proof, 1_700_000_100, &HashMap::new()),
+            Some(1_700_000_100)
+        );
+        // Prefers explicit state_set_at when populated
+        proof.state_set_at = Some(1_700_000_900);
+        assert_eq!(
+            effective_pending_timestamp(&proof, 1_700_000_100, &in_flight),
+            Some(1_700_000_900)
+        );
     }
 }

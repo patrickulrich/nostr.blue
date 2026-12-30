@@ -368,7 +368,7 @@ fn fold_newest_addressable_events(
         let coord = format!("{}:{author}:{d_tag}", ev.kind.as_u16());
         let eid = ev.id.to_hex().to_ascii_lowercase();
         if deletion_index.is_deleted(&DeletionCandidate {
-            event_id: eid.clone(),
+            event_id: eid,
             author_pubkey: author,
             coordinate: Some(coord.clone()),
             created_at: ev.created_at.as_secs(),
@@ -379,12 +379,7 @@ fn fold_newest_addressable_events(
         latest
             .entry(key)
             .and_modify(|prev| {
-                let incoming_ord = (ev.created_at.as_secs(), std::cmp::Reverse(eid.clone()));
-                let prev_ord = (
-                    prev.created_at.as_secs(),
-                    std::cmp::Reverse(prev.id.to_hex().to_ascii_lowercase()),
-                );
-                if incoming_ord > prev_ord {
+                if super::is_newer_replaceable_event(&ev, prev) {
                     *prev = ev.clone();
                 }
             })
@@ -430,9 +425,7 @@ async fn check_organizers_dm_inbox_batch(
             latest_by_author
                 .entry(author)
                 .and_modify(|prev| {
-                    if (ev.created_at, std::cmp::Reverse(ev.id))
-                        > (prev.created_at, std::cmp::Reverse(prev.id))
-                    {
+                    if super::is_newer_replaceable_event(&ev, prev) {
                         *prev = ev.clone();
                     }
                 })
@@ -1033,9 +1026,12 @@ async fn hydrate_event_market_bundle(
             latest
                 .entry(key)
                 .and_modify(|prev| {
-                    let incoming_ord = (a.created_at, std::cmp::Reverse(a.event_id.clone()));
-                    let prev_ord = (prev.created_at, std::cmp::Reverse(prev.event_id.clone()));
-                    if incoming_ord > prev_ord {
+                    if super::is_newer_replaceable(
+                        a.created_at,
+                        &a.event_id,
+                        prev.created_at,
+                        &prev.event_id,
+                    ) {
                         *prev = a.clone();
                     }
                 })

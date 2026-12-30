@@ -7,9 +7,10 @@
 //! then mutates local `BUYER_ORDERS`/`SELLER_ORDERS` state.
 
 use super::codec::{
-    build_order_message_tags, canonical_payment_medium, canonicalize_shipping_coord,
-    is_valid_scruplepay_settled_proof, normalize_type2_payment_option, send_gift_wrapped_rumor,
-    validate_payment_proof, OrderMessageContent,
+    build_order_message_wire_parts, canonical_payment_medium, canonicalize_shipping_coord,
+    is_valid_scruplepay_settled_proof, normalize_type2_payment_option,
+    proof_anti_replay_fingerprints, send_gift_wrapped_rumor, validate_payment_proof,
+    OrderMessageContent,
 };
 use super::sync::{
     active_future_market_ready_event_id, pending_type2_amount_update, persist_local_order_rumor,
@@ -49,11 +50,10 @@ pub(super) async fn send_order_message_internal(
         .ok_or("Failed to get signer: no signer available")?;
     let sender_pk = crate::stores::nostr_client::get_cached_pubkey()
         .map_err(|e| format!("Failed to get sender pubkey: {}", e))?;
-    let message_json = serde_json::to_string(&content)
-        .map_err(|e| format!("Failed to serialize order message: {}", e))?;
+    let (base_tags, wire_content) = build_order_message_wire_parts(&content);
 
     let order_tags = {
-        let mut t = build_order_message_tags(&content);
+        let mut t = base_tags;
         if !extra_tags.is_empty() {
             // Strip any base tags that `extra_tags` authoritatively replaces (such as 2-element
             // `event_market`/`event_occurrence` replaced by 3-element v2 tags, or `reopens`).
@@ -87,7 +87,7 @@ pub(super) async fn send_order_message_internal(
 
     let rumor = {
         use nostr::event::FinalizeUnsignedEvent;
-        let mut rumor = EventBuilder::new(Kind::Custom(KIND_ORDER_MESSAGE), message_json)
+        let mut rumor = EventBuilder::new(Kind::Custom(KIND_ORDER_MESSAGE), wire_content)
             .tags(order_tags)
             .finalize_unsigned(sender_pk);
         rumor.ensure_id();
@@ -400,6 +400,22 @@ fn apply_meta_to_order_message(
         if let Some(ref qj) = m.shipping_quote_json {
             obj.insert("shipping_quote_json".into(), qj.clone().into());
         }
+        if let Some(email) = m
+            .buyer_email
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            obj.insert("email".into(), email.into());
+        }
+        if let Some(phone) = m
+            .buyer_phone
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            obj.insert("phone".into(), phone.into());
+        }
     }
 }
 
@@ -412,6 +428,8 @@ pub struct MerchantCheckoutMeta {
     pub shipping_cost_minor: Option<u64>,
     pub shipping_currency: Option<String>,
     pub shipping_quote_json: Option<String>,
+    pub buyer_email: Option<String>,
+    pub buyer_phone: Option<String>,
     pub payment_method_override: Option<String>,
     pub payment_reference_override: Option<String>,
     pub organizer_fee_sats: Option<u64>,
@@ -614,6 +632,8 @@ pub async fn create_shop_order_with_proofs(
             shipping_cost_minor: meta.and_then(|m| m.shipping_cost_minor),
             shipping_currency: meta.and_then(|m| m.shipping_currency.clone()),
             shipping_quote_json: meta.and_then(|m| m.shipping_quote_json.clone()),
+            email: meta.and_then(|m| m.buyer_email.clone()),
+            phone: meta.and_then(|m| m.buyer_phone.clone()),
             created_at: now,
             updated_at: now,
             paid_at: Some(now),
@@ -852,6 +872,8 @@ pub async fn create_scruple_shop_order_with_proofs(
             shipping_cost_minor: meta.and_then(|m| m.shipping_cost_minor),
             shipping_currency: meta.and_then(|m| m.shipping_currency.clone()),
             shipping_quote_json: meta.and_then(|m| m.shipping_quote_json.clone()),
+            email: meta.and_then(|m| m.buyer_email.clone()),
+            phone: meta.and_then(|m| m.buyer_phone.clone()),
             created_at: now,
             updated_at: now,
             paid_at: Some(now),
@@ -1096,6 +1118,8 @@ pub async fn create_bch_shop_order_with_proofs(
             shipping_cost_minor: meta.and_then(|m| m.shipping_cost_minor),
             shipping_currency: meta.and_then(|m| m.shipping_currency.clone()),
             shipping_quote_json: meta.and_then(|m| m.shipping_quote_json.clone()),
+            email: meta.and_then(|m| m.buyer_email.clone()),
+            phone: meta.and_then(|m| m.buyer_phone.clone()),
             created_at: now,
             updated_at: now,
             paid_at: Some(now),
@@ -1334,6 +1358,8 @@ pub async fn create_pay_later_order_with_meta(
             shipping_cost_minor: meta.and_then(|m| m.shipping_cost_minor),
             shipping_currency: meta.and_then(|m| m.shipping_currency.clone()),
             shipping_quote_json: meta.and_then(|m| m.shipping_quote_json.clone()),
+            email: meta.and_then(|m| m.buyer_email.clone()),
+            phone: meta.and_then(|m| m.buyer_phone.clone()),
             created_at: now,
             updated_at: now,
             note: buyer_note.clone(),
@@ -1909,8 +1935,27 @@ pub async fn update_order_status_with_tracking_url(
     Ok(())
 }
 
+/// Collect `scashA...` payment proofs from OTHER **verified** seller orders
+/// (`o.payment_verified_at.is_some()`) for Scruple eCash nullifier collision checks.
+/// Unverified buyer orders are deliberately excluded so an attacker cannot DoS a
+/// real buyer's valid token by submitting a spoofed unverified order first (`P2-26`).
+pub fn collect_verified_scruple_ecash_proofs<'a>(
+    orders: &'a [ShopOrder],
+    exclude_order_key: &str,
+) -> Vec<&'a str> {
+    orders
+        .iter()
+        .filter(|o| {
+            order_composite_key(o) != exclude_order_key && o.payment_verified_at.is_some()
+        })
+        .filter_map(|o| o.payment_proof.as_deref().map(str::trim))
+        .filter(|p| p.starts_with("scashA"))
+        .collect()
+}
+
 /// Seller action: explicitly verify & confirm a buyer's reported payment.
-/// Sends confirmation and awaits relay ACK BEFORE mutating local state (`P1-156`).
+/// Checks and durably records `consumed_proofs` anti-replay fingerprints (`P2-26`),
+/// and sends confirmation awaiting relay ACK BEFORE mutating local state (`P1-156`).
 pub async fn mark_seller_payment_verified(order_id: &str) -> Result<()> {
     let now = now_secs();
     let my_pk = nostr_client::get_cached_pubkey()
@@ -1922,6 +1967,43 @@ pub async fn mark_seller_payment_verified(order_id: &str) -> Result<()> {
     if snapshot.status == OrderStatus::Cancelled {
         return Err("Cannot confirm payment on a cancelled order; reopen it first".to_string());
     }
+    let order_key = order_composite_key(&snapshot);
+
+    // Durable & in-memory verified-order anti-replay guard (`P2-26`).
+    let proof_fingerprints: Vec<String> = snapshot
+        .payment_proof
+        .as_deref()
+        .map(|proof| proof_anti_replay_fingerprints(&snapshot, proof))
+        .unwrap_or_default();
+    for fp in &proof_fingerprints {
+        if is_proof_consumed_by_other_scoped_order(fp, &snapshot).await {
+            return Err(
+                "REPLAY DETECTED: this payment proof was already verified on another order."
+                    .to_string(),
+            );
+        }
+    }
+    if let Some(raw_proof) = snapshot
+        .payment_proof
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty() && *p != "manual_payment" && *p != "manual_scruple_payment")
+        && dioxus::core::Runtime::try_current().is_some()
+        && SELLER_ORDERS.peek().iter().any(|o| {
+            order_composite_key(o) != order_key
+                && o.payment_verified_at.is_some()
+                && o.payment_proof
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|p| p.eq_ignore_ascii_case(raw_proof))
+        })
+    {
+        return Err(
+            "REPLAY DETECTED: this payment proof was already verified on another order."
+                .to_string(),
+        );
+    }
+
     let msg = OrderMessageContent::new_status(
         &snapshot.order_id,
         "confirmed",
@@ -1929,7 +2011,9 @@ pub async fn mark_seller_payment_verified(order_id: &str) -> Result<()> {
     );
     let (rumor_id, rumor) =
         send_order_message_internal(&snapshot.buyer_pubkey, msg, Vec::new()).await?;
-    let order_key = order_composite_key(&snapshot);
+    for fp in &proof_fingerprints {
+        record_consumed_proof_for_order(fp, &order_key).await;
+    }
     persist_local_order_rumor(
         &order_key,
         &snapshot.order_id,
@@ -2647,5 +2731,50 @@ mod order_action_tests {
         // Presenting the transmitted commitment hash instead of the secret MUST fail!
         assert!(verify_order_pickup_claim(&seller_order, commitment).is_err());
         assert!(verify_order_pickup_claim(&seller_order, claim_ref).is_err());
+    }
+
+    #[test]
+    fn scruple_ecash_collision_scan_ignores_unverified_spoofed_orders() {
+        let merch = "22".repeat(32);
+        let real_buyer = "44".repeat(32);
+        let attacker = "99".repeat(32);
+
+        let real_order = ShopOrder {
+            order_id: "ord-real".into(),
+            buyer_pubkey: real_buyer.clone(),
+            merchant_pubkey: merch.clone(),
+            currency: Some("grains".into()),
+            amount_grains: Some(500),
+            payment_proof: Some("scashA_real_buyer_token".into()),
+            payment_verified_at: None,
+            ..Default::default()
+        };
+        // Attacker submits an unverified spoofed order quoting the exact same token.
+        let spoofed_unverified = ShopOrder {
+            order_id: "ord-spoof".into(),
+            buyer_pubkey: attacker,
+            merchant_pubkey: merch.clone(),
+            currency: Some("grains".into()),
+            amount_grains: Some(500),
+            payment_proof: Some("scashA_real_buyer_token".into()),
+            payment_verified_at: None,
+            ..Default::default()
+        };
+        // A genuinely verified previous order MUST still be included to prevent replay.
+        let verified_prior = ShopOrder {
+            order_id: "ord-verified".into(),
+            buyer_pubkey: "55".repeat(32),
+            merchant_pubkey: merch,
+            currency: Some("grains".into()),
+            amount_grains: Some(500),
+            payment_proof: Some("scashA_already_claimed_token".into()),
+            payment_verified_at: Some(1_700_000_000),
+            ..Default::default()
+        };
+
+        let real_key = order_composite_key(&real_order);
+        let orders = [real_order, spoofed_unverified, verified_prior];
+        let excluded = collect_verified_scruple_ecash_proofs(&orders, &real_key);
+        assert_eq!(excluded, vec!["scashA_already_claimed_token"]);
     }
 }

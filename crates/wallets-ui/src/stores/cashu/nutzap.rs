@@ -181,7 +181,14 @@ pub(crate) fn parse_nutzap_info_event(
             }
             "mint" => {
                 if let Some(content) = tag_content {
-                    let url = normalize_mint_url(content);
+                    // NIP-61: preserve the exact mint URL string declared in
+                    // the recipient's `kind:10019` for the outgoing `u` tag,
+                    // while still using `mint_matches` (normalized) for matching
+                    // and deduplication.
+                    let raw_url = content.trim().to_string();
+                    if raw_url.is_empty() {
+                        continue;
+                    }
                     let raw_units = tag.as_slice().get(2..).unwrap_or(&[]);
                     let mut pushed = false;
                     for raw_unit in raw_units {
@@ -192,10 +199,10 @@ pub(crate) fn parse_nutzap_info_event(
                         let unit = trimmed.to_ascii_lowercase();
                         if !mints
                             .iter()
-                            .any(|m| mint_matches(&m.url, &url) && m.unit == unit)
+                            .any(|m| mint_matches(&m.url, &raw_url) && m.unit == unit)
                         {
                             mints.push(NutzapMint {
-                                url: url.clone(),
+                                url: raw_url.clone(),
                                 unit,
                             });
                         }
@@ -204,10 +211,10 @@ pub(crate) fn parse_nutzap_info_event(
                     if !pushed
                         && !mints
                             .iter()
-                            .any(|m| mint_matches(&m.url, &url) && m.unit == "sat")
+                            .any(|m| mint_matches(&m.url, &raw_url) && m.unit == "sat")
                     {
                         mints.push(NutzapMint {
-                            url,
+                            url: raw_url,
                             unit: "sat".to_string(),
                         });
                     }
@@ -396,7 +403,7 @@ pub async fn send_nutzap(
     let _signer =
         crate::stores::signer::get_signer().ok_or("No signer available - cannot send nutzap")?;
     let _pubkey = auth_store::get_pubkey().ok_or("Not authenticated - cannot send nutzap")?;
-    let _client = nostr_client::NOSTR_CLIENT
+    let client = nostr_client::NOSTR_CLIENT
         .read()
         .as_ref()
         .ok_or("Nostr client not initialized - cannot send nutzap")?
@@ -456,7 +463,9 @@ pub async fn send_nutzap(
     for proof_json in &send_res.sent_proofs_json {
         tags.push(Tag::custom("proof", [proof_json.as_str()]));
     }
-    tags.push(Tag::custom("u", [mint_url.as_str()]));
+    // NIP-61: `u` tag MUST preserve the exact mint URL declared by the
+    // recipient's `kind:10019` (while `mint_url` is normalized for engine/localstore).
+    tags.push(Tag::custom("u", [compatible_mint.url.as_str()]));
     tags.push(Tag::custom("unit", [compatible_mint.unit.as_str()]));
     let recipient_nostr_pubkey = PublicKey::parse(recipient_pubkey)
         .map_err(|e| format!("Invalid recipient pubkey: {}", e))?;
@@ -489,7 +498,28 @@ pub async fn send_nutzap(
                 });
             }
         };
-    let recipient_relay_urls: Vec<String> = recipient_info.relays.to_vec();
+    let mut recipient_relay_urls: Vec<String> = recipient_info
+        .relays
+        .iter()
+        .map(|r| r.trim().to_string())
+        .filter(|r| !r.is_empty())
+        .collect();
+    if recipient_relay_urls.is_empty() {
+        // NIP-61 fallback: when `kind:10019` omits relays, fall back to the
+        // recipient's NIP-65 (`kind:10002`) read relays so the nutzap reaches
+        // relays the recipient monitors.
+        if let Ok(meta) =
+            crate::stores::relay::nip65::fetch_relay_list(recipient_nostr_pubkey, client.clone())
+                .await
+        {
+            recipient_relay_urls = meta
+                .relays
+                .into_iter()
+                .filter(|r| r.read)
+                .map(|r| r.url)
+                .collect();
+        }
+    }
     let event_id = signed_event.id.to_hex();
     if !recipient_relay_urls.is_empty() {
         crate::stores::publish_queue::enqueue_targeted(
@@ -993,13 +1023,14 @@ async fn redeem_nutzap_inner(
     super::proofs::register_proofs_in_event_map(&new_event_id, &proof_data);
     super::signals::update_wallet_balances();
     if !new_event_id.starts_with("pending_")
-        && let Err(e) = super::events::create_history_event_full_with_unit(
+        && let Err(e) = super::events::create_history_event_for_redemption(
             "in",
             amount,
             &pending.unit,
             vec![new_event_id.clone()],
             vec![],
             vec![event_id.to_string()],
+            Some(&pending.sender_pubkey),
         )
         .await
     {
@@ -1442,11 +1473,15 @@ mod tests {
         assert_eq!(info.p2pk_pubkey, format!("02{xonly_hex}"));
         assert_eq!(info.relays, vec!["wss://relay.example.com"]);
         assert_eq!(info.mints.len(), 4);
-        assert_eq!(info.mints[0].url, "https://multi.example.com");
+        assert_eq!(info.mints[0].url, "https://multi.example.com/");
+        assert!(crate::stores::cashu::mint_matches(
+            &info.mints[0].url,
+            "https://multi.example.com"
+        ));
         assert_eq!(info.mints[0].unit, "usd");
-        assert_eq!(info.mints[1].url, "https://multi.example.com");
+        assert_eq!(info.mints[1].url, "https://multi.example.com/");
         assert_eq!(info.mints[1].unit, "sat");
-        assert_eq!(info.mints[2].url, "https://multi.example.com");
+        assert_eq!(info.mints[2].url, "https://multi.example.com/");
         assert_eq!(info.mints[2].unit, "eur");
         assert_eq!(info.mints[3].url, "https://default.example.com");
         assert_eq!(info.mints[3].unit, "sat");

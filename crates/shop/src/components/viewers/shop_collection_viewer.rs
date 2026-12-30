@@ -10,8 +10,62 @@ use crate::utils::format::format_npub_short;
 use crate::utils::nip99::{parse_collection, Product, ProductCollection};
 use dioxus::prelude::*;
 use nostr::prelude::ToBech32;
-use nostrblue_protocol::nip99_commerce::verify_collection_products;
+use nostrblue_protocol::nip99_commerce::{normalize_coordinate, verify_collection_products};
 use std::collections::HashMap;
+
+fn normalize_collection_coord(raw: &str) -> String {
+    let trimmed = raw.trim();
+    normalize_coordinate(trimmed)
+        .unwrap_or_else(|| trimmed.to_string())
+        .trim()
+        .to_ascii_lowercase()
+}
+
+/// Partition loaded collection products into `(verified, unverified)` while normalizing
+/// `kind:pubkey:d_tag` coordinates (trimming whitespace and lowercasing hex) so verified
+/// products with uppercase hex or padded `a` tags are never dropped (`CM-PROD-15`).
+fn resolve_collection_products_split(
+    col: &ProductCollection,
+    products: &[Product],
+) -> (Vec<Product>, Vec<Product>) {
+    let by_coord: HashMap<String, Product> = products
+        .iter()
+        .map(|p| (normalize_collection_coord(&p.coordinate), p.clone()))
+        .collect();
+    let normalized_col_coord = normalize_collection_coord(&col.coordinate);
+    let normalized_col_products: Vec<String> = col
+        .products
+        .iter()
+        .map(|c| normalize_collection_coord(c))
+        .collect();
+    let split = verify_collection_products(
+        &normalized_col_coord,
+        &col.pubkey.trim().to_ascii_lowercase(),
+        &normalized_col_products,
+        |coord| {
+            let key = normalize_collection_coord(coord);
+            by_coord.get(&key).map(|p| {
+                let norm_cols: Vec<String> = p
+                    .collections
+                    .iter()
+                    .map(|c| normalize_collection_coord(c))
+                    .collect();
+                (p.pubkey.trim().to_ascii_lowercase(), norm_cols)
+            })
+        },
+    );
+    let verified_products: Vec<Product> = split
+        .verified_coordinates
+        .iter()
+        .filter_map(|c| by_coord.get(&normalize_collection_coord(c)).cloned())
+        .collect();
+    let unverified_products: Vec<Product> = split
+        .unverified_coordinates
+        .iter()
+        .filter_map(|c| by_coord.get(&normalize_collection_coord(c)).cloned())
+        .collect();
+    (verified_products, unverified_products)
+}
 
 #[component]
 pub fn ShopCollectionViewer(naddr: String) -> Element {
@@ -116,31 +170,8 @@ pub fn ShopCollectionViewer(naddr: String) -> Element {
                             .and_then(|pk| pk.to_bech32().ok())
                             .unwrap_or_else(|| col.pubkey.clone());
 
-                        let by_coord: HashMap<String, Product> = products
-                            .read()
-                            .iter()
-                            .map(|p| (p.coordinate.clone(), p.clone()))
-                            .collect();
-                        let split = verify_collection_products(
-                            &col.coordinate,
-                            &col.pubkey,
-                            &col.products,
-                            |coord| {
-                                by_coord
-                                    .get(coord)
-                                    .map(|p| (p.pubkey.clone(), p.collections.clone()))
-                            },
-                        );
-                        let verified_products: Vec<Product> = split
-                            .verified_coordinates
-                            .iter()
-                            .filter_map(|c| by_coord.get(c).cloned())
-                            .collect();
-                        let unverified_products: Vec<Product> = split
-                            .unverified_coordinates
-                            .iter()
-                            .filter_map(|c| by_coord.get(c).cloned())
-                            .collect();
+                        let (verified_products, unverified_products) =
+                            resolve_collection_products_split(&col, &products.read());
 
                         rsx! {
                             section { class: "rounded-3xl border border-border/80 bg-card overflow-hidden",
@@ -234,5 +265,93 @@ pub fn ShopCollectionViewer(naddr: String) -> Element {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::utils::nip99::{ProductFormat, ProductPrice, ProductType, ProductVisibility};
+
+    #[test]
+    fn resolve_collection_products_split_normalizes_uppercase_and_whitespace_coords() {
+        let curator_lower = "a".repeat(64);
+        let curator_upper = "A".repeat(64);
+        let third_party_lower = "b".repeat(64);
+        let third_party_upper = "B".repeat(64);
+
+        let col = ProductCollection {
+            d_tag: "featured".into(),
+            event_id: "1".repeat(64),
+            pubkey: curator_upper.clone(),
+            naddr: String::new(),
+            coordinate: format!("30405:{curator_upper}:featured"),
+            created_at: 100,
+            title: "Featured".into(),
+            products: vec![
+                format!("  30402:{curator_upper}:own-mug  "),
+                format!("  30402:{third_party_upper}:partner-tea  "),
+            ],
+            description: None,
+            summary: None,
+            image: None,
+            location: None,
+            geohash: None,
+            shipping_options: Vec::new(),
+        };
+
+        let make_prod = |pk: &str, d: &str, cols: Vec<String>| Product {
+            d_tag: d.into(),
+            event_id: "2".repeat(64),
+            pubkey: pk.into(),
+            naddr: format!("naddr1{d}"),
+            coordinate: format!("30402:{pk}:{d}"),
+            created_at: 100,
+            published_at: None,
+            title: d.into(),
+            price: ProductPrice::new(1000.0, "sats"),
+            description: None,
+            summary: None,
+            product_type: ProductType::Simple,
+            format: ProductFormat::Physical,
+            visibility: ProductVisibility::OnSale,
+            stock: Some(5),
+            images: Vec::new(),
+            specs: Vec::new(),
+            categories: Vec::new(),
+            shipping_options: Vec::new(),
+            shipping_option_refs: Vec::new(),
+            shipping_adjustments: None,
+            shipping_adjustments_malformed: false,
+            price_evidence_malformed: false,
+            collections: cols,
+            parent_product: None,
+            location: None,
+            geohash: None,
+            weight: None,
+            dimensions: None,
+            condition: None,
+            download_url: None,
+            license_key: None,
+            content_hash: None,
+            file_size: None,
+            file_type: None,
+            status: None,
+            content_warning: None,
+        };
+
+        let own_prod = make_prod(&curator_lower, "own-mug", Vec::new());
+        let partner_prod = make_prod(
+            &third_party_lower,
+            "partner-tea",
+            vec![format!(" 30405:{curator_upper}:featured ")],
+        );
+
+        let (verified, unverified) =
+            resolve_collection_products_split(&col, &[own_prod, partner_prod]);
+        assert_eq!(verified.len(), 2);
+        assert!(unverified.is_empty());
+        assert_eq!(verified[0].d_tag, "own-mug");
+        assert_eq!(verified[1].d_tag, "partner-tea");
     }
 }

@@ -30,11 +30,12 @@ use crate::utils::nip99::{
     KIND_ORDER_MESSAGE, KIND_PAYMENT_RECEIPT, KIND_PRODUCT, KIND_REVIEW, KIND_SHIPPING,
 };
 use nostrblue_protocol::nip99_commerce::{
-    build_commerce_deletion_tags, build_shipping_policy_tags, is_valid_currency_code,
-    normalize_coordinate, normalize_currency_identity, parse_dimensions_cm,
-    parse_product_coordinate, sanitize_commerce_http_url, validate_amount_for_currency,
-    weight_to_grams, CommerceDeletionTarget, DeletionCandidate, ProductShippingOptionRef,
-    SHIPPING_POLICY_DTAG, WIRE_TAG_SHIPPING_ADJUSTMENTS,
+    build_commerce_deletion_tags, build_shipping_policy_tags, currency_fraction_digits,
+    format_market_price, is_valid_currency_code, normalize_coordinate,
+    normalize_currency_identity, parse_dimensions_cm, parse_product_coordinate,
+    sanitize_commerce_http_url, validate_amount_for_currency, weight_to_grams,
+    CommerceDeletionTarget, DeletionCandidate, ProductShippingOptionRef, SHIPPING_POLICY_DTAG,
+    WIRE_TAG_SHIPPING_ADJUSTMENTS,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -80,9 +81,78 @@ pub struct ReviewSummaryBucket {
     pub average_score: Option<f64>,
 }
 
+/// Canonical NIP-01 comparator for replaceable/addressable events sharing the
+/// same `(kind, pubkey, d_tag)`.
+///
+/// Higher `created_at` wins; when `created_at` is equal, the lexicographically
+/// **lowest** `event_id` wins (`(created_at, Reverse(event_id_lower))`).
+pub fn compare_replaceable(
+    a_ts: u64,
+    a_id: &str,
+    b_ts: u64,
+    b_id: &str,
+) -> std::cmp::Ordering {
+    a_ts.cmp(&b_ts).then_with(|| {
+        b_id.trim()
+            .to_ascii_lowercase()
+            .cmp(&a_id.trim().to_ascii_lowercase())
+    })
+}
+
+/// Returns `true` if `candidate` strictly supersedes `existing` under NIP-01
+/// replaceable/addressable ordering (`created_at` descending, then lowest `event_id`).
+pub fn is_newer_replaceable(
+    candidate_ts: u64,
+    candidate_id: &str,
+    existing_ts: u64,
+    existing_id: &str,
+) -> bool {
+    compare_replaceable(candidate_ts, candidate_id, existing_ts, existing_id)
+        == std::cmp::Ordering::Greater
+}
+
+/// Returns `true` if `candidate` strictly supersedes `existing` under NIP-01
+/// replaceable/addressable ordering (`created_at` descending, then lowest `event_id`).
+pub fn is_newer_replaceable_event(candidate: &NostrEvent, existing: &NostrEvent) -> bool {
+    (candidate.created_at, std::cmp::Reverse(candidate.id))
+        > (existing.created_at, std::cmp::Reverse(existing.id))
+}
+
+/// Format an integer minor-unit amount using currency-aware decimal precision:
+/// - 0 decimals for `SATS`/`SAT`/`GRAINS`/`BCH-SAT`/`JPY` (and other zero-decimal currencies)
+/// - up to 8 trimmed decimals for `BTC`/`BCH`/`XSL` (integer-exact)
+/// - 2 decimals for standard fiat (`USD`, `EUR`, etc.).
+pub fn format_minor_amount_for_currency(amount_minor: u64, currency: &str) -> String {
+    let code = normalize_currency_identity(currency);
+    let display_code = if code.is_empty() {
+        "USD".to_string()
+    } else {
+        code
+    };
+    let digits = currency_fraction_digits(&display_code);
+    match digits {
+        0 => format_market_price(amount_minor as f64, &display_code),
+        8 => {
+            let whole = amount_minor / 100_000_000;
+            let frac = amount_minor % 100_000_000;
+            if frac == 0 {
+                format!("{whole} {display_code}")
+            } else {
+                let frac_full = format!("{frac:08}");
+                let frac_trimmed = frac_full.trim_end_matches('0');
+                format!("{whole}.{frac_trimmed} {display_code}")
+            }
+        }
+        _ => {
+            let scale = 10_f64.powi(digits as i32);
+            format_market_price(amount_minor as f64 / scale, &display_code)
+        }
+    }
+}
+
 /// Filter invalid/self reviews and deduplicate addressable Kind-31555 reviews per
 /// `(reviewer_pubkey, d_tag)` using strict NIP-01 `(created_at, Reverse(event_id))`
-/// winner ordering (`P1-118`).
+/// winner ordering (`P1-118`, `CM-READ-08`).
 pub fn dedup_and_filter_reviews(reviews: Vec<ProductReview>) -> Vec<ProductReview> {
     let mut by_key: HashMap<(String, String), ProductReview> = HashMap::new();
     for r in reviews {
@@ -93,12 +163,8 @@ pub fn dedup_and_filter_reviews(reviews: Vec<ProductReview>) -> Vec<ProductRevie
         by_key
             .entry(key)
             .and_modify(|prev| {
-                let incoming_ord = (r.created_at, std::cmp::Reverse(r.event_id.to_ascii_lowercase()));
-                let prev_ord = (
-                    prev.created_at,
-                    std::cmp::Reverse(prev.event_id.to_ascii_lowercase()),
-                );
-                if incoming_ord > prev_ord {
+                if is_newer_replaceable(r.created_at, &r.event_id, prev.created_at, &prev.event_id)
+                {
                     *prev = r.clone();
                 }
             })
@@ -106,9 +172,7 @@ pub fn dedup_and_filter_reviews(reviews: Vec<ProductReview>) -> Vec<ProductRevie
     }
     let mut deduped: Vec<ProductReview> = by_key.into_values().collect();
     deduped.sort_compact_by(|a, b| {
-        b.created_at
-            .cmp(&a.created_at)
-            .then_with(|| a.event_id.to_ascii_lowercase().cmp(&b.event_id.to_ascii_lowercase()))
+        compare_replaceable(b.created_at, &b.event_id, a.created_at, &a.event_id)
     });
     deduped
 }
@@ -448,25 +512,41 @@ pub(crate) fn ensure_shop_reset_hook_registered() {
             clear_caches();
             reset_orders_loaded_flag();
         });
+        // Delete the logged-out user's persisted cart using the explicit outgoing
+        // account pubkey rather than reading `auth_store::get_pubkey()` after
+        // `clear_auth()` (which would delete `:guest` instead — `P2-26`).
+        nostrblue_core::lifecycle::register_logout_sync_hook(|account| {
+            crate::stores::shop_database::clear_persisted_cart_for_account(account);
+        });
     });
 }
 
-/// Cache a product into both O(1) `PRODUCTS_STORE` and `PRODUCTS_CACHE` (newest-wins).
+/// Cache a product into both O(1) `PRODUCTS_STORE` and `PRODUCTS_CACHE` (NIP-01 newest-wins).
 pub fn cache_product(product: Product) {
     ensure_shop_reset_hook_registered();
     let coord_key = normalize_shop_coord(&product.coordinate);
     if dioxus::core::Runtime::try_current().is_some() {
         let store = PRODUCTS_STORE.resolve();
-        let should_insert = store
-            .peek_entry(&coord_key)
-            .is_none_or(|existing| product.created_at >= existing.created_at);
+        let should_insert = store.peek_entry(&coord_key).is_none_or(|existing| {
+            is_newer_replaceable(
+                product.created_at,
+                &product.event_id,
+                existing.created_at,
+                &existing.event_id,
+            )
+        });
         if should_insert {
             store.insert_entry(coord_key, product.clone());
         }
     }
     let mut cache = PRODUCTS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(existing) = cache.peek(&product.naddr)
-        && product.created_at < existing.created_at
+        && !is_newer_replaceable(
+            product.created_at,
+            &product.event_id,
+            existing.created_at,
+            &existing.event_id,
+        )
     {
         return;
     }
@@ -524,22 +604,39 @@ pub fn get_cached_shipping(naddr_or_coord: &str) -> Option<ShippingOption> {
         .map(|(_, opt)| opt.clone())
 }
 
-/// Cache a shipping option into both `SHIPPING_STORE` and `SHIPPING_CACHE`.
+/// Cache a shipping option into both `SHIPPING_STORE` and `SHIPPING_CACHE` (NIP-01 newest-wins).
 pub fn cache_shipping(shipping: ShippingOption) {
     ensure_shop_reset_hook_registered();
     let coord_key = normalize_shop_coord(&shipping.coordinate);
     if dioxus::core::Runtime::try_current().is_some() {
         let store = SHIPPING_STORE.resolve();
-        let should_insert = store
-            .peek_entry(&coord_key)
-            .is_none_or(|existing| shipping.created_at >= existing.created_at);
+        let should_insert = store.peek_entry(&coord_key).is_none_or(|existing| {
+            is_newer_replaceable(
+                shipping.created_at,
+                &shipping.event_id,
+                existing.created_at,
+                &existing.event_id,
+            )
+        });
         if should_insert {
             store.insert_entry(coord_key.clone(), shipping.clone());
         }
     }
     let mut cache = SHIPPING_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    cache.put(shipping.naddr.clone(), shipping.clone());
-    cache.put(coord_key, shipping);
+    let should_put_coord = cache.peek(&coord_key).is_none_or(|existing| {
+        is_newer_replaceable(
+            shipping.created_at,
+            &shipping.event_id,
+            existing.created_at,
+            &existing.event_id,
+        )
+    });
+    if should_put_coord {
+        if !shipping.naddr.is_empty() {
+            cache.put(shipping.naddr.clone(), shipping.clone());
+        }
+        cache.put(coord_key, shipping);
+    }
 }
 
 /// Cache an Event Market bundle into `EVENT_MARKETS_STORE`.
@@ -664,13 +761,7 @@ fn is_newer_nip01(
     existing_ts: u64,
     existing_id: &str,
 ) -> bool {
-    (
-        incoming_ts,
-        std::cmp::Reverse(incoming_id.to_ascii_lowercase()),
-    ) > (
-        existing_ts,
-        std::cmp::Reverse(existing_id.to_ascii_lowercase()),
-    )
+    is_newer_replaceable(incoming_ts, incoming_id, existing_ts, existing_id)
 }
 
 /// Batch-fetch shipping options by coordinates (e.g., `"30406:pubkey:d-tag"`) live across
@@ -913,29 +1004,51 @@ fn browse_filter() -> Filter {
 pub async fn fetch_all_products() -> Result<Vec<Product>> {
     let client = nostr_client::get_client().ok_or("Client not initialized")?;
     let now = now_secs();
-    let mut merged: HashMap<String, Product> = match client.database().query(browse_filter()).await {
-        Ok(db_events) => db_events
-            .iter()
-            .filter(|e| feeds::is_event_live_commerce(e, now))
-            .filter_map(|e| parse_product(e).ok())
-            .map(|p| {
+    let mut merged: HashMap<String, Product> = HashMap::new();
+    match client.database().query(browse_filter()).await {
+        Ok(db_events) => {
+            for e in db_events.iter() {
+                if !feeds::is_event_live_commerce(e, now) {
+                    continue;
+                }
+                if let Ok(p) = parse_product(e) {
+                    let key = normalize_shop_coord(&p.coordinate);
+                    merged
+                        .entry(key)
+                        .and_modify(|existing| {
+                            if is_newer_replaceable(
+                                p.created_at,
+                                &p.event_id,
+                                existing.created_at,
+                                &existing.event_id,
+                            ) {
+                                *existing = p.clone();
+                            }
+                        })
+                        .or_insert(p);
+                }
+            }
+            for p in merged.values() {
                 cache_product(p.clone());
-                (p.coordinate.to_ascii_lowercase(), p)
-            })
-            .collect(),
+            }
+        }
         Err(e) => {
             log::warn!("Shop DB query failed, starting from empty cache: {}", e);
-            HashMap::new()
         }
-    };
+    }
 
     if let Ok(page) = feeds::fetch_browse_products_page(None, BROWSE_PULL_LIMIT).await {
         for p in page.products {
-            let key = p.coordinate.to_ascii_lowercase();
+            let key = normalize_shop_coord(&p.coordinate);
             merged
                 .entry(key)
                 .and_modify(|existing| {
-                    if p.created_at > existing.created_at {
+                    if is_newer_replaceable(
+                        p.created_at,
+                        &p.event_id,
+                        existing.created_at,
+                        &existing.event_id,
+                    ) {
                         *existing = p.clone();
                     }
                 })
@@ -952,21 +1065,38 @@ pub async fn fetch_all_products() -> Result<Vec<Product>> {
 pub async fn query_products_db_cache() -> Result<Vec<Product>> {
     let client = nostr_client::get_client().ok_or("Client not initialized")?;
     let now = now_secs();
-    let cached: HashMap<String, Product> = match client.database().query(browse_filter()).await {
-        Ok(db_events) => db_events
-            .iter()
-            .filter(|e| feeds::is_event_live_commerce(e, now))
-            .filter_map(|e| parse_product(e).ok())
-            .map(|p| {
+    let mut cached: HashMap<String, Product> = HashMap::new();
+    match client.database().query(browse_filter()).await {
+        Ok(db_events) => {
+            for e in db_events.iter() {
+                if !feeds::is_event_live_commerce(e, now) {
+                    continue;
+                }
+                if let Ok(p) = parse_product(e) {
+                    let key = normalize_shop_coord(&p.coordinate);
+                    cached
+                        .entry(key)
+                        .and_modify(|existing| {
+                            if is_newer_replaceable(
+                                p.created_at,
+                                &p.event_id,
+                                existing.created_at,
+                                &existing.event_id,
+                            ) {
+                                *existing = p.clone();
+                            }
+                        })
+                        .or_insert(p);
+                }
+            }
+            for p in cached.values() {
                 cache_product(p.clone());
-                (p.coordinate.to_ascii_lowercase(), p)
-            })
-            .collect(),
+            }
+        }
         Err(e) => {
             log::warn!("Shop DB cache query failed: {}", e);
-            HashMap::new()
         }
-    };
+    }
     let mut all: Vec<Product> = cached.into_values().collect();
     all.sort_compact_by_key(|p| std::cmp::Reverse(p.created_at));
     Ok(all)
@@ -1028,10 +1158,9 @@ pub async fn fetch_product_by_naddr(naddr: &str) -> Result<Option<Product>> {
             }
             continue;
         }
-        let replace = winner.as_ref().is_none_or(|prev| {
-            (ev.created_at, std::cmp::Reverse(ev.id))
-                > (prev.created_at, std::cmp::Reverse(prev.id))
-        });
+        let replace = winner
+            .as_ref()
+            .is_none_or(|prev| is_newer_replaceable_event(&ev, prev));
         if replace {
             winner = Some(ev);
         }
@@ -1197,7 +1326,6 @@ pub fn clear_caches() {
     }
     HANDLER_RECS_PUBLISHED.store(false, AtomicOrdering::SeqCst);
     ORDERS_LOADED_FROM_DB.store(false, AtomicOrdering::SeqCst);
-    crate::stores::shop_database::clear_persisted_cart();
 }
 
 /// Form data for creating or updating a product (`kind 30402`).
@@ -2533,7 +2661,7 @@ pub enum MerchantPaymentPreference {
 impl MerchantPaymentPreference {
     #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Option<Self> {
-        match s.to_lowercase().as_str() {
+        match s.trim().to_ascii_lowercase().as_str() {
             "manual" => Some(Self::Manual),
             "ecash" | "cashu" => Some(Self::Ecash),
             "lud16" | "lightning" => Some(Self::Lud16),
@@ -2542,25 +2670,26 @@ impl MerchantPaymentPreference {
     }
 }
 
+/// Resolve a merchant's payment preference from a kind-0 [`crate::stores::profiles::Profile`].
+/// Defaults to [`MerchantPaymentPreference::Manual`] when `payment_preference` is unset
+/// (even when `lud16` is populated — `MKT-06`).
+pub fn resolve_merchant_payment_from_profile(
+    profile: Option<&crate::stores::profiles::Profile>,
+) -> MerchantPaymentPreference {
+    if let Some(profile) = profile
+        && let Some(pref) = profile.payment_preference()
+        && let Some(mode) = MerchantPaymentPreference::from_str(&pref)
+    {
+        return mode;
+    }
+    MerchantPaymentPreference::Manual
+}
+
 /// Resolve a merchant's payment preference from their cached kind-0 metadata.
 #[allow(dead_code)]
 pub fn resolve_merchant_payment(merchant_pubkey: &str) -> MerchantPaymentPreference {
-    if let Some(profile) = crate::stores::profiles::get_cached_profile(merchant_pubkey) {
-        if let Some(pref) = profile.payment_preference()
-            && let Some(mode) = MerchantPaymentPreference::from_str(&pref)
-        {
-            return mode;
-        }
-        if profile
-            .lud16
-            .as_ref()
-            .map(|s| !s.trim().is_empty())
-            .unwrap_or(false)
-        {
-            return MerchantPaymentPreference::Lud16;
-        }
-    }
-    MerchantPaymentPreference::Manual
+    let profile = crate::stores::profiles::get_cached_profile(merchant_pubkey);
+    resolve_merchant_payment_from_profile(profile.as_ref())
 }
 
 #[cfg(test)]
@@ -2787,5 +2916,81 @@ mod tests {
             Some("https://example.com/book.pdf")
         );
         assert_eq!(product.file_type.as_deref(), Some("application/pdf"));
+    }
+
+    #[test]
+    fn test_compare_and_is_newer_replaceable_nip01_lowest_id_wins() {
+        assert!(is_newer_replaceable(200, "ffff", 100, "0001"));
+        assert!(!is_newer_replaceable(100, "0001", 200, "ffff"));
+        // Equal timestamp: lexicographically LOWER event_id MUST win per NIP-01.
+        assert!(is_newer_replaceable(100, "000a", 100, "000b"));
+        assert!(is_newer_replaceable(100, "000A", 100, "000b"));
+        assert!(!is_newer_replaceable(100, "000b", 100, "000a"));
+        assert!(!is_newer_replaceable(100, "000a", 100, "000a"));
+        assert_eq!(
+            compare_replaceable(100, "000a", 100, "000b"),
+            std::cmp::Ordering::Greater
+        );
+    }
+
+    #[test]
+    fn test_format_minor_amount_for_currency_precision() {
+        assert_eq!(format_minor_amount_for_currency(1500, "SATS"), "1,500 sats");
+        assert_eq!(format_minor_amount_for_currency(1500, "SAT"), "1,500 sats");
+        assert_eq!(format_minor_amount_for_currency(1500, "JPY"), "¥1,500 JPY");
+        assert_eq!(
+            format_minor_amount_for_currency(12345, "BTC"),
+            "0.00012345 BTC"
+        );
+        assert_eq!(format_minor_amount_for_currency(100_000_000, "BTC"), "1 BTC");
+        assert_eq!(format_minor_amount_for_currency(50_000_000, "BCH"), "0.5 BCH");
+        assert_eq!(
+            format_minor_amount_for_currency(250_000, "XSL"),
+            "0.0025 XSL"
+        );
+        assert_eq!(format_minor_amount_for_currency(1050, "USD"), "$10.50 USD");
+        assert_eq!(format_minor_amount_for_currency(0, "USD"), "$0.00 USD");
+        assert_eq!(
+            format_minor_amount_for_currency(500, "GRAINS"),
+            "500 grains"
+        );
+        assert_eq!(
+            format_minor_amount_for_currency(500, "BCH-SAT"),
+            "500 BCH sats"
+        );
+    }
+
+    #[test]
+    fn test_resolve_merchant_payment_defaults_to_manual_even_with_lud16() {
+        let keys = Keys::generate();
+        let ev_lud16_only = EventBuilder::new(
+            Kind::Metadata,
+            r#"{"name":"shop","lud16":"shop@example.com"}"#,
+        )
+        .finalize(&keys)
+        .unwrap();
+        let p_lud16 = crate::stores::profiles::parse_profile_event(&ev_lud16_only).unwrap();
+        assert_eq!(
+            resolve_merchant_payment_from_profile(Some(&p_lud16)),
+            MerchantPaymentPreference::Manual
+        );
+
+        let ev_pref_tag = EventBuilder::new(
+            Kind::Metadata,
+            r#"{"name":"shop","lud16":"shop@example.com"}"#,
+        )
+        .tags([Tag::custom("payment_preference", ["lud16"])])
+        .finalize(&keys)
+        .unwrap();
+        let p_pref_tag = crate::stores::profiles::parse_profile_event(&ev_pref_tag).unwrap();
+        assert_eq!(
+            resolve_merchant_payment_from_profile(Some(&p_pref_tag)),
+            MerchantPaymentPreference::Lud16
+        );
+
+        assert_eq!(
+            resolve_merchant_payment_from_profile(None),
+            MerchantPaymentPreference::Manual
+        );
     }
 }

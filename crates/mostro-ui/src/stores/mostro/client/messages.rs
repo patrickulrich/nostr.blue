@@ -81,6 +81,7 @@ pub async fn send_mostro_message(
     }
 
     let action = &message.get_inner_message_kind().action;
+    let trade_pk_hex = trade_keys.public_key().to_hex();
     let target_cfg = super::super::node_config::try_get()
         .filter(|cfg| matches_pubkey(&cfg.pubkey, &node_pubkey))
         .or_else(|| {
@@ -99,7 +100,10 @@ pub async fn send_mostro_message(
             if let Some(reason) = cfg.unsupported_protocol_reason() {
                 return Err(reason);
             }
-            (cfg.transport(), cfg.effective_pow_for_action(action))
+            (
+                cfg.transport(),
+                cfg.effective_pow_for_action_from_sender(action, Some(&trade_pk_hex)),
+            )
         }
         None => (Transport::Nip44Direct, pow),
     };
@@ -421,6 +425,53 @@ pub async fn unwrap_mostro_response_from(
     Ok(unwrapped)
 }
 
+/// Validate an inbound daemon response against `expected_request_id` using
+/// `mostro_core::prelude::validate_response`, while also enforcing `request_id`
+/// correlation on `Payload::CantDo` (which `validate_response` short-circuits
+/// before checking `request_id`) and optionally requiring an exact `Some(id)`
+/// match even on actions that `validate_response` allows as server pushes.
+///
+/// Returns `Ok(())` when the message belongs to our in-flight request (including
+/// a request-correlated `CantDo` refusal so the caller can surface it), or
+/// `Err(reason)` when the message is uncorrelated / unsolicited and must be
+/// ignored by the RPC watcher.
+pub fn validate_correlated_rpc_reply(
+    message: &Message,
+    expected_request_id: Option<u64>,
+    require_exact_request_id: bool,
+) -> Result<(), String> {
+    let inner = message.get_inner_message_kind();
+    match mostro_core::prelude::validate_response(message, expected_request_id) {
+        Ok(()) => {
+            if require_exact_request_id
+                && let Some(expected) = expected_request_id
+                && inner.request_id != Some(expected)
+            {
+                return Err(format!(
+                    "response missing exact request_id {expected} (got {:?})",
+                    inner.request_id
+                ));
+            }
+            Ok(())
+        }
+        Err(MostroError::MostroCantDo(_)) => {
+            // `mostro_core::validate_response` returns `MostroCantDo` before
+            // checking `expected_request_id`. Enforce request_id correlation so
+            // an unrelated or unsolicited `CantDo` cannot abort our RPC.
+            if let Some(expected) = expected_request_id
+                && inner.request_id != Some(expected)
+            {
+                return Err(format!(
+                    "CantDo request_id mismatch: expected {expected}, got {:?}",
+                    inner.request_id
+                ));
+            }
+            Ok(())
+        }
+        Err(other) => Err(other.to_string()),
+    }
+}
+
 /// Config-resolved form of [`unwrap_mostro_response_from`]: the expected
 /// daemon is read from the persisted node config
 /// ([`configured_daemon_pubkey`]) instead of being passed in.
@@ -504,6 +555,56 @@ mod pow_ceiling_tests {
             ("wss://r2".into(), "pow: too low".into()),
         ]);
         assert_eq!(summary, "wss://r1: timeout; wss://r2: pow: too low");
+    }
+
+    #[test]
+    fn validate_correlated_rpc_reply_enforces_request_id_and_cant_do_correlation() {
+        let oid = uuid::Uuid::new_v4();
+
+        // Matching request_id on AddInvoice passes.
+        let ok_add = Message::new_order(Some(oid), Some(42), None, Action::AddInvoice, None);
+        assert!(validate_correlated_rpc_reply(&ok_add, Some(42), false).is_ok());
+        assert!(validate_correlated_rpc_reply(&ok_add, Some(42), true).is_ok());
+
+        // Missing request_id on AddInvoice (e.g. unsolicited Payload::Peer) fails closed.
+        let unsolicited_peer = Message::new_order(
+            Some(oid),
+            None,
+            None,
+            Action::AddInvoice,
+            Some(Payload::Peer(Peer::new(String::new(), None))),
+        );
+        assert!(validate_correlated_rpc_reply(&unsolicited_peer, Some(42), false).is_err());
+
+        // Mismatched request_id fails closed.
+        let wrong_id = Message::new_order(Some(oid), Some(99), None, Action::AddInvoice, None);
+        assert!(validate_correlated_rpc_reply(&wrong_id, Some(42), false).is_err());
+
+        // Unsolicited push (`PayerDeclared` with `request_id: None`) passes when
+        // `require_exact_request_id == false`, but is rejected when `true`.
+        let push_payer = Message::new_order(Some(oid), None, None, Action::PayerDeclared, None);
+        assert!(validate_correlated_rpc_reply(&push_payer, Some(42), false).is_ok());
+        assert!(validate_correlated_rpc_reply(&push_payer, Some(42), true).is_err());
+
+        // Correlated `CantDo` passes; wrong/missing `request_id` on `CantDo` is rejected!
+        let cant_do_ok = Message::cant_do(
+            Some(oid),
+            Some(42),
+            Some(Payload::CantDo(Some(CantDoReason::PriceTooStale))),
+        );
+        let cant_do_wrong = Message::cant_do(
+            Some(oid),
+            Some(7),
+            Some(Payload::CantDo(Some(CantDoReason::PriceTooStale))),
+        );
+        let cant_do_none = Message::cant_do(
+            Some(oid),
+            None,
+            Some(Payload::CantDo(Some(CantDoReason::PriceTooStale))),
+        );
+        assert!(validate_correlated_rpc_reply(&cant_do_ok, Some(42), true).is_ok());
+        assert!(validate_correlated_rpc_reply(&cant_do_wrong, Some(42), true).is_err());
+        assert!(validate_correlated_rpc_reply(&cant_do_none, Some(42), true).is_err());
     }
 }
 

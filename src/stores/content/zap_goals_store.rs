@@ -207,6 +207,7 @@ async fn fetch_zap_receipts_paginated(
     goal_event_id: EventId,
     goal_author: &PublicKey,
     goal_relays: &[String],
+    closed_at: Option<u64>,
 ) -> Result<Vec<Event>, String> {
     let timeout = Duration::from_secs(10);
     let mut filter = Filter::new().kind(Kind::ZapReceipt).event(goal_event_id);
@@ -283,6 +284,9 @@ async fn fetch_zap_receipts_paginated(
             }
             if verified_receipts.len() >= SAFETY_MAX_RECEIPTS {
                 break;
+            }
+            if closed_at.is_some_and(|close_ts| receipt.created_at.as_secs() > close_ts) {
+                continue;
             }
             // Verify signature + NIP-57 `nostrPubkey` & goal binding BEFORE counting toward cap
             // so unverified forged zap-receipt spam cannot exhaust `SAFETY_MAX_RECEIPTS`.
@@ -488,22 +492,20 @@ fn verify_goal_receipt(
     verified_zap_to(receipt, goal_event_id, goal_author)
 }
 
-pub async fn fetch_goal_progress(goal: &ZapGoal) -> Result<ZapGoalProgress, String> {
-    let goal_event_id = EventId::parse(&goal.event_id)
-        .map_err(|e| format!("Invalid goal event id {}: {e}", goal.event_id))?;
-    let goal_author = PublicKey::parse(&goal.author_pubkey)
-        .map_err(|e| format!("Invalid goal author {}: {e}", goal.author_pubkey))?;
-    // Receipts can only be verified once the goal author's LNURL provider
-    // key is known: resolve it BEFORE paginating so unverified spam cannot
-    // exhaust `SAFETY_MAX_RECEIPTS`.
-    prime_zap_recipient_pubkeys(&[goal_author]).await;
-    let receipts = fetch_zap_receipts_paginated(goal_event_id, &goal_author, &goal.relays).await?;
-
+fn tally_verified_goal_receipts(
+    goal: &ZapGoal,
+    verified_receipts: Vec<(Event, VerifiedZap)>,
+) -> ZapGoalProgress {
     let mut total_sats = 0u64;
     let mut contributors: HashMap<String, ZapGoalContributor> = HashMap::new();
     let mut validated_receipts = 0usize;
+    let mut seen_event_ids: HashSet<EventId> = HashSet::new();
+    let mut seen_invoices: HashSet<String> = HashSet::new();
 
-    for receipt in receipts {
+    for (receipt, verified) in verified_receipts {
+        if !seen_event_ids.insert(receipt.id) {
+            continue;
+        }
         let created_at = receipt.created_at.as_secs();
         if goal
             .closed_at
@@ -511,11 +513,13 @@ pub async fn fetch_goal_progress(goal: &ZapGoal) -> Result<ZapGoalProgress, Stri
         {
             continue;
         }
-        // Only a receipt whose verified zap request references this goal and
-        // its author counts; the amount comes from the verified invoice.
-        let Ok(verified) = verify_goal_receipt(&receipt, &goal_event_id, &goal_author) else {
+        // Deduplicate by normalized BOLT11 invoice via the NIP-57 verifier helper
+        // so duplicate kind:9735 receipts for the same Lightning payment never double-count.
+        if let Some(inv_key) = crate::utils::nips::nip57_verify::normalized_receipt_bolt11(&receipt)
+            && !seen_invoices.insert(inv_key)
+        {
             continue;
-        };
+        }
         let amount_sats = match msats_to_sats(verified.amount_msats) {
             Some(amount) if amount > 0 => amount,
             _ => continue,
@@ -558,7 +562,7 @@ pub async fn fetch_goal_progress(goal: &ZapGoal) -> Result<ZapGoalProgress, Stri
     });
     recent_contributors.truncate(8);
 
-    Ok(ZapGoalProgress {
+    ZapGoalProgress {
         goal: goal.clone(),
         raised_sats: total_sats,
         contributor_count,
@@ -568,7 +572,33 @@ pub async fn fetch_goal_progress(goal: &ZapGoal) -> Result<ZapGoalProgress, Stri
             (total_sats as f32 / goal.amount_sats as f32) * 100.0
         },
         recent_contributors,
-    })
+    }
+}
+
+pub async fn fetch_goal_progress(goal: &ZapGoal) -> Result<ZapGoalProgress, String> {
+    let goal_event_id = EventId::parse(&goal.event_id)
+        .map_err(|e| format!("Invalid goal event id {}: {e}", goal.event_id))?;
+    let goal_author = PublicKey::parse(&goal.author_pubkey)
+        .map_err(|e| format!("Invalid goal author {}: {e}", goal.author_pubkey))?;
+    // Receipts can only be verified once the goal author's LNURL provider
+    // key is known: resolve it BEFORE paginating so unverified spam cannot
+    // exhaust `SAFETY_MAX_RECEIPTS`.
+    prime_zap_recipient_pubkeys(&[goal_author]).await;
+    let receipts =
+        fetch_zap_receipts_paginated(goal_event_id, &goal_author, &goal.relays, goal.closed_at)
+            .await?;
+
+    let verified_receipts: Vec<(Event, VerifiedZap)> = receipts
+        .into_iter()
+        .filter_map(|receipt| {
+            // Only a receipt whose verified NIP-57 Lightning zap request references this
+            // goal and its author counts; the amount comes from the verified BOLT11 invoice.
+            let verified = verify_goal_receipt(&receipt, &goal_event_id, &goal_author).ok()?;
+            Some((receipt, verified))
+        })
+        .collect();
+
+    Ok(tally_verified_goal_receipts(goal, verified_receipts))
 }
 
 pub async fn fetch_goal_progress_batch(goals: &[ZapGoal]) -> Result<Vec<ZapGoalProgress>, String> {
@@ -774,5 +804,53 @@ mod tests {
             verify_goal_receipt(&receipt, &goal_id, &author).unwrap_err(),
             ZapError::InvalidZapRequest
         );
+    }
+
+    #[test]
+    fn tally_deduplicates_bolt11_invoices_and_ignores_post_close_receipts() {
+        let keys = Keys::generate();
+        let sender = Keys::generate().public_key();
+        let goal_ev = EventBuilder::new(Kind::Custom(super::KIND_ZAP_GOAL), "Fund release")
+            .tags(vec![
+                Tag::parse(["amount", "100000"]).unwrap(),
+                Tag::parse(["relays", "wss://relay.one"]).unwrap(),
+                Tag::parse(["closed_at", "2000"]).unwrap(),
+            ])
+            .finalize(&keys)
+            .unwrap();
+        let goal = parse_goal_event(&goal_ev).unwrap();
+
+        let r1 = EventBuilder::new(Kind::ZapReceipt, "")
+            .custom_created_at(nostr::types::Timestamp::from(1500))
+            .tags(vec![Tag::parse(["bolt11", "lnbc50u1duplicate"]).unwrap()])
+            .finalize(&keys)
+            .unwrap();
+        let r2_dup_invoice = EventBuilder::new(Kind::ZapReceipt, "")
+            .custom_created_at(nostr::types::Timestamp::from(1600))
+            .tags(vec![Tag::parse(["bolt11", "LNBC50U1DUPLICATE"]).unwrap()])
+            .finalize(&keys)
+            .unwrap();
+        let r3_after_close = EventBuilder::new(Kind::ZapReceipt, "")
+            .custom_created_at(nostr::types::Timestamp::from(2500))
+            .tags(vec![Tag::parse(["bolt11", "lnbc50u1late"]).unwrap()])
+            .finalize(&keys)
+            .unwrap();
+
+        let recipient = keys.public_key();
+        let mk_verified = |msats: u64| super::VerifiedZap {
+            amount_msats: msats,
+            sender: Some(sender),
+            recipient,
+        };
+        let progress = super::tally_verified_goal_receipts(
+            &goal,
+            vec![
+                (r1, mk_verified(50_000)),
+                (r2_dup_invoice, mk_verified(50_000)),
+                (r3_after_close, mk_verified(50_000)),
+            ],
+        );
+        assert_eq!(progress.raised_sats, 50);
+        assert_eq!(progress.contributor_count, 1);
     }
 }

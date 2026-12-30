@@ -235,14 +235,16 @@ fn MerchantCartGroup(
             }
             div { class: "divide-y divide-border/70",
                 for item in items.iter() {
-                    div { key: "{item.product.naddr}", class: "p-4",
+                    div {
+                        key: "{item.product.naddr}:{item.event_occurrence_coord.as_deref().unwrap_or(\"\")}",
+                        class: "p-4",
                         CartItemCard {
                             item: item.clone(),
-                            on_quantity_change: move |(naddr, qty): (String, u32)| {
-                                update_cart_quantity(&naddr, qty);
+                            on_quantity_change: move |(naddr, occ, qty): (String, Option<String>, u32)| {
+                                update_cart_quantity(&naddr, occ.as_deref(), qty);
                             },
-                            on_remove: move |naddr: String| {
-                                remove_from_cart(&naddr);
+                            on_remove: move |(naddr, occ): (String, Option<String>)| {
+                                remove_from_cart(&naddr, occ.as_deref());
                             },
                         }
                     }

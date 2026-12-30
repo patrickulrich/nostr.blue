@@ -131,6 +131,23 @@ pub fn current_nwc_uri() -> Option<String> {
     load_nwc_uri_secure().or_else(load_nwc_uri)
 }
 
+/// Validate that an NWC wallet reports Bitcoin mainnet (or omits the optional
+/// NIP-47 `network` field). Rejects testnet, signet, regtest, and unknown
+/// non-mainnet networks so funds/invoices cannot be mixed across networks.
+fn validate_nwc_mainnet(network: Option<&str>) -> std::result::Result<(), String> {
+    let Some(raw) = network.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    let lower = raw.to_ascii_lowercase();
+    if matches!(lower.as_str(), "mainnet" | "bitcoin" | "main" | "btc") {
+        Ok(())
+    } else {
+        Err(format!(
+            "Unsupported NWC wallet network '{raw}': only Bitcoin mainnet wallets are supported"
+        ))
+    }
+}
+
 /// Connect to NWC using a connection URI
 /// If remember_wallet is true, the URI will be stored securely
 pub async fn connect_nwc(
@@ -169,6 +186,13 @@ pub async fn connect_nwc(
             if !crate::stores::auth_store::session_current(session_gen) {
                 nwc.shutdown().await;
                 return Err("Session changed while connecting NWC wallet".to_string());
+            }
+            if let Err(net_err) = validate_nwc_mainnet(info.network.as_deref()) {
+                nwc.shutdown().await;
+                if crate::stores::auth_store::session_current(session_gen) {
+                    *NWC_STATUS.write() = ConnectionStatus::Error(net_err.clone());
+                }
+                return Err(net_err);
             }
             log::info!(
                 "Connected to NWC wallet: {}",
@@ -366,26 +390,43 @@ pub async fn restore_connection() {
 }
 /// Get wallet balance in millisatoshis
 pub async fn get_balance() -> std::result::Result<u64, String> {
-    let client = NWC_CLIENT.read().clone().ok_or("NWC not connected")?;
+    let client = NWC_CLIENT.peek().clone().ok_or("NWC not connected")?;
     let response = client
         .get_balance()
         .await
         .map_err(|e| format!("Failed to get balance: {}", e))?;
     Ok(response.balance)
 }
-/// Refresh the cached balance
+/// Refresh the cached balance (guarded by session generation and active client
+/// identity so stale in-flight responses from a prior account or connection
+/// never overwrite the new session's balance).
 pub async fn refresh_balance() -> std::result::Result<(), String> {
-    match get_balance().await {
-        Ok(balance) => {
-            *NWC_BALANCE.write() = Some(balance);
-            crate::stores::wallet_balance_cache::update_nwc_sats(balance / 1000);
-            Ok(())
-        }
+    let session_gen = crate::stores::auth_store::session_generation();
+    let client = NWC_CLIENT.peek().clone().ok_or("NWC not connected")?;
+    let response = match client.get_balance().await {
+        Ok(resp) => resp,
         Err(e) => {
-            log::error!("Failed to refresh balance: {}", e);
-            Err(e)
+            let msg = format!("Failed to get balance: {}", e);
+            log::error!("{}", msg);
+            return Err(msg);
         }
+    };
+    if !crate::stores::auth_store::session_current(session_gen) {
+        log::debug!("Discarding stale NWC balance refresh after session change");
+        return Ok(());
     }
+    let still_active_client = NWC_CLIENT
+        .peek()
+        .as_ref()
+        .is_some_and(|current| Arc::ptr_eq(current, &client));
+    if !still_active_client {
+        log::debug!("Discarding stale NWC balance refresh after NWC client replacement");
+        return Ok(());
+    }
+    let balance = response.balance;
+    *NWC_BALANCE.write() = Some(balance);
+    crate::stores::wallet_balance_cache::update_nwc_sats(balance / 1000);
+    Ok(())
 }
 /// Outcome of an NWC invoice payment with NIP-47 `lookup_invoice` verification
 /// on errors to prevent double-paying after transport timeouts/dropped responses.
@@ -787,5 +828,21 @@ mod tests {
             nwc::error::ErrorKind::Protocol,
             "insufficient balance [InsufficientBalance]"
         ));
+    }
+
+    #[test]
+    fn validate_nwc_mainnet_allows_mainnet_and_rejects_test_networks() {
+        assert!(validate_nwc_mainnet(None).is_ok());
+        assert!(validate_nwc_mainnet(Some("")).is_ok());
+        assert!(validate_nwc_mainnet(Some("  ")).is_ok());
+        assert!(validate_nwc_mainnet(Some("mainnet")).is_ok());
+        assert!(validate_nwc_mainnet(Some("Mainnet")).is_ok());
+        assert!(validate_nwc_mainnet(Some("bitcoin")).is_ok());
+        assert!(validate_nwc_mainnet(Some("main")).is_ok());
+        assert!(validate_nwc_mainnet(Some("testnet")).is_err());
+        assert!(validate_nwc_mainnet(Some("testnet4")).is_err());
+        assert!(validate_nwc_mainnet(Some("signet")).is_err());
+        assert!(validate_nwc_mainnet(Some("regtest")).is_err());
+        assert!(validate_nwc_mainnet(Some("mutinynet")).is_err());
     }
 }

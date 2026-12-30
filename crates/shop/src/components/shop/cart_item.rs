@@ -7,8 +7,8 @@ use dioxus::prelude::*;
 #[derive(Props, Clone, PartialEq)]
 pub struct CartItemCardProps {
     pub item: CartItem,
-    pub on_quantity_change: EventHandler<(String, u32)>,
-    pub on_remove: EventHandler<String>,
+    pub on_quantity_change: EventHandler<(String, Option<String>, u32)>,
+    pub on_remove: EventHandler<(String, Option<String>)>,
 }
 
 /// Cart item card with quantity controls
@@ -62,8 +62,9 @@ pub fn CartItemCard(props: CartItemCardProps) -> Element {
                         max: product.stock.unwrap_or(crate::components::shop::DEFAULT_MAX_QUANTITY),
                         on_change: {
                             let naddr = product.naddr.clone();
+                            let occ = item.event_occurrence_coord.clone();
                             let on_change = props.on_quantity_change;
-                            move |qty| on_change.call((naddr.clone(), qty))
+                            move |qty| on_change.call((naddr.clone(), occ.clone(), qty))
                         },
                     }
                     button {
@@ -71,8 +72,9 @@ pub fn CartItemCard(props: CartItemCardProps) -> Element {
                         class: "text-sm text-destructive hover:underline cursor-pointer",
                         onclick: {
                             let naddr = product.naddr.clone();
+                            let occ = item.event_occurrence_coord.clone();
                             let on_remove = props.on_remove;
-                            move |_| on_remove.call(naddr.clone())
+                            move |_| on_remove.call((naddr.clone(), occ.clone()))
                         },
                         "Remove"
                     }

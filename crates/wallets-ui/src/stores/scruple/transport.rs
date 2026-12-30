@@ -246,5 +246,9 @@ mod native_transport {
         async fn verify_untrusted_gateway_dns(&self, url: &str) -> Result<(), String> {
             super::verify_untrusted_gateway_dns(url).await
         }
+
+        async fn sleep_ms(&self, ms: u64) {
+            crate::platform::timer::sleep_ms(ms.min(u32::MAX as u64) as u32).await;
+        }
     }
 }

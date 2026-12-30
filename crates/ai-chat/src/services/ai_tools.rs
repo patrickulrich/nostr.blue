@@ -1076,7 +1076,7 @@ async fn tool_get_note(args_str: &str) -> Result<serde_json::Value, String> {
     let Some(event) = events.first() else {
         return Ok(json!({"error": "Event not found"}));
     };
-    Ok(format_event_summary(event))
+    format_allowed_event_summary(event)
 }
 
 async fn tool_get_notes(args_str: &str) -> Result<serde_json::Value, String> {
@@ -1229,11 +1229,28 @@ async fn tool_get_received_zaps(args_str: &str) -> Result<serde_json::Value, Str
     Ok(json!({"zaps": zaps, "count": zaps.len()}))
 }
 
-/// Event kinds carrying private DMs, gift wraps, MLS state, wallet secrets, or
-/// encrypted user preferences — never exposed via the AI `query_events` tool.
+/// Event kinds carrying private DMs, gift wraps, MLS/Marmot state, wallet/CLINK/NWC
+/// secrets, NIP-46 remote-signer RPCs, NIP-37 drafts, or encrypted user preferences —
+/// never exposed via the AI `query_events` or `get_note` tools.
 const QUERY_EVENTS_DENIED_KINDS: &[u16] = &[
-    4, 13, 14, 443, 444, 445, 1059, 7374, 7375, 7376, 10050, 17375, 30078, 30443,
+    4, 13, 14, 443, 444, 445, 452, 453, 454, 455, 456, 457, 458, 459, 460, 461, 1059, 7374, 7375,
+    7376, 10050, 10051, 13194, 17375, 21001, 21002, 21003, 23194, 23195, 24133, 30078, 30443,
+    31234,
 ];
+
+fn is_denied_event_kind(kind: u16) -> bool {
+    QUERY_EVENTS_DENIED_KINDS.contains(&kind)
+}
+
+fn format_allowed_event_summary(event: &Event) -> Result<serde_json::Value, String> {
+    let kind = event.kind.as_u16();
+    if is_denied_event_kind(kind) {
+        return Err(format!(
+            "Fetching sensitive/private event kind {kind} is not permitted"
+        ));
+    }
+    Ok(format_event_summary(event))
+}
 
 async fn tool_query_events(args_str: &str) -> Result<serde_json::Value, String> {
     let args: QueryEventsArg = serde_json::from_str(args_str)
@@ -1242,11 +1259,7 @@ async fn tool_query_events(args_str: &str) -> Result<serde_json::Value, String> 
     let client = get_client().ok_or("Nostr client not initialized")?;
     let mut filter = Filter::new().limit(limit);
     if let Some(kinds) = args.kinds {
-        if let Some(denied) = kinds
-            .iter()
-            .copied()
-            .find(|k| QUERY_EVENTS_DENIED_KINDS.contains(k))
-        {
+        if let Some(denied) = kinds.iter().copied().find(|k| is_denied_event_kind(*k)) {
             return Err(format!(
                 "Querying sensitive/private event kind {denied} is not permitted"
             ));
@@ -1360,7 +1373,7 @@ async fn tool_query_events(args_str: &str) -> Result<serde_json::Value, String> 
     };
     let results: Vec<serde_json::Value> = events
         .iter()
-        .filter(|ev| !QUERY_EVENTS_DENIED_KINDS.contains(&ev.kind.as_u16()))
+        .filter(|ev| !is_denied_event_kind(ev.kind.as_u16()))
         .map(format_event_summary)
         .collect();
     Ok(json!({"events": results, "count": results.len()}))
@@ -2212,5 +2225,47 @@ mod tests {
 
         let normal_schema = json!({"type": "object", "properties": {"q": {"type": "string"}}});
         assert_eq!(bound_mcp_schema(normal_schema.clone()), normal_schema);
+    }
+
+    #[test]
+    fn denied_event_kinds_cover_wallet_signer_draft_and_mls_kinds() {
+        for denied in [
+            4, 13, 14, 443, 444, 445, 452, 453, 454, 455, 456, 457, 458, 459, 460, 461, 1059,
+            7374, 7375, 7376, 10050, 10051, 13194, 17375, 21001, 21002, 21003, 23194, 23195,
+            24133, 30078, 30443, 31234,
+        ] {
+            assert!(
+                is_denied_event_kind(denied),
+                "expected sensitive kind {denied} to be denied"
+            );
+        }
+        for allowed in [0, 1, 3, 7, 9735, 10002, 30023] {
+            assert!(
+                !is_denied_event_kind(allowed),
+                "expected public kind {allowed} to be allowed"
+            );
+        }
+    }
+
+    #[test]
+    fn get_note_formatter_enforces_denied_kinds() {
+        let keys = Keys::generate();
+        for kind_num in [4u16, 443, 444, 455, 10051, 13194, 21001, 23194, 23195, 24133, 31234] {
+            let ev = EventBuilder::new(Kind::from(kind_num), "sensitive payload")
+                .finalize(&keys)
+                .expect("sign test event");
+            let err = format_allowed_event_summary(&ev).unwrap_err();
+            assert!(
+                err.contains(&kind_num.to_string()),
+                "error should mention denied kind {kind_num}: {err}"
+            );
+        }
+
+        let public_note = EventBuilder::new(Kind::TextNote, "hello public nostr")
+            .finalize(&keys)
+            .expect("sign public note");
+        let summary = format_allowed_event_summary(&public_note).expect("public note allowed");
+        assert_eq!(summary["kind"], 1);
+        assert_eq!(summary["content"], "hello public nostr");
     }
 }

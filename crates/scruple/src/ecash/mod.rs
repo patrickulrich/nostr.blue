@@ -15,9 +15,12 @@ pub mod token;
 pub mod url;
 
 pub use engine::{
-    derive_send_note_secret, FederationBalance, MaxAmountQuote, MeltSubmission, ReceiveOutcome,
-    RecoveryOptions, RecoverySummary, RestoreSummary, ScrupleEcashEngine, SendResult,
-    TipActivityContext, DEFAULT_RESTORE_GAP_LIMIT, DOMAIN_SEND_SECRET,
+    decode_sip0003_sub_seed_token, derive_send_note_secret, derive_sip0003_sub_seed,
+    derive_sip0003_sub_seed_token, encode_sip0003_sub_seed_token, FederationBalance,
+    MaxAmountQuote, MeltSubmission, ReceiveOutcome, RecoveryOptions, RecoverySummary,
+    RestoreSummary, ScrupleEcashEngine, SendResult, TipActivityContext, DEFAULT_RESTORE_GAP_LIMIT,
+    DOMAIN_SEND_SECRET, DOMAIN_SUBSEED, DOMAIN_SUBSEED_TOKEN, SUBSEED_TOKEN_LEN,
+    SUBSEED_TOKEN_PREFIX, SUBSEED_TOKEN_VERSION_V1,
 };
 pub use htlc::{verify_htlc_locktime_margin, HtlcInvoice, MIN_HTLC_LOCKTIME_MARGIN_SECS};
 pub use state::{

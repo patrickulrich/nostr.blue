@@ -248,9 +248,13 @@ pub fn encode_cashaddr_raw(
 }
 
 /// Parse and validate any CashAddr (mainnet `bitcoincash:` or testnet `bchtest:`),
-/// accepting wild whitespace, surrounding quotes, BIP-21 query parameters, bare payloads
-/// (defaulting to `default_network`), and all-uppercase strings while strictly rejecting
-/// mixed-case, wrong-chain prefixes (`ecash:`, etc.), Base58 (`1...`/`3...`), and `bc1...`.
+/// accepting wild whitespace, surrounding quotes, bare payloads (defaulting to
+/// `default_network`), and all-uppercase strings while strictly rejecting mixed-case,
+/// query/fragment smuggling (`?`/`#`), wrong-chain prefixes (`ecash:`, etc.),
+/// Base58 (`1...`/`3...`), and `bc1...`.
+///
+/// BIP-21 payment URIs with `?amount=...` query parameters must be parsed via
+/// `bch_uri::parse_bch_input` rather than passed as bare addresses.
 pub fn parse_cashaddr_with_default_network(
     raw: &str,
     default_network: CashAddrNetwork,
@@ -263,11 +267,13 @@ pub fn parse_cashaddr_with_default_network(
     if cleaned.is_empty() {
         return Err(CashAddrError::Empty);
     }
-    // Strip optional BIP-21 query string (`?amount=...`) before validating the address body.
-    let addr_part = cleaned.split_once('?').map(|(a, _)| a).unwrap_or(cleaned).trim();
-    if addr_part.is_empty() {
-        return Err(CashAddrError::Empty);
+    if cleaned.contains('?') {
+        return Err(CashAddrError::InvalidCharacter('?'));
     }
+    if cleaned.contains('#') {
+        return Err(CashAddrError::InvalidCharacter('#'));
+    }
+    let addr_part = cleaned;
 
     // Explicitly reject BTC Bech32 and legacy Base58 addresses with clear errors.
     let lower_peek = addr_part.to_ascii_lowercase();
@@ -1071,14 +1077,20 @@ mod tests {
         let canonical = "bitcoincash:qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqfnhks603";
         let bare = "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqfnhks603";
 
-        // Bare payload, uppercase, JSON quotes, whitespace, BIP-21 query
+        // Bare payload, uppercase, JSON quotes, whitespace
         assert_eq!(normalize_cashaddr(bare).unwrap(), canonical);
         assert_eq!(normalize_cashaddr(&canonical.to_uppercase()).unwrap(), canonical);
         assert_eq!(normalize_cashaddr(&format!("  \"{bare}\" \n")).unwrap(), canonical);
+        // Reject query/fragment smuggling (`?amount=...`, `#frag`) in raw address validation.
         assert_eq!(
-            normalize_cashaddr(&format!("{canonical}?amount=0.01&message=hi")).unwrap(),
-            canonical
+            parse_cashaddr_mainnet(&format!("{canonical}?amount=0.01&message=hi")),
+            Err(CashAddrError::InvalidCharacter('?'))
         );
+        assert_eq!(
+            parse_cashaddr_mainnet(&format!("{canonical}#frag")),
+            Err(CashAddrError::InvalidCharacter('#'))
+        );
+        assert!(!is_valid_cashaddr(&format!("{canonical}?amount=999")));
         assert_eq!(strip_cashaddr_prefix(canonical).unwrap(), bare);
 
         // Reject mixed case

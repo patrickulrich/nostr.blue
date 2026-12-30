@@ -606,9 +606,26 @@ pub struct DecodedCashuTokenOffline {
     pub secrets: Vec<String>,
 }
 
+/// Strip an optional NUT-00 `cashu:` (or `cashu://`) URI scheme prefix
+/// case-insensitively without modifying bare `cashuA…` / `cashuB…` tokens.
+pub fn strip_cashu_uri_prefix(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed
+        .get(..6)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("cashu:"))
+    {
+        let rest = &trimmed[6..];
+        rest.strip_prefix("//").unwrap_or(rest)
+    } else {
+        trimmed
+    }
+}
+
 /// Decode a Cashu V3 (`cashuA…`) or V4 (`cashuB…`) token strictly offline without `cdk`.
+/// Accepts an optional NUT-00 `cashu:` / `cashu://` URI prefix.
 pub fn decode_cashu_token_offline(raw: &str) -> Result<DecodedCashuTokenOffline, String> {
-    let cleaned: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+    let cleaned_all: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+    let cleaned = strip_cashu_uri_prefix(&cleaned_all);
     if cleaned.is_empty() {
         return Err("Token string is empty".into());
     }
@@ -1164,6 +1181,21 @@ mod tests {
         assert_eq!(parsed_v4.memo.as_deref(), Some("hello"));
         assert_eq!(parsed_v4.total_amount, 21);
         assert_eq!(parsed_v4.secrets, vec!["v4-sec"]);
+
+        // NUT-00 cashu: / CASHU:// URI prefixes must be stripped transparently
+        let with_scheme_v3 = format!("cashu:{v3_tok}");
+        let with_upper_slash_v4 = format!("  CASHU://{v4_tok}\n");
+        assert_eq!(
+            decode_cashu_token_offline(&with_scheme_v3).expect("decode cashu: V3"),
+            parsed
+        );
+        assert_eq!(
+            decode_cashu_token_offline(&with_upper_slash_v4).expect("decode CASHU:// V4"),
+            parsed_v4
+        );
+        assert_eq!(strip_cashu_uri_prefix("cashu:cashuAabc"), "cashuAabc");
+        assert_eq!(strip_cashu_uri_prefix("CASHU://cashuBxyz"), "cashuBxyz");
+        assert_eq!(strip_cashu_uri_prefix("cashuAabc"), "cashuAabc");
     }
 
     #[test]

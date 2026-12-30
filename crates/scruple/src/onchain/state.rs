@@ -396,11 +396,15 @@ where
     }
 
     fn electrum(&self) -> ElectrumClient<T> {
-        ElectrumClient::new(
+        let client = ElectrumClient::new(
             self.state.electrum_url.clone(),
             Some(self.state.network),
             Arc::clone(&self.transport),
-        )
+        );
+        if let Some(sz) = self.state.chain_tip.as_ref().and_then(|t| t.max_batch_size) {
+            client.set_max_batch_size(sz);
+        }
+        client
     }
 
     fn ensure_address_derived(&mut self, index: u32) -> DerivedL1Address {

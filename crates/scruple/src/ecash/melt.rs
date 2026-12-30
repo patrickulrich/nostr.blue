@@ -90,30 +90,43 @@ where
                 "melt quote parameters do not match request".into(),
             ));
         }
-        // In federated mode (N > 1), cross-check the melt quote across `>= M` guardians (`P1-5`).
+        // In federated mode (N > 1), cross-check the melt quote across `>= M` guardians with
+        // bounded BFT propagation backoff (`P1-5`, `SCR-07`).
         if fed_rec.info.custody.guardians_total > 1 && fed_rec.guardian_urls.len() > 1 {
+            const MELT_CROSS_CHECK_BACKOFFS_MS: &[u64] = &[50, 150, 300];
             let threshold = usize::from(fed_rec.info.custody.threshold).max(1);
             let check_path = format!("/v1/melt/quote/xsl/{}", quote.quote_id);
-            let fanout = self
-                .get_json_fanout::<MeltQuote>(
-                    &fed_rec.guardian_urls,
-                    fed_rec.cors_proxy_url.as_deref(),
-                    &check_path,
-                    false,
-                )
-                .await;
-            let agreed = fanout
-                .into_iter()
-                .filter_map(|(_, r)| r.ok())
-                .filter(|q| {
-                    q.quote_id == quote.quote_id
-                        && q.amount_grains == amount_grains
-                        && q.speed == speed
-                        && q.fee_reserve_grains == quote.fee_reserve_grains
-                        && parse_bech32m_for_network(&q.address, self.state.network)
-                            .is_ok_and(|(v, h)| v == addr_ver && h == addr_hash)
-                })
-                .count();
+            let mut agreed = 0usize;
+            for attempt in 0..=MELT_CROSS_CHECK_BACKOFFS_MS.len() {
+                if attempt > 0 {
+                    self.transport
+                        .sleep_ms(MELT_CROSS_CHECK_BACKOFFS_MS[attempt - 1])
+                        .await;
+                }
+                let fanout = self
+                    .get_json_fanout::<MeltQuote>(
+                        &fed_rec.guardian_urls,
+                        fed_rec.cors_proxy_url.as_deref(),
+                        &check_path,
+                        false,
+                    )
+                    .await;
+                agreed = fanout
+                    .into_iter()
+                    .filter_map(|(_, r)| r.ok())
+                    .filter(|q| {
+                        q.quote_id == quote.quote_id
+                            && q.amount_grains == amount_grains
+                            && q.speed == speed
+                            && q.fee_reserve_grains == quote.fee_reserve_grains
+                            && parse_bech32m_for_network(&q.address, self.state.network)
+                                .is_ok_and(|(v, h)| v == addr_ver && h == addr_hash)
+                    })
+                    .count();
+                if agreed >= threshold {
+                    break;
+                }
+            }
             if agreed < threshold {
                 return Err(ScrupleError::InvalidAttestation(format!(
                     "melt quote {} quorum cross-check reached only {agreed}/{threshold} guardians",

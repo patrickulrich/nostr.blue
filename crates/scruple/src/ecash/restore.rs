@@ -127,6 +127,11 @@ where
             if cm != *expected_cm {
                 continue;
             }
+            let nf = compute_nullifier(fed_id, tree_id, &cm, secret);
+            let states = self.checkstate_padded(fed_id, tree_id, &[nf]).await?;
+            if !matches!(states.first(), Some(NullifierState::Unspent)) {
+                return Ok(None);
+            }
             let (path, root) = self
                 .fetch_verified_subtree_path(fed_id, tree_id, entry.leaf_index, &cm, None)
                 .await?;
@@ -252,11 +257,43 @@ where
     /// Privacy-preserving BIP-39 restore across a joined federation using padded
     /// multiples-of-64 `/v1/restore` batches + multiples-of-32 `/v1/checkstate`,
     /// strictly advancing monotonic HD counters (`max + 1 + 16`) for BOTH owned notes
-    /// (`scruple-ecash-secret-v1`) and outgoing sends (`scruple-ecash-send-secret-v1`).
+    /// (`scruple-ecash-secret-v1`) and outgoing sends (`scruple-ecash-send-secret-v1`),
+    /// and advancing `mint_claim_counters` using cumulative tree counter sums.
     pub async fn restore_federation(
         &mut self,
         fed_id: &Hash32,
         gap_limit: u32,
+    ) -> ScrupleResult<RestoreSummary> {
+        let seed = *self.master_seed;
+        self.restore_federation_from_seed(fed_id, &seed, gap_limit, true)
+            .await
+    }
+
+    /// Restore any unspent notes derived under the legacy raw 24-word root seed into the
+    /// current wallet (including isolated SIP-0003 sub-seed wallets) without mutating or
+    /// colliding with the current sub-seed's monotonic HD counters.
+    pub async fn restore_legacy_root_seed(
+        &mut self,
+        fed_id: &Hash32,
+        mnemonic_phrase: &str,
+        gap_limit: u32,
+    ) -> ScrupleResult<RestoreSummary> {
+        let parsed = scruple_cash_core::parse_mnemonic_24(mnemonic_phrase)
+            .map_err(|e| ScrupleError::InvalidArgument(format!("24-word mnemonic required: {e}")))?;
+        let root_seed = scruple_cash_core::mnemonic_to_master_seed(&parsed, "");
+        let advance_local = !self.is_sub_seed();
+        self.restore_federation_from_seed(fed_id, &root_seed, gap_limit, advance_local)
+            .await
+    }
+
+    /// Internal restore implementation parameterized by `scan_seed` so both primary/sub-seed
+    /// restores and legacy root-seed sweeps share identical BFT quorum & Merkle verification.
+    pub(crate) async fn restore_federation_from_seed(
+        &mut self,
+        fed_id: &Hash32,
+        scan_seed: &[u8; 64],
+        gap_limit: u32,
+        advance_local_counters: bool,
     ) -> ScrupleResult<RestoreSummary> {
         let gap = gap_limit.max(1);
         let (info, _root) = self.sync_federation(fed_id).await?;
@@ -289,7 +326,6 @@ where
         let mut unspent_notes_restored = 0usize;
         let mut restored_balance_grains = 0u64;
         let mut next_counters = BTreeMap::new();
-        let mut overall_max_discovered: Option<u32> = None;
 
         for &tree_id in &tree_ids {
             // ── Scan 1: Owned notes (`scruple-ecash-secret-v1`) ──────────────────
@@ -305,7 +341,7 @@ where
                 let mut real_tags = Vec::with_capacity(window as usize);
                 for offset in 0..window {
                     let c = next_scan.saturating_add(offset);
-                    let secret = derive_note_secret(&self.master_seed, fed_id, tree_id, c);
+                    let secret = derive_note_secret(scan_seed, fed_id, tree_id, c);
                     let tag = derive_hint_tag(&secret);
                     tag_to_counter.insert(tag, (c, *secret));
                     real_tags.push(tag);
@@ -352,16 +388,18 @@ where
                 next_scan = next_scan.saturating_add(window);
             }
 
-            if let Some(max_c) = max_discovered {
-                overall_max_discovered =
-                    Some(overall_max_discovered.map_or(max_c, |m| m.max(max_c)));
-                let nc = self.state.counters.record_restored_max(
-                    fed_id,
-                    tree_id,
-                    max_c,
-                    MonotonicCounterTracker::RESTORE_SAFETY_MARGIN,
-                )?;
-                next_counters.insert(tree_id, nc);
+            if advance_local_counters {
+                if let Some(max_c) = max_discovered {
+                    let nc = self.state.counters.record_restored_max(
+                        fed_id,
+                        tree_id,
+                        max_c,
+                        MonotonicCounterTracker::RESTORE_SAFETY_MARGIN,
+                    )?;
+                    next_counters.insert(tree_id, nc);
+                } else {
+                    next_counters.insert(tree_id, self.state.counters.peek(fed_id, tree_id));
+                }
             } else {
                 next_counters.insert(tree_id, self.state.counters.peek(fed_id, tree_id));
             }
@@ -370,7 +408,12 @@ where
             let now_secs = self.clock.now_secs();
             if !candidates.is_empty() {
                 let nfs: Vec<Hash32> = candidates.iter().map(|c| c.5).collect();
-                let states = self.checkstate_padded(fed_id, tree_id, &nfs).await?;
+                // Use quorum-agreed checkstate so a single split-vote nullifier never aborts
+                // the whole restore (`SCR-06`): only skip notes where >= M guardians agree
+                // they are Spent/Pruned/Pending (matching upstream `scruple-cash-wallet`).
+                let states = self
+                    .checkstate_quorum_agreed(fed_id, tree_id, &nfs, None)
+                    .await?;
                 // Fetch ONE verified Merkle root per tree so every restored note in the same
                 // 1,024-leaf bucket hits the bounded subtree cache cleanly.
                 tree_root = self
@@ -385,11 +428,17 @@ where
                     .await
                     .ok();
                 let mut failed_subtrees: Vec<String> = Vec::new();
-                for ((counter, secret, leaf_index, amount, lock_hash, _), st) in
+                for ((counter, secret, leaf_index, amount, lock_hash, _), st_opt) in
                     candidates.into_iter().zip(states)
                 {
-                    if !matches!(st, NullifierState::Unspent)
-                        || existing_positions.contains(&(tree_id, leaf_index))
+                    if matches!(
+                        st_opt,
+                        Some(
+                            NullifierState::Spent
+                                | NullifierState::Pruned
+                                | NullifierState::Pending
+                        )
+                    ) || existing_positions.contains(&(tree_id, leaf_index))
                     {
                         continue;
                     }
@@ -423,7 +472,11 @@ where
                             amount,
                             lock_hash,
                             secret,
-                            Some(counter),
+                            if advance_local_counters {
+                                Some(counter)
+                            } else {
+                                None
+                            },
                             path,
                             root,
                         );
@@ -440,7 +493,7 @@ where
                         });
                         unspent_notes_restored += 1;
                         restored_balance_grains = restored_balance_grains.saturating_add(amount);
-                    } else {
+                    } else if st_opt.is_some() {
                         let err_msg = last_sub_err
                             .map(|e| e.to_string())
                             .unwrap_or_else(|| "subtree fetch failed".to_string());
@@ -475,7 +528,7 @@ where
                 let mut real_tags = Vec::with_capacity(window as usize);
                 for offset in 0..window {
                     let c = next_send_scan.saturating_add(offset);
-                    let secret = derive_send_note_secret(&self.master_seed, fed_id, tree_id, c);
+                    let secret = derive_send_note_secret(scan_seed, fed_id, tree_id, c);
                     let tag = derive_hint_tag(&secret);
                     tag_to_send.insert(tag, (c, *secret));
                     real_tags.push(tag);
@@ -520,7 +573,9 @@ where
                 next_send_scan = next_send_scan.saturating_add(window);
             }
 
-            if let Some(max_sc) = max_send_discovered {
+            if advance_local_counters
+                && let Some(max_sc) = max_send_discovered
+            {
                 let _ = self.state.send_counters.record_restored_max(
                     fed_id,
                     tree_id,
@@ -531,7 +586,9 @@ where
 
             if !send_candidates.is_empty() {
                 let send_nfs: Vec<Hash32> = send_candidates.iter().map(|c| c.3).collect();
-                let states = self.checkstate_padded(fed_id, tree_id, &send_nfs).await?;
+                let states = self
+                    .checkstate_quorum_agreed(fed_id, tree_id, &send_nfs, None)
+                    .await?;
                 if tree_root.is_none() {
                     tree_root = self
                         .fetch_verified_root(
@@ -546,10 +603,17 @@ where
                         .ok();
                 }
                 let mut failed_send_subtrees: Vec<String> = Vec::new();
-                for ((secret, leaf_index, amount, nf), st) in
+                for ((secret, leaf_index, amount, nf), st_opt) in
                     send_candidates.into_iter().zip(states)
                 {
-                    if !matches!(st, NullifierState::Unspent) {
+                    if matches!(
+                        st_opt,
+                        Some(
+                            NullifierState::Spent
+                                | NullifierState::Pruned
+                                | NullifierState::Pending
+                        )
+                    ) {
                         continue;
                     }
                     let nf_hex = hex::encode(nf);
@@ -612,7 +676,7 @@ where
                             },
                         );
                         existing_outgoing_nfs.insert(nf_hex);
-                    } else {
+                    } else if st_opt.is_some() {
                         let err_msg = last_sub_err
                             .map(|e| e.to_string())
                             .unwrap_or_else(|| "subtree fetch failed".to_string());
@@ -632,19 +696,23 @@ where
             }
         }
 
-        // Advance `mint_claim_counters` beyond the highest recovered counter + safety margin
-        // so future L1 deposit quotes never reuse a pre-restore SQIsign claim key index.
-        if let Some(max_c) = overall_max_discovered {
-            let safe_next = max_c
-                .saturating_add(1)
-                .saturating_add(MonotonicCounterTracker::RESTORE_SAFETY_MARGIN);
-            let entry = self
-                .state
-                .mint_claim_counters
-                .entry(fed_key.clone())
-                .or_insert(0);
-            if *entry < safe_next {
-                *entry = safe_next;
+        // Advance `mint_claim_counters` past the cumulative restored counter floor across all
+        // rotated trees (NOT `max`, which under-advances because `mint_claim_counters` is
+        // per-federation rather than per-tree; `SCR-06`).
+        if advance_local_counters {
+            let restored_claim_floor = next_counters
+                .values()
+                .copied()
+                .fold(0u32, u32::saturating_add);
+            if restored_claim_floor > 0 {
+                let entry = self
+                    .state
+                    .mint_claim_counters
+                    .entry(fed_key.clone())
+                    .or_insert(0);
+                if *entry < restored_claim_floor {
+                    *entry = restored_claim_floor;
+                }
             }
         }
 

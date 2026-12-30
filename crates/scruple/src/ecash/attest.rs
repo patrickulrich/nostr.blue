@@ -11,7 +11,6 @@ use scruple_cash_core::{
     MLDSA65_BFT_CONTEXT, TREE_DEPTH,
 };
 
-use crate::ecash::url::canonicalize_guardian_url;
 use crate::error::{ScrupleError, ScrupleResult};
 
 /// Verify a single NIST FIPS-204 ML-DSA-65 guardian signature over `digest`
@@ -139,11 +138,9 @@ pub fn federation_info_quorum_digest_with_trees(
     guardians.sort_by_key(|g| g.guardian_id);
     h.update(&(guardians.len() as u32).to_le_bytes());
     for g in &guardians {
+        // Bind immutable guardian cryptographic identities only — transport `url`s are mutable
+        // per-guardian endpoints and must NOT split `/v1/info` BFT quorum digests.
         h.update(&g.guardian_id.to_le_bytes());
-        let norm_url = canonicalize_guardian_url(&g.url, true, true)
-            .unwrap_or_else(|| g.url.trim().trim_end_matches('/').to_ascii_lowercase());
-        h.update(&(norm_url.len() as u32).to_le_bytes());
-        h.update(norm_url.as_bytes());
         h.update(&(g.mldsa65_pk.len() as u32).to_le_bytes());
         h.update(&g.mldsa65_pk);
         h.update(&g.cold_master_pk);

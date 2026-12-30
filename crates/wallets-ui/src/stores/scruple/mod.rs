@@ -27,7 +27,7 @@ pub use init::{
     dismiss_unpaid_mint_quote, estimate_l1_fee_with_control, export_multisig_vault_backup,
     full_wallet_restore, get_federation_reserves, get_outgoing_token_secret,
     import_multisig_vault_backup, init_wallet, inspect_multisig_partial_tx, is_wallet_ready,
-    join_federation, merge_multisig_partial_txs, migrate_retired_ecash_notes,
+    join_federation, join_federation_pinned, merge_multisig_partial_txs, migrate_retired_ecash_notes,
     pay_mint_quote_from_l1, poll_mint_quote_now, propose_multisig_partial_tx, receive_ecash_token,
     reclaim_outgoing_token, refresh_multisig_vault_balance, refund_htlc_token, remove_federation,
     remove_multisig_vault, request_mint_quote, restore_ecash_federation, rotate_tip_lock_key,

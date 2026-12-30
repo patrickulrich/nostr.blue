@@ -185,15 +185,22 @@ pub fn apply_mostro_action_from(
                         Some(S::WaitingBuyerInvoice)
                     }
                 }
-                P::PaymentRequest(maybe_order, _, _) => {
-                    // Buyer `AddInvoice` is a request for the buyer's payout invoice,
-                    // NEVER a seller hold invoice — do not clobber `pending_hold_invoice`.
-                    if let Some(small_order) = maybe_order
-                        && small_order.amount > 0
-                    {
-                        trade.buyer_net_sats = Some(small_order.amount);
-                    }
-                    Some(S::WaitingBuyerInvoice)
+                P::PaymentRequest(_, _, _) => {
+                    // `Payload::PaymentRequest` on `Action::AddInvoice` is strictly client → daemon
+                    // (buyer submitting an invoice). Upstream daemons send `Payload::Order(SmallOrder)`
+                    // or `Payload::Peer` (reputation notice). Fail closed so a hostile/forked daemon
+                    // cannot smuggle an unvalidated quote or bypass `MOSTRO-078` / `PaymentFailed` recovery.
+                    log::warn!(
+                        "mostro P2-28: rejected daemon-sent Action::AddInvoice carrying unexpected Payload::PaymentRequest on trade {}",
+                        trade.order_id
+                    );
+                    *trade = snapshot;
+                    toasts.push(
+                        MostroToast::warning("Ignored unexpected invoice payload")
+                            .body("Daemon sent an invalid PaymentRequest payload on AddInvoice; ignoring it for safety.")
+                            .duration(std::time::Duration::from_secs(8)),
+                    );
+                    return (None, toasts);
                 }
                 P::Peer(peer) => {
                     // `mostro/src/util.rs::notify_taker_reputation` sends `Action::AddInvoice`
@@ -830,8 +837,11 @@ pub fn apply_mostro_action_from(
                 side_effects.push(ActionSideEffect::RecordPeerReputation(peer.clone()));
             } else {
                 // Late maker key-rotation confirmation arriving via session monitor:
-                // promote any staged pending_rotation_pubkey / pending_rotation_index.
+                // promote any staged pending_rotation_pubkey / pending_rotation_index
+                // and mark the new key for `pow_first_contact` during the daemon's
+                // 60s `SpamGate` refresh window.
                 if let Some(rot_pk) = trade.pending_rotation_pubkey.take() {
+                    super::super::node_config::mark_trade_pubkey_needs_first_contact_pow(&rot_pk);
                     trade.my_trade_pubkey = Some(rot_pk);
                 }
                 if let Some(rot_idx) = trade.pending_rotation_index.take() {

@@ -3,11 +3,11 @@ use crate::hooks::use_stale_guard::use_stale_guard;
 use crate::routes::Route;
 use crate::services::search::sidebar_discovery::{
     self, load_hot_post_source, load_trend_source, save_hot_post_source, save_trend_source,
-    HotPostItem, HotPostSource, NostrarchivesNote, TrendItem, TrendSource,
+    HotPostItem, HotPostSource, TrendItem, TrendSource,
 };
 use crate::stores::nostr_client;
 use dioxus::prelude::*;
-use nostr_sdk::prelude::{Event, EventId, Kind, ToBech32};
+use nostr_sdk::prelude::{Event, ToBech32};
 
 const MAX_TAGS: usize = 5;
 const MAX_HOT_POSTS: usize = 5;
@@ -242,13 +242,10 @@ fn HotPostsPanel(
                     for item in items {
                         match item {
                             HotPostItem::NostrWine(note) => rsx! {
-                                NostrWineHotPostCard { key: "{note.event.id}", note }
+                                DittoHotPostCard { key: "{note.event.id}", event: note.event }
                             },
-                            HotPostItem::Ditto(event) => rsx! {
+                            HotPostItem::Ditto(event) | HotPostItem::Nostrarchives(event) => rsx! {
                                 DittoHotPostCard { key: "{event.id}", event }
-                            },
-                            HotPostItem::Nostrarchives(note) => rsx! {
-                                NostrarchivesHotPostCard { key: "{note.id}", note }
                             },
                         }
                     }
@@ -355,37 +352,6 @@ fn NostrarchivesTrendRow(hashtag: String, count: u64) -> Element {
 }
 
 #[component]
-fn NostrWineHotPostCard(note: crate::services::trending::TrendingNote) -> Element {
-    let author_name = sidebar_discovery::profile_display_name(&note.event.pubkey);
-    let picture = sidebar_discovery::profile_avatar(&note.event.pubkey);
-    let content = crate::services::trending::truncate_content(&note.event.content, 100);
-    let note_bech32 = EventId::from_hex(&note.event.id)
-        .ok()
-        .and_then(|id| id.to_bech32().ok())
-        .unwrap_or_else(|| note.event.id.clone());
-    let author_pk = note.event.pubkey.clone();
-
-    rsx! {
-        Link {
-            to: Route::AddressViewer { address: crate::utils::nips::nip19_urls::note_route_id_with_kind(&note_bech32, Some(&author_pk), Some(Kind::from(note.event.kind))) },
-            class: "block rounded-lg border border-border/60 p-2.5 transition hover:bg-accent/40",
-            div { class: "flex gap-3",
-                img {
-                    src: "{picture}",
-                    alt: "{author_name}",
-                    class: "h-10 w-10 rounded-full object-cover shrink-0",
-                    loading: "lazy",
-                }
-                div { class: "min-w-0 flex-1",
-                    p { class: "truncate text-sm font-semibold", "{author_name}" }
-                    p { class: "mt-1 line-clamp-2 text-sm text-muted-foreground", "{content}" }
-                }
-            }
-        }
-    }
-}
-
-#[component]
 fn DittoHotPostCard(event: Event) -> Element {
     let pubkey_hex = event.pubkey.to_hex();
     let author_name = sidebar_discovery::profile_display_name(&pubkey_hex);
@@ -396,37 +362,6 @@ fn DittoHotPostCard(event: Event) -> Element {
     rsx! {
         Link {
             to: Route::AddressViewer { address: crate::utils::nips::nip19_urls::note_route_id_with_kind(&note_bech32, Some(&pubkey_hex), Some(event.kind)) },
-            class: "block rounded-lg border border-border/60 p-2.5 transition hover:bg-accent/40",
-            div { class: "flex gap-3",
-                img {
-                    src: "{picture}",
-                    alt: "{author_name}",
-                    class: "h-10 w-10 rounded-full object-cover shrink-0",
-                    loading: "lazy",
-                }
-                div { class: "min-w-0 flex-1",
-                    p { class: "truncate text-sm font-semibold", "{author_name}" }
-                    p { class: "mt-1 line-clamp-2 text-sm text-muted-foreground", "{content}" }
-                }
-            }
-        }
-    }
-}
-
-#[component]
-fn NostrarchivesHotPostCard(note: NostrarchivesNote) -> Element {
-    let author_name = sidebar_discovery::profile_display_name(&note.pubkey);
-    let picture = sidebar_discovery::profile_avatar(&note.pubkey);
-    let content = truncate_content_str(&note.content, 100);
-    let note_bech32 = EventId::from_hex(&note.id)
-        .ok()
-        .and_then(|id| id.to_bech32().ok())
-        .unwrap_or_else(|| note.id.clone());
-    let author_pk = note.pubkey.clone();
-
-    rsx! {
-        Link {
-            to: Route::AddressViewer { address: crate::utils::nips::nip19_urls::note_route_id_with_kind(&note_bech32, Some(&author_pk), Some(Kind::from(note.kind as u16))) },
             class: "block rounded-lg border border-border/60 p-2.5 transition hover:bg-accent/40",
             div { class: "flex gap-3",
                 img {
@@ -585,21 +520,12 @@ async fn filter_hot_posts(items: Vec<HotPostItem>) -> Vec<HotPostItem> {
     let mute_data = nostr_client::get_mute_list_data().await.unwrap_or_default();
     items
         .into_iter()
-        .filter(|item| match item {
-            HotPostItem::NostrWine(note) => {
-                !mute_data.blocked_users.contains(&note.event.pubkey)
-                    && !mute_data.muted_posts.contains(&note.event.id)
-            }
-            HotPostItem::Ditto(event) => {
-                let event_id = event.id.to_hex();
-                let pubkey = event.pubkey.to_hex();
-                !mute_data.blocked_users.contains(&pubkey)
-                    && !mute_data.muted_posts.contains(&event_id)
-            }
-            HotPostItem::Nostrarchives(note) => {
-                !mute_data.blocked_users.contains(&note.pubkey)
-                    && !mute_data.muted_posts.contains(&note.id)
-            }
+        .filter(|item| {
+            let event = item.event();
+            let event_id = event.id.to_hex();
+            let pubkey = event.pubkey.to_hex();
+            !mute_data.blocked_users.contains(&pubkey)
+                && !mute_data.muted_posts.contains(&event_id)
         })
         .collect()
 }

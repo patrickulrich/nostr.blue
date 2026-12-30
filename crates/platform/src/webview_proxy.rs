@@ -72,6 +72,39 @@ pub fn is_loopback_host(host: &str) -> bool {
     false
 }
 
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Percent-decode a URL userinfo segment (RFC 3986) for SOCKS5 RFC 1929 auth.
+fn decode_percent_encoded(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
+fn has_socks5_auth(username: Option<&str>, password: Option<&str>) -> bool {
+    username.is_some() || password.is_some()
+}
+
 /// Parse a user-configured proxy spec into a [`BridgeUpstream`].
 fn parse_bridge_upstream(raw: &str) -> BridgeUpstream {
     let trimmed = raw.trim();
@@ -100,8 +133,9 @@ fn parse_bridge_upstream(raw: &str) -> BridgeUpstream {
 
     match url.scheme() {
         "socks5h" | "socks5" => {
-            let username = (!url.username().is_empty()).then(|| url.username().to_string());
-            let password = url.password().map(str::to_string);
+            let username = (!url.username().is_empty())
+                .then(|| decode_percent_encoded(url.username()));
+            let password = url.password().map(decode_percent_encoded);
             BridgeUpstream::Socks5h {
                 host,
                 port,
@@ -273,13 +307,21 @@ async fn handle_client(stream: TcpStream) -> Result<(), String> {
         Ok(())
     } else {
         // Plain HTTP proxy request: `GET http://example.com/path HTTP/1.1`
+        // Strictly handle a SINGLE origin request per socket and force `Connection: close`
+        // in both directions so a WebView's persistent proxy socket can never reuse an
+        // upstream connection across origins.
         let parsed = reqwest::Url::parse(&target)
             .map_err(|e| format!("invalid proxy URL '{target}': {e}"))?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(format!("unsupported proxy URL scheme '{}'", parsed.scheme()));
+        }
         let host = parsed
             .host_str()
             .ok_or_else(|| "missing host in proxy request".to_string())?
             .to_string();
         let port = parsed.port_or_known_default().unwrap_or(80);
+        let req_framing = parse_http_body_framing(&headers)?;
+
         let mut upstream_stream = match connect_target(&upstream, &host, port).await {
             Ok(s) => s,
             Err(e) => {
@@ -296,42 +338,285 @@ async fn handle_client(stream: TcpStream) -> Result<(), String> {
             origin_path.push('?');
             origin_path.push_str(q);
         }
-        let mut req_buf = format!("{method} {origin_path} {version}\r\n");
-        let mut has_host = false;
-        for h in &headers {
-            let lower = h.to_ascii_lowercase();
-            if lower.starts_with("proxy-connection:") || lower.starts_with("proxy-authorization:") {
-                continue;
-            }
-            if lower.starts_with("host:") {
-                has_host = true;
-            }
-            req_buf.push_str(h);
-        }
-        if !has_host {
-            if parsed.port().is_some() {
-                req_buf.push_str(&format!("Host: {host}:{port}\r\n"));
-            } else {
-                req_buf.push_str(&format!("Host: {host}\r\n"));
-            }
-        }
-        req_buf.push_str("\r\n");
+        let req_buf = build_single_shot_http_request(
+            &method,
+            &origin_path,
+            &version,
+            &host,
+            parsed.port(),
+            &headers,
+        );
         upstream_stream
             .write_all(req_buf.as_bytes())
             .await
             .map_err(|e| format!("forward HTTP headers: {e}"))?;
 
-        // Flush any body bytes already buffered inside BufReader before bidirectional copy.
-        let buffered = reader.buffer().to_vec();
-        let mut client = reader.into_inner();
-        if !buffered.is_empty() {
-            upstream_stream
-                .write_all(&buffered)
-                .await
-                .map_err(|e| format!("forward buffered body: {e}"))?;
+        // Forward ONLY the single request's body (never subsequent pipelined/keep-alive requests).
+        match req_framing {
+            HttpBodyFraming::Chunked => {
+                copy_chunked_body(&mut reader, &mut upstream_stream).await?;
+            }
+            HttpBodyFraming::ContentLength(len) if len > 0 => {
+                let mut limited = (&mut reader).take(len);
+                tokio::io::copy(&mut limited, &mut upstream_stream)
+                    .await
+                    .map_err(|e| format!("forward HTTP request body: {e}"))?;
+            }
+            _ => {}
         }
-        let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream_stream).await;
+        upstream_stream
+            .flush()
+            .await
+            .map_err(|e| format!("flush HTTP request: {e}"))?;
+
+        let mut client = reader.into_inner();
+        let mut upstream_reader = BufReader::new(&mut upstream_stream);
+
+        // Read response headers (passing through any 1xx interim headers, then forcing
+        // `Connection: close` on the final response so the WebView closes this socket).
+        let mut interim_count = 0usize;
+        let (status_code, resp_headers) = loop {
+            let mut status_line = String::new();
+            let sn = tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                upstream_reader.read_line(&mut status_line),
+            )
+            .await
+            .map_err(|_| "upstream response status timeout".to_string())?
+            .map_err(|e| format!("read upstream status line: {e}"))?;
+            if sn == 0 {
+                return Err("upstream closed before response".to_string());
+            }
+
+            let mut resp_headers = Vec::new();
+            let mut resp_header_bytes = 0usize;
+            loop {
+                let mut line = String::new();
+                let rn = tokio::time::timeout(
+                    std::time::Duration::from_secs(30),
+                    upstream_reader.read_line(&mut line),
+                )
+                .await
+                .map_err(|_| "upstream response header timeout".to_string())?
+                .map_err(|e| format!("read upstream header: {e}"))?;
+                if rn == 0 || line == "\r\n" || line == "\n" {
+                    break;
+                }
+                resp_header_bytes += rn;
+                if resp_header_bytes > 64 * 1024 {
+                    return Err("upstream response headers too large".to_string());
+                }
+                resp_headers.push(line);
+            }
+
+            let code = status_line
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(200);
+            if (100..200).contains(&code) && code != 101 && interim_count < 4 {
+                interim_count += 1;
+                client
+                    .write_all(status_line.as_bytes())
+                    .await
+                    .map_err(|e| format!("forward 1xx status: {e}"))?;
+                for h in &resp_headers {
+                    client
+                        .write_all(h.as_bytes())
+                        .await
+                        .map_err(|e| format!("forward 1xx header: {e}"))?;
+                }
+                client
+                    .write_all(b"\r\n")
+                    .await
+                    .map_err(|e| format!("forward 1xx end: {e}"))?;
+                continue;
+            }
+
+            let out_headers = rewrite_response_headers_close(&status_line, &resp_headers);
+            client
+                .write_all(out_headers.as_bytes())
+                .await
+                .map_err(|e| format!("forward response headers: {e}"))?;
+            break (code, resp_headers);
+        };
+
+        let has_no_body = method.eq_ignore_ascii_case("HEAD")
+            || matches!(status_code, 204 | 304)
+            || (100..200).contains(&status_code);
+        if !has_no_body {
+            match parse_http_body_framing(&resp_headers)? {
+                HttpBodyFraming::Chunked => {
+                    copy_chunked_body(&mut upstream_reader, &mut client).await?;
+                }
+                HttpBodyFraming::ContentLength(len) => {
+                    let mut limited = (&mut upstream_reader).take(len);
+                    let _ = tokio::io::copy(&mut limited, &mut client).await;
+                }
+                HttpBodyFraming::None => {
+                    let _ = tokio::io::copy(&mut upstream_reader, &mut client).await;
+                }
+            }
+        }
+        let _ = client.flush().await;
+        let _ = client.shutdown().await;
         Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HttpBodyFraming {
+    None,
+    ContentLength(u64),
+    Chunked,
+}
+
+fn parse_http_body_framing(headers: &[String]) -> Result<HttpBodyFraming, String> {
+    let mut is_chunked = false;
+    let mut content_length: Option<u64> = None;
+    for h in headers {
+        let Some((name, val)) = h.split_once(':') else {
+            continue;
+        };
+        let name_trim = name.trim();
+        let val_trim = val.trim();
+        if name_trim.eq_ignore_ascii_case("transfer-encoding") {
+            if val_trim.to_ascii_lowercase().contains("chunked") {
+                is_chunked = true;
+            }
+        } else if name_trim.eq_ignore_ascii_case("content-length") {
+            let parsed = val_trim
+                .parse::<u64>()
+                .map_err(|_| format!("invalid Content-Length '{val_trim}'"))?;
+            if let Some(prev) = content_length
+                && prev != parsed
+            {
+                return Err("conflicting Content-Length headers".to_string());
+            }
+            content_length = Some(parsed);
+        }
+    }
+    if is_chunked {
+        Ok(HttpBodyFraming::Chunked)
+    } else if let Some(len) = content_length {
+        Ok(HttpBodyFraming::ContentLength(len))
+    } else {
+        Ok(HttpBodyFraming::None)
+    }
+}
+
+fn build_single_shot_http_request(
+    method: &str,
+    origin_path: &str,
+    version: &str,
+    host: &str,
+    explicit_port: Option<u16>,
+    headers: &[String],
+) -> String {
+    let mut req_buf = format!("{method} {origin_path} {version}\r\n");
+    if let Some(port) = explicit_port {
+        req_buf.push_str(&format!("Host: {host}:{port}\r\n"));
+    } else {
+        req_buf.push_str(&format!("Host: {host}\r\n"));
+    }
+    for h in headers {
+        let lower = h.to_ascii_lowercase();
+        if lower.starts_with("proxy-connection:")
+            || lower.starts_with("proxy-authorization:")
+            || lower.starts_with("connection:")
+            || lower.starts_with("keep-alive:")
+            || lower.starts_with("host:")
+        {
+            continue;
+        }
+        req_buf.push_str(h);
+    }
+    req_buf.push_str("Connection: close\r\n\r\n");
+    req_buf
+}
+
+fn rewrite_response_headers_close(status_line: &str, headers: &[String]) -> String {
+    let mut out = String::from(status_line);
+    for h in headers {
+        let lower = h.to_ascii_lowercase();
+        if lower.starts_with("connection:")
+            || lower.starts_with("keep-alive:")
+            || lower.starts_with("proxy-connection:")
+        {
+            continue;
+        }
+        out.push_str(h);
+    }
+    out.push_str("Connection: close\r\n\r\n");
+    out
+}
+
+async fn copy_chunked_body<R, W>(reader: &mut R, writer: &mut W) -> Result<(), String>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    loop {
+        let mut size_line = String::new();
+        let n = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            reader.read_line(&mut size_line),
+        )
+        .await
+        .map_err(|_| "chunk size line timeout".to_string())?
+        .map_err(|e| format!("read chunk size: {e}"))?;
+        if n == 0 {
+            return Err("unexpected EOF in chunked body".to_string());
+        }
+        writer
+            .write_all(size_line.as_bytes())
+            .await
+            .map_err(|e| format!("write chunk size: {e}"))?;
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_size = u64::from_str_radix(size_hex, 16)
+            .map_err(|_| format!("invalid chunk size '{size_hex}'"))?;
+        if chunk_size == 0 {
+            loop {
+                let mut trailer = String::new();
+                let tn = tokio::time::timeout(
+                    std::time::Duration::from_secs(30),
+                    reader.read_line(&mut trailer),
+                )
+                .await
+                .map_err(|_| "chunk trailer timeout".to_string())?
+                .map_err(|e| format!("read chunk trailer: {e}"))?;
+                if tn == 0 {
+                    break;
+                }
+                writer
+                    .write_all(trailer.as_bytes())
+                    .await
+                    .map_err(|e| format!("write chunk trailer: {e}"))?;
+                if trailer == "\r\n" || trailer == "\n" {
+                    break;
+                }
+            }
+            return Ok(());
+        }
+        let mut limited = (&mut *reader).take(chunk_size);
+        let copied = tokio::io::copy(&mut limited, writer)
+            .await
+            .map_err(|e| format!("copy chunk payload: {e}"))?;
+        if copied < chunk_size {
+            return Err("truncated chunk payload".to_string());
+        }
+        let mut crlf = String::new();
+        let cn = reader
+            .read_line(&mut crlf)
+            .await
+            .map_err(|e| format!("read chunk CRLF: {e}"))?;
+        if cn == 0 {
+            return Err("missing chunk CRLF".to_string());
+        }
+        writer
+            .write_all(crlf.as_bytes())
+            .await
+            .map_err(|e| format!("write chunk CRLF: {e}"))?;
     }
 }
 
@@ -424,7 +709,7 @@ async fn connect_via_socks5h(
     .map_err(|e| format!("SOCKS5 connect error: {e}"))?;
     let _ = stream.set_nodelay(true);
 
-    let has_auth = username.is_some();
+    let has_auth = has_socks5_auth(username, password);
     if has_auth {
         stream
             .write_all(&[0x05, 0x02, 0x00, 0x02])
@@ -632,5 +917,69 @@ mod tests {
             }
         );
         assert_eq!(parse_bridge_upstream("not-a-valid-proxy"), BridgeUpstream::FailedClosed);
+    }
+
+    #[test]
+    fn parse_bridge_upstream_decodes_percent_encoded_and_password_only_socks5_credentials() {
+        assert_eq!(
+            parse_bridge_upstream("socks5://alice%40example.com:p%3Ass%25w0rd%201@127.0.0.1:9150"),
+            BridgeUpstream::Socks5h {
+                host: "127.0.0.1".to_string(),
+                port: 9150,
+                username: Some("alice@example.com".to_string()),
+                password: Some("p:ss%w0rd 1".to_string()),
+                onion_only: false,
+            }
+        );
+
+        let pass_only = parse_bridge_upstream("socks5h://:secret%3Apass@127.0.0.1:9050");
+        assert_eq!(
+            pass_only,
+            BridgeUpstream::Socks5h {
+                host: "127.0.0.1".to_string(),
+                port: 9050,
+                username: None,
+                password: Some("secret:pass".to_string()),
+                onion_only: false,
+            }
+        );
+        assert!(has_socks5_auth(None, Some("secret:pass")));
+        assert!(has_socks5_auth(Some("user"), None));
+        assert!(!has_socks5_auth(None, None));
+    }
+
+    #[test]
+    fn single_shot_http_rewrites_force_connection_close_and_canonical_host() {
+        let headers = vec![
+            "Host: spoofed.example\r\n".to_string(),
+            "Connection: keep-alive\r\n".to_string(),
+            "Proxy-Connection: keep-alive\r\n".to_string(),
+            "Proxy-Authorization: Basic secret\r\n".to_string(),
+            "Keep-Alive: timeout=60\r\n".to_string(),
+            "Accept: image/png\r\n".to_string(),
+        ];
+        let req = build_single_shot_http_request(
+            "GET",
+            "/pic.png?v=1",
+            "HTTP/1.1",
+            "cdn.example.com",
+            None,
+            &headers,
+        );
+        assert!(req.contains("Host: cdn.example.com\r\n"));
+        assert!(!req.contains("spoofed.example"));
+        assert!(!req.to_ascii_lowercase().contains("keep-alive"));
+        assert!(!req.to_ascii_lowercase().contains("proxy-authorization"));
+        assert!(req.ends_with("Connection: close\r\n\r\n"));
+
+        let resp_headers = vec![
+            "Content-Length: 42\r\n".to_string(),
+            "Connection: keep-alive\r\n".to_string(),
+            "Keep-Alive: timeout=5\r\n".to_string(),
+        ];
+        let resp = rewrite_response_headers_close("HTTP/1.1 200 OK\r\n", &resp_headers);
+        assert!(resp.contains("Content-Length: 42\r\n"));
+        assert!(!resp.to_ascii_lowercase().contains("keep-alive"));
+        assert!(resp.ends_with("Connection: close\r\n\r\n"));
     }
 }

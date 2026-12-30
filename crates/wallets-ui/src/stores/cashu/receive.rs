@@ -258,6 +258,13 @@ pub async fn receive_tokens_with_options(
                     "This token is locked to a different key. You don't have the private key to unlock it.".to_string()
                 );
             }
+            let lower_err = e.message.to_ascii_lowercase();
+            if lower_err.contains("preimage") {
+                log::warn!("HTLC preimage required: {}", e);
+                return Err(
+                    "This HTLC token requires a secret preimage to redeem before its locktime expires.".to_string()
+                );
+            }
             return Err(format!("Failed to receive token: {}", e));
         }
     };

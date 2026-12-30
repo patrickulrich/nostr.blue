@@ -2137,7 +2137,6 @@ impl MdkAccountSession {
             .as_ref()
             .map(|img| hex::encode(&img.image_hash));
         let encrypted_avatar_media_type = blossom_img.as_ref().map(|img| img.media_type.clone());
-        let encrypted_avatar_key_hex = blossom_img.as_ref().map(|img| hex::encode(&img.image_key));
         let encrypted_avatar_nonce_hex = blossom_img
             .as_ref()
             .map(|img| hex::encode(&img.image_nonce));
@@ -2226,7 +2225,6 @@ impl MdkAccountSession {
             avatar_thumbhash,
             encrypted_avatar_hash_hex,
             encrypted_avatar_media_type,
-            encrypted_avatar_key_hex,
             encrypted_avatar_nonce_hex,
             blossom_endpoints,
             can_disband,

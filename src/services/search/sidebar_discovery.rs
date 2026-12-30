@@ -106,18 +106,25 @@ impl TrendSource {
 pub enum HotPostItem {
     NostrWine(TrendingNote),
     Ditto(Event),
-    Nostrarchives(NostrarchivesNote),
+    Nostrarchives(Event),
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct NostrarchivesNote {
-    pub id: String,
-    pub pubkey: String,
-    pub created_at: i64,
-    pub kind: i32,
-    pub content: String,
-    pub sig: String,
-    pub tags: Vec<Vec<String>>,
+impl HotPostItem {
+    /// Borrow the already-verified Nostr `Event` carried by this hot post item.
+    pub fn event(&self) -> &Event {
+        match self {
+            Self::NostrWine(note) => &note.event,
+            Self::Ditto(event) | Self::Nostrarchives(event) => event,
+        }
+    }
+
+    /// Consume this item and return its verified Nostr `Event`.
+    pub fn into_event(self) -> Event {
+        match self {
+            Self::NostrWine(note) => note.event,
+            Self::Ditto(event) | Self::Nostrarchives(event) => event,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -193,9 +200,7 @@ pub async fn get_hot_posts(
     }
 }
 
-pub async fn get_nostrarchives_trending_notes(
-    limit: usize,
-) -> Result<Vec<NostrarchivesNote>, String> {
+pub async fn get_nostrarchives_trending_notes(limit: usize) -> Result<Vec<Event>, String> {
     let url = format!("{}/v1/notes/trending?limit={}", NOSTR_ARCHIVES_API, limit);
     log::info!("Fetching trending from Nostrarchives: {}", url);
 
@@ -225,25 +230,14 @@ pub async fn get_nostrarchives_trending_notes(
         response.notes.len()
     );
 
-    let mut verified_notes: Vec<NostrarchivesNote> = Vec::with_capacity(response.notes.len());
     let mut verified_events: Vec<Event> = Vec::with_capacity(response.notes.len());
     for n in response.notes {
-        let note = NostrarchivesNote {
-            id: n.event.id,
-            pubkey: n.event.pubkey,
-            created_at: n.event.created_at,
-            kind: n.event.kind,
-            content: n.event.content,
-            sig: n.event.sig,
-            tags: n.event.tags,
-        };
-        if let Some(event) = reconstruct_nostrarchives_event(&note) {
+        if let Some(event) = reconstruct_nostrarchives_event(&n.event) {
             verified_events.push(event);
-            verified_notes.push(note);
         } else {
             log::warn!(
                 "Hot posts: dropping unverified Nostrarchives event {}",
-                note.id
+                n.event.id
             );
         }
     }
@@ -253,21 +247,22 @@ pub async fn get_nostrarchives_trending_notes(
     // resolves instantly from the DB instead of reporting "Event not found".
     persist_nostrarchives_events(&verified_events).await;
 
-    Ok(verified_notes)
+    Ok(verified_events)
 }
 
-/// Reconstruct a Nostr `Event` from a `NostrarchivesNote`'s raw fields and
-/// verify its signature. Returns `None` if the JSON shape is wrong or the
-/// signature is invalid.
-fn reconstruct_nostrarchives_event(note: &NostrarchivesNote) -> Option<Event> {
-    if note.created_at < 0 {
-        return None;
-    }
+/// Reconstruct a Nostr `Event` from a Nostrarchives REST event payload and
+/// verify its signature. Returns `None` if any numeric/JSON field is invalid
+/// or the signature fails cryptographic verification.
+fn reconstruct_nostrarchives_event(
+    note: &nostrarchives_api_types::NostrarchivesEventResponse,
+) -> Option<Event> {
+    let created_at = u64::try_from(note.created_at).ok()?;
+    let kind = u16::try_from(note.kind).ok()?;
     let json = serde_json::json!({
         "id": note.id,
         "pubkey": note.pubkey,
-        "created_at": note.created_at as u64,
-        "kind": note.kind,
+        "created_at": created_at,
+        "kind": kind,
         "tags": note.tags,
         "content": note.content,
         "sig": note.sig,
@@ -431,14 +426,7 @@ pub async fn get_ditto_tag_sparklines(
 }
 
 pub async fn prefetch_author_profiles(items: &[HotPostItem]) {
-    let pubkeys: Vec<PublicKey> = items
-        .iter()
-        .filter_map(|item| match item {
-            HotPostItem::NostrWine(note) => PublicKey::from_hex(&note.event.pubkey).ok(),
-            HotPostItem::Ditto(event) => Some(event.pubkey),
-            HotPostItem::Nostrarchives(note) => PublicKey::from_hex(&note.pubkey).ok(),
-        })
-        .collect();
+    let pubkeys: Vec<PublicKey> = items.iter().map(|item| item.event().pubkey).collect();
     if !pubkeys.is_empty() {
         crate::utils::profile_prefetch::prefetch_pubkeys(pubkeys).await;
     }
@@ -637,7 +625,7 @@ mod tests {
             .finalize(&keys)
             .unwrap();
 
-        let note = NostrarchivesNote {
+        let note = nostrarchives_api_types::NostrarchivesEventResponse {
             id: event.id.to_hex(),
             pubkey: event.pubkey.to_hex(),
             created_at: event.created_at.as_secs() as i64,
@@ -659,16 +647,20 @@ mod tests {
         assert_eq!(reconstructed.kind, event.kind);
         assert_eq!(reconstructed.content, event.content);
         assert!(reconstructed.verify().is_ok());
+
+        // HotPostItem::Nostrarchives carries the verified Event directly without lossy DTO rebuild.
+        let item = HotPostItem::Nostrarchives(reconstructed.clone());
+        assert_eq!(item.into_event(), reconstructed);
     }
 
     #[test]
-    fn reconstruct_nostrarchives_event_rejects_bad_sig() {
+    fn reconstruct_nostrarchives_event_rejects_bad_sig_and_out_of_range_fields() {
         let keys = Keys::generate();
         let event = EventBuilder::new(Kind::TextNote, "tampered")
             .finalize(&keys)
             .unwrap();
         // Replace the signature with garbage while keeping the id intact.
-        let mut note = NostrarchivesNote {
+        let mut note = nostrarchives_api_types::NostrarchivesEventResponse {
             id: event.id.to_hex(),
             pubkey: event.pubkey.to_hex(),
             created_at: event.created_at.as_secs() as i64,
@@ -684,6 +676,16 @@ mod tests {
         // An incorrect id (doesn't match the payload) should also be rejected.
         note.id = "f".repeat(64);
         assert!(reconstruct_nostrarchives_event(&note).is_none());
+
+        // Negative created_at or out-of-range kind must be rejected cleanly (no unchecked casts).
+        let mut bad_kind = note.clone();
+        bad_kind.kind = -1;
+        assert!(reconstruct_nostrarchives_event(&bad_kind).is_none());
+        bad_kind.kind = i32::from(u16::MAX) + 1;
+        assert!(reconstruct_nostrarchives_event(&bad_kind).is_none());
+        let mut neg_ts = note;
+        neg_ts.created_at = -10;
+        assert!(reconstruct_nostrarchives_event(&neg_ts).is_none());
     }
 
     #[test]

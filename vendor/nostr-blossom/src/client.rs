@@ -13,7 +13,7 @@ use bytes::Bytes;
 use nostr::prelude::*;
 use nostr::types::Url;
 #[cfg(not(target_arch = "wasm32"))]
-use reqwest::header::LOCATION;
+use reqwest::header::{COOKIE, HeaderName, LOCATION, PROXY_AUTHORIZATION};
 use reqwest::header::{
     ACCEPT_RANGES, ALLOW, AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, HeaderValue,
     RANGE,
@@ -32,8 +32,8 @@ use crate::bud03::extract_sha256;
 use crate::bud10::BlossomUri;
 use crate::error::{Error, ErrorKind};
 
-// nostr.blue: per-request timeout for lightweight OPTIONS/HEAD capability probes.
-const BLOB_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Per-request timeout for lightweight OPTIONS/HEAD capability probes.
+pub const BLOB_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 // nostr.blue: syntactically valid placeholder sha256 used for BUD-01 OPTIONS /<sha256> discovery.
 #[cfg(not(target_arch = "wasm32"))]
 const OPTIONS_PROBE_SHA256: &str =
@@ -47,12 +47,13 @@ const BLOB_FETCH_HARD_CAP: u64 = 64 * 1024 * 1024;
 // nostr.blue: 64 KiB cap on upload, mirror, and media descriptor JSON responses
 // (ported from upstream commit 2e367417).
 const MAX_DESCRIPTOR_BYTES: usize = 64 * 1024;
+// nostr.blue: 4 MiB cap on BUD-02/BUD-12 GET /list/<pubkey> JSON pages.
+const MAX_LIST_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
+/// Maximum hops for bounded same-hash BUD-01 CDN redirects.
+pub const MAX_BLOB_REDIRECTS: usize = 5;
 
-// nostr.blue: per-request timeout for blob fetches. Set per request (not on
-// the client builder) because reqwest's wasm backend has no builder-level
-// timeout; `RequestBuilder::timeout` works on every backend and on native
-// covers the body read as well as the headers.
-const BLOB_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
+/// Per-request timeout for blob fetches (works on both native and wasm32).
+pub const BLOB_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 
 // nostr.blue: effective byte cap for one fetch — the expected size when one
 // is known (BUD-10 `sz`), clamped to the hard cap; the hard cap otherwise.
@@ -74,6 +75,169 @@ fn headers_content_length(headers: &HeaderMap) -> Option<u64> {
         .get(CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse().ok())
+}
+
+// nostr.blue: shared bounded same-hash redirect follower for native BUD-01
+// redirecting CDNs across `get_blob_with_payment_or_402`, `head_blob_metadata`,
+// `resolve_uri`, `head_probe`, and `download_blob_checked`.
+#[cfg(not(target_arch = "wasm32"))]
+fn is_followable_blob_redirect(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::MOVED_PERMANENTLY
+            | StatusCode::FOUND
+            | StatusCode::TEMPORARY_REDIRECT
+            | StatusCode::PERMANENT_REDIRECT
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn strip_sensitive_headers_for_cross_origin(headers: &mut HeaderMap) {
+    headers.remove(AUTHORIZATION);
+    headers.remove(COOKIE);
+    headers.remove(PROXY_AUTHORIZATION);
+    let x_headers: Vec<HeaderName> = headers
+        .keys()
+        .filter(|name| name.as_str().starts_with("x-"))
+        .cloned()
+        .collect();
+    for name in x_headers {
+        headers.remove(&name);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn validate_same_hash_redirect_target(
+    initial_url: &Url,
+    current_url: &Url,
+    location: &str,
+    expected_sha256: Sha256Hash,
+    base_is_public: bool,
+) -> Result<Url, Error> {
+    if location.bytes().any(|b| b.is_ascii_control()) {
+        return Err(Error::with_static_message(
+            ErrorKind::Invalid,
+            "Redirect 'Location' header contains control characters",
+        ));
+    }
+    let next_url = current_url.join(location.trim())?;
+    if !matches!(next_url.scheme(), "http" | "https")
+        || next_url.host().is_none()
+        || !next_url.username().is_empty()
+        || next_url.password().is_some()
+    {
+        return Err(Error::with_static_message(
+            ErrorKind::Invalid,
+            "Redirect target has disallowed scheme or embedded credentials",
+        ));
+    }
+    if (initial_url.scheme() == "https" || current_url.scheme() == "https")
+        && next_url.scheme() != "https"
+    {
+        return Err(Error::with_static_message(
+            ErrorKind::Invalid,
+            "Redirect downgraded from HTTPS to insecure scheme",
+        ));
+    }
+    if !BlossomClient::is_public_blossom_host(&next_url)
+        && (base_is_public || next_url.origin() != initial_url.origin())
+    {
+        return Err(Error::with_static_message(
+            ErrorKind::Invalid,
+            "Redirect targeted a private or local host",
+        ));
+    }
+    if extract_sha256(next_url.path()) != Some(expected_sha256) {
+        return Err(Error::with_static_message(
+            ErrorKind::Invalid,
+            "Redirect path does not preserve blob SHA256",
+        ));
+    }
+    Ok(next_url)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn follow_same_hash_redirects_from_response(
+    client: &reqwest::Client,
+    method: Method,
+    initial_url: &Url,
+    mut response: Response,
+    mut headers: HeaderMap,
+    expected_sha256: Sha256Hash,
+    timeout: Option<Duration>,
+) -> Result<Response, Error> {
+    let mut trusted_origin = Some(initial_url.origin());
+    let base_is_public = BlossomClient::is_public_blossom_host(initial_url);
+
+    for _ in 0..MAX_BLOB_REDIRECTS {
+        if !is_followable_blob_redirect(response.status()) {
+            break;
+        }
+        let location = response.headers().get(LOCATION).ok_or_else(|| {
+            Error::with_static_message(
+                ErrorKind::Invalid,
+                "Redirect response missing 'Location' header",
+            )
+        })?;
+        let next_url = validate_same_hash_redirect_target(
+            initial_url,
+            response.url(),
+            location.to_str()?,
+            expected_sha256,
+            base_is_public,
+        )?;
+        let is_trusted = trusted_origin.as_ref() == Some(&next_url.origin());
+        if !is_trusted {
+            strip_sensitive_headers_for_cross_origin(&mut headers);
+            trusted_origin = None;
+        }
+        let mut req = client.request(method.clone(), next_url).headers(headers.clone());
+        if let Some(dur) = timeout {
+            req = req.timeout(dur);
+        }
+        response = req.send().await?;
+    }
+
+    if is_followable_blob_redirect(response.status()) {
+        return Err(Error::with_static_message(
+            ErrorKind::Invalid,
+            "Too many blob redirects",
+        ));
+    }
+    Ok(response)
+}
+
+/// Sends a native Blossom `GET` or `HEAD` request while following up to
+/// [`MAX_BLOB_REDIRECTS`] bounded, SSRF-validated, same-SHA256 redirects
+/// (BUD-01 CDN `307`/`308` plus `301`/`302`), permanently stripping
+/// `Authorization`, `Cookie`, `Proxy-Authorization`, and all `X-*` headers
+/// once a redirect leaves the initial origin.
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn send_following_same_hash_redirects(
+    client: &reqwest::Client,
+    method: Method,
+    initial_url: Url,
+    headers: HeaderMap,
+    expected_sha256: Sha256Hash,
+    timeout: Option<Duration>,
+) -> Result<Response, Error> {
+    let mut req = client
+        .request(method.clone(), initial_url.clone())
+        .headers(headers.clone());
+    if let Some(dur) = timeout {
+        req = req.timeout(dur);
+    }
+    let response = req.send().await?;
+    follow_same_hash_redirects_from_response(
+        client,
+        method,
+        &initial_url,
+        response,
+        headers,
+        expected_sha256,
+        timeout,
+    )
+    .await
 }
 
 // nostr.blue: unified HTTP response wrapper. On native builds it wraps
@@ -955,7 +1119,7 @@ impl BlossomClient {
             }
             StatusCode::PAYMENT_REQUIRED => {
                 let (requests, _reason) = parse_payment_request_headers(response.headers());
-                if !requests.is_empty() && requests.iter().all(|r| r.is_valid()) {
+                if !requests.is_empty() {
                     Ok(BlossomUploadOutcome::PaymentRequired(requests))
                 } else {
                     Err(response.into_error("Failed to upload blob"))
@@ -982,9 +1146,21 @@ impl BlossomClient {
     {
         let mut cleaned = Vec::with_capacity(sources.len());
         for raw in sources {
+            if raw.bytes().any(|b| b.is_ascii_control()) {
+                return Err(Error::with_static_message(
+                    ErrorKind::Invalid,
+                    "BUD-13 mirror source must not contain newlines or control characters",
+                ));
+            }
             let trimmed = raw.trim();
             if trimmed.is_empty() {
                 continue;
+            }
+            if trimmed.bytes().any(|b| b.is_ascii_whitespace()) {
+                return Err(Error::with_static_message(
+                    ErrorKind::Invalid,
+                    "BUD-13 mirror source must not contain whitespace",
+                ));
             }
             if trimmed.starts_with("blossom:") {
                 let parsed: BlossomUri = trimmed.parse()?;
@@ -994,16 +1170,20 @@ impl BlossomClient {
                         "BUD-13 blossom URI sha256 does not match target path hash",
                     ));
                 }
-                cleaned.push(trimmed.to_string());
+                cleaned.push(parsed.to_string());
             } else {
                 let parsed = Url::parse(trimmed)?;
-                if parsed.scheme() != "http" && parsed.scheme() != "https" {
+                if !matches!(parsed.scheme(), "http" | "https")
+                    || parsed.host().is_none()
+                    || !parsed.username().is_empty()
+                    || parsed.password().is_some()
+                {
                     return Err(Error::with_static_message(
                         ErrorKind::Invalid,
-                        "BUD-13 mirror source must be http(s) URL or blossom: URI",
+                        "BUD-13 mirror source must be an http(s) URL without credentials or a blossom: URI",
                     ));
                 }
-                cleaned.push(trimmed.to_string());
+                cleaned.push(parsed.to_string());
             }
         }
         if cleaned.is_empty() {
@@ -1064,7 +1244,7 @@ impl BlossomClient {
             }
             StatusCode::PAYMENT_REQUIRED => {
                 let (requests, _reason) = parse_payment_request_headers(response.headers());
-                if !requests.is_empty() && requests.iter().all(|r| r.is_valid()) {
+                if !requests.is_empty() {
                     Ok(BlossomTransferOutcome::PaymentRequired(requests))
                 } else {
                     Err(response.into_error("Failed to mirror blob"))
@@ -1172,7 +1352,7 @@ impl BlossomClient {
             }
             StatusCode::PAYMENT_REQUIRED => {
                 let (requests, _reason) = parse_payment_request_headers(response.headers());
-                if !requests.is_empty() && requests.iter().all(|r| r.is_valid()) {
+                if !requests.is_empty() {
                     Ok(BlossomUploadOutcome::PaymentRequired(requests))
                 } else {
                     Err(response.into_error("Failed to upload blob"))
@@ -1327,17 +1507,33 @@ impl BlossomClient {
         .await?;
 
         let mut response = self
-            .send_no_redirect(Method::GET, url.clone(), headers.clone(), None, None)
+            .send_no_redirect(
+                Method::GET,
+                url.clone(),
+                headers.clone(),
+                None,
+                Some(BLOB_FETCH_TIMEOUT),
+            )
             .await?;
         if let Some(alt_headers) = Self::retry_auth_headers_if_needed(response.status(), &headers) {
             response = self
-                .send_no_redirect(Method::GET, url, alt_headers, None, None)
+                .send_no_redirect(
+                    Method::GET,
+                    url,
+                    alt_headers,
+                    None,
+                    Some(BLOB_FETCH_TIMEOUT),
+                )
                 .await?;
         }
 
         match response.status() {
             StatusCode::OK => {
-                let descriptors: Vec<BlobDescriptor> = response.json(BLOB_FETCH_HARD_CAP).await?;
+                let descriptors: Vec<BlobDescriptor> =
+                    response.json(MAX_LIST_RESPONSE_BYTES).await?;
+                for descriptor in &descriptors {
+                    Self::validate_descriptor_url(&descriptor.url, &self.base_url)?;
+                }
                 Ok(descriptors)
             }
             _ => Err(response.into_error("Failed to list blobs")),
@@ -1411,20 +1607,37 @@ impl BlossomClient {
         )
         .await?;
         let mut response = self
-            .send_no_redirect(Method::GET, url.clone(), headers.clone(), None, None)
+            .send_no_redirect(
+                Method::GET,
+                url.clone(),
+                headers.clone(),
+                None,
+                Some(BLOB_FETCH_TIMEOUT),
+            )
             .await?;
         if let Some(alt_headers) = Self::retry_auth_headers_if_needed(response.status(), &headers) {
             response = self
-                .send_no_redirect(Method::GET, url, alt_headers, None, None)
+                .send_no_redirect(
+                    Method::GET,
+                    url,
+                    alt_headers,
+                    None,
+                    Some(BLOB_FETCH_TIMEOUT),
+                )
                 .await?;
         }
         match response.status() {
-            StatusCode::OK => Ok(BlossomTransferOutcome::Ok(
-                response.json(BLOB_FETCH_HARD_CAP).await?,
-            )),
+            StatusCode::OK => {
+                let descriptors: Vec<BlobDescriptor> =
+                    response.json(MAX_LIST_RESPONSE_BYTES).await?;
+                for descriptor in &descriptors {
+                    Self::validate_descriptor_url(&descriptor.url, &self.base_url)?;
+                }
+                Ok(BlossomTransferOutcome::Ok(descriptors))
+            }
             StatusCode::PAYMENT_REQUIRED => {
                 let (requests, _reason) = parse_payment_request_headers(response.headers());
-                if !requests.is_empty() && requests.iter().all(|r| r.is_valid()) {
+                if !requests.is_empty() {
                     Ok(BlossomTransferOutcome::PaymentRequired(requests))
                 } else {
                     Err(response.into_error("Failed to list blobs"))
@@ -1525,7 +1738,7 @@ impl BlossomClient {
             response = self
                 .send_no_redirect(
                     Method::GET,
-                    url,
+                    url.clone(),
                     headers.clone(),
                     None,
                     Some(BLOB_FETCH_TIMEOUT),
@@ -1534,82 +1747,20 @@ impl BlossomClient {
         }
 
         #[cfg(not(target_arch = "wasm32"))]
-        {
-            // nostr.blue: upstream 7163d31b + c3bf1208 + A4 SSRF/downgrade hardening:
-            // require the blob SHA256 inside the redirect URL's *path*, forbid
-            // HTTPS->HTTP downgrades, forbid redirects from public hosts to
-            // private/loopback/link-local/metadata hosts, forbid embedded
-            // credentials, and permanently drop `Authorization` and BUD-07
-            // payment headers once a redirect leaves the trusted origin.
-            let mut current_headers = headers;
-            let mut trusted_origin = Some(self.base_url.origin());
-            let initial_https = self.base_url.scheme() == "https";
-            let base_is_public = Self::is_public_blossom_host(&self.base_url);
-            for _ in 0..10 {
-                if !response.status().is_redirection() {
-                    break;
-                }
-
-                let location = response.headers().get(LOCATION).ok_or_else(|| {
-                    Error::with_static_message(
-                        ErrorKind::Invalid,
-                        "Redirect response missing 'Location' header",
-                    )
-                })?;
-                let next_url = response.url().join(location.to_str()?)?;
-                if !matches!(next_url.scheme(), "http" | "https")
-                    || !next_url.username().is_empty()
-                    || next_url.password().is_some()
-                {
-                    return Err(Error::with_static_message(
-                        ErrorKind::Invalid,
-                        "Redirect target has disallowed scheme or embedded credentials",
-                    ));
-                }
-                if initial_https && next_url.scheme() != "https" {
-                    return Err(Error::with_static_message(
-                        ErrorKind::Invalid,
-                        "Redirect downgraded from HTTPS to insecure scheme",
-                    ));
-                }
-                if !Self::is_public_blossom_host(&next_url)
-                    && (base_is_public || next_url.origin() != self.base_url.origin())
-                {
-                    return Err(Error::with_static_message(
-                        ErrorKind::Invalid,
-                        "Redirect targeted a private or local host",
-                    ));
-                }
-                if extract_sha256(next_url.path()) != Some(sha256) {
-                    return Err(Error::with_static_message(
-                        ErrorKind::Invalid,
-                        "Redirect path does not preserve blob SHA256",
-                    ));
-                }
-
-                let is_trusted = trusted_origin.as_ref() == Some(&next_url.origin());
-                if !is_trusted {
-                    current_headers.remove(AUTHORIZATION);
-                    if let Some(payment) = payment {
-                        if let Ok(name) = reqwest::header::HeaderName::from_bytes(
-                            format!("X-{}", payment.method).as_bytes(),
-                        ) {
-                            current_headers.remove(&name);
-                        }
-                    }
-                    trusted_origin = None;
-                }
-                response = self
-                    .send_no_redirect(
-                        Method::GET,
-                        next_url,
-                        current_headers.clone(),
-                        None,
-                        Some(BLOB_FETCH_TIMEOUT),
-                    )
-                    .await?;
-            }
-        }
+        let response = BlossomHttpResponse(
+            follow_same_hash_redirects_from_response(
+                &self.client,
+                Method::GET,
+                &url,
+                response.0,
+                headers,
+                sha256,
+                Some(BLOB_FETCH_TIMEOUT),
+            )
+            .await?,
+        );
+        #[cfg(target_arch = "wasm32")]
+        let _ = (&url, &headers);
 
         if response.status().is_redirection() {
             return Err(Error::with_static_message(
@@ -1637,7 +1788,7 @@ impl BlossomClient {
             }
             StatusCode::PAYMENT_REQUIRED => {
                 let (requests, _reason) = parse_payment_request_headers(response.headers());
-                if !requests.is_empty() && requests.iter().all(|r| r.is_valid()) {
+                if !requests.is_empty() {
                     Ok(BlossomTransferOutcome::PaymentRequired(requests))
                 } else {
                     Err(response.into_error("Failed to get blob"))
@@ -1726,16 +1877,32 @@ impl BlossomClient {
             )
             .await?;
         if let Some(alt_headers) = Self::retry_auth_headers_if_needed(response.status(), &headers) {
+            headers = alt_headers;
             response = self
                 .send_no_redirect(
                     Method::HEAD,
-                    url,
-                    alt_headers,
+                    url.clone(),
+                    headers.clone(),
                     None,
                     Some(BLOB_PROBE_TIMEOUT),
                 )
                 .await?;
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        let response = BlossomHttpResponse(
+            follow_same_hash_redirects_from_response(
+                &self.client,
+                Method::HEAD,
+                &url,
+                response.0,
+                headers,
+                sha256,
+                Some(BLOB_PROBE_TIMEOUT),
+            )
+            .await?,
+        );
+        #[cfg(target_arch = "wasm32")]
+        let _ = (&url, &headers);
 
         let reason = response
             .headers()
@@ -1779,8 +1946,7 @@ impl BlossomClient {
             }),
             StatusCode::PAYMENT_REQUIRED => {
                 let (requests, pay_reason) = parse_payment_request_headers(response.headers());
-                let valid = (!requests.is_empty() && requests.iter().all(|r| r.is_valid()))
-                    .then_some(requests);
+                let valid = (!requests.is_empty()).then_some(requests);
                 Ok(BlobHeadInfo {
                     exists: true,
                     payment_required: valid,
@@ -1915,7 +2081,7 @@ impl BlossomClient {
             Ok(BlossomTransferOutcome::Ok(()))
         } else if response.status() == StatusCode::PAYMENT_REQUIRED {
             let (requests, _reason) = parse_payment_request_headers(response.headers());
-            if !requests.is_empty() && requests.iter().all(|r| r.is_valid()) {
+            if !requests.is_empty() {
                 Ok(BlossomTransferOutcome::PaymentRequired(requests))
             } else {
                 Err(response.into_error("Failed to delete blob"))
@@ -2025,7 +2191,7 @@ impl BlossomClient {
             }
             StatusCode::PAYMENT_REQUIRED => {
                 let (requests, _reason) = parse_payment_request_headers(response.headers());
-                if !requests.is_empty() && requests.iter().all(|r| r.is_valid()) {
+                if !requests.is_empty() {
                     Ok(BlossomTransferOutcome::PaymentRequired(requests))
                 } else {
                     Err(response.into_error("Failed to mirror blob"))
@@ -2174,7 +2340,7 @@ impl BlossomClient {
             }
             StatusCode::PAYMENT_REQUIRED => {
                 let (requests, _reason) = parse_payment_request_headers(response.headers());
-                if !requests.is_empty() && requests.iter().all(|r| r.is_valid()) {
+                if !requests.is_empty() {
                     Ok(BlossomTransferOutcome::PaymentRequired(requests))
                 } else {
                     Err(response.into_error("Failed to optimize media"))
@@ -2234,6 +2400,21 @@ impl BlossomClient {
             {
                 continue;
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            let Ok(response) = send_following_same_hash_redirects(
+                &self.client,
+                Method::GET,
+                candidate,
+                HeaderMap::new(),
+                uri.sha256,
+                Some(BLOB_FETCH_TIMEOUT),
+            )
+            .await
+            .map(BlossomHttpResponse)
+            else {
+                continue;
+            };
+            #[cfg(target_arch = "wasm32")]
             let Ok(response) = self
                 .send_no_redirect(
                     Method::GET,
@@ -2318,8 +2499,8 @@ impl BlossomClient {
         }
         match url.host() {
             Some(url::Host::Domain(domain)) => {
-                let d = domain.strip_suffix('.').unwrap_or(domain).to_ascii_lowercase();
-                if d.is_empty() || !d.contains('.') {
+                let d = domain.trim_end_matches('.').to_ascii_lowercase();
+                if d.is_empty() || !d.contains('.') || d.split('.').any(str::is_empty) {
                     return false;
                 }
                 !(d == "localhost"
@@ -2375,11 +2556,23 @@ impl BlossomClient {
         .await?;
 
         let mut response = self
-            .send_no_redirect(Method::HEAD, url.clone(), headers.clone(), None, None)
+            .send_no_redirect(
+                Method::HEAD,
+                url.clone(),
+                headers.clone(),
+                None,
+                Some(BLOB_FETCH_TIMEOUT),
+            )
             .await?;
         if let Some(alt_headers) = Self::retry_auth_headers_if_needed(response.status(), &headers) {
             response = self
-                .send_no_redirect(Method::HEAD, url, alt_headers, None, None)
+                .send_no_redirect(
+                    Method::HEAD,
+                    url,
+                    alt_headers,
+                    None,
+                    Some(BLOB_FETCH_TIMEOUT),
+                )
                 .await?;
         }
         match response.status() {
@@ -2388,9 +2581,10 @@ impl BlossomClient {
                 // nostr.blue: whitelist the BUD-07 payment methods (see
                 // `parse_payment_request_headers`) — unrelated `X-*` headers
                 // (X-Content-Type-Options, X-RateLimit-*, …) must not be
-                // misread as payment requests.
+                // misread as payment requests, and one invalid sibling rail
+                // does not discard valid payment rails.
                 let (requests, _reason) = parse_payment_request_headers(response.headers());
-                if requests.is_empty() || requests.iter().any(|request| !request.is_valid()) {
+                if requests.is_empty() {
                     return Err(Error::with_static_message(
                         ErrorKind::Malformed,
                         "Invalid BUD-07 payment challenge",
@@ -2398,7 +2592,9 @@ impl BlossomClient {
                 }
                 Ok(BlossomPreflight::PaymentRequired(requests))
             }
-            StatusCode::NOT_FOUND => Ok(BlossomPreflight::Unsupported),
+            StatusCode::NOT_FOUND
+            | StatusCode::METHOD_NOT_ALLOWED
+            | StatusCode::NOT_IMPLEMENTED => Ok(BlossomPreflight::Unsupported),
             _ => Err(response.into_error("Upload preflight failed")),
         }
     }
@@ -2472,11 +2668,19 @@ impl BlossomClient {
     // attacker-controlled content.
     fn validate_descriptor_url(descriptor_url: &Url, server: &Url) -> Result<(), Error> {
         let scheme = descriptor_url.scheme();
-        if scheme != "http" && scheme != "https" {
+        if (scheme != "http" && scheme != "https")
+            || descriptor_url.host().is_none()
+            || !descriptor_url.username().is_empty()
+            || descriptor_url.password().is_some()
+            || descriptor_url
+                .as_str()
+                .bytes()
+                .any(|b| b.is_ascii_control())
+        {
             return Err(Error::new(
                 ErrorKind::Invalid,
                 format!(
-                    "Blob descriptor URL must be absolute http(s), got {scheme:?}: {descriptor_url}"
+                    "Blob descriptor URL must be absolute http(s) without credentials, got {scheme:?}: {descriptor_url}"
                 ),
             ));
         }
@@ -2665,6 +2869,16 @@ pub struct BlossomPaymentRequest {
 // returned separately for display. Header names are matched
 // case-insensitively and empty values are skipped (a bare `X-Cashu:` is
 // garbage, not a challenge).
+fn unquote_header_value(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        trimmed[1..trimmed.len() - 1].trim()
+    } else {
+        trimmed
+    }
+}
+
+/// Parse BUD-07 `X-*` payment request headers and optional `X-Reason` header from a 402 response.
 pub fn parse_payment_request_headers(
     headers: &HeaderMap,
 ) -> (Vec<BlossomPaymentRequest>, Option<String>) {
@@ -2678,13 +2892,17 @@ pub fn parse_payment_request_headers(
         let Ok(value) = value.to_str() else {
             continue;
         };
+        let cleaned = unquote_header_value(value);
         match method {
-            "reason" => reason = Some(value.to_owned()),
-            "cashu" | "lightning" if !value.is_empty() => {
-                requests.push(BlossomPaymentRequest {
+            "reason" if !cleaned.is_empty() => reason = Some(cleaned.to_owned()),
+            "cashu" | "lightning" if !cleaned.is_empty() => {
+                let candidate = BlossomPaymentRequest {
                     method: method.to_owned(),
-                    request: value.to_owned(),
-                });
+                    request: cleaned.to_owned(),
+                };
+                if candidate.is_valid() {
+                    requests.push(candidate);
+                }
             }
             _ => {}
         }
@@ -3345,5 +3563,221 @@ mod tests {
             !second_token.contains('+') && !second_token.contains('/') && !second_token.contains('='),
             "retry header must use URL_SAFE_NO_PAD, got {second_token}"
         );
+    }
+
+    #[test]
+    fn payment_headers_handle_quotes_and_keep_valid_sibling_rails() {
+        let mut headers = HeaderMap::new();
+        headers.insert("X-Cashu", HeaderValue::from_static("not-a-valid-creq"));
+        headers.insert(
+            "X-Lightning",
+            HeaderValue::from_static("\"lnbc100n1validinvoice\""),
+        );
+        headers.insert("X-Reason", HeaderValue::from_static("\"pay 10 sats\""));
+
+        let (requests, reason) = parse_payment_request_headers(&headers);
+        assert_eq!(reason.as_deref(), Some("pay 10 sats"));
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "lightning");
+        assert_eq!(requests[0].request, "lnbc100n1validinvoice");
+
+        let mut quoted_cashu = HeaderMap::new();
+        quoted_cashu.insert("X-Cashu", HeaderValue::from_static("\"creqApayload\""));
+        let (cashu_reqs, _) = parse_payment_request_headers(&quoted_cashu);
+        assert_eq!(cashu_reqs.len(), 1);
+        assert_eq!(cashu_reqs[0].request, "creqApayload");
+    }
+
+    #[tokio::test]
+    async fn preflight_maps_405_and_501_to_unsupported() {
+        let hash = Sha256Hash::hash(b"preflight-405-501");
+        for status_line in [
+            "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 501 Not Implemented\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        ] {
+            let (base_url, _) = mock_server(status_line).await;
+            let outcome = BlossomClient::new(base_url)
+                .upload_requirements(hash, 12, Some("text/plain"), None, None::<&Keys>)
+                .await
+                .unwrap();
+            assert_eq!(outcome, BlossomPreflight::Unsupported);
+        }
+    }
+
+    #[tokio::test]
+    async fn list_blobs_rejects_non_http_descriptor_urls() {
+        let hash = Sha256Hash::hash(b"xss-list");
+        let body = format!(
+            r#"[{{"url":"javascript:alert(1)","sha256":"{hash}","size":4,"type":"text/plain","uploaded":1}}]"#
+        );
+        let resp = Box::leak(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .into_boxed_str(),
+        );
+        let (base_url, _) = mock_server(resp).await;
+        let keys = Keys::generate();
+        let err = BlossomClient::new(base_url)
+            .list_blobs_page(
+                &keys.public_key(),
+                BlossomListOptions::default(),
+                None,
+                None::<&Keys>,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Invalid);
+    }
+
+    #[tokio::test]
+    async fn mirror_at_hash_rejects_newline_smuggling_and_credentials() {
+        let hash = Sha256Hash::hash(b"mirror-smuggle");
+        let base_url = Url::parse("https://blossom.example").unwrap();
+        let client = BlossomClient::new(base_url);
+
+        for bad_source in [
+            format!("https://a.example/{hash}.bin\r\nhttps://evil.example/{hash}.bin"),
+            format!("https://a.example/{hash}.bin\nhttps://evil.example/{hash}.bin"),
+            format!("https://user:pass@a.example/{hash}.bin"),
+        ] {
+            let err = client
+                .mirror_blob_at_hash_or_402(
+                    hash,
+                    &[bad_source],
+                    None,
+                    None::<&Keys>,
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::Invalid);
+        }
+    }
+
+    #[test]
+    fn cross_origin_redirect_strips_auth_and_all_x_headers_and_validates_target() {
+        let mut headers = HeaderMap::new();
+        headers.insert(AUTHORIZATION, HeaderValue::from_static("Nostr token"));
+        headers.insert(COOKIE, HeaderValue::from_static("session=abc"));
+        headers.insert("X-Cashu", HeaderValue::from_static("cashuBsecret"));
+        headers.insert("X-Lightning", HeaderValue::from_static("deadbeef"));
+        headers.insert("X-Custom-Token", HeaderValue::from_static("leak"));
+        headers.insert(RANGE, HeaderValue::from_static("bytes=0-10"));
+
+        strip_sensitive_headers_for_cross_origin(&mut headers);
+        assert!(!headers.contains_key(AUTHORIZATION));
+        assert!(!headers.contains_key(COOKIE));
+        assert!(!headers.contains_key("x-cashu"));
+        assert!(!headers.contains_key("x-lightning"));
+        assert!(!headers.contains_key("x-custom-token"));
+        assert!(headers.contains_key(RANGE));
+
+        let hash = Sha256Hash::hash(b"cdn-redirect");
+        let initial = Url::parse(&format!("https://blossom.example/{hash}.png")).unwrap();
+        // Valid same-hash HTTPS CDN redirect succeeds.
+        assert!(
+            validate_same_hash_redirect_target(
+                &initial,
+                &initial,
+                &format!("https://cdn.example/blobs/{hash}.png"),
+                hash,
+                true,
+            )
+            .is_ok()
+        );
+        // HTTPS -> HTTP downgrade rejected.
+        assert!(
+            validate_same_hash_redirect_target(
+                &initial,
+                &initial,
+                &format!("http://cdn.example/{hash}.png"),
+                hash,
+                true,
+            )
+            .is_err()
+        );
+        // Redirect from public origin to loopback/private host rejected.
+        assert!(
+            validate_same_hash_redirect_target(
+                &initial,
+                &initial,
+                &format!("https://127.0.0.1/{hash}.png"),
+                hash,
+                true,
+            )
+            .is_err()
+        );
+        // Redirect with mismatched hash rejected.
+        let other = Sha256Hash::hash(b"other");
+        assert!(
+            validate_same_hash_redirect_target(
+                &initial,
+                &initial,
+                &format!("https://cdn.example/{other}.png"),
+                hash,
+                true,
+            )
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn head_blob_metadata_and_resolve_uri_follow_same_hash_307_redirects() {
+        let payload = b"redirected-blob-bytes";
+        let hash = Sha256Hash::hash(payload);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            // Serve 4 requests: HEAD -> 307 -> HEAD -> 200, then GET -> 308 -> GET -> 200.
+            for idx in 0..4 {
+                let (mut stream, _) = timeout(Duration::from_secs(2), listener.accept())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let mut buf = [0_u8; 4096];
+                let _ = timeout(Duration::from_secs(2), stream.read(&mut buf))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let resp = match idx {
+                    0 => format!(
+                        "HTTP/1.1 307 Temporary Redirect\r\nLocation: /cdn/{hash}.bin\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    ),
+                    1 => format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    ),
+                    2 => format!(
+                        "HTTP/1.1 308 Permanent Redirect\r\nLocation: /cdn/{hash}.bin\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    ),
+                    _ => format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n{}",
+                        payload.len(),
+                        std::str::from_utf8(payload).unwrap()
+                    ),
+                };
+                stream.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let base_url = Url::parse(&format!("http://{address}")).unwrap();
+        let client = BlossomClient::new(base_url.clone());
+
+        let head = client
+            .head_blob_metadata(hash, None, None::<&Keys>)
+            .await
+            .unwrap();
+        assert!(head.exists);
+        assert_eq!(head.content_length, Some(payload.len() as u64));
+
+        let uri = BlossomUri::new(hash, "bin");
+        let resolved = client.resolve_uri(&uri, [base_url], []).await.unwrap();
+        assert_eq!(resolved, payload);
+
+        server.await.unwrap();
     }
 }

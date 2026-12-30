@@ -25,11 +25,11 @@ use cdk::wallet::{
 use cdk_common::database::WalletDatabase;
 use cdk_common::nut00::KnownMethod;
 use cdk_common::wallet::{
-    KeysetLoadPolicy, OperationData, SendSagaState, TransactionDirection, TransactionStatus,
-    WalletSagaState,
+    KeysetLoadPolicy, OperationData, SendSagaState, Transaction, TransactionDirection,
+    TransactionStatus, Wallet as CdkWalletTrait, WalletSagaState,
 };
 use nostrblue_protocol::cashu_types::{
-    CashuDleqData, CashuEngineError, CashuErrorKind, CashuFinalizeMeltsDto,
+    strip_cashu_uri_prefix, CashuDleqData, CashuEngineError, CashuErrorKind, CashuFinalizeMeltsDto,
     CashuHealthStoreSnapshotDto, CashuKeysetInfoDto, CashuMeltFeePreviewDto, CashuMeltOutcomeDto,
     CashuMeltQuoteDto, CashuMeltQuoteState, CashuMintInfoDto, CashuMintQuoteDto,
     CashuMintQuoteState, CashuMintRestoreDto, CashuMintedQuotesDto, CashuMppLegInput,
@@ -43,7 +43,9 @@ use zeroize::Zeroize;
 
 use crate::localstore::EngineLocalstore;
 
-const MELT_INPUT_FEE_FIXED_POINT_LIMIT: usize = 16;
+const NUT20_QUOTE_COUNTER_NAMESPACE: &str = "nut20_quote";
+const NUT20_KEY_SEARCH_INITIAL_GAP: u32 = 64;
+const NUT20_KEY_SEARCH_MAX_LIMIT: u32 = 4096;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct LocalstoreIdentity {
@@ -795,11 +797,10 @@ impl CashuEngineHost {
                 self.handle_list_pending_native_transactions().await
             }
             CashuWorkerRequest::MarkProofsSpentInDb { mint_url: _, y_hexes } => {
-                self.update_proof_states_in_db(&y_hexes, State::Spent).await
+                self.mark_proofs_spent_in_db(&y_hexes).await
             }
             CashuWorkerRequest::RevertProofsUnspentInDb { mint_url: _, y_hexes } => {
-                self.update_proof_states_in_db(&y_hexes, State::Unspent)
-                    .await
+                self.revert_proofs_unspent_in_db(&y_hexes).await
             }
             CashuWorkerRequest::UpdateProofStatesInDb {
                 mint_url: _,
@@ -1270,11 +1271,11 @@ impl CashuEngineHost {
             .get_keyset_fees_and_amounts()
             .await
             .map_err(|e| cdk_err_to_engine("Failed to load keyset fees", e))?;
-        let active_id = active_keyset_ids
-            .first()
-            .copied()
-            .or_else(|| keysets.first().map(|k| k.id))
-            .ok_or_else(|| CashuEngineError::generic("Mint has no active keysets"))?;
+        let active_id = wallet
+            .active_keyset()
+            .await
+            .map(|k| k.id)
+            .map_err(|e| cdk_err_to_engine("Mint has no active keysets", e))?;
         let active_fee_and_amounts = fees_and_amounts
             .get(&active_id)
             .ok_or_else(|| CashuEngineError::generic("Missing fee schedule for active keyset"))?;
@@ -1487,10 +1488,23 @@ impl CashuEngineHost {
         } else {
             dtos_to_cdk_proofs(proofs)?
         };
-        let cdk_amount = amount.map(Amount::from);
+        let cdk_amount = match amount {
+            Some(0) => {
+                return Err(CashuEngineError::generic(
+                    "Swap amount must be greater than 0",
+                ));
+            }
+            Some(v) => Some(Amount::from(v)),
+            None => None,
+        };
         let conditions = conditions_spec
             .map(spec_to_spending_conditions)
             .transpose()?;
+        if cdk_amount.is_none() && conditions.is_some() {
+            return Err(CashuEngineError::generic(
+                "Spending conditions require an explicit swap amount",
+            ));
+        }
         let split_target = if split_target_none {
             SplitTarget::None
         } else {
@@ -1518,7 +1532,7 @@ impl CashuEngineHost {
                     })?;
             }
         } else {
-            wallet
+            let swapped_send_proofs = wallet
                 .swap(
                     cdk_amount,
                     split_target,
@@ -1529,6 +1543,42 @@ impl CashuEngineHost {
                 )
                 .await
                 .map_err(|e| cdk_err_to_engine("Swap failed", e))?;
+            // CDK `wallet.swap(Some(amount), ...)` stores the targeted output
+            // proofs in `State::Reserved` in localstore and returns them as
+            // `Ok(Some(proofs_to_send))`. Promote them to `State::Unspent` so
+            // `SwapProofs` never strands funds in `Reserved` state.
+            if let Some(send_proofs) = swapped_send_proofs
+                && !send_proofs.is_empty()
+            {
+                let send_ys: Vec<CdkPublicKey> =
+                    send_proofs.iter().filter_map(|p| p.y().ok()).collect();
+                if !send_ys.is_empty() {
+                    let db = self.require_localstore()?.erased();
+                    let stored = db.get_proofs_by_ys(send_ys).await.map_err(|e| {
+                        CashuEngineError::new(
+                            CashuErrorKind::Database,
+                            format!("Failed loading swapped outputs from localstore: {e}"),
+                        )
+                    })?;
+                    let promoted: Vec<ProofInfo> = stored
+                        .into_iter()
+                        .filter(|info| info.state == State::Reserved)
+                        .map(|mut info| {
+                            info.state = State::Unspent;
+                            info.used_by_operation = None;
+                            info
+                        })
+                        .collect();
+                    if !promoted.is_empty() {
+                        db.update_proofs(promoted, vec![]).await.map_err(|e| {
+                            CashuEngineError::new(
+                                CashuErrorKind::Database,
+                                format!("Failed promoting swapped outputs to Unspent: {e}"),
+                            )
+                        })?;
+                    }
+                }
+            }
         }
         let partition = self.non_spent_partition(&norm_mint, unit_str).await?;
         Ok(CashuWorkerResponse::NonSpentPartition { partition })
@@ -1642,26 +1692,43 @@ impl CashuEngineHost {
             .map(|u| u.to_string())
             .unwrap_or_else(|| "sat".to_string());
         let wallet = self.get_or_create_wallet(&mint_url, &unit).await?;
-        // If signing keys are provided, decode proofs and pre-sign P2PK SigInputs
-        // proofs with deduplicated pubkeys so tokens whose `pubkeys` and `refund_keys`
-        // overlap (e.g. NUT-11 2-of-3 escrows) never fail CDK's duplicate-sig check.
         let parsed_keys = parse_signing_keys(signing_keys_hex);
-        if !parsed_keys.is_empty()
-            && let Ok(keysets) = wallet_keyset_infos(&wallet).await
+        if let Ok(keysets) = wallet_keyset_infos(&wallet).await
             && let Ok(mut proofs) = token.proofs(&keysets)
             && !proofs.is_empty()
-            && presign_p2pk_proofs_dedup(&mut proofs, &parsed_keys)?
         {
-            return self
-                .handle_receive_proofs_inner(
-                    &mint_url,
-                    &unit,
-                    proofs,
-                    &[],
-                    preimages,
-                    token.memo().clone(),
-                )
-                .await;
+            // CDK 0.18.8 ReceiveSaga::prepare unconditionally rejects expired
+            // NUT-14 HTLC refunds when no preimage is supplied (fixed upstream
+            // in cdk commit e5cabc022). Handle expired HTLC refunds via our
+            // verified refund-witness + Wallet::swap path.
+            if has_expired_htlc_without_preimage(&proofs, preimages, crate::now_secs()) {
+                return self
+                    .receive_expired_htlc_refund_via_swap(
+                        &wallet,
+                        &mint_url,
+                        &unit,
+                        proofs,
+                        &parsed_keys,
+                        preimages,
+                        token.memo().clone(),
+                    )
+                    .await;
+            }
+            // If signing keys are provided, pre-sign P2PK SigInputs proofs with
+            // deduplicated pubkeys so tokens whose `pubkeys` and `refund_keys`
+            // overlap (e.g. NUT-11 2-of-3 escrows) never fail CDK's duplicate-sig check.
+            if !parsed_keys.is_empty() && presign_p2pk_proofs_dedup(&mut proofs, &parsed_keys)? {
+                return self
+                    .handle_receive_proofs_inner(
+                        &mint_url,
+                        &unit,
+                        proofs,
+                        &[],
+                        preimages,
+                        token.memo().clone(),
+                    )
+                    .await;
+            }
         }
         let pre_receive_secrets: HashSet<String> = wallet
             .get_unspent_proofs()
@@ -1708,12 +1775,25 @@ impl CashuEngineHost {
         let norm_mint = normalize_mint_url(mint_url);
         let unit_str = if unit.is_empty() { "sat" } else { unit };
         let wallet = self.get_or_create_wallet(&norm_mint, unit_str).await?;
+        let parsed_keys = parse_signing_keys(signing_keys_hex);
+        if has_expired_htlc_without_preimage(&cdk_proofs, preimages, crate::now_secs()) {
+            return self
+                .receive_expired_htlc_refund_via_swap(
+                    &wallet,
+                    &norm_mint,
+                    unit_str,
+                    cdk_proofs,
+                    &parsed_keys,
+                    preimages,
+                    memo,
+                )
+                .await;
+        }
         let pre_receive_secrets: HashSet<String> = wallet
             .get_unspent_proofs()
             .await
             .map(|ps| ps.into_iter().map(|p| p.secret.to_string()).collect())
             .unwrap_or_default();
-        let parsed_keys = parse_signing_keys(signing_keys_hex);
         let remaining_keys = if !parsed_keys.is_empty()
             && presign_p2pk_proofs_dedup(&mut cdk_proofs, &parsed_keys)?
         {
@@ -1811,6 +1891,190 @@ impl CashuEngineHost {
         .await
     }
 
+    /// Workaround for pinned CDK 0.18.8 `ReceiveSaga::prepare` rejecting
+    /// expired NUT-14 HTLC proofs when no preimage is provided.
+    ///
+    /// Signs and verifies every input locally (including expired HTLC refund
+    /// paths and any mixed P2PK / preimage HTLC proofs), then redeems them via
+    /// `Wallet::swap(None, ...)` while preserving pre-existing localstore proof
+    /// rows on definitive failure.
+    #[allow(clippy::too_many_arguments)]
+    async fn receive_expired_htlc_refund_via_swap(
+        &self,
+        wallet: &Wallet,
+        norm_mint: &str,
+        unit_str: &str,
+        mut proofs: Vec<Proof>,
+        signing_keys: &[CdkSecretKey],
+        preimages: &[String],
+        memo: Option<String>,
+    ) -> Result<CashuWorkerResponse, CashuEngineError> {
+        let input_ys: Vec<CdkPublicKey> = proofs
+            .iter()
+            .map(|p| p.y())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| CashuEngineError::generic(format!("Invalid proof Y point: {e}")))?;
+        if input_ys.iter().collect::<HashSet<_>>().len() != input_ys.len() {
+            return Err(CashuEngineError::generic("Duplicate proofs in token"));
+        }
+
+        // Verify DLEQ if present on any input proof (matches ReceiveSaga::prepare).
+        for proof in &proofs {
+            if proof.dleq.is_some() {
+                let keys = wallet
+                    .keyset(proof.keyset_id)
+                    .await
+                    .map_err(|e| cdk_err_to_engine("Failed loading keyset for DLEQ", e))?
+                    .keys;
+                let key = keys
+                    .amount_key(proof.amount)
+                    .ok_or_else(|| CashuEngineError::generic("Missing keyset amount key for DLEQ"))?;
+                proof
+                    .verify_dleq(key)
+                    .map_err(|e| CashuEngineError::generic(format!("Invalid proof DLEQ: {e}")))?;
+            }
+        }
+
+        // Gather wallet-derived P2PK signing keys in addition to caller-provided keys.
+        let mut combined_keys: Vec<CdkSecretKey> = signing_keys.to_vec();
+        let mut queried_pks = HashSet::new();
+        for proof in &proofs {
+            for pk in collect_nut10_all_pubkeys(proof) {
+                if queried_pks.insert(pk)
+                    && let Ok(Some(sk)) =
+                        <Wallet as CdkWalletTrait>::get_signing_key(wallet, &pk).await
+                {
+                    combined_keys.push(sk);
+                }
+            }
+        }
+
+        presign_and_verify_expired_htlc_proofs(
+            &mut proofs,
+            &combined_keys,
+            preimages,
+            crate::now_secs(),
+        )?;
+
+        let pre_receive_secrets: HashSet<String> = wallet
+            .get_unspent_proofs()
+            .await
+            .map(|ps| ps.into_iter().map(|p| p.secret.to_string()).collect())
+            .unwrap_or_default();
+        let input_secrets: HashSet<String> =
+            proofs.iter().map(|p| p.secret.to_string()).collect();
+        let fee_total = wallet
+            .get_proofs_fee(&proofs)
+            .await
+            .map(|f| f.total)
+            .unwrap_or(Amount::ZERO);
+
+        let existing_infos = wallet
+            .localstore
+            .get_proofs_by_ys(input_ys.clone())
+            .await
+            .map_err(|e| {
+                CashuEngineError::new(
+                    CashuErrorKind::Database,
+                    format!("Failed checking localstore for HTLC refund proofs: {e}"),
+                )
+            })?;
+        if existing_infos.iter().any(|info| info.state == State::Spent) {
+            return Err(CashuEngineError::new(
+                CashuErrorKind::TokenAlreadySpent,
+                "Token already spent",
+            ));
+        }
+        let existing_by_y: HashMap<CdkPublicKey, ProofInfo> = existing_infos
+            .into_iter()
+            .map(|info| (info.y, info))
+            .collect();
+        let newly_inserted_ys: Vec<CdkPublicKey> = input_ys
+            .iter()
+            .copied()
+            .filter(|y| !existing_by_y.contains_key(y))
+            .collect();
+
+        let staged_infos: Vec<ProofInfo> = proofs
+            .iter()
+            .cloned()
+            .map(|p| {
+                ProofInfo::new(p, wallet.mint_url.clone(), State::Unspent, wallet.unit.clone())
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| CashuEngineError::generic(format!("Failed staging HTLC refund proofs: {e}")))?;
+        wallet
+            .localstore
+            .update_proofs(staged_infos, vec![])
+            .await
+            .map_err(|e| {
+                CashuEngineError::new(
+                    CashuErrorKind::Database,
+                    format!("Failed staging HTLC refund proofs in localstore: {e}"),
+                )
+            })?;
+
+        if let Err(err) = wallet
+            .swap(None, SplitTarget::None, proofs, None, false, false)
+            .await
+        {
+            if err.is_definitive_failure() {
+                let restored: Vec<ProofInfo> = existing_by_y.into_values().collect();
+                let _ = wallet
+                    .localstore
+                    .update_proofs(restored, newly_inserted_ys)
+                    .await;
+            }
+            return Err(cdk_err_to_engine("Failed to reclaim expired HTLC token", err));
+        }
+
+        let all_unspent = wallet
+            .get_unspent_proofs()
+            .await
+            .map_err(|e| cdk_err_to_engine("Failed reading reclaimed HTLC proofs", e))?;
+        let new_proofs: Vec<CashuProofDto> = all_unspent
+            .iter()
+            .filter(|p| {
+                let s = p.secret.to_string();
+                !pre_receive_secrets.contains(&s) && !input_secrets.contains(&s)
+            })
+            .map(cdk_proof_to_dto)
+            .collect();
+        let amount_received: u64 = new_proofs
+            .iter()
+            .map(|p| p.amount)
+            .fold(0u64, u64::saturating_add);
+        let _ = wallet
+            .localstore
+            .add_transaction(Transaction {
+                mint_url: wallet.mint_url.clone(),
+                direction: TransactionDirection::Incoming,
+                amount: Amount::from(amount_received),
+                fee: fee_total,
+                unit: wallet.unit.clone(),
+                ys: input_ys,
+                timestamp: crate::now_secs(),
+                memo,
+                metadata: HashMap::new(),
+                quote_id: None,
+                payment_request: None,
+                payment_proof: None,
+                payment_method: None,
+                saga_id: None,
+                status: TransactionStatus::Completed,
+            })
+            .await;
+
+        Ok(CashuWorkerResponse::ReceiveResult {
+            result: CashuReceiveResultDto {
+                amount: amount_received,
+                mint_url: norm_mint.to_string(),
+                unit: unit_str.to_string(),
+                new_proofs,
+            },
+        })
+    }
+
     async fn handle_check_mint_quote_status(
         &mut self,
         mint_url: &str,
@@ -1823,14 +2087,37 @@ impl CashuEngineHost {
                 quote: mint_quote_to_dto(&quote, mint_url),
             }),
             Err(cdk::Error::UnknownQuote) if key_search_method.is_some() => {
-                let method = match key_search_method {
-                    Some("onchain") => PaymentMethod::Known(KnownMethod::Onchain),
-                    _ => PaymentMethod::BOLT11,
-                };
-                let recovered = wallet
-                    .fetch_mint_quote_with_key_search(quote_id, Some(method), 20)
+                let method = parse_mint_quote_payment_method(key_search_method.unwrap_or("bolt11"));
+                let current_counter = wallet
+                    .localstore
+                    .increment_derivation_counter(NUT20_QUOTE_COUNTER_NAMESPACE, 0)
                     .await
-                    .map_err(|e| cdk_err_to_engine("Failed to check quote state", e))?;
+                    .unwrap_or(0);
+                let requires_signing_key = !method.is_bolt11()
+                    || wallet
+                        .load_mint_info()
+                        .await
+                        .map(|info| info.nuts.nut20.supported)
+                        .unwrap_or(true);
+                let search_limits = nut20_key_search_limits(current_counter);
+                let mut recovered = None;
+                for limit in search_limits {
+                    let quote = wallet
+                        .fetch_mint_quote_with_key_search(quote_id, Some(method.clone()), limit)
+                        .await
+                        .map_err(|e| cdk_err_to_engine("Failed to check quote state", e))?;
+                    let has_key = quote.secret_key.is_some();
+                    recovered = Some(quote);
+                    if has_key || !requires_signing_key {
+                        break;
+                    }
+                }
+                let recovered = recovered.ok_or_else(|| {
+                    CashuEngineError::new(
+                        CashuErrorKind::UnknownQuote,
+                        "Failed to recover mint quote",
+                    )
+                })?;
                 Ok(CashuWorkerResponse::MintQuote {
                     quote: mint_quote_to_dto(&recovered, mint_url),
                 })
@@ -1883,11 +2170,11 @@ impl CashuEngineHost {
             .get_keyset_fees_and_amounts()
             .await
             .map_err(|e| cdk_err_to_engine("Failed to load keyset fees", e))?;
-        let active_id = active_keyset_ids
-            .first()
-            .copied()
-            .or_else(|| keysets.first().map(|k| k.id))
-            .ok_or_else(|| CashuEngineError::generic("Mint has no active keysets"))?;
+        let active_id = wallet
+            .active_keyset()
+            .await
+            .map(|k| k.id)
+            .map_err(|e| cdk_err_to_engine("Mint has no active keysets", e))?;
         let active_fee_and_amounts = fees_and_amounts
             .get(&active_id)
             .ok_or_else(|| CashuEngineError::generic("Missing fee schedule for active keyset"))?;
@@ -1912,59 +2199,43 @@ impl CashuEngineHost {
             .map_err(|e| cdk_err_to_engine("Failed to calculate melt input fee", e))?
             .total;
 
-        let exact_without_change = exact_total.checked_sub(exact_input_fee) == Some(quote_amount);
-        let (swap_fee, input_fee) =
-            if exact_total == inputs_needed_amount || exact_without_change {
-                (0u64, u64::from(exact_input_fee))
-            } else {
-                let mut estimated_melt_fee = Amount::ZERO;
-                let mut converged = false;
-                for _ in 0..MELT_INPUT_FEE_FIXED_POINT_LIMIT {
-                    let target = inputs_needed_amount
-                        .checked_add(estimated_melt_fee)
-                        .ok_or_else(|| CashuEngineError::generic("Melt swap target overflow"))?;
-                    let count = target
-                        .split(active_fee_and_amounts)
-                        .map_err(|e| {
-                            CashuEngineError::generic(format!(
-                                "Failed to split melt swap target: {e}"
-                            ))
-                        })?
-                        .len() as u64;
-                    let fee = wallet
-                        .get_keyset_count_fee(&active_id, count)
-                        .await
-                        .map_err(|e| cdk_err_to_engine("Failed to estimate melt output fee", e))?;
-                    if fee <= estimated_melt_fee {
-                        converged = true;
-                        break;
-                    }
-                    estimated_melt_fee = fee;
-                }
-                if !converged {
-                    return Err(CashuEngineError::new(
-                        CashuErrorKind::InsufficientFunds,
-                        "Insufficient funds to cover mint input fees",
-                    ));
-                }
-                let selection_amount = inputs_needed_amount
-                    .checked_add(estimated_melt_fee)
-                    .ok_or_else(|| CashuEngineError::generic("Melt selection amount overflow"))?;
-                let swap_inputs = Wallet::select_proofs(
-                    selection_amount,
-                    all_proofs,
-                    &active_keyset_ids,
-                    &fees_and_amounts,
-                    true,
-                )
-                .map_err(|e| cdk_err_to_engine("Insufficient funds for melt swap", e))?;
-                let swap_fee_amt = wallet
-                    .get_proofs_fee(&swap_inputs)
-                    .await
-                    .map_err(|e| cdk_err_to_engine("Failed to calculate melt swap fee", e))?
-                    .total;
-                (u64::from(swap_fee_amt), u64::from(estimated_melt_fee))
-            };
+        // Matches pinned cdk-0.18.8 `MeltSaga::prepare` verbatim:
+        // - Direct melt without pre-swap ONLY when `proofs_total == inputs_needed_amount`
+        //   (exact match of quote amount + fee reserve).
+        // - Otherwise pre-swap using one-step split of `inputs_needed_amount` against
+        //   `active_keyset()` (lowest `input_fee_ppk`) to estimate `estimated_melt_fee`,
+        //   then select proofs for `inputs_needed_amount + estimated_melt_fee`.
+        let (swap_fee, input_fee) = if exact_total == inputs_needed_amount {
+            (0u64, u64::from(exact_input_fee))
+        } else {
+            let count = inputs_needed_amount
+                .split(active_fee_and_amounts)
+                .map_err(|e| {
+                    CashuEngineError::generic(format!("Failed to split melt swap target: {e}"))
+                })?
+                .len() as u64;
+            let estimated_melt_fee = wallet
+                .get_keyset_count_fee(&active_id, count)
+                .await
+                .map_err(|e| cdk_err_to_engine("Failed to estimate melt output fee", e))?;
+            let selection_amount = inputs_needed_amount
+                .checked_add(estimated_melt_fee)
+                .ok_or_else(|| CashuEngineError::generic("Melt selection amount overflow"))?;
+            let swap_inputs = Wallet::select_proofs(
+                selection_amount,
+                all_proofs,
+                &active_keyset_ids,
+                &fees_and_amounts,
+                true,
+            )
+            .map_err(|e| cdk_err_to_engine("Insufficient funds for melt swap", e))?;
+            let swap_fee_amt = wallet
+                .get_proofs_fee(&swap_inputs)
+                .await
+                .map_err(|e| cdk_err_to_engine("Failed to calculate melt swap fee", e))?
+                .total;
+            (u64::from(swap_fee_amt), u64::from(estimated_melt_fee))
+        };
 
         let total_fee = swap_fee.saturating_add(input_fee);
         let total_max_fee = fee_reserve_u64.saturating_add(total_fee);
@@ -2277,11 +2548,31 @@ impl CashuEngineHost {
                 continue;
             }
             out.wallets_checked += 1;
+            let pre_pending_sends: HashSet<uuid::Uuid> = wallet
+                .get_pending_sends()
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
             match wallet.recover_incomplete_sagas().await {
                 Ok(report) => {
-                    out.recovered += report.recovered;
+                    // CDK 0.18.8 `recover_or_complete_send` reports `RecoveryAction::Recovered`
+                    // even when a `TokenCreated` send is still unclaimed and left pending.
+                    // Reclassify still-pending unclaimed sends as `skipped` so callers never
+                    // misreport unclaimed bearer tokens as recovered back to spendable balance.
+                    let post_pending_sends: HashSet<uuid::Uuid> = wallet
+                        .get_pending_sends()
+                        .await
+                        .unwrap_or_default()
+                        .into_iter()
+                        .collect();
+                    let still_unclaimed = pre_pending_sends
+                        .intersection(&post_pending_sends)
+                        .count();
+                    let true_recovered = report.recovered.saturating_sub(still_unclaimed);
+                    out.recovered += true_recovered;
                     out.compensated += report.compensated;
-                    out.skipped += report.skipped;
+                    out.skipped += report.skipped + still_unclaimed;
                     out.failed += report.failed;
                 }
                 Err(e) => {
@@ -2360,16 +2651,29 @@ impl CashuEngineHost {
                     log::warn!("Mint pending quotes failed for {}: {e}", wallet.mint_url);
                 }
             }
-            // CDK 0.18.8 PR #2814 workaround for native `cdk-redb`:
-            // also check non-BOLT11 / partially-issued quotes where `amount_paid > amount_issued`.
+            // CDK 0.18.8 PR #2814 workaround strictly for native `cdk-redb`:
+            // Web's `IndexedDbDatabase::get_unissued_mint_quotes` already covers
+            // partially-issued and non-BOLT11 quotes, so running this on Web would
+            // double-poll every historical non-BOLT11 quote. On native `cdk-redb`,
+            // `get_unissued_mint_quotes` covers `amount_issued == 0 || BOLT12`, so
+            // only supplement quotes it skipped (`amount_issued > 0`, non-BOLT12,
+            // and either partially issued or unexpired reusable non-BOLT11).
+            #[cfg(feature = "native")]
             if let Ok(all_quotes) = db.get_mint_quotes().await {
+                let now = crate::now_secs();
                 for quote in all_quotes {
                     if quote.mint_url != wallet.mint_url || quote.unit != wallet.unit {
                         continue;
                     }
-                    let needs_supplement = !quote.payment_method.is_bolt11()
-                        || quote.amount_paid > quote.amount_issued;
-                    if !needs_supplement {
+                    let covered_by_redb = quote.amount_issued == Amount::ZERO
+                        || quote.payment_method == PaymentMethod::BOLT12;
+                    if covered_by_redb {
+                        continue;
+                    }
+                    let has_unminted_balance = quote.amount_paid > quote.amount_issued;
+                    let unexpired_reusable = !quote.payment_method.is_bolt11()
+                        && (quote.expiry == 0 || quote.expiry > now);
+                    if !has_unminted_balance && !unexpired_reusable {
                         continue;
                     }
                     if let Ok(status) = wallet.check_mint_quote_status(&quote.id).await
@@ -2382,9 +2686,22 @@ impl CashuEngineHost {
                             .map(|p| u64::from(p.amount))
                             .fold(0u64, u64::saturating_add);
                         wallet_minted_sats = wallet_minted_sats.saturating_add(sats);
-                        if status.state == MintQuoteState::Issued {
-                            out.completed_quote_ids.push(quote.id.clone());
-                        }
+                    }
+                }
+            }
+            // Populate `completed_quote_ids` from authoritative POST-mint quote
+            // state in localstore (not pre-mint status) so quotes minted via
+            // `wallet.mint_unissued_quotes()` or the native supplement are pruned.
+            if let Ok(post_quotes) = db.get_mint_quotes().await {
+                for q in post_quotes {
+                    if q.mint_url != wallet.mint_url || q.unit != wallet.unit {
+                        continue;
+                    }
+                    if q.state == MintQuoteState::Issued
+                        && q.amount_paid <= q.amount_issued
+                        && !out.completed_quote_ids.contains(&q.id)
+                    {
+                        out.completed_quote_ids.push(q.id);
                     }
                 }
             }
@@ -2608,11 +2925,109 @@ impl CashuEngineHost {
         Ok(CashuWorkerResponse::PendingNativeTxs { txs })
     }
 
+    async fn mark_proofs_spent_in_db(
+        &self,
+        y_hexes: &[String],
+    ) -> Result<CashuWorkerResponse, CashuEngineError> {
+        if y_hexes.is_empty() {
+            return Ok(CashuWorkerResponse::Unit);
+        }
+        let ys: Vec<CdkPublicKey> = y_hexes
+            .iter()
+            .filter_map(|y| CdkPublicKey::from_hex(y).ok())
+            .collect();
+        if ys.is_empty() {
+            return Ok(CashuWorkerResponse::Unit);
+        }
+        let db = self.require_localstore()?.erased();
+        let existing = db.get_proofs_by_ys(ys).await.map_err(|e| {
+            CashuEngineError::new(
+                CashuErrorKind::Database,
+                format!("Failed reading proofs to mark spent: {e}"),
+            )
+        })?;
+        let updates: Vec<ProofInfo> = existing
+            .into_iter()
+            .map(|mut info| {
+                info.state = State::Spent;
+                info.used_by_operation = None;
+                info
+            })
+            .collect();
+        if !updates.is_empty() {
+            db.update_proofs(updates, vec![]).await.map_err(|e| {
+                CashuEngineError::new(
+                    CashuErrorKind::Database,
+                    format!("Failed marking proofs spent: {e}"),
+                )
+            })?;
+        }
+        Ok(CashuWorkerResponse::Unit)
+    }
+
+    async fn revert_proofs_unspent_in_db(
+        &self,
+        y_hexes: &[String],
+    ) -> Result<CashuWorkerResponse, CashuEngineError> {
+        if y_hexes.is_empty() {
+            return Ok(CashuWorkerResponse::Unit);
+        }
+        let ys: Vec<CdkPublicKey> = y_hexes
+            .iter()
+            .filter_map(|y| CdkPublicKey::from_hex(y).ok())
+            .collect();
+        if ys.is_empty() {
+            return Ok(CashuWorkerResponse::Unit);
+        }
+        let db = self.require_localstore()?.erased();
+        let existing = db.get_proofs_by_ys(ys).await.map_err(|e| {
+            CashuEngineError::new(
+                CashuErrorKind::Database,
+                format!("Failed reading proofs to revert unspent: {e}"),
+            )
+        })?;
+        let mut updates = Vec::new();
+        let mut refused_count = 0usize;
+        for mut info in existing {
+            // Never unsafely flip PendingSpent or Spent proofs back to Unspent locally:
+            // PendingSpent proofs may belong to a bearer token still held by a recipient
+            // and MUST be reclaimed via a mint swap (`wallet.revoke_send`) instead.
+            if matches!(info.state, State::Reserved | State::Pending) {
+                info.state = State::Unspent;
+                info.used_by_operation = None;
+                updates.push(info);
+            } else if matches!(info.state, State::PendingSpent | State::Spent) {
+                refused_count += 1;
+            }
+        }
+        if refused_count > 0 {
+            log::warn!(
+                "Refused unsafe local Unspent revert on {} PendingSpent/Spent proof(s)",
+                refused_count
+            );
+        }
+        if !updates.is_empty() {
+            db.update_proofs(updates, vec![]).await.map_err(|e| {
+                CashuEngineError::new(
+                    CashuErrorKind::Database,
+                    format!("Failed reverting proofs to unspent: {e}"),
+                )
+            })?;
+        }
+        Ok(CashuWorkerResponse::Unit)
+    }
+
     async fn update_proof_states_in_db(
         &self,
         y_hexes: &[String],
         state: State,
     ) -> Result<CashuWorkerResponse, CashuEngineError> {
+        if state == State::Spent {
+            return self.mark_proofs_spent_in_db(y_hexes).await;
+        }
+        if state == State::Unspent {
+            return self.revert_proofs_unspent_in_db(y_hexes).await;
+        }
         if y_hexes.is_empty() {
             return Ok(CashuWorkerResponse::Unit);
         }
@@ -3400,17 +3815,225 @@ fn extract_p2pk_lock_preview(
 }
 
 fn auto_pad_token_base64(token_string: &str) -> String {
-    let base64_part = if token_string.starts_with("cashuA") || token_string.starts_with("cashuB") {
-        &token_string[6..]
+    let cleaned: String = token_string.chars().filter(|c| !c.is_whitespace()).collect();
+    let stripped = strip_cashu_uri_prefix(&cleaned);
+    let base64_part = if stripped.starts_with("cashuA") || stripped.starts_with("cashuB") {
+        &stripped[6..]
     } else {
-        return token_string.to_string();
+        return stripped.to_string();
     };
     let remainder = base64_part.len() % 4;
     if remainder == 2 || remainder == 3 {
-        format!("{token_string}{}", "=".repeat(4 - remainder))
+        format!("{stripped}{}", "=".repeat(4 - remainder))
     } else {
-        token_string.to_string()
+        stripped.to_string()
     }
+}
+
+fn parse_mint_quote_payment_method(method: &str) -> PaymentMethod {
+    match method.trim().to_ascii_lowercase().as_str() {
+        "onchain" => PaymentMethod::Known(KnownMethod::Onchain),
+        "bolt12" => PaymentMethod::BOLT12,
+        _ => PaymentMethod::BOLT11,
+    }
+}
+
+/// Build an adaptive sequence of NUT-20 derivation search limits that starts
+/// past `current_counter` with a generous gap and scales up to
+/// [`NUT20_KEY_SEARCH_MAX_LIMIT`] so cross-device recovery works beyond 20
+/// lifetime mint quotes.
+fn nut20_key_search_limits(current_counter: u32) -> Vec<u32> {
+    let first = current_counter
+        .saturating_add(NUT20_KEY_SEARCH_INITIAL_GAP)
+        .clamp(NUT20_KEY_SEARCH_INITIAL_GAP, NUT20_KEY_SEARCH_MAX_LIMIT);
+    let mut limits = vec![first];
+    let mut limit = first;
+    while limit < NUT20_KEY_SEARCH_MAX_LIMIT {
+        limit = limit.saturating_mul(4).min(NUT20_KEY_SEARCH_MAX_LIMIT);
+        limits.push(limit);
+    }
+    limits
+}
+
+fn build_hashed_preimage_map(preimages: &[String]) -> HashMap<String, String> {
+    use bitcoin::hashes::{sha256, Hash};
+    let mut map = HashMap::new();
+    for p in preimages {
+        let trimmed = p.trim();
+        if let Ok(bytes) = hex::decode(trimmed) {
+            let hash_hex = sha256::Hash::hash(&bytes).to_string();
+            map.insert(hash_hex, trimmed.to_string());
+        }
+    }
+    map
+}
+
+fn has_expired_htlc_without_preimage(proofs: &[Proof], preimages: &[String], now_secs: u64) -> bool {
+    let provided = build_hashed_preimage_map(preimages);
+    proofs.iter().any(|proof| {
+        let Ok(nut10) = cdk::nuts::nut10::Secret::try_from(proof.secret.clone()) else {
+            return false;
+        };
+        if nut10.kind() != cdk::nuts::nut10::Kind::HTLC {
+            return false;
+        }
+        if provided.contains_key(nut10.secret_data().data()) {
+            return false;
+        }
+        let Ok(conditions) =
+            Conditions::try_from(nut10.secret_data().tags().cloned().unwrap_or_default())
+        else {
+            return false;
+        };
+        conditions.locktime.is_some_and(|lt| lt < now_secs)
+    })
+}
+
+fn collect_nut10_all_pubkeys(proof: &Proof) -> Vec<CdkPublicKey> {
+    let Ok(nut10) = cdk::nuts::nut10::Secret::try_from(proof.secret.clone()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if nut10.kind() == cdk::nuts::nut10::Kind::P2PK
+        && let Ok(pk) = CdkPublicKey::from_str(nut10.secret_data().data())
+    {
+        out.push(pk);
+    }
+    if let Ok(cond) =
+        Conditions::try_from(nut10.secret_data().tags().cloned().unwrap_or_default())
+    {
+        if let Some(mut pks) = cond.pubkeys {
+            out.append(&mut pks);
+        }
+        if let Some(mut refunds) = cond.refund_keys {
+            out.append(&mut refunds);
+        }
+    }
+    out
+}
+
+/// Prepare and locally verify a batch of proofs containing at least one expired
+/// NUT-14 HTLC refund proof (without a preimage). Mirrors upstream CDK's
+/// `ReceiveSaga::prepare` fix (`e5cabc022`) while deduplicating signatures per
+/// x-only pubkey.
+fn presign_and_verify_expired_htlc_proofs(
+    proofs: &mut [Proof],
+    signing_keys: &[CdkSecretKey],
+    preimages: &[String],
+    now_secs: u64,
+) -> Result<(), CashuEngineError> {
+    let hashed_to_preimage = build_hashed_preimage_map(preimages);
+
+    let mut unique_keys: Vec<(cdk::secp256k1::XOnlyPublicKey, CdkSecretKey)> = Vec::new();
+    let mut seen_xonly = HashSet::new();
+    for sk in signing_keys {
+        let xonly = sk.public_key().x_only_public_key();
+        if seen_xonly.insert(xonly) {
+            unique_keys.push((xonly, sk.clone()));
+        }
+    }
+    let key_by_xonly: HashMap<_, _> = unique_keys.iter().cloned().collect();
+
+    for proof in proofs.iter_mut() {
+        let Ok(nut10) = cdk::nuts::nut10::Secret::try_from(proof.secret.clone()) else {
+            continue;
+        };
+        let Ok(conditions) =
+            Conditions::try_from(nut10.secret_data().tags().cloned().unwrap_or_default())
+        else {
+            continue;
+        };
+        if conditions.sig_flag == SigFlag::SigAll {
+            return Err(CashuEngineError::generic(
+                "Expired HTLC refunds with SIG_ALL are not yet supported without the preimage",
+            ));
+        }
+
+        let mut pubkeys = Vec::new();
+        match nut10.kind() {
+            cdk::nuts::nut10::Kind::P2PK => {
+                let data_key = CdkPublicKey::from_str(nut10.secret_data().data()).map_err(|e| {
+                    CashuEngineError::generic(format!("Invalid P2PK pubkey in secret: {e}"))
+                })?;
+                pubkeys.push(data_key);
+            }
+            cdk::nuts::nut10::Kind::HTLC => {
+                let hash = nut10.secret_data().data();
+                match hashed_to_preimage.get(hash) {
+                    Some(preimage) => proof.add_preimage(preimage.clone()),
+                    None if conditions.locktime.is_some_and(|lt| lt < now_secs) => {}
+                    None => {
+                        return Err(cdk_err_to_engine(
+                            "HTLC preimage required before locktime expires",
+                            cdk::Error::PreimageNotProvided,
+                        ));
+                    }
+                }
+            }
+        }
+        if let Some(mut cond_pks) = conditions.pubkeys {
+            pubkeys.append(&mut cond_pks);
+        }
+        if let Some(mut refund_pks) = conditions.refund_keys {
+            pubkeys.append(&mut refund_pks);
+        }
+
+        // Track x-only pubkeys already validly signed to avoid DuplicateSignature.
+        let msg = proof.secret.as_bytes().to_vec();
+        let mut already_signed = HashSet::new();
+        if let Some(sigs) = proof.witness.as_ref().and_then(|w| w.signatures()) {
+            for sig_str in sigs {
+                if let Ok(sig) = cdk::secp256k1::schnorr::Signature::from_str(&sig_str) {
+                    for pk in &pubkeys {
+                        if pk.verify(&msg, &sig).is_ok() {
+                            already_signed.insert(pk.x_only_public_key());
+                        }
+                    }
+                }
+            }
+        }
+
+        for (i, pubkey) in pubkeys.iter().enumerate() {
+            let xonly = pubkey.x_only_public_key();
+            if already_signed.contains(&xonly) {
+                continue;
+            }
+            if let Some(ephemeral_key) = proof.p2pk_e {
+                let slot = match nut10.kind() {
+                    cdk::nuts::nut10::Kind::P2PK => i as u8,
+                    cdk::nuts::nut10::Kind::HTLC => (i + 1) as u8,
+                };
+                for (_, sk) in &unique_keys {
+                    if let Ok(r) = cdk::nuts::nut28::ecdh_kdf(sk, &ephemeral_key, slot)
+                        && let Ok(derived) =
+                            cdk::nuts::nut28::derive_signing_key_bip340(sk, &r, pubkey)
+                    {
+                        proof.sign_p2pk(derived).map_err(|e| {
+                            CashuEngineError::generic(format!("Failed signing P2BK proof: {e}"))
+                        })?;
+                        already_signed.insert(xonly);
+                        break;
+                    }
+                }
+            } else if let Some(sk) = key_by_xonly.get(&xonly) {
+                proof.sign_p2pk(sk.clone()).map_err(|e| {
+                    CashuEngineError::generic(format!("Failed signing NUT-10 proof: {e}"))
+                })?;
+                already_signed.insert(xonly);
+            }
+        }
+
+        match nut10.kind() {
+            cdk::nuts::nut10::Kind::P2PK => proof.verify_p2pk().map_err(|e| {
+                cdk_err_to_engine("P2PK spending condition verification failed", e.into())
+            })?,
+            cdk::nuts::nut10::Kind::HTLC => proof.verify_htlc().map_err(|e| {
+                cdk_err_to_engine("HTLC refund verification failed", e.into())
+            })?,
+        }
+    }
+
+    Ok(())
 }
 
 /// CDK 0.18.8 PR #2830 safeguard: re-bind `used_by_operation` on send sagas so
@@ -3909,6 +4532,95 @@ mod tests {
             .expect("must detect P2BK lock offline");
         assert!(lock.is_p2bk);
         assert!(lock.is_ours);
+    }
+
+    #[test]
+    fn nut20_key_search_scales_past_twenty_and_maps_bolt12() {
+        assert_eq!(parse_mint_quote_payment_method("bolt12"), PaymentMethod::BOLT12);
+        assert_eq!(
+            parse_mint_quote_payment_method("BOLT12"),
+            PaymentMethod::BOLT12
+        );
+        assert_eq!(
+            parse_mint_quote_payment_method("onchain"),
+            PaymentMethod::Known(KnownMethod::Onchain)
+        );
+        assert_eq!(parse_mint_quote_payment_method("bolt11"), PaymentMethod::BOLT11);
+
+        let limits = nut20_key_search_limits(0);
+        assert!(limits.first().copied().unwrap() >= 64);
+        assert_eq!(*limits.last().unwrap(), NUT20_KEY_SEARCH_MAX_LIMIT);
+
+        let high_limits = nut20_key_search_limits(150);
+        assert!(high_limits[0] >= 214);
+        assert_eq!(*high_limits.last().unwrap(), NUT20_KEY_SEARCH_MAX_LIMIT);
+    }
+
+    #[test]
+    fn expired_htlc_refund_signs_and_verifies_without_preimage() {
+        let receiver_sk = CdkSecretKey::generate();
+        let refund_sk = CdkSecretKey::generate();
+        let wrong_sk = CdkSecretKey::generate();
+        let ks = Id::from_str("009a1f293253e41e").unwrap();
+        let secret_preimage = "42".repeat(32);
+
+        let make_htlc = |locktime: u64, refund_keys: Option<Vec<CdkPublicKey>>| -> Proof {
+            let num_sigs_refund = refund_keys.as_ref().map(|_| 1);
+            let cond = SpendingConditions::new_htlc(
+                secret_preimage.clone(),
+                Some(Conditions {
+                    locktime: Some(locktime),
+                    pubkeys: Some(vec![receiver_sk.public_key()]),
+                    refund_keys,
+                    num_sigs: None,
+                    sig_flag: SigFlag::SigInputs,
+                    num_sigs_refund,
+                }),
+            )
+            .expect("valid htlc");
+            Proof::new(
+                Amount::from(500),
+                ks,
+                Secret::try_from(cond).expect("nut10 htlc secret"),
+                CdkSecretKey::generate().public_key(),
+            )
+        };
+
+        let now = crate::now_secs();
+        let past = now.saturating_sub(3600);
+        let future = now.saturating_add(3600);
+
+        // 1. Expired HTLC with refund key & NO preimage succeeds and verifies locally.
+        let mut expired = vec![make_htlc(past, Some(vec![refund_sk.public_key()]))];
+        assert!(has_expired_htlc_without_preimage(&expired, &[], now));
+        presign_and_verify_expired_htlc_proofs(&mut expired, &[refund_sk.clone()], &[], now)
+            .expect("expired HTLC refund without preimage must verify");
+        expired[0].verify_htlc().expect("verify_htlc passes");
+
+        // 2. Expired HTLC with NO refund keys (anyone can spend) & NO preimage succeeds.
+        let mut anyone = vec![make_htlc(past, None)];
+        assert!(has_expired_htlc_without_preimage(&anyone, &[], now));
+        presign_and_verify_expired_htlc_proofs(&mut anyone, &[], &[], now)
+            .expect("anyone-can-spend expired HTLC must verify");
+
+        // 3. Expired HTLC with WRONG refund key is rejected cleanly.
+        let mut wrong = vec![make_htlc(past, Some(vec![refund_sk.public_key()]))];
+        assert!(presign_and_verify_expired_htlc_proofs(&mut wrong, &[wrong_sk], &[], now).is_err());
+
+        // 4. Unexpired HTLC without preimage is NOT treated as expired refund and fails.
+        let mut unexpired = vec![make_htlc(future, Some(vec![refund_sk.public_key()]))];
+        assert!(!has_expired_htlc_without_preimage(&unexpired, &[], now));
+        assert!(
+            presign_and_verify_expired_htlc_proofs(&mut unexpired, &[refund_sk], &[], now).is_err()
+        );
+
+        // 5. Expired HTLC where preimage IS supplied does not trigger refund fallback.
+        let with_preimage = vec![make_htlc(past, Some(vec![receiver_sk.public_key()]))];
+        assert!(!has_expired_htlc_without_preimage(
+            &with_preimage,
+            &[secret_preimage],
+            now
+        ));
     }
 
     #[cfg(feature = "native")]

@@ -18,10 +18,24 @@ function openSparkDb() {
           db.createObjectStore(STORE_NAME);
         }
       };
-      req.onsuccess = () => resolve(req.result);
+      req.onsuccess = () => {
+        const db = req.result;
+        db.onversionchange = () => {
+          try { db.close(); } catch {}
+          dbPromise = null;
+        };
+        db.onclose = () => {
+          dbPromise = null;
+        };
+        resolve(db);
+      };
       req.onerror = () => {
         dbPromise = null;
         reject(req.error || new Error('Failed to open Spark IndexedDB'));
+      };
+      req.onblocked = () => {
+        dbPromise = null;
+        reject(new Error('Spark IndexedDB open blocked by another connection'));
       };
     });
   }
@@ -31,30 +45,59 @@ function openSparkDb() {
 async function idbLoad(key) {
   const db = await openSparkDb();
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_NAME, 'readonly');
+    let tx;
+    try {
+      tx = db.transaction(STORE_NAME, 'readonly');
+    } catch (err) {
+      dbPromise = null;
+      reject(err);
+      return;
+    }
     const req = tx.objectStore(STORE_NAME).get(key);
-    req.onsuccess = () => resolve(typeof req.result === 'string' ? req.result : null);
+    let result = null;
+    req.onsuccess = () => {
+      result = typeof req.result === 'string' ? req.result : null;
+    };
     req.onerror = () => reject(req.error || new Error('Spark IDB read failed'));
+    tx.oncomplete = () => resolve(result);
+    tx.onerror = () => reject(tx.error || new Error('Spark IDB read failed'));
+    tx.onabort = () => reject(tx.error || new Error('Spark IDB read aborted'));
   });
 }
 
 async function idbSave(key, b64) {
   const db = await openSparkDb();
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_NAME, 'readwrite');
+    let tx;
+    try {
+      tx = db.transaction(STORE_NAME, 'readwrite');
+    } catch (err) {
+      dbPromise = null;
+      reject(err);
+      return;
+    }
     tx.objectStore(STORE_NAME).put(b64, key);
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error || new Error('Spark IDB write failed'));
+    tx.onabort = () => reject(tx.error || new Error('Spark IDB write aborted'));
   });
 }
 
 async function idbDelete(key) {
   const db = await openSparkDb();
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_NAME, 'readwrite');
+    let tx;
+    try {
+      tx = db.transaction(STORE_NAME, 'readwrite');
+    } catch (err) {
+      dbPromise = null;
+      reject(err);
+      return;
+    }
     tx.objectStore(STORE_NAME).delete(key);
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error || new Error('Spark IDB delete failed'));
+    tx.onabort = () => reject(tx.error || new Error('Spark IDB delete aborted'));
   });
 }
 

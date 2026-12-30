@@ -46,6 +46,9 @@ pub struct Profile {
     pub bch_address: Option<String>,
     /// Optional CLINK payment offer (`noffer1…`) from `kind:0` JSON `clink_offer` or `["clink_offer", ...]` tag.
     pub clink_offer: Option<String>,
+    /// Optional market-spec `payment_preference` (`manual` | `ecash` | `lud16`) from
+    /// kind-0 `["payment_preference", ...]` tag or JSON content.
+    pub payment_preference: Option<String>,
     pub website: Option<String>,
     /// Whether this account is a bot (NIP-24)
     pub bot: Option<bool>,
@@ -81,6 +84,7 @@ impl PartialEq for Profile {
             && self.lud06 == other.lud06
             && self.bch_address == other.bch_address
             && self.clink_offer == other.clink_offer
+            && self.payment_preference == other.payment_preference
             && self.website == other.website
             && self.bot == other.bot
             && self.birthday == other.birthday
@@ -152,16 +156,25 @@ impl Profile {
             .filter(|s| !s.is_empty())
             .or_else(|| self.lud06.as_deref().map(str::trim).filter(|s| !s.is_empty()))
     }
-    /// Read the market-spec `payment_preference` from the kind-0 metadata content
+    /// Read the market-spec `payment_preference` from kind-0 tags or metadata content
     /// (`manual` | `ecash` | `lud16`). Returns None when unset (defaults to `manual`).
-    #[allow(dead_code)]
     pub fn payment_preference(&self) -> Option<String> {
+        if let Some(pref) = self
+            .payment_preference
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(pref.to_ascii_lowercase());
+        }
         let json = self.raw_metadata_json.as_ref()?;
         let parsed: serde_json::Value = serde_json::from_str(json).ok()?;
         parsed
             .get("payment_preference")
             .and_then(|v| v.as_str())
-            .map(|s| s.to_lowercase())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase())
     }
     /// Get the avatar URL, with Dicebear fallback
     pub fn get_avatar_url(&self) -> String {
@@ -574,6 +587,14 @@ pub fn profile_to_metadata(profile: &Profile) -> nostr::nips::nip01::Metadata {
             serde_json::Value::String(offer.trim().to_string()),
         );
     }
+    if let Some(pref) = &profile.payment_preference
+        && !pref.trim().is_empty()
+    {
+        metadata.custom.insert(
+            "payment_preference".to_string(),
+            serde_json::Value::String(pref.trim().to_ascii_lowercase()),
+        );
+    }
     metadata
 }
 
@@ -828,6 +849,7 @@ fn empty_profile(pubkey: &str) -> Profile {
         lud06: None,
         bch_address: None,
         clink_offer: None,
+        payment_preference: None,
         website: None,
         bot: None,
         birthday: None,
@@ -865,6 +887,30 @@ pub(crate) fn newest_metadata_by_author(events: Vec<Event>) -> Vec<Event> {
         }
     }
     newest.into_values().collect()
+}
+
+/// Extract `payment_preference` from Kind-0 `["payment_preference", value]` tags
+/// first, falling back to the JSON metadata content field.
+fn parse_kind0_payment_preference(
+    metadata: &serde_json::Value,
+    tags: &[nostr::event::Tag],
+) -> Option<String> {
+    tags.iter()
+        .find_map(|tag| {
+            let slice = tag.as_slice();
+            (slice.first().map(String::as_str) == Some("payment_preference"))
+                .then(|| slice.get(1).map(|s| s.trim()).filter(|s| !s.is_empty()))
+                .flatten()
+                .map(|s| s.to_ascii_lowercase())
+        })
+        .or_else(|| {
+            metadata
+                .get("payment_preference")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_ascii_lowercase())
+        })
 }
 
 /// Parse a Kind 0 event into a Profile struct
@@ -962,6 +1008,7 @@ pub fn parse_profile_event(event: &Event) -> Result<Profile, String> {
             content,
             event.tags.as_slice(),
         ),
+        payment_preference: parse_kind0_payment_preference(&metadata, event.tags.as_slice()),
         website: metadata
             .get("website")
             .and_then(|v| v.as_str())
@@ -1365,6 +1412,13 @@ pub fn metadata_to_profile(pubkey: String, metadata: &Metadata) -> Profile {
                 nostrblue_protocol::clink::ClinkPointerParser::parse_offer(raw)
                     .map(|_| raw.trim().to_string())
             }),
+        payment_preference: metadata
+            .custom
+            .get("payment_preference")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase()),
         website: metadata
             .website
             .as_ref()
@@ -2367,5 +2421,51 @@ mod tests {
         assert!(p.lightning_destination().is_some_and(|s| s.starts_with("lnurl1")));
         p.lud16 = Some("  merchant@example.com  ".to_string());
         assert_eq!(p.lightning_destination(), Some("merchant@example.com"));
+    }
+
+    #[test]
+    fn parse_profile_event_reads_payment_preference_from_tag_and_json_fallback() {
+        use nostr::event::{EventBuilder, FinalizeEvent, Tag};
+        use nostr::key::Keys;
+
+        let keys = Keys::generate();
+
+        // Tag-only Kind-0 payment_preference (no JSON field).
+        let tag_only = EventBuilder::new(Kind::Metadata, r#"{"name":"merchant"}"#)
+            .tags([Tag::custom("payment_preference", ["ECASH"])])
+            .finalize(&keys)
+            .unwrap();
+        let p_tag = parse_profile_event(&tag_only).unwrap();
+        assert_eq!(p_tag.payment_preference.as_deref(), Some("ecash"));
+        assert_eq!(p_tag.payment_preference().as_deref(), Some("ecash"));
+
+        // Tag overrides JSON content when both are present.
+        let both = EventBuilder::new(
+            Kind::Metadata,
+            r#"{"name":"merchant","payment_preference":"manual"}"#,
+        )
+        .tags([Tag::custom("payment_preference", ["  LUD16  "])])
+        .finalize(&keys)
+        .unwrap();
+        let p_both = parse_profile_event(&both).unwrap();
+        assert_eq!(p_both.payment_preference().as_deref(), Some("lud16"));
+
+        // Blank tag falls back to JSON content.
+        let json_fallback = EventBuilder::new(
+            Kind::Metadata,
+            r#"{"name":"merchant","payment_preference":"Manual"}"#,
+        )
+        .tags([Tag::custom("payment_preference", ["   "])])
+        .finalize(&keys)
+        .unwrap();
+        let p_json = parse_profile_event(&json_fallback).unwrap();
+        assert_eq!(p_json.payment_preference().as_deref(), Some("manual"));
+
+        // Unset when neither tag nor JSON specifies it.
+        let unset = EventBuilder::new(Kind::Metadata, r#"{"name":"merchant","lud16":"m@ex.com"}"#)
+            .finalize(&keys)
+            .unwrap();
+        let p_unset = parse_profile_event(&unset).unwrap();
+        assert_eq!(p_unset.payment_preference(), None);
     }
 }

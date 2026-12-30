@@ -58,10 +58,21 @@ pub struct PayToMethodDef {
 
 impl PayToMethodDef {
     /// Preferred clickable URI for an address of this type, if any.
+    ///
+    /// Strictly validates `address` before interpolating into any payment URI so
+    /// untrusted Kind 10133 events cannot smuggle query parameters (`?`/`#`/`&`),
+    /// path traversals, control characters, or invalid addresses into external
+    /// wallet handlers.
     pub fn uri(&self, address: &str) -> Option<String> {
         let addr = address.trim();
+        if addr.is_empty() || addr.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return None;
+        }
+        if !self.validate(addr) {
+            return None;
+        }
         match self.type_key {
-            "bitcoin" | "bip353" => Some(format!("bitcoin:{addr}")),
+            "bitcoin" => Some(format!("bitcoin:{addr}")),
             "lightning" => Some(format!("lightning:{addr}")),
             "monero" => Some(format!("monero:{addr}")),
             "ethereum" => Some(format!("ethereum:{addr}")),
@@ -69,16 +80,8 @@ impl PayToMethodDef {
             "zcash" => Some(format!("zcash:{addr}")),
             "nano" => Some(format!("nano:{addr}")),
             "solana" => Some(format!("solana:{addr}")),
-            "scruple" => Some(format!("scruple:{addr}")),
-            "bitcoincash" => {
-                if let Ok(norm) = nostrblue_protocol::bch_tips::normalize_cashaddr(addr) {
-                    Some(norm)
-                } else if addr.to_ascii_lowercase().starts_with("bitcoincash:") {
-                    Some(addr.to_string())
-                } else {
-                    Some(format!("bitcoincash:{addr}"))
-                }
-            }
+            "scruple" => Some(format!("scruple:{}", addr.to_ascii_lowercase())),
+            "bitcoincash" => nostrblue_protocol::bch_tips::normalize_cashaddr(addr).ok(),
             "cashme" => {
                 let handle = strip_handle(addr);
                 Some(format!("https://cash.app/${handle}"))
@@ -95,9 +98,10 @@ impl PayToMethodDef {
                 let handle = strip_handle(addr);
                 Some(format!("https://revolut.me/{handle}"))
             }
-            // Silent-payment codes (BIP-352) have no registered URI scheme;
-            // they are consumed by copying or scanning the raw code.
-            "bip352" => None,
+            // Silent-payment codes (BIP-352) and DNS human-readable names (BIP-353)
+            // have no registered single-address URI scheme (`bitcoin:<user@domain>`
+            // is invalid BIP-21); they are consumed by copying/scanning or DNS lookup.
+            "bip352" | "bip353" => None,
             _ => None,
         }
     }
@@ -245,11 +249,14 @@ fn fallback_payto_uri(payto_type: &str, address: &str) -> Option<String> {
     let charset_ok = payto_type
         .chars()
         .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
-    if !first_alnum || !charset_ok {
+    if !first_alnum || !charset_ok || payto_type.ends_with('-') {
         return None;
     }
     let addr = address.trim();
-    if addr.is_empty() || addr.len() > MAX_ADDRESS_BYTES {
+    if addr.is_empty()
+        || addr.len() > MAX_ADDRESS_BYTES
+        || addr.chars().any(|c| c.is_control())
+    {
         return None;
     }
     Some(format!(
@@ -514,19 +521,20 @@ fn is_bitcoin_address(address: &str) -> bool {
 
 fn is_silent_payment_code(address: &str) -> bool {
     let value = address.trim();
-    if !value.starts_with("sp1") && !value.starts_with("tsp1") {
+    if value.len() > 200 || !value.to_ascii_lowercase().starts_with("sp1") {
         return false;
     }
+    // Mainnet BIP-352 only (`sp1...`); strictly reject testnet (`tsp1...`).
     matches!(
-        bech32::decode(value).map(|(hrp, _)| hrp.as_str().to_string()),
-        Ok(hrp) if hrp == "sp" || hrp == "tsp"
+        bech32::decode(value).map(|(hrp, _)| hrp.as_str().to_ascii_lowercase()),
+        Ok(hrp) if hrp == "sp"
     )
 }
 
 fn is_lightning_authority(address: &str) -> bool {
     let value = address.trim();
     let lowered = value.to_ascii_lowercase();
-    if lowered.starts_with("lnurl1") && value.len() > 10 {
+    if lowered.starts_with("lnurl1") && (11..=1024).contains(&value.len()) {
         // Charset check on the data part (the `1` is the bech32 separator).
         return bech32_charset(&lowered["lnurl1".len()..]);
     }
@@ -534,14 +542,44 @@ fn is_lightning_authority(address: &str) -> bool {
 }
 
 fn is_handle_domain(value: &str) -> bool {
+    if value.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
     let Some((local, domain)) = value.split_once('@') else {
         return false;
     };
-    !local.is_empty()
-        && !domain.is_empty()
-        && domain.contains('.')
-        && !domain.contains('@')
-        && !value.contains(char::is_whitespace)
+    if local.is_empty()
+        || local.len() > 64
+        || local.starts_with('.')
+        || local.ends_with('.')
+        || local.contains("..")
+        || !local
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+'))
+    {
+        return false;
+    }
+    let Ok(canonical_domain) = nostrblue_protocol::validation::validate_public_domain(domain)
+    else {
+        return false;
+    };
+    let labels: Vec<&str> = canonical_domain.split('.').collect();
+    if labels.len() < 2 {
+        return false;
+    }
+    if labels.iter().any(|label| {
+        label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    }) {
+        return false;
+    }
+    let tld = labels[labels.len() - 1];
+    tld.len() >= 2 && (tld.bytes().all(|b| b.is_ascii_lowercase()) || tld.starts_with("xn--"))
 }
 
 fn is_monero_address(address: &str) -> bool {
@@ -570,11 +608,28 @@ fn is_litecoin_address(address: &str) -> bool {
 
 fn is_zcash_address(address: &str) -> bool {
     let value = address.trim();
-    (35..=100).contains(&value.len())
-        && (value.starts_with("t1")
-            || value.starts_with("t3")
-            || value.starts_with("zs1")
-            || value.starts_with("u1"))
+    if value.starts_with("t1") || value.starts_with("t3") {
+        return (35..=36).contains(&value.len())
+            && value
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() && !matches!(c, '0' | 'O' | 'I' | 'l'));
+    }
+    // Reject mixed-case Bech32/Bech32m strings.
+    let has_lower = value.bytes().any(|b| b.is_ascii_lowercase());
+    let has_upper = value.bytes().any(|b| b.is_ascii_uppercase());
+    if has_lower && has_upper {
+        return false;
+    }
+    let lowered = value.to_ascii_lowercase();
+    if let Some(rest) = lowered.strip_prefix("zs1") {
+        return (70..=90).contains(&lowered.len()) && !rest.is_empty() && bech32_charset(rest);
+    }
+    // ZIP-316 Unified Addresses (`u1...`) can carry multiple receivers (Orchard + Sapling +
+    // transparent) and routinely exceed 140 characters (up to ~512 chars).
+    if let Some(rest) = lowered.strip_prefix("u1") {
+        return (70..=512).contains(&lowered.len()) && !rest.is_empty() && bech32_charset(rest);
+    }
+    false
 }
 
 fn is_nano_address(address: &str) -> bool {
@@ -602,6 +657,9 @@ fn is_solana_address(address: &str) -> bool {
 fn is_payment_handle(address: &str) -> bool {
     let handle = strip_handle(address);
     (1..=64).contains(&handle.len())
+        && handle != "."
+        && handle != ".."
+        && !handle.contains("..")
         && handle
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
@@ -882,14 +940,109 @@ mod tests {
         let def = method_for("xsl").expect("scruple method exists");
         assert_eq!(def.type_key, "scruple");
         assert_eq!(def.ticker, "XSL");
-        let valid_addr = "xsl1pqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq9p4g93";
-        // Confirm URI formation & validator delegation (non-empty Bech32m invalid checksum fails)
+        let valid_addr = "xsl1pqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq5u53sq";
+        assert!(def.validate(valid_addr));
         assert!(!def.validate("not-a-scruple-address"));
+        // Reject already-prefixed `scruple:` and testnet/devnet HRPs.
+        assert!(!def.validate(&format!("scruple:{valid_addr}")));
+        let testnet_addr = bech32::segwit::encode(
+            bech32::Hrp::parse("txsl").unwrap(),
+            bech32::Fe32::P,
+            &[0u8; 32],
+        )
+        .unwrap();
+        let devnet_addr = bech32::segwit::encode(
+            bech32::Hrp::parse("dxsl").unwrap(),
+            bech32::Fe32::P,
+            &[0u8; 32],
+        )
+        .unwrap();
+        assert!(!def.validate(&testnet_addr));
+        assert!(!def.validate(&devnet_addr));
         let t = PayToTarget {
             payto_type: "scruple".into(),
             address: valid_addr.into(),
         };
-        assert_eq!(uri_for(&t).as_deref(), Some("scruple:xsl1pqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq9p4g93"));
+        assert_eq!(
+            uri_for(&t).as_deref(),
+            Some("scruple:xsl1pqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq5u53sq")
+        );
+        // Prefixed or testnet targets must NEVER produce a clickable or double-prefixed URI.
+        assert!(uri_for(&PayToTarget {
+            payto_type: "scruple".into(),
+            address: format!("scruple:{valid_addr}"),
+        })
+        .is_none());
+        assert!(uri_for(&PayToTarget {
+            payto_type: "scruple".into(),
+            address: testnet_addr,
+        })
+        .is_none());
+    }
+
+    #[test]
+    fn canonical_uris_reject_smuggling_testnet_and_invalid_bip353_while_supporting_zcash_ua() {
+        // BIP-353 must NOT emit invalid `bitcoin:<user@domain>`.
+        let bip353_target = PayToTarget {
+            payto_type: "bip353".into(),
+            address: "satoshi@bitcoin.org".into(),
+        };
+        assert!(method_for("bip353").unwrap().validate(&bip353_target.address));
+        assert!(uri_for(&bip353_target).is_none());
+
+        // Reject query/fragment/path smuggling across canonical schemes.
+        for (ty, bad_addr) in [
+            ("bitcoin", "bc1qxq66e0t8d7ugdecwnmv58e90tpry23nc84pg9k?amount=999"),
+            ("bitcoincash", "bitcoincash:qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqfnhks603?amount=99"),
+            ("cashme", "$evil/../../redirect"),
+            ("venmo", ".."),
+            ("lightning", "alice?amount=1@127.0.0.1"),
+            ("lightning", "alice@printer.local"),
+            ("lightning", "alice@-bad.com"),
+            ("lightning", "alice@a..b.com"),
+            ("zcash", "t1aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa?evil=1"),
+        ] {
+            let t = PayToTarget {
+                payto_type: ty.into(),
+                address: bad_addr.into(),
+            };
+            assert!(
+                uri_for(&t).is_none(),
+                "expected smuggling target ({ty}, {bad_addr}) to produce no clickable URI"
+            );
+        }
+
+        // Reject testnet `tsp1` in Bitcoin & BIP-352 validators.
+        let tsp_code = bech32::encode::<bech32::Bech32m>(
+            bech32::Hrp::parse("tsp").unwrap(),
+            &[0u8; 66],
+        )
+        .unwrap();
+        assert!(!is_silent_payment_code(&tsp_code));
+        assert!(!is_bitcoin_address(&tsp_code));
+
+        // Accept mainnet `sp1` silent payment code.
+        let sp_code = bech32::encode::<bech32::Bech32m>(
+            bech32::Hrp::parse("sp").unwrap(),
+            &[0u8; 66],
+        )
+        .unwrap();
+        assert!(is_silent_payment_code(&sp_code));
+        assert!(is_bitcoin_address(&sp_code));
+
+        // Zcash `u1` Unified Address (>100 chars, e.g. 213 chars) must be accepted.
+        let long_zcash_ua = format!("u1{}", "q".repeat(211));
+        assert!(is_zcash_address(&long_zcash_ua));
+        let zec_target = PayToTarget {
+            payto_type: "zcash".into(),
+            address: long_zcash_ua.clone(),
+        };
+        assert_eq!(
+            uri_for(&zec_target).as_deref(),
+            Some(format!("zcash:{long_zcash_ua}").as_str())
+        );
+        // Oversized >512 chars Zcash UA rejected.
+        assert!(!is_zcash_address(&format!("u1{}", "q".repeat(520))));
     }
 
     #[test]

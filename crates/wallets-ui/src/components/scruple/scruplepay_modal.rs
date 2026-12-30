@@ -675,7 +675,7 @@ pub fn ScruplePayCheckoutModal(
                                             } else if let Some(ref unjoined) = first_unjoined_mint {
                                                 {
                                                     let first_url = unjoined.urls.first().cloned().unwrap_or_default();
-                                                    let url_for_join = first_url.clone();
+                                                    let all_urls_for_join = unjoined.urls.clone();
                                                     let expected_fid = unjoined.federation_id.clone();
                                                     rsx! {
                                                         div { class: "rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 space-y-2",
@@ -688,28 +688,19 @@ pub fn ScruplePayCheckoutModal(
                                                                     " · {first_url}"
                                                                 }
                                                             }
-                                                            if !first_url.is_empty() {
+                                                            if !all_urls_for_join.is_empty() {
                                                                 button {
                                                                     r#type: "button",
                                                                     disabled: *joining_fed.read() || !wallet_ready,
                                                                     class: "px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-semibold disabled:opacity-50 cursor-pointer",
                                                                     onclick: move |_| {
-                                                                        let u = url_for_join.clone();
+                                                                        let urls = all_urls_for_join.clone();
                                                                         let exp = expected_fid.clone();
                                                                         joining_fed.set(true);
                                                                         pay_result.set(None);
                                                                         spawn(async move {
-                                                                            match scruple::join_federation(&u, None).await {
-                                                                                Ok(joined) => {
-                                                                                    if !joined.eq_ignore_ascii_case(&exp) {
-                                                                                        pay_result.set(Some(CheckoutPayResult::Error(format!(
-                                                                                            "Joined mint federation_id ({}) did not match checkout's declared federation_id ({})",
-                                                                                            truncate_mid(&joined, 10, 6),
-                                                                                            truncate_mid(&exp, 10, 6)
-                                                                                        ))));
-                                                                                    }
-                                                                                }
-                                                                                Err(e) => pay_result.set(Some(CheckoutPayResult::Error(e))),
+                                                                            if let Err(e) = scruple::join_federation_pinned(&urls, None, Some(&exp)).await {
+                                                                                pay_result.set(Some(CheckoutPayResult::Error(e)));
                                                                             }
                                                                             joining_fed.set(false);
                                                                         });

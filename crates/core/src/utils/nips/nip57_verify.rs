@@ -111,6 +111,14 @@ pub enum ZapError {
     ReceiptSignerMismatch,
 }
 
+/// Return the trimmed, lowercased `bolt11` tag from a verified zap receipt so
+/// callers (such as NIP-75 zap goal tallies) can deduplicate duplicate receipts
+/// for the same Lightning invoice without inspecting raw tags outside the verifier.
+pub fn normalized_receipt_bolt11(receipt: &Event) -> Option<String> {
+    let trimmed = tag_content(receipt, "bolt11")?.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_ascii_lowercase())
+}
+
 fn tag_content<'a>(event: &'a Event, name: &str) -> Option<&'a str> {
     event
         .tags

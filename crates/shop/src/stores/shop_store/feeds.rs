@@ -339,12 +339,11 @@ pub async fn fetch_merchant_payout_capabilities(pubkey_hex: &str) -> MerchantPay
 }
 
 fn is_newer_product_revision(candidate: &Product, existing: &Product) -> bool {
-    (
+    super::is_newer_replaceable(
         candidate.created_at,
-        std::cmp::Reverse(candidate.event_id.as_str()),
-    ) > (
+        &candidate.event_id,
         existing.created_at,
-        std::cmp::Reverse(existing.event_id.as_str()),
+        &existing.event_id,
     )
 }
 
@@ -822,9 +821,14 @@ where
     // Phase 1: Instant local FTS
     if let Ok(local) = query_local_fts_products(q, limit).await {
         for p in local {
-            let key = p.coordinate.to_ascii_lowercase();
-            seen.insert(key, p.clone());
-            on_product(p);
+            let key = normalize_shop_coord(&p.coordinate);
+            let is_newer = seen
+                .get(&key)
+                .is_none_or(|prev| is_newer_product_revision(&p, prev));
+            if is_newer {
+                seen.insert(key, p.clone());
+                on_product(p);
+            }
         }
     }
 
@@ -865,7 +869,7 @@ where
                     && p.is_visible()
                 {
                     cache_product(p.clone());
-                    let key = p.coordinate.to_ascii_lowercase();
+                    let key = normalize_shop_coord(&p.coordinate);
                     let is_newer = seen
                         .get(&key)
                         .is_none_or(|prev| is_newer_product_revision(&p, prev));

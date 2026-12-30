@@ -290,28 +290,57 @@ where
             if count >= required {
                 return Ok(info);
             }
-            // Mid-tree-rotation fallback: if guardians agree `>= M` on all custody/vault/fee/limit
-            // policy fields while transiently rolling `active_tree_id`, accept the highest
-            // `(active_tree_id, epoch_id)` within that policy quorum.
-            let mut by_policy: BTreeMap<Hash32, (usize, FederationInfo)> = BTreeMap::new();
+            // Mid-tree-rotation fallback: require `>= M` distinct guardians agreeing on all
+            // non-tree custody/vault/fee/limit policy fields, then within that policy quorum
+            // require `>= f + 1` (`N - M + 1`) distinct guardians agreeing on the exact
+            // `(active_tree_id, retired_trees)` state (breaking ties by highest
+            // `(active_tree_id, epoch_id)`) so up to `f` Byzantine guardians cannot hijack
+            // tree rotation with an arbitrarily high `active_tree_id`.
+            let mut by_policy: BTreeMap<Hash32, Vec<FederationInfo>> = BTreeMap::new();
             for candidate in valid_infos {
                 let pd = federation_info_quorum_digest_with_trees(&candidate, false);
-                by_policy
-                    .entry(pd)
-                    .and_modify(|(c, best)| {
-                        *c += 1;
-                        if (candidate.trees.active_tree_id, candidate.epoch_id)
-                            > (best.trees.active_tree_id, best.epoch_id)
-                        {
-                            *best = candidate.clone();
-                        }
-                    })
-                    .or_insert((1, candidate));
+                by_policy.entry(pd).or_default().push(candidate);
             }
-            if let Some((_, (pcount, pinfo))) = by_policy.into_iter().max_by_key(|(_, (c, _))| *c)
-                && pcount >= required
+            if let Some(group) = by_policy.into_values().max_by_key(|g| g.len())
+                && group.len() >= required
             {
-                return Ok(pinfo);
+                let min_tree_support = if group[0].custody.guardians_total > 1 {
+                    usize::from(
+                        group[0]
+                            .custody
+                            .guardians_total
+                            .saturating_sub(group[0].custody.threshold)
+                            .saturating_add(1),
+                    )
+                    .max(1)
+                } else {
+                    1
+                };
+                let mut tree_state_counts: BTreeMap<Hash32, (usize, u32, u64, FederationInfo)> =
+                    BTreeMap::new();
+                for cand in group {
+                    let td = federation_info_quorum_digest_with_trees(&cand, true);
+                    tree_state_counts
+                        .entry(td)
+                        .and_modify(|e| {
+                            e.0 += 1;
+                            if cand.epoch_id > e.2 {
+                                e.2 = cand.epoch_id;
+                                e.3 = cand.clone();
+                            }
+                        })
+                        .or_insert((1, cand.trees.active_tree_id, cand.epoch_id, cand));
+                }
+                if let Some((tcount, _, _, tinfo)) = tree_state_counts
+                    .into_values()
+                    .max_by_key(|(c, active_tid, epoch_id, _)| (*c, *active_tid, *epoch_id))
+                    && tcount >= min_tree_support
+                {
+                    return Ok(tinfo);
+                }
+                return Err(ScrupleError::InvalidAttestation(format!(
+                    "/v1/info mid-rotation tree disagreement: no tree state reached required support >= {min_tree_support}"
+                )));
             }
             return Err(ScrupleError::InvalidAttestation(format!(
                 "/v1/info quorum disagreement: highest matching count {count} < threshold {required}"
@@ -464,12 +493,31 @@ where
         bootstrap_urls: &[String],
         cors_proxy_url: Option<String>,
     ) -> ScrupleResult<FederationInfo> {
+        self.join_federation_pinned(bootstrap_urls, cors_proxy_url, None)
+            .await
+    }
+
+    /// Join a SIP-0002 federation with optional `expected_fed_id` pinning (`SCR-10`).
+    ///
+    /// When `expected_fed_id` is `Some(exp)`, verifies the derived `federation_id` matches `*exp`
+    /// BEFORE mutating in-memory wallet state or persisting to the encrypted vault, trying every
+    /// supplied bootstrap guardian URL in order.
+    pub async fn join_federation_pinned(
+        &mut self,
+        bootstrap_urls: &[String],
+        cors_proxy_url: Option<String>,
+        expected_fed_id: Option<&Hash32>,
+    ) -> ScrupleResult<FederationInfo> {
         let allow_loopback = self.state.network != Network::Mainnet || cfg!(test);
         let allow_onion = self.allow_onion_http || cfg!(test);
-        let cleaned_bootstrap: Vec<String> = bootstrap_urls
-            .iter()
-            .filter_map(|u| normalize_guardian_url_for(u, allow_onion, allow_loopback))
-            .collect();
+        let mut cleaned_bootstrap: Vec<String> = Vec::new();
+        for u in bootstrap_urls {
+            if let Some(norm) = normalize_guardian_url_for(u, allow_onion, allow_loopback)
+                && !cleaned_bootstrap.contains(&norm)
+            {
+                cleaned_bootstrap.push(norm);
+            }
+        }
         if cleaned_bootstrap.is_empty() {
             return Err(ScrupleError::InvalidArgument(
                 "at least one valid HTTPS guardian URL is required".into(),
@@ -483,18 +531,59 @@ where
             None => None,
         };
 
-        let bootstrap_info: FederationInfo = self
-            .get_json_failover(&cleaned_bootstrap, proxy_clean.as_deref(), "/v1/info", false)
-            .await?;
-        if bootstrap_info.network != self.state.network {
-            return Err(ScrupleError::NetworkMismatch {
-                expected: self.state.network.to_string(),
-                actual: bootstrap_info.network.to_string(),
-            });
+        let eff_proxy = self.effective_cors_proxy(proxy_clean.as_deref());
+        let mut bootstrap_info: Option<FederationInfo> = None;
+        let mut last_err: Option<ScrupleError> = None;
+        for base in &cleaned_bootstrap {
+            let url = Self::build_request_url(base, "/v1/info", eff_proxy);
+            let resp = match self.transport.get(&url).await {
+                Ok(r) => r,
+                Err(e) => {
+                    last_err = Some(ScrupleError::from(e));
+                    continue;
+                }
+            };
+            let candidate: FederationInfo = match decode_gateway_response(resp) {
+                Ok(v) => v,
+                Err(e) => {
+                    last_err = Some(e);
+                    continue;
+                }
+            };
+            if candidate.network != self.state.network {
+                last_err = Some(ScrupleError::NetworkMismatch {
+                    expected: self.state.network.to_string(),
+                    actual: candidate.network.to_string(),
+                });
+                continue;
+            }
+            if let Err(e) = verify_federation_info(&candidate) {
+                last_err = Some(e);
+                continue;
+            }
+            if let Some(exp) = expected_fed_id
+                && candidate.federation_id != *exp
+            {
+                last_err = Some(ScrupleError::InvalidFederation(format!(
+                    "gateway returned mismatched federation_id {} (expected {})",
+                    hex::encode(candidate.federation_id),
+                    hex::encode(exp)
+                )));
+                continue;
+            }
+            bootstrap_info = Some(candidate);
+            break;
         }
-        verify_federation_info(&bootstrap_info)?;
+        let bootstrap_info = bootstrap_info.ok_or_else(|| {
+            last_err.unwrap_or_else(|| {
+                ScrupleError::Transport(
+                    "no bootstrap guardian returned a valid /v1/info response".into(),
+                )
+            })
+        })?;
 
         let urls = resolve_guardian_urls(&bootstrap_info, &cleaned_bootstrap, allow_onion, allow_loopback)?;
+        let pinned_fed_id = expected_fed_id.copied().unwrap_or(bootstrap_info.federation_id);
 
         // In federated mode (N > 1), fan out `/v1/info` across all resolved guardians and
         // require `>= M` matching quorum digests before trusting fees/limits/custody.
@@ -502,12 +591,21 @@ where
             self.fetch_quorum_federation_info(
                 &urls,
                 proxy_clean.as_deref(),
-                Some(&bootstrap_info.federation_id),
+                Some(&pinned_fed_id),
             )
             .await?
         } else {
             bootstrap_info
         };
+        if let Some(exp) = expected_fed_id
+            && info.federation_id != *exp
+        {
+            return Err(ScrupleError::InvalidFederation(format!(
+                "joined federation_id {} did not match expected {}",
+                hex::encode(info.federation_id),
+                hex::encode(exp)
+            )));
+        }
 
         let root_resp = self
             .fetch_verified_root(&info, &urls, proxy_clean.as_deref(), info.trees.active_tree_id, None, None)

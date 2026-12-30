@@ -9,13 +9,11 @@ use crate::hooks::{
 };
 use crate::routes::sidebar::MobileMenuAvatarTrigger;
 use crate::routes::Route;
-use crate::services::search::sidebar_discovery::{self, HotPostItem, HotPostSource, NostrarchivesNote};
-use crate::services::trending::TrendingNote;
+use crate::services::search::sidebar_discovery::{self, HotPostItem, HotPostSource};
 use crate::stores::nostr_client;
 use crate::stores::social::wot_store;
 use dioxus::prelude::*;
-use nostr::event::Signature;
-use nostr_sdk::prelude::{Event as NostrEvent, EventId, Kind, PublicKey, Tag, Timestamp};
+use nostr_sdk::prelude::{Event as NostrEvent, EventId};
 
 const SOURCES: [HotPostSource; 3] = [
     HotPostSource::NostrWine,
@@ -258,14 +256,10 @@ pub fn Trending(source: Option<String>) -> Element {
 async fn load_trending_events(source: HotPostSource) -> Result<Vec<NostrEvent>, String> {
     let items = sidebar_discovery::get_hot_posts(source, 100).await?;
     let filtered = filter_hot_posts(items).await;
-    filtered
+    Ok(filtered
         .into_iter()
-        .map(|item| match item {
-            HotPostItem::NostrWine(note) => convert_trending_to_event(&note),
-            HotPostItem::Ditto(event) => Ok(event),
-            HotPostItem::Nostrarchives(note) => convert_nostrarchives_to_event(&note),
-        })
-        .collect()
+        .map(HotPostItem::into_event)
+        .collect())
 }
 
 async fn filter_hot_posts(items: Vec<HotPostItem>) -> Vec<HotPostItem> {
@@ -273,47 +267,23 @@ async fn filter_hot_posts(items: Vec<HotPostItem>) -> Vec<HotPostItem> {
     items
         .into_iter()
         .filter(|item| {
-            let (pubkey, event_id) = match item {
-                HotPostItem::NostrWine(note) => (note.event.pubkey.clone(), note.event.id.clone()),
-                HotPostItem::Ditto(event) => (event.pubkey.to_hex(), event.id.to_hex()),
-                HotPostItem::Nostrarchives(note) => (note.pubkey.clone(), note.id.clone()),
-            };
+            let event = item.event();
+            let pubkey = event.pubkey.to_hex();
+            let event_id = event.id.to_hex();
             if mute_data.blocked_users.contains(&pubkey)
                 || mute_data.muted_posts.contains(&event_id)
             {
                 return false;
             }
             if !mute_data.muted_words.is_empty() {
-                let (content, hashtags) = match item {
-                    HotPostItem::NostrWine(note) => (
-                        note.event.content.clone(),
-                        note.event
-                            .tags
-                            .iter()
-                            .filter(|t| t.len() > 1 && t[0] == "t")
-                            .filter_map(|t| t.get(1).cloned())
-                            .collect::<Vec<String>>(),
-                    ),
-                    HotPostItem::Ditto(event) => (
-                        event.content.clone(),
-                        event
-                            .tags
-                            .iter()
-                            .filter(|tag| tag.kind() == "t")
-                            .filter_map(|tag| tag.content().map(|s| s.to_string()))
-                            .collect::<Vec<String>>(),
-                    ),
-                    HotPostItem::Nostrarchives(note) => (
-                        note.content.clone(),
-                        note.tags
-                            .iter()
-                            .filter(|t| t.len() > 1 && t[0] == "t")
-                            .filter_map(|t| t.get(1).cloned())
-                            .collect::<Vec<String>>(),
-                    ),
-                };
+                let hashtags: Vec<String> = event
+                    .tags
+                    .iter()
+                    .filter(|tag| tag.kind() == "t")
+                    .filter_map(|tag| tag.content().map(|s| s.to_string()))
+                    .collect();
                 if crate::utils::content_filter::contains_muted_word(
-                    &content,
+                    &event.content,
                     &hashtags,
                     &mute_data.muted_words,
                 ) {
@@ -323,65 +293,4 @@ async fn filter_hot_posts(items: Vec<HotPostItem>) -> Vec<HotPostItem> {
             true
         })
         .collect()
-}
-
-fn convert_trending_to_event(note: &TrendingNote) -> Result<NostrEvent, String> {
-    let event_id =
-        EventId::from_hex(&note.event.id).map_err(|e| format!("Invalid event ID: {e}"))?;
-    let pubkey =
-        PublicKey::from_hex(&note.event.pubkey).map_err(|e| format!("Invalid pubkey: {e}"))?;
-    let created_at = Timestamp::from(note.event.created_at);
-    let kind = Kind::from(note.event.kind);
-    let tags: Vec<Tag> = note
-        .event
-        .tags
-        .iter()
-        .filter_map(|tag_vec| {
-            if tag_vec.is_empty() {
-                return None;
-            }
-            Tag::parse(tag_vec.iter().map(|s| s.as_str())).ok()
-        })
-        .collect();
-    let sig_bytes =
-        hex::decode(&note.event.sig).map_err(|e| format!("Invalid signature hex: {e}"))?;
-    let sig = Signature::from_slice(&sig_bytes).map_err(|e| format!("Invalid signature: {e}"))?;
-    Ok(NostrEvent::new(
-        event_id,
-        pubkey,
-        created_at,
-        kind,
-        tags,
-        note.event.content.clone(),
-        sig,
-    ))
-}
-
-fn convert_nostrarchives_to_event(note: &NostrarchivesNote) -> Result<NostrEvent, String> {
-    let event_id = EventId::from_hex(&note.id).map_err(|e| format!("Invalid event ID: {e}"))?;
-    let pubkey =
-        PublicKey::from_hex(&note.pubkey).map_err(|e| format!("Invalid pubkey: {e}"))?;
-    let created_at = Timestamp::from(note.created_at as u64);
-    let kind = Kind::from(note.kind as u16);
-    let tags: Vec<Tag> = note
-        .tags
-        .iter()
-        .filter_map(|tag_vec| {
-            if tag_vec.is_empty() {
-                return None;
-            }
-            Tag::parse(tag_vec.iter().map(|s| s.as_str())).ok()
-        })
-        .collect();
-    let sig_bytes = hex::decode(&note.sig).map_err(|e| format!("Invalid signature hex: {e}"))?;
-    let sig = Signature::from_slice(&sig_bytes).map_err(|e| format!("Invalid signature: {e}"))?;
-    Ok(NostrEvent::new(
-        event_id,
-        pubkey,
-        created_at,
-        kind,
-        tags,
-        note.content.clone(),
-        sig,
-    ))
 }

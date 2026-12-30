@@ -18,10 +18,24 @@ function openBchDb() {
           db.createObjectStore(STORE_NAME);
         }
       };
-      req.onsuccess = () => resolve(req.result);
+      req.onsuccess = () => {
+        const db = req.result;
+        db.onversionchange = () => {
+          try { db.close(); } catch {}
+          dbPromise = null;
+        };
+        db.onclose = () => {
+          dbPromise = null;
+        };
+        resolve(db);
+      };
       req.onerror = () => {
         dbPromise = null;
         reject(req.error || new Error('Failed to open BCH IndexedDB'));
+      };
+      req.onblocked = () => {
+        dbPromise = null;
+        reject(new Error('BCH IndexedDB open blocked by another connection'));
       };
     });
   }
@@ -31,52 +45,88 @@ function openBchDb() {
 async function idbLoad(key) {
   const db = await openBchDb();
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_NAME, 'readonly');
+    let tx;
+    try {
+      tx = db.transaction(STORE_NAME, 'readonly');
+    } catch (err) {
+      dbPromise = null;
+      reject(err);
+      return;
+    }
     const req = tx.objectStore(STORE_NAME).get(key);
-    req.onsuccess = () => resolve(typeof req.result === 'string' ? req.result : null);
+    let result = null;
+    req.onsuccess = () => {
+      result = typeof req.result === 'string' ? req.result : null;
+    };
     req.onerror = () => reject(req.error || new Error('BCH IDB read failed'));
+    tx.oncomplete = () => resolve(result);
+    tx.onerror = () => reject(tx.error || new Error('BCH IDB read failed'));
+    tx.onabort = () => reject(tx.error || new Error('BCH IDB read aborted'));
   });
 }
 
 async function idbSave(key, b64) {
   const db = await openBchDb();
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_NAME, 'readwrite');
+    let tx;
+    try {
+      tx = db.transaction(STORE_NAME, 'readwrite');
+    } catch (err) {
+      dbPromise = null;
+      reject(err);
+      return;
+    }
     tx.objectStore(STORE_NAME).put(b64, key);
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error || new Error('BCH IDB write failed'));
+    tx.onabort = () => reject(tx.error || new Error('BCH IDB write aborted'));
   });
 }
 
 async function idbDelete(key) {
   const db = await openBchDb();
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_NAME, 'readwrite');
+    let tx;
+    try {
+      tx = db.transaction(STORE_NAME, 'readwrite');
+    } catch (err) {
+      dbPromise = null;
+      reject(err);
+      return;
+    }
     tx.objectStore(STORE_NAME).delete(key);
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error || new Error('BCH IDB delete failed'));
+    tx.onabort = () => reject(tx.error || new Error('BCH IDB delete aborted'));
   });
 }
 
 async function idbDeletePrefix(basePrefix) {
   const db = await openBchDb();
-  const keys = await new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_NAME, 'readonly');
-    const req = tx.objectStore(STORE_NAME).getAllKeys();
-    req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : []);
-    req.onerror = () => reject(req.error || new Error('BCH IDB getAllKeys failed'));
-  });
   const scoped = `${basePrefix}_`;
-  const matching = keys.filter((k) => typeof k === 'string' && (k === basePrefix || k.startsWith(scoped)));
-  if (matching.length === 0) return;
   await new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_NAME, 'readwrite');
-    const store = tx.objectStore(STORE_NAME);
-    for (const k of matching) {
-      store.delete(k);
+    let tx;
+    try {
+      tx = db.transaction(STORE_NAME, 'readwrite');
+    } catch (err) {
+      dbPromise = null;
+      reject(err);
+      return;
     }
+    const store = tx.objectStore(STORE_NAME);
+    const req = store.getAllKeys();
+    req.onsuccess = () => {
+      const keys = Array.isArray(req.result) ? req.result : [];
+      for (const k of keys) {
+        if (typeof k === 'string' && (k === basePrefix || k.startsWith(scoped))) {
+          store.delete(k);
+        }
+      }
+    };
+    req.onerror = () => reject(req.error || new Error('BCH IDB getAllKeys failed'));
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error || new Error('BCH IDB purge failed'));
+    tx.onabort = () => reject(tx.error || new Error('BCH IDB purge aborted'));
   });
 }
 

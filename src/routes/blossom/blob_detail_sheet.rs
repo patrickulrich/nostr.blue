@@ -76,6 +76,7 @@ pub fn BlobDetailSheet(
     let is_hls = live_item.is_hls_playlist();
     let is_video = live_item.mime_type.starts_with("video/") || is_hls;
     let is_audio = live_item.mime_type.starts_with("audio/");
+    let safe_raw_url = crate::utils::validation::safe_external_href(&live_item.url);
     let author_pk = crate::stores::auth_store::get_pubkey();
     let blossom_uri = blossom_store::build_blossom_uri(&live_item, author_pk.as_deref())
         .unwrap_or_else(|| format!("blossom:{}", live_item.sha256));
@@ -235,18 +236,32 @@ pub fn BlobDetailSheet(
                                 reserve_aspect: false,
                             }
                         } else if is_video {
-                            video {
-                                class: "max-h-[300px] w-full bg-black",
-                                src: "{live_item.url}",
-                                controls: true,
-                                preload: "metadata",
+                            if let Some(ref video_url) = safe_raw_url {
+                                video {
+                                    class: "max-h-[300px] w-full bg-black",
+                                    src: "{video_url}",
+                                    controls: true,
+                                    preload: "metadata",
+                                }
+                            } else {
+                                div { class: "p-10 text-center space-y-2 text-muted-foreground",
+                                    FileIcon { class: "w-12 h-12 mx-auto".to_string() }
+                                    p { class: "text-xs font-mono", "Invalid media URL" }
+                                }
                             }
                         } else if is_audio {
-                            div { class: "w-full p-5",
-                                audio {
-                                    class: "w-full",
-                                    src: "{live_item.url}",
-                                    controls: true,
+                            if let Some(ref audio_url) = safe_raw_url {
+                                div { class: "w-full p-5",
+                                    audio {
+                                        class: "w-full",
+                                        src: "{audio_url}",
+                                        controls: true,
+                                    }
+                                }
+                            } else {
+                                div { class: "p-10 text-center space-y-2 text-muted-foreground",
+                                    FileIcon { class: "w-12 h-12 mx-auto".to_string() }
+                                    p { class: "text-xs font-mono", "Invalid media URL" }
                                 }
                             }
                         } else {
@@ -319,14 +334,22 @@ pub fn BlobDetailSheet(
                                 PenSquareIcon { class: "w-3.5 h-3.5".to_string() }
                                 "Post to Nostr"
                             }
-                        } else {
+                        } else if let Some(ref raw_href) = safe_raw_url {
                             a {
-                                href: "{live_item.url}",
+                                href: "{raw_href}",
                                 target: "_blank",
                                 rel: "noopener noreferrer",
                                 class: "inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl border border-border bg-background hover:bg-accent text-foreground text-xs font-medium transition",
                                 ExternalLinkIcon { class: "w-3.5 h-3.5".to_string() }
                                 "Open Raw URL"
+                            }
+                        } else {
+                            button {
+                                r#type: "button",
+                                disabled: true,
+                                class: "inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl border border-border bg-muted/50 text-muted-foreground text-xs font-medium opacity-60 cursor-not-allowed",
+                                ExternalLinkIcon { class: "w-3.5 h-3.5".to_string() }
+                                "Invalid URL"
                             }
                         }
                     }

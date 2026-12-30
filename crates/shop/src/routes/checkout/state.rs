@@ -11,7 +11,7 @@ use crate::stores::shop_store::{
     canonicalize_shipping_coord, item_payment_asset, MerchantCheckoutAuthority,
 };
 use crate::utils::format::format_npub_short;
-use crate::utils::nip99::{CartItem, ShippingOption};
+use crate::utils::nip99::{CartItem, ShippingOption, ShippingService};
 use dioxus::prelude::*;
 use nostrblue_protocol::nip99_commerce::{
     currency_fraction_digits, normalize_coordinate, quote_shipping_policy, CartLaneItem,
@@ -228,7 +228,11 @@ pub fn item_authorized_shipping_coords(
 }
 
 /// True if a flat Kind-30406 `ShippingOption` ships to `dest` (country + optional region/subdivision).
+/// Kind-30406 `service == "pickup"` options are always eligible without a destination street/country (`CM-PROD-14`).
 pub fn flat_option_matches_destination(opt: &ShippingOption, dest: &ShippingDestination) -> bool {
+    if opt.service == ShippingService::Pickup {
+        return true;
+    }
     let country = dest.country.trim().to_ascii_uppercase();
     let country_ok = if opt.countries.is_empty()
         || opt.countries.iter().any(|c| {
@@ -418,6 +422,9 @@ pub enum MerchantShippingQuote {
         extra_minor_in_asset: u64,
         total_minor_in_asset: u64,
         currency: String,
+        /// `true` when the selected Kind-30406 option has `service == "pickup"`
+        /// (no street shipping address required — `CM-PROD-14`).
+        is_pickup: bool,
     },
     /// Buyer must explicitly select a shipping method before proceeding.
     SelectionRequired { reason: String },
@@ -425,6 +432,15 @@ pub enum MerchantShippingQuote {
     IncludedOrArranged,
     /// Blocking shipping failure (destination unsupported, quote error, FX error, malformed metadata).
     Blocked { reason: String },
+}
+
+impl MerchantShippingQuote {
+    /// Returns `false` when fulfillment does not require a street shipping address
+    /// (`NotRequired` for digital/Event-Market pickup, or a Kind-30406 `service == "pickup"`
+    /// flat option — `CM-PROD-14`).
+    pub fn requires_street_address(&self) -> bool {
+        !matches!(self, Self::NotRequired | Self::Flat { is_pickup: true, .. })
+    }
 }
 
 /// Resolve the single authoritative shipping method and exact fee for ONE merchant's items.
@@ -463,6 +479,50 @@ pub fn resolve_merchant_shipping(
     }
 
     if dest.country.trim().len() != 2 {
+        if let Some(auth) = auth {
+            let eligible_pickups: Vec<ShippingOption> =
+                eligible_flat_shipping_options_for_merchant(&shipped_items, auth, dest)
+                    .into_iter()
+                    .filter(|o| o.service == ShippingService::Pickup)
+                    .collect();
+            let selected_coords: Vec<Option<String>> = shipped_items
+                .iter()
+                .map(|i| {
+                    i.selected_shipping
+                        .as_deref()
+                        .and_then(canonicalize_shipping_coord)
+                })
+                .collect();
+            let selected_coord: Option<String> = match selected_coords.first().cloned().flatten() {
+                Some(first)
+                    if selected_coords
+                        .iter()
+                        .all(|c| c.as_deref() == Some(first.as_str())) =>
+                {
+                    Some(first)
+                }
+                _ => None,
+            };
+            if let Some(ref sel) = selected_coord
+                && let Some(pickup_opt) = eligible_pickups.iter().find(|o| {
+                    canonicalize_shipping_coord(&o.coordinate).as_deref() == Some(sel.as_str())
+                })
+            {
+                return quote_single_flat(
+                    sel,
+                    pickup_opt,
+                    &shipped_items,
+                    asset,
+                    &auth.collection_shipping_map,
+                );
+            }
+            if !eligible_pickups.is_empty() {
+                return MerchantShippingQuote::SelectionRequired {
+                    reason: "Select a local pickup option or enter your 2-letter destination country for delivery."
+                        .to_string(),
+                };
+            }
+        }
         return MerchantShippingQuote::SelectionRequired {
             reason: "Enter your 2-letter destination country to calculate shipping.".to_string(),
         };
@@ -617,6 +677,7 @@ fn quote_single_flat(
                         PaymentAsset::BchSats => "BCH-SAT".to_string(),
                         PaymentAsset::ScrupleGrains => "GRAINS".to_string(),
                     },
+                    is_pickup: flat_opt.service == ShippingService::Pickup,
                 },
                 None => MerchantShippingQuote::Blocked {
                     reason: "Shipping total overflow.".to_string(),
@@ -1296,6 +1357,7 @@ mod tests {
                 extra_minor_in_asset: 600,
                 total_minor_in_asset: 3_100,
                 currency: "SATS".to_string(),
+                is_pickup: false,
             }
         );
     }
@@ -1594,5 +1656,53 @@ mod tests {
         assert_eq!(fp1, fp2);
         assert_eq!(fp1.len(), 64);
         assert_ne!(fp1, fp3);
+    }
+
+    #[test]
+    fn pickup_shipping_option_resolves_without_country_or_street_address() {
+        let pk = "e".repeat(64);
+        let mut pickup_opt = sample_flat(&pk, "store-pickup", 0.0, "sats", &["US"]);
+        pickup_opt.service = ShippingService::Pickup;
+        let pickup_coord = pickup_opt.coordinate.clone();
+
+        let item = CartItem {
+            product: sample_product(&pk, "coffee-bag", 8_000.0, "sats"),
+            quantity: 1,
+            selected_shipping: Some(pickup_coord.clone()),
+            event_market_coord: None,
+            event_occurrence_coord: None,
+            fulfillment_mode: None,
+        };
+        let auth = MerchantCheckoutAuthority {
+            merchant_pubkey: pk,
+            flat_shipping_options: vec![pickup_opt],
+            ..Default::default()
+        };
+        let empty_dest = ShippingDestination {
+            country: String::new(),
+            subdivision: None,
+            postal_code: None,
+        };
+
+        let resolved = resolve_merchant_shipping(
+            &[item],
+            Some(&auth),
+            &empty_dest,
+            &ShippingPricingRates::default(),
+            PaymentAsset::BtcSats,
+        );
+        assert_eq!(
+            resolved,
+            MerchantShippingQuote::Flat {
+                option_coord: pickup_coord,
+                option_title: "Flat store-pickup".to_string(),
+                base_minor_in_asset: 0,
+                extra_minor_in_asset: 0,
+                total_minor_in_asset: 0,
+                currency: "SATS".to_string(),
+                is_pickup: true,
+            }
+        );
+        assert!(!resolved.requires_street_address());
     }
 }

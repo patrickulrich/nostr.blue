@@ -1855,7 +1855,9 @@ fn strip_nested_closures_and_async_blocks(body: &str) -> String {
                 j += 1;
             }
             if body[j..].starts_with("move")
-                && body[j + 4..].as_bytes().first().is_some_and(|b| b.is_ascii_whitespace() || *b == b'{')
+                && bytes
+                    .get(j + 4)
+                    .is_some_and(|b| b.is_ascii_whitespace() || *b == b'{')
             {
                 j += 4;
                 while j < bytes.len() && bytes[j].is_ascii_whitespace() {

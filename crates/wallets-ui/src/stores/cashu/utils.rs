@@ -56,15 +56,17 @@ pub(crate) fn align_proof_states_by_y<'a, T>(
         .collect()
 }
 
-/// Sanitize a Cashu token string by removing all whitespace
-/// and validating the format prefix.
+/// Sanitize a Cashu token string by removing all whitespace, stripping any
+/// optional NUT-00 `cashu:` / `cashu://` URI prefix, and validating the
+/// `cashuA` / `cashuB` format prefix.
 ///
-/// Returns the sanitized token string if valid, or an error message if invalid.
+/// Returns the sanitized bare token string if valid, or an error message if invalid.
 pub fn sanitize_and_validate_token(token_string: &str) -> Result<String, String> {
-    let sanitized: String = token_string
+    let cleaned: String = token_string
         .chars()
         .filter(|c| !c.is_whitespace())
         .collect();
+    let sanitized = nostrblue_protocol::cashu_types::strip_cashu_uri_prefix(&cleaned).to_string();
     if sanitized.is_empty() {
         return Err("Token string is empty".to_string());
     }
@@ -116,6 +118,19 @@ mod tests {
             sanitize_and_validate_token("cashuAtoken123"),
             Ok("cashuAtoken123".to_string()),
         );
+        assert_eq!(
+            sanitize_and_validate_token("cashu:cashuAtoken123"),
+            Ok("cashuAtoken123".to_string()),
+        );
+        assert_eq!(
+            sanitize_and_validate_token("CASHU://cashuBtoken456\n"),
+            Ok("cashuBtoken456".to_string()),
+        );
+        assert_eq!(
+            sanitize_and_validate_token("  cashu: cashuBtoken789 "),
+            Ok("cashuBtoken789".to_string()),
+        );
+        assert!(sanitize_and_validate_token("cashu:").is_err());
         assert_eq!(
             sanitize_and_validate_token("cashuBtoken456"),
             Ok("cashuBtoken456".to_string()),

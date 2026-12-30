@@ -150,8 +150,6 @@ pub struct MarmotGroupSummary {
     #[serde(default)]
     pub encrypted_avatar_media_type: Option<String>,
     #[serde(default)]
-    pub encrypted_avatar_key_hex: Option<String>,
-    #[serde(default)]
     pub encrypted_avatar_nonce_hex: Option<String>,
     #[serde(default)]
     pub blossom_endpoints: Vec<String>,
@@ -192,10 +190,6 @@ impl std::fmt::Debug for MarmotGroupSummary {
             .field("ciphersuite", &self.ciphersuite)
             .field("is_post_quantum", &self.is_post_quantum)
             .field("encrypted_avatar_hash_hex", &self.encrypted_avatar_hash_hex)
-            .field(
-                "encrypted_avatar_key_hex",
-                &self.encrypted_avatar_key_hex.as_ref().map(|_| "[redacted]"),
-            )
             .field(
                 "encrypted_avatar_nonce_hex",
                 &self.encrypted_avatar_nonce_hex.as_ref().map(|_| "[redacted]"),

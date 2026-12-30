@@ -53,13 +53,21 @@ where
     }
 
     /// Estimate the maximum amount withdrawable (melted) to Scruple L1 on `fed_id`,
-    /// accounting for consolidation swaps, federation `min_melt_fee_reserve_grains`, and limits.
-    pub fn max_withdrawable_quote(&self, fed_id: &Hash32, _speed: MeltSpeed) -> MaxAmountQuote {
+    /// accounting for consolidation swaps, federation `min_melt_fee_reserve_grains`
+    /// (`1x` for `Batched`, `2x` for `Immediate` per `scruple-mint-fed`), and limits.
+    pub fn max_withdrawable_quote(&self, fed_id: &Hash32, speed: MeltSpeed) -> MaxAmountQuote {
         let Ok(rec) = self.federation_rec(fed_id) else {
             return MaxAmountQuote::default();
         };
         let swap_fee = rec.info.fees.swap_fee_grains;
-        let melt_reserve = rec.info.fees.min_melt_fee_reserve_grains;
+        let melt_reserve = match speed {
+            MeltSpeed::Batched => rec.info.fees.min_melt_fee_reserve_grains,
+            MeltSpeed::Immediate => rec
+                .info
+                .fees
+                .min_melt_fee_reserve_grains
+                .saturating_mul(2),
+        };
         let (total, steps) = self.plan_consolidation_overhead(fed_id, rec.info.trees.active_tree_id);
         let consolidation_fees = swap_fee.saturating_mul(steps as u64);
         let total_fee = consolidation_fees.saturating_add(melt_reserve);

@@ -37,12 +37,14 @@ pub fn CashuReceiveModal(on_close: EventHandler<()>) -> Element {
         }
         preview_task.set(None);
         let trimmed = value.trim().to_string();
-        if trimmed.starts_with("cashuA") || trimmed.starts_with("cashuB") {
+        let stripped = nostrblue_protocol::cashu_types::strip_cashu_uri_prefix(&trimmed);
+        if stripped.starts_with("cashuA") || stripped.starts_with("cashuB") {
             is_previewing.set(true);
             let token_snapshot = trimmed.clone();
+            let preview_input = stripped.to_string();
             let new_task = spawn(async move {
                 crate::platform::timer::sleep_ms(300).await;
-                match cashu::preview_token(token_snapshot.clone()).await {
+                match cashu::preview_token(preview_input).await {
                     Ok(p) => {
                         if token_string.read().trim() == token_snapshot {
                             preview.set(Some(p));
@@ -456,11 +458,13 @@ pub fn CashuReceiveModal(on_close: EventHandler<()>) -> Element {
                     // as pasting (reimplemented here because on_token_change
                     // is tied to the textarea's FormEvent).
                     let trimmed = decoded.trim().to_string();
-                    if !(trimmed.starts_with("cashuA") || trimmed.starts_with("cashuB")) {
+                    let stripped = nostrblue_protocol::cashu_types::strip_cashu_uri_prefix(&trimmed)
+                        .to_string();
+                    if !(stripped.starts_with("cashuA") || stripped.starts_with("cashuB")) {
                         error_message.set(Some("Scanned code is not a Cashu token".to_string()));
                         return;
                     }
-                    token_string.set(trimmed.clone());
+                    token_string.set(stripped.clone());
                     preview.set(None);
                     trust_prompt_mint.set(None);
                     show_trust_prompt.set(false);
@@ -470,16 +474,16 @@ pub fn CashuReceiveModal(on_close: EventHandler<()>) -> Element {
                     }
                     is_previewing.set(true);
                     let new_task = spawn(async move {
-                        match cashu::preview_token(trimmed.clone()).await {
+                        match cashu::preview_token(stripped.clone()).await {
                             Ok(p) => {
-                                if token_string.read().trim() == trimmed {
+                                if token_string.read().trim() == stripped {
                                     preview.set(Some(p));
                                     error_message.set(None);
                                     is_previewing.set(false);
                                 }
                             }
                             Err(e) => {
-                                if token_string.read().trim() == trimmed {
+                                if token_string.read().trim() == stripped {
                                     preview.set(None);
                                     error_message.set(Some(e));
                                     is_previewing.set(false);

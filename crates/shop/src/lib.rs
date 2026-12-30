@@ -17,5 +17,7 @@ static INIT: Once = Once::new();
 
 /// Idempotently register `nostrblue-shop`'s runtime hooks.
 pub fn init() {
-    INIT.call_once(|| {});
+    INIT.call_once(|| {
+        crate::stores::shop_store::ensure_shop_reset_hook_registered();
+    });
 }

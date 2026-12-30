@@ -9,7 +9,7 @@
 //! - **Stage 3**: Executes approved requests through unified `BlueSigner`
 //!   (`nostr_client::get_signer()`) or `WalletPaymentCoordinator` (`playstore`-safe).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 
@@ -90,22 +90,47 @@ pub struct PendingConsentRequest {
 pub static PENDING_NSITE_CONSENT: GlobalSignal<Option<PendingConsentRequest>> =
     Signal::global(|| None);
 
-type ConsentWaiterMap = HashMap<String, (String, oneshot::Sender<ConsentDecision>)>;
+/// Maximum number of concurrent queued consent prompts waiting behind the active prompt.
+const MAX_QUEUED_CONSENTS: usize = 32;
 
-static CONSENT_WAITERS: LazyLock<Mutex<ConsentWaiterMap>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+struct QueuedConsent {
+    request: PendingConsentRequest,
+    tx: oneshot::Sender<ConsentDecision>,
+}
+
+#[derive(Default)]
+struct ConsentQueueState {
+    active: Option<QueuedConsent>,
+    queue: VecDeque<QueuedConsent>,
+}
+
+static CONSENT_QUEUE: LazyLock<Mutex<ConsentQueueState>> =
+    LazyLock::new(|| Mutex::new(ConsentQueueState::default()));
 
 /// Per-site exponential deny cooldown: `site_key -> (consecutive_denials, blocked_until_secs)`.
 static DENY_COOLDOWNS: LazyLock<Mutex<HashMap<String, (u32, u64)>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+fn sync_active_consent_signal(next: Option<PendingConsentRequest>) {
+    if dioxus::core::Runtime::try_current().is_some() {
+        *PENDING_NSITE_CONSENT.write() = next;
+    }
+}
+
 /// Clear all pending consent prompts and cooldowns on logout.
 pub fn reset_broker_state() {
-    *PENDING_NSITE_CONSENT.write() = None;
-    if let Ok(mut waiters) = CONSENT_WAITERS.lock() {
-        for (_, (_, tx)) in waiters.drain() {
-            let _ = tx.send(ConsentDecision::Deny);
+    let mut denied = Vec::new();
+    if let Ok(mut state) = CONSENT_QUEUE.lock() {
+        if let Some(active) = state.active.take() {
+            denied.push(active.tx);
         }
+        for item in state.queue.drain(..) {
+            denied.push(item.tx);
+        }
+    }
+    sync_active_consent_signal(None);
+    for tx in denied {
+        let _ = tx.send(ConsentDecision::Deny);
     }
     if let Ok(mut cd) = DENY_COOLDOWNS.lock() {
         cd.clear();
@@ -118,42 +143,107 @@ pub fn cancel_site_consents(site_key: &str) {
     if site_key.is_empty() {
         return;
     }
-    if dioxus::core::Runtime::try_current().is_some() {
-        let should_clear = PENDING_NSITE_CONSENT
-            .peek()
-            .as_ref()
-            .is_some_and(|p| p.site_key == site_key);
-        if should_clear {
-            *PENDING_NSITE_CONSENT.write() = None;
-        }
-    }
-    if let Ok(mut waiters) = CONSENT_WAITERS.lock() {
-        let ids: Vec<String> = waiters
-            .iter()
-            .filter(|(_, (sk, _))| sk == site_key)
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in ids {
-            if let Some((_, tx)) = waiters.remove(&id) {
-                let _ = tx.send(ConsentDecision::Deny);
+    let mut denied = Vec::new();
+    let mut next_display: Option<Option<PendingConsentRequest>> = None;
+    if let Ok(mut state) = CONSENT_QUEUE.lock() {
+        let mut remaining = VecDeque::with_capacity(state.queue.len());
+        for item in state.queue.drain(..) {
+            if item.request.site_key == site_key {
+                denied.push(item.tx);
+            } else {
+                remaining.push_back(item);
             }
         }
+        state.queue = remaining;
+
+        if state
+            .active
+            .as_ref()
+            .is_some_and(|a| a.request.site_key == site_key)
+        {
+            if let Some(active) = state.active.take() {
+                denied.push(active.tx);
+            }
+            state.active = state.queue.pop_front();
+            next_display = Some(state.active.as_ref().map(|q| q.request.clone()));
+        }
+    }
+    if let Some(display) = next_display {
+        sync_active_consent_signal(display);
+    }
+    for tx in denied {
+        let _ = tx.send(ConsentDecision::Deny);
     }
 }
 
-/// Resolve the currently displayed consent modal with the user's decision.
+/// Resolve the currently displayed (or queued) consent prompt with the user's decision
+/// and promote the next queued consent prompt in FIFO order.
 pub fn respond_to_consent(request_id: &str, decision: ConsentDecision) {
-    let should_clear = PENDING_NSITE_CONSENT
-        .peek()
-        .as_ref()
-        .is_some_and(|p| p.request_id == request_id);
-    if should_clear {
-        *PENDING_NSITE_CONSENT.write() = None;
+    let mut resolved_tx: Option<oneshot::Sender<ConsentDecision>> = None;
+    let mut next_display: Option<Option<PendingConsentRequest>> = None;
+
+    if let Ok(mut state) = CONSENT_QUEUE.lock() {
+        if state
+            .active
+            .as_ref()
+            .is_some_and(|a| a.request.request_id == request_id)
+        {
+            if let Some(active) = state.active.take() {
+                resolved_tx = Some(active.tx);
+            }
+            state.active = state.queue.pop_front();
+            next_display = Some(state.active.as_ref().map(|q| q.request.clone()));
+        } else if let Some(pos) = state
+            .queue
+            .iter()
+            .position(|q| q.request.request_id == request_id)
+            && let Some(item) = state.queue.remove(pos)
+        {
+            resolved_tx = Some(item.tx);
+        }
     }
-    if let Ok(mut waiters) = CONSENT_WAITERS.lock()
-        && let Some((_, tx)) = waiters.remove(request_id)
-    {
+
+    if let Some(display) = next_display {
+        sync_active_consent_signal(display);
+    }
+    if let Some(tx) = resolved_tx {
         let _ = tx.send(decision);
+    }
+}
+
+/// Remove a single waiter if its caller future is cancelled/dropped before resolution.
+fn cancel_consent_request(request_id: &str) {
+    let mut next_display: Option<Option<PendingConsentRequest>> = None;
+    if let Ok(mut state) = CONSENT_QUEUE.lock() {
+        if state
+            .active
+            .as_ref()
+            .is_some_and(|a| a.request.request_id == request_id)
+        {
+            state.active = state.queue.pop_front();
+            next_display = Some(state.active.as_ref().map(|q| q.request.clone()));
+        } else if let Some(pos) = state
+            .queue
+            .iter()
+            .position(|q| q.request.request_id == request_id)
+        {
+            let _ = state.queue.remove(pos);
+        }
+    }
+    if let Some(display) = next_display {
+        sync_active_consent_signal(display);
+    }
+}
+
+struct ConsentCancelGuard {
+    request_id: Option<String>,
+}
+
+impl Drop for ConsentCancelGuard {
+    fn drop(&mut self) {
+        if let Some(id) = self.request_id.take() {
+            cancel_consent_request(&id);
+        }
     }
 }
 
@@ -215,18 +305,50 @@ fn is_already_granted(site_key: &str, method: &str, event_kind: Option<u16>) -> 
     grant.allowed_methods.iter().any(|m| m == method)
 }
 
+fn enqueue_consent_prompt(prompt: PendingConsentRequest) -> Option<oneshot::Receiver<ConsentDecision>> {
+    let (tx, rx) = oneshot::channel();
+    let mut to_display: Option<PendingConsentRequest> = None;
+    let mut accepted = false;
+
+    if let Ok(mut state) = CONSENT_QUEUE.lock() {
+        if state.active.is_none() {
+            to_display = Some(prompt.clone());
+            state.active = Some(QueuedConsent {
+                request: prompt,
+                tx,
+            });
+            accepted = true;
+        } else if state.queue.len() < MAX_QUEUED_CONSENTS {
+            state.queue.push_back(QueuedConsent {
+                request: prompt,
+                tx,
+            });
+            accepted = true;
+        } else {
+            let _ = tx.send(ConsentDecision::Deny);
+        }
+    }
+
+    if let Some(display) = to_display {
+        sync_active_consent_signal(Some(display));
+    }
+    accepted.then_some(rx)
+}
+
 async fn request_user_consent(prompt: PendingConsentRequest) -> ConsentDecision {
     let id = prompt.request_id.clone();
-    let site_key = prompt.site_key.clone();
-    let (tx, rx) = oneshot::channel();
-    if let Ok(mut waiters) = CONSENT_WAITERS.lock() {
-        waiters.insert(id.clone(), (site_key, tx));
-    }
-    *PENDING_NSITE_CONSENT.write() = Some(prompt);
-    match rx.await {
+    let Some(rx) = enqueue_consent_prompt(prompt) else {
+        return ConsentDecision::Deny;
+    };
+    let mut guard = ConsentCancelGuard {
+        request_id: Some(id),
+    };
+    let decision = match rx.await {
         Ok(decision) => decision,
         Err(_) => ConsentDecision::Deny,
-    }
+    };
+    guard.request_id = None;
+    decision
 }
 
 /// Handle a single RPC request from a sandboxed nsite/napplet.
@@ -614,5 +736,77 @@ async fn ensure_consent(
             }
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_prompt(id: &str, site: &str) -> PendingConsentRequest {
+        PendingConsentRequest {
+            request_id: id.to_string(),
+            site_key: site.to_string(),
+            site_title: format!("Site {site}"),
+            method: "getPublicKey".to_string(),
+            event_kind: None,
+            summary: "Read pubkey".to_string(),
+            preview_json: None,
+            is_high_risk: false,
+            is_payment: false,
+            payment_invoice: None,
+            payment_amount_sats: None,
+        }
+    }
+
+    fn active_request_id() -> Option<String> {
+        CONSENT_QUEUE
+            .lock()
+            .unwrap()
+            .active
+            .as_ref()
+            .map(|a| a.request.request_id.clone())
+    }
+
+    #[test]
+    fn consent_queue_preserves_fifo_order_and_handles_cancellation_and_reset() {
+        reset_broker_state();
+
+        // 1. Concurrent prompts queue FIFO without clobbering the active prompt.
+        let mut rx1 = enqueue_consent_prompt(sample_prompt("req-1", "site-a")).unwrap();
+        let mut rx2 = enqueue_consent_prompt(sample_prompt("req-2", "site-a")).unwrap();
+        let mut rx3 = enqueue_consent_prompt(sample_prompt("req-3", "site-b")).unwrap();
+        assert_eq!(active_request_id().as_deref(), Some("req-1"));
+
+        // Resolving req-1 delivers its decision and promotes req-2.
+        respond_to_consent("req-1", ConsentDecision::AllowOnce);
+        assert_eq!(rx1.try_recv().unwrap(), Some(ConsentDecision::AllowOnce));
+        assert_eq!(active_request_id().as_deref(), Some("req-2"));
+
+        // Cancelling site-a denies active req-2 and promotes site-b's req-3.
+        cancel_site_consents("site-a");
+        assert_eq!(rx2.try_recv().unwrap(), Some(ConsentDecision::Deny));
+        assert_eq!(active_request_id().as_deref(), Some("req-3"));
+
+        // Resetting broker denies all remaining active & queued waiters cleanly.
+        let mut rx4 = enqueue_consent_prompt(sample_prompt("req-4", "site-c")).unwrap();
+        reset_broker_state();
+        assert_eq!(rx3.try_recv().unwrap(), Some(ConsentDecision::Deny));
+        assert_eq!(rx4.try_recv().unwrap(), Some(ConsentDecision::Deny));
+        assert_eq!(active_request_id(), None);
+
+        // 2. Dropping a waiter's cancel guard removes it and promotes the next queued item.
+        let _rx5 = enqueue_consent_prompt(sample_prompt("req-5", "site-d")).unwrap();
+        let mut rx6 = enqueue_consent_prompt(sample_prompt("req-6", "site-d")).unwrap();
+        assert_eq!(active_request_id().as_deref(), Some("req-5"));
+        {
+            let _guard = ConsentCancelGuard {
+                request_id: Some("req-5".to_string()),
+            };
+        }
+        assert_eq!(active_request_id().as_deref(), Some("req-6"));
+        respond_to_consent("req-6", ConsentDecision::AllowForSite);
+        assert_eq!(rx6.try_recv().unwrap(), Some(ConsentDecision::AllowForSite));
+        assert_eq!(active_request_id(), None);
     }
 }

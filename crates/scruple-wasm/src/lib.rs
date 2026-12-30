@@ -78,6 +78,7 @@ struct HostCallbacks {
     idb_repair_primary: Function,
     idb_delete: Function,
     idb_has_external_rev_bump: Function,
+    idb_promote_staged: Function,
 }
 
 type WorkerHost = ScrupleEngineHost<
@@ -301,6 +302,10 @@ impl ScrupleTransport for WorkerScrupleTransport {
     async fn post_json(&self, url: &str, body_json: &str) -> Result<HttpResponse, TransportError> {
         self.send_request("POST", url, Some(body_json)).await
     }
+
+    async fn sleep_ms(&self, ms: u64) {
+        sleep_ms(ms.min(u32::MAX as u64) as u32).await;
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -424,6 +429,39 @@ impl ScrupleStorage for WorkerIdbScrupleStorage {
             .and_then(|v| v.as_bool())
             .unwrap_or(false)
     }
+
+    async fn promote_staged_vault_blobs(
+        &self,
+        _owner_pubkey: &str,
+        ecash_live_key: &str,
+        ecash_stage_key: &str,
+        onchain_live_key: &str,
+        onchain_stage_key: &str,
+    ) -> ScrupleResult<()> {
+        let func = CALLBACKS
+            .with(|c| c.borrow().as_ref().map(|h| h.idb_promote_staged.clone()))
+            .ok_or_else(|| {
+                ScrupleError::Storage("Scruple worker IDB callbacks not initialized".into())
+            })?;
+        let args = js_sys::Array::new();
+        args.push(&JsValue::from_str(&sanitize_blob_key(ecash_live_key)));
+        args.push(&JsValue::from_str(&sanitize_blob_key(ecash_stage_key)));
+        args.push(&JsValue::from_str(&sanitize_blob_key(onchain_live_key)));
+        args.push(&JsValue::from_str(&sanitize_blob_key(onchain_stage_key)));
+        let val = func.apply(&JsValue::NULL, &args).map_err(|e| {
+            ScrupleError::Storage(format!(
+                "idbPromoteStaged call failed: {}",
+                js_err_to_string(e)
+            ))
+        })?;
+        JsFuture::from(Promise::from(val)).await.map_err(|e| {
+            ScrupleError::Storage(format!(
+                "idbPromoteStaged rejected: {}",
+                js_err_to_string(e)
+            ))
+        })?;
+        Ok(())
+    }
 }
 
 /// Register JS worker event emitter, fetch, sleep, and IndexedDB callbacks once on load.
@@ -439,6 +477,7 @@ pub fn scruple_wasm_init(
     idb_repair_primary: Function,
     idb_delete: Function,
     idb_has_external_rev_bump: Function,
+    idb_promote_staged: Function,
 ) {
     console_error_panic_hook::set_once();
     CALLBACKS.with(|c| {
@@ -452,6 +491,7 @@ pub fn scruple_wasm_init(
             idb_repair_primary,
             idb_delete,
             idb_has_external_rev_bump,
+            idb_promote_staged,
         });
     });
 }

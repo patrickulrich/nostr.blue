@@ -3,6 +3,7 @@ const CACHE_NAME = 'nostr-blue-v6';
 const NSITE_CACHE_NAME = 'nostr-blue-nsite-v2';
 const SHARE_CACHE_NAME = 'nostr-blue-share-v1';
 const SHARE_TTL_MS = 15 * 60 * 1000;
+const MAX_SHARE_BATCHES = 10;
 const MAX_SHARE_FILES = 20;
 const MAX_SHARE_FILE_BYTES = 100 * 1024 * 1024;
 const MAX_SHARE_BATCH_BYTES = 150 * 1024 * 1024;
@@ -229,38 +230,131 @@ async function pruneExpiredShareEntries() {
     const shareCache = await caches.open(SHARE_CACHE_NAME);
     const keys = await shareCache.keys();
     const cutoff = Date.now() - SHARE_TTL_MS;
-    const expiredPrefixes = [];
+    const expiredPrefixes = new Set();
+    const validBatches = [];
+    const knownMetaPrefixes = new Set();
+
     for (const req of keys) {
       const p = new URL(req.url).pathname;
       if (!p.startsWith('/__share__/') || !p.endsWith('/meta.json')) continue;
+      const prefix = p.slice(0, -'meta.json'.length);
+      knownMetaPrefixes.add(prefix);
       try {
         const resp = await shareCache.match(req);
         const meta = resp ? await resp.json() : null;
         if (!meta || typeof meta.createdAt !== 'number' || meta.createdAt < cutoff) {
-          expiredPrefixes.push(p.slice(0, -'meta.json'.length));
+          expiredPrefixes.add(prefix);
+        } else {
+          validBatches.push({ prefix, createdAt: meta.createdAt });
         }
       } catch (_) {
-        expiredPrefixes.push(p.slice(0, -'meta.json'.length));
+        expiredPrefixes.add(prefix);
       }
     }
-    if (expiredPrefixes.length > 0) {
-      await Promise.all(
-        keys
-          .filter((req) => {
-            const p = new URL(req.url).pathname;
-            return expiredPrefixes.some((prefix) => p.startsWith(prefix));
-          })
-          .map((req) => shareCache.delete(req))
-      );
+
+    // Evict oldest share batches beyond MAX_SHARE_BATCHES so repeated POSTs
+    // cannot grow CacheStorage without bound inside the TTL window.
+    if (validBatches.length > MAX_SHARE_BATCHES) {
+      validBatches.sort((a, b) => a.createdAt - b.createdAt);
+      const excess = validBatches.length - MAX_SHARE_BATCHES;
+      for (let i = 0; i < excess; i++) {
+        expiredPrefixes.add(validBatches[i].prefix);
+      }
+    }
+
+    const toDelete = keys.filter((req) => {
+      const p = new URL(req.url).pathname;
+      if (!p.startsWith('/__share__/')) return false;
+      const match = p.match(/^(\/__share__\/[^/]+\/)/);
+      if (!match) return true;
+      const prefix = match[1];
+      // Delete expired/evicted batches and any orphaned file entries lacking meta.json.
+      return expiredPrefixes.has(prefix) || !knownMetaPrefixes.has(prefix);
+    });
+
+    if (toDelete.length > 0) {
+      await Promise.all(toDelete.map((req) => shareCache.delete(req)));
     }
   } catch (err) {
     console.warn('[SW] Share cache prune skipped:', err);
   }
 }
 
+function isAllowedShareTargetPostOrigin(request) {
+  const fetchSite = (request.headers.get('Sec-Fetch-Site') || '').trim().toLowerCase();
+  const origin = (request.headers.get('Origin') || '').trim();
+
+  // Reject cross-site and cross-origin same-site POSTs.
+  if (fetchSite && fetchSite !== 'same-origin' && fetchSite !== 'none') {
+    return false;
+  }
+
+  // If Origin is present, it must match our exact origin (only allowing `Origin: null`
+  // when Sec-Fetch-Site is explicitly `none`, which some browsers send on OS share launches).
+  if (origin && origin !== self.location.origin) {
+    if (!(origin === 'null' && fetchSite === 'none')) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+function isValidShareTargetContentType(request) {
+  const rawContentType = (request.headers.get('Content-Type') || '').trim();
+  if (!rawContentType) return false;
+  const mediaType = rawContentType.split(';')[0].trim().toLowerCase();
+  if (mediaType === 'application/x-www-form-urlencoded') {
+    return true;
+  }
+  if (mediaType === 'multipart/form-data') {
+    return /;\s*boundary\s*=\s*(?:"[^"\r\n]+"|[^\s;\r\n]+)/i.test(rawContentType);
+  }
+  return false;
+}
+
 async function handleShareTargetPost(request) {
+  if (!isAllowedShareTargetPostOrigin(request)) {
+    return new Response('Forbidden cross-site share-target request', {
+      status: 403,
+      headers: {
+        'Content-Type': 'text/plain; charset=utf-8',
+        'X-Content-Type-Options': 'nosniff',
+      },
+    });
+  }
+
+  if (!isValidShareTargetContentType(request)) {
+    return new Response('Invalid or missing Content-Type for share-target request', {
+      status: 400,
+      headers: {
+        'Content-Type': 'text/plain; charset=utf-8',
+        'X-Content-Type-Options': 'nosniff',
+      },
+    });
+  }
+
+  let formData;
   try {
-    const formData = await request.formData();
+    formData = await request.formData();
+  } catch (err) {
+    console.warn('[SW] Malformed share_target form payload:', err);
+    return new Response('Malformed share-target form payload', {
+      status: 400,
+      headers: {
+        'Content-Type': 'text/plain; charset=utf-8',
+        'X-Content-Type-Options': 'nosniff',
+      },
+    });
+  }
+
+  let shareCache = null;
+  const writtenKeys = [];
+  try {
+    // Prune expired/excess share entries on every POST so cache stays bounded
+    // even across long-lived service worker sessions without `activate`.
+    await pruneExpiredShareEntries();
+
     const title = clampShareString(formData.get('title'));
     const text = clampShareString(formData.get('text'));
     const url = clampShareString(formData.get('url'));
@@ -269,7 +363,7 @@ async function handleShareTargetPost(request) {
       .filter((entry) => entry && typeof entry === 'object' && typeof entry.arrayBuffer === 'function' && entry.size > 0);
 
     const shareId = generateShareId();
-    const shareCache = await caches.open(SHARE_CACHE_NAME);
+    shareCache = await caches.open(SHARE_CACHE_NAME);
     const filesMeta = [];
     let totalBytes = 0;
 
@@ -306,7 +400,21 @@ async function handleShareTargetPost(request) {
       }
 
       const buf = await file.arrayBuffer();
+      if (buf.byteLength > MAX_SHARE_FILE_BYTES || totalBytes + buf.byteLength > MAX_SHARE_BATCH_BYTES) {
+        filesMeta.push({
+          id: fileId,
+          cacheKey: '',
+          name,
+          mimeType,
+          sizeBytes: buf.byteLength,
+          error: buf.byteLength > MAX_SHARE_FILE_BYTES
+            ? 'File exceeds 100 MB limit'
+            : 'Shared batch exceeds 150 MB total limit',
+        });
+        continue;
+      }
       totalBytes += buf.byteLength;
+      writtenKeys.push(cacheKey);
       await shareCache.put(
         cacheKey,
         new Response(buf, {
@@ -338,6 +446,7 @@ async function handleShareTargetPost(request) {
       });
     }
 
+    const metaKey = `/__share__/${shareId}/meta.json`;
     const meta = {
       id: shareId,
       createdAt: Date.now(),
@@ -346,8 +455,9 @@ async function handleShareTargetPost(request) {
       url,
       files: filesMeta,
     };
+    writtenKeys.push(metaKey);
     await shareCache.put(
-      `/__share__/${shareId}/meta.json`,
+      metaKey,
       new Response(JSON.stringify(meta), {
         status: 200,
         headers: {
@@ -360,6 +470,9 @@ async function handleShareTargetPost(request) {
     return Response.redirect(`/share?id=${encodeURIComponent(shareId)}`, 303);
   } catch (err) {
     console.warn('[SW] Failed to process share_target POST:', err);
+    if (shareCache && writtenKeys.length > 0) {
+      await Promise.allSettled(writtenKeys.map((key) => shareCache.delete(key)));
+    }
     return Response.redirect('/share', 303);
   }
 }

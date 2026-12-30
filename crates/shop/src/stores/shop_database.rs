@@ -170,11 +170,26 @@ pub struct PersistedShopReceipt {
     pub paid_at: u64,
 }
 
-fn active_account_scope() -> Option<String> {
-    auth_store::get_pubkey()
+static LAST_ACTIVE_CART_KEY: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+fn account_scope_from_str(account: Option<&str>) -> Option<String> {
+    account
         .map(|pk| pk.trim().to_ascii_lowercase())
         .filter(|pk| pk.len() >= 16 && pk.bytes().all(|b| b.is_ascii_hexdigit()))
         .map(|pk| pk[..16].to_string())
+}
+
+fn active_account_scope() -> Option<String> {
+    let pk = auth_store::get_pubkey();
+    account_scope_from_str(pk.as_deref())
+}
+
+/// Deterministic per-account cart storage key for an explicit pubkey (or guest when `None`).
+pub fn cart_storage_key_for_account(account: Option<&str>) -> String {
+    match account_scope_from_str(account) {
+        Some(scope) => format!("{CART_STORAGE_PREFIX}:{scope}"),
+        None => format!("{CART_STORAGE_PREFIX}:guest"),
+    }
 }
 
 fn cart_storage_key() -> String {
@@ -182,6 +197,42 @@ fn cart_storage_key() -> String {
         Some(scope) => format!("{CART_STORAGE_PREFIX}:{scope}"),
         None => format!("{CART_STORAGE_PREFIX}:guest"),
     }
+}
+
+fn record_last_active_cart_key(key: &str) {
+    *LAST_ACTIVE_CART_KEY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(key.to_string());
+}
+
+fn take_last_active_cart_key() -> Option<String> {
+    LAST_ACTIVE_CART_KEY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+}
+
+/// Compute the cart storage keys that should be deleted when logging out `account`.
+/// Uses the explicit logged-out `account` pubkey (and any tracked non-guest active
+/// key) so logging out an authenticated user never deletes `:guest` instead.
+fn logout_cart_keys_to_delete(account: Option<&str>, last_active_key: Option<String>) -> Vec<String> {
+    let mut keys = Vec::new();
+    let guest_key = format!("{CART_STORAGE_PREFIX}:guest");
+    if account_scope_from_str(account).is_some() {
+        let explicit = cart_storage_key_for_account(account);
+        keys.push(explicit.clone());
+        if let Some(last) = last_active_key
+            && last != explicit
+            && last != guest_key
+        {
+            keys.push(last);
+        }
+    } else if let Some(last) = last_active_key {
+        keys.push(last);
+    } else {
+        keys.push(guest_key);
+    }
+    keys
 }
 
 /// Cross-platform per-account orders, rumor log, receipts & encrypted presets database.
@@ -837,6 +888,7 @@ impl ShopDatabase {
 /// Save shopping cart items to per-account local storage.
 pub fn save_persisted_cart(items: &[CartItem]) {
     let key = cart_storage_key();
+    record_last_active_cart_key(&key);
     if items.is_empty() {
         let _ = crate::platform::storage::delete(&key);
     } else if let Err(e) = crate::platform::storage::set(&key, &items) {
@@ -846,12 +898,25 @@ pub fn save_persisted_cart(items: &[CartItem]) {
 
 /// Load persisted shopping cart items from per-account local storage.
 pub fn load_persisted_cart() -> Vec<CartItem> {
-    crate::platform::storage::get(&cart_storage_key()).unwrap_or_default()
+    let key = cart_storage_key();
+    record_last_active_cart_key(&key);
+    crate::platform::storage::get(&key).unwrap_or_default()
 }
 
-/// Delete persisted cart storage for the active account (called on logout).
+/// Delete persisted cart storage for an explicit account (called from logout sync hook
+/// with the logged-out pubkey, after `clear_auth()` has already cleared `AUTH_STATE`).
+pub fn clear_persisted_cart_for_account(account: Option<&str>) {
+    let last_key = take_last_active_cart_key();
+    for key in logout_cart_keys_to_delete(account, last_key) {
+        let _ = crate::platform::storage::delete(&key);
+    }
+}
+
+/// Delete persisted cart storage for the currently active account (or last tracked key).
+#[allow(dead_code)]
 pub fn clear_persisted_cart() {
-    let _ = crate::platform::storage::delete(&cart_storage_key());
+    let pk = auth_store::get_pubkey();
+    clear_persisted_cart_for_account(pk.as_deref());
 }
 
 #[cfg(test)]
@@ -914,5 +979,33 @@ mod tests {
             order_rumor_record_key(&key, "AAAA"),
             format!("{key}::aaaa")
         );
+    }
+
+    #[test]
+    fn logout_cart_keys_targets_logged_out_account_not_guest() {
+        let user_pk = "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899";
+        let expected_user_key = format!("{CART_STORAGE_PREFIX}:aabbccddeeff0011");
+        assert_eq!(cart_storage_key_for_account(Some(user_pk)), expected_user_key);
+        assert_eq!(
+            cart_storage_key_for_account(None),
+            format!("{CART_STORAGE_PREFIX}:guest")
+        );
+
+        // When logout passes explicit outgoing pubkey after clear_auth(), delete ONLY that
+        // user's key — never `:guest`.
+        let keys = logout_cart_keys_to_delete(
+            Some(user_pk),
+            Some(format!("{CART_STORAGE_PREFIX}:guest")),
+        );
+        assert_eq!(keys, vec![expected_user_key.clone()]);
+
+        // When logout has no explicit pubkey, fall back to the tracked active account key
+        // rather than blindly deleting `:guest`.
+        let tracked = logout_cart_keys_to_delete(None, Some(expected_user_key.clone()));
+        assert_eq!(tracked, vec![expected_user_key]);
+
+        // Only delete `:guest` when neither explicit pubkey nor tracked key is present.
+        let guest_only = logout_cart_keys_to_delete(None, None);
+        assert_eq!(guest_only, vec![format!("{CART_STORAGE_PREFIX}:guest")]);
     }
 }

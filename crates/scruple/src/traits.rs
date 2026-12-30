@@ -50,6 +50,10 @@ pub trait ScrupleTransport {
     async fn verify_untrusted_gateway_dns(&self, _url: &str) -> Result<(), String> {
         Ok(())
     }
+
+    /// Optional bounded async delay used for multi-guardian BFT propagation backoff.
+    /// Defaults to a no-op so deterministic unit tests run without wall-clock sleeps.
+    async fn sleep_ms(&self, _ms: u64) {}
 }
 
 /// Encrypted key-value persistence backend (IndexedDB on Web, atomic `.enc` file on Native).

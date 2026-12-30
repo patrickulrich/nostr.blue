@@ -10,6 +10,7 @@ use std::str::FromStr;
 use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig, URL_SAFE};
 use base64::engine::DecodePaddingMode;
 use base64::{alphabet, Engine as _};
+use bech32::primitives::decode::CheckedHrpstring;
 use bech32::{Bech32m, Hrp};
 use nostr::nips::nip19::{FromBech32, Nip19Profile, ToBech32};
 use nostr::types::url::RelayUrl;
@@ -726,10 +727,13 @@ impl CashuPaymentRequest {
     }
 
     fn from_creqb_str(raw: &str) -> Result<Self, String> {
-        let (hrp, data) = bech32::decode(raw).map_err(|e| format!("Invalid bech32m creqb: {e}"))?;
+        let checked = CheckedHrpstring::new::<Bech32m>(raw)
+            .map_err(|e| format!("Invalid bech32m creqb: {e}"))?;
+        let hrp = checked.hrp();
         if !hrp.as_str().eq_ignore_ascii_case(CREQ_B_HRP) {
             return Err("Invalid creqb HRP".into());
         }
+        let data: Vec<u8> = checked.byte_iter().collect();
         let mut pos = 0usize;
         let mut req = Self::default();
         while let Some((tag, value)) = read_tlv(&data, &mut pos)? {
@@ -912,8 +916,7 @@ fn encode_tag_tuple(tag: &[String]) -> Result<Vec<u8>, String> {
 fn decode_nut26_transport(bytes: &[u8]) -> Result<CashuTransport, String> {
     let mut pos = 0usize;
     let mut kind: Option<u8> = None;
-    let mut pubkey: Option<Vec<u8>> = None;
-    let mut http_target: Option<String> = None;
+    let mut raw_target: Option<Vec<u8>> = None;
     let mut tags: Vec<(String, Vec<String>)> = Vec::new();
 
     while let Some((tag, value)) = read_tlv(bytes, &mut pos)? {
@@ -924,20 +927,12 @@ fn decode_nut26_transport(bytes: &[u8]) -> Result<CashuTransport, String> {
                 }
                 kind = Some(value[0]);
             }
-            0x02 => match kind {
-                Some(0x00) => {
-                    if value.len() != 32 {
-                        return Err("Invalid NUT-26 nostr pubkey length".into());
-                    }
-                    pubkey = Some(value);
+            0x02 => {
+                if raw_target.is_some() {
+                    return Err("Duplicate NUT-26 transport target".into());
                 }
-                Some(0x01) => {
-                    http_target = Some(
-                        String::from_utf8(value).map_err(|_| "Invalid UTF-8 in http target")?,
-                    );
-                }
-                _ => return Err("Invalid NUT-26 transport target".into()),
-            },
+                raw_target = Some(value);
+            }
             0x03 => tags.push(decode_tag_tuple(&value)?),
             _ => {}
         }
@@ -951,7 +946,10 @@ fn decode_nut26_transport(bytes: &[u8]) -> Result<CashuTransport, String> {
 
     match transport_type {
         CashuTransportType::Nostr => {
-            let pk_bytes = pubkey.ok_or("Missing NUT-26 nostr pubkey")?;
+            let pk_bytes = raw_target.ok_or("Missing NUT-26 nostr pubkey")?;
+            if pk_bytes.len() != 32 {
+                return Err("Invalid NUT-26 nostr pubkey length".into());
+            }
             let pk = NostrPublicKey::from_slice(&pk_bytes)
                 .map_err(|e| format!("Invalid nostr pubkey: {e}"))?;
             let relays: Vec<RelayUrl> = tags
@@ -980,7 +978,9 @@ fn decode_nut26_transport(bytes: &[u8]) -> Result<CashuTransport, String> {
             })
         }
         CashuTransportType::HttpPost => {
-            let target = http_target.ok_or("Missing NUT-26 http target")?;
+            let target_bytes = raw_target.ok_or("Missing NUT-26 http target")?;
+            let target =
+                String::from_utf8(target_bytes).map_err(|_| "Invalid UTF-8 in http target")?;
             let out_tags = tags
                 .into_iter()
                 .map(|(k, mut vals)| {
@@ -1004,8 +1004,14 @@ fn encode_nut26_transport(t: &CashuTransport) -> Result<Vec<u8>, String> {
     match t._type {
         CashuTransportType::Nostr => {
             write_tlv(&mut out, 0x01, &[0x00])?;
+            let raw_target = t.target.trim();
+            let stripped = raw_target
+                .get(..6)
+                .filter(|p| p.eq_ignore_ascii_case("nostr:"))
+                .map(|_| &raw_target[6..])
+                .unwrap_or(raw_target);
             let (public_key, mut all_relays) = if let Ok(profile) =
-                Nip19Profile::from_bech32(t.target.trim())
+                Nip19Profile::from_bech32(stripped)
             {
                 (
                     profile.public_key,
@@ -1015,7 +1021,11 @@ fn encode_nut26_transport(t: &CashuTransport) -> Result<Vec<u8>, String> {
                         .map(|r| r.to_string())
                         .collect::<Vec<_>>(),
                 )
-            } else if let Ok(pk) = NostrPublicKey::parse(t.target.trim()) {
+            } else if let Ok(pk) = NostrPublicKey::from_bech32(stripped) {
+                (pk, Vec::new())
+            } else if let Ok(pk) = NostrPublicKey::from_hex(stripped) {
+                (pk, Vec::new())
+            } else if let Ok(pk) = NostrPublicKey::parse(stripped) {
                 (pk, Vec::new())
             } else {
                 return Err(format!(
@@ -1246,5 +1256,69 @@ mod tests {
             .expect("decoded nprofile");
         assert_eq!(profile.public_key, keys.public_key());
         assert_eq!(profile.relays.len(), 1);
+
+        // Uppercase NPUB1... and nostr:npub1... targets must also encode cleanly
+        let mut upper_req = req.clone();
+        upper_req.transports[0].target = keys.public_key().to_bech32().unwrap().to_ascii_uppercase();
+        let creqb_upper = upper_req.to_creqb_string().expect("encode uppercase NPUB");
+        let decoded_upper = CashuPaymentRequest::from_str(&creqb_upper).expect("decode uppercase NPUB");
+        let profile_upper = Nip19Profile::from_bech32(&decoded_upper.transports[0].target).unwrap();
+        assert_eq!(profile_upper.public_key, keys.public_key());
+    }
+
+    #[test]
+    fn nut26_supports_reordered_transport_subtlvs_rejects_duplicate_targets_and_plain_bech32() {
+        let keys = nostr::key::Keys::generate();
+        let pk_bytes = keys.public_key().to_bytes();
+
+        // 1. Reordered Nostr transport sub-TLVs: 0x03 (tag), then 0x02 (target), then 0x01 (kind)
+        let mut nostr_t = Vec::new();
+        write_tlv(
+            &mut nostr_t,
+            0x03,
+            &encode_tag_tuple(&["r".into(), "wss://relay.example.com".into()]).unwrap(),
+        )
+        .unwrap();
+        write_tlv(&mut nostr_t, 0x02, &pk_bytes).unwrap();
+        write_tlv(&mut nostr_t, 0x01, &[0x00]).unwrap();
+        let decoded_nostr = decode_nut26_transport(&nostr_t).expect("reordered nostr sub-TLVs");
+        assert_eq!(decoded_nostr._type, CashuTransportType::Nostr);
+        let profile = Nip19Profile::from_bech32(&decoded_nostr.target).unwrap();
+        assert_eq!(profile.public_key, keys.public_key());
+        assert_eq!(profile.relays.len(), 1);
+
+        // 2. Reordered HTTP POST transport sub-TLVs: 0x02 (target) before 0x01 (kind)
+        let mut http_t = Vec::new();
+        write_tlv(&mut http_t, 0x02, b"https://pay.example.com/cb").unwrap();
+        write_tlv(&mut http_t, 0x01, &[0x01]).unwrap();
+        let decoded_http = decode_nut26_transport(&http_t).expect("reordered http sub-TLVs");
+        assert_eq!(decoded_http._type, CashuTransportType::HttpPost);
+        assert_eq!(decoded_http.target, "https://pay.example.com/cb");
+
+        // 3. Duplicate 0x02 target sub-TLVs must be rejected
+        let mut dup_t = Vec::new();
+        write_tlv(&mut dup_t, 0x01, &[0x00]).unwrap();
+        write_tlv(&mut dup_t, 0x02, &pk_bytes).unwrap();
+        write_tlv(&mut dup_t, 0x02, &pk_bytes).unwrap();
+        let dup_err = decode_nut26_transport(&dup_t).unwrap_err();
+        assert!(
+            dup_err.contains("Duplicate"),
+            "expected duplicate target error, got: {dup_err}"
+        );
+
+        // 4. Plain Bech32 checksum (non-Bech32m) on creqb1 MUST be rejected
+        let mut payload = Vec::new();
+        write_tlv(&mut payload, 0x02, &1000u64.to_be_bytes()).unwrap();
+        let hrp = bech32::Hrp::parse(CREQ_B_HRP).unwrap();
+        let plain_bech32 = bech32::encode::<bech32::Bech32>(hrp, &payload).unwrap();
+        let bech32m_valid = bech32::encode::<bech32::Bech32m>(hrp, &payload).unwrap();
+        assert!(
+            CashuPaymentRequest::from_str(&plain_bech32).is_err(),
+            "creqb1 with plain Bech32 checksum must be rejected"
+        );
+        assert_eq!(
+            CashuPaymentRequest::from_str(&bech32m_valid).unwrap().amount,
+            Some(1000)
+        );
     }
 }

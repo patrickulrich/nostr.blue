@@ -24,9 +24,18 @@ pub(super) fn is_unknown_quote_error(e: &CashuEngineError) -> bool {
 }
 
 pub(super) fn payment_method_for_unstored_quote(tracked: Option<&MintQuoteInfo>) -> &'static str {
-    match tracked {
-        Some(info) if super::super::onchain::validate_btc_address(info.invoice.trim()) => "onchain",
-        _ => "bolt11",
+    let Some(info) = tracked else {
+        return "bolt11";
+    };
+    let req = info.invoice.trim();
+    let lower = req.to_ascii_lowercase();
+    let stripped = lower.strip_prefix("lightning:").unwrap_or(lower.as_str());
+    if stripped.starts_with("lno1") {
+        "bolt12"
+    } else if super::super::onchain::validate_btc_address(req) {
+        "onchain"
+    } else {
+        "bolt11"
     }
 }
 
@@ -726,14 +735,14 @@ pub async fn mint_all_pending_quotes() -> (usize, u64) {
                             );
                         }
                     }
-                    if !minted.completed_quote_ids.is_empty() {
-                        super::super::signals::PENDING_MINT_QUOTES
-                            .resolve()
-                            .data()
-                            .write()
-                            .retain(|q| !minted.completed_quote_ids.contains(&q.quote_id));
-                    }
                     let _ = cashu_cdk_bridge::sync_wallet_state_for_mint(&mint_url_norm).await;
+                }
+                if !minted.completed_quote_ids.is_empty() {
+                    super::super::signals::PENDING_MINT_QUOTES
+                        .resolve()
+                        .data()
+                        .write()
+                        .retain(|q| !minted.completed_quote_ids.contains(&q.quote_id));
                 }
                 total_minted_sats = total_minted_sats.saturating_add(minted.total_sats);
             }
@@ -757,6 +766,34 @@ pub async fn mint_all_pending_quotes() -> (usize, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn payment_method_for_unstored_quote_detects_bolt12_onchain_and_bolt11() {
+        let make_info = |invoice: &str| MintQuoteInfo {
+            quote_id: "q1".to_string(),
+            mint_url: "https://mint.example.com".to_string(),
+            amount: 1000,
+            invoice: invoice.to_string(),
+            expiry: None,
+        };
+        assert_eq!(
+            payment_method_for_unstored_quote(Some(&make_info("lno1qgsqvgnwgcg35z6ee2h3yczraddm72xrfua9uve2rlrm9deu7xyfzrcgqgn3qz"))),
+            "bolt12"
+        );
+        assert_eq!(
+            payment_method_for_unstored_quote(Some(&make_info("LIGHTNING:LNO1QGSQVGNWGCG35Z6EE2H3YCZRADDM72XRFUA9"))),
+            "bolt12"
+        );
+        assert_eq!(
+            payment_method_for_unstored_quote(Some(&make_info("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4"))),
+            "onchain"
+        );
+        assert_eq!(
+            payment_method_for_unstored_quote(Some(&make_info("lnbc10u1p..."))),
+            "bolt11"
+        );
+        assert_eq!(payment_method_for_unstored_quote(None), "bolt11");
+    }
 
     #[test]
     fn only_unknown_quote_gates_the_key_search_fallback() {

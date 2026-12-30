@@ -538,6 +538,7 @@ pub fn ZapGoalsHome() -> Element {
                                 event_id: Some(goal.goal.event_id.clone()),
                                 initial_amount: Some(21),
                                 relay_hints: Some(goal.goal.relays.clone()),
+                                lightning_only: true,
                                 on_close: move |_| {
                                     selected_goal.set(None);
                                     refresh.call(());

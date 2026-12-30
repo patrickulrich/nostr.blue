@@ -7,8 +7,30 @@
 use super::*;
 use crate::stores::shop_database::{clear_persisted_cart, load_persisted_cart, save_persisted_cart};
 
+fn cart_occurrence_matches(item_occ: Option<&str>, target_occ: Option<&str>) -> bool {
+    let norm = |s: Option<&str>| -> Option<String> {
+        s.map(str::trim).filter(|v| !v.is_empty()).map(|v| {
+            nostrblue_protocol::nip99_commerce::normalize_coordinate(v)
+                .unwrap_or_else(|| v.to_ascii_lowercase())
+        })
+    };
+    norm(item_occ) == norm(target_occ)
+}
+
+/// Returns `true` if `item` matches the exact cart lane `(product.naddr, event_occurrence_coord)`
+/// so dual shipped + pickup or multi-occurrence Event Market lanes never collide (`CM-PROD-14`).
+pub fn cart_item_matches_lane(
+    item: &CartItem,
+    naddr: &str,
+    event_occurrence_coord: Option<&str>,
+) -> bool {
+    item.product.naddr == naddr
+        && cart_occurrence_matches(item.event_occurrence_coord.as_deref(), event_occurrence_coord)
+}
+
 /// Restore persisted cart items into memory (called on shop store initialization).
 pub fn restore_persisted_cart() {
+    ensure_shop_reset_hook_registered();
     let saved = load_persisted_cart();
     if !saved.is_empty() && CART_ITEMS.peek().is_empty() {
         *CART_ITEMS.write() = saved;
@@ -97,6 +119,7 @@ pub fn add_to_cart_with_context(
     event_occurrence_coord: Option<String>,
     fulfillment_mode: Option<String>,
 ) {
+    ensure_shop_reset_hook_registered();
     if let Err(reason) = validate_product_for_cart(&product) {
         log::warn!("Refusing to add product {} to cart: {reason}", product.coordinate);
         return;
@@ -107,10 +130,10 @@ pub fn add_to_cart_with_context(
         return;
     }
     let mut items = CART_ITEMS.write();
-    if let Some(existing) = items.iter_mut().find(|item| {
-        item.product.naddr == product.naddr
-            && item.event_occurrence_coord == event_occurrence_coord
-    }) {
+    if let Some(existing) = items
+        .iter_mut()
+        .find(|item| cart_item_matches_lane(item, &product.naddr, event_occurrence_coord.as_deref()))
+    {
         let next = existing.quantity.saturating_add(qty);
         existing.quantity = match max_stock {
             Some(s) => next.min(s),
@@ -140,13 +163,18 @@ pub fn add_to_cart_with_context(
     recalculate_cart_total();
 }
 
-/// Update quantity for a cart item. Strictly honors `stock == Some(0)` as out-of-stock
-/// (never unlimited) and removes non-purchasable / Variable parent items cleanly.
-pub fn update_cart_quantity(naddr: &str, quantity: u32) {
-    let mut items = CART_ITEMS.write();
+fn update_cart_quantity_in_vec(
+    items: &mut Vec<CartItem>,
+    naddr: &str,
+    event_occurrence_coord: Option<&str>,
+    quantity: u32,
+) {
     if quantity == 0 {
-        items.retain(|item| item.product.naddr != naddr);
-    } else if let Some(idx) = items.iter().position(|item| item.product.naddr == naddr) {
+        items.retain(|item| !cart_item_matches_lane(item, naddr, event_occurrence_coord));
+    } else if let Some(idx) = items
+        .iter()
+        .position(|item| cart_item_matches_lane(item, naddr, event_occurrence_coord))
+    {
         let non_purchasable = !items[idx].product.is_purchasable()
             || items[idx].product.stock == Some(0)
             || items[idx].product.product_type == ProductType::Variable;
@@ -159,6 +187,14 @@ pub fn update_cart_quantity(naddr: &str, quantity: u32) {
             };
         }
     }
+}
+
+/// Update quantity for a specific cart lane `(naddr, event_occurrence_coord)`.
+/// Strictly honors `stock == Some(0)` as out-of-stock (never unlimited) and removes
+/// non-purchasable / Variable parent items cleanly (`CM-PROD-14`).
+pub fn update_cart_quantity(naddr: &str, event_occurrence_coord: Option<&str>, quantity: u32) {
+    let mut items = CART_ITEMS.write();
+    update_cart_quantity_in_vec(&mut items, naddr, event_occurrence_coord, quantity);
     let snapshot = items.clone();
     drop(items);
     save_persisted_cart(&snapshot);
@@ -201,10 +237,18 @@ pub fn clamp_cart_item_to_stock(coordinate: &str, available_stock: u32) {
     }
 }
 
-/// Remove an item from the cart.
-pub fn remove_from_cart(naddr: &str) {
+fn remove_from_cart_in_vec(
+    items: &mut Vec<CartItem>,
+    naddr: &str,
+    event_occurrence_coord: Option<&str>,
+) {
+    items.retain(|item| !cart_item_matches_lane(item, naddr, event_occurrence_coord));
+}
+
+/// Remove a specific cart lane `(naddr, event_occurrence_coord)` from the cart (`CM-PROD-14`).
+pub fn remove_from_cart(naddr: &str, event_occurrence_coord: Option<&str>) {
     let mut items = CART_ITEMS.write();
-    items.retain(|item| item.product.naddr != naddr);
+    remove_from_cart_in_vec(&mut items, naddr, event_occurrence_coord);
     let snapshot = items.clone();
     drop(items);
     if snapshot.is_empty() {
@@ -215,18 +259,36 @@ pub fn remove_from_cart(naddr: &str) {
     recalculate_cart_total();
 }
 
-/// Set shipping option for a cart item (normalizing to canonical `30406:<lower_pk>:<exact_d>`).
-pub fn set_cart_item_shipping(naddr: &str, shipping_ref: Option<String>) {
+fn set_cart_item_shipping_in_vec(
+    items: &mut [CartItem],
+    naddr: &str,
+    event_occurrence_coord: Option<&str>,
+    shipping_ref: Option<String>,
+) {
     let normalized = shipping_ref.and_then(|s| {
         canonicalize_shipping_coord(&s).or_else(|| {
             let t = s.trim();
             (!t.is_empty()).then(|| t.to_string())
         })
     });
-    let mut items = CART_ITEMS.write();
-    if let Some(item) = items.iter_mut().find(|item| item.product.naddr == naddr) {
+    if let Some(item) = items
+        .iter_mut()
+        .find(|item| cart_item_matches_lane(item, naddr, event_occurrence_coord))
+    {
         item.selected_shipping = normalized;
     }
+}
+
+/// Set shipping option for a specific cart lane `(naddr, event_occurrence_coord)`
+/// (normalizing to canonical `30406:<lower_pk>:<exact_d>` — `CM-PROD-14`).
+#[allow(dead_code)]
+pub fn set_cart_item_shipping(
+    naddr: &str,
+    event_occurrence_coord: Option<&str>,
+    shipping_ref: Option<String>,
+) {
+    let mut items = CART_ITEMS.write();
+    set_cart_item_shipping_in_vec(&mut items, naddr, event_occurrence_coord, shipping_ref);
     let snapshot = items.clone();
     drop(items);
     save_persisted_cart(&snapshot);
@@ -289,8 +351,11 @@ pub fn remove_cart_items_for_batch(checked_out: &[CartItem]) {
     let mut items = CART_ITEMS.write();
     items.retain(|item| {
         !checked_out.iter().any(|done| {
-            done.product.naddr == item.product.naddr
-                && done.event_occurrence_coord == item.event_occurrence_coord
+            cart_item_matches_lane(
+                item,
+                &done.product.naddr,
+                done.event_occurrence_coord.as_deref(),
+            )
         })
     });
     let snapshot = items.clone();
@@ -765,5 +830,62 @@ mod tests {
                 .unwrap();
         assert_eq!(base, 2_000);
         assert_eq!(extra, 1_100);
+    }
+
+    #[test]
+    fn cart_mutations_isolate_shipped_and_event_occurrence_lanes_for_same_product() {
+        let org = "b".repeat(64);
+        let prod = make_product("bread", 4_000.0);
+        let naddr = prod.naddr.clone();
+        let occ_sat = format!("31923:{org}:fair-sat");
+        let occ_sun = format!("31923:{org}:fair-sun");
+        let ship_coord = format!("30406:{}:us-std", "a".repeat(64));
+
+        let mut cart = vec![
+            CartItem {
+                product: prod.clone(),
+                quantity: 1,
+                selected_shipping: None,
+                event_market_coord: None,
+                event_occurrence_coord: None,
+                fulfillment_mode: Some("shipping".into()),
+            },
+            CartItem {
+                product: prod.clone(),
+                quantity: 2,
+                selected_shipping: None,
+                event_market_coord: Some(format!("30409:{org}:fair")),
+                event_occurrence_coord: Some(occ_sat.clone()),
+                fulfillment_mode: Some("pickup".into()),
+            },
+            CartItem {
+                product: prod,
+                quantity: 3,
+                selected_shipping: None,
+                event_market_coord: Some(format!("30409:{org}:fair")),
+                event_occurrence_coord: Some(occ_sun.clone()),
+                fulfillment_mode: Some("pickup".into()),
+            },
+        ];
+
+        // Mutating quantity on Saturday pickup (even with uppercase hex pubkey) MUST NOT alter
+        // shipped or Sunday lanes, while respecting NIP-01 case-sensitive `d`-tags.
+        let occ_sat_upper_pk = format!("31923:{}:fair-sat", org.to_ascii_uppercase());
+        update_cart_quantity_in_vec(&mut cart, &naddr, Some(&occ_sat_upper_pk), 4);
+        assert_eq!(cart[0].quantity, 1);
+        assert_eq!(cart[1].quantity, 4);
+        assert_eq!(cart[2].quantity, 3);
+
+        // Setting shipping on shipped lane (None occurrence) MUST NOT touch pickup lanes.
+        set_cart_item_shipping_in_vec(&mut cart, &naddr, None, Some(ship_coord.clone()));
+        assert_eq!(cart[0].selected_shipping.as_deref(), Some(ship_coord.as_str()));
+        assert_eq!(cart[1].selected_shipping, None);
+        assert_eq!(cart[2].selected_shipping, None);
+
+        // Removing Saturday pickup lane MUST leave shipped and Sunday pickup lanes intact.
+        remove_from_cart_in_vec(&mut cart, &naddr, Some(&occ_sat));
+        assert_eq!(cart.len(), 2);
+        assert_eq!(cart[0].event_occurrence_coord, None);
+        assert_eq!(cart[1].event_occurrence_coord.as_deref(), Some(occ_sun.as_str()));
     }
 }

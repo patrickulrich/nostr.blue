@@ -172,23 +172,30 @@ pub fn parse_xsl_to_grains(input: &str) -> Result<u64, String> {
 // Bech32m Scruple L1 Address Validation (`xsl1p...` / `xsl1z...` + testnet)
 // ============================================================================
 
-/// Validate a Bech32m-encoded Scruple L1 address (`xsl1p...` single-sig v1 or
-/// `xsl1z...` multisig v2; also recognizes `txsl1...` testnet and `dxsl1...` devnet).
+/// Validate a **mainnet** bare Bech32m-encoded Scruple L1 address (`xsl1p...` single-sig v1
+/// or `xsl1z...` multisig v2).
 ///
-/// Verifies BIP-350 SegWit Bech32m checksum, witness version (`Fe32::P` = v1, `Fe32::Z` = v2),
-/// and exact 32-byte witness program (`addr_hash`).
+/// Strictly rejects testnet (`txsl1...`), devnet (`dxsl1...`), and URI-prefixed (`scruple:...`)
+/// inputs, and verifies BIP-350 SegWit Bech32m checksum, witness version (`Fe32::P` = v1,
+/// `Fe32::Z` = v2), and exact 32-byte witness program (`addr_hash`).
 pub fn is_valid_scruple_l1_address(addr: &str) -> bool {
-    parse_scruple_l1_address(addr).is_ok()
+    matches!(parse_scruple_l1_address(addr), Ok((hrp, _, _)) if hrp == "xsl")
 }
 
-/// Parse and validate a Bech32m Scruple L1 address, returning `(hrp, addr_version, addr_hash)`.
+/// Parse and validate a bare Bech32m Scruple L1 address (`xsl1...`, `txsl1...`, or `dxsl1...`),
+/// returning `(hrp, addr_version, addr_hash)`.
+///
+/// Rejects `scruple:` URI prefixes — callers accepting BIP-21 URIs must strip and parse
+/// the URI via `scruple_uri::parse_scruple_input` first.
 pub fn parse_scruple_l1_address(addr: &str) -> Result<(String, u8, [u8; 32]), String> {
     let trimmed = addr.trim();
-    let stripped = trimmed
-        .strip_prefix("scruple:")
-        .or_else(|| trimmed.strip_prefix("SCRUPLE:"))
-        .unwrap_or(trimmed);
-    let (hrp, witness_version, program) = bech32::segwit::decode(stripped)
+    if trimmed.contains(':') {
+        return Err(
+            "Scruple L1 address must not include a URI scheme prefix (expected bare xsl1...)"
+                .to_string(),
+        );
+    }
+    let (hrp, witness_version, program) = bech32::segwit::decode(trimmed)
         .map_err(|e| format!("Invalid Bech32m Scruple address: {e}"))?;
     let hrp_str = hrp.as_str().to_ascii_lowercase();
     if !matches!(hrp_str.as_str(), "xsl" | "txsl" | "dxsl") {
@@ -1351,8 +1358,11 @@ mod tests {
             ("xsl".to_string(), 1, program)
         );
         assert!(is_valid_scruple_l1_address(&valid_v1));
-        assert!(is_valid_scruple_l1_address(&format!("scruple:{valid_v1}")));
-        assert!(is_valid_scruple_l1_address(&format!(
+        assert!(is_valid_scruple_l1_address(&valid_v1.to_ascii_uppercase()));
+        // Prefixed `scruple:` URI strings must NOT pass bare L1 address validation.
+        assert!(!is_valid_scruple_l1_address(&format!("scruple:{valid_v1}")));
+        assert!(parse_scruple_l1_address(&format!("scruple:{valid_v1}")).is_err());
+        assert!(!is_valid_scruple_l1_address(&format!(
             "SCRUPLE:{}",
             valid_v1.to_ascii_uppercase()
         )));
@@ -1363,17 +1373,28 @@ mod tests {
             parse_scruple_l1_address(&valid_v2).unwrap(),
             ("xsl".to_string(), 2, program)
         );
+        assert!(is_valid_scruple_l1_address(&valid_v2));
 
         let valid_testnet = bech32::segwit::encode(txsl_hrp, bech32::Fe32::P, &program).unwrap();
         assert_eq!(
             parse_scruple_l1_address(&valid_testnet).unwrap(),
             ("txsl".to_string(), 1, program)
         );
+        assert!(!is_valid_scruple_l1_address(&valid_testnet));
         let valid_devnet = bech32::segwit::encode(dxsl_hrp, bech32::Fe32::Z, &program).unwrap();
         assert_eq!(
             parse_scruple_l1_address(&valid_devnet).unwrap(),
             ("dxsl".to_string(), 2, program)
         );
+        assert!(!is_valid_scruple_l1_address(&valid_devnet));
+
+        // kind:0 Scruple field parser enforces mainnet-only bare xsl1 addresses.
+        let k0_main = parse_kind0_scruple_fields(&format!(r#"{{"scruple_address":"{valid_v1}"}}"#));
+        assert_eq!(k0_main.l1_address.as_deref(), Some(valid_v1.as_str()));
+        let k0_test = parse_kind0_scruple_fields(&format!(r#"{{"scruple_address":"{valid_testnet}"}}"#));
+        assert_eq!(k0_test.l1_address, None);
+        let k0_prefixed = parse_kind0_scruple_fields(&format!(r#"{{"scruple_address":"scruple:{valid_v1}"}}"#));
+        assert_eq!(k0_prefixed.l1_address, None);
 
         // Reject witness v0 (Bech32), wrong witness versions, wrong lengths, and Bitcoin HRPs.
         let v0_bech32 = bech32::segwit::encode(xsl_hrp, bech32::Fe32::Q, &program).unwrap();

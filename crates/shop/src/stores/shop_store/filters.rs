@@ -106,6 +106,16 @@ pub struct CatalogFacets {
     pub merchant_count: usize,
 }
 
+/// Count browse-visible, top-level merchant listings — excluding
+/// `ProductType::Variation` child listings (so variation children aren't double-counted)
+/// as well as hidden/unlisted/sold/inactive/deleted listings (`CM-READ-09`).
+pub fn count_merchant_top_level_listings(products: &[Product]) -> usize {
+    products
+        .iter()
+        .filter(|p| p.is_visible() && p.product_type != ProductType::Variation)
+        .count()
+}
+
 /// Returns `true` iff `product` can be added directly to the cart and checked out.
 ///
 /// `ProductType::Variable` parent listings are container/umbrella listings that
@@ -753,5 +763,42 @@ mod tests {
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].lowest_price_variant().d_tag, "shirt-m");
         assert!(groups[0].has_purchasable_variation());
+    }
+
+    #[test]
+    fn count_merchant_top_level_listings_excludes_variations_and_hidden_or_inactive() {
+        let mpk = "2".repeat(64);
+        let simple = sample_product("mug", &mpk, 500);
+        let mut variable = sample_product("shirt", &mpk, 490);
+        variable.product_type = ProductType::Variable;
+
+        let mut var_child_1 = sample_product("shirt-s", &mpk, 480);
+        var_child_1.product_type = ProductType::Variation;
+        var_child_1.parent_product = Some(variable.coordinate.clone());
+
+        let mut var_child_2 = sample_product("shirt-m", &mpk, 470);
+        var_child_2.product_type = ProductType::Variation;
+        var_child_2.parent_product = Some(variable.coordinate.clone());
+
+        let mut hidden = sample_product("draft", &mpk, 460);
+        hidden.visibility = ProductVisibility::Hidden;
+
+        let mut sold = sample_product("sold-item", &mpk, 450);
+        sold.status = Some("sold".into());
+
+        let mut inactive = sample_product("paused-item", &mpk, 440);
+        inactive.status = Some("inactive".into());
+
+        let catalog = vec![
+            simple,
+            variable,
+            var_child_1,
+            var_child_2,
+            hidden,
+            sold,
+            inactive,
+        ];
+        // Only the visible Simple product + visible Variable parent count (2, NOT 7 or 4).
+        assert_eq!(count_merchant_top_level_listings(&catalog), 2);
     }
 }

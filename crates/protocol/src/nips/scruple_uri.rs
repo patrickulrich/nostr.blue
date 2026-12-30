@@ -8,7 +8,7 @@
 use url::form_urlencoded;
 
 use crate::nips::scruple_tips::{
-    format_xsl_number, is_valid_scruple_l1_address, parse_scruple_l1_address, parse_xsl_to_grains,
+    format_xsl_number, parse_scruple_l1_address, parse_xsl_to_grains,
     strip_scash_uri_prefix, DEFAULT_SCRUPLE_EXPLORER_URL,
 };
 
@@ -69,8 +69,13 @@ pub fn parse_scruple_input(raw: &str) -> Result<ParsedScrupleInput, String> {
         return parse_l1_payment_uri(rest);
     }
 
-    // 4. Bare Bech32m Scruple L1 address (`xsl1p...` / `xsl1z...`).
-    if is_valid_scruple_l1_address(trimmed) {
+    // 4. Bare Bech32m Scruple L1 address (`xsl1p...` / `xsl1z...` mainnet only).
+    if let Ok((hrp, _, _)) = parse_scruple_l1_address(trimmed) {
+        if hrp != "xsl" {
+            return Err(format!(
+                "Unsupported Scruple network address '{hrp}' (mainnet xsl1... required)"
+            ));
+        }
         return Ok(ParsedScrupleInput::L1PaymentRequest {
             address: trimmed.to_ascii_lowercase(),
             amount_grains: None,
@@ -247,7 +252,12 @@ pub fn format_l1_payment_uri(
     memo: Option<&str>,
 ) -> Result<String, String> {
     let trimmed = address.trim();
-    let _ = parse_scruple_l1_address(trimmed)?;
+    let (hrp, _, _) = parse_scruple_l1_address(trimmed)?;
+    if hrp != "xsl" {
+        return Err(format!(
+            "Unsupported Scruple network address '{hrp}' (mainnet xsl1... required)"
+        ));
+    }
     let mut uri = format!("scruple:{}", trimmed.to_ascii_lowercase());
     let mut params = form_urlencoded::Serializer::new(String::new());
     let mut has_params = false;
@@ -407,7 +417,17 @@ mod tests {
             &[0x42u8; 32],
         )
         .unwrap();
+        let devnet = bech32::segwit::encode(
+            bech32::Hrp::parse("dxsl").unwrap(),
+            bech32::Fe32::P,
+            &[0x42u8; 32],
+        )
+        .unwrap();
         assert!(parse_scruple_input(&format!("scruple:{testnet}?amount=1")).is_err());
+        assert!(parse_scruple_input(&testnet).is_err());
+        assert!(parse_scruple_input(&devnet).is_err());
+        assert!(format_l1_payment_uri(&testnet, Some(5_000), None).is_err());
+        assert!(format_l1_payment_uri(&devnet, Some(5_000), None).is_err());
     }
 
     #[test]

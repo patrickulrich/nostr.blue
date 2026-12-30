@@ -598,7 +598,6 @@ mod tests {
             avatar_thumbhash: None,
             encrypted_avatar_hash_hex: None,
             encrypted_avatar_media_type: None,
-            encrypted_avatar_key_hex: None,
             encrypted_avatar_nonce_hex: None,
             blossom_endpoints: Vec::new(),
             can_disband: true,
