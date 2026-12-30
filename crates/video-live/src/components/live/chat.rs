@@ -180,6 +180,29 @@ pub(crate) fn is_authorized_outgoing_raid(
             .is_some_and(|dst| !dst.is_empty() && dst != stream_coord)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LiveChatSubMode {
+    WaitingForStreamRelays,
+    TargetedStreamRelays,
+    PoolFallback,
+}
+
+fn resolve_live_chat_sub_mode(
+    has_explicit_stream_relays: bool,
+    stream_relays_settled: bool,
+    has_connected_stream_relays: bool,
+) -> LiveChatSubMode {
+    if !has_explicit_stream_relays {
+        LiveChatSubMode::PoolFallback
+    } else if has_connected_stream_relays {
+        LiveChatSubMode::TargetedStreamRelays
+    } else if stream_relays_settled {
+        LiveChatSubMode::PoolFallback
+    } else {
+        LiveChatSubMode::WaitingForStreamRelays
+    }
+}
+
 fn build_room_filter(a_tag: &str) -> Filter {
     Filter::new()
         .kinds(vec![
@@ -235,6 +258,7 @@ pub fn LiveChat(
 
     let mut ephemeral_relays = use_signal(Vec::<String>::new);
     let mut connected_stream_relays = use_signal(Vec::<String>::new);
+    let mut stream_relays_settled = use_signal(|| false);
     let connected_relays: std::sync::Arc<std::sync::Mutex<Vec<String>>> = use_hook(|| {
         std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()))
     });
@@ -266,6 +290,7 @@ pub fn LiveChat(
                 let tag = format!("30311:{}:{}", author, dtag);
                 messages.set(Vec::new());
                 connected_stream_relays.set(Vec::new());
+                stream_relays_settled.set(false);
                 reply_to.set(None);
                 scroll_paused.set(false);
                 unread_while_paused.set(0);
@@ -282,6 +307,7 @@ pub fn LiveChat(
                     }
                     let Some(client) = get_client() else {
                         if !stream_switch_guard.is_stale(stamp) {
+                            stream_relays_settled.set(true);
                             loading.set(false);
                         }
                         return;
@@ -312,6 +338,7 @@ pub fn LiveChat(
                         resolved_relays = ephemeral.connected;
                         connected_stream_relays.set(resolved_relays.clone());
                     }
+                    stream_relays_settled.set(true);
                     if resolved_relays.is_empty() {
                         resolved_relays = client
                             .relays()
@@ -438,9 +465,21 @@ pub fn LiveChat(
             None
         };
         let targeted_urls = connected_stream_relays.read().clone();
-        let use_targeted = has_explicit_stream_relays && !targeted_urls.is_empty();
-        let targeted_filter = if use_targeted { base_filter.clone() } else { None };
-        let pool_filter = if !has_explicit_stream_relays { base_filter } else { None };
+        let sub_mode = resolve_live_chat_sub_mode(
+            has_explicit_stream_relays,
+            *stream_relays_settled.read(),
+            !targeted_urls.is_empty(),
+        );
+        let targeted_filter = if sub_mode == LiveChatSubMode::TargetedStreamRelays {
+            base_filter.clone()
+        } else {
+            None
+        };
+        let pool_filter = if sub_mode == LiveChatSubMode::PoolFallback {
+            base_filter
+        } else {
+            None
+        };
 
         let sink = RoomIngestSink {
             on_verified_zap,
@@ -1407,5 +1446,29 @@ mod tests {
             &this_coord,
             Some(&meta_verified),
         ));
+    }
+
+    #[test]
+    fn live_chat_sub_mode_falls_back_to_pool_when_explicit_stream_relays_fail() {
+        // No explicit relays -> immediately subscribe on user pool.
+        assert_eq!(
+            resolve_live_chat_sub_mode(false, false, false),
+            LiveChatSubMode::PoolFallback
+        );
+        // Explicit relays still connecting -> wait rather than churn pool.
+        assert_eq!(
+            resolve_live_chat_sub_mode(true, false, false),
+            LiveChatSubMode::WaitingForStreamRelays
+        );
+        // Explicit relays connected -> target connected stream relays.
+        assert_eq!(
+            resolve_live_chat_sub_mode(true, true, true),
+            LiveChatSubMode::TargetedStreamRelays
+        );
+        // Explicit relays settled with zero connections -> fall back to pool relays!
+        assert_eq!(
+            resolve_live_chat_sub_mode(true, true, false),
+            LiveChatSubMode::PoolFallback
+        );
     }
 }

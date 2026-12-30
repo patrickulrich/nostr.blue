@@ -92,7 +92,7 @@ pub(super) fn AccountCategoryContent() -> Element {
         {
             #[cfg(feature = "cashu")]
             {
-                rsx! { crate::components::cashu::LegacyWalletUpgradeBanner {} }
+                rsx! { crate::routes::wallets_split::LegacyWalletUpgradeBannerLazy {} }
             }
             #[cfg(not(feature = "cashu"))]
             {

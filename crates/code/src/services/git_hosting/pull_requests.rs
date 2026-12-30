@@ -218,10 +218,15 @@ async fn publish_pr_builder(
     Ok(event.id)
 }
 
-/// Publish a patch (Kind 1617) with extra Nostr options tags
+/// Build a NIP-34 Kind 1617 patch `EventBuilder`.
+///
+/// Per NIP-34, root patches carry `["t", "root"]` unless the caller already
+/// supplied a structural root tag (`root` / `root-revision`) or an `e` `reply`
+/// tag indicating a follow-up patch in a series.
 #[allow(clippy::too_many_arguments)]
-pub async fn publish_patch_with_tags(
+fn build_patch_event_builder(
     repository: &Coordinate,
+    euc: Option<&str>,
     content: &str,
     commit: Option<&str>,
     parent_commit: Option<&str>,
@@ -230,22 +235,14 @@ pub async fn publish_patch_with_tags(
     closes_issues: &[&str],
     branch_name: Option<&str>,
     extra_tags: &[Tag],
-) -> Result<EventId, String> {
+) -> Result<EventBuilder, String> {
     let parsed_issue_ids = parse_linked_issue_ids(closes_issues)?;
     let mut builder = EventBuilder::new(Kind::GitPatch, content)
         .tag(Tag::coordinate(repository.clone(), None))
         .tag(Tag::public_key(repository.public_key));
 
-    let coord_key = format!(
-        "{}:{}:{}",
-        Kind::GitRepoAnnouncement.as_u16(),
-        repository.public_key.to_hex(),
-        repository.identifier
-    );
-    if let Some(repo) = get_cached_repo(&coord_key)
-        && let Some(ref euc) = repo.euc
-    {
-        builder = builder.tag(Tag::custom("r", [euc.clone()]));
+    if let Some(euc_val) = euc.map(str::trim).filter(|s| !s.is_empty()) {
+        builder = builder.tag(Tag::custom("r", [euc_val.to_string()]));
     }
     if let Some(hash) = commit.map(str::trim).filter(|s| !s.is_empty()) {
         builder = builder.tag(Tag::custom("commit", [hash]));
@@ -253,6 +250,26 @@ pub async fn publish_patch_with_tags(
     if let Some(hash) = parent_commit.map(str::trim).filter(|s| !s.is_empty()) {
         builder = builder.tag(Tag::custom("parent-commit", [hash]));
     }
+
+    let extra_has_structural_root_or_reply = extra_tags.iter().any(|tag| {
+        let slice = tag.as_slice();
+        match slice.first().map(String::as_str) {
+            Some("t") => slice
+                .get(1)
+                .map(|v| v.trim().to_ascii_lowercase())
+                .is_some_and(|v| matches!(v.as_str(), "root" | "root-revision")),
+            Some("e") => slice.get(3).map(String::as_str) == Some("reply"),
+            _ => false,
+        }
+    });
+    let labels_have_structural_root = labels.iter().any(|l| {
+        let lowered = l.trim().to_ascii_lowercase();
+        matches!(lowered.as_str(), "root" | "root-revision")
+    });
+    if !extra_has_structural_root_or_reply && !labels_have_structural_root {
+        builder = builder.tag(Tag::hashtag("root"));
+    }
+
     if is_cover_letter {
         builder = builder.tag(Tag::hashtag("cover-letter"));
     }
@@ -271,9 +288,43 @@ pub async fn publish_patch_with_tags(
     if let Some(name) = branch_name.map(str::trim).filter(|s| !s.is_empty()) {
         builder = builder.tag(Tag::custom("branch-name", [name]));
     }
-    builder = builder
+    Ok(builder
         .tag(Tag::custom("alt", ["Git patch submission"]))
-        .tags(extra_tags.iter().cloned());
+        .tags(extra_tags.iter().cloned()))
+}
+
+/// Publish a patch (Kind 1617) with extra Nostr options tags
+#[allow(clippy::too_many_arguments)]
+pub async fn publish_patch_with_tags(
+    repository: &Coordinate,
+    content: &str,
+    commit: Option<&str>,
+    parent_commit: Option<&str>,
+    is_cover_letter: bool,
+    labels: &[&str],
+    closes_issues: &[&str],
+    branch_name: Option<&str>,
+    extra_tags: &[Tag],
+) -> Result<EventId, String> {
+    let coord_key = format!(
+        "{}:{}:{}",
+        Kind::GitRepoAnnouncement.as_u16(),
+        repository.public_key.to_hex(),
+        repository.identifier
+    );
+    let euc = get_cached_repo(&coord_key).and_then(|repo| repo.euc);
+    let builder = build_patch_event_builder(
+        repository,
+        euc.as_deref(),
+        content,
+        commit,
+        parent_commit,
+        is_cover_letter,
+        labels,
+        closes_issues,
+        branch_name,
+        extra_tags,
+    )?;
 
     publish_pr_builder(repository, builder).await
 }
@@ -449,6 +500,31 @@ pub async fn update_pr_status_with_commit(
     Ok(event.id)
 }
 
+/// Build a NIP-22 `Kind::Comment` (1111) event for a PR comment.
+///
+/// When the repository coordinate is known, it is emitted as the uppercase
+/// `A`/`K`/`P` root scope and the PR event is the lowercase `e`/`k`/`p` parent
+/// — never attaching an invalid lowercase `a` repository parent tag.
+fn build_pr_comment_builder(
+    pr_id: EventId,
+    pr_kind: Kind,
+    pr_author: PublicKey,
+    repository: Option<&Coordinate>,
+    content: &str,
+) -> EventBuilder {
+    use nostr::nips::nip22::CommentTarget;
+    use std::borrow::Cow;
+
+    let root_target = match repository {
+        Some(coord) => CommentTarget::coordinate(Cow::Owned(coord.clone()), None),
+        None => CommentTarget::event(pr_id, pr_kind, Some(pr_author), None),
+    };
+    let comment_to = CommentTarget::event(pr_id, pr_kind, Some(pr_author), None);
+    CommentBuilder::new(content, comment_to)
+        .root(root_target)
+        .into_event_builder()
+}
+
 /// Publish a comment on a PR (NIP-22 Comment, Kind 1111)
 pub async fn publish_pr_comment(
     pr_id: EventId,
@@ -456,23 +532,21 @@ pub async fn publish_pr_comment(
     repository: Option<&Coordinate>,
     content: &str,
 ) -> Result<EventId, String> {
-    use nostr::nips::nip22::CommentTarget;
     let pr_kind = get_cached_pr(&pr_id.to_hex())
         .map(|p| Kind::from(p.kind))
         .unwrap_or(Kind::GitPatch);
-    let root_target = CommentTarget::event(pr_id, pr_kind, Some(pr_author), None);
-    let comment_to = CommentTarget::event(pr_id, pr_kind, Some(pr_author), None);
-    let mut builder = CommentBuilder::new(content, comment_to)
-        .root(root_target)
-        .into_event_builder();
     let (resolved_coord, relays) = if let Some(coord) = repository {
         (Some(coord.clone()), repo_relays_for_coordinate(coord))
     } else {
         pr_repo_context(&pr_id.to_hex())
     };
-    if let Some(coord) = resolved_coord {
-        builder = builder.tag(Tag::coordinate(coord, None));
-    }
+    let builder = build_pr_comment_builder(
+        pr_id,
+        pr_kind,
+        pr_author,
+        resolved_coord.as_ref(),
+        content,
+    );
     let event = publish_code_event(builder, &relays, QueueEventType::GitHosting).await?;
     Ok(event.id)
 }
@@ -622,6 +696,27 @@ pub struct LineComment {
     pub side: Option<String>,
 }
 
+/// Build a NIP-22 `Kind::Comment` (1111) event for an inline diff comment.
+#[allow(clippy::too_many_arguments)]
+fn build_line_comment_builder(
+    pr_id: EventId,
+    pr_kind: Kind,
+    pr_author: PublicKey,
+    repository: Option<&Coordinate>,
+    content: &str,
+    file_path: &str,
+    line_number: usize,
+    side: Option<&str>,
+) -> EventBuilder {
+    let mut builder = build_pr_comment_builder(pr_id, pr_kind, pr_author, repository, content)
+        .tag(Tag::custom("file", [file_path.to_string()]))
+        .tag(Tag::custom("line", [line_number.to_string()]));
+    if let Some(s) = side.filter(|s| *s == "old" || *s == "new") {
+        builder = builder.tag(Tag::custom("side", [s.to_string()]));
+    }
+    builder
+}
+
 /// Publish a line-level comment with explicit diff side (`"old"` / `"new"`).
 pub async fn publish_line_comment_with_side(
     pr_id: EventId,
@@ -631,24 +726,20 @@ pub async fn publish_line_comment_with_side(
     line_number: usize,
     side: Option<&str>,
 ) -> Result<EventId, String> {
-    use nostr::nips::nip22::CommentTarget;
     let pr_kind = get_cached_pr(&pr_id.to_hex())
         .map(|p| Kind::from(p.kind))
         .unwrap_or(Kind::GitPatch);
-    let root_target = CommentTarget::event(pr_id, pr_kind, Some(pr_author), None);
-    let comment_to = CommentTarget::event(pr_id, pr_kind, Some(pr_author), None);
-    let mut builder = CommentBuilder::new(content, comment_to)
-        .root(root_target)
-        .into_event_builder()
-        .tag(Tag::custom("file", [file_path.to_string()]))
-        .tag(Tag::custom("line", [line_number.to_string()]));
-    if let Some(s) = side.filter(|s| *s == "old" || *s == "new") {
-        builder = builder.tag(Tag::custom("side", [s.to_string()]));
-    }
     let (repo_coord, relays) = pr_repo_context(&pr_id.to_hex());
-    if let Some(coord) = repo_coord {
-        builder = builder.tag(Tag::coordinate(coord, None));
-    }
+    let builder = build_line_comment_builder(
+        pr_id,
+        pr_kind,
+        pr_author,
+        repo_coord.as_ref(),
+        content,
+        file_path,
+        line_number,
+        side,
+    );
     let event = publish_code_event(builder, &relays, QueueEventType::GitHosting).await?;
     Ok(event.id)
 }
@@ -730,4 +821,124 @@ pub async fn fetch_line_comments_by_id(event_ref: &str) -> Result<Vec<LineCommen
     let event_id =
         decode_event_id(event_ref).map_err(|e| format!("Invalid event reference: {e}"))?;
     fetch_line_comments(event_id).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nostr::event::FinalizeEvent;
+
+    #[test]
+    fn pr_and_line_comments_use_nip22_uppercase_repo_root_and_no_lowercase_a() {
+        let repo_owner = Keys::generate();
+        let pr_author = Keys::generate();
+        let commenter = Keys::generate();
+        let coord =
+            Coordinate::new(Kind::GitRepoAnnouncement, repo_owner.public_key()).identifier("app");
+        let pr_ev = EventBuilder::new(Kind::GitPatch, "diff --git a/x b/x")
+            .tag(Tag::coordinate(coord.clone(), None))
+            .finalize(&pr_author)
+            .unwrap();
+
+        let comment_ev = build_pr_comment_builder(
+            pr_ev.id,
+            Kind::GitPatch,
+            pr_author.public_key(),
+            Some(&coord),
+            "Looks great!",
+        )
+        .finalize(&commenter)
+        .unwrap();
+
+        let tag_kinds: Vec<&str> = comment_ev.tags.iter().map(|t| t.kind()).collect();
+        assert!(!tag_kinds.contains(&"a"), "must never emit lowercase a tag");
+        assert!(tag_kinds.contains(&"A"), "must emit uppercase A root scope");
+        assert!(tag_kinds.contains(&"K"), "must emit uppercase K root kind");
+        assert!(tag_kinds.contains(&"P"), "must emit uppercase P root pubkey");
+        assert!(tag_kinds.contains(&"e"), "must emit lowercase e parent");
+        assert!(tag_kinds.contains(&"k"), "must emit lowercase k parent kind");
+        assert!(tag_kinds.contains(&"p"), "must emit lowercase p parent pubkey");
+
+        let parsed = GitComment::from_event(&comment_ev).expect("parses PR comment");
+        assert_eq!(parsed.target_event_id, pr_ev.id.to_hex());
+        assert!(parsed.repository_naddr.is_some());
+
+        let line_ev = build_line_comment_builder(
+            pr_ev.id,
+            Kind::GitPatch,
+            pr_author.public_key(),
+            Some(&coord),
+            "Nit: rename var",
+            "src/lib.rs",
+            42,
+            Some("new"),
+        )
+        .finalize(&commenter)
+        .unwrap();
+        let line_kinds: Vec<&str> = line_ev.tags.iter().map(|t| t.kind()).collect();
+        assert!(!line_kinds.contains(&"a"));
+        assert!(line_kinds.contains(&"A"));
+        assert!(line_kinds.contains(&"e"));
+        assert!(line_kinds.contains(&"file"));
+        assert!(line_kinds.contains(&"line"));
+    }
+
+    #[test]
+    fn root_patch_emits_t_root_without_duplication_and_skips_for_revisions() {
+        let owner = Keys::generate();
+        let author = Keys::generate();
+        let coord =
+            Coordinate::new(Kind::GitRepoAnnouncement, owner.public_key()).identifier("demo");
+
+        let root_ev = build_patch_event_builder(
+            &coord,
+            Some("deadbeef"),
+            "diff --git a/a b/a",
+            None,
+            None,
+            false,
+            &["bugfix"],
+            &[],
+            None,
+            &[],
+        )
+        .unwrap()
+        .finalize(&author)
+        .unwrap();
+        let t_values: Vec<&str> = root_ev
+            .tags
+            .iter()
+            .filter(|t| t.kind() == "t")
+            .filter_map(|t| t.content())
+            .collect();
+        assert_eq!(t_values.iter().filter(|&&v| v == "root").count(), 1);
+        assert!(t_values.contains(&"bugfix"));
+
+        let parsed = PullRequest::from_event(&root_ev).expect("parses root patch");
+        assert_eq!(parsed.labels, vec!["bugfix".to_string()]);
+
+        let rev_ev = build_patch_event_builder(
+            &coord,
+            None,
+            "diff --git a/a b/a",
+            None,
+            None,
+            false,
+            &[],
+            &[],
+            None,
+            &[Tag::hashtag("root-revision")],
+        )
+        .unwrap()
+        .finalize(&author)
+        .unwrap();
+        let rev_t_values: Vec<&str> = rev_ev
+            .tags
+            .iter()
+            .filter(|t| t.kind() == "t")
+            .filter_map(|t| t.content())
+            .collect();
+        assert!(!rev_t_values.contains(&"root"));
+        assert!(rev_t_values.contains(&"root-revision"));
+    }
 }

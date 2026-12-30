@@ -21,9 +21,51 @@ pub use crate::scripture_ref::{
     bible_book_display_name, lookup_bible_book, normalize_bible_book_id, parse_bible_reference,
     BibleBookMeta, ParsedBibleRef, CANONICAL_BIBLE_BOOKS,
 };
-use nostrblue_platform::http::get_with_timeout;
+use nostrblue_platform::http::{
+    get_with_timeout, read_response_json_bounded, redirect_following_http_client,
+    send_with_custom_timeout,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::time::Duration;
+
+/// Maximum response payload for translation / commentary / VOTD catalogs (8 MiB).
+pub(crate) const MAX_CATALOG_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum response payload for single chapter, book list, or dataset item responses (4 MiB).
+pub(crate) const MAX_CHAPTER_OR_DATASET_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum response payload for a full `complete.json` offline Bible bundle (32 MiB).
+pub(crate) const MAX_COMPLETE_TRANSLATION_BYTES: usize = 32 * 1024 * 1024;
+/// Dedicated download timeout for multi-MB `complete.json` bundles (120s).
+pub(crate) const COMPLETE_TRANSLATION_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Validate an HTTP response status code from the Bible API.
+pub(crate) fn check_bible_http_status(
+    status: reqwest::StatusCode,
+    context: &str,
+) -> Result<(), String> {
+    if status.is_success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "Bible API returned HTTP {} while {}",
+            status.as_u16(),
+            context
+        ))
+    }
+}
+
+/// Fetch a JSON payload from the Bible API with status validation and a hard size ceiling.
+pub(crate) async fn fetch_bible_json<T: serde::de::DeserializeOwned>(
+    url: &str,
+    context: &str,
+    max_bytes: usize,
+) -> Result<T, String> {
+    let response = get_with_timeout(url, context).await?;
+    check_bible_http_status(response.status(), context)?;
+    read_response_json_bounded(response, max_bytes)
+        .await
+        .map_err(|e| format!("Failed to parse ({context}): {e}"))
+}
 
 /// Structured license terms carried on translations in Free Use Bible API V1.16+.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -44,7 +86,7 @@ pub struct TranslationLicense {
 /// HelloAO Bible API base URL
 const BIBLE_API_BASE: &str = "https://bible.helloao.org/api";
 /// A Bible translation available in the API
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Translation {
     pub id: String,
@@ -54,6 +96,7 @@ pub struct Translation {
     pub website: Option<String>,
     #[serde(default)]
     pub license_url: Option<String>,
+    #[serde(default)]
     pub short_name: String,
     pub language: String,
     #[serde(default)]
@@ -74,6 +117,106 @@ pub struct Translation {
     pub sha256: Option<String>,
     #[serde(default)]
     pub license: Option<TranslationLicense>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawTranslation {
+    id: String,
+    name: String,
+    english_name: String,
+    #[serde(default)]
+    website: Option<String>,
+    #[serde(default)]
+    license_url: Option<String>,
+    #[serde(default)]
+    short_name: Option<String>,
+    language: String,
+    #[serde(default)]
+    language_name: Option<String>,
+    #[serde(default)]
+    language_english_name: Option<String>,
+    text_direction: String,
+    #[serde(default)]
+    available_formats: Vec<String>,
+    #[serde(default)]
+    list_of_books_api_link: String,
+    #[serde(default)]
+    number_of_books: u32,
+    #[serde(default)]
+    total_number_of_chapters: u32,
+    #[serde(default)]
+    total_number_of_verses: u32,
+    #[serde(default)]
+    number_of_apocryphal_books: Option<u32>,
+    #[serde(default)]
+    complete_translation_api_link: Option<String>,
+    #[serde(default)]
+    sha256: Option<String>,
+    #[serde(default)]
+    license: Option<TranslationLicense>,
+}
+
+impl From<RawTranslation> for Translation {
+    fn from(raw: RawTranslation) -> Self {
+        let short_name = raw
+            .short_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| {
+                if !raw.id.trim().is_empty() {
+                    raw.id.clone()
+                } else {
+                    raw.name.clone()
+                }
+            });
+        Self {
+            id: raw.id,
+            name: raw.name,
+            english_name: raw.english_name,
+            website: raw.website,
+            license_url: raw.license_url,
+            short_name,
+            language: raw.language,
+            language_name: raw.language_name,
+            language_english_name: raw.language_english_name,
+            text_direction: raw.text_direction,
+            available_formats: raw.available_formats,
+            list_of_books_api_link: raw.list_of_books_api_link,
+            number_of_books: raw.number_of_books,
+            total_number_of_chapters: raw.total_number_of_chapters,
+            total_number_of_verses: raw.total_number_of_verses,
+            number_of_apocryphal_books: raw.number_of_apocryphal_books,
+            complete_translation_api_link: raw.complete_translation_api_link,
+            sha256: raw.sha256,
+            license: raw.license,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Translation {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        RawTranslation::deserialize(deserializer).map(Self::from)
+    }
+}
+
+impl Translation {
+    /// Non-empty display short name, falling back to `id` and then `name`.
+    pub fn display_short_name(&self) -> &str {
+        let s = self.short_name.trim();
+        if !s.is_empty() {
+            s
+        } else if !self.id.trim().is_empty() {
+            self.id.trim()
+        } else {
+            self.name.trim()
+        }
+    }
 }
 /// Response wrapper for available translations
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -98,6 +241,21 @@ pub struct Book {
     pub total_number_of_verses: u32,
     #[serde(default)]
     pub is_apocryphal: Option<bool>,
+}
+impl Book {
+    /// Inclusive chapter number range for this book.
+    /// Honors `first_chapter_number..=last_chapter_number` when populated
+    /// (for example Additions to Esther chapters `10..=16`), falling back to
+    /// `1..=number_of_chapters`.
+    pub fn chapter_range(&self) -> std::ops::RangeInclusive<u32> {
+        if self.first_chapter_number > 0 && self.last_chapter_number >= self.first_chapter_number {
+            self.first_chapter_number..=self.last_chapter_number
+        } else if self.number_of_chapters > 0 {
+            1..=self.number_of_chapters
+        } else {
+            std::ops::RangeInclusive::new(1, 0)
+        }
+    }
 }
 /// Response wrapper for books in a translation
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -364,6 +522,7 @@ pub struct CommentaryChapterData {
     pub number: u32,
     #[serde(default)]
     pub introduction: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_commentary_chapter_content")]
     pub content: Vec<CommentaryVerse>,
 }
 
@@ -371,7 +530,115 @@ pub struct CommentaryChapterData {
 #[serde(rename_all = "camelCase")]
 pub struct CommentaryVerse {
     pub number: u32,
+    #[serde(default, deserialize_with = "deserialize_commentary_verse_content")]
     pub content: Vec<String>,
+}
+
+fn push_extracted_commentary_item(value: &serde_json::Value, out: &mut Vec<String>) {
+    match value {
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_string());
+            }
+        }
+        serde_json::Value::Object(_) => {
+            if let Ok(chapter_item) = serde_json::from_value::<ChapterContent>(value.clone()) {
+                match chapter_item {
+                    ChapterContent::Heading { content } => {
+                        let joined = content
+                            .into_iter()
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        if !joined.is_empty() {
+                            out.push(joined);
+                        }
+                    }
+                    ChapterContent::Verse { content, .. }
+                    | ChapterContent::HebrewSubtitle { content } => {
+                        let text = verse_to_plain_text(&content);
+                        let trimmed = text.trim();
+                        if !trimmed.is_empty() {
+                            out.push(trimmed.to_string());
+                        }
+                    }
+                    ChapterContent::LineBreak { .. } => {}
+                }
+                return;
+            }
+            if let Ok(verse_item) = serde_json::from_value::<VerseContent>(value.clone()) {
+                match verse_item {
+                    VerseContent::Plain(s) => {
+                        let trimmed = s.trim();
+                        if !trimmed.is_empty() {
+                            out.push(trimmed.to_string());
+                        }
+                    }
+                    VerseContent::Formatted(f) => {
+                        let trimmed = f.text.trim();
+                        if !trimmed.is_empty() {
+                            out.push(trimmed.to_string());
+                        }
+                    }
+                    VerseContent::InlineHeading(h) => {
+                        let trimmed = h.heading.trim();
+                        if !trimmed.is_empty() {
+                            out.push(trimmed.to_string());
+                        }
+                    }
+                    VerseContent::FootnoteRef(_) | VerseContent::InlineLineBreak(_) => {}
+                    VerseContent::Unknown(v) => {
+                        if let Some(arr) = v.get("content").and_then(|c| c.as_array()) {
+                            for nested in arr {
+                                push_extracted_commentary_item(nested, out);
+                            }
+                        } else if let Some(s) = v.get("text").and_then(|t| t.as_str()) {
+                            let trimmed = s.trim();
+                            if !trimmed.is_empty() {
+                                out.push(trimmed.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for nested in arr {
+                push_extracted_commentary_item(nested, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn deserialize_commentary_verse_content<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<serde_json::Value>::deserialize(deserializer)?;
+    let mut out = Vec::new();
+    if let Some(val) = raw {
+        push_extracted_commentary_item(&val, &mut out);
+    }
+    Ok(out)
+}
+
+fn deserialize_commentary_chapter_content<'de, D>(
+    deserializer: D,
+) -> Result<Vec<CommentaryVerse>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let items = Vec::<serde_json::Value>::deserialize(deserializer)?;
+    let mut verses = Vec::new();
+    for item in items {
+        if let Ok(v) = serde_json::from_value::<CommentaryVerse>(item) {
+            verses.push(v);
+        }
+    }
+    Ok(verses)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -410,11 +677,8 @@ pub struct CrossRefReference {
 
 pub async fn fetch_translations() -> Result<Vec<Translation>, String> {
     let url = format!("{}/available_translations.json", BIBLE_API_BASE);
-    let response = get_with_timeout(&url, "fetch translations").await?;
-    let data: AvailableTranslationsResponse = response
-        .json()
-        .await
-        .map_err(|e| format!("Failed to parse translations: {}", e))?;
+    let data: AvailableTranslationsResponse =
+        fetch_bible_json(&url, "fetch translations", MAX_CATALOG_BYTES).await?;
     Ok(data.translations)
 }
 /// Fetch books for a specific translation
@@ -424,11 +688,8 @@ pub async fn fetch_books(translation: &str) -> Result<Vec<Book>, String> {
         BIBLE_API_BASE,
         urlencoding::encode(translation),
     );
-    let response = get_with_timeout(&url, "fetch books").await?;
-    let data: TranslationBooksResponse = response
-        .json()
-        .await
-        .map_err(|e| format!("Failed to parse books: {}", e))?;
+    let data: TranslationBooksResponse =
+        fetch_bible_json(&url, "fetch books", MAX_CHAPTER_OR_DATASET_BYTES).await?;
     Ok(data.books)
 }
 /// Fetch a specific chapter
@@ -444,12 +705,7 @@ pub async fn fetch_chapter(
         urlencoding::encode(book),
         chapter,
     );
-    let response = get_with_timeout(&url, "fetch chapter").await?;
-    let data: ChapterResponse = response
-        .json()
-        .await
-        .map_err(|e| format!("Failed to parse chapter: {}", e))?;
-    Ok(data)
+    fetch_bible_json(&url, "fetch chapter", MAX_CHAPTER_OR_DATASET_BYTES).await
 }
 pub async fn fetch_complete_translation(
     translation: &str,
@@ -459,20 +715,22 @@ pub async fn fetch_complete_translation(
         BIBLE_API_BASE,
         urlencoding::encode(translation),
     );
-    let response = get_with_timeout(&url, "fetch complete translation").await?;
-    let data: TranslationComplete = response
-        .json()
+    let client = redirect_following_http_client()?;
+    let response = send_with_custom_timeout(
+        client.get(&url),
+        COMPLETE_TRANSLATION_TIMEOUT,
+        "fetch complete translation",
+    )
+    .await?;
+    check_bible_http_status(response.status(), "fetch complete translation")?;
+    read_response_json_bounded(response, MAX_COMPLETE_TRANSLATION_BYTES)
         .await
-        .map_err(|e| format!("Failed to parse complete translation: {}", e))?;
-    Ok(data)
+        .map_err(|e| format!("Failed to parse complete translation: {}", e))
 }
 pub async fn fetch_commentaries() -> Result<Vec<Commentary>, String> {
     let url = format!("{}/available_commentaries.json", BIBLE_API_BASE);
-    let response = get_with_timeout(&url, "fetch commentaries").await?;
-    let data: AvailableCommentariesResponse = response
-        .json()
-        .await
-        .map_err(|e| format!("Failed to parse commentaries: {}", e))?;
+    let data: AvailableCommentariesResponse =
+        fetch_bible_json(&url, "fetch commentaries", MAX_CATALOG_BYTES).await?;
     Ok(data.commentaries)
 }
 pub async fn fetch_commentary_chapter(
@@ -487,12 +745,12 @@ pub async fn fetch_commentary_chapter(
         urlencoding::encode(book),
         chapter,
     );
-    let response = get_with_timeout(&url, "fetch commentary chapter").await?;
-    let data: CommentaryChapterResponse = response
-        .json()
-        .await
-        .map_err(|e| format!("Failed to parse commentary chapter: {}", e))?;
-    Ok(data)
+    fetch_bible_json(
+        &url,
+        "fetch commentary chapter",
+        MAX_CHAPTER_OR_DATASET_BYTES,
+    )
+    .await
 }
 pub async fn fetch_cross_references(
     book: &str,
@@ -504,12 +762,12 @@ pub async fn fetch_cross_references(
         urlencoding::encode(book),
         chapter,
     );
-    let response = get_with_timeout(&url, "fetch cross references").await?;
-    let data: CrossRefChapterResponse = response
-        .json()
-        .await
-        .map_err(|e| format!("Failed to parse cross references: {}", e))?;
-    Ok(data)
+    fetch_bible_json(
+        &url,
+        "fetch cross references",
+        MAX_CHAPTER_OR_DATASET_BYTES,
+    )
+    .await
 }
 /// Get the API URL for a specific chapter (useful for NIP-84 r tag)
 pub fn get_chapter_api_url(translation: &str, book: &str, chapter: u32) -> String {
@@ -674,6 +932,16 @@ pub fn group_by_language(
     groups
 }
 
+fn sorted_chapter_numbers(book: &CompleteBook) -> Vec<u32> {
+    let mut nums: Vec<u32> = book.chapters.iter().map(|c| c.chapter.number).collect();
+    if nums.is_empty() && book.number_of_chapters > 0 {
+        return (1..=book.number_of_chapters).collect();
+    }
+    nums.sort_unstable();
+    nums.dedup();
+    nums
+}
+
 pub fn build_chapter_response_from_offline(
     complete: &TranslationComplete,
     book_id: &str,
@@ -684,6 +952,13 @@ pub fn build_chapter_response_from_offline(
         .chapters
         .iter()
         .find(|c| c.chapter.number == chapter_num)?;
+
+    let chapters = sorted_chapter_numbers(book);
+    let first_chapter = chapters.first().copied().unwrap_or(1);
+    let last_chapter = chapters
+        .last()
+        .copied()
+        .unwrap_or_else(|| book.number_of_chapters.max(first_chapter));
 
     let translation_id = &complete.translation.id;
     let (prev_link, next_link) = compute_adjacent_chapter_links(
@@ -702,15 +977,15 @@ pub fn build_chapter_response_from_offline(
             title: book.title.clone(),
             order: book.order,
             number_of_chapters: book.number_of_chapters,
-            first_chapter_number: 1,
+            first_chapter_number: first_chapter,
             first_chapter_api_link: format!(
-                "/api/{}/{}/1.json",
-                translation_id, book.id
+                "/api/{}/{}/{}.json",
+                translation_id, book.id, first_chapter
             ),
-            last_chapter_number: book.number_of_chapters,
+            last_chapter_number: last_chapter,
             last_chapter_api_link: format!(
                 "/api/{}/{}/{}.json",
-                translation_id, book.id, book.number_of_chapters
+                translation_id, book.id, last_chapter
             ),
             total_number_of_verses: book.total_number_of_verses,
             is_apocryphal: book.is_apocryphal,
@@ -737,50 +1012,42 @@ fn compute_adjacent_chapter_links(
     book_id: &str,
     chapter_num: u32,
 ) -> (Option<String>, Option<String>) {
-    let book_index = books.iter().position(|b| b.id == book_id);
-    let book = match book_index {
-        Some(idx) => &books[idx],
-        None => return (None, None),
+    let Some(idx) = books.iter().position(|b| b.id == book_id) else {
+        return (None, None);
     };
+    let chapters = sorted_chapter_numbers(&books[idx]);
+    let pos = chapters.iter().position(|&n| n == chapter_num);
 
-    let prev_link = if chapter_num > 1 {
-        Some(format!(
+    let prev_link = match pos {
+        Some(p) if p > 0 => Some(format!(
             "/api/{}/{}/{}.json",
-            translation_id, book_id, chapter_num - 1
-        ))
-    } else if let Some(idx) = book_index {
-        if idx > 0 {
-            let prev_book = &books[idx - 1];
+            translation_id,
+            book_id,
+            chapters[p - 1]
+        )),
+        _ => books[..idx].iter().rev().find_map(|prev_book| {
+            let prev_last = sorted_chapter_numbers(prev_book).last().copied()?;
             Some(format!(
                 "/api/{}/{}/{}.json",
-                translation_id,
-                prev_book.id,
-                prev_book.number_of_chapters
+                translation_id, prev_book.id, prev_last
             ))
-        } else {
-            None
-        }
-    } else {
-        None
+        }),
     };
 
-    let next_link = if chapter_num < book.number_of_chapters {
-        Some(format!(
+    let next_link = match pos {
+        Some(p) if p + 1 < chapters.len() => Some(format!(
             "/api/{}/{}/{}.json",
-            translation_id, book_id, chapter_num + 1
-        ))
-    } else if let Some(idx) = book_index {
-        if idx + 1 < books.len() {
-            let next_book = &books[idx + 1];
+            translation_id,
+            book_id,
+            chapters[p + 1]
+        )),
+        _ => books[idx + 1..].iter().find_map(|next_book| {
+            let next_first = sorted_chapter_numbers(next_book).first().copied()?;
             Some(format!(
-                "/api/{}/{}/1.json",
-                translation_id, next_book.id
+                "/api/{}/{}/{}.json",
+                translation_id, next_book.id, next_first
             ))
-        } else {
-            None
-        }
-    } else {
-        None
+        }),
     };
 
     (prev_link, next_link)
@@ -1021,5 +1288,160 @@ mod tests {
                 paragraph: Some("p".to_string())
             }
         );
+    }
+
+    #[test]
+    fn translation_short_name_defaults_safely_when_missing_or_null() {
+        let missing_json = r#"{
+            "id": "eng_webp",
+            "name": "World English Bible",
+            "englishName": "World English Bible",
+            "language": "eng",
+            "textDirection": "ltr",
+            "availableFormats": ["json"],
+            "listOfBooksApiLink": "/api/eng_webp/books.json",
+            "numberOfBooks": 66,
+            "totalNumberOfChapters": 1189,
+            "totalNumberOfVerses": 31102
+        }"#;
+        let t_missing: Translation = serde_json::from_str(missing_json).expect("missing shortName");
+        assert_eq!(t_missing.short_name, "eng_webp");
+        assert_eq!(t_missing.display_short_name(), "eng_webp");
+
+        let null_json = r#"{
+            "id": "deu_lut",
+            "name": "Lutherbibel",
+            "englishName": "Luther Bible",
+            "shortName": null,
+            "language": "deu",
+            "textDirection": "ltr"
+        }"#;
+        let t_null: Translation = serde_json::from_str(null_json).expect("null shortName");
+        assert_eq!(t_null.short_name, "deu_lut");
+        assert_eq!(t_null.display_short_name(), "deu_lut");
+    }
+
+    #[test]
+    fn commentary_content_deserializes_plain_strings_and_structured_items() {
+        let json = r#"{
+            "number": 1,
+            "introduction": "Chapter intro",
+            "content": [
+                { "type": "heading", "content": ["Section Header"] },
+                { "type": "line_break" },
+                {
+                    "type": "verse",
+                    "number": 1,
+                    "content": [
+                        "Plain paragraph.",
+                        { "text": "Formatted paragraph.", "poem": 1 },
+                        { "heading": "Inline note" },
+                        { "noteId": 3 },
+                        { "type": "verse", "number": 1, "content": ["Nested ", { "text": "verse text." }] }
+                    ]
+                }
+            ]
+        }"#;
+        let parsed: CommentaryChapterData =
+            serde_json::from_str(json).expect("mixed commentary chapter");
+        assert_eq!(parsed.content.len(), 1);
+        assert_eq!(parsed.content[0].number, 1);
+        assert_eq!(
+            parsed.content[0].content,
+            vec![
+                "Plain paragraph.".to_string(),
+                "Formatted paragraph.".to_string(),
+                "Inline note".to_string(),
+                "Nested  verse text.".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn book_chapter_range_and_offline_nav_handle_non_one_based_chapters() {
+        let mut complete = make_test_translation();
+        complete.books = vec![
+            CompleteBook {
+                id: "EST".to_string(),
+                name: "Esther".to_string(),
+                common_name: "Esther".to_string(),
+                title: None,
+                order: 17,
+                number_of_chapters: 10,
+                total_number_of_verses: 167,
+                is_apocryphal: Some(false),
+                chapters: (1..=10).map(make_chapter_data).collect(),
+            },
+            CompleteBook {
+                id: "ADE".to_string(),
+                name: "Additions to Esther".to_string(),
+                common_name: "Additions to Esther".to_string(),
+                title: None,
+                order: 18,
+                number_of_chapters: 7,
+                total_number_of_verses: 107,
+                is_apocryphal: Some(true),
+                chapters: (10..=16).map(make_chapter_data).collect(),
+            },
+            CompleteBook {
+                id: "JOB".to_string(),
+                name: "Job".to_string(),
+                common_name: "Job".to_string(),
+                title: None,
+                order: 19,
+                number_of_chapters: 42,
+                total_number_of_verses: 1070,
+                is_apocryphal: Some(false),
+                chapters: (1..=42).map(make_chapter_data).collect(),
+            },
+        ];
+
+        // Additions to Esther starts at chapter 10 and ends at chapter 16.
+        let ade_10 = build_chapter_response_from_offline(&complete, "ADE", 10).unwrap();
+        assert_eq!(ade_10.book.first_chapter_number, 10);
+        assert_eq!(ade_10.book.last_chapter_number, 16);
+        assert_eq!(ade_10.book.chapter_range(), 10..=16);
+        assert_eq!(
+            ade_10.previous_chapter_api_link.as_deref(),
+            Some("/api/BSB/EST/10.json")
+        );
+        assert_eq!(
+            ade_10.next_chapter_api_link.as_deref(),
+            Some("/api/BSB/ADE/11.json")
+        );
+
+        let ade_16 = build_chapter_response_from_offline(&complete, "ADE", 16).unwrap();
+        assert_eq!(
+            ade_16.previous_chapter_api_link.as_deref(),
+            Some("/api/BSB/ADE/15.json")
+        );
+        assert_eq!(
+            ade_16.next_chapter_api_link.as_deref(),
+            Some("/api/BSB/JOB/1.json")
+        );
+
+        // Next link from EST 10 crosses into ADE 10 (not hardcoded ADE 1).
+        let est_10 = build_chapter_response_from_offline(&complete, "EST", 10).unwrap();
+        assert_eq!(
+            est_10.next_chapter_api_link.as_deref(),
+            Some("/api/BSB/ADE/10.json")
+        );
+
+        // Prev link from JOB 1 crosses into ADE 16 (not hardcoded ADE 7).
+        let job_1 = build_chapter_response_from_offline(&complete, "JOB", 1).unwrap();
+        assert_eq!(
+            job_1.previous_chapter_api_link.as_deref(),
+            Some("/api/BSB/ADE/16.json")
+        );
+    }
+
+    #[test]
+    fn bible_http_status_and_complete_timeout_bounds() {
+        assert!(check_bible_http_status(reqwest::StatusCode::OK, "test").is_ok());
+        let err = check_bible_http_status(reqwest::StatusCode::NOT_FOUND, "fetch chapter")
+            .unwrap_err();
+        assert!(err.contains("404"));
+        assert!(COMPLETE_TRANSLATION_TIMEOUT >= Duration::from_secs(60));
+        assert!(MAX_COMPLETE_TRANSLATION_BYTES >= 16 * 1024 * 1024);
     }
 }

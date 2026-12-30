@@ -358,7 +358,9 @@ pub async fn load_photos_page(
         PhotosFeedSource::Following if !pubkey_str.is_empty() => {
             Some(FeedCacheKey::Photos { pubkey: pubkey_str.clone() })
         }
-        PhotosFeedSource::Discover => Some(photos_discover_cache_key(effective_wot)),
+        PhotosFeedSource::Discover => {
+            Some(photos_discover_cache_key(effective_wot, Some(pubkey_str.as_str())))
+        }
         _ => None,
     };
 
@@ -615,11 +617,15 @@ pub async fn load_photos_page(
     }
 }
 
-/// Versioned cache key for `/photos` Discover so unfiltered and WoT-only feeds
-/// never overwrite each other's warm cache index.
-pub fn photos_discover_cache_key(wot_only: bool) -> FeedCacheKey {
+/// Versioned cache key for `/photos` Discover so unfiltered and per-viewer
+/// WoT-only feeds never overwrite or leak each other's warm cache index.
+pub fn photos_discover_cache_key(wot_only: bool, viewer_pubkey: Option<&str>) -> FeedCacheKey {
     if wot_only {
-        FeedCacheKey::PhotosGlobal.with_fingerprint("wot")
+        let viewer = viewer_pubkey
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("anon");
+        FeedCacheKey::PhotosGlobal.with_fingerprint(format!("wot:{viewer}"))
     } else {
         FeedCacheKey::PhotosGlobal
     }
@@ -654,7 +660,8 @@ async fn load_discover_page(
 
     if !raw_events.is_empty() {
         let feed_items: Vec<FeedItem> = raw_events.into_iter().map(FeedItem::original).collect();
-        let store_key = photos_discover_cache_key(wot_only);
+        let viewer = auth_store::get_pubkey();
+        let store_key = photos_discover_cache_key(wot_only, viewer.as_deref());
         spawn(async move {
             let _ = feed_cache::store_feed_items(&store_key, &feed_items).await;
         });
@@ -716,11 +723,19 @@ mod tests {
     }
 
     #[test]
-    fn discover_cache_key_partitions_wot_vs_unfiltered() {
-        let raw = photos_discover_cache_key(false);
-        let wot = photos_discover_cache_key(true);
-        assert_ne!(raw.to_string_key(), wot.to_string_key());
-        assert_eq!(wot.to_string_key(), "photos_global:wot");
+    fn discover_cache_key_partitions_wot_vs_unfiltered_and_by_viewer() {
+        let raw = photos_discover_cache_key(false, Some("pk_a"));
+        let wot_a = photos_discover_cache_key(true, Some("pk_a"));
+        let wot_b = photos_discover_cache_key(true, Some("pk_b"));
+        let wot_anon = photos_discover_cache_key(true, None);
+        assert_ne!(raw.to_string_key(), wot_a.to_string_key());
+        assert_ne!(wot_a.to_string_key(), wot_b.to_string_key());
+        assert_eq!(wot_a.to_string_key(), "photos_global:wot:pk_a");
+        assert_eq!(wot_anon.to_string_key(), "photos_global:wot:anon");
+        assert_eq!(
+            photos_discover_cache_key(false, Some("pk_a")),
+            photos_discover_cache_key(false, Some("pk_b"))
+        );
     }
 
     #[test]

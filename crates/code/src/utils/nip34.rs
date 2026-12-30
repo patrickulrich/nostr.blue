@@ -887,7 +887,9 @@ impl PullRequest {
                         let lowered = t.trim().to_ascii_lowercase();
                         if lowered == "cover-letter" {
                             is_cover_letter = true;
-                        } else {
+                        } else if !lowered.is_empty()
+                            && !matches!(lowered.as_str(), "root" | "root-revision")
+                        {
                             push_unique(&mut labels, lowered);
                         }
                     }
@@ -1982,7 +1984,11 @@ impl GitComment {
                     }
                 }
             }
-            if let Ok(Nip01Tag::Coordinate { coordinate, .. }) = Nip01Tag::try_from(tag)
+            if let Ok(Nip22Tag::Coordinate { coordinate, .. }) = Nip22Tag::try_from(tag)
+                && coordinate.kind == Kind::GitRepoAnnouncement
+            {
+                repository = Some(coordinate.clone());
+            } else if let Ok(Nip01Tag::Coordinate { coordinate, .. }) = Nip01Tag::try_from(tag)
                 && coordinate.kind == Kind::GitRepoAnnouncement
             {
                 repository = Some(coordinate.clone());
@@ -2568,5 +2574,25 @@ mod tests {
         assert_eq!(st.head_branch.as_deref(), Some("main"));
         assert_eq!(st.ordered_branches(), vec!["main".to_string(), "dev".to_string()]);
         assert_eq!(st.tags.get("v1.0.0").map(String::as_str), Some("1111111111111111111111111111111111111111"));
+    }
+
+    #[test]
+    fn pull_request_excludes_structural_root_tags_from_labels() {
+        let keys = Keys::generate();
+        let coord =
+            Coordinate::new(Kind::GitRepoAnnouncement, keys.public_key()).identifier("demo");
+        let ev = EventBuilder::new(Kind::GitPatch, "diff --git a/a b/a")
+            .tags([
+                Tag::coordinate(coord, None),
+                Tag::hashtag("root"),
+                Tag::hashtag("root-revision"),
+                Tag::hashtag("cover-letter"),
+                Tag::hashtag("security"),
+            ])
+            .finalize(&keys)
+            .unwrap();
+        let pr = PullRequest::from_event(&ev).expect("valid patch");
+        assert!(pr.is_cover_letter);
+        assert_eq!(pr.labels, vec!["security".to_string()]);
     }
 }

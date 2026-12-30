@@ -16,8 +16,8 @@ use nostr::key::PublicKey;
 use nostrblue_protocol::media_strip::extract_jpeg_exif_gps;
 
 use crate::components::icons::{
-    ChevronLeftAltIcon, ChevronRightAltIcon, EditIcon, GlobeIcon, LockIcon, MapPinIcon, PlusIcon,
-    SpinnerIcon, StarFilledIcon, TrashIcon, UploadIcon, UsersIcon, XIcon,
+    CameraIcon, ChevronLeftAltIcon, ChevronRightAltIcon, EditIcon, GlobeIcon, LockIcon,
+    MapPinIcon, PlusIcon, SpinnerIcon, StarFilledIcon, TrashIcon, UploadIcon, UsersIcon, XIcon,
 };
 use crate::components::toast::show_queued_toast;
 use crate::components::{
@@ -72,9 +72,18 @@ struct LocalStagedBytes {
     mime_type: String,
 }
 
+/// Maximum raw byte size allowed for an inline base64 `data:` preview fallback
+/// when `platform::download::create_object_url` is unavailable (native targets).
+/// Larger files skip inline base64 DOM injection while remaining staged for
+/// upload & publishing.
+const MAX_INLINE_DATA_URI_BYTES: usize = 4 * 1024 * 1024;
+
 fn make_preview_uri(bytes: &[u8], mime: &str) -> (String, bool) {
     if let Some(obj) = crate::platform::download::create_object_url(bytes, mime) {
         return (obj, true);
+    }
+    if !mime.to_ascii_lowercase().starts_with("image/") || bytes.len() > MAX_INLINE_DATA_URI_BYTES {
+        return (String::new(), false);
     }
     use base64::engine::general_purpose::STANDARD as BASE64_STD;
     use base64::Engine;
@@ -367,13 +376,18 @@ pub fn PhotoNew() -> Element {
                         .await
                         {
                             Ok(meta) => {
-                                if !item.alt.trim().is_empty() {
-                                    crate::stores::media::imeta::set_alt_text(
-                                        &meta.url,
-                                        Some(item.alt),
-                                    );
+                                let url = meta.url.clone();
+                                let mut attachment: crate::stores::media::imeta::ImetaAttachment =
+                                    meta.into();
+                                if attachment.dim.is_none() {
+                                    attachment.dim = item.dim;
                                 }
-                                final_urls.push(meta.url);
+                                let trimmed_alt = item.alt.trim();
+                                if !trimmed_alt.is_empty() {
+                                    attachment.alt = Some(trimmed_alt.to_string());
+                                }
+                                crate::stores::media::imeta::register_attachment(attachment);
+                                final_urls.push(url);
                             }
                             Err(e) => {
                                 error_message.set(Some(format!("Upload failed: {e}")));
@@ -617,11 +631,26 @@ pub fn PhotoNew() -> Element {
                                 "grid grid-cols-2 gap-2"
                             },
                             for item in staged.read().iter() {
-                                img {
-                                    key: "prev-{item.id}",
-                                    src: "{item.preview_url}",
-                                    alt: "{item.alt}",
-                                    class: "w-full max-h-[420px] object-cover rounded-xl",
+                                if item.preview_url.is_empty() {
+                                    div {
+                                        key: "prev-{item.id}",
+                                        class: "w-full h-48 rounded-xl bg-muted flex flex-col items-center justify-center gap-1.5 text-muted-foreground text-xs",
+                                        CameraIcon { class: "w-6 h-6".to_string() }
+                                        span {
+                                            if let Some(ref l) = item.local {
+                                                "{crate::utils::format::format_bytes(l.bytes.len())} · Ready to upload"
+                                            } else {
+                                                "Ready to upload"
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    img {
+                                        key: "prev-{item.id}",
+                                        src: "{item.preview_url}",
+                                        alt: "{item.alt}",
+                                        class: "w-full max-h-[420px] object-cover rounded-xl",
+                                    }
                                 }
                             }
                         }
@@ -680,10 +709,23 @@ pub fn PhotoNew() -> Element {
                                                 key: "{item.id}",
                                                 class: "rounded-xl border border-border bg-muted/20 overflow-hidden flex flex-col",
                                                 div { class: "relative aspect-[4/3] bg-black/5 overflow-hidden",
-                                                    img {
-                                                        src: "{item.preview_url}",
-                                                        alt: "{item.alt}",
-                                                        class: "w-full h-full object-cover",
+                                                    if item.preview_url.is_empty() {
+                                                        div { class: "w-full h-full flex flex-col items-center justify-center gap-1.5 text-muted-foreground text-xs p-3 text-center",
+                                                            CameraIcon { class: "w-6 h-6".to_string() }
+                                                            span {
+                                                                if let Some(ref l) = item.local {
+                                                                    "{crate::utils::format::format_bytes(l.bytes.len())} · Ready to upload"
+                                                                } else {
+                                                                    "Ready to upload"
+                                                                }
+                                                            }
+                                                        }
+                                                    } else {
+                                                        img {
+                                                            src: "{item.preview_url}",
+                                                            alt: "{item.alt}",
+                                                            class: "w-full h-full object-cover",
+                                                        }
                                                     }
                                                     // Top-right actions: Edit/Crop, Reorder, Delete
                                                     div { class: "absolute top-2 right-2 flex items-center gap-1",

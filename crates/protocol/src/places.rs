@@ -186,12 +186,13 @@ pub struct OsmId(String);
 impl FromStr for OsmId {
     type Err = ();
     fn from_str(raw: &str) -> Result<Self, ()> {
-        let s = raw.strip_prefix("osm:").unwrap_or(raw);
+        let s = raw.trim();
+        let s = s.strip_prefix("osm:").unwrap_or(s);
         let (kind, id) = match s.get(..1) {
             Some("N") => ("node", &s[1..]),
             Some("W") => ("way", &s[1..]),
             Some("R") => ("relation", &s[1..]),
-            _ => s.split_once(':').ok_or(())?,
+            _ => s.split_once(':').or_else(|| s.split_once('/')).ok_or(())?,
         };
         if !matches!(kind, "node" | "way" | "relation") || !id.bytes().all(|b| b.is_ascii_digit()) {
             return Err(());
@@ -1028,5 +1029,36 @@ mod tests {
             is_place_open_at_offset("Mo-Fr 09:00-17:00", at_ts, 2),
             Some(true)
         );
+    }
+
+    #[test]
+    fn osm_id_accepts_colon_slash_and_shorthand_formats() {
+        assert_eq!(
+            "node/12345".parse::<OsmId>().unwrap().to_string(),
+            "osm:node:12345"
+        );
+        assert_eq!(
+            "way/67890".parse::<OsmId>().unwrap().to_string(),
+            "osm:way:67890"
+        );
+        assert_eq!(
+            "relation/111".parse::<OsmId>().unwrap().to_string(),
+            "osm:relation:111"
+        );
+        assert_eq!(
+            "osm:node/12345".parse::<OsmId>().unwrap().to_string(),
+            "osm:node:12345"
+        );
+        assert_eq!(
+            "  way:67890  ".parse::<OsmId>().unwrap().to_string(),
+            "osm:way:67890"
+        );
+        assert_eq!(
+            "N12345".parse::<OsmId>().unwrap().to_string(),
+            "osm:node:12345"
+        );
+        assert!("node/0".parse::<OsmId>().is_err());
+        assert!("node/123/extra".parse::<OsmId>().is_err());
+        assert!("unknown/123".parse::<OsmId>().is_err());
     }
 }

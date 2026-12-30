@@ -1095,10 +1095,15 @@ fn extract_nostr_blue(url: &str) -> Option<ContentToken> {
         && !path.starts_with("/wiki/author")
     {
         let rest = &path["/wiki/".len()..];
-        if rest.starts_with("npub1/") {
-            let parts: Vec<&str> = rest.splitn(2, '/').collect();
-            if parts.len() == 2 {
-                return Some(ContentToken::NostrBlueWiki(format!("{}/{}", parts[0], parts[1])));
+        if rest.starts_with("npub1")
+            && let Some((npub_part, tail)) = rest.split_once('/')
+        {
+            use nostr::nips::nip19::FromBech32;
+            let clean_id = tail.split(['?', '#', '/']).next().unwrap_or("");
+            if !clean_id.is_empty() && nostr::key::PublicKey::from_bech32(npub_part).is_ok() {
+                return Some(ContentToken::NostrBlueWiki(format!(
+                    "{npub_part}/{clean_id}"
+                )));
             }
         }
         return extract_id_from_path(path, "/wiki/").map(ContentToken::NostrBlueWiki);
@@ -1656,5 +1661,26 @@ mod tests {
                 "must not emit WavlakeTrack for {bad}"
             );
         }
+    }
+
+    #[test]
+    fn test_nostr_blue_wiki_npub_identifier_url_recognition() {
+        let keys = Keys::generate();
+        let npub = keys.public_key().to_bech32().unwrap();
+        let author_wiki_url = format!("https://nostr.blue/wiki/{npub}/bitcoin-whitepaper?ref=1#intro");
+        let tokens = parse_content(&format!("Read {author_wiki_url}"), &[]);
+        assert!(
+            tokens.iter().any(|t| matches!(
+                t,
+                ContentToken::NostrBlueWiki(v) if *v == format!("{npub}/bitcoin-whitepaper")
+            )),
+            "expected NostrBlueWiki({npub}/bitcoin-whitepaper), got: {tokens:?}"
+        );
+
+        let slug_tokens = parse_content("See https://nostr.blue/wiki/nip-54", &[]);
+        assert!(slug_tokens.iter().any(|t| matches!(
+            t,
+            ContentToken::NostrBlueWiki(v) if v == "nip-54"
+        )));
     }
 }

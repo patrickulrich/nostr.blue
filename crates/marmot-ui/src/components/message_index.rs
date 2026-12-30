@@ -21,6 +21,14 @@ pub const REPORT_REVIEW_NAMESPACE: &str = "marmot.report-review.v1";
 /// Exact versioned JSON payload used by `cgka_traits::reporting` for `kind 4891` admin removals.
 pub const ADMIN_REMOVE_CONTENT_V1: &str = r#"{"v":1,"action":"remove"}"#;
 
+/// Tag name carrying a positive integer vote revision on `kind 1018` poll responses
+/// (matches `cgka_traits::polls::POLL_REVISION_TAG`).
+pub const POLL_REVISION_TAG: &str = "marmot-poll-revision";
+const POLL_MIN_OPTIONS: usize = 2;
+const POLL_MAX_OPTIONS: usize = 10;
+const POLL_MAX_OPTION_ID_BYTES: usize = 64;
+const POLL_MAX_TAGS: usize = 32;
+
 /// NIP-56 report categories matching `cgka_traits::reporting::ReportReason` byte-for-byte.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -286,6 +294,8 @@ pub struct GroupMessageIndex {
     pub deletions: HashMap<String, DeletionRecord>,
     /// Poll votes: `poll_event_id -> (voter_pubkey_hex -> selected option_ids)` (latest wins).
     pub poll_votes: HashMap<String, HashMap<String, Vec<String>>>,
+    /// Latest winning `marmot-poll-revision` per `(poll_event_id, voter_pubkey_hex)`.
+    pub poll_vote_revisions: HashMap<(String, String), i64>,
     /// NIP-22 `kind 1111` replies keyed by root `event_id`.
     pub thread_replies: HashMap<String, Vec<DecryptedMarmotMessage>>,
     /// Active (undismissed) `kind 1984` reports keyed by target `event_id`.
@@ -319,8 +329,23 @@ impl GroupMessageIndex {
             }
         }
 
-        // Track latest poll vote timestamps per `(poll_id, voter)`.
-        let mut vote_timestamps: HashMap<(String, String), u64> = HashMap::new();
+        // Pre-parse all valid `kind 1068` polls so `kind 1018` responses can be
+        // validated regardless of delivery order within the slice.
+        let mut parsed_polls: HashMap<String, (u64, ParsedPoll, HashSet<String>)> = HashMap::new();
+        for m in &raw_valid {
+            if m.kind == KIND_INNER_POLL {
+                let poll = parse_poll(m);
+                if poll.options.len() >= POLL_MIN_OPTIONS {
+                    let valid_ids: HashSet<String> =
+                        poll.options.iter().map(|o| o.id.clone()).collect();
+                    parsed_polls.insert(m.event_id.clone(), (m.created_at, poll, valid_ids));
+                }
+            }
+        }
+
+        // Track winning vote ordering key `(created_at, revision, event_id)` per
+        // `(poll_id, voter_pubkey_hex)` (mirrors `cgka_traits::polls` revision rules).
+        let mut vote_watermarks: HashMap<(String, String), (u64, i64, String)> = HashMap::new();
 
         for m in &raw_valid {
             match m.kind {
@@ -408,20 +433,51 @@ impl GroupMessageIndex {
                     }
                 }
                 KIND_INNER_POLL_RESPONSE => {
-                    if let Some(poll_id) = first_tag_value(&m.tags, "e") {
+                    if let Some(parsed_resp) = parse_poll_response(m)
+                        && let Some((poll_created_at, poll, valid_option_ids)) =
+                            parsed_polls.get(&parsed_resp.poll_id)
+                    {
+                        // Reject votes predating poll creation or arriving after deadline.
+                        if m.created_at < *poll_created_at
+                            || poll.ends_at.is_some_and(|deadline| m.created_at > deadline)
+                        {
+                            continue;
+                        }
+                        // Non-withdrawal responses must select valid poll options and obey
+                        // single-choice vs multi-choice limits.
+                        if !parsed_resp.responses.is_empty() {
+                            if !poll.multiple_choice && parsed_resp.responses.len() != 1 {
+                                continue;
+                            }
+                            if !parsed_resp
+                                .responses
+                                .iter()
+                                .all(|opt| valid_option_ids.contains(opt))
+                            {
+                                continue;
+                            }
+                        }
+
                         let voter = m.sender_pubkey_hex.to_ascii_lowercase();
-                        let prev_ts = vote_timestamps
-                            .get(&(poll_id.clone(), voter.clone()))
-                            .copied()
-                            .unwrap_or(0);
-                        if m.created_at >= prev_ts {
-                            let responses = all_tag_values(&m.tags, "response");
-                            if !responses.is_empty() {
-                                vote_timestamps.insert((poll_id.clone(), voter.clone()), m.created_at);
+                        let key = (parsed_resp.poll_id.clone(), voter.clone());
+                        let candidate = (m.created_at, parsed_resp.revision, m.event_id.clone());
+                        let is_newer = vote_watermarks
+                            .get(&key)
+                            .is_none_or(|prev| candidate > *prev);
+                        if is_newer {
+                            vote_watermarks.insert(key.clone(), candidate);
+                            idx.poll_vote_revisions.insert(key, parsed_resp.revision);
+                            if parsed_resp.responses.is_empty() {
+                                // Stamped withdrawal: clear active selection while keeping
+                                // `vote_watermarks` so older votes cannot resurrect it.
+                                if let Some(voters) = idx.poll_votes.get_mut(&parsed_resp.poll_id) {
+                                    voters.remove(&voter);
+                                }
+                            } else {
                                 idx.poll_votes
-                                    .entry(poll_id)
+                                    .entry(parsed_resp.poll_id)
                                     .or_default()
-                                    .insert(voter, responses);
+                                    .insert(voter, parsed_resp.responses);
                             }
                         }
                     }
@@ -487,6 +543,14 @@ impl GroupMessageIndex {
         } else {
             Some(msg.content.as_str())
         }
+    }
+
+    /// Latest winning `marmot-poll-revision` recorded for `(poll_id, voter_hex)` (0 if none).
+    pub fn latest_poll_vote_revision(&self, poll_id: &str, voter_hex: &str) -> i64 {
+        self.poll_vote_revisions
+            .get(&(poll_id.to_string(), voter_hex.to_ascii_lowercase()))
+            .copied()
+            .unwrap_or(0)
     }
 
     /// Safe quote preview for a replied-to or quoted message ID — ALWAYS scrubs
@@ -566,17 +630,99 @@ pub fn extract_imeta_attachments(tags: &[Vec<String>]) -> Vec<MarmotMediaAttachm
         .collect()
 }
 
+fn is_valid_poll_option_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= POLL_MAX_OPTION_ID_BYTES
+        && id.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+fn parse_poll_revision_tag(tags: &[Vec<String>]) -> Option<i64> {
+    let mut found: Option<i64> = None;
+    for tag in tags {
+        if tag.first().map(String::as_str) != Some(POLL_REVISION_TAG) {
+            continue;
+        }
+        if found.is_some() {
+            // Duplicate revision tags are malformed.
+            return None;
+        }
+        let raw = tag.get(1)?.as_str();
+        if raw.is_empty()
+            || !raw.as_bytes()[0].is_ascii_digit()
+            || raw.as_bytes()[0] == b'0'
+            || !raw.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let rev = raw.parse::<i64>().ok()?;
+        if rev <= 0 {
+            return None;
+        }
+        found = Some(rev);
+    }
+    Some(found.unwrap_or(0))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ParsedPollResponse {
+    poll_id: String,
+    revision: i64,
+    responses: Vec<String>,
+}
+
+/// Strictly validate a `kind 1018` poll response matching `cgka_traits::polls`:
+/// - empty content and `<= 32` tags
+/// - single 64-hex lowercase `e` tag
+/// - optional positive `marmot-poll-revision` integer tag
+/// - unique ASCII-alphanumeric `response` option IDs
+/// - empty selection allowed ONLY when stamped with `revision > 0` (withdrawal).
+fn parse_poll_response(msg: &DecryptedMarmotMessage) -> Option<ParsedPollResponse> {
+    if !msg.content.is_empty() || msg.tags.len() > POLL_MAX_TAGS {
+        return None;
+    }
+    let e_tag = one_tag(&msg.tags, "e")?;
+    let poll_id = e_tag.get(1)?.as_str();
+    if !event_id_is_valid(poll_id) {
+        return None;
+    }
+    let revision = parse_poll_revision_tag(&msg.tags)?;
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut responses: Vec<String> = Vec::new();
+    for tag in &msg.tags {
+        if tag.first().map(String::as_str) != Some("response") {
+            continue;
+        }
+        let opt_id = tag.get(1)?.as_str();
+        if !is_valid_poll_option_id(opt_id) || !seen.insert(opt_id) {
+            return None;
+        }
+        responses.push(opt_id.to_string());
+    }
+    // Unstamped empty response is rejected; stamped empty response is a valid withdrawal.
+    if responses.is_empty() && revision == 0 {
+        return None;
+    }
+    Some(ParsedPollResponse {
+        poll_id: poll_id.to_string(),
+        revision,
+        responses,
+    })
+}
+
 /// Parse a NIP-88 (`kind 1068`) encrypted poll event.
 pub fn parse_poll(msg: &DecryptedMarmotMessage) -> ParsedPoll {
     let mut options = Vec::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
     let mut multiple_choice = false;
     let mut ends_at = None;
     for t in &msg.tags {
         match t.first().map(String::as_str) {
             Some("option") => {
                 if let (Some(id), Some(label)) = (t.get(1), t.get(2))
-                    && !id.trim().is_empty()
+                    && is_valid_poll_option_id(id)
                     && !label.trim().is_empty()
+                    && options.len() < POLL_MAX_OPTIONS
+                    && seen_ids.insert(id.clone())
                 {
                     options.push(PollOption {
                         id: id.clone(),
@@ -1032,5 +1178,228 @@ mod tests {
                 "{rejected} must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn poll_validation_enforces_choice_limits_window_revisions_and_withdrawals() {
+        let poll_id = "11".repeat(32);
+        let multi_poll_id = "22".repeat(32);
+        let alice = "aa".repeat(32);
+        let bob = "bb".repeat(32);
+        let carol = "cc".repeat(32);
+
+        let single_poll = msg(
+            &poll_id,
+            KIND_INNER_POLL,
+            &alice,
+            "Lunch?",
+            vec![
+                vec!["option".into(), "opt1".into(), "Tacos".into()],
+                vec!["option".into(), "opt2".into(), "Ramen".into()],
+                vec!["polltype".into(), "singlechoice".into()],
+                vec!["endsAt".into(), "200".into()],
+            ],
+            100,
+        );
+
+        let multi_poll = msg(
+            &multi_poll_id,
+            KIND_INNER_POLL,
+            &alice,
+            "Toppings?",
+            vec![
+                vec!["option".into(), "opt1".into(), "Cheese".into()],
+                vec!["option".into(), "opt2".into(), "Mushrooms".into()],
+                vec!["polltype".into(), "multiplechoice".into()],
+                vec!["endsAt".into(), "200".into()],
+            ],
+            100,
+        );
+
+        // 1. Pre-creation vote must be rejected.
+        let v_early = msg(
+            &"01".repeat(32),
+            KIND_INNER_POLL_RESPONSE,
+            &bob,
+            "",
+            vec![
+                vec!["e".into(), poll_id.clone()],
+                vec!["response".into(), "opt1".into()],
+            ],
+            99,
+        );
+        // 2. Post-deadline vote must be rejected.
+        let v_late = msg(
+            &"02".repeat(32),
+            KIND_INNER_POLL_RESPONSE,
+            &bob,
+            "",
+            vec![
+                vec!["e".into(), poll_id.clone()],
+                vec!["response".into(), "opt1".into()],
+            ],
+            201,
+        );
+        // 3. Single-choice ballot stuffing (2 distinct options or duplicate option) must be rejected.
+        let v_stuffed_multi = msg(
+            &"03".repeat(32),
+            KIND_INNER_POLL_RESPONSE,
+            &bob,
+            "",
+            vec![
+                vec!["e".into(), poll_id.clone()],
+                vec!["response".into(), "opt1".into()],
+                vec!["response".into(), "opt2".into()],
+            ],
+            110,
+        );
+        let v_stuffed_dup = msg(
+            &"04".repeat(32),
+            KIND_INNER_POLL_RESPONSE,
+            &bob,
+            "",
+            vec![
+                vec!["e".into(), poll_id.clone()],
+                vec!["response".into(), "opt1".into()],
+                vec!["response".into(), "opt1".into()],
+            ],
+            111,
+        );
+        // 4. Unknown option ID must be rejected.
+        let v_unknown = msg(
+            &"05".repeat(32),
+            KIND_INNER_POLL_RESPONSE,
+            &bob,
+            "",
+            vec![
+                vec!["e".into(), poll_id.clone()],
+                vec!["response".into(), "opt99".into()],
+            ],
+            112,
+        );
+        // 5. Valid initial vote for Bob at t=120, rev=1, followed by same-second rev=2 override.
+        let v_bob_r1 = msg(
+            &"06".repeat(32),
+            KIND_INNER_POLL_RESPONSE,
+            &bob,
+            "",
+            vec![
+                vec!["e".into(), poll_id.clone()],
+                vec![POLL_REVISION_TAG.into(), "1".into()],
+                vec!["response".into(), "opt1".into()],
+            ],
+            120,
+        );
+        let v_bob_r2 = msg(
+            &"07".repeat(32),
+            KIND_INNER_POLL_RESPONSE,
+            &bob,
+            "",
+            vec![
+                vec!["e".into(), poll_id.clone()],
+                vec![POLL_REVISION_TAG.into(), "2".into()],
+                vec!["response".into(), "opt2".into()],
+            ],
+            120,
+        );
+        // 6. Unstamped empty withdrawal must be rejected; stamped rev=2 withdrawal must remove vote
+        // even when older vote arrives later in the slice.
+        let v_carol_vote = msg(
+            &"08".repeat(32),
+            KIND_INNER_POLL_RESPONSE,
+            &carol,
+            "",
+            vec![
+                vec!["e".into(), poll_id.clone()],
+                vec![POLL_REVISION_TAG.into(), "1".into()],
+                vec!["response".into(), "opt1".into()],
+            ],
+            150,
+        );
+        let v_carol_unstamped_empty = msg(
+            &"09".repeat(32),
+            KIND_INNER_POLL_RESPONSE,
+            &carol,
+            "",
+            vec![vec!["e".into(), poll_id.clone()]],
+            160,
+        );
+        let v_carol_withdraw = msg(
+            &"0a".repeat(32),
+            KIND_INNER_POLL_RESPONSE,
+            &carol,
+            "",
+            vec![
+                vec!["e".into(), poll_id.clone()],
+                vec![POLL_REVISION_TAG.into(), "2".into()],
+            ],
+            160,
+        );
+        // 7. Multi-choice poll accepts both valid options at exact deadline `created_at == ends_at`,
+        // but rejects duplicate option tags.
+        let v_multi_ok = msg(
+            &"0b".repeat(32),
+            KIND_INNER_POLL_RESPONSE,
+            &bob,
+            "",
+            vec![
+                vec!["e".into(), multi_poll_id.clone()],
+                vec![POLL_REVISION_TAG.into(), "1".into()],
+                vec!["response".into(), "opt1".into()],
+                vec!["response".into(), "opt2".into()],
+            ],
+            200,
+        );
+        let v_multi_dup = msg(
+            &"0c".repeat(32),
+            KIND_INNER_POLL_RESPONSE,
+            &carol,
+            "",
+            vec![
+                vec!["e".into(), multi_poll_id.clone()],
+                vec!["response".into(), "opt1".into()],
+                vec!["response".into(), "opt1".into()],
+            ],
+            190,
+        );
+
+        // Intentionally deliver Carol's stamped withdrawal BEFORE her older vote to verify watermark.
+        let idx = GroupMessageIndex::build(
+            &[
+                single_poll,
+                multi_poll,
+                v_early,
+                v_late,
+                v_stuffed_multi,
+                v_stuffed_dup,
+                v_unknown,
+                v_bob_r2,
+                v_bob_r1,
+                v_carol_withdraw,
+                v_carol_unstamped_empty,
+                v_carol_vote,
+                v_multi_ok,
+                v_multi_dup,
+            ],
+            150,
+        );
+
+        let single_votes = idx.poll_votes.get(&poll_id).expect("single poll has bob's vote");
+        assert_eq!(single_votes.len(), 1);
+        assert_eq!(single_votes.get(&bob), Some(&vec!["opt2".to_string()]));
+        assert!(!single_votes.contains_key(&carol));
+        assert_eq!(idx.latest_poll_vote_revision(&poll_id, &bob), 2);
+        assert_eq!(idx.latest_poll_vote_revision(&poll_id, &carol), 2);
+
+        let multi_votes = idx
+            .poll_votes
+            .get(&multi_poll_id)
+            .expect("multi poll has bob's vote");
+        assert_eq!(multi_votes.len(), 1);
+        assert_eq!(
+            multi_votes.get(&bob),
+            Some(&vec!["opt1".to_string(), "opt2".to_string()])
+        );
+        assert!(!multi_votes.contains_key(&carol));
     }
 }

@@ -314,7 +314,7 @@ mod tests {
             is_restricted: false,
             is_hidden: false,
             is_closed: false,
-            supported_kinds: Vec::new(),
+            supported_kinds: None,
             has_livekit: false,
             parent_id: None,
             child_ids: Vec::new(),

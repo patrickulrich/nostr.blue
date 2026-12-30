@@ -79,11 +79,25 @@ struct DispatcherInner {
     next_id: u64,
     subscribers: HashMap<SubscriptionId, SubscriberList>,
     frame_subscribers: HashMap<SubscriptionId, FrameSubscriberList>,
-    /// Active `Arc<Client>` pointer identity currently driven by the dispatcher
-    /// listener loop (paired with a `Weak` so ABA pointer reuse is impossible).
+    /// Stable identity pointer into the active `Client`'s underlying shared
+    /// `InnerClient` allocation (paired with a `Weak` so ABA reuse is impossible).
     active_client_ptr: usize,
     active_client: Option<std::sync::Weak<Client>>,
     active_generation: u64,
+}
+
+/// Stable identity pointer for the underlying `InnerClient` shared by all clones
+/// of a `nostr_sdk::Client`.
+///
+/// `Client` is a thin `Arc<InnerClient>` handle, so `(client as *const Client)`
+/// compares stack/reference addresses and fails whenever a caller passes a cloned
+/// `Client` (e.g. `client.clone()` into a background task). `client.database()`
+/// returns `&Arc<dyn NostrDatabase>` stored by value inside `InnerClient`'s pool
+/// state, yielding the exact same address for every clone of the same `Client`
+/// while remaining distinct for every separately built `Client`.
+#[inline]
+fn client_identity_ptr(client: &Client) -> usize {
+    std::ptr::from_ref(client.database()) as usize
 }
 
 /// Forward a non-Event control frame (`Eose` or `Closed`) to any registered
@@ -207,7 +221,7 @@ impl NotificationDispatcher {
         FrameSubscriptionGuard,
         tokio::sync::mpsc::UnboundedReceiver<SubFrame>,
     )> {
-        let ptr = (client as *const Client) as usize;
+        let ptr = client_identity_ptr(client);
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let matches_active = inner.active_client_ptr == ptr
             && inner
@@ -306,7 +320,7 @@ impl NotificationDispatcher {
                             .unwrap_or_else(|| client.notifications());
                         {
                             let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
-                            guard.active_client_ptr = Arc::as_ptr(&client) as usize;
+                            guard.active_client_ptr = client_identity_ptr(&client);
                             guard.active_client = Some(Arc::downgrade(&client));
                             guard.active_generation = generation;
                         }
@@ -568,7 +582,7 @@ impl NotificationDispatcher {
                     .unwrap_or_else(|| client.notifications());
                 {
                     let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.active_client_ptr = Arc::as_ptr(&client) as usize;
+                    guard.active_client_ptr = client_identity_ptr(&client);
                     guard.active_client = Some(Arc::downgrade(&client));
                     guard.active_generation = generation;
                 }
@@ -928,5 +942,51 @@ impl DispatcherHandle {
         if let Some(client) = crate::stores::nostr_client::get_client() {
             let _ = client.unsubscribe(&self.sub_id).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_identity_ptr_matches_clones_and_distinguishes_clients() {
+        let c1 = Arc::new(Client::default());
+        let c1_clone: Client = (*c1).clone();
+        let c2 = Client::default();
+
+        assert_eq!(client_identity_ptr(&c1), client_identity_ptr(&c1_clone));
+        assert_ne!(client_identity_ptr(&c1), client_identity_ptr(&c2));
+    }
+
+    #[test]
+    fn subscribe_frames_accepts_cloned_active_client_and_rejects_foreign_client() {
+        let active = Arc::new(Client::default());
+        let active_clone: Client = (*active).clone();
+        let foreign = Client::default();
+
+        let dispatcher = NotificationDispatcher {
+            inner: Arc::new(Mutex::new(DispatcherInner {
+                next_id: 0,
+                subscribers: HashMap::new(),
+                frame_subscribers: HashMap::new(),
+                active_client_ptr: client_identity_ptr(&active),
+                active_client: Some(Arc::downgrade(&active)),
+                active_generation: 1,
+            })),
+        };
+
+        assert!(
+            dispatcher
+                .subscribe_frames(&active_clone, SubscriptionId::new("cloned-sub"))
+                .is_some(),
+            "cloned handle of the active Client must multiplex through NotificationDispatcher"
+        );
+        assert!(
+            dispatcher
+                .subscribe_frames(&foreign, SubscriptionId::new("foreign-sub"))
+                .is_none(),
+            "distinct standalone Client must fall back to direct notifications"
+        );
     }
 }

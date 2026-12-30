@@ -346,8 +346,11 @@ fn StoryViewerInner(
     let may_play = *revealed.read();
     let frame_aspect = story.media.aspect().or(*measured_aspect.read());
 
-    let effective_paused =
-        *paused.read() || *show_viewers.read() || *show_zap.read() || *reply_focused.read();
+    let effective_paused = *paused.read()
+        || *show_viewers.read()
+        || *show_zap.read()
+        || *show_report.read()
+        || *reply_focused.read();
     let is_muted = *muted.read();
 
     // Sync video play/pause and mute state cleanly
@@ -576,7 +579,7 @@ fn StoryViewerInner(
                 let _ = evt.set_focus(true).await;
             },
             onkeydown: move |evt: KeyboardEvent| {
-                if !overlay.is_top() || *reply_focused.peek() {
+                if !overlay.is_top() || *reply_focused.peek() || *show_report.peek() {
                     if evt.key() == Key::Escape && *reply_focused.peek() {
                         reply_focused.set(false);
                     }
@@ -610,6 +613,7 @@ fn StoryViewerInner(
                 if *hold_ms.read() > HOLD_THRESHOLD_MS
                     || *show_viewers.peek()
                     || *show_zap.peek()
+                    || *show_report.peek()
                     || *reply_focused.peek()
                 {
                     return;
@@ -617,7 +621,11 @@ fn StoryViewerInner(
                 forward_for_tap.call(());
             },
             onpointerdown: move |evt: Event<PointerData>| {
-                if *show_viewers.peek() || *show_zap.peek() || *reply_focused.peek() {
+                if *show_viewers.peek()
+                    || *show_zap.peek()
+                    || *show_report.peek()
+                    || *reply_focused.peek()
+                {
                     return;
                 }
                 let c = evt.data().client_coordinates();

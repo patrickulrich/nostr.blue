@@ -424,33 +424,83 @@ pub fn WikiViewer(
         });
     });
 
-    // Scroll-spy telemetry for ToC.
+    // Scroll-spy telemetry for ToC (single active task; cancelled on update/unmount).
+    let scroll_guard = use_stale_guard();
+    let scroll_task = use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(None::<dioxus::core::Task>)));
+    let last_scroll_ids = use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new())));
+    let scroll_task_eff = scroll_task.clone();
+    let last_scroll_ids_eff = last_scroll_ids.clone();
     use_effect(move || {
         let ids: Vec<String> = headings.read().iter().map(|h| h.id.clone()).collect();
+        if *last_scroll_ids_eff.borrow() == ids
+            && (ids.is_empty() || scroll_task_eff.borrow().is_some())
+        {
+            return;
+        }
+        if let Some(prev) = scroll_task_eff.borrow_mut().take() {
+            prev.cancel();
+        }
+        let token = scroll_guard.bump();
+        *last_scroll_ids_eff.borrow_mut() = ids.clone();
         if ids.is_empty() {
+            let _ = document::eval(
+                "if (window.__nbArticleScrollCleanup) { try { window.__nbArticleScrollCleanup(); } catch(_){} }",
+            );
             return;
         }
         let script = scroll_tracker_script(WIKI_BODY_EL_ID, &ids);
         let mut eval = document::eval(&script);
-        spawn(async move {
+        let task = spawn(async move {
             while let Ok(val) = eval.recv::<ArticleScrollTelemetry>().await {
+                if scroll_guard.is_stale(token) {
+                    break;
+                }
                 if *active_heading.peek() != val.active_heading {
                     active_heading.set(val.active_heading);
                 }
             }
         });
+        *scroll_task_eff.borrow_mut() = Some(task);
     });
 
-    // Text selection listener for NIP-84 highlights.
+    // Text selection listener for NIP-84 highlights (single active task; cancelled on update/unmount).
+    let selection_guard = use_stale_guard();
+    let selection_task =
+        use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(None::<dioxus::core::Task>)));
+    let last_selection_ev =
+        use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(None::<String>)));
+    let selection_task_eff = selection_task.clone();
+    let last_selection_ev_eff = last_selection_ev.clone();
     use_effect(move || {
-        let has_page = page.read().is_some();
-        if !has_page {
+        let Some(ev_id_hex) = page.read().as_ref().map(|p| p.event.id.to_hex()) else {
+            if let Some(prev) = selection_task_eff.borrow_mut().take() {
+                prev.cancel();
+            }
+            let _ = selection_guard.bump();
+            *last_selection_ev_eff.borrow_mut() = None;
+            selection.set(None);
+            let _ = document::eval(
+                "if (window.__nbArticleSelectionCleanup) { try { window.__nbArticleSelectionCleanup(); } catch(_){} }",
+            );
+            return;
+        };
+        if *last_selection_ev_eff.borrow() == Some(ev_id_hex.clone())
+            && selection_task_eff.borrow().is_some()
+        {
             return;
         }
+        if let Some(prev) = selection_task_eff.borrow_mut().take() {
+            prev.cancel();
+        }
+        let token = selection_guard.bump();
+        *last_selection_ev_eff.borrow_mut() = Some(ev_id_hex);
         let script = selection_listener_script(WIKI_BODY_EL_ID);
         let mut eval = document::eval(&script);
-        spawn(async move {
+        let task = spawn(async move {
             while let Ok(payload) = eval.recv::<TextSelectionPayload>().await {
+                if selection_guard.is_stale(token) {
+                    break;
+                }
                 if payload.text.trim().is_empty() {
                     selection.set(None);
                 } else {
@@ -458,9 +508,18 @@ pub fn WikiViewer(
                 }
             }
         });
+        *selection_task_eff.borrow_mut() = Some(task);
     });
 
+    let scroll_task_drop = scroll_task.clone();
+    let selection_task_drop = selection_task.clone();
     use_drop(move || {
+        if let Some(prev) = scroll_task_drop.borrow_mut().take() {
+            prev.cancel();
+        }
+        if let Some(prev) = selection_task_drop.borrow_mut().take() {
+            prev.cancel();
+        }
         let _ = document::eval(
             "if (window.__nbArticleScrollCleanup) { try { window.__nbArticleScrollCleanup(); } catch(_){} } if (window.__nbArticleSelectionCleanup) { try { window.__nbArticleSelectionCleanup(); } catch(_){} }",
         );

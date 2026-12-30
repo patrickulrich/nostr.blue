@@ -7,6 +7,7 @@
 use std::sync::Once;
 
 use dioxus::prelude::*;
+use nostr::event::Event as NostrEvent;
 use nostrblue_core::lifecycle;
 
 use crate::components::lazy_vertical::LazyVerticalBoundary;
@@ -41,6 +42,12 @@ pub enum VideoLiveChunkArgs {
     VideoListViewer { naddr: String },
     LiveStreamViewer { note_id: String },
     LiveMiniPlayer,
+    VideoCard { event: Box<NostrEvent> },
+    LiveStreamCard { event: Box<NostrEvent> },
+    LiveStreamCoordRenderer { address: String },
+    LiveChatContextCard { event: Box<NostrEvent> },
+    LiveRaidCard { event: Box<NostrEvent> },
+    LiveClipCard { event: Box<NostrEvent> },
 }
 
 fn render_video_live_chunk(args: VideoLiveChunkArgs) -> Element {
@@ -76,6 +83,24 @@ fn render_video_live_chunk(args: VideoLiveChunkArgs) -> Element {
         }
         VideoLiveChunkArgs::LiveMiniPlayer => {
             rsx! { nostrblue_video_live::components::live::LiveMiniPlayer {} }
+        }
+        VideoLiveChunkArgs::VideoCard { event } => {
+            rsx! { nostrblue_video_live::components::video_card::VideoCard { event: *event } }
+        }
+        VideoLiveChunkArgs::LiveStreamCard { event } => {
+            rsx! { nostrblue_video_live::components::live::LiveStreamCard { event: *event } }
+        }
+        VideoLiveChunkArgs::LiveStreamCoordRenderer { address } => {
+            rsx! { nostrblue_video_live::components::live::LiveStreamCoordRenderer { address } }
+        }
+        VideoLiveChunkArgs::LiveChatContextCard { event } => {
+            rsx! { nostrblue_video_live::components::live::LiveChatContextCard { event: *event } }
+        }
+        VideoLiveChunkArgs::LiveRaidCard { event } => {
+            rsx! { nostrblue_video_live::components::live::LiveRaidCard { event: *event } }
+        }
+        VideoLiveChunkArgs::LiveClipCard { event } => {
+            rsx! { nostrblue_video_live::components::live::LiveClipCard { event: *event } }
         }
     }
 }
@@ -129,4 +154,28 @@ pub fn LiveStreamViewerLazy(note_id: String) -> Element {
 #[component]
 pub fn LiveMiniPlayerLazy() -> Element {
     rsx! { LazyVerticalBoundary { loader: VIDEO_LIVE_LOADER, args: VideoLiveChunkArgs::LiveMiniPlayer, label: "Live Mini Player".to_string(), compact: true } }
+}
+#[component]
+pub fn VideoCardLazy(event: Box<NostrEvent>) -> Element {
+    rsx! { LazyVerticalBoundary { loader: VIDEO_LIVE_LOADER, args: VideoLiveChunkArgs::VideoCard { event }, label: "Video".to_string(), compact: true } }
+}
+#[component]
+pub fn LiveStreamCardLazy(event: Box<NostrEvent>) -> Element {
+    rsx! { LazyVerticalBoundary { loader: VIDEO_LIVE_LOADER, args: VideoLiveChunkArgs::LiveStreamCard { event }, label: "Live Stream".to_string(), compact: true } }
+}
+#[component]
+pub fn LiveStreamCoordRendererLazy(address: String) -> Element {
+    rsx! { LazyVerticalBoundary { loader: VIDEO_LIVE_LOADER, args: VideoLiveChunkArgs::LiveStreamCoordRenderer { address }, label: "Live Stream".to_string(), compact: true } }
+}
+#[component]
+pub fn LiveChatContextCardLazy(event: Box<NostrEvent>) -> Element {
+    rsx! { LazyVerticalBoundary { loader: VIDEO_LIVE_LOADER, args: VideoLiveChunkArgs::LiveChatContextCard { event }, label: "Live Chat".to_string(), compact: true } }
+}
+#[component]
+pub fn LiveRaidCardLazy(event: Box<NostrEvent>) -> Element {
+    rsx! { LazyVerticalBoundary { loader: VIDEO_LIVE_LOADER, args: VideoLiveChunkArgs::LiveRaidCard { event }, label: "Live Raid".to_string(), compact: true } }
+}
+#[component]
+pub fn LiveClipCardLazy(event: Box<NostrEvent>) -> Element {
+    rsx! { LazyVerticalBoundary { loader: VIDEO_LIVE_LOADER, args: VideoLiveChunkArgs::LiveClipCard { event }, label: "Live Clip".to_string(), compact: true } }
 }

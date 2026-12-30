@@ -227,8 +227,6 @@ pub mod share_modal;
 pub use nostrblue_shared_ui::components::sensitive_content;
 pub mod shared_states;
 pub use nostrblue_ui::sheet;
-#[cfg(feature = "marketplace")]
-pub use nostrblue_shop::components::shop;
 pub mod stories;
 // The stories rail renders above the photos feed.
 pub use stories::StoriesRail;

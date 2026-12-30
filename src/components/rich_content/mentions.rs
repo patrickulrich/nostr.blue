@@ -1,13 +1,4 @@
-#[cfg(feature = "code_hosting")]
-use crate::components::code::repo_card::CodeRepoCardCompact;
-#[cfg(feature = "code_hosting")]
-use crate::components::code::CodeSnippetEmbed;
-use crate::components::live::stream_card::LiveStreamCard;
-use crate::components::calendar::{
-    AvailabilityEmbedCard, CalendarCollectionCard, CalendarEventEmbedCard, CalendarRsvpCard,
-    MeetingEmbedCard,
-};
-use crate::components::{PhotoCard, PollCard, VideoCard, VoiceMessageCard};
+use crate::components::{PhotoCard, PollCard, VoiceMessageCard};
 use crate::hooks::use_stale_guard::use_stale_guard;
 use crate::routes::Route;
 use crate::stores::nostr_client;
@@ -17,11 +8,11 @@ use crate::stores::pin_boards_store::parse_pinboard_event;
 use crate::stores::profiles;
 use crate::stores::publication_store::parse_publication_index;
 #[cfg(feature = "code_hosting")]
-use crate::utils::nip34::{DisplaySnippet, Issue, PullRequest, Repository};
+use crate::utils::nip34::{Issue, PullRequest};
 use crate::utils::nip52::{
     parse_availability_template, parse_calendar, parse_calendar_event, parse_calendar_rsvp,
 };
-use crate::utils::nip53::{parse_meeting_room_event, parse_meeting_space, LiveActivityEvent};
+use crate::utils::nip53::{parse_meeting_room_event, parse_meeting_space};
 use crate::utils::nip54::parse_wiki_article;
 use crate::utils::nip58::parse_badge_definition;
 use crate::utils::nip99::{parse_collection, parse_product, parse_review};
@@ -503,7 +494,7 @@ fn EventMentionLoader(
                 }
                 21 | 22 => {
                     rsx! {
-                        VideoCard { event }
+                        crate::routes::video_live_split::VideoCardLazy { event: Box::new(event) }
                     }
                 }
                 1222 | 1244 => {
@@ -520,19 +511,8 @@ fn EventMentionLoader(
                 }
                 #[cfg(feature = "code_hosting")]
                 1337 => {
-                    if let Some(snippet) = DisplaySnippet::from_event(&event) {
-                        rsx! {
-                            CodeSnippetEmbed { snippet }
-                        }
-                    } else {
-                        rsx! {
-                            EmbeddedNoteCard {
-                                event: event.clone(),
-                                metadata: metadata_clone.clone(),
-                                quote_depth,
-                                ancestor_event_ids: ancestor_event_ids.clone(),
-                            }
-                        }
+                    rsx! {
+                        crate::routes::code_split::CodeSnippetEmbedLazy { event: Box::new(event) }
                     }
                 }
                 #[cfg(feature = "code_hosting")]
@@ -713,10 +693,10 @@ fn EventMentionLoader(
                     }
                 }
                 31922 | 31923 => {
-                    if let Ok(cal_event) = parse_calendar_event(&event) {
+                    if parse_calendar_event(&event).is_ok() {
                         rsx! {
-                            CalendarEventEmbedCard {
-                                event: cal_event,
+                            crate::routes::events_places_split::CalendarEventEmbedCardLazy {
+                                event: Box::new(event),
                                 compact: false,
                                 show_rsvp_row: true,
                                 show_save: true,
@@ -734,8 +714,12 @@ fn EventMentionLoader(
                     }
                 }
                 31924 => {
-                    if let Ok(cal) = parse_calendar(&event) {
-                        rsx! { CalendarCollectionCard { calendar: cal } }
+                    if parse_calendar(&event).is_ok() {
+                        rsx! {
+                            crate::routes::events_places_split::CalendarCollectionCardLazy {
+                                event: Box::new(event),
+                            }
+                        }
                     } else {
                         rsx! {
                             EmbeddedNoteCard {
@@ -748,8 +732,12 @@ fn EventMentionLoader(
                     }
                 }
                 31925 => {
-                    if let Ok(rsvp) = parse_calendar_rsvp(&event) {
-                        rsx! { CalendarRsvpCard { rsvp } }
+                    if parse_calendar_rsvp(&event).is_ok() {
+                        rsx! {
+                            crate::routes::events_places_split::CalendarRsvpCardLazy {
+                                event: Box::new(event),
+                            }
+                        }
                     } else {
                         rsx! {
                             EmbeddedNoteCard {
@@ -762,8 +750,12 @@ fn EventMentionLoader(
                     }
                 }
                 31926 => {
-                    if let Ok(template) = parse_availability_template(&event) {
-                        rsx! { AvailabilityEmbedCard { template } }
+                    if parse_availability_template(&event).is_ok() {
+                        rsx! {
+                            crate::routes::events_places_split::AvailabilityEmbedCardLazy {
+                                event: Box::new(event),
+                            }
+                        }
                     } else {
                         rsx! {
                             EmbeddedNoteCard {
@@ -776,9 +768,11 @@ fn EventMentionLoader(
                     }
                 }
                 30312 => {
-                    if let Ok(space) = parse_meeting_space(&event) {
+                    if parse_meeting_space(&event).is_ok() {
                         rsx! {
-                            MeetingEmbedCard { live: LiveActivityEvent::Space(space) }
+                            crate::routes::events_places_split::MeetingSpaceEmbedCardLazy {
+                                event: Box::new(event),
+                            }
                         }
                     } else {
                         rsx! {
@@ -792,9 +786,11 @@ fn EventMentionLoader(
                     }
                 }
                 30313 => {
-                    if let Ok(room) = parse_meeting_room_event(&event) {
+                    if parse_meeting_room_event(&event).is_ok() {
                         rsx! {
-                            MeetingEmbedCard { live: LiveActivityEvent::Meeting(room) }
+                            crate::routes::events_places_split::MeetingRoomEmbedCardLazy {
+                                event: Box::new(event),
+                            }
                         }
                     } else {
                         rsx! {
@@ -808,11 +804,11 @@ fn EventMentionLoader(
                     }
                 }
                 34550 => {
-                    if let Some(community) =
-                        crate::stores::community_store::parse_community_event(&event)
-                    {
+                    if event.tags.identifier().is_some() {
                         rsx! {
-                            crate::components::community::CommunityEmbedCard { community }
+                            crate::routes::social_spaces_split::CommunityEmbedEventLazy {
+                                event: Box::new(event),
+                            }
                         }
                     } else {
                         rsx! {
@@ -1346,7 +1342,9 @@ pub fn NaddrMentionRenderer(mention: String) -> Element {
                 LIVE_EVENT => {
                     rsx! {
                         div { onclick: move |e: MouseEvent| e.stop_propagation(),
-                            LiveStreamCard { event }
+                            crate::routes::video_live_split::LiveStreamCardLazy {
+                                event: Box::new(event),
+                            }
                         }
                     }
                 }
@@ -1364,10 +1362,10 @@ pub fn NaddrMentionRenderer(mention: String) -> Element {
                     }
                 }
                 DATE_CALENDAR | TIME_CALENDAR => {
-                    if let Ok(cal_event) = parse_calendar_event(&event) {
+                    if parse_calendar_event(&event).is_ok() {
                         rsx! {
-                            CalendarEventEmbedCard {
-                                event: cal_event,
+                            crate::routes::events_places_split::CalendarEventEmbedCardLazy {
+                                event: Box::new(event),
                                 compact: false,
                                 show_rsvp_row: true,
                                 show_save: true,
@@ -1380,8 +1378,12 @@ pub fn NaddrMentionRenderer(mention: String) -> Element {
                     }
                 }
                 CALENDAR_COLLECTION => {
-                    if let Ok(cal) = parse_calendar(&event) {
-                        rsx! { CalendarCollectionCard { calendar: cal } }
+                    if parse_calendar(&event).is_ok() {
+                        rsx! {
+                            crate::routes::events_places_split::CalendarCollectionCardLazy {
+                                event: Box::new(event),
+                            }
+                        }
                     } else {
                         rsx! {
                             {render_embedded_article(&event, metadata_clone.as_ref(), &naddr_for_link)}
@@ -1389,8 +1391,12 @@ pub fn NaddrMentionRenderer(mention: String) -> Element {
                     }
                 }
                 CALENDAR_RSVP => {
-                    if let Ok(rsvp) = parse_calendar_rsvp(&event) {
-                        rsx! { CalendarRsvpCard { rsvp } }
+                    if parse_calendar_rsvp(&event).is_ok() {
+                        rsx! {
+                            crate::routes::events_places_split::CalendarRsvpCardLazy {
+                                event: Box::new(event),
+                            }
+                        }
                     } else {
                         rsx! {
                             {render_embedded_article(&event, metadata_clone.as_ref(), &naddr_for_link)}
@@ -1398,8 +1404,12 @@ pub fn NaddrMentionRenderer(mention: String) -> Element {
                     }
                 }
                 AVAILABILITY_TEMPLATE => {
-                    if let Ok(template) = parse_availability_template(&event) {
-                        rsx! { AvailabilityEmbedCard { template } }
+                    if parse_availability_template(&event).is_ok() {
+                        rsx! {
+                            crate::routes::events_places_split::AvailabilityEmbedCardLazy {
+                                event: Box::new(event),
+                            }
+                        }
                     } else {
                         rsx! {
                             {render_embedded_article(&event, metadata_clone.as_ref(), &naddr_for_link)}
@@ -1407,9 +1417,11 @@ pub fn NaddrMentionRenderer(mention: String) -> Element {
                     }
                 }
                 MEETING_SPACE => {
-                    if let Ok(space) = parse_meeting_space(&event) {
+                    if parse_meeting_space(&event).is_ok() {
                         rsx! {
-                            MeetingEmbedCard { live: LiveActivityEvent::Space(space) }
+                            crate::routes::events_places_split::MeetingSpaceEmbedCardLazy {
+                                event: Box::new(event),
+                            }
                         }
                     } else {
                         rsx! {
@@ -1418,11 +1430,11 @@ pub fn NaddrMentionRenderer(mention: String) -> Element {
                     }
                 }
                 COMMUNITY_DEFINITION => {
-                    if let Some(community) =
-                        crate::stores::community_store::parse_community_event(&event)
-                    {
+                    if event.tags.identifier().is_some() {
                         rsx! {
-                            crate::components::community::CommunityEmbedCard { community }
+                            crate::routes::social_spaces_split::CommunityEmbedEventLazy {
+                                event: Box::new(event),
+                            }
                         }
                     } else {
                         rsx! {
@@ -1494,9 +1506,11 @@ pub fn NaddrMentionRenderer(mention: String) -> Element {
                     }
                 }
                 MEETING_ROOM => {
-                    if let Ok(room) = parse_meeting_room_event(&event) {
+                    if parse_meeting_room_event(&event).is_ok() {
                         rsx! {
-                            MeetingEmbedCard { live: LiveActivityEvent::Meeting(room) }
+                            crate::routes::events_places_split::MeetingRoomEmbedCardLazy {
+                                event: Box::new(event),
+                            }
                         }
                     } else {
                         rsx! {
@@ -1506,10 +1520,12 @@ pub fn NaddrMentionRenderer(mention: String) -> Element {
                 }
                 #[cfg(feature = "code_hosting")]
                 GIT_REPO => {
-                    if let Some(repo) = Repository::from_event(&event) {
+                    if event.tags.identifier().is_some() {
                         rsx! {
                             div { onclick: move |e: MouseEvent| e.stop_propagation(),
-                                CodeRepoCardCompact { repo }
+                                crate::routes::code_split::CodeRepoCardCompactLazy {
+                                    event: Box::new(event),
+                                }
                             }
                         }
                     } else {
@@ -1836,10 +1852,12 @@ pub fn NaddrMentionRenderer(mention: String) -> Element {
                 }
                 #[cfg(feature = "marketplace")]
                 NIP15_STALL => {
-                    if let Ok(stall) = nostrblue_protocol::nip15::parse_stall(&event) {
+                    if nostrblue_protocol::nip15::parse_stall(&event).is_ok() {
                         rsx! {
                             div { class: "my-2", onclick: move |e: MouseEvent| e.stop_propagation(),
-                                crate::components::shop::Nip15StallCard { stall, compact: true }
+                                crate::routes::shop_split::Nip15StallCardLazy {
+                                    event: Box::new(event),
+                                }
                             }
                         }
                     } else {
@@ -1850,10 +1868,12 @@ pub fn NaddrMentionRenderer(mention: String) -> Element {
                 }
                 #[cfg(feature = "marketplace")]
                 NIP15_PRODUCT => {
-                    if let Ok(product) = nostrblue_protocol::nip15::parse_product(&event) {
+                    if nostrblue_protocol::nip15::parse_product(&event).is_ok() {
                         rsx! {
                             div { class: "my-2", onclick: move |e: MouseEvent| e.stop_propagation(),
-                                crate::components::shop::Nip15ProductCard { product, compact: true }
+                                crate::routes::shop_split::Nip15ProductCardLazy {
+                                    event: Box::new(event),
+                                }
                             }
                         }
                     } else {
@@ -1864,10 +1884,12 @@ pub fn NaddrMentionRenderer(mention: String) -> Element {
                 }
                 #[cfg(feature = "marketplace")]
                 NIP15_MARKETPLACE => {
-                    if let Ok(marketplace) = nostrblue_protocol::nip15::parse_marketplace(&event) {
+                    if nostrblue_protocol::nip15::parse_marketplace(&event).is_ok() {
                         rsx! {
                             div { class: "my-2", onclick: move |e: MouseEvent| e.stop_propagation(),
-                                crate::components::shop::Nip15MarketplaceCard { marketplace }
+                                crate::routes::shop_split::Nip15MarketplaceCardLazy {
+                                    event: Box::new(event),
+                                }
                             }
                         }
                     } else {
@@ -1878,10 +1900,12 @@ pub fn NaddrMentionRenderer(mention: String) -> Element {
                 }
                 #[cfg(feature = "marketplace")]
                 NIP15_AUCTION => {
-                    if let Ok(auction) = nostrblue_protocol::nip15::parse_auction(&event) {
+                    if nostrblue_protocol::nip15::parse_auction(&event).is_ok() {
                         rsx! {
                             div { class: "my-2", onclick: move |e: MouseEvent| e.stop_propagation(),
-                                crate::components::shop::Nip15AuctionCard { auction, auto_load_bids: false }
+                                crate::routes::shop_split::Nip15AuctionCardLazy {
+                                    event: Box::new(event),
+                                }
                             }
                         }
                     } else {

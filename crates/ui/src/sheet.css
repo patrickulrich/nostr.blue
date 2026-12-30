@@ -225,6 +225,40 @@
   font-size: 0.875rem;
 }
 
+/* RTL logical mirroring: "left" = inline-start (right edge in RTL),
+   "right" = inline-end (left edge in RTL). */
+[dir="rtl"] .sheet[data-side="left"] {
+  left: auto;
+  right: 0;
+  border-left: 1px solid var(--color-border);
+  border-right: none;
+  transform: translateX(100%);
+}
+
+[dir="rtl"] .sheet[data-side="right"] {
+  right: auto;
+  left: 0;
+  border-right: 1px solid var(--color-border);
+  border-left: none;
+  transform: translateX(-100%);
+}
+
+[dir="rtl"] .sheet-root[data-state="open"] .sheet[data-side="left"] {
+  animation: sheet-slide-in-right 220ms ease-out forwards;
+}
+
+[dir="rtl"] .sheet-root[data-state="closed"] .sheet[data-side="left"] {
+  animation: sheet-slide-out-right 180ms ease-in forwards;
+}
+
+[dir="rtl"] .sheet-root[data-state="open"] .sheet[data-side="right"] {
+  animation: sheet-slide-in-left 220ms ease-out forwards;
+}
+
+[dir="rtl"] .sheet-root[data-state="closed"] .sheet[data-side="right"] {
+  animation: sheet-slide-out-left 180ms ease-in forwards;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .sheet,
   .sheet-root {

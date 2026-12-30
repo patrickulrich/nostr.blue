@@ -9,7 +9,7 @@ pub use crate::services::bible_api::{
     Book, ChapterContent, ChapterResponse, Translation, VerseContent,
     RECOMMENDED_TRANSLATIONS,
 };
-use crate::services::scripture_offline::BibleOffline;
+use crate::services::scripture_offline::{BibleCatalogCache, BibleOffline};
 pub use crate::utils::nip84::Highlight as BibleHighlight;
 use crate::utils::nip84::{
     self, Highlight, HighlightColor, HighlightSource, RichHighlightParams, ScriptureHighlightRef,
@@ -87,7 +87,11 @@ const MAX_RECENT_POSITIONS: usize = 4;
 const FAVORITES_STORAGE_KEY_PREFIX: &str = "nostr_blue_bible_favorite_translations";
 const LAST_POSITION_STORAGE_KEY_PREFIX: &str = "nostr_blue_bible_last_position";
 const RECENT_POSITIONS_STORAGE_KEY_PREFIX: &str = "nostr_blue_bible_recent_positions_v1";
-const BIBLE_CATALOG_CACHE_KEY: &str = "nostr_blue_bible_catalog_v1";
+/// Legacy `platform::storage` key from earlier builds that wrote the 1–1.5 MB
+/// translation catalog into `localStorage` / `settings.json`. Deleted on init so
+/// existing users reclaim quota; the catalog now lives in [`BibleCatalogCache`]
+/// (IndexedDB on Web, dedicated `bible_catalog.db` SQLite on Native).
+const LEGACY_BIBLE_CATALOG_CACHE_KEY: &str = "nostr_blue_bible_catalog_v1";
 
 static BIBLE_CATALOG_REFRESH_IN_FLIGHT: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -124,7 +128,9 @@ fn refresh_catalog_in_background() {
         if let Ok(remote) = fetch_translations().await
             && !remote.is_empty()
         {
-            let _ = crate::platform::storage::set(BIBLE_CATALOG_CACHE_KEY, &remote);
+            if let Ok(cache) = BibleCatalogCache::open().await {
+                let _ = cache.save_translations(&remote).await;
+            }
             if dioxus::core::Runtime::try_current().is_some() {
                 let offline_tr = match BibleOffline::open().await {
                     Ok(store) => store.load_offline_translations().await,
@@ -315,12 +321,17 @@ pub async fn initialize() -> StdResult<(), String> {
     };
     *DOWNLOADED_TRANSLATIONS.write() = downloaded_ids.clone();
 
+    // Clean up legacy megabyte-sized catalog key from localStorage / settings.json.
+    let _ = crate::platform::storage::delete(LEGACY_BIBLE_CATALOG_CACHE_KEY);
+
     let offline_translations = match offline_store.as_ref() {
         Some(store) if !downloaded_ids.is_empty() => store.load_offline_translations().await,
         _ => Vec::new(),
     };
-    let cached_catalog = crate::platform::storage::get::<Vec<Translation>>(BIBLE_CATALOG_CACHE_KEY)
-        .unwrap_or_default();
+    let cached_catalog = match BibleCatalogCache::open().await {
+        Ok(cache) => cache.load_translations().await.unwrap_or_default(),
+        Err(_) => Vec::new(),
+    };
     let local_translations = merge_translations_dedup(offline_translations, cached_catalog);
 
     if !local_translations.is_empty() {
@@ -361,7 +372,9 @@ pub async fn initialize() -> StdResult<(), String> {
     // Step 2: Cold first run with zero offline/cached data — fetch online inline.
     let result = async {
         let translations = fetch_translations().await?;
-        let _ = crate::platform::storage::set(BIBLE_CATALOG_CACHE_KEY, &translations);
+        if let Ok(cache) = BibleCatalogCache::open().await {
+            let _ = cache.save_translations(&translations).await;
+        }
         apply_translations_catalog(translations);
         load_books(DEFAULT_TRANSLATION).await?;
         Ok(())

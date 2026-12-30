@@ -22,8 +22,40 @@ pub fn BibleJumpModal(
     let mut picked_book = use_signal(|| Some(current_book.clone()));
     let navigator = use_navigator();
 
+    // Ensure `CURRENT_BOOKS` reflects `translation` whenever the modal opens or
+    // the active translation changes (e.g. Apocrypha or NT-only translations).
+    use_effect(use_reactive(&translation, move |active_translation| {
+        let needs_books = CURRENT_BOOKS.peek().is_empty()
+            || !bible_store::CURRENT_TRANSLATION
+                .peek()
+                .eq_ignore_ascii_case(&active_translation);
+        if needs_books && !active_translation.is_empty() {
+            spawn(async move {
+                if let Err(e) = bible_store::load_books(&active_translation).await {
+                    log::warn!(
+                        "Failed to load books for {} in jump modal: {}",
+                        active_translation,
+                        e
+                    );
+                }
+            });
+        }
+    }));
+
     let books = CURRENT_BOOKS.read().clone();
     let testaments = split_books_by_testament(&books);
+    let has_ot = !testaments.old_testament.is_empty();
+    let has_nt = !testaments.new_testament.is_empty();
+    let has_apoc = !testaments.apocrypha.is_empty();
+    let selected_tab = *active_tab.read();
+    let effective_tab = match selected_tab {
+        "ot" if has_ot => "ot",
+        "nt" if has_nt => "nt",
+        "apoc" if has_apoc => "apoc",
+        _ if has_ot => "ot",
+        _ if has_nt => "nt",
+        _ => "apoc",
+    };
     let q_val = query.read().clone();
     let parsed_ref = parse_bible_reference(&q_val);
 
@@ -39,7 +71,7 @@ pub fn BibleJumpModal(
                 .cloned()
                 .collect()
         } else {
-            match *active_tab.read() {
+            match effective_tab {
                 "nt" => testaments.new_testament,
                 "apoc" => testaments.apocrypha,
                 _ => testaments.old_testament,
@@ -101,23 +133,34 @@ pub fn BibleJumpModal(
                 }
                 if q_val.trim().is_empty() {
                     div { class: "flex gap-1.5",
-                        for (id, label) in [("ot", "Old Testament"), ("nt", "New Testament")] {
+                        if has_ot {
                             button {
-                                key: "{id}",
                                 r#type: "button",
-                                class: if *active_tab.read() == id {
+                                class: if effective_tab == "ot" {
                                     "px-3 py-1.5 rounded-lg bg-primary/15 text-primary text-xs font-semibold"
                                 } else {
                                     "px-3 py-1.5 rounded-lg bg-muted text-muted-foreground text-xs font-medium hover:text-foreground"
                                 },
-                                onclick: move |_| active_tab.set(id),
-                                "{label}"
+                                onclick: move |_| active_tab.set("ot"),
+                                "Old Testament"
                             }
                         }
-                        if !bible_store::split_books_by_testament(&books).apocrypha.is_empty() {
+                        if has_nt {
                             button {
                                 r#type: "button",
-                                class: if *active_tab.read() == "apoc" {
+                                class: if effective_tab == "nt" {
+                                    "px-3 py-1.5 rounded-lg bg-primary/15 text-primary text-xs font-semibold"
+                                } else {
+                                    "px-3 py-1.5 rounded-lg bg-muted text-muted-foreground text-xs font-medium hover:text-foreground"
+                                },
+                                onclick: move |_| active_tab.set("nt"),
+                                "New Testament"
+                            }
+                        }
+                        if has_apoc {
+                            button {
+                                r#type: "button",
+                                class: if effective_tab == "apoc" {
                                     "px-3 py-1.5 rounded-lg bg-primary/15 text-primary text-xs font-semibold"
                                 } else {
                                     "px-3 py-1.5 rounded-lg bg-muted text-muted-foreground text-xs font-medium hover:text-foreground"
@@ -158,7 +201,7 @@ pub fn BibleJumpModal(
                             "{book.common_name} — Chapters"
                         }
                         div { class: "grid grid-cols-5 sm:grid-cols-6 gap-1.5 max-h-72 overflow-y-auto scrollbar-styled",
-                            for ch in 1..=book.number_of_chapters {
+                            for ch in book.chapter_range() {
                                 Link {
                                     key: "{book.id}-{ch}",
                                     to: route_paths::faith_bible_chapter(

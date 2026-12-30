@@ -588,13 +588,13 @@ impl MusicTrack {
                 ..
             } => {
                 format!(
-                    "https://nostr.blue/bible/{}/{}/{}",
+                    "https://nostr.blue/faith/bible/{}/{}/{}",
                     translation, book, chapter
                 )
             }
             TrackSource::Quran { surah, ayah, .. } => match ayah {
-                Some(a) => format!("https://nostr.blue/quran/{}?ayah={}", surah, a),
-                None => format!("https://nostr.blue/quran/{}", surah),
+                Some(a) => format!("https://nostr.blue/faith/quran/{}?ayah={}", surah, a),
+                None => format!("https://nostr.blue/faith/quran/{}", surah),
             },
         }
     }
@@ -699,6 +699,65 @@ impl LoopMode {
             LoopMode::Queue => LoopMode::Track,
             LoopMode::Track => LoopMode::None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn track_with_source(source: TrackSource) -> MusicTrack {
+        MusicTrack {
+            id: "t1".to_string(),
+            title: "Test".to_string(),
+            artist: "Reader".to_string(),
+            album: None,
+            media_url: "https://example.com/audio.mp3".to_string(),
+            album_art_url: None,
+            artist_art_url: None,
+            duration: None,
+            artist_id: None,
+            album_id: None,
+            artist_npub: None,
+            source,
+            msat_total: None,
+            created_at: None,
+            is_podcast: false,
+            is_live_stream: false,
+            value_block: None,
+            chapters_url: None,
+            transcripts: Vec::new(),
+            description: None,
+            alternate_enclosures: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn scripture_share_urls_use_canonical_faith_paths() {
+        let bible = track_with_source(TrackSource::Bible {
+            translation: "BSB".to_string(),
+            book: "JHN".to_string(),
+            chapter: 3,
+            reader: "Gilbert".to_string(),
+        });
+        assert_eq!(bible.share_url(), "https://nostr.blue/faith/bible/BSB/JHN/3");
+
+        let quran_surah = track_with_source(TrackSource::Quran {
+            reciter: "ar.alafasy".to_string(),
+            surah: 2,
+            ayah: None,
+        });
+        assert_eq!(quran_surah.share_url(), "https://nostr.blue/faith/quran/2");
+
+        let quran_ayah = track_with_source(TrackSource::Quran {
+            reciter: "ar.alafasy".to_string(),
+            surah: 2,
+            ayah: Some(255),
+        });
+        assert_eq!(
+            quran_ayah.share_url(),
+            "https://nostr.blue/faith/quran/2?ayah=255"
+        );
     }
 }
 

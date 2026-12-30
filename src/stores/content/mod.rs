@@ -16,5 +16,6 @@ pub mod recipe_store;
 pub mod scheduled_posts;
 #[allow(unused_imports)]
 pub use nostrblue_social_spaces::stores::topic_draft_store;
+#[cfg(test)]
 pub use nostrblue_knowledge_base::stores::wiki_store;
 pub mod zap_goals_store;

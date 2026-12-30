@@ -2,13 +2,14 @@
 //!
 //! Fetches book metadata and covers from OpenLibrary.org.
 //! No API key required. Covers can be fetched via direct URL construction.
-use nostrblue_platform::http::http_client;
+use nostrblue_platform::http::{http_client, read_response_json_bounded, send_with_timeout};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 /// Base URL for OpenLibrary covers
 const COVERS_BASE_URL: &str = "https://covers.openlibrary.org/b";
 /// Base URL for OpenLibrary API
 const API_BASE_URL: &str = "https://openlibrary.org";
+const MAX_OPENLIBRARY_RESPONSE_BYTES: usize = 1024 * 1024;
 /// Book information from OpenLibrary
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Book {
@@ -143,19 +144,13 @@ pub async fn get_book_by_isbn(isbn: &str) -> Result<Book, String> {
         "{}/api/books?bibkeys={}&format=json&jscmd=data",
         API_BASE_URL, bibkey,
     );
-    let response = http_client()
-        .map_err(|e| format!("HTTP client init failed: {}", e))?
-        .get(&url)
-        .send()
-        .await
-        .map_err(|e| format!("Request failed: {}", e))?;
+    let client = http_client().map_err(|e| format!("HTTP client init failed: {}", e))?;
+    let response = send_with_timeout(client.get(&url), "fetch OpenLibrary book metadata").await?;
     if !response.status().is_success() {
         return Err(format!("HTTP {}", response.status()));
     }
-    let data: HashMap<String, BookApiData> = response
-        .json()
-        .await
-        .map_err(|e| format!("Failed to parse response: {}", e))?;
+    let data: HashMap<String, BookApiData> =
+        read_response_json_bounded(response, MAX_OPENLIBRARY_RESPONSE_BYTES).await?;
     let book_data = data
         .get(&bibkey)
         .ok_or_else(|| format!("Book not found for ISBN: {}", isbn))?;
@@ -213,5 +208,37 @@ fn convert_book_data(data: &BookApiData, isbn: &str) -> Book {
                 None
             }
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clean_isbn_and_cover_url_strip_non_alnum() {
+        assert_eq!(clean_isbn("978-0-13-110362-7"), "9780131103627");
+        assert_eq!(
+            get_cover_url("978-0-13-110362-7", CoverSize::Medium),
+            "https://covers.openlibrary.org/b/isbn/9780131103627-M.jpg"
+        );
+    }
+
+    #[test]
+    fn convert_book_data_populates_fallback_isbn13() {
+        let raw = BookApiData {
+            title: "The C Programming Language".to_string(),
+            authors: None,
+            publishers: None,
+            publish_date: None,
+            number_of_pages: Some(272),
+            cover: None,
+            url: "https://openlibrary.org/books/OL1M".to_string(),
+            key: Some("/books/OL1M".to_string()),
+            subjects: None,
+            identifiers: IdentifiersApiData::default(),
+        };
+        let book = convert_book_data(&raw, "9780131103627");
+        assert_eq!(book.isbn_13, Some(vec!["9780131103627".to_string()]));
     }
 }

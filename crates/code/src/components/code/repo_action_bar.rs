@@ -78,6 +78,8 @@ pub fn RepoActionBar(repo: Repository, naddr: String) -> Element {
     let mut fork_repo_name = use_signal(|| repo.name.clone());
     let mut fork_repo_desc = use_signal(|| repo.description.clone());
     let mut fork_clone_urls = use_signal(|| repo.clone.clone());
+    let mut fork_repo_euc = use_signal(|| repo.euc.clone());
+    let mut fork_repo_relays = use_signal(|| repo.relays.clone());
 
     // Sync signals strictly inside use_effect (never mutate signals in render body)
     let repo_sync_key = (
@@ -108,6 +110,12 @@ pub fn RepoActionBar(repo: Repository, naddr: String) -> Element {
         }
         if *fork_clone_urls.peek() != repo_for_sync.clone {
             fork_clone_urls.set(repo_for_sync.clone.clone());
+        }
+        if *fork_repo_euc.peek() != repo_for_sync.euc {
+            fork_repo_euc.set(repo_for_sync.euc.clone());
+        }
+        if *fork_repo_relays.peek() != repo_for_sync.relays {
+            fork_repo_relays.set(repo_for_sync.relays.clone());
         }
     }));
 
@@ -279,6 +287,10 @@ pub fn RepoActionBar(repo: Repository, naddr: String) -> Element {
         fork_loading.set(true);
         let event_id = fork_event_id.read().clone();
         let id = repo_id_signal.read().clone();
+        let upstream_coord = coordinate.read().clone();
+        let upstream_euc = fork_repo_euc.read().clone();
+        let upstream_relay = fork_repo_relays.read().first().cloned();
+        let upstream_clone = fork_clone_urls.read().first().cloned();
         let form_name = fork_form_name.read().clone();
         let form_desc = fork_form_desc.read().clone();
         let form_urls_raw = fork_form_clone_urls.read().clone();
@@ -302,6 +314,10 @@ pub fn RepoActionBar(repo: Repository, naddr: String) -> Element {
             let url_refs: Vec<&str> = urls.iter().map(|s| s.as_str()).collect();
             match publish_fork(
                 &event_id,
+                upstream_coord.as_ref(),
+                upstream_relay.as_deref(),
+                upstream_euc.as_deref(),
+                upstream_clone.as_deref(),
                 &fork_id,
                 fork_name.as_deref(),
                 fork_desc.as_deref(),

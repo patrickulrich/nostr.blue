@@ -279,7 +279,7 @@ mod route_def {
     #[route("/mostro/trade/:order_id")]
     MostroTradeDetail { order_id: String },
     #[cfg(feature = "mostro")]
-    #[redirect("/p2p/create", || Route::MostroCreateOrder { relist: None, currency: None })]
+    #[redirect("/p2p/create?:relist&:currency", |relist: Option<String>, currency: Option<String>| Route::MostroCreateOrder { relist, currency })]
     #[route("/mostro/create?:relist&:currency")]
     MostroCreateOrder {
         relist: Option<String>,
@@ -614,8 +614,13 @@ mod route_def {
     #[route("/bible")]
     BibleHome {},
     #[cfg(feature = "scripture")]
-    #[route("/bible/:translation/:book/:chapter")]
-    BibleChapter { translation: String, book: String, chapter: u32 },
+    #[route("/bible/:translation/:book/:chapter?:verse")]
+    BibleChapter {
+        translation: String,
+        book: String,
+        chapter: u32,
+        verse: Option<u32>,
+    },
     #[cfg(feature = "scripture")]
     #[route("/bible/search")]
     BibleSearch {},
@@ -626,8 +631,8 @@ mod route_def {
     #[route("/quran/search")]
     QuranSearch {},
     #[cfg(feature = "scripture")]
-    #[route("/quran/:surah")]
-    QuranSurah { surah: u32 },
+    #[route("/quran/:surah?:ayah")]
+    QuranSurah { surah: u32, ayah: Option<u32> },
     #[route("/highlights?:source&:tag")]
     Highlights {
         source: Option<String>,
@@ -2176,6 +2181,49 @@ mod tests {
                 Route::from_str(path.as_str()).is_ok(),
                 "RoutePath failed Route::from_str: {}",
                 path.as_str()
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_redirects_preserve_query_parameters() {
+        use std::str::FromStr;
+
+        #[cfg(feature = "mostro")]
+        {
+            assert_eq!(
+                Route::from_str("/p2p/create?relist=ord42&currency=USD").unwrap(),
+                Route::MostroCreateOrder {
+                    relist: Some("ord42".to_string()),
+                    currency: Some("USD".to_string()),
+                }
+            );
+            assert_eq!(
+                Route::from_str("/p2p/create").unwrap(),
+                Route::MostroCreateOrder {
+                    relist: None,
+                    currency: None,
+                }
+            );
+        }
+
+        #[cfg(feature = "scripture")]
+        {
+            assert_eq!(
+                Route::from_str("/bible/KJV/GEN/1?verse=3").unwrap(),
+                Route::BibleChapter {
+                    translation: "KJV".to_string(),
+                    book: "GEN".to_string(),
+                    chapter: 1,
+                    verse: Some(3),
+                }
+            );
+            assert_eq!(
+                Route::from_str("/quran/2?ayah=255").unwrap(),
+                Route::QuranSurah {
+                    surah: 2,
+                    ayah: Some(255),
+                }
             );
         }
     }

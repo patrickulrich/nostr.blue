@@ -282,14 +282,39 @@ pub fn ArticleViewer(naddr: String) -> Element {
         });
     });
 
-    // Scroll progress + TOC scroll-spy listener.
+    // Scroll progress + TOC scroll-spy listener (single active task; cancelled on update/unmount).
+    let scroll_guard = use_stale_guard();
+    let scroll_task = use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(None::<dioxus::core::Task>)));
+    let last_scroll_key =
+        use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(None::<(String, Vec<String>)>)));
+    let scroll_task_eff = scroll_task.clone();
+    let last_scroll_key_eff = last_scroll_key.clone();
     let article_dom_id_scroll = article_dom_id.clone();
     let naddr_for_progress = naddr.clone();
     use_effect(move || {
         let Some(ev) = article.read().clone() else {
+            if let Some(prev) = scroll_task_eff.borrow_mut().take() {
+                prev.cancel();
+            }
+            let _ = scroll_guard.bump();
+            *last_scroll_key_eff.borrow_mut() = None;
+            let _ = document::eval(
+                "if (window.__nbArticleScrollCleanup) { try { window.__nbArticleScrollCleanup(); } catch(_){} }",
+            );
             return;
         };
         let heading_ids: Vec<String> = headings.read().iter().map(|h| h.id.clone()).collect();
+        let next_key = (ev.id.to_hex(), heading_ids.clone());
+        if *last_scroll_key_eff.borrow() == Some(next_key.clone())
+            && scroll_task_eff.borrow().is_some()
+        {
+            return;
+        }
+        if let Some(prev) = scroll_task_eff.borrow_mut().take() {
+            prev.cancel();
+        }
+        let token = scroll_guard.bump();
+        *last_scroll_key_eff.borrow_mut() = Some(next_key);
         let el_id = article_dom_id_scroll.clone();
         let coord_opt = get_coordinate(&ev);
         let title_str = get_title(&ev);
@@ -297,10 +322,16 @@ pub fn ArticleViewer(naddr: String) -> Element {
         let img_opt = get_image(&ev);
         let read_mins = calculate_read_time(&ev.content);
         let naddr_val = naddr_for_progress.clone();
-        spawn(async move {
+        let task = spawn(async move {
             crate::platform::timer::sleep_ms(100).await;
+            if scroll_guard.is_stale(token) {
+                return;
+            }
             let mut eval = document::eval(&scroll_tracker_script(&el_id, &heading_ids));
             while let Ok(t) = eval.recv::<ArticleScrollTelemetry>().await {
+                if scroll_guard.is_stale(token) {
+                    break;
+                }
                 scroll_pct.set(t.scroll_pct);
                 active_heading.set(t.active_heading);
                 compact_header.set(t.compact_header);
@@ -326,20 +357,52 @@ pub fn ArticleViewer(naddr: String) -> Element {
                 }
             }
         });
+        *scroll_task_eff.borrow_mut() = Some(task);
     });
 
-    // Text-selection listener for selection-to-highlight floating toolbar.
+    // Text-selection listener for selection-to-highlight floating toolbar (single active task).
+    let selection_guard = use_stale_guard();
+    let selection_task =
+        use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(None::<dioxus::core::Task>)));
+    let last_selection_ev =
+        use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(None::<String>)));
+    let selection_task_eff = selection_task.clone();
+    let last_selection_ev_eff = last_selection_ev.clone();
     let prose_dom_id_sel = prose_dom_id.clone();
     use_effect(move || {
-        if article.read().is_none() {
+        let Some(ev_id_hex) = article.read().as_ref().map(|e| e.id.to_hex()) else {
+            if let Some(prev) = selection_task_eff.borrow_mut().take() {
+                prev.cancel();
+            }
+            let _ = selection_guard.bump();
+            *last_selection_ev_eff.borrow_mut() = None;
             active_selection.set(None);
+            let _ = document::eval(
+                "if (window.__nbArticleSelectionCleanup) { try { window.__nbArticleSelectionCleanup(); } catch(_){} }",
+            );
+            return;
+        };
+        if *last_selection_ev_eff.borrow() == Some(ev_id_hex.clone())
+            && selection_task_eff.borrow().is_some()
+        {
             return;
         }
+        if let Some(prev) = selection_task_eff.borrow_mut().take() {
+            prev.cancel();
+        }
+        let token = selection_guard.bump();
+        *last_selection_ev_eff.borrow_mut() = Some(ev_id_hex);
         let cid = prose_dom_id_sel.clone();
-        spawn(async move {
+        let task = spawn(async move {
             crate::platform::timer::sleep_ms(120).await;
+            if selection_guard.is_stale(token) {
+                return;
+            }
             let mut eval = document::eval(&selection_listener_script(&cid));
             while let Ok(payload) = eval.recv::<TextSelectionPayload>().await {
+                if selection_guard.is_stale(token) {
+                    break;
+                }
                 if payload.text.trim().is_empty() {
                     if !*show_highlight_modal.peek() {
                         active_selection.set(None);
@@ -349,10 +412,19 @@ pub fn ArticleViewer(naddr: String) -> Element {
                 }
             }
         });
+        *selection_task_eff.borrow_mut() = Some(task);
     });
 
-    // Clean up window scroll/selection listeners on unmount.
+    // Clean up listener tasks and window scroll/selection listeners on unmount.
+    let scroll_task_drop = scroll_task.clone();
+    let selection_task_drop = selection_task.clone();
     use_drop(move || {
+        if let Some(prev) = scroll_task_drop.borrow_mut().take() {
+            prev.cancel();
+        }
+        if let Some(prev) = selection_task_drop.borrow_mut().take() {
+            prev.cancel();
+        }
         let _ = document::eval(
             "if (window.__nbArticleScrollCleanup) { try { window.__nbArticleScrollCleanup(); } catch(_){} } if (window.__nbArticleSelectionCleanup) { try { window.__nbArticleSelectionCleanup(); } catch(_){} }",
         );

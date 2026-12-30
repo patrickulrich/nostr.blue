@@ -222,6 +222,7 @@ async fn fetch_directory_events_with_kb(
 
 /// Fetch all kind `30045` directories authored by `pubkey_hex` (deduped by newest per `d` tag).
 pub async fn fetch_directories_by_author(pubkey_hex: &str) -> StdResult<Vec<Directory>, String> {
+    let generation = auth_store::session_generation();
     let pubkey = PublicKey::from_hex(pubkey_hex).map_err(|e| format!("Invalid pubkey: {e}"))?;
 
     let filter = Filter::new()
@@ -245,8 +246,12 @@ pub async fn fetch_directories_by_author(pubkey_hex: &str) -> StdResult<Vec<Dire
     let mut dirs = Vec::new();
     for ev in latest_by_d.into_values() {
         if let Ok(mut dir) = parse_directory(&ev) {
-            try_decrypt_directory_entries(&mut dir).await;
-            cache_directory(dir.clone());
+            if auth_store::session_current(generation) {
+                try_decrypt_directory_entries(&mut dir).await;
+            }
+            if auth_store::session_current(generation) {
+                cache_directory(dir.clone());
+            }
             dirs.push(dir);
         }
     }
@@ -256,12 +261,16 @@ pub async fn fetch_directories_by_author(pubkey_hex: &str) -> StdResult<Vec<Dire
 
 /// Load the signed-in user's NKBIP-04 `my-book-collection` bookshelf directory (and nested shelves).
 pub async fn fetch_user_bookshelf() -> StdResult<Option<Directory>, String> {
+    let generation = auth_store::session_generation();
     if !*nostr_client::HAS_SIGNER.peek() {
         return Ok(None);
     }
     let pk = nostr_client::get_cached_pubkey()?;
 
     let dirs = fetch_directories_by_author(&pk.to_hex()).await?;
+    if !auth_store::session_current(generation) {
+        return Ok(None);
+    }
     let shelf = dirs
         .into_iter()
         .find(|d| d.d_tag == DIR_BOOK_COLLECTION);
@@ -374,6 +383,7 @@ pub async fn publish_directory(
     private_entries: &[DirectoryEntry],
     preserved_ciphertext: Option<&str>,
 ) -> StdResult<Directory, String> {
+    let generation = auth_store::session_generation();
     let _client = nostr_client::get_client().ok_or("Client not initialized")?;
     if !*nostr_client::HAS_SIGNER.read() {
         return Err("No signer attached".to_string());
@@ -442,9 +452,11 @@ pub async fn publish_directory(
     } else {
         parsed.decryption_failed = preserved_ciphertext.is_some();
     }
-    cache_directory(parsed.clone());
-    if parsed.d_tag == DIR_BOOK_COLLECTION {
-        *BOOKSHELF_DIRECTORY.write() = Some(parsed.clone());
+    if auth_store::session_current(generation) {
+        cache_directory(parsed.clone());
+        if parsed.d_tag == DIR_BOOK_COLLECTION {
+            *BOOKSHELF_DIRECTORY.write() = Some(parsed.clone());
+        }
     }
     Ok(parsed)
 }

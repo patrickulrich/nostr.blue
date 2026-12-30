@@ -169,28 +169,101 @@ static CLIFF_TASK: GlobalSignal<Option<dioxus::core::Task>> = Signal::global(|| 
 static JWT_REFRESH_TASK: GlobalSignal<Option<dioxus::core::Task>> = Signal::global(|| None);
 static LEVEL_POLL_TASK: GlobalSignal<Option<dioxus::core::Task>> = Signal::global(|| None);
 
-/// Replace the whole state with defaults and cancel all background tasks.
-/// Called when the viewer unmounts (`use_drop`) or when switching rooms.
+/// Maximum age (seconds) for a kind-10312 Nest room presence event to be
+/// considered live (6-minute EGG-04 staleness threshold).
+pub const PRESENCE_FRESHNESS_SECS: u64 = 360;
+/// Maximum allowed future clock skew (seconds) on incoming kind-10312 presence
+/// timestamps.
+pub const PRESENCE_MAX_FUTURE_SKEW_SECS: u64 = 120;
+
+/// Returns `true` when a kind-10312 `created_at` falls inside the active
+/// presence freshness window `[now_secs - PRESENCE_FRESHNESS_SECS, now_secs + PRESENCE_MAX_FUTURE_SKEW_SECS]`.
+pub fn is_fresh_presence(created_at: u64, now_secs: u64) -> bool {
+    let min_ts = now_secs.saturating_sub(PRESENCE_FRESHNESS_SECS);
+    let max_ts = now_secs.saturating_add(PRESENCE_MAX_FUTURE_SKEW_SECS);
+    created_at >= min_ts && created_at <= max_ts
+}
+
+/// Pure participant upsert with timestamp freshness and recency enforcement.
+/// Returns `true` if `list` was inserted or updated.
+fn upsert_participant_in(
+    list: &mut Vec<RoomPresence>,
+    p: RoomPresence,
+    now_secs: u64,
+) -> bool {
+    if !is_fresh_presence(p.created_at, now_secs) {
+        return false;
+    }
+    if let Some(idx) = list.iter().position(|x| x.pubkey == p.pubkey) {
+        if p.created_at < list[idx].created_at
+            || (p.created_at == list[idx].created_at && p.event_id == list[idx].event_id)
+        {
+            false
+        } else {
+            list[idx] = p;
+            true
+        }
+    } else {
+        list.push(p);
+        true
+    }
+}
+
+/// Replace the whole state with defaults, stop platform audio/PiP indicators,
+/// cancel all background tasks, and asynchronously tear down any active MoQ
+/// session and room-scoped relay pool memberships.
+/// Called on logout (`account_reset`), when the viewer/host unmounts, or when
+/// switching rooms.
 pub fn reset() {
-    let active_pid = NEST_ROOM.peek().publisher_id.clone();
-    let was_joined = NEST_ROOM.peek().is_joined;
+    let (active_pid, was_joined, was_connecting, active_coord, added_relays) = {
+        let s = NEST_ROOM.peek();
+        (
+            s.publisher_id.clone(),
+            s.is_joined,
+            matches!(
+                s.connection_state,
+                ConnectionState::Connecting
+                    | ConnectionState::Authenticating
+                    | ConnectionState::Connected
+                    | ConnectionState::Publishing
+            ),
+            s.coordinate.clone(),
+            s.pool_added_relays.clone(),
+        )
+    };
+    let in_runtime = dioxus::core::Runtime::try_current().is_some();
+    if was_joined && !active_coord.is_empty() && in_runtime {
+        crate::services::nests_audio::room::publish_presence_goodbye(&active_coord);
+    }
     for task_sig in [&HEARTBEAT_TASK, &CLIFF_TASK, &JWT_REFRESH_TASK, &LEVEL_POLL_TASK] {
         if let Some(t) = task_sig.write().take() {
             t.cancel();
         }
     }
     *NEST_ROOM.write() = NestRoomState::default();
-    if dioxus::core::Runtime::try_current().is_some()
-        && *nostrblue_core::lifecycle::NEST_ROOM_ACTIVE.peek()
-    {
+    if in_runtime && *nostrblue_core::lifecycle::NEST_ROOM_ACTIVE.peek() {
         *nostrblue_core::lifecycle::NEST_ROOM_ACTIVE.write() = false;
     }
-    if was_joined
-        && !active_pid.is_empty()
-        && dioxus::core::Runtime::try_current().is_some()
-    {
-        crate::platform::spawn::spawn_forever_catch_unwind("nest_reset_leave", async move {
-            let _ = crate::services::nests_audio::room::leave_room(&active_pid).await;
+    #[cfg(feature = "mobile_platform")]
+    if was_joined || was_connecting {
+        let _ = crate::platform::pip::set_nest_active(false);
+        #[cfg(all(target_os = "android", feature = "mobile_platform"))]
+        {
+            let _ = crate::services::nests_audio::android::stop_nest_notification();
+        }
+    }
+    let should_leave = (was_joined || was_connecting) && !active_pid.is_empty();
+    if (should_leave || !added_relays.is_empty()) && in_runtime {
+        crate::platform::spawn::spawn_forever_catch_unwind("nest_reset_teardown", async move {
+            if should_leave {
+                let _ = crate::services::nests_audio::room::leave_room(&active_pid).await;
+            }
+            if !added_relays.is_empty()
+                && let Some(client) = crate::stores::nostr_client::get_client()
+            {
+                crate::stores::relay::room_relays::cleanup_room_relays(&client, &added_relays)
+                    .await;
+            }
         });
     }
 }
@@ -229,6 +302,21 @@ pub fn init_for_room(naddr: &str) {
         state.naddr = naddr.to_string();
         state.coordinate = coordinate;
         state.publisher_id = publisher_id;
+    }
+    if prev_joined {
+        if dioxus::core::Runtime::try_current().is_some()
+            && *nostrblue_core::lifecycle::NEST_ROOM_ACTIVE.peek()
+        {
+            *nostrblue_core::lifecycle::NEST_ROOM_ACTIVE.write() = false;
+        }
+        #[cfg(feature = "mobile_platform")]
+        {
+            let _ = crate::platform::pip::set_nest_active(false);
+            #[cfg(all(target_os = "android", feature = "mobile_platform"))]
+            {
+                let _ = crate::services::nests_audio::android::stop_nest_notification();
+            }
+        }
     }
     if prev_joined
         && !prev_pid.is_empty()
@@ -290,6 +378,14 @@ pub fn clear_session_audio_state() {
     *NEST_ROOM.resolve().show_host_leave_confirm().write() = false;
     *NEST_ROOM.resolve().speaker_invite_pending().write() = false;
     *NEST_ROOM.resolve().is_minimized().write() = false;
+    #[cfg(feature = "mobile_platform")]
+    {
+        let _ = crate::platform::pip::set_nest_active(false);
+        #[cfg(all(target_os = "android", feature = "mobile_platform"))]
+        {
+            let _ = crate::services::nests_audio::android::stop_nest_notification();
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -480,8 +576,14 @@ pub fn set_local_speaking(v: bool) {
     }
 }
 
-/// Upsert a participant by pubkey (replaces existing entry).
+/// Upsert a participant by pubkey (replaces existing entry) after enforcing
+/// kind-10312 timestamp freshness and recency so historical speakers from prior
+/// sessions never resurface.
 pub fn upsert_participant(p: RoomPresence) {
+    let now_secs = crate::platform::timestamp::now_secs();
+    if !is_fresh_presence(p.created_at, now_secs) {
+        return;
+    }
     // Capture what the denial-clearing logic needs before `p` is moved into
     // the participant list.
     let pubkey = p.pubkey.clone();
@@ -489,17 +591,7 @@ pub fn upsert_participant(p: RoomPresence) {
     let updated = {
         let mut binding = NEST_ROOM.resolve().participants();
         let mut list = binding.write();
-        if let Some(idx) = list.iter().position(|x| x.pubkey == pubkey) {
-            if p.created_at < list[idx].created_at {
-                false
-            } else {
-                list[idx] = p;
-                true
-            }
-        } else {
-            list.push(p);
-            true
-        }
+        upsert_participant_in(&mut list, p, now_secs)
     };
     // A denied user who lowers their hand (or leaves) clears the local
     // denial so a future re-raise surfaces in the SpeakerQueue again.
@@ -585,6 +677,99 @@ pub fn set_jwt_refresh_task(t: dioxus::core::Task) {
 pub fn set_level_poll_task(t: dioxus::core::Task) {
     if let Some(old) = LEVEL_POLL_TASK.write().replace(t) {
         old.cancel();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn presence(pubkey: &str, event_id: &str, created_at: u64, publishing: bool) -> RoomPresence {
+        RoomPresence {
+            event_id: event_id.to_string(),
+            pubkey: pubkey.to_string(),
+            room_coordinate: "30312:host:room-1".to_string(),
+            created_at,
+            hand_raised: false,
+            muted: false,
+            publishing,
+            onstage: publishing,
+        }
+    }
+
+    #[test]
+    fn is_fresh_presence_enforces_stale_and_future_bounds() {
+        let now = 1_700_000_500u64;
+        assert!(is_fresh_presence(now, now));
+        assert!(is_fresh_presence(now - PRESENCE_FRESHNESS_SECS, now));
+        assert!(!is_fresh_presence(now - PRESENCE_FRESHNESS_SECS - 1, now));
+        assert!(is_fresh_presence(now + PRESENCE_MAX_FUTURE_SKEW_SECS, now));
+        assert!(!is_fresh_presence(
+            now + PRESENCE_MAX_FUTURE_SKEW_SECS + 1,
+            now
+        ));
+    }
+
+    #[test]
+    fn upsert_participant_in_rejects_stale_historical_and_older_events() {
+        let now = 1_700_001_000u64;
+        let mut list = Vec::new();
+
+        // Stale presence from an earlier session is dropped.
+        assert!(!upsert_participant_in(
+            &mut list,
+            presence("alice", "ev-old", now - PRESENCE_FRESHNESS_SECS - 5, true),
+            now,
+        ));
+        assert!(list.is_empty());
+
+        // Far-future skewed presence is dropped.
+        assert!(!upsert_participant_in(
+            &mut list,
+            presence(
+                "alice",
+                "ev-future",
+                now + PRESENCE_MAX_FUTURE_SKEW_SECS + 10,
+                true
+            ),
+            now,
+        ));
+        assert!(list.is_empty());
+
+        // Fresh presence is inserted.
+        assert!(upsert_participant_in(
+            &mut list,
+            presence("alice", "ev-1", now - 20, true),
+            now,
+        ));
+        assert_eq!(list.len(), 1);
+        assert!(list[0].publishing);
+
+        // Older event for the same pubkey is ignored.
+        assert!(!upsert_participant_in(
+            &mut list,
+            presence("alice", "ev-0", now - 30, false),
+            now,
+        ));
+        assert_eq!(list[0].event_id, "ev-1");
+        assert!(list[0].publishing);
+
+        // Exact duplicate event_id at same timestamp is a no-op.
+        assert!(!upsert_participant_in(
+            &mut list,
+            presence("alice", "ev-1", now - 20, true),
+            now,
+        ));
+
+        // Newer fresh event replaces the entry.
+        assert!(upsert_participant_in(
+            &mut list,
+            presence("alice", "ev-2", now - 5, false),
+            now,
+        ));
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].event_id, "ev-2");
+        assert!(!list[0].publishing);
     }
 }
 

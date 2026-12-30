@@ -196,9 +196,9 @@ pub fn MarmotDevices() -> Element {
                                                     "Verify these 7 emojis match your other device:"
                                                 }
                                                 div { class: "grid grid-cols-7 gap-1.5 text-center",
-                                                    for sas in &st.sas_emojis {
+                                                    for (idx, sas) in st.sas_emojis.iter().enumerate() {
                                                         div {
-                                                            key: "sas-{sas.description}",
+                                                            key: "sas-{idx}",
                                                             class: "rounded-xl bg-background border border-border p-2 space-y-0.5",
                                                             div { class: "text-xl leading-none", "{sas.symbol}" }
                                                             div { class: "text-[9px] text-muted-foreground truncate", "{sas.description}" }

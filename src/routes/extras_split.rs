@@ -345,6 +345,15 @@ pub enum RecipesToolsChunkArgs {
     },
     WebBookmarks,
     WebBookmarkViewer { naddr: String },
+    RecipeCardFromEvent { event: Box<NostrEvent>, naddr: String },
+    PinBoardCardFromEvent { event: Box<NostrEvent>, naddr: String },
+    DinnerPartyMenuSection {
+        event_coordinate: String,
+        event_author: String,
+        event_kind: u16,
+        event_d_tag: String,
+    },
+    LiveStreamRecipePanel { coord: String },
 }
 
 fn render_recipes_tools_chunk(args: RecipesToolsChunkArgs) -> Element {
@@ -464,6 +473,162 @@ fn render_recipes_tools_chunk(args: RecipesToolsChunkArgs) -> Element {
         }
         RecipesToolsChunkArgs::WebBookmarkViewer { naddr } => {
             rsx! { crate::components::viewers::WebBookmarkViewer { naddr: Some(naddr) } }
+        }
+        RecipesToolsChunkArgs::RecipeCardFromEvent { event, naddr } => {
+            let metadata = crate::utils::recipe::extract_metadata(&event);
+            let identifier = metadata
+                .identifier
+                .clone()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| event.id.to_hex());
+            let a_tag = format!("30023:{}:{}", event.pubkey.to_hex(), identifier);
+            let recipe = crate::stores::recipe_store::CachedRecipe {
+                event: *event,
+                metadata,
+                parsed: None,
+                naddr,
+                a_tag,
+            };
+            rsx! { crate::components::recipe::card::RecipeCard { recipe } }
+        }
+        RecipesToolsChunkArgs::PinBoardCardFromEvent { event, naddr } => {
+            if let Some(board) =
+                crate::stores::pin_boards_store::parse_pinboard_event(&event, None)
+            {
+                rsx! { crate::components::board::card::PinBoardCardCompact { board } }
+            } else {
+                rsx! {
+                    Link {
+                        to: crate::routes::Route::PinBoardDetail { naddr },
+                        class: "inline-flex items-center gap-2 px-3 py-2 bg-blue-100 dark:bg-blue-900/30 text-blue-800 dark:text-blue-200 rounded-lg hover:bg-blue-200 dark:hover:bg-blue-800/40 transition text-sm",
+                        "View Pinboard"
+                    }
+                }
+            }
+        }
+        RecipesToolsChunkArgs::DinnerPartyMenuSection {
+            event_coordinate,
+            event_author,
+            event_kind,
+            event_d_tag,
+        } => {
+            rsx! {
+                crate::components::recipe::DinnerPartyMenuSection {
+                    event_coordinate,
+                    event_author,
+                    event_kind,
+                    event_d_tag,
+                }
+            }
+        }
+        RecipesToolsChunkArgs::LiveStreamRecipePanel { coord } => {
+            rsx! { LiveStreamRecipePanelInner { coord } }
+        }
+    }
+}
+
+#[component]
+fn LiveStreamRecipePanelInner(coord: String) -> Element {
+    let mut recipe = use_signal(|| None::<crate::stores::recipe_store::CachedRecipe>);
+    let mut loading = use_signal(|| true);
+    let mut checked = use_signal(Vec::<usize>::new);
+    let guard = crate::hooks::use_stale_guard();
+
+    use_effect(use_reactive(&coord, move |c| {
+        if !*crate::stores::nostr_client::CLIENT_INITIALIZED.read() {
+            return;
+        }
+        let stamp = guard.bump();
+        loading.set(true);
+        spawn(async move {
+            let naddr = nostr::nips::nip01::Coordinate::parse(&c)
+                .ok()
+                .and_then(|co| nostr::nips::nip19::ToBech32::to_bech32(&co).ok())
+                .unwrap_or(c);
+            if let Ok(found) = crate::stores::recipe_store::fetch_recipe_by_naddr(&naddr).await
+                && !guard.is_stale(stamp)
+            {
+                recipe.set(found);
+            }
+            if !guard.is_stale(stamp) {
+                loading.set(false);
+            }
+        });
+    }));
+
+    if *loading.read() {
+        return rsx! {
+            div { class: "h-28 rounded-xl bg-muted animate-pulse" }
+        };
+    }
+
+    let Some(ref r) = *recipe.read() else {
+        return rsx! {
+            p { class: "text-xs text-muted-foreground py-4", "Attached recipe could not be loaded." }
+        };
+    };
+
+    let parsed = r.parsed.clone().unwrap_or_else(|| {
+        nostrblue_protocol::recipes::recipe::parse_recipe_lenient(&r.event.content)
+    });
+
+    rsx! {
+        div { class: "space-y-4 rounded-xl border border-border/80 bg-card p-4",
+            div { class: "flex items-center justify-between gap-2",
+                h3 { class: "text-sm font-bold text-foreground truncate", "{r.metadata.title}" }
+                Link {
+                    to: crate::routes::Route::RecipeDetail { naddr: r.naddr.clone() },
+                    class: "text-xs font-semibold text-primary hover:underline shrink-0",
+                    "Full Recipe →"
+                }
+            }
+            div { class: "grid sm:grid-cols-2 gap-4",
+                div { class: "space-y-1.5",
+                    p { class: "text-[11px] font-bold uppercase tracking-wide text-muted-foreground",
+                        "Ingredients"
+                    }
+                    ul { class: "space-y-1.5 text-xs",
+                        for (idx, ing) in parsed.ingredients.iter().enumerate() {
+                            if let Some(sub) = ing.strip_prefix("### ") {
+                                li { key: "lr-sub-{idx}", class: "font-bold text-primary pt-1", "{sub}" }
+                            } else {
+                                {
+                                    let is_checked = checked.read().contains(&idx);
+                                    rsx! {
+                                        li { key: "lr-ing-{idx}", class: "flex items-start gap-2",
+                                            input {
+                                                r#type: "checkbox",
+                                                checked: is_checked,
+                                                onchange: move |_| {
+                                                    let mut list = checked.write();
+                                                    if list.contains(&idx) {
+                                                        list.retain(|&x| x != idx);
+                                                    } else {
+                                                        list.push(idx);
+                                                    }
+                                                },
+                                            }
+                                            span { class: if is_checked { "line-through text-muted-foreground" } else { "text-foreground" },
+                                                "{ing}"
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                div { class: "space-y-1.5",
+                    p { class: "text-[11px] font-bold uppercase tracking-wide text-muted-foreground",
+                        "Steps"
+                    }
+                    ol { class: "space-y-2 text-xs text-foreground/90 list-decimal list-inside",
+                        for (idx, step) in parsed.directions.iter().filter(|d| !d.starts_with("### ")).enumerate() {
+                            li { key: "lr-dir-{idx}", "{step}" }
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -860,4 +1025,44 @@ pub fn WebBookmarks() -> Element {
 #[component]
 pub fn WebBookmarkViewerLazy(naddr: String) -> Element {
     rsx! { LazyVerticalBoundary { loader: RECIPES_TOOLS_LOADER, args: RecipesToolsChunkArgs::WebBookmarkViewer { naddr }, label: "Web Bookmark".to_string() } }
+}
+#[component]
+pub fn RecipeCardFromEventLazy(event: Box<NostrEvent>, naddr: String) -> Element {
+    rsx! { LazyVerticalBoundary { loader: RECIPES_TOOLS_LOADER, args: RecipesToolsChunkArgs::RecipeCardFromEvent { event, naddr }, label: "Recipe".to_string(), compact: true } }
+}
+#[component]
+pub fn PinBoardCardFromEventLazy(event: Box<NostrEvent>, naddr: String) -> Element {
+    rsx! { LazyVerticalBoundary { loader: RECIPES_TOOLS_LOADER, args: RecipesToolsChunkArgs::PinBoardCardFromEvent { event, naddr }, label: "Pinboard".to_string(), compact: true } }
+}
+#[component]
+pub fn DinnerPartyMenuSectionLazy(
+    event_coordinate: String,
+    event_author: String,
+    event_kind: u16,
+    event_d_tag: String,
+) -> Element {
+    rsx! {
+        LazyVerticalBoundary {
+            loader: RECIPES_TOOLS_LOADER,
+            args: RecipesToolsChunkArgs::DinnerPartyMenuSection {
+                event_coordinate,
+                event_author,
+                event_kind,
+                event_d_tag,
+            },
+            label: "Menu".to_string(),
+            compact: true,
+        }
+    }
+}
+#[component]
+pub fn LiveStreamRecipePanelLazy(coord: String) -> Element {
+    rsx! {
+        LazyVerticalBoundary {
+            loader: RECIPES_TOOLS_LOADER,
+            args: RecipesToolsChunkArgs::LiveStreamRecipePanel { coord },
+            label: "Recipe".to_string(),
+            compact: true,
+        }
+    }
 }

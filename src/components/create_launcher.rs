@@ -68,8 +68,8 @@ struct OrbSlotCoords {
     inner: [(i32, i32); 3],
 }
 
-fn coords_for_anchor(anchor: CreateLauncherAnchor) -> OrbSlotCoords {
-    match anchor {
+fn coords_for_anchor(anchor: CreateLauncherAnchor, is_rtl: bool) -> OrbSlotCoords {
+    let base = match anchor {
         // Raised 4 + 3 double arc: inner-left & inner-right sit 18px clear above
         // the 56px bottom nav bar even with their text labels underneath.
         CreateLauncherAnchor::PhoneCenter => OrbSlotCoords {
@@ -86,6 +86,14 @@ fn coords_for_anchor(anchor: CreateLauncherAnchor) -> OrbSlotCoords {
             outer: [(-66, -164), (18, -192), (102, -176), (170, -124)],
             inner: [(-34, -90), (42, -104), (118, -76)],
         },
+    };
+    if is_rtl {
+        OrbSlotCoords {
+            outer: base.outer.map(|(x, y)| (-x, y)),
+            inner: base.inner.map(|(x, y)| (-x, y)),
+        }
+    } else {
+        base
     }
 }
 
@@ -105,7 +113,8 @@ pub fn CreateLauncherOverlay() -> Element {
     let is_open = phase.is_open();
     let is_arc = phase == CreateLauncherPhase::Arc;
     let is_more = phase == CreateLauncherPhase::More;
-    let coords = coords_for_anchor(anchor);
+    let is_rtl = crate::stores::ui::i18n::ACTIVE_LOCALE.read().is_rtl();
+    let coords = coords_for_anchor(anchor, is_rtl);
 
     let mut more_search = use_signal(String::new);
     let mut show_all_creators = use_signal(|| false);
@@ -144,7 +153,7 @@ pub fn CreateLauncherOverlay() -> Element {
     };
 
     let root_classes = format!(
-        "fixed top-0 left-0 w-0 h-0 z-[45] pointer-events-none {} {} {}",
+        "fixed top-0 start-0 w-0 h-0 z-[45] pointer-events-none {} {} {}",
         if is_open { "nb-launcher-active" } else { "" },
         if is_arc { "nb-arc-open" } else { "" },
         if is_more { "nb-more-open" } else { "" },
@@ -152,29 +161,29 @@ pub fn CreateLauncherOverlay() -> Element {
 
     let anchor_style = match anchor {
         CreateLauncherAnchor::PhoneCenter => {
-            "left: 50%; bottom: calc(38px + var(--mobile-nav-bottom-offset, 0px));"
+            "inset-inline-start: 50%; bottom: calc(38px + var(--mobile-nav-bottom-offset, 0px));"
         }
         CreateLauncherAnchor::TabletRail => {
-            "left: calc(max(0px, (100vw - 1600px) / 2) + 36px); bottom: calc(112px + var(--persistent-player-offset, 0px));"
+            "inset-inline-start: calc(max(0px, (100vw - 1600px) / 2) + 36px); bottom: calc(112px + var(--persistent-player-offset, 0px));"
         }
         CreateLauncherAnchor::DesktopSidebar => {
-            "left: calc(max(0px, (100vw - 1600px) / 2) + 130px); bottom: calc(92px + var(--persistent-player-offset, 0px));"
+            "inset-inline-start: calc(max(0px, (100vw - 1600px) / 2) + 130px); bottom: calc(92px + var(--persistent-player-offset, 0px));"
         }
     };
 
     let more_panel_style = match anchor {
         CreateLauncherAnchor::PhoneCenter => {
-            "left: 50%; transform-origin: bottom center; bottom: calc(74px + var(--mobile-nav-bottom-offset, 0px));"
+            "inset-inline-start: 50%; transform-origin: bottom center; bottom: calc(74px + var(--mobile-nav-bottom-offset, 0px));"
         }
         CreateLauncherAnchor::TabletRail => {
-            "left: calc(max(0px, (100vw - 1600px) / 2) + 86px); bottom: calc(32px + var(--persistent-player-offset, 0px));"
+            "inset-inline-start: calc(max(0px, (100vw - 1600px) / 2) + 86px); bottom: calc(32px + var(--persistent-player-offset, 0px));"
         }
         CreateLauncherAnchor::DesktopSidebar => {
-            "left: calc(max(0px, (100vw - 1600px) / 2) + 272px); bottom: calc(32px + var(--persistent-player-offset, 0px));"
+            "inset-inline-start: calc(max(0px, (100vw - 1600px) / 2) + 272px); bottom: calc(32px + var(--persistent-player-offset, 0px));"
         }
     };
     let more_panel_width = match anchor {
-        CreateLauncherAnchor::PhoneCenter => "w-[min(340px,calc(100vw-1.5rem))] -ml-[min(170px,calc(50vw-0.75rem))]",
+        CreateLauncherAnchor::PhoneCenter => "w-[min(340px,calc(100vw-1.5rem))] -ms-[min(170px,calc(50vw-0.75rem))]",
         CreateLauncherAnchor::TabletRail => "w-[310px]",
         CreateLauncherAnchor::DesktopSidebar => "w-[332px]",
     };
@@ -255,7 +264,7 @@ pub fn CreateLauncherOverlay() -> Element {
                         rsx! {
                             div {
                                 key: "arc-inner-{action.id()}",
-                                class: "nb-arc-orb-wrap select-none",
+                                class: "nb-arc-orb-wrap left-0 top-0 select-none",
                                 style: "--tx: {tx}px; --ty: {ty}px; --delay-in: {delay_in}ms; --delay-out: {delay_out}ms;",
                                 button {
                                     r#type: "button",
@@ -271,7 +280,7 @@ pub fn CreateLauncherOverlay() -> Element {
                                     {render_create_action_icon(action, "w-5 h-5")}
                                     if is_ctx {
                                         span {
-                                            class: "absolute -top-1 -right-1 w-3.5 h-3.5 rounded-full bg-blue-500 ring-2 ring-background",
+                                            class: "absolute -top-1 -end-1 w-3.5 h-3.5 rounded-full bg-blue-500 ring-2 ring-background",
                                             title: "Current section shortcut",
                                         }
                                     }
@@ -285,9 +294,9 @@ pub fn CreateLauncherOverlay() -> Element {
                     }
                 }
 
-                // Inner slot 7: More sub-menu trigger (always pinned inner-right)
+                // Inner slot 7: More sub-menu trigger (always pinned inner-end)
                 div {
-                    class: "nb-arc-orb-wrap select-none",
+                    class: "nb-arc-orb-wrap left-0 top-0 select-none",
                     style: "--tx: {more_coord.0}px; --ty: {more_coord.1}px; --delay-in: 48ms; --delay-out: 28ms;",
                     button {
                         r#type: "button",
@@ -323,7 +332,7 @@ pub fn CreateLauncherOverlay() -> Element {
                         rsx! {
                             div {
                                 key: "arc-outer-{action.id()}",
-                                class: "nb-arc-orb-wrap select-none",
+                                class: "nb-arc-orb-wrap left-0 top-0 select-none",
                                 style: "--tx: {tx}px; --ty: {ty}px; --delay-in: {delay_in}ms; --delay-out: {delay_out}ms;",
                                 button {
                                     r#type: "button",
@@ -339,7 +348,7 @@ pub fn CreateLauncherOverlay() -> Element {
                                     {render_create_action_icon(action, "w-5 h-5")}
                                     if is_ctx {
                                         span {
-                                            class: "absolute -top-1 -right-1 w-3.5 h-3.5 rounded-full bg-blue-500 ring-2 ring-background",
+                                            class: "absolute -top-1 -end-1 w-3.5 h-3.5 rounded-full bg-blue-500 ring-2 ring-background",
                                             title: "Current section shortcut",
                                         }
                                     }
@@ -371,7 +380,7 @@ pub fn CreateLauncherOverlay() -> Element {
                         onclick: move |_| {
                             *CREATE_LAUNCHER_PHASE.write() = CreateLauncherPhase::Arc;
                         },
-                        ChevronLeftAltIcon { class: "w-4 h-4".to_string() }
+                        ChevronLeftAltIcon { class: "w-4 h-4 rtl:rotate-180".to_string() }
                         span { "Back" }
                     }
                     span { class: "text-xs font-bold tracking-tight text-foreground",
@@ -393,14 +402,14 @@ pub fn CreateLauncherOverlay() -> Element {
                 // Compact frosted creator filter
                 div { class: "px-3.5 py-2.5 border-b border-border/60",
                     div { class: "relative flex items-center",
-                        SearchIcon { class: "w-3.5 h-3.5 text-muted-foreground absolute left-3 pointer-events-none".to_string() }
+                        SearchIcon { class: "w-3.5 h-3.5 text-muted-foreground absolute start-3 pointer-events-none".to_string() }
                         input {
                             r#type: "text",
                             tabindex: if is_more { "0" } else { "-1" },
                             aria_label: "Search creators",
                             placeholder: "Search creators…",
                             value: "{more_search}",
-                            class: "w-full pl-8 pr-7 py-1.5 rounded-full bg-muted/60 border border-border/70 text-xs text-foreground placeholder:text-muted-foreground focus:outline-hidden focus:ring-2 focus:ring-blue-500/40",
+                            class: "w-full ps-8 pe-7 py-1.5 rounded-full bg-muted/60 border border-border/70 text-xs text-foreground placeholder:text-muted-foreground focus:outline-hidden focus:ring-2 focus:ring-blue-500/40",
                             oninput: move |e| more_search.set(e.value()),
                         }
                         if !more_search.read().is_empty() {
@@ -408,7 +417,7 @@ pub fn CreateLauncherOverlay() -> Element {
                                 r#type: "button",
                                 tabindex: if is_more { "0" } else { "-1" },
                                 aria_label: "Clear creator search",
-                                class: "absolute right-2 p-0.5 rounded-full text-muted-foreground hover:text-foreground cursor-pointer",
+                                class: "absolute end-2 p-0.5 rounded-full text-muted-foreground hover:text-foreground cursor-pointer",
                                 onclick: move |_| more_search.set(String::new()),
                                 XIcon { class: "w-3.5 h-3.5".to_string() }
                             }
@@ -570,7 +579,8 @@ pub fn WelcomeCreateFoldoutDemo() -> Element {
         primary[KEYSTONE_SLOT_INDEX] = a;
     }
 
-    let coords = coords_for_anchor(CreateLauncherAnchor::PhoneCenter);
+    let is_rtl = crate::stores::ui::i18n::ACTIVE_LOCALE.read().is_rtl();
+    let coords = coords_for_anchor(CreateLauncherAnchor::PhoneCenter, is_rtl);
     let outer_orbs = [
         (primary[0], coords.outer[0], 0usize),
         (primary[1], coords.outer[1], 1),
@@ -602,7 +612,7 @@ pub fn WelcomeCreateFoldoutDemo() -> Element {
             ),
             // Preview section pills
             div { class: "flex flex-wrap items-center justify-center gap-1.5 z-20 mb-2",
-                span { class: "text-xs text-muted-foreground mr-1", "Preview on:" }
+                span { class: "text-xs text-muted-foreground me-1", "Preview on:" }
                 for (id, label) in demo_sections.iter().copied() {
                     button {
                         key: "demo-sec-{id}",
@@ -624,7 +634,7 @@ pub fn WelcomeCreateFoldoutDemo() -> Element {
             // Mini bottom bar + live raised 4 + 3 arc preview
             div { class: "relative w-full max-w-[340px] h-[272px]",
                 div {
-                    class: "absolute left-1/2 bottom-[32px] pointer-events-none",
+                    class: "absolute start-1/2 bottom-[32px] pointer-events-none",
                     for (action, (tx, ty), idx) in inner_actions {
                         {
                             let is_ctx = ctx_action == Some(action);
@@ -639,13 +649,13 @@ pub fn WelcomeCreateFoldoutDemo() -> Element {
                             rsx! {
                                 div {
                                     key: "demo-inner-{action.id()}",
-                                    class: "nb-arc-orb-wrap select-none",
+                                    class: "nb-arc-orb-wrap left-0 top-0 select-none",
                                     style: "--tx: {tx}px; --ty: {ty}px; --delay-in: {delay_in}ms; --delay-out: {delay_out}ms;",
                                     div {
                                         class: "nb-arc-orb-btn relative w-12 h-12 rounded-full nb-orb-surface {orb_ring} {action.accent_class()} flex items-center justify-center",
                                         {render_create_action_icon(action, "w-5 h-5")}
                                         if is_ctx {
-                                            span { class: "absolute -top-1 -right-1 w-3.5 h-3.5 rounded-full bg-blue-500 ring-2 ring-background" }
+                                            span { class: "absolute -top-1 -end-1 w-3.5 h-3.5 rounded-full bg-blue-500 ring-2 ring-background" }
                                         }
                                     }
                                     span {
@@ -657,7 +667,7 @@ pub fn WelcomeCreateFoldoutDemo() -> Element {
                         }
                     }
                     div {
-                        class: "nb-arc-orb-wrap select-none",
+                        class: "nb-arc-orb-wrap left-0 top-0 select-none",
                         style: "--tx: {more_coord.0}px; --ty: {more_coord.1}px; --delay-in: 48ms; --delay-out: 24ms;",
                         div {
                             class: "nb-arc-orb-btn relative w-12 h-12 rounded-full nb-orb-surface text-foreground flex items-center justify-center",
@@ -675,7 +685,7 @@ pub fn WelcomeCreateFoldoutDemo() -> Element {
                             rsx! {
                                 div {
                                     key: "demo-outer-{action.id()}",
-                                    class: "nb-arc-orb-wrap select-none",
+                                    class: "nb-arc-orb-wrap left-0 top-0 select-none",
                                     style: "--tx: {tx}px; --ty: {ty}px; --delay-in: {delay_in}ms; --delay-out: {delay_out}ms;",
                                     div {
                                         class: "nb-arc-orb-btn relative w-12 h-12 rounded-full nb-orb-surface {action.accent_class()} flex items-center justify-center",

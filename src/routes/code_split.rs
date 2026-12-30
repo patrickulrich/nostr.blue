@@ -91,6 +91,8 @@ pub enum CodeChunkArgs {
     PullViewer { note_id: String },
     DiscussionViewer { note_id: String, prefetched_event: Option<Box<NostrEvent>> },
     SnippetViewer { note_id: String },
+    CodeRepoCardFromEvent { event: Box<NostrEvent>, fallback_naddr: Option<String> },
+    CodeSnippetEmbedFromEvent { event: Box<NostrEvent> },
 }
 
 fn render_code_chunk(args: CodeChunkArgs) -> Element {
@@ -199,6 +201,36 @@ fn render_code_chunk(args: CodeChunkArgs) -> Element {
         }
         CodeChunkArgs::SnippetViewer { note_id } => {
             rsx! { nostrblue_code::components::viewers::code_snippet_viewer::CodeSnippetViewer { note_id } }
+        }
+        CodeChunkArgs::CodeRepoCardFromEvent {
+            event,
+            fallback_naddr,
+        } => {
+            if let Some(repo) = nostrblue_code::utils::nip34::Repository::from_event(&event) {
+                rsx! {
+                    nostrblue_code::components::code::repo_card::CodeRepoCardCompact { repo }
+                }
+            } else if let Some(addr) = fallback_naddr {
+                rsx! {
+                    Link {
+                        to: crate::routes::Route::AddressViewer { address: addr },
+                        class: "inline-flex items-center gap-2 px-3 py-2 bg-blue-100 dark:bg-blue-900/30 text-blue-800 dark:text-blue-200 rounded-lg hover:bg-blue-200 dark:hover:bg-blue-800/40 transition text-sm",
+                        "View Repository"
+                    }
+                }
+            } else {
+                rsx! {}
+            }
+        }
+        CodeChunkArgs::CodeSnippetEmbedFromEvent { event } => {
+            if let Some(snippet) = nostrblue_code::utils::nip34::DisplaySnippet::from_event(&event)
+            {
+                rsx! {
+                    nostrblue_code::components::code::CodeSnippetEmbed { snippet }
+                }
+            } else {
+                rsx! {}
+            }
         }
     }
 }
@@ -379,4 +411,29 @@ pub fn CodeDiscussionViewerLazy(
 #[component]
 pub fn CodeSnippetViewerLazy(note_id: String) -> Element {
     rsx! { LazyVerticalBoundary { loader: CODE_LOADER, args: CodeChunkArgs::SnippetViewer { note_id }, label: "Code Snippet".to_string() } }
+}
+#[component]
+pub fn CodeRepoCardCompactLazy(
+    event: Box<NostrEvent>,
+    #[props(default)] fallback_naddr: Option<String>,
+) -> Element {
+    rsx! {
+        LazyVerticalBoundary {
+            loader: CODE_LOADER,
+            args: CodeChunkArgs::CodeRepoCardFromEvent { event, fallback_naddr },
+            label: "Repository".to_string(),
+            compact: true,
+        }
+    }
+}
+#[component]
+pub fn CodeSnippetEmbedLazy(event: Box<NostrEvent>) -> Element {
+    rsx! {
+        LazyVerticalBoundary {
+            loader: CODE_LOADER,
+            args: CodeChunkArgs::CodeSnippetEmbedFromEvent { event },
+            label: "Code Snippet".to_string(),
+            compact: true,
+        }
+    }
 }

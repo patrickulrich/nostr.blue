@@ -95,7 +95,7 @@ impl TrainingEntry {
             .or(rec.start)
             .unwrap_or(rec.created_at);
         let groups = rec.exercise_groups();
-        let total_volume_kg = if groups.iter().any(|g| g.total_volume_kg().is_some()) {
+        let total_volume_kg: Option<f64> = if groups.iter().any(|g| g.total_volume_kg().is_some()) {
             Some(groups.iter().filter_map(|g| g.total_volume_kg()).sum())
         } else {
             None
@@ -106,16 +106,20 @@ impl TrainingEntry {
             exercise: rec.activity_type(),
             title: rec.title.clone(),
             duration_seconds: rec.effective_duration_seconds().unwrap_or(0),
-            distance_meters: rec.distance.as_ref().map(|d| d.to_meters()).filter(|m| *m > 0.0),
+            distance_meters: rec
+                .distance
+                .as_ref()
+                .map(|d| d.to_meters())
+                .filter(|m| m.is_finite() && *m > 0.0),
             elevation_gain_meters: rec
                 .elevation_gain
                 .as_ref()
                 .map(|e| e.to_meters())
-                .filter(|m| *m > 0.0),
+                .filter(|m| m.is_finite() && *m > 0.0),
             calories: rec.calories,
             avg_heart_rate: rec.avg_heart_rate,
             steps: rec.steps,
-            total_volume_kg,
+            total_volume_kg: total_volume_kg.filter(|v| v.is_finite() && *v > 0.0),
             source: TrainingSource::Nostr {
                 event_id: rec.event_id.clone(),
             },
@@ -129,8 +133,8 @@ impl TrainingEntry {
             exercise: Some(w.exercise),
             title: w.title.clone(),
             duration_seconds: w.duration_seconds,
-            distance_meters: w.distance_meters.filter(|m| *m > 0.0),
-            elevation_gain_meters: w.elevation_gain_meters.filter(|m| *m > 0.0),
+            distance_meters: w.distance_meters.filter(|m| m.is_finite() && *m > 0.0),
+            elevation_gain_meters: w.elevation_gain_meters.filter(|m| m.is_finite() && *m > 0.0),
             calories: w.calories,
             avg_heart_rate: w.avg_heart_rate,
             steps: w.steps,
@@ -188,15 +192,32 @@ pub fn dedup_training_entries(
 
 // ─── Pure Calendar & Pace Math ──────────────────────────────────────────────
 
+fn duration_to_minutes_u64(duration_seconds: u64) -> u64 {
+    duration_seconds.saturating_add(30) / 60
+}
+
+fn duration_to_minutes_u32(duration_seconds: u64) -> u32 {
+    u32::try_from(duration_to_minutes_u64(duration_seconds)).unwrap_or(u32::MAX)
+}
+
+fn add_finite_non_neg(acc: f64, delta: f64) -> f64 {
+    if !delta.is_finite() || delta <= 0.0 {
+        return acc;
+    }
+    let next = acc + delta;
+    if next.is_finite() { next } else { acc }
+}
+
 /// Signed day index since Unix epoch (1970-01-01 = 0), adjusted by timezone offset.
 pub fn day_index(ts_secs: u64, tz_offset_secs: i64) -> i64 {
-    let local = (ts_secs as i64).saturating_add(tz_offset_secs);
+    let ts_i64 = i64::try_from(ts_secs).unwrap_or(i64::MAX);
+    let local = ts_i64.saturating_add(tz_offset_secs);
     local.div_euclid(86_400)
 }
 
 /// Weekday index (`0 = Mon .. 6 = Sun`). Unix epoch 1970-01-01 was Thursday (`3`).
 pub fn weekday_mon0(day: i64) -> usize {
-    (day + 3).rem_euclid(7) as usize
+    day.saturating_add(3).rem_euclid(7) as usize
 }
 
 /// First day index of the calendar week containing `day`.
@@ -207,12 +228,13 @@ pub fn week_start_day(day: i64, week_starts_monday: bool) -> i64 {
         // Sunday = 0 .. Saturday = 6
         ((weekday_mon0(day) + 1) % 7) as i64
     };
-    day - offset
+    day.saturating_sub(offset)
 }
 
 /// Local hour of day (`0..=23`).
 pub fn hour_of_day(ts_secs: u64, tz_offset_secs: i64) -> u8 {
-    let local = (ts_secs as i64).saturating_add(tz_offset_secs);
+    let ts_i64 = i64::try_from(ts_secs).unwrap_or(i64::MAX);
+    let local = ts_i64.saturating_add(tz_offset_secs);
     (local.rem_euclid(86_400) / 3600) as u8
 }
 
@@ -429,7 +451,8 @@ impl FitnessInsights {
         let mut mins_by_type: HashMap<ExerciseType, u64> = HashMap::new();
         for e in &movement_26w {
             if let Some(ex) = e.exercise {
-                *mins_by_type.entry(ex).or_insert(0) += (e.duration_seconds + 30) / 60;
+                let entry = mins_by_type.entry(ex).or_insert(0);
+                *entry = entry.saturating_add(duration_to_minutes_u64(e.duration_seconds));
             }
         }
         let mut ranked_types: Vec<(ExerciseType, u64)> = mins_by_type.into_iter().collect();
@@ -460,7 +483,7 @@ impl FitnessInsights {
         for e in &movement_26w {
             let d = day_index(e.timestamp_secs, tz_offset_secs);
             let wk = week_start_day(d, goals.week_starts_monday);
-            let mins = ((e.duration_seconds + 30) / 60) as u32;
+            let mins = duration_to_minutes_u32(e.duration_seconds);
             total_movement_minutes_26w = total_movement_minutes_26w.saturating_add(mins);
 
             let agg = weeks.entry(wk).or_insert_with(|| WeekAgg {
@@ -476,19 +499,20 @@ impl FitnessInsights {
             agg.workouts = agg.workouts.saturating_add(1);
             agg.days.insert(d);
             if let Some(ex) = e.exercise {
-                *agg.by_type.entry(ex).or_insert(0) += mins;
+                let entry = agg.by_type.entry(ex).or_insert(0);
+                *entry = entry.saturating_add(mins);
             }
             if let Some(kcal) = e.calories {
                 agg.calories = agg.calories.saturating_add(kcal);
             }
             if let Some(elev) = e.elevation_gain_meters {
-                agg.elevation += elev;
+                agg.elevation = add_finite_non_neg(agg.elevation, elev);
             }
             if let Some(ref dg) = goals.distance_goal
                 && e.exercise == Some(dg.exercise)
                 && let Some(dist) = e.distance_meters
             {
-                agg.goal_distance_meters += dist;
+                agg.goal_distance_meters = add_finite_non_neg(agg.goal_distance_meters, dist);
             }
 
             let day_entry = days_agg.entry(d).or_insert((0, 0));
@@ -496,7 +520,7 @@ impl FitnessInsights {
             day_entry.1 = day_entry.1.saturating_add(1);
 
             let wd = weekday_mon0(d);
-            weekday_counts[wd].0 += 1;
+            weekday_counts[wd].0 = weekday_counts[wd].0.saturating_add(1);
             weekday_counts[wd].1 = weekday_counts[wd].1.saturating_add(mins);
 
             let hr = hour_of_day(e.timestamp_secs, tz_offset_secs);
@@ -506,7 +530,7 @@ impl FitnessInsights {
                 14..=17 => 2,
                 _ => 3,
             };
-            daypart_counts[dp].0 += 1;
+            daypart_counts[dp].0 = daypart_counts[dp].0.saturating_add(1);
             daypart_counts[dp].1 = daypart_counts[dp].1.saturating_add(mins);
         }
 
@@ -692,14 +716,15 @@ impl FitnessInsights {
         for e in &movement_26w {
             let Some(ex) = e.exercise else { continue };
             let d = day_index(e.timestamp_secs, tz_offset_secs);
-            let mins = ((e.duration_seconds + 30) / 60) as u32;
+            let mins = duration_to_minutes_u32(e.duration_seconds);
             if d >= recent_4w_start {
                 let entry = recent_map.entry(ex).or_insert((0, 0));
                 entry.0 = entry.0.saturating_add(mins);
                 entry.1 = entry.1.saturating_add(1);
                 total_recent_mins = total_recent_mins.saturating_add(mins);
             } else if d >= prior_4w_start {
-                *prior_map.entry(ex).or_insert(0) += mins;
+                let entry = prior_map.entry(ex).or_insert(0);
+                *entry = entry.saturating_add(mins);
             }
         }
         let mut activity_mix_4w: Vec<ActivityMixRow> = recent_map
@@ -707,7 +732,12 @@ impl FitnessInsights {
             .map(|(exercise, (r_mins, r_count))| {
                 let p_mins = prior_map.get(&exercise).copied().unwrap_or(0);
                 let delta_pct = if p_mins > 0 {
-                    Some((((r_mins as f64 - p_mins as f64) / p_mins as f64) * 100.0).round() as i32)
+                    let raw = ((r_mins as f64 - p_mins as f64) / p_mins as f64) * 100.0;
+                    if raw.is_finite() {
+                        Some(raw.clamp(f64::from(i32::MIN), f64::from(i32::MAX)).round() as i32)
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 };
@@ -770,7 +800,11 @@ fn compute_personal_records(
     // 1. Longest Distance
     if let Some(best) = entries
         .iter()
-        .filter_map(|e| e.distance_meters.map(|d| (*e, d)))
+        .filter_map(|e| {
+            e.distance_meters
+                .filter(|d| d.is_finite() && *d > 0.0)
+                .map(|d| (*e, d))
+        })
         .max_by(|a, b| a.1.total_cmp(&b.1))
     {
         records.push(PersonalRecord {
@@ -808,10 +842,10 @@ fn compute_personal_records(
         .iter()
         .filter(|e| e.exercise == Some(ExerciseType::Running))
         .filter_map(|e| {
-            let d = e.distance_meters?;
+            let d = e.distance_meters.filter(|d| d.is_finite())?;
             if d >= 1000.0 && e.duration_seconds > 60 {
                 let sec_per_km = (e.duration_seconds as f64) / (d / 1000.0);
-                Some((*e, sec_per_km))
+                sec_per_km.is_finite().then_some((*e, sec_per_km))
             } else {
                 None
             }
@@ -835,10 +869,10 @@ fn compute_personal_records(
         .iter()
         .filter(|e| e.exercise == Some(ExerciseType::Cycling))
         .filter_map(|e| {
-            let d = e.distance_meters?;
+            let d = e.distance_meters.filter(|d| d.is_finite())?;
             if d >= 5000.0 && e.duration_seconds > 300 {
                 let kmh = (d / 1000.0) / (e.duration_seconds as f64 / 3600.0);
-                Some((*e, kmh))
+                kmh.is_finite().then_some((*e, kmh))
             } else {
                 None
             }
@@ -860,7 +894,11 @@ fn compute_personal_records(
     // 5. Highest Elevation Gain
     if let Some(best) = entries
         .iter()
-        .filter_map(|e| e.elevation_gain_meters.map(|m| (*e, m)))
+        .filter_map(|e| {
+            e.elevation_gain_meters
+                .filter(|m| m.is_finite() && *m > 0.0)
+                .map(|m| (*e, m))
+        })
         .max_by(|a, b| a.1.total_cmp(&b.1))
     {
         records.push(PersonalRecord {
@@ -878,7 +916,11 @@ fn compute_personal_records(
     // 6. Highest Strength Volume
     if let Some(best) = entries
         .iter()
-        .filter_map(|e| e.total_volume_kg.filter(|v| *v > 0.0).map(|v| (*e, v)))
+        .filter_map(|e| {
+            e.total_volume_kg
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .map(|v| (*e, v))
+        })
         .max_by(|a, b| a.1.total_cmp(&b.1))
     {
         records.push(PersonalRecord {
@@ -1004,5 +1046,53 @@ mod tests {
         assert_eq!(merged.len(), 2);
         assert!(merged.iter().any(|e| e.id == "ev1"));
         assert!(merged.iter().any(|e| e.id == "hc2"));
+    }
+
+    #[test]
+    fn handles_extreme_durations_and_non_finite_floats_without_overflow() {
+        let now = 1_781_697_600u64;
+        let hostile = TrainingEntry {
+            id: "hostile".to_string(),
+            timestamp_secs: now - 100,
+            exercise: Some(ExerciseType::Running),
+            title: None,
+            duration_seconds: u64::MAX,
+            distance_meters: Some(f64::NAN),
+            elevation_gain_meters: Some(f64::INFINITY),
+            calories: Some(u32::MAX),
+            avg_heart_rate: None,
+            steps: None,
+            total_volume_kg: Some(f64::NEG_INFINITY),
+            source: TrainingSource::Nostr {
+                event_id: "hostile".to_string(),
+            },
+        };
+        let second = TrainingEntry {
+            id: "hostile2".to_string(),
+            timestamp_secs: now - 200,
+            exercise: Some(ExerciseType::Running),
+            title: None,
+            duration_seconds: u64::MAX - 10,
+            distance_meters: Some(-500.0),
+            elevation_gain_meters: Some(120.0),
+            calories: Some(500),
+            avg_heart_rate: None,
+            steps: None,
+            total_volume_kg: Some(250.0),
+            source: TrainingSource::Nostr {
+                event_id: "hostile2".to_string(),
+            },
+        };
+        let insights = FitnessInsights::build(&[hostile, second], &FitnessGoals::default(), now, 0);
+        assert_eq!(insights.this_week.active_minutes, u32::MAX);
+        assert_eq!(insights.this_week.total_calories, u32::MAX);
+        assert!(insights.this_week.total_elevation_meters.is_finite());
+        assert_eq!(insights.this_week.total_elevation_meters, 120.0);
+        assert!(
+            insights
+                .personal_records
+                .iter()
+                .all(|pr| pr.raw_value.is_finite())
+        );
     }
 }

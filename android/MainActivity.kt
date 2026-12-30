@@ -384,13 +384,20 @@ class MainActivity : WryActivity() {
         synchronized(lock) {
             instance = this
         }
+        val isLaunchFromHistory =
+            ((intent?.flags ?: 0) and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0
+        val hasSavedState = savedInstanceState != null
         handleNotificationIntent(intent)
-        handleScrupleDeepLinkIntent(intent)
+        handleScrupleDeepLinkIntent(
+            intent = intent,
+            isLaunchFromHistory = isLaunchFromHistory,
+            hasSavedState = hasSavedState,
+        )
         IncomingIntentBridge.handleIntent(
             activity = this,
             intent = intent,
-            isLaunchFromHistory = ((intent?.flags ?: 0) and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0,
-            hasSavedState = savedInstanceState != null,
+            isLaunchFromHistory = isLaunchFromHistory,
+            hasSavedState = hasSavedState,
         )
         registerNetworkCallback()
         Log.d(TAG, "MainActivity created, instance stored")
@@ -399,23 +406,40 @@ class MainActivity : WryActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        val isLaunchFromHistory =
+            (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0
         handleNotificationIntent(intent)
-        handleScrupleDeepLinkIntent(intent)
+        handleScrupleDeepLinkIntent(
+            intent = intent,
+            isLaunchFromHistory = isLaunchFromHistory,
+            hasSavedState = false,
+        )
         IncomingIntentBridge.handleIntent(
             activity = this,
             intent = intent,
-            isLaunchFromHistory = false,
+            isLaunchFromHistory = isLaunchFromHistory,
             hasSavedState = false,
         )
     }
 
-    private fun handleScrupleDeepLinkIntent(intent: Intent?) {
+    private fun handleScrupleDeepLinkIntent(
+        intent: Intent?,
+        isLaunchFromHistory: Boolean = false,
+        hasSavedState: Boolean = false,
+    ) {
         if (!isFossFlavor()) return
-        if (intent?.action != Intent.ACTION_VIEW) return
+        if (intent == null || isLaunchFromHistory || hasSavedState) return
+        if ((intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return
+        if (intent.action != Intent.ACTION_VIEW) return
         val data = intent.data ?: return
         val scheme = data.scheme?.lowercase(Locale.ROOT).orEmpty()
         if (scheme != "scruple" && scheme != "scash" && scheme != "scruple-ecash") return
         val rawUri = data.toString().trim()
+        // Consume the deep-link intent immediately so configuration changes,
+        // Activity recreation, or Android Recents relaunches never replay a
+        // previously dispatched payment URI.
+        intent.data = null
+        intent.action = Intent.ACTION_MAIN
         val route = if (rawUri.isNotEmpty() && rawUri.length <= 4096) {
             val b64u = Base64.encodeToString(
                 rawUri.toByteArray(Charsets.UTF_8),

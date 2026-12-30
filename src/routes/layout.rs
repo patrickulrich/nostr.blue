@@ -322,7 +322,7 @@ pub fn Layout() -> Element {
                         },
                         crate::components::SheetContent {
                             side: crate::components::SheetSide::Left,
-                            class: "bg-card h-full pt-safe-top p-0 lg:hidden border-r border-border flex flex-col overflow-hidden".to_string(),
+                            class: "bg-card h-full pt-safe-top p-0 lg:hidden border-e border-border flex flex-col overflow-hidden".to_string(),
                             style: "width: 18.5rem; gap: 0;",
                             aria_label: "Mobile navigation and apps",
                             // Identity header
@@ -518,7 +518,7 @@ pub fn Layout() -> Element {
                         div { class: "flex flex-col gap-4 sticky top-0 pt-4 pb-4 h-screen overflow-hidden px-4 z-0",
                             div { class: "flex-1 overflow-y-auto scrollbar-hide",
                                 crate::components::PanelErrorBoundary { label: "topics sidebar",
-                                    crate::components::TopicSidebar {
+                                    crate::routes::social_spaces_split::TopicSidebarLazy {
                                         current_topic: match &current_route {
                                             Route::TopicFeed { topic } | Route::TopicPostDetail { topic, .. } => Some(topic.clone()),
                                             _ => None,
@@ -572,7 +572,7 @@ pub fn Layout() -> Element {
                     stop_propagation: false,
                     class: Some("hidden sm:block bg-background/60 backdrop-blur-[3px]".to_string()),
                     div {
-                        class: "fixed top-4 bottom-4 w-[336px] rounded-3xl bg-card/95 backdrop-blur-xl border border-border shadow-2xl flex flex-col overflow-hidden left-[calc(max(0px,(100vw-1600px)/2)+84px)] lg:left-[calc(max(0px,(100vw-1600px)/2)+272px)]",
+                        class: "fixed top-4 bottom-4 w-[336px] rounded-3xl bg-card/95 backdrop-blur-xl border border-border shadow-2xl flex flex-col overflow-hidden start-[calc(max(0px,(100vw-1600px)/2)+84px)] lg:start-[calc(max(0px,(100vw-1600px)/2)+272px)]",
                         style: "bottom: calc(1rem + var(--persistent-player-offset, 0px));",
                         onclick: move |e| e.stop_propagation(),
                         div { class: "flex items-center justify-between px-4 py-3 border-b border-border shrink-0",

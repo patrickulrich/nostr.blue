@@ -6,8 +6,8 @@
 use crate::components::icons::{ArrowLeftIcon, RefreshIcon};
 use crate::components::{ClientInitializing, LoadMoreNotice, MiniLiveStreamCard, NewItemsNotice};
 use crate::hooks::{
-    use_paginated_feed_with_local_cache, use_relay_subscription, use_relay_subscription_to,
-    FeedPage, PagingMode, Paint,
+    use_paginated_feed_with_local_cache, use_pinned_since, use_relay_subscription,
+    use_relay_subscription_to, FeedPage, PagingMode, Paint,
 };
 use crate::routes::video::live_discovery::{
     filter_live_streams_by_status, load_live_streams_by_tag, load_local_db_live_streams,
@@ -16,7 +16,7 @@ use crate::routes::video::live_discovery::{
 use crate::routes::video::videos_live::stream_feed_key;
 use crate::stores::live_store;
 use dioxus::prelude::*;
-use nostr_sdk::prelude::{Event, Filter, Kind, PublicKey, SingleLetterTag, Timestamp};
+use nostr_sdk::prelude::{Event, Filter, Kind, PublicKey, SingleLetterTag};
 use std::collections::HashSet;
 
 #[component]
@@ -61,12 +61,12 @@ pub fn VideosLiveTag(tag: String) -> Element {
         let feed_settled = *feed.settled.read();
         let feed_items = feed.items;
         let normalized_tag = tag.trim().trim_start_matches('#').to_ascii_lowercase();
+        let pinned_since = use_pinned_since((normalized_tag.clone(), current_status));
         let sub_filter = feed_settled.then(|| {
-            let now = crate::platform::timestamp::now_secs();
             Filter::new()
                 .kind(Kind::LiveEvent)
                 .custom_tag(SingleLetterTag::LOWERCASE_T, normalized_tag.clone())
-                .since(Timestamp::from(now))
+                .since(pinned_since)
         });
 
         let tag_for_pool = normalized_tag.clone();

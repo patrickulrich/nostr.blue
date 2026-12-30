@@ -132,17 +132,28 @@ pub struct Distance {
 
 impl Distance {
     pub fn parse(values: &[String]) -> Option<Distance> {
-        let value = values.get(1)?.parse().ok()?;
+        let value: f64 = values.get(1)?.parse().ok()?;
+        if !value.is_finite() || value < 0.0 {
+            return None;
+        }
         let unit = values.get(2).filter(|u| !u.is_empty()).cloned();
         Some(Distance { value, unit })
     }
 
     /// Lax by design: a missing or unknown unit defaults to kilometers.
     pub fn to_meters(&self) -> f64 {
-        match self.unit.as_deref() {
+        if !self.value.is_finite() || self.value < 0.0 {
+            return 0.0;
+        }
+        let meters = match self.unit.as_deref() {
             Some("mi") => self.value * METERS_PER_MILE,
             Some("m") => self.value,
             _ => self.value * 1000.0,
+        };
+        if meters.is_finite() && meters >= 0.0 {
+            meters
+        } else {
+            0.0
         }
     }
 
@@ -162,16 +173,27 @@ pub struct Elevation {
 
 impl Elevation {
     pub fn parse(values: &[String]) -> Option<Elevation> {
-        let value = values.get(1)?.parse().ok()?;
+        let value: f64 = values.get(1)?.parse().ok()?;
+        if !value.is_finite() || value < 0.0 {
+            return None;
+        }
         let unit = values.get(2).filter(|u| !u.is_empty()).cloned();
         Some(Elevation { value, unit })
     }
 
     /// Lax by design: a missing or unknown unit defaults to meters.
     pub fn to_meters(&self) -> f64 {
-        match self.unit.as_deref() {
+        if !self.value.is_finite() || self.value < 0.0 {
+            return 0.0;
+        }
+        let meters = match self.unit.as_deref() {
             Some("ft") => self.value * METERS_PER_FOOT,
             _ => self.value,
+        };
+        if meters.is_finite() && meters >= 0.0 {
+            meters
+        } else {
+            0.0
         }
     }
 }
@@ -185,7 +207,10 @@ pub struct Weight {
 
 impl Weight {
     pub fn parse(values: &[String]) -> Option<Weight> {
-        let value = values.get(1)?.parse().ok()?;
+        let value: f64 = values.get(1)?.parse().ok()?;
+        if !value.is_finite() || value < 0.0 {
+            return None;
+        }
         let unit = values.get(2).filter(|u| !u.is_empty()).cloned();
         Some(Weight { value, unit })
     }
@@ -193,9 +218,17 @@ impl Weight {
     /// Lax by design: a missing or unknown unit defaults to pounds
     /// (the activity-form default).
     pub fn to_kilograms(&self) -> f64 {
-        match self.unit.as_deref() {
+        if !self.value.is_finite() || self.value < 0.0 {
+            return 0.0;
+        }
+        let kg = match self.unit.as_deref() {
             Some("kg") => self.value,
             _ => self.value * KILOGRAMS_PER_POUND,
+        };
+        if kg.is_finite() && kg >= 0.0 {
+            kg
+        } else {
+            0.0
         }
     }
 }
@@ -212,7 +245,7 @@ pub fn parse_duration_time(s: &str) -> Option<u64> {
     let mut seconds: u64 = 0;
     for part in parts {
         let p: u64 = part.parse().ok()?;
-        seconds = seconds * 60 + p;
+        seconds = seconds.checked_mul(60)?.checked_add(p)?;
     }
     Some(seconds)
 }
@@ -280,13 +313,25 @@ impl ExerciseSet {
             .and_then(|r| if r.is_empty() { None } else { Some(r.clone()) });
         let weight_kg = values
             .get(3)
-            .and_then(|w| if w.is_empty() { None } else { w.parse().ok() });
+            .and_then(|w| {
+                if w.is_empty() {
+                    None
+                } else {
+                    w.parse::<f64>().ok().filter(|v| v.is_finite())
+                }
+            });
         let reps = values
             .get(4)
             .and_then(|r| if r.is_empty() { None } else { r.parse().ok() });
         let rpe = values
             .get(5)
-            .and_then(|r| if r.is_empty() { None } else { r.parse().ok() });
+            .and_then(|r| {
+                if r.is_empty() {
+                    None
+                } else {
+                    r.parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0)
+                }
+            });
         let set_type = values
             .get(6)
             .and_then(|s| if s.is_empty() { None } else { Some(s.clone()) });
@@ -1114,5 +1159,20 @@ mod tests {
         assert!(!is_coordinate("running"));
         assert!(!is_coordinate("33401:shortpk:squat"));
         assert!(!is_coordinate("notakind:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:squat"));
+    }
+
+    #[test]
+    fn duration_and_metric_parsers_reject_overflows_and_non_finite_values() {
+        assert_eq!(parse_duration_time("18446744073709551615:00:00"), None);
+        assert_eq!(parse_duration_time("307445734561825860:59"), None);
+        assert_eq!(parse_duration_time("01:30:15"), Some(5415));
+
+        assert!(Distance::parse(&["distance".into(), "NaN".into(), "km".into()]).is_none());
+        assert!(Distance::parse(&["distance".into(), "inf".into(), "km".into()]).is_none());
+        assert!(Distance::parse(&["distance".into(), "-5".into(), "km".into()]).is_none());
+        assert!(Elevation::parse(&["elevation_gain".into(), "NaN".into()]).is_none());
+        assert!(Weight::parse(&["weight".into(), "-10".into(), "kg".into()]).is_none());
+        assert_eq!(Distance { value: f64::NAN, unit: None }.to_meters(), 0.0);
+        assert_eq!(Weight { value: f64::INFINITY, unit: None }.to_kilograms(), 0.0);
     }
 }

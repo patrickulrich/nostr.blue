@@ -7,7 +7,6 @@
 use std::sync::Once;
 
 use dioxus::prelude::*;
-#[cfg(feature = "places")]
 use nostr::event::Event as NostrEvent;
 use nostrblue_core::lifecycle;
 use nostrblue_core::stores::memory_trim::TrimLevel;
@@ -93,6 +92,27 @@ pub enum EventsPlacesChunkArgs {
         label: String,
         query: Option<MapQuery>,
     },
+    CalendarEventEmbed {
+        event: Box<NostrEvent>,
+        compact: bool,
+        show_rsvp_row: bool,
+        show_save: bool,
+    },
+    CalendarCollectionEmbed {
+        event: Box<NostrEvent>,
+    },
+    CalendarRsvpEmbed {
+        event: Box<NostrEvent>,
+    },
+    AvailabilityEmbed {
+        event: Box<NostrEvent>,
+    },
+    MeetingSpaceEmbed {
+        event: Box<NostrEvent>,
+    },
+    MeetingRoomEmbed {
+        event: Box<NostrEvent>,
+    },
 }
 
 fn render_events_places_chunk(args: EventsPlacesChunkArgs) -> Element {
@@ -169,6 +189,78 @@ fn render_events_places_chunk(args: EventsPlacesChunkArgs) -> Element {
             query,
         } => {
             rsx! { nostrblue_events_places::components::map::MiniMap { point, label, query } }
+        }
+        EventsPlacesChunkArgs::CalendarEventEmbed {
+            event,
+            compact,
+            show_rsvp_row,
+            show_save,
+        } => {
+            if let Ok(cal_event) = crate::utils::nip52::parse_calendar_event(&event) {
+                rsx! {
+                    nostrblue_events_places::components::calendar::CalendarEventEmbedCard {
+                        event: cal_event,
+                        compact,
+                        show_rsvp_row,
+                        show_save,
+                    }
+                }
+            } else {
+                rsx! {}
+            }
+        }
+        EventsPlacesChunkArgs::CalendarCollectionEmbed { event } => {
+            if let Ok(calendar) = crate::utils::nip52::parse_calendar(&event) {
+                rsx! {
+                    nostrblue_events_places::components::calendar::CalendarCollectionCard {
+                        calendar,
+                    }
+                }
+            } else {
+                rsx! {}
+            }
+        }
+        EventsPlacesChunkArgs::CalendarRsvpEmbed { event } => {
+            if let Ok(rsvp) = crate::utils::nip52::parse_calendar_rsvp(&event) {
+                rsx! {
+                    nostrblue_events_places::components::calendar::CalendarRsvpCard { rsvp }
+                }
+            } else {
+                rsx! {}
+            }
+        }
+        EventsPlacesChunkArgs::AvailabilityEmbed { event } => {
+            if let Ok(template) = crate::utils::nip52::parse_availability_template(&event) {
+                rsx! {
+                    nostrblue_events_places::components::calendar::AvailabilityEmbedCard {
+                        template,
+                    }
+                }
+            } else {
+                rsx! {}
+            }
+        }
+        EventsPlacesChunkArgs::MeetingSpaceEmbed { event } => {
+            if let Ok(space) = crate::utils::nip53::parse_meeting_space(&event) {
+                rsx! {
+                    nostrblue_events_places::components::calendar::MeetingEmbedCard {
+                        live: crate::utils::nip53::LiveActivityEvent::Space(space),
+                    }
+                }
+            } else {
+                rsx! {}
+            }
+        }
+        EventsPlacesChunkArgs::MeetingRoomEmbed { event } => {
+            if let Ok(room) = crate::utils::nip53::parse_meeting_room_event(&event) {
+                rsx! {
+                    nostrblue_events_places::components::calendar::MeetingEmbedCard {
+                        live: crate::utils::nip53::LiveActivityEvent::Meeting(room),
+                    }
+                }
+            } else {
+                rsx! {}
+            }
         }
     }
 }
@@ -266,4 +358,45 @@ pub fn GuideBodyLazy(naddr: String, event: Option<Box<NostrEvent>>) -> Element {
 #[component]
 pub fn MiniMapLazy(point: Point, label: String, query: Option<MapQuery>) -> Element {
     rsx! { LazyVerticalBoundary { loader: EVENTS_PLACES_LOADER, args: EventsPlacesChunkArgs::MiniMap { point, label, query }, label: "Map".to_string(), compact: true } }
+}
+#[component]
+pub fn CalendarEventEmbedCardLazy(
+    event: Box<NostrEvent>,
+    #[props(default = false)] compact: bool,
+    #[props(default = true)] show_rsvp_row: bool,
+    #[props(default = true)] show_save: bool,
+) -> Element {
+    rsx! {
+        LazyVerticalBoundary {
+            loader: EVENTS_PLACES_LOADER,
+            args: EventsPlacesChunkArgs::CalendarEventEmbed {
+                event,
+                compact,
+                show_rsvp_row,
+                show_save,
+            },
+            label: "Calendar Event".to_string(),
+            compact: true,
+        }
+    }
+}
+#[component]
+pub fn CalendarCollectionCardLazy(event: Box<NostrEvent>) -> Element {
+    rsx! { LazyVerticalBoundary { loader: EVENTS_PLACES_LOADER, args: EventsPlacesChunkArgs::CalendarCollectionEmbed { event }, label: "Calendar".to_string(), compact: true } }
+}
+#[component]
+pub fn CalendarRsvpCardLazy(event: Box<NostrEvent>) -> Element {
+    rsx! { LazyVerticalBoundary { loader: EVENTS_PLACES_LOADER, args: EventsPlacesChunkArgs::CalendarRsvpEmbed { event }, label: "RSVP".to_string(), compact: true } }
+}
+#[component]
+pub fn AvailabilityEmbedCardLazy(event: Box<NostrEvent>) -> Element {
+    rsx! { LazyVerticalBoundary { loader: EVENTS_PLACES_LOADER, args: EventsPlacesChunkArgs::AvailabilityEmbed { event }, label: "Availability".to_string(), compact: true } }
+}
+#[component]
+pub fn MeetingSpaceEmbedCardLazy(event: Box<NostrEvent>) -> Element {
+    rsx! { LazyVerticalBoundary { loader: EVENTS_PLACES_LOADER, args: EventsPlacesChunkArgs::MeetingSpaceEmbed { event }, label: "Meeting Space".to_string(), compact: true } }
+}
+#[component]
+pub fn MeetingRoomEmbedCardLazy(event: Box<NostrEvent>) -> Element {
+    rsx! { LazyVerticalBoundary { loader: EVENTS_PLACES_LOADER, args: EventsPlacesChunkArgs::MeetingRoomEmbed { event }, label: "Meeting Room".to_string(), compact: true } }
 }

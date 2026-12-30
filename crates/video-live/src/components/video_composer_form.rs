@@ -18,7 +18,7 @@ use crate::components::{
     ComposerCard, ComposerField, ComposerShell, ComposerTagChips, ComposerWidth, MediaUploader,
     MentionAutocomplete, NostrOptionsCaps, NostrOptionsState, NostrPublishOptionsBar,
 };
-use crate::hooks::{calculate_multi_hash, use_stale_guard, use_unsaved_changes, PickedFile};
+use crate::hooks::{calculate_multi_hash, use_stale_guard, use_unsaved_changes};
 use crate::platform::dom::extract_video_upload_metadata_script;
 use crate::stores::media::{blossom_store, imeta};
 use crate::stores::nostr_client::{self, HAS_SIGNER};
@@ -175,7 +175,12 @@ pub fn VideoComposerForm(portrait: bool) -> Element {
 
     let mut title = use_signal(move || seed_title.unwrap_or_default());
     let mut description = use_signal(move || seed_desc.unwrap_or_default());
-    let mut staged_video_file: Signal<Option<PickedFile>> = use_signal(move || seed_file);
+    // One-shot handoff of any incoming shared video file into `MediaUploader`.
+    // `MediaUploader` captures `initial_file` once in its mount `use_signal`, so
+    // moving it out on initial mount avoids cloning 100+ MiB byte buffers on
+    // every keystroke or form re-render.
+    let pending_video_seed = use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(seed_file)));
+    let pending_video_seed_for_upload = pending_video_seed.clone();
     let mut video_url = use_signal(|| None::<String>);
     let mut video_alt = use_signal(String::new);
     let mut thumbnail_url = use_signal(String::new);
@@ -352,7 +357,7 @@ pub fn VideoComposerForm(portrait: bool) -> Element {
         meta_extracted_for_url.set(None);
         auto_cover_generated.set(false);
         user_custom_thumbnail.set(false);
-        staged_video_file.set(None);
+        *pending_video_seed_for_upload.borrow_mut() = None;
         video_url.set(Some(url));
         show_video_uploader.set(false);
     };
@@ -643,12 +648,17 @@ pub fn VideoComposerForm(portrait: bool) -> Element {
                         }
                     }
                 } else if *show_video_uploader.read() {
-                    MediaUploader {
-                        accept: "video/*",
-                        max_bytes: 100 * 1024 * 1024,
-                        button_label: "Upload Video".to_string(),
-                        initial_file: staged_video_file.read().clone(),
-                        on_upload: handle_video_uploaded,
+                    {
+                        let initial_video_file = pending_video_seed.borrow_mut().take();
+                        rsx! {
+                            MediaUploader {
+                                accept: "video/*",
+                                max_bytes: 100 * 1024 * 1024,
+                                button_label: "Upload Video".to_string(),
+                                initial_file: initial_video_file,
+                                on_upload: handle_video_uploaded,
+                            }
+                        }
                     }
                 }
 

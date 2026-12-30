@@ -23,6 +23,11 @@ struct DialogContext {
     default_description_id: Memo<String>,
 }
 
+/// Returns `true` when the current component renders inside a [`DialogRoot`].
+pub(crate) fn has_dialog_context() -> bool {
+    try_use_context::<DialogContext>().is_some()
+}
+
 #[derive(Props, Clone, PartialEq)]
 pub struct DialogRootProps {
     #[props(default)]
@@ -161,6 +166,33 @@ pub fn DialogContent(props: DialogContentProps) -> Element {
                 document.removeEventListener('keydown', onKeyDown, true);
                 if (window.__nbDialogCleanups) delete window.__nbDialogCleanups[id];
             };
+            const getDialogZ = (node) => {
+                let topZ = 0;
+                let cur = node;
+                while (cur && cur !== document.body && cur !== document.documentElement) {
+                    const z = Number.parseInt(window.getComputedStyle(cur).zIndex, 10);
+                    if (Number.isFinite(z)) topZ = z;
+                    cur = cur.parentElement;
+                }
+                return topZ;
+            };
+            const getTopDialog = () => {
+                const dialogs = Array.from(document.querySelectorAll('[role="dialog"]')).filter(
+                    (d) => d.isConnected
+                );
+                if (!dialogs.length) return null;
+                let best = dialogs[0];
+                let bestZ = getDialogZ(best);
+                for (let i = 1; i < dialogs.length; i++) {
+                    const d = dialogs[i];
+                    const z = getDialogZ(d);
+                    if (z > bestZ || best.contains(d) || (z === bestZ && !d.contains(best))) {
+                        best = d;
+                        bestZ = z;
+                    }
+                }
+                return best;
+            };
             const onKeyDown = (e) => {
                 if (!el.isConnected) {
                     cleanup();
@@ -169,18 +201,19 @@ pub fn DialogContent(props: DialogContentProps) -> Element {
                 if (e.key === 'Escape') {
                     // Only intercept document-level Escape when focus escaped the dialog
                     // (in-dialog Escape is handled directly by Dioxus onkeydown).
-                    if (!el.contains(document.activeElement)) {
-                        const dialogs = document.querySelectorAll('[role="dialog"]');
-                        if (dialogs.length && dialogs[dialogs.length - 1] === el) {
-                            e.preventDefault();
-                            dioxus.send('escape');
-                        }
+                    // Always stop propagation on the topmost dialog so non-dismissible
+                    // top modals consume Escape instead of letting it fall through to
+                    // lower dialogs or global layout listeners.
+                    if (getTopDialog() === el && !el.contains(document.activeElement)) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        e.stopImmediatePropagation();
+                        dioxus.send('escape');
                     }
                     return;
                 }
                 if (!isModal || e.key !== 'Tab') return;
-                const dialogs = document.querySelectorAll('[role="dialog"]');
-                if (dialogs.length && dialogs[dialogs.length - 1] !== el) return;
+                if (getTopDialog() !== el) return;
                 const nodes = Array.from(el.querySelectorAll(FOCUSABLE)).filter((n) => {
                     const style = window.getComputedStyle(n);
                     return style.display !== 'none' && style.visibility !== 'hidden' && n.offsetParent !== null;

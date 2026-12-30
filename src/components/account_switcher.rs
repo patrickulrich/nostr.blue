@@ -129,9 +129,9 @@ pub fn AccountSwitcherPanel(
                                     r#type: "button",
                                     disabled: busy || is_active,
                                     class: if is_active {
-                                        "w-full px-2.5 py-2 rounded-xl flex items-center gap-2.5 text-left bg-primary/10 border border-primary/25 transition"
+                                        "w-full px-2.5 py-2 rounded-xl flex items-center gap-2.5 text-start bg-primary/10 border border-primary/25 transition"
                                     } else {
-                                        "w-full px-2.5 py-2 rounded-xl flex items-center gap-2.5 text-left hover:bg-accent/80 border border-transparent transition cursor-pointer disabled:opacity-60"
+                                        "w-full px-2.5 py-2 rounded-xl flex items-center gap-2.5 text-start hover:bg-accent/80 border border-transparent transition cursor-pointer disabled:opacity-60"
                                     },
                                     onclick: move |_| {
                                         if is_active || switching_pk.peek().is_some() || *signing_out.peek() {
@@ -276,7 +276,7 @@ pub fn AccountSwitcherPopover() -> Element {
             stop_propagation: false,
             class: Some("hidden sm:block bg-background/45 backdrop-blur-[2px]".to_string()),
             div {
-                class: "fixed w-[296px] rounded-2xl bg-card/95 backdrop-blur-xl border border-border shadow-2xl overflow-hidden left-[calc(max(0px,(100vw-1600px)/2)+84px)] lg:left-[calc(max(0px,(100vw-1600px)/2)+12px)]",
+                class: "fixed w-[296px] rounded-2xl bg-card/95 backdrop-blur-xl border border-border shadow-2xl overflow-hidden start-[calc(max(0px,(100vw-1600px)/2)+84px)] lg:start-[calc(max(0px,(100vw-1600px)/2)+12px)]",
                 style: "bottom: calc(4.25rem + var(--persistent-player-offset, 0px));",
                 onclick: move |e| e.stop_propagation(),
                 div { class: "flex items-center justify-between px-3.5 py-2.5 border-b border-border",

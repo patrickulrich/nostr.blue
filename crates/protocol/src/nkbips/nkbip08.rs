@@ -32,15 +32,18 @@ pub const TAG_VERSION: &str = "v";
 
 /// Upper bound for numeric section range expansion to guard against hostile ranges (`1-999999999`).
 const MAX_SECTION_EXPANSION: u32 = 1_001;
+/// Upper bound for numeric multi-chapter range expansion (`1:1-999999:3`).
+const MAX_CHAPTER_EXPANSION: u32 = 200;
 
 /// Matches either bracketed `[[book::...]]` or bare `book::...` macros in prose.
 ///
-/// Bracketed form captures everything inside `[[book:: ... ]]` (allowing quoted multi-word
-/// titles, comma-separated multi-book refs, named chapters/sections, and multiple versions).
+/// Bracketed form captures everything inside `[[book:: ... ]]` (allowing quoted or
+/// unquoted multi-word titles, comma-separated multi-book refs, multi-chapter ranges,
+/// named chapters/sections, and space- or comma-separated versions).
 /// Bare form matches a single-token/hyphenated book macro terminated by punctuation/whitespace.
 static BOOK_MACRO_IN_PROSE_REGEX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?:\[\[book::([^\]]+)\]\]|book::((?:[A-Za-z0-9_-]+:)?(?:\x22[^\x22]+\x22|[A-Za-z0-9_-]+)(?:[ \t]+(?:\d+(?::[A-Za-z0-9,_-]+)?|[A-Za-z0-9_-]+:[A-Za-z0-9,_-]+))?(?:[ \t]*\|[ \t]*[A-Za-z0-9_-]+)?))",
+        r"(?:\[\[book::([^\]]+)\]\]|book::((?:[A-Za-z0-9_-]+:)?(?:\x22[^\x22]+\x22|[A-Za-z0-9_-]+)(?:[ \t]+(?:\d+(?::[A-Za-z0-9,_-]+(?:-\d+:[A-Za-z0-9,_-]+)?)?|[A-Za-z0-9_-]+:[A-Za-z0-9,_-]+))?(?:[ \t]*\|[ \t]*[A-Za-z0-9_-]+(?:[ \t]*,[ \t]*[A-Za-z0-9_-]+)*)?))",
     )
     .expect("Invalid book wikilink regex")
 });
@@ -116,7 +119,7 @@ impl BookReference {
     /// Set primary version (and sync `versions`) and refresh `raw`
     pub fn with_version(mut self, version: &str) -> Self {
         let list: Vec<String> = version
-            .split_whitespace()
+            .split(|c: char| c.is_whitespace() || c == ',')
             .map(normalize_field)
             .filter(|v| !v.is_empty())
             .collect();
@@ -391,7 +394,7 @@ fn parse_book_body(body: &str) -> Vec<BookReference> {
     };
     let versions: Vec<String> = versions_part
         .map(|v| {
-            v.split_whitespace()
+            v.split(|c: char| c.is_whitespace() || c == ',')
                 .map(normalize_field)
                 .filter(|s| !s.is_empty())
                 .collect()
@@ -405,7 +408,7 @@ fn parse_book_body(body: &str) -> Vec<BookReference> {
     let mut inherited_collection: Option<String> = None;
 
     for seg in segments {
-        if let Some(mut book) = parse_single_book_segment(seg, &inherited_collection, &versions) {
+        for mut book in parse_single_book_segment(seg, &inherited_collection, &versions) {
             if book.collection.is_some() && inherited_collection.is_none() {
                 inherited_collection = book.collection.clone();
             }
@@ -448,14 +451,90 @@ fn split_book_segments(input: &str) -> Vec<&str> {
     out
 }
 
+/// Returns `true` when the trailing whitespace-delimited token of an unquoted
+/// book reference is a chapter/section locator (e.g. `2:1`, `1:1-2:3`, `act-III:preface`,
+/// `:preface`, `2`, `2-3`) rather than a word of a multi-word book title (`Song of Solomon`).
+fn looks_like_chapter_or_section_token(token: &str) -> bool {
+    !token.is_empty()
+        && (token.contains(':') || token.chars().next().is_some_and(|c| c.is_ascii_digit()))
+}
+
+/// Split a chapter/section remainder into one or more `(chapter, sections)` specs,
+/// handling single-chapter refs (`2:4-9`), multi-chapter ranges (`1:1-2:3`),
+/// chapter-only refs (`2`), and section-only refs (`:preface`).
+fn parse_chapter_section_specs(remainder: &str) -> Vec<(Option<String>, Vec<String>)> {
+    let rem = remainder.trim();
+    if rem.is_empty() {
+        return vec![(None, Vec::new())];
+    }
+    if let Some(sec_only) = rem.strip_prefix(':') {
+        return vec![(None, parse_section_range(sec_only))];
+    }
+    // Check for multi-chapter range `<start_ch>:<start_sec>-<end_ch>:<end_sec>` (e.g. `1:1-2:3`)
+    if let Some(colon_first) = rem.find(':')
+        && let Some(colon_last) = rem.rfind(':')
+        && colon_first != colon_last
+        && let Some(dash_rel) = rem[colon_first + 1..colon_last].rfind('-')
+    {
+        let dash_idx = colon_first + 1 + dash_rel;
+        let left = rem[..dash_idx].trim();
+        let right = rem[dash_idx + 1..].trim();
+        if let (Some((start_ch_raw, start_sec_raw)), Some((end_ch_raw, end_sec_raw))) =
+            (left.split_once(':'), right.split_once(':'))
+        {
+            let start_ch = normalize_field(start_ch_raw);
+            let end_ch = normalize_field(end_ch_raw);
+            if !start_ch.is_empty() && !end_ch.is_empty() {
+                if start_ch == end_ch {
+                    let combined = format!("{}-{}", start_sec_raw.trim(), end_sec_raw.trim());
+                    return vec![(Some(start_ch), parse_section_range(&combined))];
+                }
+                if let (Ok(sc), Ok(ec)) = (start_ch.parse::<u32>(), end_ch.parse::<u32>())
+                    && ec > sc
+                    && ec.saturating_sub(sc) < MAX_CHAPTER_EXPANSION
+                {
+                    let mut out = Vec::new();
+                    out.push((Some(sc.to_string()), parse_section_range(start_sec_raw)));
+                    for mid in (sc + 1)..ec {
+                        out.push((Some(mid.to_string()), Vec::new()));
+                    }
+                    let end_sections = if let Ok(end_sec_num) = end_sec_raw.trim().parse::<u32>()
+                        && (1..=MAX_SECTION_EXPANSION).contains(&end_sec_num)
+                    {
+                        (1..=end_sec_num).map(|n| n.to_string()).collect()
+                    } else {
+                        parse_section_range(end_sec_raw)
+                    };
+                    out.push((Some(ec.to_string()), end_sections));
+                    return out;
+                }
+                return vec![
+                    (Some(start_ch), parse_section_range(start_sec_raw)),
+                    (Some(end_ch), parse_section_range(end_sec_raw)),
+                ];
+            }
+        }
+    }
+
+    if let Some((ch_raw, sec_raw)) = rem.split_once(':') {
+        let norm_ch = normalize_field(ch_raw);
+        let chapter = (!norm_ch.is_empty()).then_some(norm_ch);
+        return vec![(chapter, parse_section_range(sec_raw))];
+    }
+
+    let norm_ch = normalize_field(rem);
+    let chapter = (!norm_ch.is_empty()).then_some(norm_ch);
+    vec![(chapter, Vec::new())]
+}
+
 fn parse_single_book_segment(
     seg: &str,
     inherited_collection: &Option<String>,
     versions: &[String],
-) -> Option<BookReference> {
+) -> Vec<BookReference> {
     let mut rest = seg.trim();
     if rest.is_empty() {
-        return None;
+        return Vec::new();
     }
 
     // 1. Optional collection prefix: `<collection>:<title>` (only when ':' appears before whitespace and outside quotes)
@@ -487,20 +566,28 @@ fn parse_single_book_segment(
         collection = inherited_collection.clone();
     }
 
-    // 2. Title: either `"Quoted Title"` or first token (possibly followed by `:sections` if no chapter)
+    // 2. Title: either `"Quoted Title"` or unquoted (including multi-word titles like
+    //    `Song of Solomon 2:1`, detected by peeling a trailing chapter/section token).
     let (title_raw, remainder) = if let Some(after_quote) = rest.strip_prefix('"') {
-        let end_quote = after_quote.find('"')?;
+        let Some(end_quote) = after_quote.find('"') else {
+            return Vec::new();
+        };
         let t = &after_quote[..end_quote];
         let rem = after_quote[end_quote + 1..].trim();
         (t, rem)
-    } else if let Some(ws_idx) = rest.find(char::is_whitespace) {
-        (&rest[..ws_idx], rest[ws_idx..].trim())
+    } else if let Some(last_ws) = rest.rfind(char::is_whitespace) {
+        let tail = rest[last_ws..].trim();
+        if looks_like_chapter_or_section_token(tail) {
+            (rest[..last_ws].trim_end(), tail)
+        } else {
+            (rest, "")
+        }
     } else {
         (rest, "")
     };
 
-    // Handle `title:section` without chapter (e.g. `book::essay:preface`)
-    let (title_str, inline_sections) = if !rest.starts_with('"') {
+    // Handle `title:section` without chapter (e.g. `book::essay:1-3`)
+    let (title_str, inline_sections) = if !rest.starts_with('"') && remainder.is_empty() {
         if let Some((t, s)) = title_raw.split_once(':') {
             (t, Some(s))
         } else {
@@ -512,40 +599,34 @@ fn parse_single_book_segment(
 
     let title = normalize_field(title_str);
     if title.is_empty() {
-        return None;
+        return Vec::new();
     }
 
-    // 3. Optional chapter and/or `:sections` from remainder
-    let mut chapter = None;
-    let mut sections = Vec::new();
+    // 3. Optional chapter and/or `:sections` (including multi-chapter ranges like `1:1-2:3`)
     if let Some(sec_str) = inline_sections {
-        sections = parse_section_range(sec_str);
-    } else if !remainder.is_empty() {
-        if let Some(sec_only) = remainder.strip_prefix(':') {
-            sections = parse_section_range(sec_only);
-        } else if let Some((ch_raw, sec_raw)) = remainder.split_once(':') {
-            let norm_ch = normalize_field(ch_raw);
-            if !norm_ch.is_empty() {
-                chapter = Some(norm_ch);
-            }
-            sections = parse_section_range(sec_raw);
-        } else {
-            let norm_ch = normalize_field(remainder);
-            if !norm_ch.is_empty() {
-                chapter = Some(norm_ch);
-            }
-        }
+        return vec![BookReference {
+            raw: String::new(),
+            collection,
+            title,
+            chapter: None,
+            sections: parse_section_range(sec_str),
+            version: versions.first().cloned(),
+            versions: versions.to_vec(),
+        }];
     }
 
-    Some(BookReference {
-        raw: String::new(),
-        collection,
-        title,
-        chapter,
-        sections,
-        version: versions.first().cloned(),
-        versions: versions.to_vec(),
-    })
+    parse_chapter_section_specs(remainder)
+        .into_iter()
+        .map(|(chapter, sections)| BookReference {
+            raw: String::new(),
+            collection: collection.clone(),
+            title: title.clone(),
+            chapter,
+            sections,
+            version: versions.first().cloned(),
+            versions: versions.to_vec(),
+        })
+        .collect()
 }
 
 /// Parse section range string into individual section identifiers.
@@ -830,5 +911,47 @@ mod tests {
     fn test_invalid_book_wikilink() {
         assert!(parse_book_wikilink("not a book link").is_none());
         assert!(parse_book_wikilink("book::").is_none());
+    }
+
+    #[test]
+    fn test_parse_unquoted_multi_word_title_comma_versions_and_multi_chapter_range() {
+        // Unquoted multi-word title
+        let r = parse_book_wikilink("[[book::Song of Solomon 2:1]]").unwrap();
+        assert_eq!(r.title, "song-of-solomon");
+        assert_eq!(r.chapter.as_deref(), Some("2"));
+        assert_eq!(r.sections, vec!["1"]);
+
+        // Comma-separated versions + collection + unquoted multi-word title
+        let r2 = parse_book_wikilink("[[book::bible:Song of Solomon 2:1-3 | KJV, NIV]]").unwrap();
+        assert_eq!(r2.collection.as_deref(), Some("bible"));
+        assert_eq!(r2.title, "song-of-solomon");
+        assert_eq!(r2.chapter.as_deref(), Some("2"));
+        assert_eq!(r2.sections, vec!["1", "2", "3"]);
+        assert_eq!(r2.version.as_deref(), Some("kjv"));
+        assert_eq!(r2.versions, vec!["kjv", "niv"]);
+
+        // Multi-chapter reference `1:1-2:3`
+        let refs = parse_book_wikilinks("[[book::bible:Genesis 1:1-2:3 | KJV, NIV]]");
+        assert_eq!(refs.len(), 2);
+        assert_eq!(refs[0].collection.as_deref(), Some("bible"));
+        assert_eq!(refs[0].title, "genesis");
+        assert_eq!(refs[0].chapter.as_deref(), Some("1"));
+        assert_eq!(refs[0].sections, vec!["1"]);
+        assert_eq!(refs[0].versions, vec!["kjv", "niv"]);
+        assert_eq!(refs[1].collection.as_deref(), Some("bible"));
+        assert_eq!(refs[1].title, "genesis");
+        assert_eq!(refs[1].chapter.as_deref(), Some("2"));
+        assert_eq!(refs[1].sections, vec!["1", "2", "3"]);
+        assert_eq!(refs[1].versions, vec!["kjv", "niv"]);
+
+        // 3-chapter span `1:5-3:2` includes whole middle chapter 2
+        let span3 = parse_book_wikilinks("[[book::John 1:5-3:2]]");
+        assert_eq!(span3.len(), 3);
+        assert_eq!(span3[0].chapter.as_deref(), Some("1"));
+        assert_eq!(span3[0].sections, vec!["5"]);
+        assert_eq!(span3[1].chapter.as_deref(), Some("2"));
+        assert!(span3[1].sections.is_empty());
+        assert_eq!(span3[2].chapter.as_deref(), Some("3"));
+        assert_eq!(span3[2].sections, vec!["1", "2"]);
     }
 }

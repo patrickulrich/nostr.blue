@@ -40,6 +40,16 @@ pub static RECENT_GIFS: dioxus_stores::GlobalStore<RecentGifsStore> =
 pub static CURRENT_SEARCH_QUERY: GlobalSignal<String> = Signal::global(String::new);
 pub static GIF_SEARCH_SEQ: GlobalSignal<u64> = Signal::global(|| 0);
 const MAX_RECENT_GIFS: usize = 20;
+
+/// Pure in-memory reset of all GIF search & recent-GIF state on logout.
+pub fn reset_account_state() {
+    GIF_RESULTS.resolve().data().write().clear();
+    *GIF_LOADING.write() = false;
+    *GIF_OLDEST_TIMESTAMP.write() = None;
+    RECENT_GIFS.resolve().data().write().clear();
+    CURRENT_SEARCH_QUERY.write().clear();
+    *GIF_SEARCH_SEQ.write() = 0;
+}
 /// Fetch GIFs from Nostr using NIP-94 (Kind 1063)
 pub async fn fetch_gifs(
     limit: usize,

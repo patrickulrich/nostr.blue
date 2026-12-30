@@ -724,23 +724,31 @@ pub fn parse_caption_tracks(event: &Event) -> ResolvedCaptionTracks {
         let Some(raw_ref) = slice.get(1).map(|s| s.trim()).filter(|s| !s.is_empty()) else {
             continue;
         };
-        let relay_hint = slice
-            .get(2)
-            .map(|s| s.trim().to_string())
-            .filter(|s| s.starts_with("wss://") || s.starts_with("ws://"));
-        let track_type = slice
-            .get(3)
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "captions".to_string());
-        // Skip chapters/metadata tracks from caption rendering.
+        let slot2 = slice.get(2).map(|s| s.trim()).unwrap_or("");
+        let slot3 = slice.get(3).map(|s| s.trim()).unwrap_or("");
+        let slot4 = slice.get(4).map(|s| s.trim()).unwrap_or("");
+
+        // Support BOTH canonical NIP-71 `["text-track", url_or_coord, type, lang]`
+        // and the 5-element relay-hint form `["text-track", url_or_coord, relay_hint_or_empty, type, lang]`.
+        let has_relay_slot =
+            slot2.is_empty() || slot2.starts_with("wss://") || slot2.starts_with("ws://");
+        let (relay_hint, raw_type, raw_lang) = if has_relay_slot {
+            let hint = (!slot2.is_empty()).then(|| slot2.to_string());
+            (hint, slot3, slot4)
+        } else {
+            (None, slot2, slot3)
+        };
+
+        let track_type = if raw_type.is_empty() {
+            "captions".to_string()
+        } else {
+            raw_type.to_ascii_lowercase()
+        };
+        // Skip chapters/metadata/descriptions tracks from caption rendering.
         if !matches!(track_type.as_str(), "captions" | "subtitles") {
             continue;
         }
-        let language = slice
-            .get(4)
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+        let language = (!raw_lang.is_empty()).then(|| raw_lang.to_string());
 
         if let Some(safe_url) = sanitize_playable_url(raw_ref) {
             if seen_urls.insert(safe_url.clone()) {
@@ -1049,19 +1057,28 @@ pub fn parse_video_event(event: &Event, pref: PlaybackPreference) -> ParsedVideo
                                 top_thumbs.push(u);
                             }
                         }
-                        None | Some("") | Some("video") => {
+                        Some("video") | Some("hls") | Some("stream") => {
                             if let Some(u) = sanitize_playable_url(val)
                                 && !variants.iter().any(|v| v.url == u)
                             {
+                                let mime = if marker.as_deref() == Some("hls")
+                                    || url_path_ends_with(&u, ".m3u8")
+                                {
+                                    Some(HLS_MIME_TYPE.to_string())
+                                } else {
+                                    top_mime.clone()
+                                };
                                 variants.push(VideoVariant {
                                     url: u,
-                                    mime_type: top_mime.clone(),
+                                    mime_type: mime,
                                     dimensions: top_dim,
                                     duration_secs: top_duration,
                                     ..Default::default()
                                 });
                             }
                         }
+                        // Unmarked `r` tags are NIP-12/NIP-71 webpage reference links,
+                        // NOT playable media streams.
                         _ => {}
                     }
                 }
@@ -1866,5 +1883,84 @@ mod tests {
         assert_eq!(pager.add(80.0, 1120, 60.0, true), 0);
         // After a 150ms quiet gap, a new gesture can step cleanly.
         assert_eq!(pager.add(-70.0, 1300, 60.0, true), -1);
+    }
+
+    #[test]
+    fn canonical_nip71_text_track_preserves_language_and_skips_chapters() {
+        let ev = build_event(
+            VIDEO_HORIZONTAL,
+            "",
+            vec![
+                Tag::custom("imeta", ["url https://cdn.example.com/movie.mp4", "m video/mp4"]),
+                Tag::custom(
+                    "text-track",
+                    ["https://cdn.example.com/sub-en.vtt", "subtitles", "en"],
+                ),
+                Tag::custom(
+                    "text-track",
+                    ["https://cdn.example.com/cap-es.vtt", "captions", "es"],
+                ),
+                Tag::custom(
+                    "text-track",
+                    ["https://cdn.example.com/chapters.vtt", "chapters", "en"],
+                ),
+                Tag::custom(
+                    "text-track",
+                    ["https://cdn.example.com/chapters-nolang.vtt", "chapters"],
+                ),
+            ],
+            1700000000,
+        );
+
+        let tracks = parse_caption_tracks(&ev);
+        assert_eq!(tracks.direct.len(), 2);
+        assert_eq!(tracks.direct[0].url, "https://cdn.example.com/sub-en.vtt");
+        assert_eq!(tracks.direct[0].kind, "subtitles");
+        assert_eq!(tracks.direct[0].language.as_deref(), Some("en"));
+        assert_eq!(tracks.direct[1].url, "https://cdn.example.com/cap-es.vtt");
+        assert_eq!(tracks.direct[1].kind, "captions");
+        assert_eq!(tracks.direct[1].language.as_deref(), Some("es"));
+    }
+
+    #[test]
+    fn unmarked_r_webpage_links_are_not_treated_as_playable_video_candidates() {
+        let ev = build_event(
+            VIDEO_HORIZONTAL,
+            "Watch my blog post too!",
+            vec![
+                Tag::custom("imeta", ["url https://cdn.example.com/clip.mp4", "m video/mp4"]),
+                Tag::custom("r", ["https://example.com/blog/post"]),
+                Tag::custom("r", ["https://example.com/another-page", ""]),
+                Tag::custom("r", ["https://cdn.example.com/backup.mp4", "video"]),
+                Tag::custom("r", ["wss://relay.example.com"]),
+            ],
+            1700000000,
+        );
+
+        let parsed = parse_video_event(&ev, PlaybackPreference::Adaptive);
+        let urls: Vec<&str> = parsed
+            .playback_candidates
+            .iter()
+            .map(|c| c.url.as_str())
+            .collect();
+        assert_eq!(
+            urls,
+            vec![
+                "https://cdn.example.com/clip.mp4",
+                "https://cdn.example.com/backup.mp4",
+            ]
+        );
+        assert_eq!(parsed.relay_hints, vec!["wss://relay.example.com"]);
+
+        // An event with ONLY an unmarked `r` webpage link must not yield a bogus video URL.
+        let link_only = build_event(
+            VIDEO_HORIZONTAL,
+            "",
+            vec![Tag::custom("r", ["https://example.com/article"])],
+            1700000001,
+        );
+        let parsed_link_only = parse_video_event(&link_only, PlaybackPreference::Adaptive);
+        assert!(parsed_link_only.primary_url.is_none());
+        assert!(parsed_link_only.playback_candidates.is_empty());
     }
 }

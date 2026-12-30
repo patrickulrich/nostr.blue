@@ -5,6 +5,7 @@
 //! poisoning so centralized non-CORS forges (GitHub, GitLab, Codeberg, etc.)
 //! and private LAN hosts can never bypass CORS proxy routing.
 
+use crate::stores::auth_store;
 use crate::stores::nostr_client::{FetchProfile, HAS_SIGNER};
 use dioxus::prelude::*;
 use nostr_sdk::prelude::*;
@@ -112,11 +113,16 @@ pub fn get_user_grasp_relays() -> Vec<String> {
 pub fn reset_grasp_servers() {
     *GRASP_SERVERS.write() = default_grasp_set();
     USER_GRASP_RELAYS.write().clear();
+    #[cfg(all(feature = "web", target_arch = "wasm32"))]
+    if crate::services::git_worker::GitWorkerManager::is_initialized() {
+        crate::services::git_worker::GitWorkerManager::update_grasp_servers();
+    }
 }
 
 /// Load the user's NIP-34 Kind `10317` (`GitUserGraspList`) from relays and
 /// hydrate both `USER_GRASP_RELAYS` and `GRASP_SERVERS`.
 pub async fn load_user_grasp_list(pubkey: &PublicKey) -> Result<Vec<String>, String> {
+    let generation = auth_store::session_generation();
     let filter = Filter::new()
         .kind(Kind::GitUserGraspList)
         .author(*pubkey)
@@ -127,8 +133,12 @@ pub async fn load_user_grasp_list(pubkey: &PublicKey) -> Result<Vec<String>, Str
         FetchProfile::Std,
     )
     .await?;
+    if !auth_store::session_current(generation) {
+        return Ok(Vec::new());
+    }
 
     let mut urls: Vec<String> = Vec::new();
+    let mut hosts: Vec<String> = Vec::new();
     if let Some(latest) = events
         .into_iter()
         .max_by_key(|e| (e.created_at, std::cmp::Reverse(e.id)))
@@ -140,7 +150,7 @@ pub async fn load_user_grasp_list(pubkey: &PublicKey) -> Result<Vec<String>, Str
                     && let Some(host) = parsed.host_str()
                     && is_valid_grasp_domain(host)
                 {
-                    add_grasp_server(host);
+                    hosts.push(host.to_string());
                     if !urls.contains(&s) {
                         urls.push(s);
                     }
@@ -153,7 +163,7 @@ pub async fn load_user_grasp_list(pubkey: &PublicKey) -> Result<Vec<String>, Str
                 && let Some(host) = parsed.host_str()
                 && is_valid_grasp_domain(host)
             {
-                add_grasp_server(host);
+                hosts.push(host.to_string());
                 if !urls.contains(&norm) {
                     urls.push(norm);
                 }
@@ -161,8 +171,14 @@ pub async fn load_user_grasp_list(pubkey: &PublicKey) -> Result<Vec<String>, Str
         }
     }
 
+    if !auth_store::session_current(generation) {
+        return Ok(Vec::new());
+    }
+    for host in &hosts {
+        add_grasp_server(host);
+    }
     *USER_GRASP_RELAYS.write() = urls.clone();
-    #[cfg(feature = "web")]
+    #[cfg(all(feature = "web", target_arch = "wasm32"))]
     if crate::services::git_worker::GitWorkerManager::is_initialized() {
         crate::services::git_worker::GitWorkerManager::update_grasp_servers();
     }
@@ -174,8 +190,10 @@ pub async fn publish_user_grasp_list(raw_urls: &[String]) -> Result<EventId, Str
     if !*HAS_SIGNER.read() {
         return Err("No signer attached. Cannot publish GRASP list.".to_string());
     }
+    let generation = auth_store::session_generation();
     let mut parsed_relays: Vec<RelayUrl> = Vec::new();
     let mut normalized_strings: Vec<String> = Vec::new();
+    let mut valid_hosts: Vec<String> = Vec::new();
     for raw in raw_urls {
         let Some(norm) = crate::services::git_hosting::relay_routing::normalize_relay_url(raw)
         else {
@@ -193,7 +211,7 @@ pub async fn publish_user_grasp_list(raw_urls: &[String]) -> Result<EventId, Str
         if let Ok(relay_url) = RelayUrl::parse(&norm)
             && !normalized_strings.contains(&norm)
         {
-            add_grasp_server(host);
+            valid_hosts.push(host.to_string());
             normalized_strings.push(norm);
             parsed_relays.push(relay_url);
         }
@@ -210,10 +228,15 @@ pub async fn publish_user_grasp_list(raw_urls: &[String]) -> Result<EventId, Str
     )
     .await?;
 
-    *USER_GRASP_RELAYS.write() = normalized_strings;
-    #[cfg(feature = "web")]
-    if crate::services::git_worker::GitWorkerManager::is_initialized() {
-        crate::services::git_worker::GitWorkerManager::update_grasp_servers();
+    if auth_store::session_current(generation) {
+        for host in &valid_hosts {
+            add_grasp_server(host);
+        }
+        *USER_GRASP_RELAYS.write() = normalized_strings;
+        #[cfg(all(feature = "web", target_arch = "wasm32"))]
+        if crate::services::git_worker::GitWorkerManager::is_initialized() {
+            crate::services::git_worker::GitWorkerManager::update_grasp_servers();
+        }
     }
     Ok(event.id)
 }

@@ -144,21 +144,37 @@ pub fn ShareIntake(
                 url_opt,
             );
 
-            // Check in-memory staged payload first (Android JNI or already hydrated).
-            let existing = PENDING_INCOMING_SHARE.peek().clone();
-            if let Some(p) = existing
-                && (id_opt.is_none() || id_opt.as_deref() == Some(p.batch_id.as_str()))
-            {
-                payload.set(Some(p));
-                loading_batch.set(false);
-                return;
-            }
-
+            let has_fresh_query = title_opt
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+                || text_opt
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                || url_opt
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty());
             let id_trimmed = id_opt
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
+
+            // Reuse an in-memory staged payload ONLY when it matches an explicit
+            // `?id=` or when navigated bare without fresh GET query parameters
+            // (e.g. Android JNI handoff to `/share`). Fresh GET query parameters
+            // or a different `?id=` supersede and clean up any stale pending share.
+            let existing = PENDING_INCOMING_SHARE.peek().clone();
+            if let Some(p) = existing {
+                if should_reuse_pending_share(&p.batch_id, id_trimmed.as_deref(), has_fresh_query) {
+                    payload.set(Some(p));
+                    loading_batch.set(false);
+                    return;
+                }
+                *PENDING_INCOMING_SHARE.write() = None;
+                spawn(async move {
+                    p.cleanup_backing_storage().await;
+                });
+            }
 
             if let Some(share_id) = id_trimmed {
                 spawn(async move {
@@ -1159,5 +1175,34 @@ pub fn ShareIntake(
                 }
             }
         }
+    }
+}
+
+fn should_reuse_pending_share(
+    existing_batch_id: &str,
+    id_trimmed: Option<&str>,
+    has_fresh_query: bool,
+) -> bool {
+    match id_trimmed {
+        Some(share_id) => existing_batch_id == share_id,
+        None => !has_fresh_query,
+    }
+}
+
+#[cfg(test)]
+mod share_intake_tests {
+    use super::should_reuse_pending_share;
+
+    #[test]
+    fn fresh_query_or_new_id_supersedes_stale_pending_share() {
+        // Bare navigation (e.g. Android JNI handoff) reuses pending share.
+        assert!(should_reuse_pending_share("batch-old", None, false));
+        // Matching explicit `?id=` reuses already-hydrated batch.
+        assert!(should_reuse_pending_share("batch-1", Some("batch-1"), false));
+        assert!(should_reuse_pending_share("batch-1", Some("batch-1"), true));
+        // Fresh GET query params (`?url=...` / `?text=...`) must NOT be shadowed.
+        assert!(!should_reuse_pending_share("batch-old", None, true));
+        // Different `?id=` must supersede stale batch.
+        assert!(!should_reuse_pending_share("batch-old", Some("batch-new"), false));
     }
 }

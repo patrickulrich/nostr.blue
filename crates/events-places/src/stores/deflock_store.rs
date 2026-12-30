@@ -80,6 +80,12 @@ pub static LAST_ERROR: GlobalSignal<Option<String>> = Signal::global(|| None);
 /// to skip refetching areas we already have. Persisted to IndexedDB on insertion.
 pub static FETCHED_BBOXES: GlobalSignal<Vec<BoundingBox>> = Signal::global(Vec::new);
 
+/// Reset account-scoped DeFlock viewport location and filter queries on logout.
+pub fn reset_account_state() {
+    *VIEWPORT.write() = None;
+    *FILTERS.write() = CameraFilters::default();
+}
+
 /// True when `inner` is fully contained by `outer`.
 pub(crate) fn contains(outer: &BoundingBox, inner: &BoundingBox) -> bool {
     inner.south >= outer.south

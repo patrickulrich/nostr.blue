@@ -317,14 +317,27 @@ pub fn AsciiDocContent(
     let root_id_clicks = root_id.clone();
     let author_pk_clicks = author_pubkey.clone();
     let hl_click_cb = on_highlight_click;
+    let click_guard = use_stale_guard();
+    let click_task = use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(None::<dioxus::core::Task>)));
+    let click_task_eff = click_task.clone();
     use_effect(move || {
         let _html_len = rendered.read().article.html.len();
+        if let Some(prev) = click_task_eff.borrow_mut().take() {
+            prev.cancel();
+        }
+        let token = click_guard.bump();
         let rid = root_id_clicks.clone();
         let author_pk = author_pk_clicks.clone();
-        spawn(async move {
+        let task = spawn(async move {
             crate::platform::timer::sleep_ms(40).await;
+            if click_guard.is_stale(token) {
+                return;
+            }
             let mut eval = document::eval(&interaction_listener_script(&rid));
             while let Ok(interaction) = eval.recv::<ArticleDomInteraction>().await {
+                if click_guard.is_stale(token) {
+                    break;
+                }
                 match interaction {
                     ArticleDomInteraction::ImageClick(idx) => {
                         let imgs: Vec<LightboxImage> = rendered
@@ -361,6 +374,20 @@ pub fn AsciiDocContent(
                 }
             }
         });
+        *click_task_eff.borrow_mut() = Some(task);
+    });
+
+    let root_id_drop = root_id.clone();
+    let click_task_drop = click_task.clone();
+    use_drop(move || {
+        if let Some(prev) = click_task_drop.borrow_mut().take() {
+            prev.cancel();
+        }
+        let root_id_js =
+            serde_json::to_string(&root_id_drop).unwrap_or_else(|_| "\"\"".to_string());
+        let _ = document::eval(&format!(
+            "(function(){{ const r = document.getElementById({root_id_js}); if (r && r.__nbArticleClickHandler) {{ r.removeEventListener('click', r.__nbArticleClickHandler); delete r.__nbArticleClickHandler; }} }})();"
+        ));
     });
 
     let doc = rendered.read();

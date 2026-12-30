@@ -142,6 +142,8 @@ pub fn NipDetail(nip_id: String) -> Element {
     let nip_id_for_load = nip_id.clone();
     use_effect(use_reactive(&nip_id_for_load, move |id| {
         let token = load_stale.bump();
+        let _ = live_check_stale.bump();
+        checking_live.set(false);
         bundled_content.set(None);
         bundled_error.set(None);
         live_update_event.set(None);
@@ -193,21 +195,53 @@ pub fn NipDetail(nip_id: String) -> Element {
         });
     }));
 
-    // Scroll-spy telemetry for sticky ToC.
+    // Scroll-spy telemetry for sticky ToC (single active eval listener; cancelled on update/unmount).
+    let scroll_guard = use_stale_guard();
+    let scroll_task = use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(None::<dioxus::core::Task>)));
+    let last_scroll_ids = use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new())));
+    let scroll_task_eff = scroll_task.clone();
+    let last_scroll_ids_eff = last_scroll_ids.clone();
     use_effect(move || {
         let ids: Vec<String> = headings.read().iter().map(|h| h.id.clone()).collect();
+        if *last_scroll_ids_eff.borrow() == ids
+            && (ids.is_empty() || scroll_task_eff.borrow().is_some())
+        {
+            return;
+        }
+        if let Some(prev) = scroll_task_eff.borrow_mut().take() {
+            prev.cancel();
+        }
+        let token = scroll_guard.bump();
+        *last_scroll_ids_eff.borrow_mut() = ids.clone();
         if ids.is_empty() {
+            let _ = document::eval(
+                "if (window.__nbArticleScrollCleanup) { try { window.__nbArticleScrollCleanup(); } catch(_){} }",
+            );
             return;
         }
         let script = scroll_tracker_script(SPEC_BODY_EL_ID, &ids);
         let mut eval = document::eval(&script);
-        spawn(async move {
+        let task = spawn(async move {
             while let Ok(val) = eval.recv::<ArticleScrollTelemetry>().await {
+                if scroll_guard.is_stale(token) {
+                    break;
+                }
                 if *active_heading.peek() != val.active_heading {
                     active_heading.set(val.active_heading);
                 }
             }
         });
+        *scroll_task_eff.borrow_mut() = Some(task);
+    });
+
+    let scroll_task_drop = scroll_task.clone();
+    use_drop(move || {
+        if let Some(prev) = scroll_task_drop.borrow_mut().take() {
+            prev.cancel();
+        }
+        let _ = document::eval(
+            "if (window.__nbArticleScrollCleanup) { try { window.__nbArticleScrollCleanup(); } catch(_){} }",
+        );
     });
 
     // Derive active event (live custom NIP) and comment thread signals.

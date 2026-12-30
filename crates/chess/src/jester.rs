@@ -33,11 +33,14 @@ pub const JESTER_CONTENT_KIND_MOVE: u8 = 1;
 pub const JESTER_CONTENT_KIND_CONTROL: u8 = 2;
 
 impl JesterContent {
-    pub fn new_start(player_color: rschess::Color) -> Self {
-        let color_str = match player_color {
-            rschess::Color::White => "white",
-            rschess::Color::Black => "black",
-        };
+    /// Build a Jester v0 Start event (`kind: 0`).
+    ///
+    /// Per the Jester v0 specification, the Start event creator always plays White
+    /// and makes the opening move (ply 1). Emitting `player_color: "black"` causes a
+    /// ply-0 deadlock against upstream Jester v0 clients (which ignore `player_color`
+    /// and wait for the creator to move first), so new challenges always normalize
+    /// `player_color` to `"white"`.
+    pub fn new_start(_player_color: rschess::Color) -> Self {
         Self {
             version: "0".to_string(),
             kind: JESTER_CONTENT_KIND_START,
@@ -45,7 +48,7 @@ impl JesterContent {
             mv: None,
             history: vec![],
             nonce: Some(format!("{:08x}", rand::random::<u32>())),
-            player_color: Some(color_str.to_string()),
+            player_color: Some("white".to_string()),
             result: None,
             termination: None,
             draw_offered: None,
@@ -177,5 +180,12 @@ mod tests {
         assert_eq!(parsed_move.kind, JESTER_CONTENT_KIND_MOVE);
         assert_eq!(parsed_move.mv.as_deref(), Some("e4"));
         assert_eq!(parsed_move.history, vec!["e4"]);
+    }
+
+    #[test]
+    fn new_start_enforces_jester_v0_creator_as_white() {
+        let start_from_black = JesterContent::new_start(rschess::Color::Black);
+        assert_eq!(start_from_black.kind, JESTER_CONTENT_KIND_START);
+        assert_eq!(start_from_black.player_color.as_deref(), Some("white"));
     }
 }

@@ -1339,7 +1339,7 @@ fn bible_chip_label(translation: &bible_store::Translation) -> String {
     } else {
         String::new()
     };
-    format!("{}{}", safe_slice(&translation.short_name, 6), language)
+    format!("{}{}", safe_slice(translation.display_short_name(), 6), language)
 }
 
 #[component]
@@ -1362,7 +1362,7 @@ fn BookCard(book: Book, translation: String) -> Element {
             if *expanded.read() {
                 div { class: "absolute top-full left-0 right-0 mt-1 p-2 bg-card border border-border rounded-xl shadow-lg z-20 max-h-48 overflow-y-auto scrollbar-hide",
                     div { class: "grid grid-cols-4 sm:grid-cols-5 gap-1",
-                        for ch in 1..=book.number_of_chapters {
+                        for ch in book.chapter_range() {
                             {
                                 let book_id = book.id.clone();
                                 let trans = translation.clone();

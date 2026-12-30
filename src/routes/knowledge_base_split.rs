@@ -9,6 +9,9 @@
 use std::sync::Once;
 
 use dioxus::prelude::*;
+use nostr::event::{Event as NostrEvent, Kind};
+use nostr::nips::nip01::Coordinate;
+use nostr::nips::nip19::ToBech32;
 use nostrblue_core::lifecycle;
 
 use crate::components::lazy_vertical::LazyVerticalBoundary;
@@ -63,6 +66,9 @@ pub enum KbChunkArgs {
         identifier: String,
         naddr: Option<String>,
     },
+    ArticleCard { event: Box<NostrEvent> },
+    WikiCardFromEvent { event: Box<NostrEvent>, identifier: String },
+    PublicationCardFromEvent { event: Box<NostrEvent>, naddr: String },
 }
 
 fn render_kb_chunk(args: KbChunkArgs) -> Element {
@@ -122,6 +128,57 @@ fn render_kb_chunk(args: KbChunkArgs) -> Element {
             naddr,
         } => {
             rsx! { nostrblue_knowledge_base::components::viewers::wiki_viewer::WikiViewer { npub, identifier, naddr } }
+        }
+        KbChunkArgs::ArticleCard { event } => {
+            rsx! { nostrblue_knowledge_base::components::article_card::ArticleCard { event: *event } }
+        }
+        KbChunkArgs::WikiCardFromEvent { event, identifier } => {
+            if let Ok(article) = crate::utils::nip54::parse_wiki_article(&event) {
+                let coord =
+                    Coordinate::new(Kind::from(30818), event.pubkey).identifier(&article.identifier);
+                let naddr = coord.to_bech32().unwrap_or_else(|_| identifier.clone());
+                let a_tag = format!("30818:{}:{}", event.pubkey.to_hex(), article.identifier);
+                let cached = nostrblue_knowledge_base::stores::wiki_store::CachedWikiPage {
+                    event: *event,
+                    forward_links: article.forward_links.clone(),
+                    article,
+                    naddr,
+                    a_tag,
+                    backward_links: vec![],
+                    seen_on: vec![],
+                };
+                rsx! {
+                    nostrblue_knowledge_base::components::wiki::card::WikiCardCompact { page: cached }
+                }
+            } else {
+                let npub = event.pubkey.to_bech32().unwrap_or_else(|_| identifier.clone());
+                rsx! {
+                    Link {
+                        to: crate::routes::Route::WikiDetail { npub, identifier },
+                        class: "inline-flex items-center gap-2 px-3 py-2 bg-blue-100 dark:bg-blue-900/30 text-blue-800 dark:text-blue-200 rounded-lg hover:bg-blue-200 dark:hover:bg-blue-800/40 transition text-sm",
+                        "View Wiki Page"
+                    }
+                }
+            }
+        }
+        KbChunkArgs::PublicationCardFromEvent { event, naddr } => {
+            if let Some(publication) =
+                nostrblue_knowledge_base::stores::publication_store::parse_publication_index(&event)
+            {
+                rsx! {
+                    nostrblue_knowledge_base::components::publication::card::PublicationCardCompact {
+                        publication,
+                    }
+                }
+            } else {
+                rsx! {
+                    Link {
+                        to: crate::routes::Route::PublicationDetail { naddr },
+                        class: "inline-flex items-center gap-2 px-3 py-2 bg-blue-100 dark:bg-blue-900/30 text-blue-800 dark:text-blue-200 rounded-lg hover:bg-blue-200 dark:hover:bg-blue-800/40 transition text-sm",
+                        "View Publication"
+                    }
+                }
+            }
         }
     }
 }
@@ -215,4 +272,16 @@ pub fn WikiViewerLazy(
     #[props(default)] naddr: Option<String>,
 ) -> Element {
     rsx! { LazyVerticalBoundary { loader: KB_LOADER, args: KbChunkArgs::WikiViewer { npub, identifier, naddr }, label: "Wiki Article".to_string() } }
+}
+#[component]
+pub fn ArticleCardLazy(event: Box<NostrEvent>) -> Element {
+    rsx! { LazyVerticalBoundary { loader: KB_LOADER, args: KbChunkArgs::ArticleCard { event }, label: "Article".to_string(), compact: true } }
+}
+#[component]
+pub fn WikiCardCompactLazy(event: Box<NostrEvent>, identifier: String) -> Element {
+    rsx! { LazyVerticalBoundary { loader: KB_LOADER, args: KbChunkArgs::WikiCardFromEvent { event, identifier }, label: "Wiki Article".to_string(), compact: true } }
+}
+#[component]
+pub fn PublicationCardCompactLazy(event: Box<NostrEvent>, naddr: String) -> Element {
+    rsx! { LazyVerticalBoundary { loader: KB_LOADER, args: KbChunkArgs::PublicationCardFromEvent { event, naddr }, label: "Publication".to_string(), compact: true } }
 }

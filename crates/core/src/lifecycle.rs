@@ -1865,41 +1865,79 @@ pub fn register_vertical_prefs_adapter(key: &'static str, adapter: VerticalPrefs
     let pending = PENDING_VERTICAL_PREFS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .get(key)
-        .cloned();
+        .remove(key);
     if let Some(value) = pending {
         (adapter.apply_json)(value);
     }
 }
 
 /// Apply an incoming NIP-78 JSON preference field for a vertical. If the chunk
-/// has not loaded yet, retains the JSON payload so subsequent saves preserve it
-/// and applies it automatically upon first chunk mount.
+/// has not loaded yet, retains the JSON payload (including authoritative
+/// `Value::Null` deletion tombstones) so subsequent saves preserve or clear it
+/// cleanly and applies it automatically upon first chunk mount.
 pub fn apply_vertical_prefs_json(key: &'static str, value: serde_json::Value, retain_pending: bool) {
-    if retain_pending {
-        PENDING_VERTICAL_PREFS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key, value.clone());
-    } else {
-        PENDING_VERTICAL_PREFS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entry(key)
-            .or_insert_with(|| value.clone());
-    }
     let adapter = VERTICAL_PREFS_ADAPTERS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(key)
         .copied();
     if let Some(adapter) = adapter {
+        PENDING_VERTICAL_PREFS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(key);
         (adapter.apply_json)(value);
+        return;
+    }
+    if retain_pending {
+        PENDING_VERTICAL_PREFS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, value);
+    } else if !value.is_null() {
+        PENDING_VERTICAL_PREFS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(key)
+            .or_insert(value);
     }
 }
 
+/// Explicitly clear any pending buffered vertical preference entry for `key`
+/// when an authoritative remote NIP-78 blob deletes or omits that vertical's
+/// preference field, preventing stale pending payloads from resurrecting
+/// remotely deleted prefs on a subsequent save.
+pub fn clear_pending_vertical_pref(key: &'static str) {
+    PENDING_VERTICAL_PREFS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(key);
+}
+
+/// Inspect a buffered (unmounted) pending vertical preference entry, if any.
+#[doc(hidden)]
+pub fn peek_pending_vertical_pref(key: &'static str) -> Option<serde_json::Value> {
+    PENDING_VERTICAL_PREFS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(key)
+        .cloned()
+}
+
+/// Seed a buffered pending vertical preference entry directly (test helper so
+/// `UserPrefsBlob::apply` clearing tests remain isolated even after another
+/// test mounts live vertical adapters in the same process).
+#[doc(hidden)]
+pub fn seed_pending_vertical_pref_for_test(key: &'static str, value: serde_json::Value) {
+    PENDING_VERTICAL_PREFS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, value);
+}
+
 /// Snapshot a vertical's syncable JSON preferences: delegates to the live
-/// adapter if the chunk is loaded, otherwise preserves the last synced JSON.
+/// adapter if the chunk is loaded, otherwise preserves the last synced non-null
+/// JSON payload (never re-emitting a `Value::Null` deletion tombstone).
 pub fn snapshot_vertical_prefs_json(key: &'static str) -> Option<serde_json::Value> {
     let adapter = VERTICAL_PREFS_ADAPTERS
         .lock()
@@ -1907,12 +1945,13 @@ pub fn snapshot_vertical_prefs_json(key: &'static str) -> Option<serde_json::Val
         .get(key)
         .copied();
     if let Some(adapter) = adapter {
-        return (adapter.snapshot_json)();
+        return (adapter.snapshot_json)().filter(|v| !v.is_null());
     }
     PENDING_VERTICAL_PREFS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(key)
+        .filter(|v| !v.is_null())
         .cloned()
 }
 
@@ -2609,5 +2648,40 @@ mod messaging_badge_tests {
         row.notification_mode = ChatNotificationMode::All;
         row.is_archived = true;
         assert_eq!(row_counts_for_badge(&row), 0);
+    }
+
+    #[test]
+    fn pending_vertical_prefs_clear_and_null_tombstone_prevent_resurrection() {
+        const KEY_WEATHER: &str = "test_p2_53_weather";
+        const KEY_SHOPPER: &str = "test_p2_53_shopper";
+        clear_pending_vertical_pref(KEY_WEATHER);
+        clear_pending_vertical_pref(KEY_SHOPPER);
+
+        // Cache seeds a pending entry before remote blob arrives.
+        apply_vertical_prefs_json(KEY_WEATHER, serde_json::json!({"unit": "F"}), false);
+        assert_eq!(
+            snapshot_vertical_prefs_json(KEY_WEATHER),
+            Some(serde_json::json!({"unit": "F"}))
+        );
+
+        // Authoritative remote deletion clears the pending entry so save never resurrects it.
+        clear_pending_vertical_pref(KEY_WEATHER);
+        assert_eq!(snapshot_vertical_prefs_json(KEY_WEATHER), None);
+
+        // Authoritative Value::Null tombstone (e.g. shopper_presets) overwrites prior pending
+        // value, snapshots as None (never Some(Null)), and blocks stale cache resurrection.
+        apply_vertical_prefs_json(KEY_SHOPPER, serde_json::json!({"email": "a@b.c"}), true);
+        assert!(snapshot_vertical_prefs_json(KEY_SHOPPER).is_some());
+        apply_vertical_prefs_json(KEY_SHOPPER, serde_json::Value::Null, true);
+        assert_eq!(snapshot_vertical_prefs_json(KEY_SHOPPER), None);
+        apply_vertical_prefs_json(KEY_SHOPPER, serde_json::json!({"email": "stale"}), false);
+        assert_eq!(
+            snapshot_vertical_prefs_json(KEY_SHOPPER),
+            None,
+            "stale cache must not resurrect a remotely cleared Value::Null vertical pref"
+        );
+
+        clear_pending_vertical_pref(KEY_WEATHER);
+        clear_pending_vertical_pref(KEY_SHOPPER);
     }
 }

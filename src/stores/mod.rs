@@ -11,6 +11,7 @@ pub use content::note_draft_store;
 pub use content::publication_store;
 pub use content::kitchen_store;
 pub use content::recipe_store;
+#[cfg(test)]
 pub use content::wiki_store;
 pub use content::zap_goals_store;
 
@@ -30,7 +31,6 @@ pub mod social;
 pub use social::attestation_store;
 #[allow(unused_imports)]
 pub use social::channel_store;
-pub use social::community_store;
 pub use social::dms;
 pub use social::live_store;
 #[cfg(feature = "nests")]

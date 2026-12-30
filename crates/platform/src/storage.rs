@@ -1,6 +1,28 @@
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 
+/// Maximum serialized byte size for a single key-value entry in `platform::storage`
+/// (`localStorage` on Web, `settings.json` on Native).
+///
+/// Browser `localStorage` is capped at ~5 MiB per origin (often measured in UTF-16
+/// code units), and Native `settings.json` is rewritten on every settings change.
+/// Megabyte-scale catalogs and offline datasets belong in IndexedDB / SQLite
+/// (`OfflineBlobs`), never in the KV settings store.
+pub const MAX_KV_VALUE_BYTES: usize = 512 * 1024;
+
+#[cfg_attr(
+    all(feature = "web", not(target_arch = "wasm32")),
+    allow(dead_code)
+)]
+fn check_kv_value_size(key: &str, byte_len: usize) -> Result<(), String> {
+    if byte_len > MAX_KV_VALUE_BYTES {
+        return Err(format!(
+            "storage value for '{key}' exceeds {MAX_KV_VALUE_BYTES}-byte limit ({byte_len} bytes); store large blobs in IndexedDB/SQLite instead"
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(feature = "native")]
 mod native_store {
     use std::collections::HashMap;
@@ -154,7 +176,10 @@ mod native_store {
             key: &str,
             value: &T,
         ) -> Result<(), String> {
-            let json_value = serde_json::to_value(value).map_err(|e| e.to_string())?;
+            let json = serde_json::to_string(value).map_err(|e| e.to_string())?;
+            super::check_kv_value_size(key, json.len())?;
+            let json_value: serde_json::Value =
+                serde_json::from_str(&json).map_err(|e| e.to_string())?;
             {
                 let mut guard = self.ensure_loaded_for_write()?;
                 if let Some(map) = guard.as_mut() {
@@ -292,6 +317,7 @@ pub fn set<T: Serialize + ?Sized>(key: &str, value: &T) -> Result<(), String> {
             .map_err(|e| format!("{e:?}"))?
             .ok_or_else(|| "localStorage unavailable".to_string())?;
         let json = serde_json::to_string(value).map_err(|e| e.to_string())?;
+        check_kv_value_size(key, json.len())?;
         ls.set_item(key, &json).map_err(|e| format!("{e:?}"))
     }
     #[cfg(all(feature = "web", not(target_arch = "wasm32")))]
@@ -730,6 +756,25 @@ mod tests {
         store.flush().expect("flush delete");
         let disk_map = load_store_from(&target).expect("load after delete");
         assert!(!disk_map.contains_key("theme"));
+        store.shutdown();
+    }
+
+    #[test]
+    fn native_store_rejects_oversized_kv_entries() {
+        let dir = TempDir::new("nostr-blue-storage-limit");
+        let target = dir.path().join("settings.json");
+        let store = native_store::NativeStore::new(target.clone());
+
+        let huge = "x".repeat(MAX_KV_VALUE_BYTES + 1);
+        let err = store
+            .set("huge_catalog", &huge)
+            .expect_err("oversized entry must be rejected");
+        assert!(err.contains("exceeds"), "unexpected error: {err}");
+        assert!(store.get::<String>("huge_catalog").is_err());
+
+        // Normal-sized values still succeed.
+        store.set("small", &"ok").expect("small value");
+        assert_eq!(store.get::<String>("small").unwrap(), "ok");
         store.shutdown();
     }
 }

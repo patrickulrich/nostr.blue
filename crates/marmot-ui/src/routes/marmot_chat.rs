@@ -68,16 +68,14 @@ pub fn MarmotChat(group_id: String) -> Element {
 }
 
 /// Embedded Marmot chat workspace mounted inside `/dms` via `MARMOT_LOADER`.
+/// `/dms` renders its own split-pane mobile Back header, so `on_back` is omitted.
 #[component]
 pub fn MarmotChatEmbedded(group_id: String) -> Element {
-    let nav = use_navigator();
     rsx! {
         MarmotChatWorkspace {
             group_id,
             embedded: true,
-            on_back: move |_| {
-                let _ = nav.push(route_paths::dms());
-            },
+            on_back: None,
         }
     }
 }
@@ -171,17 +169,19 @@ pub fn MarmotChatWorkspace(
                 p { class: "text-xs text-muted-foreground max-w-xs",
                     "This MLS group may have been left, deleted, or is still syncing."
                 }
-                button {
-                    r#type: "button",
-                    class: "px-3.5 py-2 rounded-xl border border-border bg-card hover:bg-accent text-xs font-medium text-foreground cursor-pointer",
-                    onclick: move |_| {
-                        if let Some(cb) = on_back {
-                            cb.call(());
-                        } else {
-                            let _ = nav.push(route_paths::marmot());
-                        }
-                    },
-                    "Back"
+                if !embedded || on_back.is_some() {
+                    button {
+                        r#type: "button",
+                        class: "px-3.5 py-2 rounded-xl border border-border bg-card hover:bg-accent text-xs font-medium text-foreground cursor-pointer",
+                        onclick: move |_| {
+                            if let Some(cb) = on_back {
+                                cb.call(());
+                            } else {
+                                let _ = nav.push(route_paths::marmot());
+                            }
+                        },
+                        "Back"
+                    }
                 }
             }
         };
@@ -356,7 +356,7 @@ pub fn MarmotChatWorkspace(
             // Conversation header
             div { class: "h-[52px] px-3 sm:px-4 border-b border-border/70 bg-background/85 backdrop-blur-md flex items-center justify-between gap-2 shrink-0",
                 div { class: "flex items-center gap-2.5 min-w-0",
-                    if let Some(back_cb) = on_back {
+                    if !embedded && let Some(back_cb) = on_back {
                         button {
                             r#type: "button",
                             aria_label: "Back",
@@ -579,6 +579,11 @@ pub fn MarmotChatWorkspace(
                                 } else {
                                     std::collections::HashMap::new()
                                 };
+                                let my_poll_revision = if msg.kind == KIND_INNER_POLL {
+                                    index.latest_poll_vote_revision(&msg.event_id, &our_pk)
+                                } else {
+                                    0
+                                };
                                 let thread_root_for_msg = if msg.kind == KIND_INNER_THREAD_REPLY {
                                     resolve_thread_root_id(&msg, &index.by_id)
                                         .unwrap_or_else(|| msg.event_id.clone())
@@ -622,6 +627,7 @@ pub fn MarmotChatWorkspace(
                                                 reply_preview,
                                                 quote_preview,
                                                 poll_votes,
+                                                my_poll_revision,
                                                 on_reply: move |_| {
                                                     edit_target.set(None);
                                                     reply_target.set(Some(msg_for_reply.clone()));
@@ -1400,6 +1406,7 @@ fn MarmotMessageRow(
     reply_preview: Option<(Option<String>, String)>,
     quote_preview: Option<(Option<String>, String)>,
     poll_votes: std::collections::HashMap<String, Vec<String>>,
+    my_poll_revision: i64,
     on_reply: EventHandler<()>,
     on_open_thread: EventHandler<()>,
     on_edit: EventHandler<()>,
@@ -1478,6 +1485,7 @@ fn MarmotMessageRow(
                             message: message.clone(),
                             votes: poll_votes,
                             our_pubkey_hex: our_pubkey_hex.clone(),
+                            current_revision: my_poll_revision,
                         }
                     } else if !known_kind {
                         div { class: "space-y-1.5",

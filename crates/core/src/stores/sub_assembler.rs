@@ -21,6 +21,31 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{LazyLock, Mutex};
 
 const MAX_ASSEMBLER_ENTRIES: usize = 256;
+const MAX_IDS_PER_RELAY_KEY: usize = 2_048;
+
+fn extend_bounded<T: Eq + std::hash::Hash>(
+    set: &mut HashSet<T>,
+    items: impl IntoIterator<Item = T>,
+    cap: usize,
+) {
+    for item in items {
+        if set.contains(&item) {
+            continue;
+        }
+        if set.len() >= cap {
+            let keep_target = cap / 2;
+            let mut kept = 0usize;
+            set.retain(|_| {
+                let keep = kept < keep_target;
+                if keep {
+                    kept += 1;
+                }
+                keep
+            });
+        }
+        set.insert(item);
+    }
+}
 
 use nostr::event::{EventId, Kind};
 use nostr::filter::Filter;
@@ -118,24 +143,28 @@ pub fn confirm_eose_backfill(holder_id: &str, relay_url: &RelayUrl) {
     let key = (holder_id.to_string(), relay_url.clone());
     let mut touched = false;
     if let Some(pending) = guard.pending_backfill_authors.remove(&key) {
-        guard
-            .backfilled_authors
-            .entry(key.clone())
-            .or_default()
-            .extend(pending);
+        let target = guard.backfilled_authors.entry(key.clone()).or_default();
+        extend_bounded(target, pending, MAX_IDS_PER_RELAY_KEY);
         touched = true;
     }
     if let Some(pending) = guard.pending_backfill_events.remove(&key) {
-        guard
-            .backfilled_events
-            .entry(key.clone())
-            .or_default()
-            .extend(pending);
+        let target = guard.backfilled_events.entry(key.clone()).or_default();
+        extend_bounded(target, pending, MAX_IDS_PER_RELAY_KEY);
         touched = true;
     }
     if touched {
         guard.touch_key(&key);
     }
+}
+
+/// Drop pending un-cursored backfill keys for `(holder_id, relay_url)` without
+/// promoting them into `backfilled_*` (used when a one-shot coalesced fetch
+/// fails or a target relay disconnects before EOSE so pending sets never leak).
+pub fn discard_pending_backfill(holder_id: &str, relay_url: &RelayUrl) {
+    let mut guard = lock_state();
+    let key = (holder_id.to_string(), relay_url.clone());
+    guard.pending_backfill_authors.remove(&key);
+    guard.pending_backfill_events.remove(&key);
 }
 
 /// Apply any learned per-relay max filter limit to `filter`.
@@ -238,11 +267,8 @@ pub fn build_per_relay_cursored_targets(
                     }
                     if !new_authors.is_empty() {
                         state.touch_key(&key);
-                        state
-                            .pending_backfill_authors
-                            .entry(key)
-                            .or_default()
-                            .extend(new_authors.iter().copied());
+                        let pending = state.pending_backfill_authors.entry(key).or_default();
+                        extend_bounded(pending, new_authors.iter().copied(), MAX_IDS_PER_RELAY_KEY);
                         let mut f = base_filter;
                         f.authors = Some(new_authors.into_iter().collect());
                         if let Some(fb) = fallback_since {
@@ -257,11 +283,8 @@ pub fn build_per_relay_cursored_targets(
             None => {
                 if let Some(ref authors) = base_filter.authors {
                     state.touch_key(&key);
-                    state
-                        .pending_backfill_authors
-                        .entry(key)
-                        .or_default()
-                        .extend(authors.iter().copied());
+                    let pending = state.pending_backfill_authors.entry(key).or_default();
+                    extend_bounded(pending, authors.iter().copied(), MAX_IDS_PER_RELAY_KEY);
                 }
                 let f = match fallback_since {
                     Some(fb) => base_filter.since(fb),
@@ -328,11 +351,9 @@ pub fn coalesce_event_tag_filters(
                     entry.push(apply_learned_limit(&relay_url, f));
                 }
                 if !fresh_ids.is_empty() {
-                    state
-                        .pending_backfill_events
-                        .entry(key)
-                        .or_default()
-                        .extend(fresh_ids.iter().copied());
+                    state.touch_key(&key);
+                    let pending = state.pending_backfill_events.entry(key).or_default();
+                    extend_bounded(pending, fresh_ids.iter().copied(), MAX_IDS_PER_RELAY_KEY);
                     let mut f = Filter::new().kinds(kinds).events(fresh_ids);
                     if let Some(fb) = fallback_since {
                         f = f.since(fb);
@@ -344,11 +365,9 @@ pub fn coalesce_event_tag_filters(
                 }
             }
             None => {
-                state
-                    .pending_backfill_events
-                    .entry(key)
-                    .or_default()
-                    .extend(ids.iter().copied());
+                state.touch_key(&key);
+                let pending = state.pending_backfill_events.entry(key).or_default();
+                extend_bounded(pending, ids.iter().copied(), MAX_IDS_PER_RELAY_KEY);
                 let mut f = Filter::new().kinds(kinds).events(ids);
                 if let Some(fb) = fallback_since {
                     f = f.since(fb);
@@ -484,5 +503,77 @@ mod tests {
         assert_eq!(filters.len(), 2, "must coalesce e1+e2 under cursor and keep fresh e3 un-cursored");
         assert!(filters.iter().any(|f| f.since == Some(Timestamp::from(9_000 - CURSOR_OVERLAP_SECS))));
         assert!(filters.iter().any(|f| f.since.is_none()));
+    }
+
+    #[test]
+    fn event_tag_backfill_drains_on_eose_or_discard_and_stays_bounded() {
+        let _lock = SUB_ASSEMBLER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        clear_assembler_state();
+        let holder = "polls:votes";
+        let r1 = RelayUrl::parse("wss://r1.example.com").unwrap();
+        let shape = CoalesceShape::from_kinds(vec![1018], Some(500));
+
+        // Simulate flooding more than MAX_IDS_PER_RELAY_KEY distinct poll IDs without EOSE.
+        let mut reqs = Vec::new();
+        for i in 0..(MAX_IDS_PER_RELAY_KEY + 250) {
+            let mut bytes = [0u8; 32];
+            bytes[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            reqs.push((r1.clone(), shape.clone(), EventId::from_byte_array(bytes)));
+        }
+        let _ = coalesce_event_tag_filters(holder, reqs, None);
+        {
+            let st = lock_state();
+            let key = (holder.to_string(), r1.clone());
+            let pending_len = st
+                .pending_backfill_events
+                .get(&key)
+                .map_or(0, HashSet::len);
+            assert!(
+                pending_len <= MAX_IDS_PER_RELAY_KEY,
+                "pending_backfill_events must stay bounded at <= {MAX_IDS_PER_RELAY_KEY}, got {pending_len}"
+            );
+            assert!(
+                st.lru_order.contains(&key),
+                "coalesce_event_tag_filters must register key in LRU order"
+            );
+        }
+
+        // Discarding on failed fetch drains pending without promoting into backfilled_events.
+        discard_pending_backfill(holder, &r1);
+        {
+            let st = lock_state();
+            let key = (holder.to_string(), r1.clone());
+            assert!(!st.pending_backfill_events.contains_key(&key));
+            assert!(!st.backfilled_events.contains_key(&key));
+        }
+
+        // A subsequent successful pass + EOSE cursor drains pending and promotes to cursored.
+        let p1 = EventId::from_byte_array([0xAA; 32]);
+        let p2 = EventId::from_byte_array([0xBB; 32]);
+        let _ = coalesce_event_tag_filters(holder, vec![(r1.clone(), shape.clone(), p1)], None);
+        crate::stores::subscription_coordinator::record_holder_eose(holder, r1.clone(), 12_000);
+        {
+            let st = lock_state();
+            let key = (holder.to_string(), r1.clone());
+            assert!(!st.pending_backfill_events.contains_key(&key));
+            assert!(st.backfilled_events.get(&key).is_some_and(|s| s.contains(&p1)));
+        }
+        let next = coalesce_event_tag_filters(
+            holder,
+            vec![
+                (r1.clone(), shape.clone(), p1),
+                (r1.clone(), shape, p2),
+            ],
+            None,
+        );
+        assert_eq!(next[0].1.len(), 2);
+        assert!(next[0]
+            .1
+            .iter()
+            .any(|f| f.since == Some(Timestamp::from(12_000 - CURSOR_OVERLAP_SECS))));
+        assert!(next[0].1.iter().any(|f| f.since.is_none()));
+        discard_pending_backfill(holder, &r1);
     }
 }

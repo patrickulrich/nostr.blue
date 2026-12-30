@@ -632,6 +632,17 @@ struct ModelsResponse {
     data: Vec<WireModel>,
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+struct WireModelArchitecture {
+    #[serde(default)]
+    modality: Option<String>,
+    #[serde(default)]
+    input_modalities: Option<Vec<String>>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    output_modalities: Option<Vec<String>>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct WireModel {
     id: String,
@@ -648,6 +659,8 @@ struct WireModel {
     capabilities: Option<Vec<String>>,
     #[serde(default)]
     input_modalities: Option<Vec<String>>,
+    #[serde(default)]
+    architecture: Option<WireModelArchitecture>,
     #[serde(default)]
     supported_parameters: Option<Vec<String>>,
     #[serde(default)]
@@ -1799,11 +1812,17 @@ fn model_supports_image_input(model: &WireModel) -> bool {
         return true;
     }
 
-    model
+    let arch_inputs = model
+        .architecture
+        .as_ref()
+        .and_then(|arch| arch.input_modalities.as_ref());
+
+    if model
         .capabilities
         .iter()
         .flatten()
         .chain(model.input_modalities.iter().flatten())
+        .chain(arch_inputs.into_iter().flatten())
         .map(|value| value.trim().to_ascii_lowercase())
         .any(|value| {
             matches!(
@@ -1811,6 +1830,23 @@ fn model_supports_image_input(model: &WireModel) -> bool {
                 "image" | "images" | "image_input" | "vision"
             )
         })
+    {
+        return true;
+    }
+
+    if let Some(modality) = model
+        .architecture
+        .as_ref()
+        .and_then(|arch| arch.modality.as_deref())
+    {
+        let input_side = modality.split("->").next().unwrap_or(modality);
+        return input_side
+            .split(['+', ',', ' ', '/'])
+            .map(|token| token.trim().to_ascii_lowercase())
+            .any(|token| matches!(token.as_str(), "image" | "images" | "vision"));
+    }
+
+    false
 }
 
 fn model_id_looks_reasoning(id: &str) -> bool {
@@ -2486,6 +2522,7 @@ mod tests {
                 image_input: None,
                 capabilities: None,
                 input_modalities: None,
+                architecture: None,
                 supported_parameters: None,
                 context_length: None,
                 context_window: None,
@@ -2504,6 +2541,7 @@ mod tests {
                 image_input: None,
                 capabilities: None,
                 input_modalities: None,
+                architecture: None,
                 supported_parameters: None,
                 context_length: None,
                 context_window: None,
@@ -2686,5 +2724,50 @@ mod tests {
         assert!(a_headers
             .iter()
             .any(|(k, v)| k == "anthropic-version" && v == "2023-06-01"));
+    }
+
+    #[test]
+    fn parses_routstr_architecture_input_modalities_for_vision() {
+        let payload = r#"{
+            "data": [
+                {
+                    "id": "openai/gpt-4o",
+                    "name": "GPT-4o",
+                    "architecture": {
+                        "modality": "text+image->text",
+                        "input_modalities": ["text", "image"],
+                        "output_modalities": ["text"]
+                    }
+                },
+                {
+                    "id": "anthropic/claude-3.7-sonnet",
+                    "architecture": {
+                        "modality": "text+image->text"
+                    }
+                },
+                {
+                    "id": "meta-llama/llama-3.3-70b",
+                    "architecture": {
+                        "modality": "text->text",
+                        "input_modalities": ["text"],
+                        "output_modalities": ["text"]
+                    }
+                },
+                {
+                    "id": "black-forest-labs/flux",
+                    "architecture": {
+                        "modality": "text->image",
+                        "input_modalities": ["text"],
+                        "output_modalities": ["image"]
+                    }
+                }
+            ]
+        }"#;
+        let parsed: ModelsResponse = serde_json::from_str(payload).unwrap();
+        assert_eq!(parsed.data.len(), 4);
+        assert!(model_supports_image_input(&parsed.data[0]));
+        assert!(model_supports_image_input(&parsed.data[1]));
+        assert!(!model_supports_image_input(&parsed.data[2]));
+        assert!(!model_supports_image_input(&parsed.data[3]));
     }
 }

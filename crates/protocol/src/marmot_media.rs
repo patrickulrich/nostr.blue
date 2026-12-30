@@ -280,6 +280,39 @@ pub fn encrypt_marmot_media_v2(
     mime_type: &str,
     filename: &str,
 ) -> Result<MarmotEncryptedMedia, String> {
+    encrypt_marmot_media_with_version(
+        ENCRYPTED_MEDIA_VERSION_V2,
+        media_secret,
+        plaintext,
+        mime_type,
+        filename,
+    )
+}
+
+/// Encrypt plaintext attachment bytes under Marmot `encrypted-media-v1` (for
+/// interoperability with groups advertising only the `0x8008` V1 component).
+pub fn encrypt_marmot_media_v1(
+    media_secret: &[u8; 32],
+    plaintext: &[u8],
+    mime_type: &str,
+    filename: &str,
+) -> Result<MarmotEncryptedMedia, String> {
+    encrypt_marmot_media_with_version(
+        ENCRYPTED_MEDIA_VERSION_V1,
+        media_secret,
+        plaintext,
+        mime_type,
+        filename,
+    )
+}
+
+fn encrypt_marmot_media_with_version(
+    version: &str,
+    media_secret: &[u8; 32],
+    plaintext: &[u8],
+    mime_type: &str,
+    filename: &str,
+) -> Result<MarmotEncryptedMedia, String> {
     if plaintext.is_empty() {
         return Err("Attachment cannot be empty".to_string());
     }
@@ -291,22 +324,21 @@ pub fn encrypt_marmot_media_v2(
     }
     let clean_name = filename.trim();
     validate_marmot_filename(clean_name)?;
-    let canonical_mime = canonicalize_marmot_mime_v2(mime_type)?;
+    let canonical_mime = match version {
+        ENCRYPTED_MEDIA_VERSION_V2 => canonicalize_marmot_mime_v2(mime_type)?,
+        ENCRYPTED_MEDIA_VERSION_V1 => canonicalize_marmot_mime_v1(mime_type)?,
+        other => return Err(format!("Unsupported encrypted-media version `{other}`")),
+    };
 
     let plaintext_hash_raw: [u8; 32] = Sha256::digest(plaintext).into();
     let file_key = derive_marmot_media_key(
         media_secret,
-        ENCRYPTED_MEDIA_VERSION_V2,
+        version,
         &plaintext_hash_raw,
         &canonical_mime,
         clean_name,
     );
-    let aad = marmot_media_aad(
-        ENCRYPTED_MEDIA_VERSION_V2,
-        &plaintext_hash_raw,
-        &canonical_mime,
-        clean_name,
-    );
+    let aad = marmot_media_aad(version, &plaintext_hash_raw, &canonical_mime, clean_name);
 
     let mut nonce_bytes = [0u8; 12];
     getrandom::getrandom(&mut nonce_bytes)
@@ -335,8 +367,41 @@ pub fn encrypt_marmot_media_v2(
         canonical_mime,
         filename: clean_name.to_string(),
         plaintext_size: plaintext.len() as u64,
-        version: ENCRYPTED_MEDIA_VERSION_V2.to_string(),
+        version: version.to_string(),
     })
+}
+
+/// Extract the rightmost standalone 64-hex SHA-256 content hash from a Blossom
+/// locator URL's path component (matching MIP-04 V1 Blossom hash binding).
+pub fn blossom_content_hash_from_url(raw_url: &str) -> Option<String> {
+    let parsed = url::Url::parse(raw_url.trim()).ok()?;
+    let path = parsed.path();
+    let bytes = path.as_bytes();
+    if bytes.len() < 64 {
+        return None;
+    }
+    for end in (64..=bytes.len()).rev() {
+        let start = end - 64;
+        let slice = &bytes[start..end];
+        if !slice.iter().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let prev_is_hex = start > 0 && bytes[start - 1].is_ascii_hexdigit();
+        let next_is_hex = end < bytes.len() && bytes[end].is_ascii_hexdigit();
+        if !prev_is_hex && !next_is_hex {
+            return std::str::from_utf8(slice)
+                .ok()
+                .map(|s| s.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+/// Verify that a `blossom-v1` locator URL binds its path SHA-256 digest to
+/// `expected_ciphertext_sha256` (required by `encrypted-media-v1`).
+pub fn v1_blossom_locator_matches_hash(url: &str, expected_ciphertext_sha256: &str) -> bool {
+    blossom_content_hash_from_url(url)
+        .is_some_and(|h| h.eq_ignore_ascii_case(expected_ciphertext_sha256.trim()))
 }
 
 /// Decrypt a downloaded Marmot encrypted attachment using candidate epoch
@@ -358,6 +423,18 @@ pub fn decrypt_marmot_media(
     let actual_ct_hash = hex::encode(Sha256::digest(ciphertext));
     if !actual_ct_hash.eq_ignore_ascii_case(&attachment.ciphertext_sha256) {
         return Err("Encrypted attachment ciphertext SHA-256 mismatch".to_string());
+    }
+    if attachment.version == ENCRYPTED_MEDIA_VERSION_V1 {
+        for (loc_kind, loc_val) in &attachment.locators {
+            if loc_kind == BLOSSOM_LOCATOR_KIND_V1
+                && !v1_blossom_locator_matches_hash(loc_val, &attachment.ciphertext_sha256)
+            {
+                return Err(
+                    "encrypted-media-v1 blossom-v1 locator URL hash does not match ciphertext_sha256"
+                        .to_string(),
+                );
+            }
+        }
     }
 
     let canonical_mime = match attachment.version.as_str() {
@@ -444,11 +521,18 @@ fn is_valid_dim(s: &str) -> bool {
 }
 
 fn is_valid_thumbhash(s: &str) -> bool {
-    // ThumbHash is typically ~25-100 bytes raw; cap encoded length strictly at 256 bytes.
-    !s.is_empty()
-        && s.len() <= 256
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_'))
+    // ThumbHash base64 representation is bounded to 1..=64 characters with at most
+    // two trailing `=` padding bytes (matching MDK MIP-04 validation).
+    if s.is_empty() || s.len() > 64 {
+        return false;
+    }
+    let trimmed = s.trim_end_matches('=');
+    let pad_len = s.len() - trimmed.len();
+    !trimmed.is_empty()
+        && pad_len <= 2
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'-' | b'_'))
 }
 
 /// Verified safe inline rendering classification for a decrypted Marmot attachment.
@@ -701,7 +785,10 @@ pub fn verify_marmot_media_for_inline(
 /// - Rejects `blurhash` on `encrypted-media-v2`.
 /// - Preserves verbatim `filename` bytes (no `.trim()`), rejecting empty, NUL,
 ///   or `>255` UTF-8 bytes.
-/// - Enforces strict canonical `m` on `encrypted-media-v2` and bounds `dim` & `thumbhash`.
+/// - Enforces strict canonical `m` on `encrypted-media-v2` and V1 Blossom URL
+///   SHA-256 hash binding on `encrypted-media-v1`.
+/// - Treats present-empty or out-of-bounds optional `dim` / `thumbhash` render
+///   hints as `None` instead of dropping an otherwise valid attachment.
 pub fn parse_imeta_tag(tag: &[String]) -> Option<MarmotMediaAttachment> {
     if tag.first().map(String::as_str) != Some("imeta") {
         return None;
@@ -714,13 +801,33 @@ pub fn parse_imeta_tag(tag: &[String]) -> Option<MarmotMediaAttachment> {
     let mut media_type: Option<String> = None;
     let mut filename: Option<String> = None;
     let mut dim: Option<String> = None;
+    let mut saw_dim = false;
     let mut thumbhash: Option<String> = None;
+    let mut saw_thumbhash = false;
     let mut saw_blurhash = false;
 
     for entry in tag.iter().skip(1) {
         let Some((key, raw_value)) = entry.split_once(' ') else {
-            // Tolerate unknown space-less extension flags instead of failing
-            // the entire `imeta` attachment.
+            // Treat bare optional render-hint keys ("dim", "thumbhash") as present-empty
+            // (still rejecting duplicates), while tolerating unknown space-less extensions.
+            match entry.as_str() {
+                "dim" => {
+                    if saw_dim {
+                        return None;
+                    }
+                    saw_dim = true;
+                }
+                "thumbhash" => {
+                    if saw_thumbhash {
+                        return None;
+                    }
+                    saw_thumbhash = true;
+                }
+                "blurhash" => {
+                    saw_blurhash = true;
+                }
+                _ => {}
+            }
             continue;
         };
         match key {
@@ -792,24 +899,24 @@ pub fn parse_imeta_tag(tag: &[String]) -> Option<MarmotMediaAttachment> {
                 filename = Some(raw_value.to_string());
             }
             "dim" => {
-                if dim.is_some() {
+                if saw_dim {
                     return None;
                 }
+                saw_dim = true;
                 let val = raw_value.trim();
-                if !is_valid_dim(val) {
-                    return None;
+                if is_valid_dim(val) {
+                    dim = Some(val.to_string());
                 }
-                dim = Some(val.to_string());
             }
             "thumbhash" => {
-                if thumbhash.is_some() {
+                if saw_thumbhash {
                     return None;
                 }
+                saw_thumbhash = true;
                 let val = raw_value.trim();
-                if !is_valid_thumbhash(val) {
-                    return None;
+                if is_valid_thumbhash(val) {
+                    thumbhash = Some(val.to_string());
                 }
-                thumbhash = Some(val.to_string());
             }
             "blurhash" => {
                 saw_blurhash = true;
@@ -845,6 +952,14 @@ pub fn parse_imeta_tag(tag: &[String]) -> Option<MarmotMediaAttachment> {
         }
     } else {
         canonicalize_marmot_mime_v1(&media_type).ok()?;
+        // MIP-04 V1 binds every `blossom-v1` locator URL's path SHA-256 to `ciphertext_sha256`.
+        for (loc_kind, loc_val) in &locators {
+            if loc_kind == BLOSSOM_LOCATOR_KIND_V1
+                && !v1_blossom_locator_matches_hash(loc_val, &ciphertext_sha256)
+            {
+                return None;
+            }
+        }
     }
     let filename = filename?;
 
@@ -1030,5 +1145,103 @@ mod tests {
         let mut with_flag = att.build_imeta_tag();
         with_flag.push("experimental_flag".to_string());
         assert_eq!(parse_imeta_tag(&with_flag), Some(att));
+    }
+
+    #[test]
+    fn parse_imeta_ignores_empty_or_out_of_bounds_optional_dim_and_thumbhash() {
+        let secret = [0x33u8; 32];
+        let enc = encrypt_marmot_media_v2(&secret, b"hello image", "image/png", "pic.png")
+            .expect("encrypt v2");
+        let base_att = MarmotMediaAttachment {
+            version: enc.version.clone(),
+            locators: vec![(
+                BLOSSOM_LOCATOR_KIND_V1.to_string(),
+                format!("https://blossom.example/{}", enc.ciphertext_sha256_hex),
+            )],
+            ciphertext_sha256: enc.ciphertext_sha256_hex.clone(),
+            plaintext_sha256: enc.plaintext_sha256_hex.clone(),
+            nonce_hex: enc.nonce_hex.clone(),
+            media_type: enc.canonical_mime.clone(),
+            filename: enc.filename.clone(),
+            dim: None,
+            thumbhash: None,
+        };
+
+        // Present-empty dim/thumbhash must degrade to `None` instead of dropping the attachment.
+        let mut empty_hints = base_att.build_imeta_tag();
+        empty_hints.push("dim ".to_string());
+        empty_hints.push("thumbhash ".to_string());
+        let parsed_empty = parse_imeta_tag(&empty_hints).expect("attachment stays valid");
+        assert_eq!(parsed_empty.dim, None);
+        assert_eq!(parsed_empty.thumbhash, None);
+
+        // Out-of-bounds dim (0x0 / >65535) and overlong/invalid thumbhash must degrade to `None`.
+        let mut bad_hints = base_att.build_imeta_tag();
+        bad_hints.push("dim 70000x0".to_string());
+        bad_hints.push(format!("thumbhash {}", "A".repeat(65)));
+        let parsed_bad = parse_imeta_tag(&bad_hints).expect("attachment stays valid");
+        assert_eq!(parsed_bad.dim, None);
+        assert_eq!(parsed_bad.thumbhash, None);
+
+        // Duplicate `dim` (even when first was empty) must still be rejected.
+        let mut dup_dim = base_att.build_imeta_tag();
+        dup_dim.push("dim ".to_string());
+        dup_dim.push("dim 100x100".to_string());
+        assert!(parse_imeta_tag(&dup_dim).is_none());
+    }
+
+    #[test]
+    fn encrypted_media_v1_roundtrip_and_blossom_hash_binding() {
+        let secret = [0x44u8; 32];
+        let payload = b"legacy v1 group attachment payload";
+        let enc = encrypt_marmot_media_v1(&secret, payload, "image/png", "legacy.png")
+            .expect("encrypt v1");
+        assert_eq!(enc.version, ENCRYPTED_MEDIA_VERSION_V1);
+
+        let good_url = format!("https://blossom.example/blobs/{}.bin", enc.ciphertext_sha256_hex);
+        assert_eq!(
+            blossom_content_hash_from_url(&good_url).as_deref(),
+            Some(enc.ciphertext_sha256_hex.as_str())
+        );
+
+        let good_att = MarmotMediaAttachment {
+            version: ENCRYPTED_MEDIA_VERSION_V1.to_string(),
+            locators: vec![(BLOSSOM_LOCATOR_KIND_V1.to_string(), good_url)],
+            ciphertext_sha256: enc.ciphertext_sha256_hex.clone(),
+            plaintext_sha256: enc.plaintext_sha256_hex.clone(),
+            nonce_hex: enc.nonce_hex.clone(),
+            media_type: enc.canonical_mime.clone(),
+            filename: enc.filename.clone(),
+            dim: None,
+            thumbhash: None,
+        };
+        let parsed = parse_imeta_tag(&good_att.build_imeta_tag()).expect("valid v1 imeta");
+        let decrypted = decrypt_marmot_media(&[(1, Zeroizing::new(secret))], &enc.ciphertext, &parsed)
+            .expect("decrypt v1");
+        assert_eq!(decrypted, payload);
+
+        // Mismatched hash in V1 Blossom locator URL must be rejected on both parse and decrypt.
+        let mut wrong_hash_att = good_att.clone();
+        wrong_hash_att.locators = vec![(
+            BLOSSOM_LOCATOR_KIND_V1.to_string(),
+            format!("https://blossom.example/{}", "00".repeat(32)),
+        )];
+        assert!(parse_imeta_tag(&wrong_hash_att.build_imeta_tag()).is_none());
+        assert!(
+            decrypt_marmot_media(&[(1, Zeroizing::new(secret))], &enc.ciphertext, &wrong_hash_att)
+                .is_err()
+        );
+
+        // Missing hash in V1 Blossom locator URL must also be rejected.
+        let mut missing_hash_att = good_att;
+        missing_hash_att.locators = vec![(
+            BLOSSOM_LOCATOR_KIND_V1.to_string(),
+            "https://blossom.example/arbitrary-file.bin".to_string(),
+        )];
+        assert!(parse_imeta_tag(&missing_hash_att.build_imeta_tag()).is_none());
+        assert!(
+            decrypt_marmot_media(&[(1, Zeroizing::new(secret))], &enc.ciphertext, &missing_hash_att)
+                .is_err()
+        );
     }
 }

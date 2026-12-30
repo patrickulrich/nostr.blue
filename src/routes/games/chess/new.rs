@@ -1,6 +1,5 @@
 use crate::components::composer::{
-    ComposerCard, ComposerField, ComposerSegmentedControl, ComposerShell, ComposerWidth,
-    SegmentedOption,
+    ComposerCard, ComposerField, ComposerShell, ComposerWidth,
 };
 use crate::components::icons::{SearchIcon, XIcon};
 use crate::components::UserAvatar;
@@ -18,7 +17,6 @@ use nostr_sdk::prelude::PublicKey;
 
 #[component]
 pub fn ChessGameNew() -> Element {
-    let mut selected_color = use_signal(|| ChessColor::White);
     let mut selected_opponent: Signal<Option<ProfileSearchResult>> = use_signal(|| None);
     let mut opponent_query = use_signal(String::new);
     let mut dropdown_open = use_signal(|| false);
@@ -54,7 +52,9 @@ pub fn ChessGameNew() -> Element {
         if *is_creating.peek() {
             return;
         }
-        let color = *selected_color.read();
+        // Per Jester v0, the Start event creator always plays White (ply 0) so
+        // upstream Jester clients never deadlock waiting for White's opening move.
+        let color = ChessColor::White;
         let opponent_pk = if let Some(ref picked) = *selected_opponent.peek() {
             Some(picked.pubkey)
         } else {
@@ -116,23 +116,14 @@ pub fn ChessGameNew() -> Element {
             ComposerCard {
                 title: Some("Challenge Settings".to_string()),
 
-                ComposerField { label: "Play As".to_string(),
-                    ComposerSegmentedControl {
-                        options: vec![
-                            SegmentedOption::new("white", "♔ White"),
-                            SegmentedOption::new("black", "♚ Black"),
-                        ],
-                        value: match *selected_color.read() {
-                            ChessColor::White => "white".to_string(),
-                            ChessColor::Black => "black".to_string(),
-                        },
-                        on_change: move |v| {
-                            selected_color.set(if v == "black" {
-                                ChessColor::Black
-                            } else {
-                                ChessColor::White
-                            });
-                        },
+                ComposerField {
+                    label: "Playing As".to_string(),
+                    helper: Some(
+                        "In Jester v0, the challenger always plays White and moves first. Accept an open challenge from the lobby to play as Black."
+                            .to_string(),
+                    ),
+                    div { class: "inline-flex items-center gap-2 px-3 py-2 rounded-xl border border-border bg-muted/40 text-sm font-medium text-foreground",
+                        span { "♔ White (first move)" }
                     }
                 }
 

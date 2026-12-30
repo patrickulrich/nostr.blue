@@ -317,6 +317,44 @@ pub fn routstr_provider_with_base(
     }
 }
 
+/// Resolve the user's configured model for `provider` by checking
+/// `state.selected_model_by_provider` first, then `provider.default_model`.
+///
+/// Returns `None` when neither is configured so callers can dynamically
+/// discover a supported model from the provider's `/v1/models` endpoint before
+/// falling back to [`fallback_model_for_provider`].
+pub fn preferred_model_for_provider(
+    state: &AiProviderState,
+    provider: &AiProviderConfig,
+) -> Option<String> {
+    state
+        .selected_model_by_provider
+        .get(&provider.id)
+        .map(|m| m.trim())
+        .filter(|m| !m.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            provider
+                .default_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .map(str::to_string)
+        })
+}
+
+/// Last-resort fallback model ID when no user-selected model, provider default,
+/// or live `/v1/models` catalog is available.
+pub fn fallback_model_for_provider(provider: &AiProviderConfig) -> &'static str {
+    if provider.provider_kind == AiProviderKind::Anthropic {
+        "claude-sonnet-4-20250514"
+    } else if provider.id == ROUTSTR_PROVIDER_ID {
+        "openai/gpt-4o-mini"
+    } else {
+        "gpt-4o-mini"
+    }
+}
+
 /// 1-click custom provider presets offered in AI Settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CustomProviderPreset {
@@ -1024,5 +1062,50 @@ mod tests {
             migrate_legacy_state(state).selected_provider_id,
             PPQ_PROVIDER_ID
         );
+    }
+
+    #[test]
+    fn preferred_model_honors_selected_model_by_provider_before_default_and_fallback() {
+        let mut state = AiProviderState::default();
+        state
+            .selected_model_by_provider
+            .insert(ROUTSTR_PROVIDER_ID.to_string(), "anthropic/claude-3.7-sonnet".to_string());
+        let routstr = routstr_provider(Some("sk-routstr"));
+        assert_eq!(
+            preferred_model_for_provider(&state, &routstr).as_deref(),
+            Some("anthropic/claude-3.7-sonnet")
+        );
+
+        // Blank selected model falls through to provider default_model.
+        let mut custom_state = AiProviderState::default();
+        custom_state
+            .selected_model_by_provider
+            .insert("custom".to_string(), "   ".to_string());
+        let custom = AiProviderConfig {
+            id: "custom".to_string(),
+            name: "Custom".to_string(),
+            base_url: "https://example.com/v1".to_string(),
+            provider_kind: AiProviderKind::Anthropic,
+            auth: ProviderAuth::XApiKey("sk-ant".to_string()),
+            is_builtin: false,
+            default_model: Some("claude-opus-4-20250514".to_string()),
+        };
+        assert_eq!(
+            preferred_model_for_provider(&custom_state, &custom).as_deref(),
+            Some("claude-opus-4-20250514")
+        );
+
+        // When neither selected nor default model is set, returns None and
+        // provider-specific fallback avoids bare gpt-4o-mini on Routstr/Anthropic.
+        assert_eq!(
+            preferred_model_for_provider(&AiProviderState::default(), &routstr),
+            None
+        );
+        assert_eq!(fallback_model_for_provider(&routstr), "openai/gpt-4o-mini");
+        assert_eq!(
+            fallback_model_for_provider(&custom),
+            "claude-sonnet-4-20250514"
+        );
+        assert_eq!(fallback_model_for_provider(&ppq_provider(None)), "gpt-4o-mini");
     }
 }

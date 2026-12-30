@@ -203,6 +203,31 @@ pub async fn publish_discussion_with_tags(
     Ok(event.id)
 }
 
+/// Build a NIP-22 `Kind::Comment` (1111) event for a discussion comment.
+///
+/// Uses uppercase `A`/`K`/`P` for the repository root scope (when known) and
+/// lowercase `e`/`k`/`p` for the discussion parent, never attaching an invalid
+/// lowercase `a` parent tag.
+fn build_discussion_comment_builder(
+    discussion_id: EventId,
+    disc_kind: Kind,
+    discussion_author: PublicKey,
+    repository: Option<&Coordinate>,
+    content: &str,
+) -> EventBuilder {
+    use nostr::nips::nip22::CommentTarget;
+    use std::borrow::Cow;
+
+    let root_target = match repository {
+        Some(coord) => CommentTarget::coordinate(Cow::Owned(coord.clone()), None),
+        None => CommentTarget::event(discussion_id, disc_kind, Some(discussion_author), None),
+    };
+    let comment_to = CommentTarget::event(discussion_id, disc_kind, Some(discussion_author), None);
+    CommentBuilder::new(content, comment_to)
+        .root(root_target)
+        .into_event_builder()
+}
+
 /// Publish a comment on a discussion (NIP-22 Comment, Kind 1111)
 pub async fn publish_discussion_comment(
     discussion_id: EventId,
@@ -210,24 +235,20 @@ pub async fn publish_discussion_comment(
     repository: Option<&Coordinate>,
     content: &str,
 ) -> Result<EventId, String> {
-    use nostr::nips::nip22::CommentTarget;
     let (cached_coord, cached_relays, disc_kind) =
         discussion_repo_context(&discussion_id.to_hex());
-    let root_target =
-        CommentTarget::event(discussion_id, disc_kind, Some(discussion_author), None);
-    let comment_to =
-        CommentTarget::event(discussion_id, disc_kind, Some(discussion_author), None);
-    let mut builder = CommentBuilder::new(content, comment_to)
-        .root(root_target)
-        .into_event_builder();
     let (resolved_coord, relays) = if let Some(coord) = repository {
         (Some(coord.clone()), repo_relays_for_coordinate(coord))
     } else {
         (cached_coord, cached_relays)
     };
-    if let Some(coord) = resolved_coord {
-        builder = builder.tag(Tag::coordinate(coord, None));
-    }
+    let builder = build_discussion_comment_builder(
+        discussion_id,
+        disc_kind,
+        discussion_author,
+        resolved_coord.as_ref(),
+        content,
+    );
     let event = publish_code_event(builder, &relays, QueueEventType::GitHosting).await?;
     Ok(event.id)
 }
@@ -296,4 +317,43 @@ pub async fn fetch_discussion_comments_by_id(event_ref: &str) -> Result<Vec<GitC
     let event_id =
         decode_event_id(event_ref).map_err(|e| format!("Invalid event reference: {e}"))?;
     fetch_discussion_comments(event_id).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nostr::event::FinalizeEvent;
+
+    #[test]
+    fn discussion_comment_uses_uppercase_repo_root_and_no_lowercase_a() {
+        let owner = Keys::generate();
+        let author = Keys::generate();
+        let commenter = Keys::generate();
+        let coord =
+            Coordinate::new(Kind::GitRepoAnnouncement, owner.public_key()).identifier("forum");
+        let disc_ev = EventBuilder::new(Kind::Custom(1622), "RFC discussion")
+            .finalize(&author)
+            .unwrap();
+
+        let comment_ev = build_discussion_comment_builder(
+            disc_ev.id,
+            Kind::Custom(1622),
+            author.public_key(),
+            Some(&coord),
+            "Great proposal!",
+        )
+        .finalize(&commenter)
+        .unwrap();
+
+        let tag_kinds: Vec<&str> = comment_ev.tags.iter().map(|t| t.kind()).collect();
+        assert!(!tag_kinds.contains(&"a"), "must never emit lowercase a tag");
+        assert!(tag_kinds.contains(&"A"));
+        assert!(tag_kinds.contains(&"K"));
+        assert!(tag_kinds.contains(&"P"));
+        assert!(tag_kinds.contains(&"e"));
+
+        let parsed = GitComment::from_event(&comment_ev).expect("parses discussion comment");
+        assert_eq!(parsed.target_event_id, disc_ev.id.to_hex());
+        assert!(parsed.repository_naddr.is_some());
+    }
 }

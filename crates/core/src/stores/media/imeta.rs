@@ -241,8 +241,17 @@ fn build_imeta_tag(attachment: &ImetaAttachment) -> Option<Vec<String>> {
     push("thumbhash", attachment.thumbhash.clone());
     push("alt", attachment.alt.clone());
     // Any server-provided field we did not cover (magnet, i, fallback…).
+    // NIP-92/NIP-94 allow multiple distinct `fallback <url>` entries; all other
+    // keys remain single-valued so server/local metadata is never duplicated.
     for (key, value) in &attachment.nip94 {
-        if key != "url" && !fields.iter().any(|(k, _)| k == key) {
+        if key == "url" {
+            continue;
+        }
+        if key == "fallback" {
+            if !fields.iter().any(|(k, v)| k == "fallback" && v == value) {
+                fields.push((key.clone(), value.clone()));
+            }
+        } else if !fields.iter().any(|(k, _)| k == key) {
             fields.push((key.clone(), value.clone()));
         }
     }
@@ -370,6 +379,37 @@ mod tests {
                 .count(),
             1,
             "server url duplicate must not produce a second url field"
+        );
+    }
+
+    #[test]
+    fn preserves_multiple_distinct_fallback_urls() {
+        let mut attachment = test_attachment("https://cdn.example/primary.png");
+        attachment.nip94 = vec![
+            (
+                "fallback".to_string(),
+                "https://mirror1.example/primary.png".to_string(),
+            ),
+            (
+                "fallback".to_string(),
+                "https://mirror2.example/primary.png".to_string(),
+            ),
+            (
+                "fallback".to_string(),
+                "https://mirror1.example/primary.png".to_string(),
+            ),
+        ];
+        let tag = build_imeta_tag(&attachment).unwrap();
+        let fallbacks: Vec<&String> = tag
+            .iter()
+            .filter(|f| f.starts_with("fallback "))
+            .collect();
+        assert_eq!(
+            fallbacks,
+            vec![
+                &"fallback https://mirror1.example/primary.png".to_string(),
+                &"fallback https://mirror2.example/primary.png".to_string(),
+            ]
         );
     }
 

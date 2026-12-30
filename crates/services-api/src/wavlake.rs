@@ -1,17 +1,48 @@
-use nostrblue_platform::http::http_client;
+use lru::LruCache;
+use nostrblue_platform::http::{
+    http_client, read_response_json_bounded, read_response_text_bounded, send_with_timeout,
+};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::sync::Mutex;
+use std::num::NonZeroUsize;
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 // `universal_time::Instant` is `performance.now()` on wasm — `std::time::Instant`
 // panics at runtime there ("time not implemented on this platform").
 use universal_time::Instant;
 
-/// Short TTL cache for rankings — genre/day filter toggles on /music all hit
-/// the same endpoint; 60s collapses rapid toggling into one HTTP round trip.
-type RankingsCacheMap = HashMap<String, (Instant, Vec<WavlakeTrack>)>;
-static RANKINGS_CACHE: Mutex<Option<RankingsCacheMap>> = Mutex::new(None);
+/// Maximum cached rankings queries kept in memory.
+const MAX_RANKINGS_CACHE_ENTRIES: usize = 64;
+/// Maximum response body size for Wavlake JSON endpoints.
+const MAX_WAVLAKE_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum error body size read for diagnostic logging.
+const MAX_WAVLAKE_ERROR_BYTES: usize = 16 * 1024;
+
+/// Bounded short-TTL LRU cache for rankings — genre/day filter toggles on
+/// /music all hit the same endpoint; 60s collapses rapid toggling into one HTTP
+/// round trip while bounding memory growth.
+type RankingsCache = LruCache<String, (Instant, Vec<WavlakeTrack>)>;
+static RANKINGS_CACHE: LazyLock<Mutex<RankingsCache>> = LazyLock::new(|| {
+    Mutex::new(LruCache::new(
+        NonZeroUsize::new(MAX_RANKINGS_CACHE_ENTRIES).expect("non-zero rankings cache cap"),
+    ))
+});
 const RANKINGS_TTL: Duration = Duration::from_secs(60);
+
+fn get_cached_rankings(cache_key: &str) -> Option<Vec<WavlakeTrack>> {
+    let mut cache = RANKINGS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, tracks)) = cache.get(cache_key) {
+        if at.elapsed() < RANKINGS_TTL {
+            return Some(tracks.clone());
+        }
+        cache.pop(cache_key);
+    }
+    None
+}
+
+fn put_cached_rankings(cache_key: String, tracks: Vec<WavlakeTrack>) {
+    let mut cache = RANKINGS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache.put(cache_key, (Instant::now(), tracks));
+}
 /// Wavlake API base URL
 const WAVLAKE_API_BASE: &str = "https://wavlake.com/api/v1";
 
@@ -186,17 +217,12 @@ impl WavlakeAPI {
             .collect::<Vec<_>>()
             .join("&");
         let url = format!("{}/content/tracks?{}", self.base_url, query_string);
-        let response = http_client()
-            .map_err(|e| format!("HTTP client init failed: {}", e))?
-            .get(&url)
-            .send()
-            .await
-            .map_err(|e| format!("Tracks page request failed: {}", e))?;
+        let client = http_client().map_err(|e| format!("HTTP client init failed: {}", e))?;
+        let response = send_with_timeout(client.get(&url), "fetch Wavlake tracks page").await?;
         if !response.status().is_success() {
             return Err(format!("Tracks page failed: HTTP {}", response.status()));
         }
-        response
-            .json()
+        read_response_json_bounded(response, MAX_WAVLAKE_RESPONSE_BYTES)
             .await
             .map_err(|e| format!("Failed to parse tracks page: {}", e))
     }
@@ -207,17 +233,12 @@ impl WavlakeAPI {
             self.base_url,
             urlencoding::encode(term),
         );
-        let response = http_client()
-            .map_err(|e| format!("HTTP client init failed: {}", e))?
-            .get(&url)
-            .send()
-            .await
-            .map_err(|e| format!("Search request failed: {}", e))?;
+        let client = http_client().map_err(|e| format!("HTTP client init failed: {}", e))?;
+        let response = send_with_timeout(client.get(&url), "search Wavlake").await?;
         if !response.status().is_success() {
             return Err(format!("Search failed: HTTP {}", response.status()));
         }
-        response
-            .json()
+        read_response_json_bounded(response, MAX_WAVLAKE_RESPONSE_BYTES)
             .await
             .map_err(|e| format!("Failed to parse search results: {}", e))
     }
@@ -253,32 +274,20 @@ impl WavlakeAPI {
             .collect::<Vec<_>>()
             .join("&");
         let cache_key = query_string.clone();
-        {
-            let cache = RANKINGS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(map) = cache.as_ref()
-                && let Some((at, tracks)) = map.get(&cache_key)
-                    && at.elapsed() < RANKINGS_TTL {
-                        return Ok(tracks.clone());
-                    }
+        if let Some(tracks) = get_cached_rankings(&cache_key) {
+            return Ok(tracks);
         }
         let url = format!("{}/content/rankings?{}", self.base_url, query_string);
-        let response = http_client()
-            .map_err(|e| format!("HTTP client init failed: {}", e))?
-            .get(&url)
-            .send()
-            .await
-            .map_err(|e| format!("Rankings request failed: {}", e))?;
+        let client = http_client().map_err(|e| format!("HTTP client init failed: {}", e))?;
+        let response = send_with_timeout(client.get(&url), "fetch Wavlake rankings").await?;
         if !response.status().is_success() {
             return Err(format!("Rankings failed: HTTP {}", response.status()));
         }
-        let tracks: Vec<WavlakeTrack> = response
-            .json()
-            .await
-            .map_err(|e| format!("Failed to parse rankings: {}", e))?;
-        let mut cache = RANKINGS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        cache
-            .get_or_insert_with(HashMap::new)
-            .insert(cache_key, (Instant::now(), tracks.clone()));
+        let tracks: Vec<WavlakeTrack> =
+            read_response_json_bounded(response, MAX_WAVLAKE_RESPONSE_BYTES)
+                .await
+                .map_err(|e| format!("Failed to parse rankings: {}", e))?;
+        put_cached_rankings(cache_key, tracks.clone());
         Ok(tracks)
     }
     /// Get a specific track
@@ -288,19 +297,15 @@ impl WavlakeAPI {
             return Err("Invalid Wavlake track ID".to_string());
         }
         let url = format!("{}/content/track/{}", self.base_url, track_id);
-        let response = http_client()
-            .map_err(|e| format!("HTTP client init failed: {}", e))?
-            .get(&url)
-            .send()
-            .await
-            .map_err(|e| format!("Track request failed: {}", e))?;
+        let client = http_client().map_err(|e| format!("HTTP client init failed: {}", e))?;
+        let response = send_with_timeout(client.get(&url), "fetch Wavlake track").await?;
         if !response.status().is_success() {
             return Err(format!("Track fetch failed: HTTP {}", response.status()));
         }
-        let result: Vec<WavlakeTrack> = response
-            .json()
-            .await
-            .map_err(|e| format!("Failed to parse track: {}", e))?;
+        let result: Vec<WavlakeTrack> =
+            read_response_json_bounded(response, MAX_WAVLAKE_RESPONSE_BYTES)
+                .await
+                .map_err(|e| format!("Failed to parse track: {}", e))?;
         result
             .into_iter()
             .next()
@@ -313,17 +318,12 @@ impl WavlakeAPI {
             return Err("Invalid Wavlake artist ID".to_string());
         }
         let url = format!("{}/content/artist/{}", self.base_url, artist_id);
-        let response = http_client()
-            .map_err(|e| format!("HTTP client init failed: {}", e))?
-            .get(&url)
-            .send()
-            .await
-            .map_err(|e| format!("Artist request failed: {}", e))?;
+        let client = http_client().map_err(|e| format!("HTTP client init failed: {}", e))?;
+        let response = send_with_timeout(client.get(&url), "fetch Wavlake artist").await?;
         if !response.status().is_success() {
             return Err(format!("Artist fetch failed: HTTP {}", response.status()));
         }
-        response
-            .json()
+        read_response_json_bounded(response, MAX_WAVLAKE_RESPONSE_BYTES)
             .await
             .map_err(|e| format!("Failed to parse artist: {}", e))
     }
@@ -334,17 +334,12 @@ impl WavlakeAPI {
             return Err("Invalid Wavlake album ID".to_string());
         }
         let url = format!("{}/content/album/{}", self.base_url, album_id);
-        let response = http_client()
-            .map_err(|e| format!("HTTP client init failed: {}", e))?
-            .get(&url)
-            .send()
-            .await
-            .map_err(|e| format!("Album request failed: {}", e))?;
+        let client = http_client().map_err(|e| format!("HTTP client init failed: {}", e))?;
+        let response = send_with_timeout(client.get(&url), "fetch Wavlake album").await?;
         if !response.status().is_success() {
             return Err(format!("Album fetch failed: HTTP {}", response.status()));
         }
-        response
-            .json()
+        read_response_json_bounded(response, MAX_WAVLAKE_RESPONSE_BYTES)
             .await
             .map_err(|e| format!("Failed to parse album: {}", e))
     }
@@ -355,17 +350,12 @@ impl WavlakeAPI {
             return Err("Invalid Wavlake playlist ID".to_string());
         }
         let url = format!("{}/content/playlist/{}", self.base_url, playlist_id);
-        let response = http_client()
-            .map_err(|e| format!("HTTP client init failed: {}", e))?
-            .get(&url)
-            .send()
-            .await
-            .map_err(|e| format!("Playlist request failed: {}", e))?;
+        let client = http_client().map_err(|e| format!("HTTP client init failed: {}", e))?;
+        let response = send_with_timeout(client.get(&url), "fetch Wavlake playlist").await?;
         if !response.status().is_success() {
             return Err(format!("Playlist fetch failed: HTTP {}", response.status()));
         }
-        response
-            .json()
+        read_response_json_bounded(response, MAX_WAVLAKE_RESPONSE_BYTES)
             .await
             .map_err(|e| format!("Failed to parse playlist: {}", e))
     }
@@ -386,16 +376,11 @@ impl WavlakeAPI {
             format!("{}/lnurl?contentId={}", self.base_url, encoded_content_id)
         };
         log::debug!("Requesting LNURL from: {}", url);
-        let response = http_client()
-            .map_err(|e| format!("HTTP client init failed: {}", e))?
-            .get(&url)
-            .send()
-            .await
-            .map_err(|e| format!("LNURL request failed: {}", e))?;
+        let client = http_client().map_err(|e| format!("HTTP client init failed: {}", e))?;
+        let response = send_with_timeout(client.get(&url), "fetch Wavlake LNURL").await?;
         if !response.status().is_success() {
             let status = response.status();
-            let body = response
-                .text()
+            let body = read_response_text_bounded(response, MAX_WAVLAKE_ERROR_BYTES)
                 .await
                 .unwrap_or_else(|_| "Unable to read body".to_string());
             let body_truncated: String = body.chars().take(200).collect();
@@ -404,8 +389,7 @@ impl WavlakeAPI {
             log::error!("{}", error_msg);
             return Err(error_msg);
         }
-        response
-            .json()
+        read_response_json_bounded(response, MAX_WAVLAKE_RESPONSE_BYTES)
             .await
             .map_err(|e| format!("Failed to parse LNURL response: {}", e))
     }
@@ -432,5 +416,26 @@ mod tests {
         assert!(!is_valid_wavlake_id("a%2fb"));
         assert!(!is_valid_wavlake_id("a..b"));
         assert!(!is_valid_wavlake_id(&"a".repeat(65)));
+    }
+
+    #[test]
+    fn rankings_cache_is_bounded_by_lru_cap() {
+        {
+            let mut cache = RANKINGS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            cache.clear();
+        }
+        for i in 0..(MAX_RANKINGS_CACHE_ENTRIES + 16) {
+            put_cached_rankings(format!("sort=sats&genre=g{i}"), Vec::new());
+        }
+        let len = RANKINGS_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
+        assert_eq!(len, MAX_RANKINGS_CACHE_ENTRIES);
+        assert!(get_cached_rankings("sort=sats&genre=g0").is_none());
+        assert!(
+            get_cached_rankings(&format!("sort=sats&genre=g{}", MAX_RANKINGS_CACHE_ENTRIES + 15))
+                .is_some()
+        );
     }
 }

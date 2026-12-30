@@ -320,20 +320,93 @@ pub async fn publish_repository_preserving_tags(
     .await
 }
 
+/// Build extra NIP-34 fork tags (`u` subordinate fork, `r` `euc`, and `e` `fork`).
+fn build_fork_extra_tags(
+    original_event_id: &str,
+    upstream_coordinate: Option<&Coordinate>,
+    upstream_relay_hint: Option<&str>,
+    upstream_euc: Option<&str>,
+    upstream_clone_url: Option<&str>,
+) -> Result<Vec<Tag>, String> {
+    let orig_id = EventId::from_hex(original_event_id)
+        .map_err(|e| format!("Invalid original event ID: {e}"))?;
+    let mut extra = Vec::new();
+    // NIP-34 spec-defined subordinate-fork `u` tag:
+    // ["u", "30617:<pubkey>:<identifier>|<git-url>", "<relay-hint>", "<author-pubkey>"]
+    if let Some(coord) = upstream_coordinate {
+        let coord_str = format!(
+            "{}:{}:{}",
+            coord.kind.as_u16(),
+            coord.public_key.to_hex(),
+            coord.identifier
+        );
+        let relay_hint = upstream_relay_hint.map(str::trim).unwrap_or("");
+        extra.push(Tag::custom(
+            "u",
+            [coord_str, relay_hint.to_string(), coord.public_key.to_hex()],
+        ));
+    } else if let Some(url) = upstream_clone_url.map(str::trim).filter(|s| !s.is_empty()) {
+        extra.push(Tag::custom("u", [url.to_string()]));
+    }
+    // NIP-34 spec-defined earliest-unique-commit `r` tag with `"euc"` marker.
+    if let Some(euc) = upstream_euc.map(str::trim).filter(|s| !s.is_empty()) {
+        extra.push(Tag::custom("r", [euc.to_string(), "euc".to_string()]));
+    }
+    // Retain `["e", orig_id, "", "fork"]` for legacy fork parsers.
+    extra.push(Tag::custom(
+        "e",
+        [orig_id.to_hex(), String::new(), "fork".to_string()],
+    ));
+    Ok(extra)
+}
+
 /// Publish a forked repository announcement
 ///
-/// Creates a new repo announcement with a standard index-3 `["e", orig_id, "", "fork"]` tag.
+/// Emits NIP-34 spec-defined `u` (subordinate fork) and `r` (`euc`) tags along
+/// with `["e", orig_id, "", "fork"]` for legacy clients.
+#[allow(clippy::too_many_arguments)]
 pub async fn publish_fork(
     original_event_id: &str,
+    upstream_coordinate: Option<&Coordinate>,
+    upstream_relay_hint: Option<&str>,
+    upstream_euc: Option<&str>,
+    upstream_clone_url: Option<&str>,
     id: &str,
     name: Option<&str>,
     description: Option<&str>,
     clone_urls: &[&str],
 ) -> Result<EventId, String> {
-    let orig_id = EventId::from_hex(original_event_id)
-        .map_err(|e| format!("Invalid original event ID: {e}"))?;
-    let fork_tag = Tag::custom("e", [orig_id.to_hex(), String::new(), "fork".to_string()]);
-    publish_repository_with_extras(id, name, description, clone_urls, &[], &[], &[], &[fork_tag])
+    let cached_upstream = upstream_coordinate.and_then(|coord| {
+        let key = format!(
+            "{}:{}:{}",
+            coord.kind.as_u16(),
+            coord.public_key.to_hex(),
+            coord.identifier
+        );
+        get_cached_repo(&key)
+    });
+    let resolved_euc = upstream_euc
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| cached_upstream.as_ref().and_then(|r| r.euc.clone()));
+    let resolved_relay = upstream_relay_hint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            cached_upstream
+                .as_ref()
+                .and_then(|r| r.relays.first().cloned())
+        });
+    let extra_tags = build_fork_extra_tags(
+        original_event_id,
+        upstream_coordinate,
+        resolved_relay.as_deref(),
+        resolved_euc.as_deref(),
+        upstream_clone_url,
+    )?;
+    publish_repository_with_extras(id, name, description, clone_urls, &[], &[], &[], &extra_tags)
         .await
 }
 
@@ -405,4 +478,81 @@ pub async fn fetch_repository_fresh(naddr: &str) -> Result<Repository, String> {
         .ok_or_else(|| "Repository not found".to_string())?;
     cache_repo_events(std::slice::from_ref(&newest));
     Repository::from_event(&newest).ok_or_else(|| "Repository not found".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nostr::event::FinalizeEvent;
+
+    #[test]
+    fn fork_tags_emit_nip34_u_subordinate_fork_and_r_euc() {
+        let upstream_owner = Keys::generate();
+        let forker = Keys::generate();
+        let upstream_coord = Coordinate::new(
+            Kind::GitRepoAnnouncement,
+            upstream_owner.public_key(),
+        )
+        .identifier("upstream-repo");
+        let orig_ev = EventBuilder::new(Kind::GitRepoAnnouncement, "")
+            .tag(Tag::identifier("upstream-repo"))
+            .finalize(&upstream_owner)
+            .unwrap();
+
+        let euc_hash = "0123456789abcdef0123456789abcdef01234567";
+        let extra = build_fork_extra_tags(
+            &orig_ev.id.to_hex(),
+            Some(&upstream_coord),
+            Some("wss://relay.example.com"),
+            Some(euc_hash),
+            Some("https://git.example.com/upstream.git"),
+        )
+        .unwrap();
+
+        let fork_ev = build_repo_event_builder(
+            "upstream-repo-fork",
+            Some("Upstream (fork)"),
+            None,
+            &["https://git.example.com/fork.git"],
+            &[],
+            &[],
+            &[],
+            &extra,
+        )
+        .finalize(&forker)
+        .unwrap();
+
+        let expected_coord = format!(
+            "30617:{}:upstream-repo",
+            upstream_owner.public_key().to_hex()
+        );
+        let u_tag = fork_ev
+            .tags
+            .iter()
+            .find(|t| t.kind() == "u")
+            .expect("must emit NIP-34 u tag");
+        assert_eq!(
+            u_tag.as_slice(),
+            &[
+                "u".to_string(),
+                expected_coord,
+                "wss://relay.example.com".to_string(),
+                upstream_owner.public_key().to_hex(),
+            ]
+        );
+
+        let r_tag = fork_ev
+            .tags
+            .iter()
+            .find(|t| t.kind() == "r" && t.as_slice().get(2).map(String::as_str) == Some("euc"))
+            .expect("must emit NIP-34 r euc tag");
+        assert_eq!(
+            r_tag.as_slice(),
+            &["r".to_string(), euc_hash.to_string(), "euc".to_string()]
+        );
+
+        let parsed = Repository::from_event(&fork_ev).expect("parses fork repo");
+        assert_eq!(parsed.euc.as_deref(), Some(euc_hash));
+        assert!(parsed.fork_of.is_some());
+    }
 }

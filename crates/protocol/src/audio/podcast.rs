@@ -151,10 +151,40 @@ pub struct ValueBlock {
     pub value_type: String,
     /// Payment method ("keysend" or "amp")
     pub method: String,
-    /// Suggested sats per minute
+    /// Suggested payment per minute in BTC per Podcasting 2.0 spec
+    /// (e.g. `0.00000005000` BTC = 5 sats/min).
     pub suggested: Option<f64>,
     /// Payment recipients with splits
     pub recipients: Vec<ValueRecipient>,
+}
+/// Parse a Podcasting 2.0 `suggested` BTC attribute string into a finite positive `f64`.
+pub fn parse_suggested_btc(raw: &str) -> Option<f64> {
+    raw.trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v > 0.0)
+}
+/// Convert a Podcasting 2.0 `suggested` BTC amount into whole satoshis
+/// (`1 BTC = 100_000_000 sats`), handling edge cases cleanly without overflow.
+pub fn suggested_btc_to_sats(btc: f64) -> Option<u64> {
+    if !btc.is_finite() || btc <= 0.0 {
+        return None;
+    }
+    let sats = (btc * 100_000_000.0).round();
+    if !sats.is_finite() || sats < 1.0 {
+        return None;
+    }
+    if sats >= u64::MAX as f64 {
+        Some(u64::MAX)
+    } else {
+        Some(sats as u64)
+    }
+}
+impl ValueBlock {
+    /// Suggested payment per minute converted from Podcasting 2.0 BTC units to satoshis.
+    pub fn suggested_sats(&self) -> Option<u64> {
+        self.suggested.and_then(suggested_btc_to_sats)
+    }
 }
 impl Default for ValueBlock {
     fn default() -> Self {
@@ -290,7 +320,8 @@ pub struct Chapter {
 pub struct TranscriptRef {
     /// Transcript file URL
     pub url: String,
-    /// MIME type: "text/vtt", "application/json", "text/plain", "application/x-subrip"
+    /// MIME type: "text/vtt", "application/json", "text/plain", "text/html",
+    /// "application/x-subrip", "application/srt"
     #[serde(rename = "type")]
     pub transcript_type: String,
     /// Language code
@@ -915,7 +946,11 @@ fn parse_value_block_from_json(json: &serde_json::Value) -> Option<ValueBlock> {
         .and_then(|v| v.as_str())
         .unwrap_or("keysend")
         .to_string();
-    let suggested = obj.get("suggested").and_then(|v| v.as_f64());
+    let suggested = obj.get("suggested").and_then(|v| {
+        v.as_f64()
+            .filter(|x| x.is_finite() && *x > 0.0)
+            .or_else(|| v.as_str().and_then(parse_suggested_btc))
+    });
     let recipients: Vec<ValueRecipient> = obj
         .get("recipients")
         .and_then(|v| v.as_array())
@@ -975,7 +1010,7 @@ fn parse_value_block(event: &Event) -> Option<ValueBlock> {
         .get(2)
         .map(|s| s.to_string())
         .unwrap_or_else(|| "keysend".to_string());
-    let suggested: Option<f64> = slice.get(3).and_then(|s| s.parse().ok());
+    let suggested: Option<f64> = slice.get(3).and_then(|s| parse_suggested_btc(s));
     let recipients: Vec<ValueRecipient> = event
         .tags
         .iter()
@@ -1251,5 +1286,25 @@ mod tests {
             .finalize(&keys)
             .unwrap();
         assert!(is_any_podcast_metadata(&event));
+    }
+
+    #[test]
+    fn test_suggested_btc_to_sats_conversion() {
+        // Spec example: suggested="0.00000005000" BTC == 5 sats/min.
+        assert_eq!(parse_suggested_btc("0.00000005000"), Some(0.00000005));
+        assert_eq!(suggested_btc_to_sats(0.00000005), Some(5));
+        assert_eq!(suggested_btc_to_sats(0.00000050), Some(50));
+        assert_eq!(suggested_btc_to_sats(0.00001000), Some(1_000));
+        assert_eq!(suggested_btc_to_sats(0.0), None);
+        assert_eq!(suggested_btc_to_sats(-0.00000005), None);
+        assert_eq!(suggested_btc_to_sats(f64::NAN), None);
+        assert_eq!(suggested_btc_to_sats(f64::INFINITY), None);
+        assert_eq!(suggested_btc_to_sats(1e-12), None); // rounds to 0 sats
+
+        let block = ValueBlock {
+            suggested: parse_suggested_btc("0.00000005000"),
+            ..Default::default()
+        };
+        assert_eq!(block.suggested_sats(), Some(5));
     }
 }

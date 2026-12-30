@@ -1,9 +1,10 @@
 // nostr.blue Host-Side Nsite RPC Bridge (static zero-interpolation Eval script).
 // Expects initial config `{ nonce: string, iframeId?: string, expectedOrigin?: string }`
-// via `await dioxus.recv()`, performs a single-use source- & origin-verified
-// handshake binding the guest iframe's MessagePort, immediately detaches the
-// window message listener, forwards RPC requests to Rust via `dioxus.send(...)`,
-// and delivers responses back to guest.
+// via `await dioxus.recv()`, performs source-, origin-, and nonce-verified
+// MessagePort handshakes (including clean re-handshakes across in-iframe
+// multi-page navigation), notifies Rust when the listener is armed, forwards
+// RPC requests to Rust via `dioxus.send(...)`, and delivers responses back to
+// the active guest page.
 (async function () {
   const init = await dioxus.recv();
   if (!init || typeof init.nonce !== 'string' || !init.nonce) {
@@ -13,11 +14,12 @@
   const expectedIframeId = typeof init.iframeId === 'string' && init.iframeId ? init.iframeId : null;
   const expectedOrigin = typeof init.expectedOrigin === 'string' && init.expectedOrigin ? init.expectedOrigin : null;
   let guestPort = null;
+  let activePortGen = 0;
+  const reqGenerations = new Map();
   let closed = false;
 
   function onWindowMessage(evt) {
-    // Enforce strictly single-use handshake.
-    if (closed || guestPort) return;
+    if (closed) return;
     if (expectedIframeId) {
       const iframeEl = document.getElementById(expectedIframeId);
       if (!iframeEl || !iframeEl.contentWindow || evt.source !== iframeEl.contentWindow) {
@@ -32,17 +34,25 @@
     if (data.nonce !== expectedNonce) return;
     if (!evt.ports || !evt.ports[0]) return;
 
+    // Replace any prior page's port cleanly so multi-page navigations inside
+    // the sandboxed iframe keep working without losing the host bridge.
+    if (guestPort) {
+      try { guestPort.close(); } catch (_) {}
+    }
+    activePortGen += 1;
+    const myGen = activePortGen;
+    reqGenerations.clear();
     guestPort = evt.ports[0];
-    // Detach immediately so no later message can ever re-bind or spoof the port.
-    window.removeEventListener('message', onWindowMessage);
 
     guestPort.onmessage = function (pevt) {
-      if (closed) return;
+      if (closed || myGen !== activePortGen) return;
       const req = pevt.data;
       if (!req || typeof req !== 'object' || !req.id || !req.method) return;
+      const reqId = String(req.id);
+      reqGenerations.set(reqId, myGen);
       dioxus.send({
         kind: 'rpc',
-        id: String(req.id),
+        id: reqId,
         method: String(req.method),
         params: req.params || {}
       });
@@ -52,6 +62,19 @@
   }
 
   window.addEventListener('message', onWindowMessage);
+  dioxus.send({ kind: 'bridge_ready' });
+
+  // If the iframe already mounted before this bridge finished initializing,
+  // nudge its guest shim so it re-sends the handshake immediately.
+  if (expectedIframeId) {
+    try {
+      const iframeEl = document.getElementById(expectedIframeId);
+      if (iframeEl && iframeEl.contentWindow) {
+        const targetOrigin = expectedOrigin && expectedOrigin !== 'null' ? expectedOrigin : '*';
+        iframeEl.contentWindow.postMessage({ type: 'nb-nsite-host-ready' }, targetOrigin);
+      }
+    } catch (_) {}
+  }
 
   try {
     while (!closed) {
@@ -61,16 +84,22 @@
         break;
       }
       if (msg.kind === 'rpc_response' && guestPort) {
-        guestPort.postMessage({
-          id: msg.id,
-          result: msg.result,
-          error: msg.error || null
-        });
+        const reqId = String(msg.id);
+        const reqGen = reqGenerations.get(reqId);
+        reqGenerations.delete(reqId);
+        if (reqGen === activePortGen) {
+          guestPort.postMessage({
+            id: msg.id,
+            result: msg.result,
+            error: msg.error || null
+          });
+        }
       }
     }
   } finally {
     closed = true;
     window.removeEventListener('message', onWindowMessage);
+    reqGenerations.clear();
     if (guestPort) {
       try { guestPort.close(); } catch (_) {}
     }

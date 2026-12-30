@@ -41,6 +41,44 @@ fn resolve_avatar_picture(pubkey: &PublicKey) -> Option<String> {
     crate::stores::profiles::get_cached_profile_tracked(&pk_hex).and_then(|p| p.picture)
 }
 
+/// Evict excess accumulated game events under spam pressure WITHOUT ever
+/// dropping the start event, any move in the verified move chain, or player
+/// control/terminal events.
+fn prune_accumulated_game_events(
+    stored: &mut Vec<nostr::event::Event>,
+    expected_game_id: Option<EventId>,
+    my_pubkey: Option<PublicKey>,
+    max_events: usize,
+) {
+    if stored.len() <= max_events {
+        return;
+    }
+    let protected_ids = crate::stores::chess::state_reconstructor::protected_game_event_ids(
+        stored,
+        expected_game_id.as_ref(),
+        my_pubkey.as_ref(),
+    );
+    let mut protected = Vec::new();
+    let mut unverified = Vec::new();
+    for ev in stored.drain(..) {
+        if protected_ids.contains(&ev.id) {
+            protected.push(ev);
+        } else {
+            unverified.push(ev);
+        }
+    }
+    let remaining_budget = max_events.saturating_sub(protected.len());
+    if unverified.len() > remaining_budget {
+        unverified.sort_compact_by(|a, b| {
+            a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id))
+        });
+        let drop_count = unverified.len() - remaining_budget;
+        unverified.drain(..drop_count);
+    }
+    stored.extend(protected);
+    stored.extend(unverified);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn merge_and_reconstruct(
     incoming: &[nostr::event::Event],
@@ -50,6 +88,7 @@ fn merge_and_reconstruct(
     mut game_events: Signal<Vec<nostr::event::Event>>,
     mut observed_timestamps: Signal<HashMap<EventId, u64>>,
     mut game_state: Signal<GameState>,
+    mut terminal_game_over: Signal<bool>,
     mut viewer_role: Signal<ViewerRole>,
     mut start_event_id: Signal<Option<EventId>>,
     mut head_event_id: Signal<Option<EventId>>,
@@ -74,18 +113,12 @@ fn merge_and_reconstruct(
                 stored.push(ev.clone());
             }
         }
-        if stored.len() > MAX_ACCUMULATED_GAME_EVENTS {
-            let start_ev = expected_game_id
-                .and_then(|eid| stored.iter().find(|e| e.id == eid).cloned());
-            stored.sort_compact_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
-            let excess = stored.len() - MAX_ACCUMULATED_GAME_EVENTS;
-            stored.drain(..excess);
-            if let Some(se) = start_ev
-                && !stored.iter().any(|e| e.id == se.id)
-            {
-                stored.insert(0, se);
-            }
-        }
+        prune_accumulated_game_events(
+            &mut stored,
+            expected_game_id,
+            my_pubkey,
+            MAX_ACCUMULATED_GAME_EVENTS,
+        );
     }
 
     let snapshot_events = game_events.peek().clone();
@@ -116,6 +149,7 @@ fn merge_and_reconstruct(
             desync_warning.set(None);
         }
         game_state.set(reconstructed.game_state);
+        terminal_game_over.set(reconstructed.is_game_over);
         head_event_id.set(Some(reconstructed.head_event_id));
         last_move_at.set(reconstructed.last_move_at);
         abandonment_anchor_at.set(reconstructed.abandonment_anchor_at);
@@ -213,6 +247,7 @@ fn ChessPlayerBar(pubkey: Option<PublicKey>, is_white: bool, is_turn: bool) -> E
 pub fn ChessGameDetail(game_id: String) -> Element {
     let open = use_signal(|| true);
     let game_state: Signal<GameState> = use_signal(GameState::new_game);
+    let terminal_game_over: Signal<bool> = use_signal(|| false);
     let viewer_role = use_signal(|| ViewerRole::Spectator);
     let is_loading = use_signal(|| true);
     let game_title = use_signal(String::new);
@@ -246,8 +281,7 @@ pub fn ChessGameDetail(game_id: String) -> Element {
 
     let move_count = game_state.read().san_list().len();
     let side_to_move = game_state.read().side_to_move();
-    let is_game_over = game_state.read().is_game_over()
-        || game_title.read().contains("Game Over");
+    let is_game_over = game_state.read().is_game_over() || *terminal_game_over.read();
     let is_interactive = !matches!(*viewer_role.read(), ViewerRole::Spectator) && !is_game_over;
     let both_seats_bound =
         white_player_pubkey.read().is_some() && black_player_pubkey.read().is_some();
@@ -303,6 +337,7 @@ pub fn ChessGameDetail(game_id: String) -> Element {
             game_events,
             observed_timestamps,
             game_state,
+            terminal_game_over,
             viewer_role,
             start_event_id,
             head_event_id,
@@ -377,6 +412,7 @@ pub fn ChessGameDetail(game_id: String) -> Element {
                 game_events,
                 observed_timestamps,
                 game_state,
+                terminal_game_over,
                 viewer_role,
                 start_event_id,
                 head_event_id,
@@ -422,6 +458,7 @@ pub fn ChessGameDetail(game_id: String) -> Element {
                         game_events,
                         observed_timestamps,
                         game_state,
+                        terminal_game_over,
                         viewer_role,
                         start_event_id,
                         head_event_id,
@@ -451,6 +488,7 @@ pub fn ChessGameDetail(game_id: String) -> Element {
 
     let on_move_cb = use_callback(move |san: String| {
         let mut game_state = game_state;
+        let mut terminal_game_over = terminal_game_over;
         let mut head_event_id = head_event_id;
         let mut last_move_at = last_move_at;
         let mut abandonment_anchor_at = abandonment_anchor_at;
@@ -469,7 +507,7 @@ pub fn ChessGameDetail(game_id: String) -> Element {
         };
         if !turn_matches
             || game_state.peek().is_game_over()
-            || game_title.peek().contains("Game Over")
+            || *terminal_game_over.peek()
         {
             return;
         }
@@ -577,10 +615,10 @@ pub fn ChessGameDetail(game_id: String) -> Element {
                     None => "*".to_string(),
                 };
 
-                let mut title = game_title.read().clone();
-                if !title.contains("Game Over") {
-                    title = format!("{} — Game Over: {}", title, result_str);
-                    game_title.set(title);
+                if !*terminal_game_over.peek() {
+                    terminal_game_over.set(true);
+                    let title = game_title.peek().clone();
+                    game_title.set(format!("{} — Game Over: {}", title, result_str));
                 }
 
                 let (w_opt, b_opt) = match role {
@@ -658,6 +696,7 @@ pub fn ChessGameDetail(game_id: String) -> Element {
 
     let on_claim_abandonment = {
         let mut game_title = game_title;
+        let mut terminal_game_over = terminal_game_over;
         let mut publish_error = publish_error;
         move |_| {
             let start = *start_event_id.read();
@@ -689,10 +728,10 @@ pub fn ChessGameDetail(game_id: String) -> Element {
                 .await
                 {
                     Ok(_) => {
-                        let mut title = game_title.read().clone();
-                        if !title.contains("Game Over") {
-                            title = format!("{} — Game Over: {}", title, win_result);
-                            game_title.set(title);
+                        if !*terminal_game_over.peek() {
+                            terminal_game_over.set(true);
+                            let title = game_title.peek().clone();
+                            game_title.set(format!("{} — Game Over: {}", title, win_result));
                         }
                     }
                     Err(e) => {
@@ -813,6 +852,7 @@ pub fn ChessGameDetail(game_id: String) -> Element {
                                                     game_events,
                                                     observed_timestamps,
                                                     game_state,
+                                                    terminal_game_over,
                                                     viewer_role,
                                                     start_event_id,
                                                     head_event_id,
@@ -845,6 +885,7 @@ pub fn ChessGameDetail(game_id: String) -> Element {
                                     onclick: {
                                         let mut draw_offered_by_opponent = draw_offered_by_opponent;
                                         let mut game_title = game_title;
+                                        let mut terminal_game_over = terminal_game_over;
                                         let mut publish_error = publish_error;
                                         move |_| {
                                             draw_offered_by_opponent.set(false);
@@ -865,10 +906,10 @@ pub fn ChessGameDetail(game_id: String) -> Element {
                                                 "draw_agreement",
                                             );
 
-                                            let mut title = game_title.read().clone();
-                                            if !title.contains("Game Over") {
-                                                title = format!("{} — Game Over: 1/2-1/2", title);
-                                                game_title.set(title);
+                                            if !*terminal_game_over.peek() {
+                                                terminal_game_over.set(true);
+                                                let title = game_title.peek().clone();
+                                                game_title.set(format!("{} — Game Over: 1/2-1/2", title));
                                             }
 
                                             spawn(async move {
@@ -955,6 +996,7 @@ pub fn ChessGameDetail(game_id: String) -> Element {
                                     onclick: {
                                         let mut show_resign_confirm = show_resign_confirm;
                                         let mut game_title = game_title;
+                                        let mut terminal_game_over = terminal_game_over;
                                         let mut publish_error = publish_error;
                                         move |_| {
                                             show_resign_confirm.set(false);
@@ -994,10 +1036,10 @@ pub fn ChessGameDetail(game_id: String) -> Element {
                                                 .await
                                                 {
                                                     Ok(_) => {
-                                                        let mut title = game_title.read().clone();
-                                                        if !title.contains("Game Over") {
-                                                            title = format!("{} — Game Over: {}", title, result);
-                                                            game_title.set(title);
+                                                        if !*terminal_game_over.peek() {
+                                                            terminal_game_over.set(true);
+                                                            let title = game_title.peek().clone();
+                                                            game_title.set(format!("{} — Game Over: {}", title, result));
                                                         }
                                                     }
                                                     Err(e) => {
@@ -1015,5 +1057,70 @@ pub fn ChessGameDetail(game_id: String) -> Element {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nostr::event::{EventBuilder, FinalizeEvent, Kind, Tag};
+    use nostr::key::Keys;
+    use nostr::types::Timestamp;
+
+    fn sign_jester(keys: &Keys, content: &JesterContent, tags: Vec<Tag>, ts: u64) -> nostr::event::Event {
+        EventBuilder::new(Kind::Custom(30), content.to_json())
+            .tags(tags)
+            .custom_created_at(Timestamp::from(ts))
+            .finalize(keys)
+            .unwrap()
+    }
+
+    #[test]
+    fn spam_pruning_never_evicts_start_or_verified_move_chain() {
+        let white = Keys::generate();
+        let black = Keys::generate();
+        let spammer = Keys::generate();
+
+        let start = sign_jester(
+            &white,
+            &JesterContent::new_start(rschess::Color::White),
+            vec![Tag::public_key(black.public_key())],
+            100,
+        );
+        let m1 = sign_jester(
+            &white,
+            &JesterContent::new_move("", "e4", &[]),
+            vec![Tag::event(start.id)],
+            110,
+        );
+        let m2 = sign_jester(
+            &black,
+            &JesterContent::new_move("", "e5", &["e4".to_string()]),
+            vec![Tag::event(start.id), Tag::event(m1.id)],
+            120,
+        );
+        let mut stored = vec![start.clone(), m1.clone(), m2.clone()];
+        for i in 0..50u64 {
+            stored.push(sign_jester(
+                &spammer,
+                &JesterContent::new_move("", "Nf3", &["e4".to_string(), "e5".to_string()]),
+                vec![Tag::event(start.id), Tag::event(m2.id)],
+                200 + i,
+            ));
+        }
+
+        prune_accumulated_game_events(&mut stored, Some(start.id), Some(white.public_key()), 10);
+        assert_eq!(stored.len(), 10);
+        assert!(stored.iter().any(|e| e.id == start.id));
+        assert!(stored.iter().any(|e| e.id == m1.id));
+        assert!(stored.iter().any(|e| e.id == m2.id));
+
+        let reconstructed = crate::stores::chess::state_reconstructor::reconstruct_for_game(
+            &stored,
+            Some(&start.id),
+            Some(&white.public_key()),
+        )
+        .unwrap();
+        assert_eq!(reconstructed.move_history, vec!["e4", "e5"]);
     }
 }

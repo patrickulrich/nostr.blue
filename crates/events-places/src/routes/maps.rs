@@ -347,7 +347,7 @@ fn MapPage(query: MapQuery) -> Element {
                     .map(String::from);
                 pin.venue_osm = props["place_osm_id"]
                     .as_str()
-                    .and_then(|s| s.replace('/', ":").parse().ok());
+                    .and_then(|s| s.parse().ok());
                 pin.feature = Some((layer, id));
                 choose(Some(pin))
             }

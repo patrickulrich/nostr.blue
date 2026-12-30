@@ -111,36 +111,66 @@ pub fn ReactionButton(props: ReactionButtonProps) -> Element {
             *id = id.wrapping_add(1);
             *id
         });
+        let btn_id_json =
+            serde_json::to_string(&*button_id.peek()).unwrap_or_else(|_| "\"\"".to_string());
         spawn(async move {
-            let result = document::eval(
-                "(() => { return [window.innerWidth || 1024, window.innerHeight || 800]; })()",
-            )
-            .await;
-            let (window_width, window_height) = match result {
+            let script = format!(
+                "return (() => {{ \
+                    const w = window.innerWidth || 1024; \
+                    const h = window.innerHeight || 800; \
+                    const el = document.getElementById({btn_id_json}); \
+                    if (el) {{ \
+                        const r = el.getBoundingClientRect(); \
+                        return [w, h, r.left + r.width / 2, r.top, r.bottom]; \
+                    }} \
+                    return [w, h]; \
+                }})();"
+            );
+            let result = document::eval(&script).await;
+            let (window_width, window_height, anchor_x, anchor_top, anchor_bottom) = match result {
                 Ok(val) => {
                     if let Some(arr) = val.as_array() {
-                        let width = arr
-                            .first()
+                        let width = arr.first().and_then(|v| v.as_f64()).unwrap_or(1024.0);
+                        let height = arr.get(1).and_then(|v| v.as_f64()).unwrap_or(800.0);
+                        let rect_anchor = arr
+                            .get(2)
                             .and_then(|v| v.as_f64())
-                            .unwrap_or(1024.0);
-                        let height = arr
-                            .get(1)
-                            .and_then(|v| v.as_f64())
-                            .unwrap_or(800.0);
-                        (width, height)
+                            .zip(arr.get(3).and_then(|v| v.as_f64()))
+                            .zip(arr.get(4).and_then(|v| v.as_f64()));
+                        if let Some(((ax, atop), abottom)) = rect_anchor {
+                            (width, height, ax, atop, abottom)
+                        } else {
+                            (
+                                width,
+                                height,
+                                coords_x,
+                                coords_y - (ESTIMATED_BUTTON_HEIGHT_PX / 2.0),
+                                coords_y + (ESTIMATED_BUTTON_HEIGHT_PX / 2.0),
+                            )
+                        }
                     } else {
-                        (1024.0, 800.0)
+                        (
+                            1024.0,
+                            800.0,
+                            coords_x,
+                            coords_y - (ESTIMATED_BUTTON_HEIGHT_PX / 2.0),
+                            coords_y + (ESTIMATED_BUTTON_HEIGHT_PX / 2.0),
+                        )
                     }
                 }
-                Err(_) => (1024.0, 800.0),
+                Err(_) => (
+                    1024.0,
+                    800.0,
+                    coords_x,
+                    coords_y - (ESTIMATED_BUTTON_HEIGHT_PX / 2.0),
+                    coords_y + (ESTIMATED_BUTTON_HEIGHT_PX / 2.0),
+                ),
             };
             if *picker_session_id.read() != session_id || *show_picker.read() {
                 return;
             }
-            let anchor_top = coords_y - (ESTIMATED_BUTTON_HEIGHT_PX / 2.0);
-            let anchor_bottom = coords_y + (ESTIMATED_BUTTON_HEIGHT_PX / 2.0);
             let (top, left, is_below) = compute_picker_position(
-                coords_x,
+                anchor_x,
                 anchor_top,
                 anchor_bottom,
                 window_width,

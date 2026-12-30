@@ -46,38 +46,30 @@ pub fn sanitize_display_name(name: &str, pubkey: &PublicKey) -> String {
     sanitized
 }
 
-/// Compute the byte length of the longest common prefix of `a` and `b`,
-/// snapped to a char boundary of `a`.
+/// Compute the byte length of the longest common prefix of `a` and `b`
+/// on UTF-8 `char` boundaries.
 fn common_prefix_len(a: &str, b: &str) -> usize {
-    let mut idx = 0usize;
-    let a_bytes = a.as_bytes();
-    let b_bytes = b.as_bytes();
-    while idx < a_bytes.len()
-        && idx < b_bytes.len()
-        && a_bytes[idx] == b_bytes[idx]
-        && !is_continuation(a_bytes[idx])
-    {
-        idx += 1;
+    let mut prefix = 0usize;
+    for (ca, cb) in a.chars().zip(b.chars()) {
+        if ca != cb {
+            break;
+        }
+        prefix += ca.len_utf8();
     }
-    idx
+    prefix
 }
 
-fn is_continuation(byte: u8) -> bool {
-    byte & 0xC0 == 0x80
-}
-
-/// Compute the longest common suffix length (bytes), snapped to char
-/// boundaries, and capped so prefix + suffix do not overlap either string.
+/// Compute the byte length of the longest common suffix of `a` and `b`
+/// on UTF-8 `char` boundaries without overlapping `prefix`.
 fn common_suffix_len(a: &str, b: &str, prefix: usize) -> usize {
+    let a_tail = &a[prefix..];
+    let b_tail = &b[prefix..];
     let mut suffix = 0usize;
-    let a_bytes = a.as_bytes();
-    let b_bytes = b.as_bytes();
-    while suffix < a_bytes.len().saturating_sub(prefix)
-        && suffix < b_bytes.len().saturating_sub(prefix)
-        && a_bytes[a_bytes.len() - 1 - suffix] == b_bytes[b_bytes.len() - 1 - suffix]
-        && !is_continuation(a_bytes[a_bytes.len() - 1 - suffix])
-    {
-        suffix += 1;
+    for (ca, cb) in a_tail.chars().rev().zip(b_tail.chars().rev()) {
+        if ca != cb {
+            break;
+        }
+        suffix += ca.len_utf8();
     }
     suffix
 }
@@ -477,5 +469,49 @@ mod tests {
         let (_, _, range) =
             build_pretty_insert("@jo sm", 0, 2, pk, "Jo Smith", Vec::new());
         assert_eq!(range.label, "Jo_Smith");
+    }
+
+    #[test]
+    fn shift_preserves_mentions_in_emoji_cjk_arabic_and_accented_notes() {
+        // 1. CJK before & after mention — editing after mention must preserve it
+        let old_cjk = "こんにちは @Alice 世界";
+        let new_cjk = "こんにちは @Alice 世界！";
+        let start_cjk = old_cjk.find("@Alice").unwrap();
+        let ranges_cjk = vec![range(start_cjk, start_cjk + "@Alice".len(), "Alice")];
+        let shifted_cjk = shift_ranges(&ranges_cjk, old_cjk, new_cjk);
+        assert_eq!(shifted_cjk.len(), 1);
+        assert_eq!(&new_cjk[shifted_cjk[0].start..shifted_cjk[0].end], "@Alice");
+
+        // 2. Emoji before mention + editing after mention
+        let old_emoji = "🚀🔥 @Alice";
+        let new_emoji = "🚀🔥 @Alice 🎉";
+        let start_emoji = old_emoji.find("@Alice").unwrap();
+        let ranges_emoji = vec![range(start_emoji, start_emoji + "@Alice".len(), "Alice")];
+        let shifted_emoji = shift_ranges(&ranges_emoji, old_emoji, new_emoji);
+        assert_eq!(shifted_emoji.len(), 1);
+        assert_eq!(&new_emoji[shifted_emoji[0].start..shifted_emoji[0].end], "@Alice");
+
+        // 3. Arabic text edited before mention must shift cleanly
+        let old_ar = "مرحبا @Alice بالعالم";
+        let new_ar = "مرحبا يا @Alice بالعالم";
+        let start_ar = old_ar.find("@Alice").unwrap();
+        let ranges_ar = vec![range(start_ar, start_ar + "@Alice".len(), "Alice")];
+        let shifted_ar = shift_ranges(&ranges_ar, old_ar, new_ar);
+        assert_eq!(shifted_ar.len(), 1);
+        assert_eq!(&new_ar[shifted_ar[0].start..shifted_ar[0].end], "@Alice");
+
+        // 4. Accented text + non-ASCII mention label preserved across edits before & after
+        let old_acc = "café @Renée résumé";
+        let new_acc = "café crème @Renée résumé!";
+        let start_acc = old_acc.find("@Renée").unwrap();
+        let ranges_acc = vec![range(start_acc, start_acc + "@Renée".len(), "Renée")];
+        // Two single-region edits: first prepend before mention, then append after
+        let mid_acc = "café crème @Renée résumé";
+        let after_prepend = shift_ranges(&ranges_acc, old_acc, mid_acc);
+        assert_eq!(after_prepend.len(), 1);
+        assert_eq!(&mid_acc[after_prepend[0].start..after_prepend[0].end], "@Renée");
+        let after_append = shift_ranges(&after_prepend, mid_acc, new_acc);
+        assert_eq!(after_append.len(), 1);
+        assert_eq!(&new_acc[after_append[0].start..after_append[0].end], "@Renée");
     }
 }

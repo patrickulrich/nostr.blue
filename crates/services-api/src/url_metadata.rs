@@ -135,15 +135,13 @@ pub async fn fetch_url_metadata(url: String) -> Result<UrlMetadata, String> {
     Ok(metadata)
 }
 
-/// Fetch HTML content. One body for both platforms: the platform HTTP
-/// client answers with the same `reqwest::Response` API on wasm and native.
+/// Fetch HTML content with a platform-safe request timeout (enforced on both
+/// native and WASM).
 async fn fetch_html(url: &str) -> Result<String, String> {
-    let response = nostrblue_platform::http::http_client()
-        .map_err(|e| format!("HTTP client init failed: {}", e))?
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| format!("Failed to fetch URL: {}", e))?;
+    let client = nostrblue_platform::http::http_client()
+        .map_err(|e| format!("HTTP client init failed: {}", e))?;
+    let response =
+        nostrblue_platform::http::send_with_timeout(client.get(url), "fetch URL metadata").await?;
     read_html_bounded(response).await
 }
 
@@ -185,10 +183,28 @@ async fn read_html_bounded(response: reqwest::Response) -> Result<String, String
     let mut stream = response.bytes_stream();
     let mut body: Vec<u8> = Vec::new();
     let mut budget = ByteBudget::default();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| format!("Failed to read response body: {}", e))?;
-        budget.add(chunk.len())?;
-        body.extend_from_slice(&chunk);
+    let read_body = async {
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|e| format!("Failed to read response body: {}", e))?;
+            budget.add(chunk.len())?;
+            body.extend_from_slice(&chunk);
+        }
+        Ok::<(), String>(())
+    };
+    #[cfg(target_arch = "wasm32")]
+    {
+        use futures::FutureExt;
+        let read_fut = read_body.fuse();
+        let deadline = nostrblue_platform::timer::sleep(std::time::Duration::from_secs(15)).fuse();
+        futures::pin_mut!(read_fut, deadline);
+        futures::select! {
+            res = read_fut => res?,
+            _ = deadline => return Err("Request timeout".to_string()),
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        read_body.await?;
     }
     // Lossy decode (as the previous whole-body `text()` read was): a stray
     // invalid byte must not fail extraction of the surrounding ASCII tags.

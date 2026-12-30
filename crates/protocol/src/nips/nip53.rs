@@ -313,11 +313,16 @@ pub fn parse_meeting_space(event: &Event) -> Result<MeetingSpace, String> {
     let status = tag_value(event, "status")
         .and_then(|s| RoomStatus::from_str(&s))
         .unwrap_or_default();
+    let endpoint_url = tag_value(event, "streaming")
+        .or_else(|| tag_value(event, "endpoint"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let service_url = tag_value(event, "auth")
         .or_else(|| tag_value(event, "service"))
-        .ok_or("Missing required 'auth'/'service' tag")?;
-    let endpoint_url = tag_value(event, "streaming")
-        .or_else(|| tag_value(event, "endpoint"));
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| endpoint_url.as_deref().and_then(derive_auth_url))
+        .ok_or("Missing required 'auth'/'service' (or valid 'streaming') tag")?;
     let recording = tag_value(event, "recording");
     let starts = tag_value(event, "starts").and_then(|s| s.parse::<u64>().ok());
     let hashtags = tag_values(event, "t");
@@ -2516,5 +2521,62 @@ mod tests {
         assert_eq!(servers.len(), 1);
         assert_eq!(servers[0].relay_url, "https://moq.nostrnests.com:4443");
         assert_eq!(servers[0].auth_url, "https://moq-auth.nostrnests.com");
+    }
+
+    #[test]
+    fn test_parse_meeting_space_derives_auth_url_from_streaming_when_missing() {
+        let keys = Keys::generate();
+        let ev_moq = EventBuilder::new(Kind::Custom(30312), "")
+            .tags(vec![
+                Tag::identifier("stream-only-1"),
+                Tag::custom("title", ["Streaming Only Room"]),
+                Tag::custom("status", ["live"]),
+                Tag::custom("streaming", ["https://moq.example.com:4443"]),
+            ])
+            .finalize(&keys)
+            .unwrap();
+        let ms_moq = parse_meeting_space(&ev_moq).expect("should parse without explicit auth/service");
+        assert_eq!(ms_moq.service_url, "https://moq-auth.example.com");
+        assert_eq!(
+            ms_moq.endpoint_url.as_deref(),
+            Some("https://moq.example.com:4443")
+        );
+        assert!(is_joinable(&ms_moq));
+
+        let ev_relay = EventBuilder::new(Kind::Custom(30312), "")
+            .tags(vec![
+                Tag::identifier("stream-only-2"),
+                Tag::custom("title", ["Generic Relay Room"]),
+                Tag::custom("status", ["open"]),
+                Tag::custom("streaming", ["https://relay.example.com:4443"]),
+            ])
+            .finalize(&keys)
+            .unwrap();
+        let ms_relay = parse_meeting_space(&ev_relay).expect("should derive moq-auth prefix");
+        assert_eq!(ms_relay.service_url, "https://moq-auth.relay.example.com");
+        assert!(is_joinable(&ms_relay));
+
+        // Non-public streaming URL without auth/service must still be rejected.
+        let ev_local = EventBuilder::new(Kind::Custom(30312), "")
+            .tags(vec![
+                Tag::identifier("stream-only-local"),
+                Tag::custom("title", ["Localhost Room"]),
+                Tag::custom("status", ["live"]),
+                Tag::custom("streaming", ["https://127.0.0.1:4443"]),
+            ])
+            .finalize(&keys)
+            .unwrap();
+        assert!(parse_meeting_space(&ev_local).is_err());
+
+        // Missing auth, service, and streaming must still be rejected.
+        let ev_missing = EventBuilder::new(Kind::Custom(30312), "")
+            .tags(vec![
+                Tag::identifier("no-endpoints"),
+                Tag::custom("title", ["Empty Room"]),
+                Tag::custom("status", ["live"]),
+            ])
+            .finalize(&keys)
+            .unwrap();
+        assert!(parse_meeting_space(&ev_missing).is_err());
     }
 }

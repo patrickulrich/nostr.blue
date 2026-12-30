@@ -417,14 +417,14 @@ pub fn register_all() {
         #[cfg(feature = "marketplace")]
         nostrblue_shared_ui::register_shop_product_card_renderer(|props| {
             rsx! {
-                crate::components::shop::ProductCard {
+                crate::routes::shop_split::ProductCardLazy {
                     product: props.product,
                 }
             }
         });
         nostrblue_shared_ui::register_live_stream_recipe_panel_renderer(|props| {
             rsx! {
-                RootLiveStreamRecipePanel { coord: props.coord }
+                crate::routes::extras_split::LiveStreamRecipePanelLazy { coord: props.coord }
             }
         });
         nostrblue_shared_ui::register_poll_card_renderer(|props| {
@@ -452,7 +452,7 @@ pub fn register_all() {
         });
         nostrblue_shared_ui::register_dinner_party_menu_section_renderer(|props| {
             rsx! {
-                crate::components::recipe::DinnerPartyMenuSection {
+                crate::routes::extras_split::DinnerPartyMenuSectionLazy {
                     event_coordinate: props.event_coordinate,
                     event_author: props.event_author,
                     event_kind: props.event_kind,
@@ -2952,112 +2952,6 @@ impl lifecycle::EngagementPort for RootEngagementPort {
 
     fn invalidate_interaction_counts(&self, event_id: &str) {
         crate::services::aggregation::invalidate_interaction_counts(event_id);
-    }
-}
-
-#[component]
-fn RootLiveStreamRecipePanel(coord: String) -> Element {
-    let mut recipe = use_signal(|| None::<crate::stores::recipe_store::CachedRecipe>);
-    let mut loading = use_signal(|| true);
-    let mut checked = use_signal(Vec::<usize>::new);
-    let guard = crate::hooks::use_stale_guard();
-
-    use_effect(use_reactive(&coord, move |c| {
-        if !*crate::stores::nostr_client::CLIENT_INITIALIZED.read() {
-            return;
-        }
-        let stamp = guard.bump();
-        loading.set(true);
-        spawn(async move {
-            let naddr = nostr::nips::nip01::Coordinate::parse(&c)
-                .ok()
-                .and_then(|co| nostr::nips::nip19::ToBech32::to_bech32(&co).ok())
-                .unwrap_or(c);
-            if let Ok(found) = crate::stores::recipe_store::fetch_recipe_by_naddr(&naddr).await
-                && !guard.is_stale(stamp)
-            {
-                recipe.set(found);
-            }
-            if !guard.is_stale(stamp) {
-                loading.set(false);
-            }
-        });
-    }));
-
-    if *loading.read() {
-        return rsx! {
-            div { class: "h-28 rounded-xl bg-muted animate-pulse" }
-        };
-    }
-
-    let Some(ref r) = *recipe.read() else {
-        return rsx! {
-            p { class: "text-xs text-muted-foreground py-4", "Attached recipe could not be loaded." }
-        };
-    };
-
-    let parsed = r.parsed.clone().unwrap_or_else(|| {
-        nostrblue_protocol::recipes::recipe::parse_recipe_lenient(&r.event.content)
-    });
-
-    rsx! {
-        div { class: "space-y-4 rounded-xl border border-border/80 bg-card p-4",
-            div { class: "flex items-center justify-between gap-2",
-                h3 { class: "text-sm font-bold text-foreground truncate", "{r.metadata.title}" }
-                Link {
-                    to: crate::routes::Route::RecipeDetail { naddr: r.naddr.clone() },
-                    class: "text-xs font-semibold text-primary hover:underline shrink-0",
-                    "Full Recipe →"
-                }
-            }
-            div { class: "grid sm:grid-cols-2 gap-4",
-                div { class: "space-y-1.5",
-                    p { class: "text-[11px] font-bold uppercase tracking-wide text-muted-foreground",
-                        "Ingredients"
-                    }
-                    ul { class: "space-y-1.5 text-xs",
-                        for (idx, ing) in parsed.ingredients.iter().enumerate() {
-                            if let Some(sub) = ing.strip_prefix("### ") {
-                                li { key: "lr-sub-{idx}", class: "font-bold text-primary pt-1", "{sub}" }
-                            } else {
-                                {
-                                    let is_checked = checked.read().contains(&idx);
-                                    rsx! {
-                                        li { key: "lr-ing-{idx}", class: "flex items-start gap-2",
-                                            input {
-                                                r#type: "checkbox",
-                                                checked: is_checked,
-                                                onchange: move |_| {
-                                                    let mut list = checked.write();
-                                                    if list.contains(&idx) {
-                                                        list.retain(|&x| x != idx);
-                                                    } else {
-                                                        list.push(idx);
-                                                    }
-                                                },
-                                            }
-                                            span { class: if is_checked { "line-through text-muted-foreground" } else { "text-foreground" },
-                                                "{ing}"
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                div { class: "space-y-1.5",
-                    p { class: "text-[11px] font-bold uppercase tracking-wide text-muted-foreground",
-                        "Steps"
-                    }
-                    ol { class: "space-y-2 text-xs text-foreground/90 list-decimal list-inside",
-                        for (idx, step) in parsed.directions.iter().filter(|d| !d.starts_with("### ")).enumerate() {
-                            li { key: "lr-dir-{idx}", "{step}" }
-                        }
-                    }
-                }
-            }
-        }
     }
 }
 

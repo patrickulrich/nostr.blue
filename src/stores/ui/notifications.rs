@@ -152,12 +152,18 @@ pub fn notification_subscription_kinds() -> Vec<Kind> {
     {
         kinds.push(Kind::Custom(9321)); // NIP-61 Nutzaps
     }
-    kinds.push(Kind::Custom(
-        nostrblue_protocol::scruple_tips::KIND_SCRUPLE_TIP,
-    ));
-    kinds.push(Kind::Custom(
-        nostrblue_protocol::bch_tips::KIND_BCH_TIP,
-    ));
+    #[cfg(feature = "scruple")]
+    {
+        kinds.push(Kind::Custom(
+            nostrblue_protocol::scruple_tips::KIND_SCRUPLE_TIP,
+        ));
+    }
+    #[cfg(feature = "bch")]
+    {
+        kinds.push(Kind::Custom(
+            nostrblue_protocol::bch_tips::KIND_BCH_TIP,
+        ));
+    }
     kinds
 }
 
@@ -507,6 +513,16 @@ fn dispatch_os_alert_for_event(event: &nostr::event::Event) {
             }
         }
         Kind::BadgeAward => {
+            let Some(my_pk) = crate::stores::auth_store::get_pubkey()
+                .and_then(|raw| nostr::key::PublicKey::parse(&raw).ok())
+            else {
+                return;
+            };
+            if !crate::utils::nip58::badge_award_is_authentic(event)
+                || !crate::utils::nip58::badge_award_recipient(event, &my_pk)
+            {
+                return;
+            }
             dispatch_category_os_alert(
                 AlertCategory::Mention,
                 NotifyKind::General,
@@ -774,6 +790,7 @@ pub async fn start_realtime_subscription() {
     retire_realtime_subscriptions(None).await;
 
     // Wait for user relay lists before subscribing (prevents empty subscriptions on NIP-46 mobile)
+    let session_gen = auth_store::session_generation();
     crate::stores::relay::wait_for_user_relays(
         std::time::Duration::from_secs(5),
         "start_realtime_subscription",
@@ -782,7 +799,7 @@ pub async fn start_realtime_subscription() {
 
     // Re-check after await: a newer start, a stop, or a logout may have
     // landed during the relay wait.
-    if !realtime_generation_is_live(generation) {
+    if !realtime_generation_is_live(generation) || !auth_store::session_current(session_gen) {
         log::debug!("Notification subscription start {generation} superseded during relay wait");
         return;
     }
@@ -834,10 +851,19 @@ pub async fn start_realtime_subscription() {
         let initialized_snapshot = Arc::new(AtomicBool::new(false));
         let on_events: Arc<dyn Fn(Vec<nostr::event::Event>) + Send + Sync> = Arc::new(
             move |events: Vec<nostr::event::Event>| {
+                if !realtime_generation_is_live(generation)
+                    || !auth_store::session_current(session_gen)
+                {
+                    return;
+                }
                 let first_pass = !initialized_snapshot.swap(true, Ordering::SeqCst);
                 let checked_at = get_checked_at();
+                let mut seen_ids = std::collections::HashSet::with_capacity(events.len());
                 let mut count = 0usize;
                 for event in &events {
+                    if !seen_ids.insert(event.id) {
+                        continue;
+                    }
                     if !should_count_live_notification(event, &my_pk_count, checked_at) {
                         continue;
                     }
@@ -863,6 +889,7 @@ pub async fn start_realtime_subscription() {
         {
             Ok(guard) => {
                 if !realtime_generation_is_live(generation)
+                    || !auth_store::session_current(session_gen)
                     || auth_store::get_pubkey().as_deref() != Some(my_pubkey_str.as_str())
                 {
                     log::debug!(
@@ -890,7 +917,7 @@ pub async fn start_realtime_subscription() {
     log::info!("Starting real-time notification subscription using gossip (limit: 20)");
     crate::platform::spawn::spawn_forever_catch_unwind(
         "notif_rearm_loop",
-        run_realtime_rearm_loop(my_pubkey, generation),
+        run_realtime_rearm_loop(my_pubkey, generation, session_gen),
     );
 }
 
@@ -915,11 +942,67 @@ fn unread_query_since(now_secs: u64, checked_at: i64) -> u64 {
     }
 }
 
+#[cfg(feature = "bch")]
+fn is_verified_bch_tip_for_user(event: &nostr::event::Event, my_pk: &PublicKey) -> bool {
+    if event.pubkey == *my_pk {
+        return false;
+    }
+    let Ok(parsed) = nostrblue_protocol::bch_tips::parse_bch_tip_event(event) else {
+        return false;
+    };
+    let my_hex = my_pk.to_hex();
+    if !parsed.recipient_pubkey.eq_ignore_ascii_case(&my_hex) {
+        return false;
+    }
+    if dioxus::core::Runtime::try_current().is_none() {
+        return false;
+    }
+    if crate::stores::bch::get_verified_bch_tip(
+        &parsed.txid,
+        &my_hex,
+        parsed.target_event_id.as_deref(),
+    )
+    .is_none()
+    {
+        return false;
+    }
+    !is_event_blocked_or_muted(event, &event.pubkey.to_hex())
+}
+
+#[cfg(feature = "scruple")]
+fn is_verified_scruple_tip_for_user(event: &nostr::event::Event, my_pk: &PublicKey) -> bool {
+    if event.pubkey == *my_pk || dioxus::core::Runtime::try_current().is_none() {
+        return false;
+    }
+    let my_hex = my_pk.to_hex();
+    let Some(cfg) = crate::stores::scruple::peek_tip_config(&my_hex) else {
+        return false;
+    };
+    let tally =
+        nostrblue_protocol::scruple_tips::collect_verified_tips(std::slice::from_ref(event), &cfg);
+    if tally.tip_count == 0 {
+        return false;
+    }
+    let Ok(parsed) = nostrblue_protocol::scruple_tips::parse_tip_event(event) else {
+        return false;
+    };
+    let has_verified_note = parsed.token.notes.iter().any(|note| {
+        note.commitment(&parsed.token.fed_id)
+            .ok()
+            .is_some_and(|cm| crate::stores::scruple::is_tip_commitment_verified(&cm))
+    });
+    has_verified_note && !is_event_blocked_or_muted(event, &event.pubkey.to_hex())
+}
+
 /// Gate live unread badge counting & OS alert dispatch on:
 /// - timestamp strictly newer than `checked_at`
 /// - non-self authorship
 /// - strict NIP-57 verification for `Kind::ZapReceipt` (and mute/block by zap sender)
-/// - mute/block list filtering for all other kinds.
+/// - strict NIP-58 issuer + recipient authenticity for `Kind::BadgeAward`
+/// - feature gating + fail-closed verification for Cashu / Scruple / BCH tips
+/// - valid parseability for NIP-52 calendar invites/RSVPs
+/// - mute/block list filtering for all supported kinds so unread tallies never
+///   drift above what `/notifications` will actually display.
 fn should_count_live_notification(
     event: &nostr::event::Event,
     my_pk: &PublicKey,
@@ -928,21 +1011,101 @@ fn should_count_live_notification(
     if (event.created_at.as_secs() as i64) <= checked_at {
         return false;
     }
-    if event.kind == Kind::ZapReceipt {
-        let Some(z) = crate::services::aggregation::verified_zap_for_profile(event, my_pk) else {
-            return false;
-        };
-        if z.sender.as_ref() == Some(my_pk) {
-            return false;
+    match event.kind {
+        Kind::ZapReceipt => {
+            if nostrblue_protocol::bch_tips::is_legacy_bch_tip_event(event) {
+                #[cfg(feature = "bch")]
+                {
+                    return is_verified_bch_tip_for_user(event, my_pk);
+                }
+                #[cfg(not(feature = "bch"))]
+                {
+                    return false;
+                }
+            }
+            let Some(z) = crate::services::aggregation::verified_zap_for_profile(event, my_pk)
+            else {
+                return false;
+            };
+            if z.sender.as_ref() == Some(my_pk) {
+                return false;
+            }
+            let sender_hex = z.sender.map(|pk| pk.to_hex()).unwrap_or_default();
+            !is_event_blocked_or_muted(event, &sender_hex)
         }
-        let sender_hex = z.sender.map(|pk| pk.to_hex()).unwrap_or_default();
-        return !is_event_blocked_or_muted(event, &sender_hex);
+        Kind::BadgeAward => {
+            event.pubkey != *my_pk
+                && crate::utils::nip58::badge_award_is_authentic(event)
+                && crate::utils::nip58::badge_award_recipient(event, my_pk)
+                && !is_event_blocked_or_muted(event, &event.pubkey.to_hex())
+        }
+        Kind::Custom(k) if k == nostrblue_protocol::bch_tips::KIND_BCH_TIP => {
+            #[cfg(feature = "bch")]
+            {
+                is_verified_bch_tip_for_user(event, my_pk)
+            }
+            #[cfg(not(feature = "bch"))]
+            {
+                false
+            }
+        }
+        Kind::Custom(k) if k == nostrblue_protocol::scruple_tips::KIND_SCRUPLE_TIP => {
+            #[cfg(feature = "scruple")]
+            {
+                is_verified_scruple_tip_for_user(event, my_pk)
+            }
+            #[cfg(not(feature = "scruple"))]
+            {
+                false
+            }
+        }
+        Kind::Custom(9321) => {
+            #[cfg(feature = "cashu")]
+            {
+                event.pubkey != *my_pk
+                    && !is_event_blocked_or_muted(event, &event.pubkey.to_hex())
+            }
+            #[cfg(not(feature = "cashu"))]
+            {
+                false
+            }
+        }
+        Kind::Custom(k)
+            if k == nostrblue_protocol::nip52::KIND_DATE_CALENDAR_EVENT
+                || k == nostrblue_protocol::nip52::KIND_TIME_CALENDAR_EVENT =>
+        {
+            event.pubkey != *my_pk
+                && crate::utils::nip52::parse_calendar_event(event).is_ok()
+                && !is_event_blocked_or_muted(event, &event.pubkey.to_hex())
+        }
+        Kind::Custom(k) if k == nostrblue_protocol::nip52::KIND_CALENDAR_RSVP => {
+            event.pubkey != *my_pk
+                && crate::utils::nip52::parse_calendar_rsvp(event).is_ok()
+                && !is_event_blocked_or_muted(event, &event.pubkey.to_hex())
+        }
+        Kind::TextNote
+        | Kind::Repost
+        | Kind::GenericRepost
+        | Kind::Reaction
+        | Kind::Comment
+        | Kind::LongFormTextNote
+        | Kind::Custom(9802)
+        | Kind::Custom(818)
+        | Kind::Custom(20)
+        | Kind::Custom(21)
+        | Kind::Custom(22)
+        | Kind::Custom(1068)
+        | Kind::Custom(1222)
+        | Kind::Custom(1244) => {
+            event.pubkey != *my_pk && !is_event_blocked_or_muted(event, &event.pubkey.to_hex())
+        }
+        Kind::Custom(k)
+            if k == nostrblue_protocol::attestations::KIND_ATTESTATION_REQUEST =>
+        {
+            event.pubkey != *my_pk && !is_event_blocked_or_muted(event, &event.pubkey.to_hex())
+        }
+        _ => false,
     }
-    if event.pubkey == *my_pk {
-        return false;
-    }
-    let author_hex = event.pubkey.to_hex();
-    !is_event_blocked_or_muted(event, &author_hex)
 }
 
 /// True while `generation` is still the live one and no stop was requested.
@@ -1038,11 +1201,18 @@ async fn retire_realtime_subscriptions(generation: Option<u64>) {
 /// (the end hook only cleared ids), so live notifications silently stopped
 /// after ten minutes until restart. The REQ is long-lived now: this loop
 /// closes it itself, which the SDK only honours for non-auto-closing REQs.
-async fn run_realtime_rearm_loop(my_pubkey: PublicKey, generation: u64) {
+async fn run_realtime_rearm_loop(my_pubkey: PublicKey, generation: u64, session_gen: u64) {
     use futures::FutureExt;
     let interval = std::time::Duration::from_secs(REALTIME_REARM_INTERVAL_SECS);
+    // Dedup counted event IDs across periodic re-arms (keyed by active `checked_at`)
+    // so re-arming the REQ every 10 minutes never double-increments `UNREAD_COUNT`.
+    let counted_events: Arc<std::sync::Mutex<(i64, std::collections::HashSet<EventId>)>> =
+        Arc::new(std::sync::Mutex::new((get_checked_at(), std::collections::HashSet::new())));
     loop {
-        if !realtime_generation_is_live(generation) || !auth_store::is_authenticated() {
+        if !realtime_generation_is_live(generation)
+            || !auth_store::is_authenticated()
+            || !auth_store::session_current(session_gen)
+        {
             log::debug!("Notification re-arm loop {generation}: standing down");
             return;
         }
@@ -1084,6 +1254,7 @@ async fn run_realtime_rearm_loop(my_pubkey: PublicKey, generation: u64) {
         // one-shot sender can only be taken once, so it lives behind a mutex.
         let end_tx = std::sync::Mutex::new(Some(end_tx));
         let my_pubkey_clone = my_pubkey;
+        let counted_for_cb = Arc::clone(&counted_events);
         let armed = subscription_manager::spawn_subscription_forever_with_end(
             client.clone(),
             subscription_manager::SubTarget::Auto(filter),
@@ -1093,12 +1264,29 @@ async fn run_realtime_rearm_loop(my_pubkey: PublicKey, generation: u64) {
             #[allow(clippy::arc_with_non_send_sync)]
             std::sync::Arc::new(std::sync::Mutex::new(Box::new(move || {
                 REALTIME_GENERATION.load(Ordering::SeqCst) != generation
+                    || !auth_store::session_current(session_gen)
             }))),
             #[allow(clippy::arc_with_non_send_sync)]
             std::sync::Arc::new(std::sync::Mutex::new(Box::new(
                 move |event: &nostr::event::Event| {
+                    if !auth_store::session_current(session_gen) {
+                        return;
+                    }
                     let checked_at = get_checked_at();
                     if should_count_live_notification(event, &my_pubkey_clone, checked_at) {
+                        let is_new = {
+                            let mut guard = counted_for_cb
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            if guard.0 != checked_at || guard.1.len() > 4_096 {
+                                guard.0 = checked_at;
+                                guard.1.clear();
+                            }
+                            guard.1.insert(event.id)
+                        };
+                        if !is_new {
+                            return;
+                        }
                         log::debug!(
                             "New notification received: kind={}, from={}, created_at={}",
                             event.kind,
@@ -1403,5 +1591,120 @@ mod tests {
             clear_published_subscription_id(taken.sub_id());
             assert_eq!(*SUBSCRIPTION_ID.read(), None);
         });
+    }
+
+    #[test]
+    fn notification_subscription_kinds_respect_feature_gates() {
+        let kinds = notification_subscription_kinds();
+        let has_scruple = kinds.contains(&Kind::Custom(
+            nostrblue_protocol::scruple_tips::KIND_SCRUPLE_TIP,
+        ));
+        let has_bch = kinds.contains(&Kind::Custom(
+            nostrblue_protocol::bch_tips::KIND_BCH_TIP,
+        ));
+        let has_cashu = kinds.contains(&Kind::Custom(9321));
+        assert_eq!(has_scruple, cfg!(feature = "scruple"));
+        assert_eq!(has_bch, cfg!(feature = "bch"));
+        assert_eq!(has_cashu, cfg!(feature = "cashu"));
+    }
+
+    #[test]
+    fn should_count_live_notification_blocks_forged_badges_and_unclassified_events() {
+        use nostr::event::{EventBuilder, FinalizeEvent, Tag};
+        use nostr::key::Keys;
+
+        let recipient = Keys::generate();
+        let real_issuer = Keys::generate();
+        let forger = Keys::generate();
+        let checked_at = 1_700_000_000_i64;
+        let fresh_ts = nostr::types::time::Timestamp::from(1_700_000_100_u64);
+
+        // Forged kind:8 badge award: `a` tag names `real_issuer`, signed by `forger`.
+        let forged_badge = EventBuilder::new(Kind::BadgeAward, "")
+            .tags([
+                Tag::custom("a", [format!("30009:{}:vip", real_issuer.public_key().to_hex())]),
+                Tag::custom("p", [recipient.public_key().to_hex()]),
+            ])
+            .custom_created_at(fresh_ts)
+            .finalize(&forger)
+            .expect("sign forged badge");
+        assert!(
+            !should_count_live_notification(&forged_badge, &recipient.public_key(), checked_at),
+            "forged badge award signed by non-issuer must not increment unread count"
+        );
+
+        // Authentic badge award addressed to someone else must not count for `recipient`.
+        let other_recipient = Keys::generate();
+        let wrong_recipient_badge = EventBuilder::new(Kind::BadgeAward, "")
+            .tags([
+                Tag::custom("a", [format!("30009:{}:vip", real_issuer.public_key().to_hex())]),
+                Tag::custom("p", [other_recipient.public_key().to_hex()]),
+            ])
+            .custom_created_at(fresh_ts)
+            .finalize(&real_issuer)
+            .expect("sign badge for other user");
+        assert!(
+            !should_count_live_notification(
+                &wrong_recipient_badge,
+                &recipient.public_key(),
+                checked_at
+            ),
+            "badge award for another recipient must not count"
+        );
+
+        // Authentic badge award signed by issuer and naming `recipient` counts.
+        let valid_badge = EventBuilder::new(Kind::BadgeAward, "")
+            .tags([
+                Tag::custom("a", [format!("30009:{}:vip", real_issuer.public_key().to_hex())]),
+                Tag::custom("p", [recipient.public_key().to_hex()]),
+            ])
+            .custom_created_at(fresh_ts)
+            .finalize(&real_issuer)
+            .expect("sign authentic badge");
+        assert!(
+            should_count_live_notification(&valid_badge, &recipient.public_key(), checked_at),
+            "authentic badge award addressed to recipient must count"
+        );
+
+        // Unverified BCH / Scruple tip events must not inflate unread badges.
+        let unverified_bch = EventBuilder::new(
+            Kind::Custom(nostrblue_protocol::bch_tips::KIND_BCH_TIP),
+            "",
+        )
+        .tags([Tag::custom("p", [recipient.public_key().to_hex()])])
+        .custom_created_at(fresh_ts)
+        .finalize(&forger)
+        .expect("sign unverified bch tip");
+        assert!(!should_count_live_notification(
+            &unverified_bch,
+            &recipient.public_key(),
+            checked_at
+        ));
+
+        let unverified_scruple = EventBuilder::new(
+            Kind::Custom(nostrblue_protocol::scruple_tips::KIND_SCRUPLE_TIP),
+            "",
+        )
+        .tags([Tag::custom("p", [recipient.public_key().to_hex()])])
+        .custom_created_at(fresh_ts)
+        .finalize(&forger)
+        .expect("sign unverified scruple tip");
+        assert!(!should_count_live_notification(
+            &unverified_scruple,
+            &recipient.public_key(),
+            checked_at
+        ));
+
+        // Unknown / unclassified event kind must never cause phantom unread counts.
+        let unknown_kind = EventBuilder::new(Kind::Custom(39999), "")
+            .tags([Tag::custom("p", [recipient.public_key().to_hex()])])
+            .custom_created_at(fresh_ts)
+            .finalize(&forger)
+            .expect("sign unknown kind");
+        assert!(!should_count_live_notification(
+            &unknown_kind,
+            &recipient.public_key(),
+            checked_at
+        ));
     }
 }

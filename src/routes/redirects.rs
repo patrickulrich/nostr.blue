@@ -187,8 +187,18 @@ redirect! {
         Route::FaithHome { tab: Some("bible".to_string()) }
     }
     #[cfg(feature = "scripture")]
-    fn BibleChapter(translation: String, book: String, chapter: u32) -> Route {
-        Route::FaithBibleChapter { translation, book, chapter, verse: None }
+    fn BibleChapter(
+        translation: String,
+        book: String,
+        chapter: u32,
+        verse: Option<u32>,
+    ) -> Route {
+        Route::FaithBibleChapter {
+            translation,
+            book,
+            chapter,
+            verse,
+        }
     }
     #[cfg(feature = "scripture")]
     fn BibleSearch() -> Route {
@@ -203,8 +213,8 @@ redirect! {
         Route::FaithQuranSearch {}
     }
     #[cfg(feature = "scripture")]
-    fn QuranSurah(surah: u32) -> Route {
-        Route::FaithQuranSurah { surah, ayah: None }
+    fn QuranSurah(surah: u32, ayah: Option<u32>) -> Route {
+        Route::FaithQuranSurah { surah, ayah }
     }
 
     // Legacy standalone wallet paths — now unified under `/wallet`.

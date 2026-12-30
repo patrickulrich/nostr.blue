@@ -7,7 +7,6 @@ pub mod chess_pgn_viewer;
 pub mod emoji_pack_viewer;
 pub mod exercise_template_viewer;
 pub mod highlight_viewer;
-pub use nostrblue_audio::components::viewers::music_track_viewer;
 #[cfg(feature = "nests")]
 pub mod nest_viewer;
 pub mod note_viewer;

@@ -274,24 +274,32 @@ pub(super) fn cache_key_for_feed(
             pubkey: pubkey.to_string(),
         }
         .with_fingerprint(home_content_types.cache_fingerprint()),
-        FeedType::Global => FeedCacheKey::Global.with_fingerprint(format!(
-            "{}:wot{}",
-            home_content_types.cache_fingerprint(),
-            u8::from(open_wot_only)
-        )),
+        FeedType::Global => {
+            let fp = if open_wot_only {
+                let viewer = if pubkey.is_empty() { "anon" } else { pubkey };
+                format!("{}:wot1:{viewer}", home_content_types.cache_fingerprint())
+            } else {
+                format!("{}:wot0", home_content_types.cache_fingerprint())
+            };
+            FeedCacheKey::Global.with_fingerprint(fp)
+        }
         FeedType::PeopleList(list) => FeedCacheKey::PeopleList {
             pubkey: pubkey.to_string(),
             list_id: list.identifier.clone(),
         }
         .with_fingerprint(home_content_types.cache_fingerprint()),
-        FeedType::RelayFeed { .. } | FeedType::RelaySetFeed { .. } => FeedCacheKey::RelayFeed {
-            urls: feed_type.relay_urls().join(","),
+        FeedType::RelayFeed { .. } | FeedType::RelaySetFeed { .. } => {
+            let fp = if open_wot_only {
+                let viewer = if pubkey.is_empty() { "anon" } else { pubkey };
+                format!("{}:wot1:{viewer}", home_content_types.cache_fingerprint())
+            } else {
+                format!("{}:wot0", home_content_types.cache_fingerprint())
+            };
+            FeedCacheKey::RelayFeed {
+                urls: feed_type.relay_urls().join(","),
+            }
+            .with_fingerprint(fp)
         }
-        .with_fingerprint(format!(
-            "{}:wot{}",
-            home_content_types.cache_fingerprint(),
-            u8::from(open_wot_only)
-        )),
         FeedType::Custom(def) => FeedCacheKey::Custom {
             pubkey: pubkey.to_string(),
             feed_id: def.id.clone(),
@@ -974,4 +982,36 @@ async fn finalize_feed_network_phase(
 /// late-connecting relays incrementally).
 pub(super) async fn phase_with_settle(current_feed_type: &FeedType, ctx: &FeedPhaseCtx) {
     run_feed_network_phase(current_feed_type, ctx).await;
+}
+
+#[cfg(test)]
+mod wot_cache_key_tests {
+    use super::cache_key_for_feed;
+    use crate::feeds::definition::HomeContentTypes;
+    use crate::routes::home::FeedType;
+
+    #[test]
+    fn wot_filtered_global_and_relay_cache_keys_isolate_viewer_pubkeys() {
+        let ht = HomeContentTypes::default();
+        let g_a = cache_key_for_feed(&FeedType::Global, "pubkey_a", ht, true);
+        let g_b = cache_key_for_feed(&FeedType::Global, "pubkey_b", ht, true);
+        let g_anon = cache_key_for_feed(&FeedType::Global, "", ht, true);
+        assert_ne!(g_a.to_string_key(), g_b.to_string_key());
+        assert_ne!(g_a.to_string_key(), g_anon.to_string_key());
+        assert!(g_anon.to_string_key().ends_with(":anon"));
+
+        let relay = FeedType::RelayFeed {
+            url: "wss://relay.example".to_string(),
+            name: "Example".to_string(),
+        };
+        let r_a = cache_key_for_feed(&relay, "pubkey_a", ht, true);
+        let r_b = cache_key_for_feed(&relay, "pubkey_b", ht, true);
+        assert_ne!(r_a.to_string_key(), r_b.to_string_key());
+
+        // Unfiltered open feeds stay viewer-agnostic.
+        assert_eq!(
+            cache_key_for_feed(&FeedType::Global, "pubkey_a", ht, false),
+            cache_key_for_feed(&FeedType::Global, "pubkey_b", ht, false),
+        );
+    }
 }

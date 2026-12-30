@@ -88,23 +88,36 @@ pub fn PodcastPersons(props: PodcastPersonsProps) -> Element {
         }
     }
 }
-/// Categorize persons into hosts, guests, and crew
-/// Takes ownership to avoid per-item cloning (O(1) clone at call site vs O(n) clones)
+/// Categorize persons into hosts, guests, and crew.
+///
+/// Per the Podcasting 2.0 `<podcast:person>` spec, omitted `role` defaults to
+/// `"host"` and omitted `group` defaults to `"cast"`.
+/// Takes ownership to avoid per-item cloning (O(1) clone at call site vs O(n) clones).
 fn categorize_persons(persons: Vec<Person>) -> (Vec<Person>, Vec<Person>, Vec<Person>) {
     let mut hosts = Vec::new();
     let mut guests = Vec::new();
     let mut crew = Vec::new();
     for person in persons {
-        let role = person.role.as_deref().unwrap_or("").to_lowercase();
-        let group = person.group.as_deref().unwrap_or("").to_lowercase();
+        let role = person
+            .role
+            .as_deref()
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .unwrap_or("host")
+            .to_lowercase();
+        let group = person
+            .group
+            .as_deref()
+            .map(str::trim)
+            .filter(|g| !g.is_empty())
+            .unwrap_or("cast")
+            .to_lowercase();
         if role == "host" || role.contains("host") {
             hosts.push(person);
         } else if role == "guest" || role.contains("guest") || group == "cast" {
             guests.push(person);
-        } else if group == "crew" || !role.is_empty() {
-            crew.push(person);
         } else {
-            guests.push(person);
+            crew.push(person);
         }
     }
     (hosts, guests, crew)
@@ -160,7 +173,12 @@ pub fn PersonCard(props: PersonCardProps) -> Element {
         .as_deref()
         .and_then(crate::utils::validation::safe_external_href);
     let has_link = safe_href.is_some();
-    let role_display = person.role.as_deref().unwrap_or("");
+    let role_display = person
+        .role
+        .as_deref()
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+        .unwrap_or("host");
     if props.compact {
         rsx! {
             div { class: "flex items-center gap-2",
@@ -299,5 +317,37 @@ pub fn InlineCredits(props: InlineCreditsProps) -> Element {
             icons::MicrophoneIcon { class: "w-3 h-3".to_string() }
             span { class: "truncate", "with {display}" }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_person(name: &str, role: Option<&str>, group: Option<&str>) -> Person {
+        Person {
+            name: name.to_string(),
+            role: role.map(str::to_string),
+            group: group.map(str::to_string),
+            img: None,
+            href: None,
+        }
+    }
+
+    #[test]
+    fn missing_role_and_group_default_to_host_and_cast() {
+        let (hosts, guests, crew) = categorize_persons(vec![
+            make_person("Alice", None, None),
+            make_person("Bob", Some("guest"), None),
+            make_person("Carol", Some("editor"), Some("crew")),
+            make_person("Dave", Some(""), Some("")),
+        ]);
+        assert_eq!(hosts.len(), 2);
+        assert_eq!(hosts[0].name, "Alice");
+        assert_eq!(hosts[1].name, "Dave");
+        assert_eq!(guests.len(), 1);
+        assert_eq!(guests[0].name, "Bob");
+        assert_eq!(crew.len(), 1);
+        assert_eq!(crew[0].name, "Carol");
     }
 }

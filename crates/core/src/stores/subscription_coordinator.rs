@@ -899,6 +899,7 @@ pub async fn run_poll_votes_coalescer_loop() {
             }
         }
 
+        let mut targeted_relays: Vec<RelayUrl> = Vec::new();
         let fetch_target = if !requests.is_empty() {
             let targets = crate::stores::sub_assembler::coalesce_event_tag_filters(
                 "polls:votes",
@@ -906,6 +907,7 @@ pub async fn run_poll_votes_coalescer_loop() {
                 None,
             );
             if !targets.is_empty() {
+                targeted_relays = targets.iter().map(|(u, _)| u.clone()).collect();
                 crate::stores::nostr_client::FetchTarget::Targeted(targets)
             } else {
                 crate::stores::nostr_client::FetchTarget::Auto(vec![
@@ -918,13 +920,43 @@ pub async fn run_poll_votes_coalescer_loop() {
             ])
         };
 
-        let fetched = crate::stores::nostr_client::fetch_with_client(
+        let fetch_started_at = crate::platform::timestamp::now_secs();
+        let fetched = match crate::stores::nostr_client::fetch_with_client(
             &client,
             fetch_target,
             crate::stores::nostr_client::FetchProfile::Std,
         )
         .await
-        .unwrap_or_default();
+        {
+            Ok(events) => {
+                if !targeted_relays.is_empty() {
+                    let all_relays = client.relays().all().await;
+                    for relay_url in &targeted_relays {
+                        if all_relays
+                            .get(relay_url)
+                            .is_some_and(|r| r.status().is_connected())
+                        {
+                            record_holder_eose("polls:votes", relay_url.clone(), fetch_started_at);
+                        } else {
+                            crate::stores::sub_assembler::discard_pending_backfill(
+                                "polls:votes",
+                                relay_url,
+                            );
+                        }
+                    }
+                }
+                events
+            }
+            Err(_) => {
+                for relay_url in &targeted_relays {
+                    crate::stores::sub_assembler::discard_pending_backfill(
+                        "polls:votes",
+                        relay_url,
+                    );
+                }
+                Vec::new()
+            }
+        };
         drop(ephemeral);
 
         merge_poll_votes_batch(&batch, fetched, true);
@@ -938,9 +970,20 @@ pub async fn run_poll_votes_live_loop() {
     let mut active_guard: Option<crate::stores::subscription_manager::SpawnedSubscription> = None;
     let mut retained_relays: Vec<String> = Vec::new();
     let mut last_signature: (Vec<EventId>, Vec<String>, u64) = (Vec::new(), Vec::new(), 0);
+    let mut observed_client_gen = crate::stores::nostr_client::client_generation();
 
     loop {
-        POLL_LIVE_NOTIFY.notified().await;
+        {
+            let poll_notify = POLL_LIVE_NOTIFY.notified();
+            let client_rebuilt =
+                crate::stores::nostr_client::wait_for_client_rebuild_signal(observed_client_gen);
+            tokio::select! {
+                _ = poll_notify => {}
+                _ = client_rebuilt => {
+                    log::debug!("polls:live waking on CLIENT_REBUILT");
+                }
+            }
+        }
         wait_until_coalescers_active().await;
         crate::platform::timer::sleep_ms(200).await;
 
@@ -965,6 +1008,7 @@ pub async fn run_poll_votes_live_loop() {
         // E11: Include `client_gen` + `session_gen` in the dedup signature so
         // client rebuilds always re-arm `polls:live` on the new pool.
         let (client_gen, maybe_client) = crate::stores::nostr_client::get_client_with_generation();
+        observed_client_gen = client_gen;
         let session_gen = crate::stores::auth_store::session_generation();
         let sig_gen = client_gen.wrapping_mul(31).wrapping_add(session_gen);
         let signature = (active_ids.clone(), poll_relays.clone(), sig_gen);

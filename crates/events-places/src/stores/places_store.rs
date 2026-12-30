@@ -13,6 +13,11 @@ pub static BTCMAP_CATALOG: GlobalSignal<Arc<Catalog>> = Signal::global(|| Arc::n
 pub static BTCMAP_CATALOG_KEY: GlobalSignal<String> = Signal::global(String::new);
 pub static BTCMAP_LAST_SYNC_SECS: GlobalSignal<u64> = Signal::global(|| 0);
 pub static VIEWPORT: GlobalSignal<Option<(f64, f64, f64)>> = Signal::global(|| None);
+
+/// Reset account-scoped Places viewport coordinates on logout.
+pub fn reset_account_state() {
+    *VIEWPORT.write() = None;
+}
 static FETCHED_GEOHASHES_CACHE: LazyLock<RwLock<HashSet<String>>> =
     LazyLock::new(|| RwLock::new(HashSet::new()));
 

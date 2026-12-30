@@ -1076,8 +1076,13 @@ impl NativeBridge {
                 }
             };
             rt.block_on(async move {
+                let (sub_complete_tx, sub_complete_rx) = mpsc::unbounded_channel();
                 let mut engine = Engine {
                     cmd_rx,
+                    sub_complete_tx,
+                    sub_complete_rx,
+                    session_gen: 0,
+                    next_subscribe_id: 0,
                     quic_endpoint: None,
                     moq_session: None,
                     pub_origin: None,
@@ -1091,6 +1096,7 @@ impl NativeBridge {
                     output_stream: None,
                     mixer_channels: Arc::new(StdMutex::new(Vec::new())),
                     announce_task: None,
+                    pending_subscribes: HashMap::new(),
                     subscribers: HashMap::new(),
                     is_muted: is_muted_clone,
                     encoding_shutdown: encoding_shutdown_clone,
@@ -1275,8 +1281,25 @@ impl Default for NativeBridge {
     }
 }
 
+/// Completion payload sent back to [`Engine`] from a background per-speaker
+/// MoQ ANNOUNCE wait task so waiting for unannounced speakers never stalls the
+/// main audio command loop.
+struct PendingSubscribeComplete {
+    session_gen: u64,
+    subscribe_id: u64,
+    pubkey: String,
+    result: Result<moq_lite::TrackConsumer, String>,
+    reply: oneshot::Sender<Result<(), String>>,
+}
+
 struct Engine {
     cmd_rx: mpsc::UnboundedReceiver<NativeCmd>,
+    sub_complete_tx: mpsc::UnboundedSender<PendingSubscribeComplete>,
+    sub_complete_rx: mpsc::UnboundedReceiver<PendingSubscribeComplete>,
+    /// Monotonic session epoch bumped on disconnect to discard stale async waits.
+    session_gen: u64,
+    /// Monotonic per-subscribe wait token so unsubscribe/re-subscribe cancels races.
+    next_subscribe_id: u64,
     quic_endpoint: Option<web_transport_quinn::quinn::Endpoint>,
     moq_session: Option<moq_lite::Session>,
     /// Dedicated publish origin (outgoing local speaker broadcasts only).
@@ -1294,6 +1317,8 @@ struct Engine {
     output_stream: Option<cpal::Stream>,
     mixer_channels: Arc<StdMutex<Vec<MixerChannel>>>,
     announce_task: Option<tokio::task::AbortHandle>,
+    /// In-flight async ANNOUNCE wait tasks keyed by speaker pubkey.
+    pending_subscribes: HashMap<String, (u64, tokio::task::AbortHandle)>,
     subscribers: HashMap<String, SubState>,
     is_muted: Arc<AtomicBool>,
     encoding_shutdown: Arc<AtomicBool>,
@@ -1327,9 +1352,21 @@ fn replace_subscriber(subscribers: &mut HashMap<String, SubState>, pubkey: &str,
 
 impl Engine {
     async fn run(&mut self) {
-        while let Some(cmd) = self.cmd_rx.recv().await {
-            self.handle_cmd(cmd).await;
+        loop {
+            tokio::select! {
+                biased;
+                cmd = self.cmd_rx.recv() => {
+                    match cmd {
+                        Some(cmd) => self.handle_cmd(cmd).await,
+                        None => break,
+                    }
+                }
+                Some(done) = self.sub_complete_rx.recv() => {
+                    self.finish_pending_subscribe(done);
+                }
+            }
         }
+        self.do_disconnect();
     }
 
     async fn handle_cmd(&mut self, cmd: NativeCmd) {
@@ -1387,9 +1424,12 @@ impl Engine {
                 let _ = reply.send(result);
             }
             NativeCmd::SubscribeToParticipant { pubkey, reply } => {
-                let _ = reply.send(self.do_subscribe(&pubkey).await);
+                self.start_subscribe(pubkey, reply);
             }
             NativeCmd::UnsubscribeFromParticipant { pubkey, reply } => {
+                if let Some((_, handle)) = self.pending_subscribes.remove(&pubkey) {
+                    handle.abort();
+                }
                 if let Some(sub) = self.subscribers.remove(&pubkey) {
                     sub._decode_task.abort();
                 }
@@ -1873,27 +1913,85 @@ impl Engine {
         Ok(())
     }
 
-    async fn do_subscribe(&mut self, pubkey: &str) -> Result<(), String> {
-        let origin = self.sub_origin.as_ref().ok_or("Not connected")?.clone();
+    fn start_subscribe(
+        &mut self,
+        pubkey: String,
+        reply: oneshot::Sender<Result<(), String>>,
+    ) {
+        let Some(origin) = self.sub_origin.as_ref().cloned() else {
+            let _ = reply.send(Err("Not connected".to_string()));
+            return;
+        };
+        if let Some((_, prev_wait)) = self.pending_subscribes.remove(&pubkey) {
+            prev_wait.abort();
+        }
         let consumer = origin.consume();
-        let broadcast_consumer = if let Some(bc) = consumer.get_broadcast(pubkey) {
-            bc
-        } else {
-            // Wait up to 5s for the MoQ broadcast ANNOUNCE to arrive (avoids
-            // failing immediately on late-joiner announce races).
-            tokio::time::timeout(
+        if let Some(broadcast_consumer) = consumer.get_broadcast(&pubkey) {
+            let res = broadcast_consumer
+                .subscribe_track(&moq_lite::Track::new("audio/data"))
+                .map_err(|e| format!("Subscribe failed: {}", e))
+                .and_then(|track| self.attach_subscriber(&pubkey, track));
+            let _ = reply.send(res);
+            return;
+        }
+
+        // Wait asynchronously for the MoQ broadcast ANNOUNCE (bounded to 5s) so
+        // mute/leave/speaking commands keep flowing through the main engine loop.
+        self.next_subscribe_id = self.next_subscribe_id.wrapping_add(1);
+        let subscribe_id = self.next_subscribe_id;
+        let session_gen = self.session_gen;
+        let pubkey_wait = pubkey.clone();
+        let tx = self.sub_complete_tx.clone();
+        let wait_task = tokio::spawn(async move {
+            let result = match tokio::time::timeout(
                 std::time::Duration::from_secs(5),
-                consumer.announced_broadcast(pubkey),
+                consumer.announced_broadcast(&pubkey_wait),
             )
             .await
-            .map_err(|_| "Timed out waiting for speaker broadcast".to_string())?
-            .ok_or_else(|| "Broadcast not found".to_string())?
-        };
+            {
+                Ok(Some(bc)) => bc
+                    .subscribe_track(&moq_lite::Track::new("audio/data"))
+                    .map_err(|e| format!("Subscribe failed: {}", e)),
+                Ok(None) => Err("Broadcast not found".to_string()),
+                Err(_) => Err("Timed out waiting for speaker broadcast".to_string()),
+            };
+            let _ = tx.send(PendingSubscribeComplete {
+                session_gen,
+                subscribe_id,
+                pubkey: pubkey_wait,
+                result,
+                reply,
+            });
+        });
+        self.pending_subscribes
+            .insert(pubkey, (subscribe_id, wait_task.abort_handle()));
+    }
 
-        let track_consumer = broadcast_consumer
-            .subscribe_track(&moq_lite::Track::new("audio/data"))
-            .map_err(|e| format!("Subscribe failed: {}", e))?;
+    fn finish_pending_subscribe(&mut self, done: PendingSubscribeComplete) {
+        if done.session_gen != self.session_gen {
+            let _ = done.reply.send(Err("Session disconnected".to_string()));
+            return;
+        }
+        let still_current = self
+            .pending_subscribes
+            .get(&done.pubkey)
+            .is_some_and(|(id, _)| *id == done.subscribe_id);
+        if !still_current {
+            let _ = done.reply.send(Err("Subscribe cancelled".to_string()));
+            return;
+        }
+        self.pending_subscribes.remove(&done.pubkey);
+        let outcome = done
+            .result
+            .and_then(|track| self.attach_subscriber(&done.pubkey, track));
+        let _ = done.reply.send(outcome);
+    }
 
+    fn attach_subscriber(
+        &mut self,
+        pubkey: &str,
+        track_consumer: moq_lite::TrackConsumer,
+    ) -> Result<(), String> {
         self.ensure_output_mixer()?;
 
         let ring_buf: Arc<SpscSampleRing> =
@@ -2030,6 +2128,10 @@ impl Engine {
     }
 
     fn do_disconnect(&mut self) {
+        self.session_gen = self.session_gen.wrapping_add(1);
+        for (_, handle) in self.pending_subscribes.drain().map(|(_, v)| v) {
+            handle.abort();
+        }
         self.encoding_shutdown.store(true, Ordering::Relaxed);
         self.input_stream = None;
         self.output_stream = None;
@@ -2753,5 +2855,102 @@ mod tests {
         // Publish origin exposes the broadcast; subscribe origin stays clean (no local echo).
         assert!(pub_origin.consume().get_broadcast(my_pk.as_str()).is_some());
         assert!(sub_origin.consume().get_broadcast(my_pk.as_str()).is_none());
+    }
+
+    #[tokio::test]
+    async fn pending_subscribe_does_not_block_engine_command_loop() {
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (sub_complete_tx, sub_complete_rx) = mpsc::unbounded_channel();
+        let sub_origin = moq_lite::Origin::random().produce();
+        let is_muted = Arc::new(AtomicBool::new(true));
+        let mut engine = Engine {
+            cmd_rx,
+            sub_complete_tx,
+            sub_complete_rx,
+            session_gen: 1,
+            next_subscribe_id: 0,
+            quic_endpoint: None,
+            moq_session: None,
+            pub_origin: None,
+            sub_origin: Some(sub_origin),
+            local_pubkey: Some("aa".repeat(32)),
+            broadcast: None,
+            catalog_track: None,
+            track: None,
+            input_stream: None,
+            selected_input_device: None,
+            output_stream: None,
+            mixer_channels: Arc::new(StdMutex::new(Vec::new())),
+            announce_task: None,
+            pending_subscribes: HashMap::new(),
+            subscribers: HashMap::new(),
+            is_muted: is_muted.clone(),
+            encoding_shutdown: Arc::new(AtomicBool::new(false)),
+            publishing_armed: false,
+            mic_level: Arc::new(AtomicU32::new(0)),
+            participant_levels: Arc::new(StdMutex::new(HashMap::new())),
+            participant_volumes: Arc::new(StdMutex::new(HashMap::new())),
+            master_volume: Arc::new(AtomicU32::new(1.0f32.to_bits())),
+            is_deafened: Arc::new(AtomicBool::new(false)),
+            announced_participants: Arc::new(StdMutex::new(HashSet::new())),
+            last_frame_ms: Arc::new(StdMutex::new(HashMap::new())),
+        };
+
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async move {
+                let engine_task = tokio::task::spawn_local(async move {
+                    engine.run().await;
+                });
+
+                // Subscribe to an unannounced speaker (would previously block Engine for 5s).
+                let (sub_tx, sub_rx) = oneshot::channel();
+                cmd_tx
+                    .send(NativeCmd::SubscribeToParticipant {
+                        pubkey: "bb".repeat(32),
+                        reply: sub_tx,
+                    })
+                    .unwrap();
+
+                // A mute command sent right behind it must complete well under 500ms, NOT wait 5s.
+                let (mute_tx, mute_rx) = oneshot::channel();
+                cmd_tx
+                    .send(NativeCmd::SetMuted {
+                        muted: false,
+                        reply: mute_tx,
+                    })
+                    .unwrap();
+                let mute_res = tokio::time::timeout(std::time::Duration::from_millis(500), mute_rx)
+                    .await
+                    .expect("SetMuted must not be blocked by pending 5s subscribe wait")
+                    .expect("SetMuted reply channel");
+                assert!(mute_res.is_ok());
+                assert!(!is_muted.load(Ordering::Relaxed));
+
+                // Disconnect must also complete immediately and cancel the pending subscribe wait.
+                let (disc_tx, disc_rx) = oneshot::channel();
+                cmd_tx
+                    .send(NativeCmd::Disconnect { reply: disc_tx })
+                    .unwrap();
+                let disc_res = tokio::time::timeout(std::time::Duration::from_millis(500), disc_rx)
+                    .await
+                    .expect("Disconnect must not be blocked by pending 5s subscribe wait")
+                    .expect("Disconnect reply channel");
+                assert!(disc_res.is_ok());
+
+                // The aborted subscribe waiter drops or errors promptly instead of hanging 5s.
+                let sub_outcome =
+                    tokio::time::timeout(std::time::Duration::from_millis(500), sub_rx)
+                        .await
+                        .expect("cancelled subscribe must wake caller immediately");
+                assert!(
+                    sub_outcome.is_err() || sub_outcome.unwrap().is_err(),
+                    "cancelled subscribe must not succeed"
+                );
+
+                drop(cmd_tx);
+                let _ = engine_task.await;
+            })
+            .await;
     }
 }

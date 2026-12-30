@@ -80,9 +80,15 @@ pub fn DvmJobRunnerSheet(
             .ok()
             .filter(|&s| s > 0)
             .map(|s| s.saturating_mul(1000));
+        let raw_value = input_value.peek().clone();
+        let raw_input_type = input_type.peek().clone();
+        if let Err(err) = dvm_store::build_dvm_input_tag(&raw_value, &raw_input_type) {
+            live_status.set(DvmJobStatus::Error(err));
+            return;
+        }
         let job_input = DvmJobInput {
-            value: input_value.peek().clone(),
-            input_type: input_type.peek().clone(),
+            value: raw_value,
+            input_type: raw_input_type,
             params,
             bid_msats,
         };
@@ -230,7 +236,7 @@ pub fn DvmJobRunnerSheet(
                             rows: "4",
                             placeholder: match cur_input_type.as_str() {
                                 "url" => "https://...",
-                                "event" => "Event hex ID or nevent1...",
+                                "event" => "Event hex ID, note1..., or nevent1...",
                                 _ => if cur_kind == 5300 {
                                     "Optional topic or prompt (leave empty for default feed)..."
                                 } else {

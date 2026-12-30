@@ -30,7 +30,7 @@ use nostrblue_ui::toast::consume_toast;
 #[derive(Clone, Debug, PartialEq)]
 struct StagedSharedAttachment {
     id: u64,
-    file: PickedFile,
+    file: std::sync::Arc<PickedFile>,
     preview_url: Option<String>,
 }
 
@@ -112,7 +112,7 @@ pub fn NoteComposer(mode: NoteMode) -> Element {
                 };
                 StagedSharedAttachment {
                     id: (idx as u64) + 1,
-                    file,
+                    file: std::sync::Arc::new(file),
                     preview_url,
                 }
             })
@@ -661,46 +661,52 @@ pub fn NoteComposer(mode: NoteMode) -> Element {
                                 }
 
                                 div { class: "grid grid-cols-2 sm:grid-cols-3 gap-2",
-                                    for item in staged_shared_files.read().iter().cloned() {
-                                        {
-                                            let rm_id = item.id;
-                                            let size_lbl = format_bytes(item.file.bytes.len());
-                                            rsx! {
-                                                div {
-                                                    key: "sh-att-{item.id}",
-                                                    class: "relative rounded-xl border border-border bg-muted/30 overflow-hidden flex items-center gap-2 p-2",
-                                                    if let Some(ref prev) = item.preview_url {
-                                                        img {
-                                                            src: "{prev}",
-                                                            alt: "{item.file.name}",
-                                                            class: "w-10 h-10 rounded-lg object-cover shrink-0",
-                                                        }
-                                                    } else {
-                                                        div { class: "w-10 h-10 rounded-lg bg-muted flex items-center justify-center text-muted-foreground shrink-0",
-                                                            FileIcon { class: "w-4 h-4".to_string() }
-                                                        }
-                                                    }
-                                                    div { class: "min-w-0 flex-1",
-                                                        p { class: "text-xs font-medium text-foreground truncate", "{item.file.name}" }
-                                                        p { class: "text-[11px] text-muted-foreground", "{size_lbl}" }
-                                                    }
-                                                    button {
-                                                        r#type: "button",
-                                                        aria_label: "Remove shared attachment",
-                                                        disabled: *uploading_shared.read(),
-                                                        class: "p-1 rounded-full hover:bg-accent text-muted-foreground hover:text-foreground cursor-pointer shrink-0 disabled:opacity-50",
-                                                        onclick: move |_| {
-                                                            let mut list = staged_shared_files.write();
-                                                            if let Some(pos) = list.iter().position(|x| x.id == rm_id) {
-                                                                let removed = list.remove(pos);
-                                                                if let Some(ref u) = removed.preview_url {
-                                                                    crate::platform::download::revoke_object_url(Some(u));
-                                                                }
-                                                            }
-                                                        },
-                                                        XIcon { class: "w-3.5 h-3.5".to_string() }
-                                                    }
+                                    for (rm_id, file_name, size_lbl, prev_opt) in staged_shared_files
+                                        .read()
+                                        .iter()
+                                        .map(|item| {
+                                            (
+                                                item.id,
+                                                item.file.name.clone(),
+                                                format_bytes(item.file.bytes.len()),
+                                                item.preview_url.clone(),
+                                            )
+                                        })
+                                        .collect::<Vec<_>>()
+                                    {
+                                        div {
+                                            key: "sh-att-{rm_id}",
+                                            class: "relative rounded-xl border border-border bg-muted/30 overflow-hidden flex items-center gap-2 p-2",
+                                            if let Some(ref prev) = prev_opt {
+                                                img {
+                                                    src: "{prev}",
+                                                    alt: "{file_name}",
+                                                    class: "w-10 h-10 rounded-lg object-cover shrink-0",
                                                 }
+                                            } else {
+                                                div { class: "w-10 h-10 rounded-lg bg-muted flex items-center justify-center text-muted-foreground shrink-0",
+                                                    FileIcon { class: "w-4 h-4".to_string() }
+                                                }
+                                            }
+                                            div { class: "min-w-0 flex-1",
+                                                p { class: "text-xs font-medium text-foreground truncate", "{file_name}" }
+                                                p { class: "text-[11px] text-muted-foreground", "{size_lbl}" }
+                                            }
+                                            button {
+                                                r#type: "button",
+                                                aria_label: "Remove shared attachment",
+                                                disabled: *uploading_shared.read(),
+                                                class: "p-1 rounded-full hover:bg-accent text-muted-foreground hover:text-foreground cursor-pointer shrink-0 disabled:opacity-50",
+                                                onclick: move |_| {
+                                                    let mut list = staged_shared_files.write();
+                                                    if let Some(pos) = list.iter().position(|x| x.id == rm_id) {
+                                                        let removed = list.remove(pos);
+                                                        if let Some(ref u) = removed.preview_url {
+                                                            crate::platform::download::revoke_object_url(Some(u));
+                                                        }
+                                                    }
+                                                },
+                                                XIcon { class: "w-3.5 h-3.5".to_string() }
                                             }
                                         }
                                     }
@@ -749,16 +755,16 @@ pub fn NoteComposer(mode: NoteMode) -> Element {
                                                         .starts_with("image/");
                                                     let res = if is_image {
                                                         blossom_store::upload_image_with_meta(
-                                                            item.file.bytes,
-                                                            item.file.mime_type,
+                                                            item.file.bytes.clone(),
+                                                            item.file.mime_type.clone(),
                                                             85,
                                                             explicit_server.clone(),
                                                         )
                                                         .await
                                                     } else {
                                                         blossom_store::upload_file_with_meta(
-                                                            item.file.bytes,
-                                                            item.file.mime_type,
+                                                            item.file.bytes.clone(),
+                                                            item.file.mime_type.clone(),
                                                             explicit_server.clone(),
                                                         )
                                                         .await

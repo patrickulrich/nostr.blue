@@ -527,12 +527,19 @@ pub fn TranscriptSkeleton() -> Element {
         }
     }
 }
-/// Parse transcript content based on type
+/// Parse transcript content based on MIME type (ignoring parameters like `; charset=utf-8`).
 fn parse_transcript(content: &str, transcript_type: &str) -> Vec<TranscriptCue> {
-    match transcript_type {
+    let mime = transcript_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match mime.as_str() {
         "text/vtt" => parse_vtt(content),
-        "application/x-subrip" => parse_srt(content),
+        "application/x-subrip" | "application/srt" | "text/srt" => parse_srt(content),
         "application/json" => parse_json_transcript(content),
+        "text/html" => parse_html_transcript(content),
         _ => parse_plain_text(content),
     }
 }
@@ -638,6 +645,251 @@ fn parse_plain_text(content: &str) -> Vec<TranscriptCue> {
         })
         .collect()
 }
+
+/// Remove `<tag ...>...</tag>` blocks (case-insensitive) such as `<script>` and `<style>`.
+fn strip_html_tag_blocks(input: &str, tag: &str) -> String {
+    let open_pat = format!("<{tag}");
+    let close_pat = format!("</{tag}");
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while !rest.is_empty() {
+        let lower = rest.to_ascii_lowercase();
+        let Some(start) = lower.find(&open_pat) else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..start]);
+        let after_open = &lower[start + open_pat.len()..];
+        if let Some(close_rel) = after_open.find(&close_pat) {
+            let after_close_tag = &after_open[close_rel + close_pat.len()..];
+            if let Some(gt) = after_close_tag.find('>') {
+                let skip = start + open_pat.len() + close_rel + close_pat.len() + gt + 1;
+                rest = &rest[skip..];
+                continue;
+            }
+        }
+        // Unclosed block: drop remainder safely.
+        break;
+    }
+    out
+}
+
+/// Decode common HTML entities and numeric character references in transcript text.
+fn decode_html_entities(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.char_indices().peekable();
+    while let Some((idx, ch)) = chars.next() {
+        if ch != '&' {
+            out.push(ch);
+            continue;
+        }
+        let rest = &input[idx + 1..];
+        if let Some(semi) = rest.find(';').filter(|&p| p <= 12) {
+            let entity = &rest[..semi];
+            let decoded = match entity {
+                "amp" => Some("&".to_string()),
+                "lt" => Some("<".to_string()),
+                "gt" => Some(">".to_string()),
+                "quot" => Some("\"".to_string()),
+                "apos" | "#39" | "#x27" | "#X27" => Some("'".to_string()),
+                "nbsp" => Some(" ".to_string()),
+                "mdash" => Some("\u{2014}".to_string()),
+                "ndash" => Some("\u{2013}".to_string()),
+                "hellip" => Some("\u{2026}".to_string()),
+                s if s.starts_with("#x") || s.starts_with("#X") => u32::from_str_radix(&s[2..], 16)
+                    .ok()
+                    .and_then(char::from_u32)
+                    .map(|c| c.to_string()),
+                s if s.starts_with('#') => s[1..]
+                    .parse::<u32>()
+                    .ok()
+                    .and_then(char::from_u32)
+                    .map(|c| c.to_string()),
+                _ => None,
+            };
+            if let Some(replacement) = decoded {
+                out.push_str(&replacement);
+                let end = idx + 1 + semi + 1;
+                while let Some(&(next_i, _)) = chars.peek() {
+                    if next_i < end {
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                continue;
+            }
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Strip HTML tags from a fragment and collapse runs of whitespace.
+fn html_fragment_to_plain_text(fragment: &str) -> String {
+    let mut text = String::with_capacity(fragment.len());
+    let mut in_tag = false;
+    for ch in fragment.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => {
+                in_tag = false;
+                text.push(' ');
+            }
+            _ if !in_tag => text.push(ch),
+            _ => {}
+        }
+    }
+    decode_html_entities(&text)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Parse Podcasting 2.0 `text/html` transcripts safely into plain-text cues.
+///
+/// Supports the Podcasting 2.0 HTML transcript pattern (`<cite>Speaker:</cite>`,
+/// `<time>0:15</time>`, `<p>...</p>`) as well as generic `<p>`/`<div>`/`<li>`/`<br>`
+/// HTML documents while stripping `<script>`/`<style>` blocks and decoding entities.
+fn parse_html_transcript(content: &str) -> Vec<TranscriptCue> {
+    let no_scripts = strip_html_tag_blocks(content, "script");
+    let cleaned = strip_html_tag_blocks(&no_scripts, "style");
+
+    // Tokenize into `(tag_lower, is_close)` and text spans so `<cite>`, `<time>`,
+    // and block separators (`<p>`, `<div>`, `<li>`, `<br>`, `<h1..6>`) are handled accurately.
+    let mut cues: Vec<TranscriptCue> = Vec::new();
+    let mut pending_speaker: Option<String> = None;
+    let mut pending_time: Option<f64> = None;
+    let mut current_buf = String::new();
+    let mut capture_mode: Option<&'static str> = None; // Some("cite") | Some("time")
+    let mut capture_buf = String::new();
+
+    let flush_cue = |buf: &mut String,
+                         speaker: &mut Option<String>,
+                         time: &mut Option<f64>,
+                         cues: &mut Vec<TranscriptCue>| {
+        let plain = decode_html_entities(buf)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        buf.clear();
+        if plain.is_empty() {
+            return;
+        }
+        let (inline_speaker, text) = if speaker.is_some() {
+            (speaker.take(), plain)
+        } else {
+            extract_speaker(&plain)
+        };
+        if text.is_empty() {
+            return;
+        }
+        let idx = cues.len();
+        let start_time = time.take().unwrap_or_else(|| {
+            cues.last()
+                .map(|prev| prev.end_time)
+                .unwrap_or(idx as f64 * 5.0)
+        });
+        cues.push(TranscriptCue {
+            start_time,
+            end_time: start_time + 5.0,
+            text,
+            speaker: inline_speaker,
+        });
+    };
+
+    let bytes = cleaned.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'<'
+            && let Some(rel_end) = cleaned[i..].find('>')
+        {
+            let raw_tag = cleaned[i + 1..i + rel_end].trim();
+            i += rel_end + 1;
+            let is_close = raw_tag.starts_with('/');
+            let tag_name = raw_tag
+                .trim_start_matches('/')
+                .split(|c: char| c.is_whitespace() || c == '/')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+
+            match (tag_name.as_str(), is_close) {
+                ("cite", false) => {
+                    flush_cue(&mut current_buf, &mut pending_speaker, &mut pending_time, &mut cues);
+                    capture_mode = Some("cite");
+                    capture_buf.clear();
+                }
+                ("cite", true) => {
+                    if capture_mode == Some("cite") {
+                        let s = html_fragment_to_plain_text(&capture_buf)
+                            .trim_end_matches(':')
+                            .trim()
+                            .to_string();
+                        if !s.is_empty() {
+                            pending_speaker = Some(s);
+                        }
+                        capture_mode = None;
+                        capture_buf.clear();
+                    }
+                }
+                ("time", false) => {
+                    capture_mode = Some("time");
+                    capture_buf.clear();
+                }
+                ("time", true) => {
+                    if capture_mode == Some("time") {
+                        let ts = html_fragment_to_plain_text(&capture_buf);
+                        if ts.contains(':') {
+                            pending_time = Some(parse_vtt_timestamp(&ts));
+                        } else if let Ok(secs) = ts.parse::<f64>()
+                            && secs.is_finite()
+                            && secs >= 0.0
+                        {
+                            pending_time = Some(secs);
+                        }
+                        capture_mode = None;
+                        capture_buf.clear();
+                    }
+                }
+                ("p" | "div" | "li" | "br" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6", _) => {
+                    if capture_mode.is_none() {
+                        flush_cue(
+                            &mut current_buf,
+                            &mut pending_speaker,
+                            &mut pending_time,
+                            &mut cues,
+                        );
+                    }
+                }
+                _ => {
+                    if capture_mode.is_none() {
+                        current_buf.push(' ');
+                    }
+                }
+            }
+            continue;
+        }
+        // Advance one UTF-8 char.
+        let ch = cleaned[i..].chars().next().unwrap_or(' ');
+        i += ch.len_utf8();
+        if capture_mode.is_some() {
+            capture_buf.push(ch);
+        } else {
+            current_buf.push(ch);
+        }
+    }
+    flush_cue(&mut current_buf, &mut pending_speaker, &mut pending_time, &mut cues);
+
+    // Refine each cue's end_time when the following cue carries an explicit later timestamp.
+    for idx in 0..cues.len().saturating_sub(1) {
+        let next_start = cues[idx + 1].start_time;
+        if next_start > cues[idx].start_time {
+            cues[idx].end_time = next_start;
+        }
+    }
+    cues
+}
 /// Extract speaker name from VTT voice tag or "Speaker: " prefix
 fn extract_speaker(text: &str) -> (Option<String>, String) {
     if text.starts_with("<v ")
@@ -663,4 +915,50 @@ fn extract_speaker(text: &str) -> (Option<String>, String) {
         }
     }
     (None, text.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_transcript_supports_text_html_with_speakers_times_and_sanitization() {
+        let html = r#"
+            <html><head><style>.x { color: red; }</style><script>alert(1)</script></head>
+            <body>
+                <cite>Alice:</cite> <time>00:01:05</time>
+                <p>Welcome &amp; thanks for listening!</p>
+                <cite>Bob</cite> <time>00:02:10</time>
+                <p>Glad to be here.</p>
+            </body></html>
+        "#;
+        let cues = parse_transcript(html, "text/html; charset=utf-8");
+        assert_eq!(cues.len(), 2);
+        assert_eq!(cues[0].speaker.as_deref(), Some("Alice"));
+        assert_eq!(cues[0].start_time, 65.0);
+        assert_eq!(cues[0].end_time, 130.0);
+        assert_eq!(cues[0].text, "Welcome & thanks for listening!");
+        assert_eq!(cues[1].speaker.as_deref(), Some("Bob"));
+        assert_eq!(cues[1].start_time, 130.0);
+        assert_eq!(cues[1].text, "Glad to be here.");
+        assert!(!cues.iter().any(|c| c.text.contains("alert")));
+        assert!(!cues.iter().any(|c| c.text.contains("color: red")));
+    }
+
+    #[test]
+    fn parse_transcript_supports_srt_and_parameterized_vtt_mime() {
+        let srt = "1\n00:00:01,000 --> 00:00:04,500\nHost: Hello SRT\n";
+        let srt_cues = parse_transcript(srt, "application/srt");
+        assert_eq!(srt_cues.len(), 1);
+        assert_eq!(srt_cues[0].start_time, 1.0);
+        assert_eq!(srt_cues[0].end_time, 4.5);
+        assert_eq!(srt_cues[0].speaker.as_deref(), Some("Host"));
+        assert_eq!(srt_cues[0].text, "Hello SRT");
+
+        let vtt = "WEBVTT\n\n00:00:02.000 --> 00:00:05.000\n<v Jane>Hello VTT</v>\n";
+        let vtt_cues = parse_transcript(vtt, "text/vtt; charset=utf-8");
+        assert_eq!(vtt_cues.len(), 1);
+        assert_eq!(vtt_cues[0].speaker.as_deref(), Some("Jane"));
+        assert_eq!(vtt_cues[0].text, "Hello VTT");
+    }
 }

@@ -7,6 +7,7 @@
 use std::sync::Once;
 
 use dioxus::prelude::*;
+use nostr::event::Event as NostrEvent;
 use nostrblue_core::lifecycle;
 
 use crate::components::lazy_vertical::LazyVerticalBoundary;
@@ -102,6 +103,11 @@ pub enum ShopChunkArgs {
     ProductViewer { naddr: String },
     CollectionViewer { naddr: String },
     Nip15AddressViewer { naddr: String, kind: u16 },
+    ProductCard { product: Box<nostrblue_core::utils::nips::nip99::Product> },
+    Nip15StallCard { event: Box<NostrEvent> },
+    Nip15ProductCard { event: Box<NostrEvent> },
+    Nip15MarketplaceCard { event: Box<NostrEvent> },
+    Nip15AuctionCard { event: Box<NostrEvent> },
 }
 
 fn render_shop_chunk(args: ShopChunkArgs) -> Element {
@@ -144,6 +150,54 @@ fn render_shop_chunk(args: ShopChunkArgs) -> Element {
         }
         ShopChunkArgs::Nip15AddressViewer { naddr, kind } => {
             rsx! { nostrblue_shop::components::shop::Nip15AddressViewer { naddr, kind } }
+        }
+        ShopChunkArgs::ProductCard { product } => {
+            rsx! { nostrblue_shop::components::shop::ProductCard { product: *product } }
+        }
+        ShopChunkArgs::Nip15StallCard { event } => {
+            if let Ok(stall) = nostrblue_protocol::nip15::parse_stall(&event) {
+                rsx! {
+                    nostrblue_shop::components::shop::Nip15StallCard {
+                        stall,
+                        compact: true,
+                    }
+                }
+            } else {
+                rsx! {}
+            }
+        }
+        ShopChunkArgs::Nip15ProductCard { event } => {
+            if let Ok(product) = nostrblue_protocol::nip15::parse_product(&event) {
+                rsx! {
+                    nostrblue_shop::components::shop::Nip15ProductCard {
+                        product,
+                        compact: true,
+                    }
+                }
+            } else {
+                rsx! {}
+            }
+        }
+        ShopChunkArgs::Nip15MarketplaceCard { event } => {
+            if let Ok(marketplace) = nostrblue_protocol::nip15::parse_marketplace(&event) {
+                rsx! {
+                    nostrblue_shop::components::shop::Nip15MarketplaceCard { marketplace }
+                }
+            } else {
+                rsx! {}
+            }
+        }
+        ShopChunkArgs::Nip15AuctionCard { event } => {
+            if let Ok(auction) = nostrblue_protocol::nip15::parse_auction(&event) {
+                rsx! {
+                    nostrblue_shop::components::shop::Nip15AuctionCard {
+                        auction,
+                        auto_load_bids: false,
+                    }
+                }
+            } else {
+                rsx! {}
+            }
         }
     }
 }
@@ -415,6 +469,66 @@ pub fn Nip15AddressViewerLazy(naddr: String, kind: u16) -> Element {
             loader: SHOP_LOADER,
             args: ShopChunkArgs::Nip15AddressViewer { naddr, kind },
             label: "Marketplace Listing".to_string(),
+        }
+    }
+}
+
+#[component]
+pub fn ProductCardLazy(product: nostrblue_core::utils::nips::nip99::Product) -> Element {
+    rsx! {
+        LazyVerticalBoundary {
+            loader: SHOP_LOADER,
+            args: ShopChunkArgs::ProductCard { product: Box::new(product) },
+            label: "Product".to_string(),
+            compact: true,
+        }
+    }
+}
+
+#[component]
+pub fn Nip15StallCardLazy(event: Box<NostrEvent>) -> Element {
+    rsx! {
+        LazyVerticalBoundary {
+            loader: SHOP_LOADER,
+            args: ShopChunkArgs::Nip15StallCard { event },
+            label: "Stall".to_string(),
+            compact: true,
+        }
+    }
+}
+
+#[component]
+pub fn Nip15ProductCardLazy(event: Box<NostrEvent>) -> Element {
+    rsx! {
+        LazyVerticalBoundary {
+            loader: SHOP_LOADER,
+            args: ShopChunkArgs::Nip15ProductCard { event },
+            label: "Product".to_string(),
+            compact: true,
+        }
+    }
+}
+
+#[component]
+pub fn Nip15MarketplaceCardLazy(event: Box<NostrEvent>) -> Element {
+    rsx! {
+        LazyVerticalBoundary {
+            loader: SHOP_LOADER,
+            args: ShopChunkArgs::Nip15MarketplaceCard { event },
+            label: "Marketplace".to_string(),
+            compact: true,
+        }
+    }
+}
+
+#[component]
+pub fn Nip15AuctionCardLazy(event: Box<NostrEvent>) -> Element {
+    rsx! {
+        LazyVerticalBoundary {
+            loader: SHOP_LOADER,
+            args: ShopChunkArgs::Nip15AuctionCard { event },
+            label: "Auction".to_string(),
+            compact: true,
         }
     }
 }

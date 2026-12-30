@@ -9,7 +9,9 @@ use crate::services::podcast_index::{Episode as PodcastIndexEpisode, PodcastFeed
 use crate::services::podcast_rss::{RssEpisode, RssPodcast};
 use crate::stores::music_player::MusicTrack;
 use crate::stores::nostr_music::{PodcastAddr, TrackSource};
-use crate::utils::podcast::{Person, PodcastEpisode, Soundbite, TranscriptRef, ValueBlock};
+use crate::utils::podcast::{
+    FundingLink, Person, PodcastEpisode, Soundbite, TranscriptRef, ValueBlock,
+};
 
 /// Unified podcast episode for display and playback.
 #[derive(Clone, Debug, PartialEq)]
@@ -56,6 +58,8 @@ pub struct DisplayEpisode {
     pub location: Option<String>,
     /// Alternate enclosures (`podcast:alternateEnclosure`)
     pub alternate_enclosures: Vec<crate::services::podcast_rss::AlternateEnclosure>,
+    /// Episode-level (or inherited channel-level) funding links (`podcast:funding`)
+    pub funding: Vec<FundingLink>,
     /// Whether this is a live streaming episode
     pub is_live: bool,
 }
@@ -102,6 +106,7 @@ impl DisplayEpisode {
             persons: Vec::new(),
             location: None,
             alternate_enclosures: Vec::new(),
+            funding: Vec::new(),
             is_live: false,
         }
     }
@@ -141,9 +146,18 @@ impl DisplayEpisode {
             value: episode.value.clone().or(podcast.value.clone()),
             transcripts: episode.transcripts.clone(),
             soundbites: episode.soundbites.clone(),
-            persons: episode.persons.clone(),
+            persons: if episode.persons.is_empty() {
+                podcast.persons.clone()
+            } else {
+                episode.persons.clone()
+            },
             location: episode.location.clone(),
             alternate_enclosures: episode.alternate_enclosures.clone(),
+            funding: if episode.funding.is_empty() {
+                podcast.funding.clone()
+            } else {
+                episode.funding.clone()
+            },
             is_live: false,
         }
     }
@@ -217,8 +231,20 @@ impl DisplayEpisode {
                 }
                 Some(Person {
                     name: name.to_string(),
-                    role: p.role.clone(),
-                    group: p.group.clone(),
+                    role: p
+                        .role
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .or_else(|| Some("host".to_string())),
+                    group: p
+                        .group
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .or_else(|| Some("cast".to_string())),
                     img: p.img.clone(),
                     href: p.href.clone(),
                 })
@@ -267,7 +293,7 @@ impl DisplayEpisode {
                         .unwrap_or_else(|| "keysend".to_string()),
                     suggested: model
                         .and_then(|m| m.suggested.as_ref())
-                        .and_then(|s| s.parse().ok()),
+                        .and_then(|s| crate::utils::podcast::parse_suggested_btc(s)),
                     recipients: v
                         .destinations
                         .iter()
@@ -291,6 +317,26 @@ impl DisplayEpisode {
             persons,
             location: None,
             alternate_enclosures: Vec::new(),
+            funding: feed
+                .funding
+                .as_ref()
+                .and_then(|f| {
+                    let url = f.url.as_deref()?.trim();
+                    if url.is_empty() {
+                        return None;
+                    }
+                    Some(FundingLink {
+                        url: url.to_string(),
+                        name: f
+                            .message
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(String::from),
+                    })
+                })
+                .into_iter()
+                .collect(),
             is_live: false,
         }
     }
@@ -347,4 +393,183 @@ fn parse_rfc2822_to_timestamp(date_str: &str) -> Option<u64> {
         return if ts >= 0 { Some(ts as u64) } else { None };
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::services::podcast_index::{
+        Episode as PiEpisode, FundingInfo, PersonInfo, PodcastFeed, ValueBlock as PiValueBlock,
+        ValueDestination, ValueModel,
+    };
+
+    fn sample_rss_podcast() -> RssPodcast {
+        RssPodcast {
+            guid: "show-guid".into(),
+            title: "Test Show".into(),
+            description: None,
+            author: None,
+            image: None,
+            link: None,
+            language: None,
+            categories: Vec::new(),
+            episodes: Vec::new(),
+            feed_url: "https://example.com/feed.xml".into(),
+            funding: vec![FundingLink {
+                url: "https://example.com/show-donate".into(),
+                name: Some("Support Show".into()),
+            }],
+            value: None,
+            locked: false,
+            medium: None,
+            persons: vec![Person {
+                name: "Show Host".into(),
+                role: Some("host".into()),
+                group: Some("cast".into()),
+                img: None,
+                href: None,
+            }],
+            trailer: None,
+            license: None,
+            podroll: Vec::new(),
+            explicit: false,
+        }
+    }
+
+    fn sample_rss_episode() -> RssEpisode {
+        RssEpisode {
+            guid: "ep-1".into(),
+            title: "Episode 1".into(),
+            description: None,
+            enclosure_url: "https://example.com/ep1.mp3".into(),
+            enclosure_type: "audio/mpeg".into(),
+            enclosure_length: None,
+            pub_date: None,
+            duration: Some(600),
+            image: None,
+            season: None,
+            episode_number: None,
+            episode_type: None,
+            chapters_url: None,
+            transcripts: Vec::new(),
+            soundbites: Vec::new(),
+            persons: Vec::new(),
+            value: None,
+            location: None,
+            alternate_enclosures: Vec::new(),
+            funding: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn from_rss_episode_inherits_channel_persons_and_funding_when_item_omits_them() {
+        let podcast = sample_rss_podcast();
+        let episode = sample_rss_episode();
+        let display = DisplayEpisode::from_rss_episode(&episode, &podcast);
+        assert_eq!(display.persons.len(), 1);
+        assert_eq!(display.persons[0].name, "Show Host");
+        assert_eq!(display.funding.len(), 1);
+        assert_eq!(display.funding[0].url, "https://example.com/show-donate");
+    }
+
+    #[test]
+    fn from_rss_episode_prefers_item_persons_and_funding_when_present() {
+        let podcast = sample_rss_podcast();
+        let mut episode = sample_rss_episode();
+        episode.persons = vec![Person {
+            name: "Special Guest".into(),
+            role: Some("guest".into()),
+            group: Some("cast".into()),
+            img: None,
+            href: None,
+        }];
+        episode.funding = vec![FundingLink {
+            url: "https://example.com/ep-sponsor".into(),
+            name: Some("Sponsor Ep 1".into()),
+        }];
+        let display = DisplayEpisode::from_rss_episode(&episode, &podcast);
+        assert_eq!(display.persons.len(), 1);
+        assert_eq!(display.persons[0].name, "Special Guest");
+        assert_eq!(display.funding.len(), 1);
+        assert_eq!(display.funding[0].url, "https://example.com/ep-sponsor");
+    }
+
+    #[test]
+    fn from_podcast_index_episode_defaults_person_role_group_and_converts_suggested_btc() {
+        let feed = PodcastFeed {
+            id: 42,
+            title: "PI Show".into(),
+            url: "https://example.com/pi.xml".into(),
+            funding: Some(FundingInfo {
+                url: Some("https://example.com/fund".into()),
+                message: Some("Back the show".into()),
+            }),
+            value: Some(PiValueBlock {
+                model: Some(ValueModel {
+                    model_type: Some("lightning".into()),
+                    method: Some("keysend".into()),
+                    suggested: Some("0.00000005000".into()),
+                }),
+                destinations: vec![ValueDestination {
+                    name: Some("Host".into()),
+                    address: Some("03abcdef".into()),
+                    dest_type: Some("node".into()),
+                    split: Some(100),
+                    custom_key: None,
+                    custom_value: None,
+                    fee: None,
+                }],
+            }),
+            ..Default::default()
+        };
+        let ep = PiEpisode {
+            id: 100,
+            title: "PI Ep".into(),
+            guid: Some("pi-ep-100".into()),
+            description: None,
+            link: None,
+            enclosure_url: Some("https://example.com/pi.mp3".into()),
+            enclosure_type: None,
+            enclosure_length: None,
+            duration: Some(300),
+            image: None,
+            feed_image: None,
+            feed_id: Some(42),
+            feed_title: Some("PI Show".into()),
+            feed_url: Some("https://example.com/pi.xml".into()),
+            podcast_guid: None,
+            date_published: Some(1_700_000_000),
+            season: None,
+            episode: None,
+            episode_type: None,
+            feed_dead: None,
+            feed_duplicate_of: None,
+            status: None,
+            transcript_url: None,
+            transcripts: Vec::new(),
+            chapters_url: None,
+            soundbite: None,
+            soundbites: Vec::new(),
+            persons: vec![PersonInfo {
+                id: None,
+                name: Some("Alice".into()),
+                role: None,
+                group: Some("  ".into()),
+                href: None,
+                img: None,
+            }],
+            social_interact: Vec::new(),
+            value: None,
+        };
+        let display = DisplayEpisode::from_podcast_index_episode(&ep, &feed);
+        assert_eq!(display.persons.len(), 1);
+        assert_eq!(display.persons[0].role.as_deref(), Some("host"));
+        assert_eq!(display.persons[0].group.as_deref(), Some("cast"));
+        assert_eq!(display.funding.len(), 1);
+        assert_eq!(display.funding[0].url, "https://example.com/fund");
+        assert_eq!(
+            display.value.as_ref().and_then(|v| v.suggested_sats()),
+            Some(5)
+        );
+    }
 }

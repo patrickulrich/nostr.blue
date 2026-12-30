@@ -58,7 +58,12 @@ pub fn add_location_and_select(loc: SavedLocation, select: bool) -> usize {
         locs.len() - 1
     };
     if select {
+        let prev_idx = *SELECTED_LOCATION_INDEX.peek();
         *SELECTED_LOCATION_INDEX.write() = idx;
+        if prev_idx != idx {
+            super::weather_store::invalidate_in_flight_fetches();
+            *super::weather_store::WEATHER_ERROR.write() = None;
+        }
     }
     save_to_cache();
     if !is_gps {
@@ -96,6 +101,7 @@ pub fn remove_location(id: &str) {
     let mut locs = LOCATIONS.write();
     if let Some(pos) = locs.iter().position(|l| l.id == id) {
         let was_gps = locs[pos].is_current_gps;
+        let removed_id = locs[pos].id.clone();
         locs.remove(pos);
         let mut idx = SELECTED_LOCATION_INDEX.write();
         if locs.is_empty() {
@@ -107,6 +113,9 @@ pub fn remove_location(id: &str) {
         }
         drop(idx);
         drop(locs);
+        super::weather_store::invalidate_in_flight_fetches();
+        super::weather_store::evict_weather_cache_for_location(&removed_id);
+        *super::weather_store::WEATHER_ERROR.write() = None;
         save_to_cache();
         if !was_gps {
             super::notify_prefs_changed();
@@ -141,12 +150,17 @@ pub fn select_location(index: usize) {
     if len == 0 || index >= len {
         return;
     }
+    let prev_idx = *SELECTED_LOCATION_INDEX.peek();
     let is_gps = LOCATIONS
         .peek()
         .get(index)
         .map(|l| l.is_current_gps)
         .unwrap_or(true);
     *SELECTED_LOCATION_INDEX.write() = index;
+    if prev_idx != index {
+        super::weather_store::invalidate_in_flight_fetches();
+        *super::weather_store::WEATHER_ERROR.write() = None;
+    }
     save_to_cache();
     if !is_gps {
         super::notify_prefs_changed();
@@ -168,6 +182,18 @@ pub fn get_selected() -> Option<SavedLocation> {
     let locs = LOCATIONS.read();
     let idx = *SELECTED_LOCATION_INDEX.read();
     locs.get(idx).cloned()
+}
+
+/// Non-reactive lookup of the currently selected location ID (safe in async fetch guards).
+pub fn get_selected_id() -> Option<String> {
+    let locs = LOCATIONS.peek();
+    let idx = *SELECTED_LOCATION_INDEX.peek();
+    locs.get(idx).map(|l| l.id.clone())
+}
+
+/// Non-reactive check whether `id` is still present in saved locations.
+pub fn has_location(id: &str) -> bool {
+    LOCATIONS.peek().iter().any(|l| l.id == id)
 }
 
 /// Fetch current GPS position, reverse-geocode its city name, update (or insert
@@ -259,11 +285,21 @@ pub(crate) fn apply_synced_locations(remote: Vec<SavedLocation>, selected_id: Op
     let current = LOCATIONS.peek().clone();
     let current_idx = *SELECTED_LOCATION_INDEX.peek();
     let (merged, next_idx) = merge_synced_locations(&current, current_idx, remote, selected_id);
+    let removed_ids: Vec<String> = current
+        .iter()
+        .filter(|old| !merged.iter().any(|m| m.id == old.id))
+        .map(|old| old.id.clone())
+        .collect();
     if merged != current {
         *LOCATIONS.write() = merged;
     }
     if next_idx != current_idx {
         *SELECTED_LOCATION_INDEX.write() = next_idx;
+        super::weather_store::invalidate_in_flight_fetches();
+        *super::weather_store::WEATHER_ERROR.write() = None;
+    }
+    for removed_id in removed_ids {
+        super::weather_store::evict_weather_cache_for_location(&removed_id);
     }
     save_to_cache();
 }

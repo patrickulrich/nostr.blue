@@ -8,6 +8,8 @@
 use std::sync::Once;
 
 use dioxus::prelude::*;
+use nostr::event::Event as NostrEvent;
+use nostr::nips::nip19::ToBech32;
 use nostrblue_core::lifecycle;
 
 use crate::components::lazy_vertical::LazyVerticalBoundary;
@@ -73,6 +75,10 @@ pub enum SocialSpacesChunkArgs {
     TopicFeed { topic: String },
     TopicPostDetail { topic: String, post_id: String },
     CommunityViewer { naddr: String },
+    TopicSidebar { current_topic: Option<String> },
+    TopicBadge { topic: String },
+    CommunityEmbedEvent { event: Box<NostrEvent> },
+    CommunityEmbedByNaddr { naddr: String },
 }
 
 fn render_social_spaces_chunk(args: SocialSpacesChunkArgs) -> Element {
@@ -146,6 +152,89 @@ fn render_social_spaces_chunk(args: SocialSpacesChunkArgs) -> Element {
         }
         SocialSpacesChunkArgs::CommunityViewer { naddr } => {
             rsx! { nostrblue_social_spaces::components::viewers::community_viewer::CommunityViewer { naddr } }
+        }
+        SocialSpacesChunkArgs::TopicSidebar { current_topic } => {
+            rsx! { nostrblue_social_spaces::components::topic::TopicSidebar { current_topic } }
+        }
+        SocialSpacesChunkArgs::TopicBadge { topic } => {
+            rsx! { nostrblue_social_spaces::components::topic::TopicBadge { topic } }
+        }
+        SocialSpacesChunkArgs::CommunityEmbedEvent { event } => {
+            if let Some(community) =
+                nostrblue_social_spaces::stores::community_store::parse_community_event(&event)
+            {
+                rsx! {
+                    nostrblue_social_spaces::components::community::CommunityEmbedCard { community }
+                }
+            } else {
+                rsx! {}
+            }
+        }
+        SocialSpacesChunkArgs::CommunityEmbedByNaddr { naddr } => {
+            rsx! { CommunityEmbedByNaddrInner { id: naddr } }
+        }
+    }
+}
+
+#[component]
+fn CommunityEmbedByNaddrInner(id: String) -> Element {
+    let naddr = if id.starts_with("naddr1") {
+        id.clone()
+    } else {
+        nostr_sdk::prelude::Coordinate::parse(&id)
+            .ok()
+            .and_then(|c| c.to_bech32().ok())
+            .unwrap_or_else(|| id.clone())
+    };
+    let is_valid = naddr.starts_with("naddr1");
+    let cached = if is_valid {
+        nostrblue_social_spaces::stores::community_store::get_cached_community_by_naddr(&naddr)
+    } else {
+        None
+    };
+    let mut community_state = use_signal(move || cached.clone());
+    let mut fetched_once = use_signal(move || community_state.peek().is_some());
+    let naddr_eff = naddr.clone();
+    let client_ready = *crate::stores::nostr_client::CLIENT_INITIALIZED.read();
+
+    use_effect(use_reactive((&naddr_eff, &client_ready), move |(addr, ready)| {
+        if !ready || !addr.starts_with("naddr1") || *fetched_once.peek() {
+            return;
+        }
+        fetched_once.set(true);
+        spawn(async move {
+            if let Ok(Some(comm)) =
+                nostrblue_social_spaces::stores::community_store::fetch_community_by_naddr(&addr)
+                    .await
+            {
+                community_state.set(Some(comm));
+            }
+        });
+    }));
+
+    if let Some(comm) = community_state.read().clone() {
+        return rsx! {
+            nostrblue_social_spaces::components::community::CommunityEmbedCard { community: comm }
+        };
+    }
+
+    rsx! {
+        div { class: "my-2", onclick: move |e: MouseEvent| e.stop_propagation(),
+            if is_valid {
+                Link {
+                    to: crate::routes::Route::CommunityPage {
+                        naddr: naddr.clone(),
+                    },
+                    class: "inline-flex items-center gap-2 px-3 py-2 bg-primary/12 text-primary rounded-xl hover:bg-primary/18 transition text-sm font-medium",
+                    crate::components::icons::UsersIcon { class: "w-4 h-4" }
+                    "View Community"
+                }
+            } else {
+                span { class: "inline-flex items-center gap-2 px-3 py-2 bg-muted text-muted-foreground rounded-xl text-sm",
+                    crate::components::icons::UsersIcon { class: "w-4 h-4" }
+                    "Invalid Community"
+                }
+            }
         }
     }
 }
@@ -252,4 +341,20 @@ pub fn GroupWorkspaceEmbedded(relay_url: String, group_id: String) -> Element {
 #[component]
 pub fn ChatWorkspaceEmbedded(channel_id: String) -> Element {
     rsx! { LazyVerticalBoundary { loader: SOCIAL_SPACES_LOADER, args: SocialSpacesChunkArgs::ChatWorkspaceEmbedded { channel_id }, label: "Channel".to_string() } }
+}
+#[component]
+pub fn TopicSidebarLazy(#[props(default)] current_topic: Option<String>) -> Element {
+    rsx! { LazyVerticalBoundary { loader: SOCIAL_SPACES_LOADER, args: SocialSpacesChunkArgs::TopicSidebar { current_topic }, label: "Topics".to_string(), compact: true } }
+}
+#[component]
+pub fn TopicBadgeLazy(topic: String) -> Element {
+    rsx! { LazyVerticalBoundary { loader: SOCIAL_SPACES_LOADER, args: SocialSpacesChunkArgs::TopicBadge { topic }, label: "Topic".to_string(), compact: true } }
+}
+#[component]
+pub fn CommunityEmbedEventLazy(event: Box<NostrEvent>) -> Element {
+    rsx! { LazyVerticalBoundary { loader: SOCIAL_SPACES_LOADER, args: SocialSpacesChunkArgs::CommunityEmbedEvent { event }, label: "Community".to_string(), compact: true } }
+}
+#[component]
+pub fn CommunityEmbedByNaddrLazy(naddr: String) -> Element {
+    rsx! { LazyVerticalBoundary { loader: SOCIAL_SPACES_LOADER, args: SocialSpacesChunkArgs::CommunityEmbedByNaddr { naddr }, label: "Community".to_string(), compact: true } }
 }

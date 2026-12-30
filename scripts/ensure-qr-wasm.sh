@@ -6,10 +6,16 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-OUT_JS="$REPO_ROOT/public/qr-sdk/nostrblue_qr_wasm.js"
-OUT_WASM="$REPO_ROOT/public/qr-sdk/nostrblue_qr_wasm_bg.wasm"
+OUT_DIR="$REPO_ROOT/public/qr-sdk"
+OUT_JS="$OUT_DIR/nostrblue_qr_wasm.js"
+OUT_WASM="$OUT_DIR/nostrblue_qr_wasm_bg.wasm"
+OUT_VERSION="$OUT_DIR/version.json"
 
 if [ -f "$OUT_JS" ] && [ -f "$OUT_WASM" ]; then
+  if [ ! -f "$OUT_VERSION" ]; then
+    QR_HASH="$(sha256sum "$OUT_JS" "$OUT_WASM" | sha256sum | awk '{print substr($1,1,16)}')"
+    printf '{"hash":"%s"}\n' "$QR_HASH" > "$OUT_VERSION"
+  fi
   exit 0
 fi
 

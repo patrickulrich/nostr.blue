@@ -190,13 +190,24 @@ pub(super) fn LayoutBackgroundWatchers() -> Element {
         });
 
         // Persist window geometry on resize/move/close (Dioxus built-in persistence is debug-only).
+        // Debounce move/resize writes and flush immediately on close while preserving unmaximized bounds.
         dioxus::desktop::use_wry_event_handler(|event, _| {
             use dioxus::desktop::tao::event::{Event, WindowEvent};
-            if let Event::WindowEvent {
-                event:
-                    WindowEvent::Resized(_) | WindowEvent::Moved(_) | WindowEvent::CloseRequested,
-                ..
-            } = event
+            let is_close = matches!(
+                event,
+                Event::WindowEvent {
+                    event: WindowEvent::CloseRequested,
+                    ..
+                }
+            );
+            if is_close
+                || matches!(
+                    event,
+                    Event::WindowEvent {
+                        event: WindowEvent::Resized(_) | WindowEvent::Moved(_),
+                        ..
+                    }
+                )
             {
                 let win = dioxus::desktop::window();
                 let scale = win.window.scale_factor().max(1.0);
@@ -209,7 +220,12 @@ pub(super) fn LayoutBackgroundWatchers() -> Element {
                     y: pos.map(|p| p.y),
                     maximized: win.window.is_maximized(),
                 };
-                crate::platform::desktop_linux::save_window_geometry(&geom);
+                let is_fullscreen = win.window.fullscreen().is_some();
+                crate::platform::desktop_linux::schedule_save_window_geometry(
+                    geom,
+                    is_fullscreen,
+                    is_close,
+                );
             }
         });
 
@@ -500,14 +516,15 @@ pub(super) fn LayoutBackgroundWatchers() -> Element {
         (
             &*crate::stores::nostr_client::CLIENT_INITIALIZED.read(),
             &crate::stores::auth_store::AUTH_STATE.read().is_authenticated,
+            &*crate::stores::nostr_client::HAS_SIGNER.read(),
             &*crate::stores::relay::USER_RELAYS_APPLIED.read(),
             &dm_metadata_key,
             &active_auth_pk,
             &want_marmot_feed,
             &any_dm_or_marmot_enabled,
         ),
-        move |(client_init, is_auth, relays_ready, _dm_meta, _pk, marmot_on, any_enabled)| {
-            if !client_init || !is_auth || !any_enabled {
+        move |(client_init, is_auth, has_signer, relays_ready, _dm_meta, _pk, marmot_on, any_enabled)| {
+            if !client_init || !is_auth || !has_signer || !any_enabled {
                 if !bg_dm_relays.peek().is_empty() {
                     bg_dm_relays.set(Vec::new());
                 }
@@ -565,9 +582,7 @@ pub(super) fn LayoutBackgroundWatchers() -> Element {
                         bg_dm_relays.set(urls);
                     }
                 }
-                if marmot_on
-                    && !crate::stores::social::marmot_store::MARMOT_GROUPS.peek().is_empty()
-                {
+                if marmot_on {
                     let _ = crate::stores::social::marmot_store::sync_welcomes_and_messages().await;
                 }
             });
@@ -583,7 +598,9 @@ pub(super) fn LayoutBackgroundWatchers() -> Element {
     let dm_live_mount_now = use_hook(|| {
         nostr::types::time::Timestamp::from(crate::platform::timestamp::now_secs())
     });
-    let dm_our_pk = if crate::stores::auth_store::AUTH_STATE.read().is_authenticated {
+    let dm_our_pk = if crate::stores::auth_store::AUTH_STATE.read().is_authenticated
+        && *crate::stores::nostr_client::HAS_SIGNER.read()
+    {
         crate::stores::nostr_client::get_cached_pubkey().ok()
     } else {
         None

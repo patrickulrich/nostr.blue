@@ -389,6 +389,7 @@ pub struct DvmJobInput {
 /// Completed NIP-90 job response (`kind 6xxx`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct DvmJobResult {
+    pub request_id: EventId,
     pub event: Event,
     pub content: String,
     pub kind: u16,
@@ -914,6 +915,67 @@ fn compute_payment_wait_window(bolt11: Option<&str>, now_secs: u64) -> Duration 
         .clamp(DVM_PAYMENT_WAIT_MIN_SECS, DVM_PAYMENT_WAIT_MAX_SECS);
     Duration::from_secs(secs)
 }
+/// Build a spec-compliant NIP-90 `i` input tag (`["i", "<data>", "<input-type>", "<relay>"]`).
+///
+/// For `"event"` and `"job"` inputs, accepts raw 64-char hex event IDs as well
+/// as `note1...` / `nevent1...` (with optional `nostr:` URI prefix), decoding
+/// bech32 references to hex and carrying the first `nevent` relay hint in the
+/// 4th tag element per NIP-90. Rejects malformed event references instead of
+/// emitting invalid raw bech32 strings.
+pub fn build_dvm_input_tag(value: &str, input_type: &str) -> Result<Option<Tag>, String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let normalized_type = if input_type.trim().is_empty() {
+        "text"
+    } else {
+        input_type.trim()
+    };
+    if matches!(normalized_type, "event" | "job") {
+        let raw = trimmed
+            .strip_prefix("nostr:")
+            .or_else(|| trimmed.strip_prefix("NOSTR:"))
+            .unwrap_or(trimmed)
+            .trim();
+        let (hex_id, relay_hint) = if let Ok(eid) = EventId::from_hex(raw) {
+            (eid.to_hex(), None)
+        } else if let Ok(nip19) = Nip19::from_bech32(raw) {
+            match nip19 {
+                Nip19::Event(nevent) => {
+                    let hint = nevent
+                        .relays
+                        .into_iter()
+                        .map(|r| r.to_string())
+                        .find(|r| !r.is_empty());
+                    (nevent.event_id.to_hex(), hint)
+                }
+                Nip19::EventId(eid) => (eid.to_hex(), None),
+                _ => {
+                    return Err(
+                        "Event input must be a 64-char hex event ID, note1..., or nevent1..."
+                            .to_string(),
+                    );
+                }
+            }
+        } else {
+            return Err(
+                "Event input must be a 64-char hex event ID, note1..., or nevent1...".to_string(),
+            );
+        };
+        let tag = if let Some(relay) = relay_hint {
+            Tag::custom("i", [hex_id, normalized_type.to_string(), relay])
+        } else {
+            Tag::custom("i", [hex_id, normalized_type.to_string()])
+        };
+        return Ok(Some(tag));
+    }
+    Ok(Some(Tag::custom(
+        "i",
+        [trimmed.to_string(), normalized_type.to_string()],
+    )))
+}
+
 /// Execute any NIP-90 job (`kind 5000..=5999`) using a **listen-first `ReqWatcher`**
 /// that streams live `kind 7000` feedback (`processing` / `payment-required` / `error`)
 /// and resolves immediately when `kind (job_kind + 1000)` arrives.
@@ -935,19 +997,11 @@ where
         return Err("Sign in to submit NIP-90 DVM jobs".to_string());
     }
 
-    on_status(DvmJobStatus::Submitting);
-
     let mut tags: Vec<Tag> = vec![Tag::public_key(provider_pubkey)];
-    if !input.value.trim().is_empty() {
-        let input_type = if input.input_type.trim().is_empty() {
-            "text"
-        } else {
-            input.input_type.trim()
-        };
-        if let Ok(tag) = Tag::parse(["i", input.value.trim(), input_type]) {
-            tags.push(tag);
-        }
+    if let Some(tag) = build_dvm_input_tag(&input.value, &input.input_type)? {
+        tags.push(tag);
     }
+    on_status(DvmJobStatus::Submitting);
     for (k, v) in &input.params {
         if !k.trim().is_empty()
             && !v.trim().is_empty()
@@ -1138,6 +1192,7 @@ where
         Some(Ok(ev)) => {
             on_status(DvmJobStatus::Completed);
             Ok(DvmJobResult {
+                request_id,
                 content: ev.content.clone(),
                 kind: ev.kind.as_u16(),
                 event: ev,
@@ -1201,7 +1256,8 @@ pub async fn request_content_feed(provider: Option<PublicKey>) -> Result<Vec<Eve
 
     match job_result {
         Ok(res) => {
-            let feed_events = parse_feed_response(&res.event, &client).await?;
+            let feed_events =
+                parse_feed_response(&res.event, Some(res.request_id), &client).await?;
             if auth_store::session_generation() != session_gen {
                 return Ok(Vec::new());
             }
@@ -1258,7 +1314,7 @@ async fn fetch_recent_dvm_results(
         return Ok(Vec::new());
     }
     if let Some(response) = responses.into_iter().max_by_key(|e| e.created_at) {
-        let feed_events = parse_feed_response(&response, &client).await?;
+        let feed_events = parse_feed_response(&response, None, &client).await?;
         if auth_store::session_generation() != session_gen {
             return Ok(Vec::new());
         }
@@ -1273,27 +1329,101 @@ async fn fetch_recent_dvm_results(
     Err("No recent feed results found for this DVM".to_string())
 }
 
+/// Extract the original `kind 5xxx` job request ID embedded in a NIP-90
+/// `["request", "<json>"]` tag on a `kind 6xxx` result event, if present.
+fn extract_embedded_request_id(response: &Event) -> Option<EventId> {
+    for tag in response.tags.iter() {
+        let slice = tag.as_slice();
+        if slice.first().map(String::as_str) == Some("request")
+            && let Some(raw_json) = slice.get(1)
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_json)
+            && let Some(id_hex) = val.get("id").and_then(|v| v.as_str())
+            && let Ok(eid) = EventId::from_hex(id_hex)
+        {
+            return Some(eid);
+        }
+    }
+    None
+}
+
 /// Parse ordered `e` (event ID) and `a` (addressable coordinate) references from
 /// a `kind 6300` response while preserving the exact DVM recommendation rank order.
+#[cfg(test)]
 pub fn parse_feed_references(response: &Event) -> Vec<DvmFeedRef> {
-    let raw_tags: Vec<Vec<String>> = serde_json::from_str(&response.content).unwrap_or_else(|_| {
-        response
-            .tags
-            .iter()
-            .map(|tag| tag.as_slice().iter().map(|s| s.to_string()).collect())
-            .collect()
-    });
+    parse_feed_references_for_request(response, None)
+}
 
+/// Parse ordered `e` and `a` references from a `kind 6300` response, excluding
+/// the `kind 5300` job-request `e` tag when falling back to event tags.
+pub fn parse_feed_references_for_request(
+    response: &Event,
+    request_id: Option<EventId>,
+) -> Vec<DvmFeedRef> {
+    let from_content: Option<Vec<Vec<String>>> = serde_json::from_str(&response.content).ok();
     let mut seen: HashSet<DvmFeedRef> = HashSet::new();
     let mut ordered: Vec<DvmFeedRef> = Vec::new();
 
-    for tag in raw_tags {
-        if tag.len() < 2 {
+    if let Some(content_tags) = from_content {
+        for tag in content_tags {
+            if tag.len() < 2 {
+                continue;
+            }
+            let parsed = match tag[0].as_str() {
+                "e" => EventId::from_hex(&tag[1]).ok().map(DvmFeedRef::Event),
+                "a" => Coordinate::parse(&tag[1]).ok().map(DvmFeedRef::Address),
+                _ => None,
+            };
+            if let Some(item) = parsed
+                && seen.insert(item.clone())
+            {
+                ordered.push(item);
+                if ordered.len() >= MAX_DVM_FEED_REFS {
+                    break;
+                }
+            }
+        }
+        return ordered;
+    }
+
+    // Tag fallback when `content` is not a JSON array of tags:
+    // NIP-90 `kind 6300` results always carry an `["e", "<job-request-id>", ...]`
+    // tag referencing the `kind 5300` job request — never ingest that request ID
+    // as a recommended feed item.
+    let embedded_request_id = extract_embedded_request_id(response);
+    let mut skipped_implicit_request_e = false;
+    let is_dvm_result = response.kind == Kind::from(KIND_CONTENT_DISCOVERY_RESULT);
+
+    for tag in response.tags.iter() {
+        let slice = tag.as_slice();
+        if slice.len() < 2 {
             continue;
         }
-        let parsed = match tag[0].as_str() {
-            "e" => EventId::from_hex(&tag[1]).ok().map(DvmFeedRef::Event),
-            "a" => Coordinate::parse(&tag[1]).ok().map(DvmFeedRef::Address),
+        let parsed = match slice[0].as_str() {
+            "e" => {
+                let Some(eid) = EventId::from_hex(&slice[1]).ok() else {
+                    continue;
+                };
+                if request_id == Some(eid) || embedded_request_id == Some(eid) {
+                    continue;
+                }
+                if slice
+                    .get(3)
+                    .map(|m| m.trim().to_ascii_lowercase())
+                    .is_some_and(|m| matches!(m.as_str(), "request" | "job"))
+                {
+                    continue;
+                }
+                if is_dvm_result
+                    && request_id.is_none()
+                    && embedded_request_id.is_none()
+                    && !skipped_implicit_request_e
+                {
+                    skipped_implicit_request_e = true;
+                    continue;
+                }
+                Some(DvmFeedRef::Event(eid))
+            }
+            "a" => Coordinate::parse(&slice[1]).ok().map(DvmFeedRef::Address),
             _ => None,
         };
         if let Some(item) = parsed
@@ -1312,9 +1442,10 @@ pub fn parse_feed_references(response: &Event) -> Vec<DvmFeedRef> {
 /// Hydrate a `kind 6300` response (`e` + `a` references) while **preserving exact DVM rank order**.
 async fn parse_feed_response(
     response: &Event,
+    request_id: Option<EventId>,
     client: &nostr_sdk::client::Client,
 ) -> Result<Vec<Event>, String> {
-    let refs = parse_feed_references(response);
+    let refs = parse_feed_references_for_request(response, request_id);
     log::info!("DVM response contains {} ordered references", refs.len());
     if refs.is_empty() {
         return Ok(Vec::new());
@@ -1656,5 +1787,110 @@ mod tests {
             compute_payment_wait_window(None, now),
             Duration::from_secs(DVM_PAYMENT_WAIT_MIN_SECS)
         );
+    }
+
+    #[test]
+    fn build_dvm_input_tag_decodes_nevent_and_note_to_hex_with_relay_hint() {
+        use nostr::nips::nip19::Nip19Event;
+        use nostr::types::RelayUrl;
+
+        let author = Keys::generate();
+        let note = sign_event(&author, 1, "hello", vec![], 100);
+        let hex = note.id.to_hex();
+
+        let nevent = Nip19Event::new(note.id)
+            .relays([RelayUrl::parse("wss://relay.example.com").unwrap()])
+            .to_bech32()
+            .unwrap();
+        let tag_nevent = build_dvm_input_tag(&nevent, "event")
+            .unwrap()
+            .expect("nevent tag");
+        assert_eq!(
+            tag_nevent.as_slice(),
+            &[
+                "i".to_string(),
+                hex.clone(),
+                "event".to_string(),
+                "wss://relay.example.com".to_string(),
+            ]
+        );
+
+        let prefixed = format!("nostr:{nevent}");
+        let tag_prefixed = build_dvm_input_tag(&prefixed, "event")
+            .unwrap()
+            .expect("nostr:nevent tag");
+        assert_eq!(tag_prefixed.as_slice()[1], hex);
+
+        let note1 = note.id.to_bech32().unwrap();
+        let tag_note1 = build_dvm_input_tag(&note1, "event")
+            .unwrap()
+            .expect("note1 tag");
+        assert_eq!(
+            tag_note1.as_slice(),
+            &["i".to_string(), hex.clone(), "event".to_string()]
+        );
+
+        let tag_hex = build_dvm_input_tag(&hex, "event").unwrap().expect("hex tag");
+        assert_eq!(
+            tag_hex.as_slice(),
+            &["i".to_string(), hex, "event".to_string()]
+        );
+
+        // Reject malformed event IDs instead of leaking raw bech32 / junk.
+        assert!(build_dvm_input_tag("nevent1invalid", "event").is_err());
+        assert!(build_dvm_input_tag("not-an-event", "event").is_err());
+
+        // Plain text and empty values behave normally.
+        assert_eq!(build_dvm_input_tag("   ", "event").unwrap(), None);
+        let text_tag = build_dvm_input_tag("summarize this", "text")
+            .unwrap()
+            .expect("text tag");
+        assert_eq!(
+            text_tag.as_slice(),
+            &["i".to_string(), "summarize this".to_string(), "text".to_string()]
+        );
+    }
+
+    #[test]
+    fn kind_6300_tag_fallback_excludes_job_request_e_tag() {
+        let user = Keys::generate();
+        let dvm = Keys::generate();
+        let job_req = sign_event(&user, KIND_CONTENT_DISCOVERY, "", vec![], 90);
+        let real_note = sign_event(&user, 1, "Recommended note", vec![], 95);
+
+        // 1. Excluded via explicit request_id parameter.
+        let result_with_known_req = sign_event(
+            &dvm,
+            KIND_CONTENT_DISCOVERY_RESULT,
+            "",
+            vec![
+                Tag::event(job_req.id),
+                Tag::event(real_note.id),
+                Tag::public_key(user.public_key()),
+            ],
+            100,
+        );
+        let refs = parse_feed_references_for_request(&result_with_known_req, Some(job_req.id));
+        assert_eq!(refs, vec![DvmFeedRef::Event(real_note.id)]);
+
+        // 2. Excluded via embedded `["request", "<json>"]` tag even when request_id is None.
+        let req_json = serde_json::json!({ "id": job_req.id.to_hex(), "kind": 5300 }).to_string();
+        let result_with_request_tag = sign_event(
+            &dvm,
+            KIND_CONTENT_DISCOVERY_RESULT,
+            "",
+            vec![
+                Tag::custom("request", [req_json]),
+                Tag::event(real_note.id),
+                Tag::event(job_req.id),
+            ],
+            101,
+        );
+        let refs2 = parse_feed_references(&result_with_request_tag);
+        assert_eq!(refs2, vec![DvmFeedRef::Event(real_note.id)]);
+
+        // 3. Excluded via implicit NIP-90 first-`e` request tag when public result lacks `request` tag.
+        let refs3 = parse_feed_references(&result_with_known_req);
+        assert_eq!(refs3, vec![DvmFeedRef::Event(real_note.id)]);
     }
 }

@@ -5,7 +5,7 @@
 //! - STEPBible Strong's Lexicon (`stepbible-lexicon`)
 //! - Theographic biblical people, places & events (`theographic`)
 //! - History Globe geocoded biblical places (`history-globe`)
-use nostrblue_platform::http::get_with_timeout;
+use crate::bible_api::{fetch_bible_json, MAX_CATALOG_BYTES, MAX_CHAPTER_OR_DATASET_BYTES};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -162,19 +162,13 @@ pub struct VerseOfTheDayPick {
 
 pub async fn fetch_verse_of_the_day_dataset() -> Result<VerseOfTheDayDataset, String> {
     let url = format!("{BIBLE_API_BASE}/d/verse-of-the-day/verses.json");
-    let resp = get_with_timeout(&url, "fetch verse of the day dataset").await?;
-    resp.json::<VerseOfTheDayDataset>()
-        .await
-        .map_err(|e| format!("Failed to parse verse-of-the-day dataset: {e}"))
+    fetch_bible_json(&url, "fetch verse of the day dataset", MAX_CATALOG_BYTES).await
 }
 
 pub async fn fetch_verse_categories() -> Result<Vec<VerseCategorySummary>, String> {
     let url = format!("{BIBLE_API_BASE}/d/verse-of-the-day/categories.json");
-    let resp = get_with_timeout(&url, "fetch verse categories").await?;
-    let data = resp
-        .json::<VerseCategoriesResponse>()
-        .await
-        .map_err(|e| format!("Failed to parse verse categories: {e}"))?;
+    let data: VerseCategoriesResponse =
+        fetch_bible_json(&url, "fetch verse categories", MAX_CATALOG_BYTES).await?;
     Ok(data.categories)
 }
 
@@ -183,11 +177,8 @@ pub async fn fetch_verse_category(category_id: &str) -> Result<VerseCategoryDeta
         "{BIBLE_API_BASE}/d/verse-of-the-day/categories/{}.json",
         urlencoding::encode(category_id)
     );
-    let resp = get_with_timeout(&url, "fetch verse category").await?;
-    let data = resp
-        .json::<VerseCategoryDetailResponse>()
-        .await
-        .map_err(|e| format!("Failed to parse verse category: {e}"))?;
+    let data: VerseCategoryDetailResponse =
+        fetch_bible_json(&url, "fetch verse category", MAX_CHAPTER_OR_DATASET_BYTES).await?;
     Ok(data.category)
 }
 
@@ -378,10 +369,7 @@ pub struct AudioTimingsResponse {
 
 pub async fn fetch_audio_timings_by_link(api_link: &str) -> Result<AudioTimingsResponse, String> {
     let url = resolve_api_url(api_link);
-    let resp = get_with_timeout(&url, "fetch audio timings").await?;
-    resp.json::<AudioTimingsResponse>()
-        .await
-        .map_err(|e| format!("Failed to parse audio timings: {e}"))
+    fetch_bible_json(&url, "fetch audio timings", MAX_CHAPTER_OR_DATASET_BYTES).await
 }
 
 pub async fn fetch_chapter_audio_timings(
@@ -396,10 +384,12 @@ pub async fn fetch_chapter_audio_timings(
         urlencoding::encode(book),
         urlencoding::encode(reader),
     );
-    let resp = get_with_timeout(&url, "fetch chapter audio timings").await?;
-    resp.json::<AudioTimingsResponse>()
-        .await
-        .map_err(|e| format!("Failed to parse chapter audio timings: {e}"))
+    fetch_bible_json(
+        &url,
+        "fetch chapter audio timings",
+        MAX_CHAPTER_OR_DATASET_BYTES,
+    )
+    .await
 }
 
 /// Given chapter verse start times (index `i` = verse `i + 1`) and the audio
@@ -509,10 +499,12 @@ pub async fn fetch_interlinear_chapter(
         "{BIBLE_API_BASE}/d/bsb-interlinear/{}/{chapter}.json",
         urlencoding::encode(book),
     );
-    let resp = get_with_timeout(&url, "fetch interlinear chapter").await?;
-    resp.json::<InterlinearChapterResponse>()
-        .await
-        .map_err(|e| format!("Failed to parse interlinear chapter: {e}"))
+    fetch_bible_json(
+        &url,
+        "fetch interlinear chapter",
+        MAX_CHAPTER_OR_DATASET_BYTES,
+    )
+    .await
 }
 
 // ── STEPBible Lexicon (`stepbible-lexicon`) ────────────────────────────────
@@ -574,11 +566,8 @@ pub async fn fetch_lexicon_entry(strongs: &str) -> Result<LexiconEntry, String> 
         "{BIBLE_API_BASE}/d/stepbible-lexicon/lexicon/{}.json",
         urlencoding::encode(&normalized),
     );
-    let resp = get_with_timeout(&url, "fetch lexicon entry").await?;
-    let data = resp
-        .json::<LexiconEntryResponse>()
-        .await
-        .map_err(|e| format!("Failed to parse lexicon entry: {e}"))?;
+    let data: LexiconEntryResponse =
+        fetch_bible_json(&url, "fetch lexicon entry", MAX_CHAPTER_OR_DATASET_BYTES).await?;
     Ok(data.entry)
 }
 
@@ -809,10 +798,7 @@ pub async fn fetch_chapter_entities(
         urlencoding::encode(dataset),
         urlencoding::encode(book),
     );
-    let resp = get_with_timeout(&url, "fetch chapter entities").await?;
-    resp.json::<ChapterEntitiesResponse>()
-        .await
-        .map_err(|e| format!("Failed to parse chapter entities: {e}"))
+    fetch_bible_json(&url, "fetch chapter entities", MAX_CHAPTER_OR_DATASET_BYTES).await
 }
 
 pub async fn fetch_theographic_chapter(
@@ -831,27 +817,20 @@ pub async fn fetch_history_globe_chapter(
 
 pub async fn fetch_entity_detail(entity_type: &str, api_link: &str) -> Result<EntityDetail, String> {
     let url = resolve_api_url(api_link);
-    let resp = get_with_timeout(&url, "fetch entity detail").await?;
     match entity_type {
         "people" => {
-            let data = resp
-                .json::<PersonDetailResponse>()
-                .await
-                .map_err(|e| format!("Failed to parse person detail: {e}"))?;
+            let data: PersonDetailResponse =
+                fetch_bible_json(&url, "fetch person detail", MAX_CHAPTER_OR_DATASET_BYTES).await?;
             Ok(EntityDetail::Person(Box::new(data.person)))
         }
         "places" => {
-            let data = resp
-                .json::<PlaceDetailResponse>()
-                .await
-                .map_err(|e| format!("Failed to parse place detail: {e}"))?;
+            let data: PlaceDetailResponse =
+                fetch_bible_json(&url, "fetch place detail", MAX_CHAPTER_OR_DATASET_BYTES).await?;
             Ok(EntityDetail::Place(data.place))
         }
         "events" => {
-            let data = resp
-                .json::<EventDetailResponse>()
-                .await
-                .map_err(|e| format!("Failed to parse event detail: {e}"))?;
+            let data: EventDetailResponse =
+                fetch_bible_json(&url, "fetch event detail", MAX_CHAPTER_OR_DATASET_BYTES).await?;
             Ok(EntityDetail::Event(data.event))
         }
         other => Err(format!("Unsupported entity type: {other}")),

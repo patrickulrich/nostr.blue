@@ -93,6 +93,10 @@ pub struct EventRosterMerchant {
     pub assignment_label: Option<String>,
 }
 
+/// Maximum safe millisatoshi amount (`MAX_SAFE_MINOR_UNITS * 1_000`),
+/// preventing `u64` msat multiplication overflows on untrusted fee/subtotal inputs.
+pub const MAX_SAFE_MSAT: u64 = super::MAX_SAFE_MINOR_UNITS * 1_000;
+
 /// Validate a Lightning address (`user@domain`) placed in slot 5 of `WIRE_TAG_EVENT_FEE`.
 pub fn is_valid_fee_lightning_address(raw: &str) -> bool {
     let trimmed = raw.trim();
@@ -183,6 +187,13 @@ impl EventMarketOrganizerFee {
                         "Organizer fee basis points ({bps}) cannot exceed 10,000 (100%)"
                     ));
                 }
+                let min_sats = norm.min_fee_sats.unwrap_or(0);
+                if min_sats > super::MAX_SAFE_MINOR_UNITS {
+                    return Err(format!(
+                        "Organizer min_fee_sats ({min_sats}) exceeds safe satoshi bound ({})",
+                        super::MAX_SAFE_MINOR_UNITS
+                    ));
+                }
                 let Some(ref addr) = norm.lightning_address else {
                     return Err(
                         "Active organizer fee requires a Lightning address (user@domain) in slot 5"
@@ -246,17 +257,35 @@ pub fn build_organizer_fee_tag(fee: &EventMarketOrganizerFee) -> Result<Tag, Str
 
 /// Calculate organizer fee in satoshis for an Event Market order subtotal using
 /// `max(ceil(subtotal_sats * fee_bps / 10_000), min_fee_sats)`.
-/// Returns `0` when `subtotal_sats == 0` or fee is inactive.
+///
+/// Uses checked `u128` ceiling division bounded by `MAX_SAFE_MINOR_UNITS` /
+/// `MAX_SAFE_MSAT` so large untrusted inputs can never overflow or truncate a
+/// non-zero fee to `0`. Returns `0` when `subtotal_sats == 0` or fee is inactive.
 pub fn calculate_organizer_fee_sats(subtotal_sats: u64, fee: &EventMarketOrganizerFee) -> u64 {
     if subtotal_sats == 0 || !fee.is_active() {
         return 0;
     }
+    let bounded_subtotal = subtotal_sats.min(super::MAX_SAFE_MINOR_UNITS);
     let bps = fee.fee_bps.unwrap_or(0).min(10_000) as u128;
-    let bps_fee = (subtotal_sats as u128)
+    let bps_fee = (bounded_subtotal as u128)
         .saturating_mul(bps)
         .div_ceil(10_000);
-    let bps_u64 = u64::try_from(bps_fee).unwrap_or(u64::MAX);
-    bps_u64.max(fee.min_fee_sats.unwrap_or(0))
+    let bps_u64 = u64::try_from(bps_fee)
+        .unwrap_or(super::MAX_SAFE_MINOR_UNITS)
+        .min(super::MAX_SAFE_MINOR_UNITS);
+    let min_floor = fee
+        .min_fee_sats
+        .unwrap_or(0)
+        .min(super::MAX_SAFE_MINOR_UNITS);
+    bps_u64.max(min_floor)
+}
+
+/// Convert a bounded organizer fee in satoshis to millisatoshis without overflow,
+/// clamped to [`MAX_SAFE_MSAT`].
+pub fn calculate_organizer_fee_msats(subtotal_sats: u64, fee: &EventMarketOrganizerFee) -> u64 {
+    calculate_organizer_fee_sats(subtotal_sats, fee)
+        .saturating_mul(1_000)
+        .min(MAX_SAFE_MSAT)
 }
 
 /// Calculate organizer fee in satoshis at wall-clock timestamp `now_secs`,
@@ -2724,6 +2753,24 @@ mod tests {
         // Expired fee yields 0
         assert_eq!(calculate_organizer_fee_sats_at(100_000, fee, 2_000_000_000), 0);
         assert_eq!(calculate_organizer_fee_sats_at(100_000, fee, 1_999_999_999), 2_500);
+
+        // Huge untrusted subtotal never overflows or wraps to 0, and stays within MAX_SAFE_MSAT
+        assert_eq!(
+            calculate_organizer_fee_sats(u64::MAX, &tiny_fee),
+            crate::nip99_commerce::MAX_SAFE_MINOR_UNITS.div_ceil(10_000)
+        );
+        assert!(calculate_organizer_fee_msats(u64::MAX, fee) <= MAX_SAFE_MSAT);
+
+        // Untrusted min_fee_sats exceeding MAX_SAFE_MINOR_UNITS fails validation
+        assert!(EventMarketOrganizerFee {
+            state: "active".into(),
+            fee_bps: Some(100),
+            min_fee_sats: Some(crate::nip99_commerce::MAX_SAFE_MINOR_UNITS + 1),
+            lightning_address: Some("host@example.com".into()),
+            expires_at: None,
+        }
+        .validate()
+        .is_err());
 
         // Disabled/revoked & (0, 0) normalize to 3-element tag
         let zero_tag = build_organizer_fee_tag(&EventMarketOrganizerFee {

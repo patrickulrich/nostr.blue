@@ -206,6 +206,35 @@ pub async fn leave_group(
     Ok(ev.id.to_hex())
 }
 
+/// Maximum length for a custom NIP-29 group identifier (`d` / `h` tag).
+const MAX_CUSTOM_GROUP_ID_LEN: usize = 128;
+
+/// Validate a custom NIP-29 group ID: permits arbitrary non-empty identifiers
+/// (including Unicode, `-`, `_`, `.`, `:`) while rejecting empty/overly-long
+/// strings, whitespace, control characters, and delimiter/URI characters
+/// (`/`, `?`, `#`, `'`).
+pub fn validate_custom_group_id(raw: &str) -> std::result::Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Group ID cannot be empty".to_string());
+    }
+    if trimmed.len() > MAX_CUSTOM_GROUP_ID_LEN {
+        return Err(format!(
+            "Group ID must be at most {MAX_CUSTOM_GROUP_ID_LEN} bytes"
+        ));
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '?' | '#' | '\''))
+    {
+        return Err(
+            "Group ID cannot contain whitespace, control characters, or '/', '?', '#', '''"
+                .to_string(),
+        );
+    }
+    Ok(trimmed.to_string())
+}
+
 /// Add a user or update their NIP-29 roles via modern `kind:9000` (`put-user`).
 pub async fn add_user_to_group(
     relay_url: &str,
@@ -214,14 +243,24 @@ pub async fn add_user_to_group(
     roles: Vec<String>,
 ) -> std::result::Result<String, String> {
     let current_pubkey = crate::stores::auth_store::get_pubkey().ok_or("Not logged in")?;
-    if !is_group_admin(relay_url, group_id, &current_pubkey) {
-        return Err("You are not an admin of this group".to_string());
+    let cleaned_roles: Vec<String> = roles
+        .into_iter()
+        .map(|r| r.trim().to_string())
+        .filter(|r| !r.is_empty())
+        .collect();
+    let required_perm = if cleaned_roles.is_empty() {
+        GroupAdminPermission::AddUser
+    } else {
+        GroupAdminPermission::AddPermission
+    };
+    if !admin_can(relay_url, group_id, &current_pubkey, required_perm) {
+        return Err("You do not have permission to manage members or roles in this group".to_string());
     }
     let pk_hex = PublicKey::parse(pubkey.trim())
         .map_err(|e| format!("Invalid user public key: {e}"))?
         .to_hex();
     let mut tag_content = vec![pk_hex.clone()];
-    tag_content.extend(roles.into_iter().filter(|r| !r.trim().is_empty()));
+    tag_content.extend(cleaned_roles);
     let tags: Vec<Tag> = vec![
         Tag::custom("h", vec![group_id.to_string()]),
         Tag::custom("p", tag_content),
@@ -242,8 +281,13 @@ pub async fn remove_user_from_group(
     pubkey: &str,
 ) -> std::result::Result<String, String> {
     let current_pubkey = crate::stores::auth_store::get_pubkey().ok_or("Not logged in")?;
-    if !is_group_admin(relay_url, group_id, &current_pubkey) {
-        return Err("You are not an admin of this group".to_string());
+    if !admin_can(
+        relay_url,
+        group_id,
+        &current_pubkey,
+        GroupAdminPermission::RemoveUser,
+    ) {
+        return Err("You do not have permission to remove users from this group".to_string());
     }
     let pk_hex = PublicKey::parse(pubkey.trim())
         .map_err(|e| format!("Invalid user public key: {e}"))?
@@ -331,8 +375,13 @@ pub async fn edit_group_metadata(
     parent_id: Option<&str>,
 ) -> std::result::Result<String, String> {
     let current_pubkey = crate::stores::auth_store::get_pubkey().ok_or("Not logged in")?;
-    if !is_group_admin(relay_url, group_id, &current_pubkey) {
-        return Err("You are not an admin of this group".to_string());
+    if !admin_can(
+        relay_url,
+        group_id,
+        &current_pubkey,
+        GroupAdminPermission::EditMetadata,
+    ) {
+        return Err("You do not have permission to edit group metadata".to_string());
     }
     let existing = get_cached_group(relay_url, group_id);
     let builder = build_edit_group_metadata_builder(
@@ -373,8 +422,13 @@ pub async fn delete_group_event(
     group_id: &str,
 ) -> std::result::Result<String, String> {
     let current_pubkey = crate::stores::auth_store::get_pubkey().ok_or("Not logged in")?;
-    if !is_group_admin(relay_url, group_id, &current_pubkey) {
-        return Err("You are not an admin of this group".to_string());
+    if !admin_can(
+        relay_url,
+        group_id,
+        &current_pubkey,
+        GroupAdminPermission::DeleteEvent,
+    ) {
+        return Err("You do not have permission to delete events in this group".to_string());
     }
     let tags: Vec<Tag> = vec![
         Tag::custom("h", vec![group_id.to_string()]),
@@ -424,8 +478,18 @@ pub async fn toggle_server_pin_message(
     event_id: &str,
 ) -> std::result::Result<bool, String> {
     let current_pubkey = crate::stores::auth_store::get_pubkey().ok_or("Not logged in")?;
-    if !is_group_admin(relay_url, group_id, &current_pubkey) {
-        return Err("Only admins can pin messages".to_string());
+    if !admin_can(
+        relay_url,
+        group_id,
+        &current_pubkey,
+        GroupAdminPermission::EditMetadata,
+    ) && !admin_can(
+        relay_url,
+        group_id,
+        &current_pubkey,
+        GroupAdminPermission::DeleteEvent,
+    ) {
+        return Err("You do not have permission to pin messages in this group".to_string());
     }
     let mut pins = get_cached_pinned(relay_url, group_id);
     let already = pins
@@ -492,8 +556,13 @@ pub async fn edit_group_status(
 ) -> std::result::Result<String, String> {
     let _serialized = GROUP_STATUS_PUBLISH_LOCK.lock().await;
     let current_pubkey = crate::stores::auth_store::get_pubkey().ok_or("Not logged in")?;
-    if !is_group_admin(relay_url, group_id, &current_pubkey) {
-        return Err("You are not an admin of this group".to_string());
+    if !admin_can(
+        relay_url,
+        group_id,
+        &current_pubkey,
+        GroupAdminPermission::EditGroupStatus,
+    ) {
+        return Err("You do not have permission to edit group status".to_string());
     }
     let existing = get_cached_group(relay_url, group_id);
     let builder = build_edit_group_status_builder(
@@ -520,8 +589,13 @@ pub async fn delete_group(
     group_id: &str,
 ) -> std::result::Result<String, String> {
     let current_pubkey = crate::stores::auth_store::get_pubkey().ok_or("Not logged in")?;
-    if !is_group_admin(relay_url, group_id, &current_pubkey) {
-        return Err("You are not an admin of this group".to_string());
+    if !admin_can(
+        relay_url,
+        group_id,
+        &current_pubkey,
+        GroupAdminPermission::DeleteGroup,
+    ) {
+        return Err("You do not have permission to delete this group".to_string());
     }
     let tags: Vec<Tag> = vec![Tag::custom("h", vec![group_id.to_string()])];
     let builder = EventBuilder::new(Kind::Custom(KIND_DELETE_GROUP), "").tags(tags);
@@ -555,15 +629,15 @@ pub async fn create_group_full(
     parent_id: Option<&str>,
 ) -> std::result::Result<String, String> {
     crate::stores::auth_store::get_pubkey().ok_or("Not logged in")?;
-    let group_id = custom_group_id
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| Keys::generate().public_key().to_hex()[..16].to_string());
+    let relay_url_norm = normalize_group_relay_url(relay_url);
+    let group_id = match custom_group_id {
+        Some(raw) => validate_custom_group_id(raw)?,
+        None => Keys::generate().public_key().to_hex()[..16].to_string(),
+    };
 
     // 1. kind:9007 create-group
     let create_builder = build_create_group_builder(&group_id, Some(name));
-    sign_and_send_strict(relay_url, create_builder).await?;
+    sign_and_send_strict(&relay_url_norm, create_builder).await?;
 
     // 2. kind:9002 edit-metadata + visibility status + optional parent subgroup link
     let empty: Vec<String> = Vec::new();
@@ -596,12 +670,12 @@ pub async fn create_group_full(
     }
     let meta_builder = EventBuilder::new(Kind::Custom(KIND_EDIT_METADATA), "").tags(meta_tags);
     // Best-effort metadata follow-up (some relays apply immediately, others need a brief beat)
-    if let Err(e) = sign_and_send_strict(relay_url, meta_builder).await {
+    if let Err(e) = sign_and_send_strict(&relay_url_norm, meta_builder).await {
         log::warn!("Group created ({group_id}) but metadata update returned: {e}");
     }
 
     // 3. Add to user's kind:10009 list
-    let _ = add_group_to_user_list(relay_url, &group_id).await;
+    let _ = add_group_to_user_list(&relay_url_norm, &group_id).await;
     Ok(group_id)
 }
 
@@ -611,8 +685,13 @@ pub async fn create_invite(
     code: &str,
 ) -> std::result::Result<String, String> {
     let current_pubkey = crate::stores::auth_store::get_pubkey().ok_or("Not logged in")?;
-    if !is_group_admin(relay_url, group_id, &current_pubkey) {
-        return Err("You are not an admin of this group".to_string());
+    if !admin_can(
+        relay_url,
+        group_id,
+        &current_pubkey,
+        GroupAdminPermission::CreateInvite,
+    ) {
+        return Err("You do not have permission to create invites for this group".to_string());
     }
     let tags: Vec<Tag> = vec![
         Tag::custom("h", vec![group_id.to_string()]),
@@ -678,14 +757,20 @@ pub async fn publish_group_thread_reply(
 // ─── NIP-51 `kind:10009` User Groups & Relay Server List ───────────────────
 
 fn group_tag(group_id: &str, relay_url: &str) -> Tag {
-    Tag::custom("group", [group_id.to_string(), relay_url.to_string()])
+    Tag::custom(
+        "group",
+        [group_id.to_string(), normalize_group_relay_url(relay_url)],
+    )
 }
 
 fn lists_group(relay_url: &str, group_id: &str, tag: &Tag) -> bool {
     let slice = tag.as_slice();
+    let expected_relay = normalize_group_relay_url(relay_url);
     tag.kind() == "group"
         && slice.get(1).map(String::as_str) == Some(group_id)
-        && slice.get(2).map(String::as_str) == Some(relay_url)
+        && slice
+            .get(2)
+            .is_some_and(|r| normalize_group_relay_url(r) == expected_relay)
 }
 
 static GROUPS_LIST_PUBLISH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -721,25 +806,26 @@ pub async fn remove_group_from_user_list(
 }
 
 pub async fn add_group_relay_server(relay_url: &str) -> std::result::Result<String, String> {
-    let trimmed = relay_url.trim().to_string();
+    let trimmed = relay_url.trim();
     if !trimmed.starts_with("wss://") && !trimmed.starts_with("ws://") {
         return Err("Relay URL must start with wss:// or ws://".to_string());
     }
-    let id = publish_groups_list(ListMutation::add(Tag::custom("r", [trimmed.clone()]))).await?;
+    let normalized = normalize_group_relay_url(trimmed);
+    let id = publish_groups_list(ListMutation::add(Tag::custom("r", [normalized.clone()]))).await?;
     if dioxus::core::Runtime::try_current().is_some() {
         let mut servers = USER_GROUP_RELAYS.write();
         if !servers
             .iter()
-            .any(|s| s.trim_end_matches('/').eq_ignore_ascii_case(trimmed.trim_end_matches('/')))
+            .any(|s| normalize_group_relay_url(s) == normalized)
         {
-            servers.push(trimmed);
+            servers.push(normalized);
         }
     }
     Ok(id)
 }
 
-/// Edit a group message cleanly: admins delete via `kind:9005`, regular members
-/// delete their own message via NIP-09 `kind:5`, then re-send the updated text.
+/// Edit a group message cleanly: admins with `DeleteEvent` delete via `kind:9005`,
+/// regular members delete their own message via NIP-09 `kind:5`, then re-send the updated text.
 pub async fn edit_group_message(
     relay_url: &str,
     group_id: &str,
@@ -747,7 +833,12 @@ pub async fn edit_group_message(
     new_content: &str,
 ) -> std::result::Result<NostrEvent, String> {
     let current_pk = crate::stores::auth_store::get_pubkey().ok_or("Not logged in")?;
-    if is_group_admin(relay_url, group_id, &current_pk) {
+    if admin_can(
+        relay_url,
+        group_id,
+        &current_pk,
+        GroupAdminPermission::DeleteEvent,
+    ) {
         let _ = delete_group_event(relay_url, original_event_id, group_id).await;
     } else {
         let _ = delete_own_group_message(relay_url, original_event_id, group_id).await;
@@ -799,11 +890,32 @@ mod user_groups_list_tests {
     fn lists_group_matches_with_or_without_trailing_name() {
         assert!(lists_group(RELAY, "rust", &tag(&["group", "rust", RELAY])));
         assert!(lists_group(
+            "WSS://GROUPS.EXAMPLE/",
+            "rust",
+            &tag(&["group", "rust", RELAY])
+        ));
+        assert!(lists_group(
             RELAY,
             "rust",
             &tag(&["group", "rust", RELAY, "Rust Devs"])
         ));
         assert!(!lists_group(RELAY, "other", &tag(&["group", "rust", RELAY])));
+    }
+
+    #[test]
+    fn custom_group_id_validation_allows_nip29_ids_and_rejects_unsafe_chars() {
+        assert_eq!(validate_custom_group_id("rust-dev_2026.1").unwrap(), "rust-dev_2026.1");
+        assert_eq!(validate_custom_group_id("nostr:general").unwrap(), "nostr:general");
+        assert_eq!(validate_custom_group_id("日本語グループ").unwrap(), "日本語グループ");
+        assert!(validate_custom_group_id("").is_err());
+        assert!(validate_custom_group_id("   ").is_err());
+        assert!(validate_custom_group_id("has space").is_err());
+        assert!(validate_custom_group_id("bad/slash").is_err());
+        assert!(validate_custom_group_id("bad?query").is_err());
+        assert!(validate_custom_group_id("bad#hash").is_err());
+        assert!(validate_custom_group_id("bad'quote").is_err());
+        assert!(validate_custom_group_id("bad\nnewline").is_err());
+        assert!(validate_custom_group_id(&"a".repeat(MAX_CUSTOM_GROUP_ID_LEN + 1)).is_err());
     }
 
     #[test]
@@ -820,7 +932,7 @@ mod user_groups_list_tests {
             is_restricted: false,
             is_hidden: false,
             is_closed: false,
-            supported_kinds: Vec::new(),
+            supported_kinds: None,
             has_livekit: false,
             parent_id: Some("tech".to_string()),
             child_ids: vec!["nip29".to_string(), "nip51".to_string()],

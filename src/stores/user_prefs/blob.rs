@@ -68,6 +68,9 @@ pub type ShopperPresetsField = serde_json::Value;
 /// erases data authored on a full build. Cleared on logout.
 #[derive(Default)]
 struct PreservedDisabledFields {
+    /// Cashu wallet terms acceptance preserved when `feature = "cashu"` is disabled (e.g. Play Store).
+    #[cfg(not(feature = "cashu"))]
+    cashu_terms_accepted: Option<u32>,
     p2p_terms_accepted: Option<u32>,
     mostro_mnemonic: Option<ZeroizeString>,
     /// Scruple wallet preferences & terms preserved when `feature = "scruple"` is disabled (e.g. Play Store).
@@ -634,10 +637,17 @@ impl PrefsBlob for UserPrefsBlob {
             }
         }
         // Legacy per-feature terms (honored without forcing re-acceptance).
-        if let Some(_version) = self.cashu_terms_accepted {
+        if let Some(version) = self.cashu_terms_accepted {
             #[cfg(feature = "cashu")]
             {
-                *crate::stores::cashu::TERMS_ACCEPTED.write() = Some(_version >= 1);
+                *crate::stores::cashu::TERMS_ACCEPTED.write() = Some(version >= 1);
+            }
+            #[cfg(not(feature = "cashu"))]
+            if !matches!(source, BlobSource::Cache) {
+                PRESERVED_DISABLED_FIELDS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .cashu_terms_accepted = Some(version);
             }
         }
         if let Some(version) = self.p2p_terms_accepted {
@@ -819,13 +829,18 @@ impl PrefsBlob for UserPrefsBlob {
         }
 
         // AI credentials — from an authoritative source only (the relay
-        // blob, a live update), and only when the blob carries some.
-        if !matches!(source, BlobSource::Cache) && !self.ai_credentials.is_null() {
-            nostrblue_core::lifecycle::apply_vertical_prefs_json(
-                "ai_credentials",
-                self.ai_credentials.clone(),
-                true,
-            );
+        // blob, a live update). Clear any stale pending buffer if the remote
+        // blob explicitly cleared `ai_credentials` so it cannot resurrect.
+        if !matches!(source, BlobSource::Cache) {
+            if !self.ai_credentials.is_null() {
+                nostrblue_core::lifecycle::apply_vertical_prefs_json(
+                    "ai_credentials",
+                    self.ai_credentials.clone(),
+                    true,
+                );
+            } else {
+                nostrblue_core::lifecycle::clear_pending_vertical_pref("ai_credentials");
+            }
         }
 
         // Weather saved cities & unit preferences (device GPS stays local).
@@ -835,6 +850,8 @@ impl PrefsBlob for UserPrefsBlob {
                 remote_weather.clone(),
                 !matches!(source, BlobSource::Cache),
             );
+        } else if !matches!(source, BlobSource::Cache) {
+            nostrblue_core::lifecycle::clear_pending_vertical_pref("weather");
         }
 
         // Code vertical preferences.
@@ -844,6 +861,8 @@ impl PrefsBlob for UserPrefsBlob {
                 remote_code_prefs.clone(),
                 !matches!(source, BlobSource::Cache),
             );
+        } else if !matches!(source, BlobSource::Cache) {
+            nostrblue_core::lifecycle::clear_pending_vertical_pref("code_prefs");
         }
 
         // NIP-29 Groups preferences (muted groups + By-Relay/Flat mode).
@@ -853,6 +872,8 @@ impl PrefsBlob for UserPrefsBlob {
                 remote_groups_prefs.clone(),
                 !matches!(source, BlobSource::Cache),
             );
+        } else if !matches!(source, BlobSource::Cache) {
+            nostrblue_core::lifecycle::clear_pending_vertical_pref("groups_prefs");
         }
 
         // Personal weekly fitness goals.
@@ -1082,8 +1103,15 @@ fn snapshot_cashu_terms() -> Option<u32> {
         if *crate::stores::cashu::TERMS_ACCEPTED.read() == Some(true) {
             return Some(1);
         }
+        None
     }
-    None
+    #[cfg(not(feature = "cashu"))]
+    {
+        PRESERVED_DISABLED_FIELDS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cashu_terms_accepted
+    }
 }
 
 fn snapshot_p2p_terms() -> Option<u32> {
@@ -1278,5 +1306,72 @@ mod tests {
         assert!(!debug_str.contains("secret standalone spark words"));
         assert!(!debug_str.contains("secret legacy spark phrase"));
         assert!(!debug_str.contains("secret-shopper@example.com"));
+    }
+
+    static TEST_PREFS_LOCK: Mutex<()> = Mutex::new(());
+
+    #[cfg(not(feature = "cashu"))]
+    #[test]
+    fn playstore_preserves_cashu_terms_accepted_across_apply_and_snapshot() {
+        let _guard = TEST_PREFS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let vdom = VirtualDom::new(|| rsx! { div {} });
+        vdom.runtime().in_scope(dioxus::core::ScopeId::ROOT, || {
+            clear_preserved_disabled_fields();
+
+            let remote = UserPrefsBlob {
+                cashu_terms_accepted: Some(2),
+                ..Default::default()
+            };
+            remote.apply(BlobSource::Relay);
+            assert_eq!(snapshot_cashu_terms(), Some(2));
+            clear_preserved_disabled_fields();
+        });
+    }
+
+    #[test]
+    fn remote_none_clears_stale_pending_vertical_prefs_without_resurrection() {
+        let _guard = TEST_PREFS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let vdom = VirtualDom::new(|| rsx! { div {} });
+        vdom.runtime().in_scope(dioxus::core::ScopeId::ROOT, || {
+            clear_preserved_disabled_fields();
+
+            // Seed pending vertical prefs directly so this assertion stays deterministic
+            // even if another test in the same binary already mounted vertical adapters.
+            nostrblue_core::lifecycle::seed_pending_vertical_pref_for_test(
+                "weather",
+                serde_json::json!({"cities": ["Austin"]}),
+            );
+            nostrblue_core::lifecycle::seed_pending_vertical_pref_for_test(
+                "code_prefs",
+                serde_json::json!({"tab_size": 2}),
+            );
+            nostrblue_core::lifecycle::seed_pending_vertical_pref_for_test(
+                "groups_prefs",
+                serde_json::json!({"muted_groups": ["wss://groups.example.com|alpha"]}),
+            );
+            nostrblue_core::lifecycle::seed_pending_vertical_pref_for_test(
+                "shopper_presets",
+                serde_json::json!({"default_country": "US"}),
+            );
+
+            // Authoritative remote blob clears all four fields without resurrecting pending entries.
+            let cleared = UserPrefsBlob::default();
+            cleared.apply(BlobSource::Relay);
+            assert_eq!(
+                nostrblue_core::lifecycle::peek_pending_vertical_pref("weather"),
+                None
+            );
+            assert_eq!(
+                nostrblue_core::lifecycle::peek_pending_vertical_pref("code_prefs"),
+                None
+            );
+            assert_eq!(
+                nostrblue_core::lifecycle::peek_pending_vertical_pref("groups_prefs"),
+                None
+            );
+            assert_eq!(snapshot_shopper_presets(), None);
+
+            clear_preserved_disabled_fields();
+        });
     }
 }

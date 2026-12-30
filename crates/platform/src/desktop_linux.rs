@@ -6,11 +6,16 @@
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Condvar, LazyLock, Mutex};
 
 const MIN_WINDOW_WIDTH: f64 = 480.0;
 const MIN_WINDOW_HEIGHT: f64 = 360.0;
 const MAX_WINDOW_WIDTH: f64 = 7680.0;
 const MAX_WINDOW_HEIGHT: f64 = 4320.0;
+const WINDOW_GEOMETRY_DEBOUNCE_MS: u64 = 500;
+#[cfg_attr(not(unix), allow(dead_code))]
+const MAX_SINGLE_INSTANCE_URI_BYTES: usize = 64 * 1024;
 const DEFAULT_RELEASE_API_URL: &str =
     "https://api.github.com/repos/nostr-blue/nostr.blue/releases/latest";
 
@@ -58,6 +63,44 @@ impl WindowGeometry {
         }
         self.clamped()
     }
+
+    /// Merge an observed window geometry update with the previously saved
+    /// geometry so maximized or fullscreen states never overwrite the user's
+    /// restored unmaximized size and screen coordinates.
+    pub fn merge_update(
+        previous: Option<&WindowGeometry>,
+        observed: WindowGeometry,
+        is_fullscreen: bool,
+    ) -> WindowGeometry {
+        if is_fullscreen {
+            if let Some(prev) = previous {
+                return prev.clone().clamped();
+            }
+            return observed.clamped();
+        }
+        if observed.maximized {
+            if let Some(prev) = previous {
+                return WindowGeometry {
+                    width: prev.width,
+                    height: prev.height,
+                    x: prev.x,
+                    y: prev.y,
+                    maximized: true,
+                }
+                .clamped();
+            }
+            return observed.clamped();
+        }
+        if (!observed.width.is_finite()
+            || !observed.height.is_finite()
+            || observed.width < 1.0
+            || observed.height < 1.0)
+            && let Some(prev) = previous
+        {
+            return prev.clone().clamped();
+        }
+        observed.clamped()
+    }
 }
 
 fn window_state_path() -> Option<PathBuf> {
@@ -76,7 +119,52 @@ pub fn load_window_geometry() -> Option<WindowGeometry> {
     Some(geom.clamped())
 }
 
+struct GeometryDebounceState {
+    seeded: bool,
+    last_known: Option<WindowGeometry>,
+    pending: Option<WindowGeometry>,
+    pending_version: u64,
+    flushed_version: u64,
+    deadline_ms: u64,
+    worker_started: bool,
+}
+
+static WINDOW_STATE_FILE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+static LAST_SAVED_GEOM_VERSION: AtomicU64 = AtomicU64::new(0);
+static GEOMETRY_DEBOUNCE: LazyLock<(Mutex<GeometryDebounceState>, Condvar)> = LazyLock::new(|| {
+    (
+        Mutex::new(GeometryDebounceState {
+            seeded: false,
+            last_known: None,
+            pending: None,
+            pending_version: 0,
+            flushed_version: 0,
+            deadline_ms: 0,
+            worker_started: false,
+        }),
+        Condvar::new(),
+    )
+});
+
 pub fn save_window_geometry(geom: &WindowGeometry) {
+    let _file_guard = WINDOW_STATE_FILE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    write_window_geometry_unlocked(geom);
+}
+
+fn save_window_geometry_if_newer(version: u64, geom: &WindowGeometry) {
+    let _file_guard = WINDOW_STATE_FILE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if version <= LAST_SAVED_GEOM_VERSION.load(Ordering::Acquire) {
+        return;
+    }
+    write_window_geometry_unlocked(geom);
+    LAST_SAVED_GEOM_VERSION.store(version, Ordering::Release);
+}
+
+fn write_window_geometry_unlocked(geom: &WindowGeometry) {
     let Some(path) = window_state_path() else {
         return;
     };
@@ -90,6 +178,87 @@ pub fn save_window_geometry(geom: &WindowGeometry) {
     let tmp = path.with_extension("json.tmp");
     if std::fs::write(&tmp, json).is_ok() {
         let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+/// Schedule debounced persistence of desktop window geometry on move/resize,
+/// or flush synchronously when `immediate` is `true` (e.g. `CloseRequested`).
+/// Preserves the last unmaximized `(x, y, width, height)` while maximized or
+/// fullscreen so exiting maximized/fullscreen restores normal bounds.
+pub fn schedule_save_window_geometry(
+    observed: WindowGeometry,
+    is_fullscreen: bool,
+    immediate: bool,
+) {
+    let (lock, cvar) = &*GEOMETRY_DEBOUNCE;
+    let immediate_flush: Option<(u64, WindowGeometry)> = {
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.seeded {
+            state.seeded = true;
+            state.last_known = load_window_geometry();
+        }
+        let merged = WindowGeometry::merge_update(state.last_known.as_ref(), observed, is_fullscreen);
+        if state.last_known.as_ref() == Some(&merged)
+            && (!immediate || state.pending_version == state.flushed_version)
+        {
+            return;
+        }
+        state.last_known = Some(merged.clone());
+        state.pending_version = state.pending_version.saturating_add(1);
+        let version = state.pending_version;
+        if immediate {
+            state.pending = None;
+            state.flushed_version = version;
+            Some((version, merged))
+        } else {
+            state.pending = Some(merged);
+            state.deadline_ms =
+                crate::timestamp::now_millis().saturating_add(WINDOW_GEOMETRY_DEBOUNCE_MS);
+            if !state.worker_started {
+                state.worker_started = true;
+                let _ = std::thread::Builder::new()
+                    .name("nb-window-geom".to_string())
+                    .spawn(window_geometry_debounce_worker);
+            }
+            cvar.notify_one();
+            None
+        }
+    };
+    if let Some((version, geom)) = immediate_flush {
+        save_window_geometry_if_newer(version, &geom);
+    }
+}
+
+fn window_geometry_debounce_worker() {
+    let (lock, cvar) = &*GEOMETRY_DEBOUNCE;
+    loop {
+        let to_flush: (u64, WindowGeometry) = {
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if state.pending.is_none() {
+                    state = cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+                    continue;
+                }
+                let now = crate::timestamp::now_millis();
+                if now < state.deadline_ms {
+                    let wait_ms = state
+                        .deadline_ms
+                        .saturating_sub(now)
+                        .min(WINDOW_GEOMETRY_DEBOUNCE_MS);
+                    let (next_state, _) = cvar
+                        .wait_timeout(state, std::time::Duration::from_millis(wait_ms))
+                        .unwrap_or_else(|e| e.into_inner());
+                    state = next_state;
+                    continue;
+                }
+                if let Some(geom) = state.pending.take() {
+                    break (state.pending_version, geom);
+                }
+            }
+        };
+        save_window_geometry_if_newer(to_flush.0, &to_flush.1);
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        state.flushed_version = state.flushed_version.max(to_flush.0);
     }
 }
 
@@ -136,12 +305,37 @@ pub fn try_forward_nostr_uri_to_running_instance(uri: &str) -> bool {
     }
 }
 
+/// Read a single newline-delimited URI from a single-instance IPC stream while
+/// capping allocation to `max_bytes` so a local peer cannot trigger unbounded
+/// memory growth.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn read_bounded_single_instance_line<R: std::io::Read>(
+    reader: R,
+    max_bytes: usize,
+) -> std::io::Result<Option<String>> {
+    use std::io::{BufRead, BufReader};
+    let mut buf_reader = BufReader::new(reader.take((max_bytes as u64).saturating_add(1)));
+    let mut bytes = Vec::new();
+    let n = buf_reader.read_until(b'\n', &mut bytes)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if bytes.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "single-instance URI payload exceeds maximum allowed size",
+        ));
+    }
+    let line = String::from_utf8(bytes)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    Ok(Some(line.trim().to_string()))
+}
+
 /// Start the single-instance Unix socket listener on `$XDG_RUNTIME_DIR/nostrblue.sock`
 /// that forwards incoming `nostr:` / `web+nostr:` URIs into [`crate::desktop_commands`].
 pub fn start_single_instance_listener() {
     #[cfg(unix)]
     {
-        use std::io::{BufRead, BufReader};
         use std::os::unix::net::{UnixListener, UnixStream};
 
         let sock_path = single_instance_socket_path();
@@ -169,20 +363,20 @@ pub fn start_single_instance_listener() {
                     let Ok(stream) = incoming else {
                         continue;
                     };
-                    let mut reader = BufReader::new(stream);
-                    let mut line = String::new();
-                    if reader.read_line(&mut line).is_ok() {
-                        let trimmed = line.trim();
-                        if trimmed.is_empty() {
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                    match read_bounded_single_instance_line(stream, MAX_SINGLE_INSTANCE_URI_BYTES) {
+                        Ok(Some(trimmed)) if !trimmed.is_empty() => {
+                            crate::desktop_commands::send_desktop_command(
+                                crate::desktop_commands::DesktopCommand::OpenNostrUri(trimmed),
+                            );
+                        }
+                        Ok(_) => {
                             crate::desktop_commands::send_desktop_command(
                                 crate::desktop_commands::DesktopCommand::ShowWindow,
                             );
-                        } else {
-                            crate::desktop_commands::send_desktop_command(
-                                crate::desktop_commands::DesktopCommand::OpenNostrUri(
-                                    trimmed.to_string(),
-                                ),
-                            );
+                        }
+                        Err(err) => {
+                            log::warn!("Rejected single-instance socket message: {err}");
                         }
                     }
                 }
@@ -356,5 +550,64 @@ mod tests {
         .clamp_to_monitors(&[(0, 0, 1920, 1080)]);
         assert_eq!(visible.x, Some(100));
         assert_eq!(visible.y, Some(100));
+    }
+
+    #[test]
+    fn window_geometry_merge_preserves_unmaximized_bounds_on_maximize_and_fullscreen() {
+        let normal = WindowGeometry {
+            width: 1280.0,
+            height: 820.0,
+            x: Some(120),
+            y: Some(80),
+            maximized: false,
+        };
+        let maximized_obs = WindowGeometry {
+            width: 2560.0,
+            height: 1440.0,
+            x: Some(0),
+            y: Some(0),
+            maximized: true,
+        };
+        let merged_max = WindowGeometry::merge_update(Some(&normal), maximized_obs, false);
+        assert_eq!(merged_max.width, 1280.0);
+        assert_eq!(merged_max.height, 820.0);
+        assert_eq!(merged_max.x, Some(120));
+        assert_eq!(merged_max.y, Some(80));
+        assert!(merged_max.maximized);
+
+        let fullscreen_obs = WindowGeometry {
+            width: 3840.0,
+            height: 2160.0,
+            x: Some(0),
+            y: Some(0),
+            maximized: false,
+        };
+        let merged_fs = WindowGeometry::merge_update(Some(&normal), fullscreen_obs, true);
+        assert_eq!(merged_fs, normal);
+    }
+
+    #[test]
+    fn single_instance_reader_enforces_size_cap() {
+        let ok = read_bounded_single_instance_line(
+            std::io::Cursor::new(b"nostr:npub1example\n"),
+            MAX_SINGLE_INSTANCE_URI_BYTES,
+        )
+        .expect("small URI should succeed");
+        assert_eq!(ok.as_deref(), Some("nostr:npub1example"));
+
+        let empty = read_bounded_single_instance_line(
+            std::io::Cursor::new(b""),
+            MAX_SINGLE_INSTANCE_URI_BYTES,
+        )
+        .expect("EOF should return None");
+        assert_eq!(empty, None);
+
+        let oversized = vec![b'a'; MAX_SINGLE_INSTANCE_URI_BYTES + 128];
+        let err = read_bounded_single_instance_line(
+            std::io::Cursor::new(oversized),
+            MAX_SINGLE_INSTANCE_URI_BYTES,
+        )
+        .expect_err("oversized payload must be rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     }
 }

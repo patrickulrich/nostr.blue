@@ -1736,7 +1736,38 @@ fn HostRaidModal(
     }
 }
 
-async fn republish_stream_with_pinned(base: &Event, pin_event_id: Option<&str>) -> Result<Event, String> {
+/// Compute a strictly monotonic `created_at` timestamp for replaceable kind-30311
+/// updates so relays never reject or drop rapid successive edits.
+fn next_monotonic_created_at(prev_created_at_secs: u64, now_secs: u64) -> nostr::types::Timestamp {
+    nostr::types::Timestamp::from(now_secs.max(prev_created_at_secs.saturating_add(1)))
+}
+
+/// Extract valid, deduplicated relay URLs from the stream event's `relays` tag(s).
+fn extract_stream_relays(base: &Event) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut relays = Vec::new();
+    for tag in base.tags.iter() {
+        if tag.kind() != "relays" {
+            continue;
+        }
+        for raw in tag.as_slice().iter().skip(1) {
+            let trimmed = raw.trim().trim_end_matches('/');
+            if trimmed.is_empty() || nostr::types::url::RelayUrl::parse(trimmed).is_err() {
+                continue;
+            }
+            if seen.insert(trimmed.to_ascii_lowercase()) {
+                relays.push(trimmed.to_string());
+            }
+        }
+    }
+    relays
+}
+
+fn build_stream_pinned_builder(
+    base: &Event,
+    pin_event_id: Option<&str>,
+    now_secs: u64,
+) -> EventBuilder {
     let mut tags: Vec<Tag> = base
         .tags
         .iter()
@@ -1746,16 +1777,16 @@ async fn republish_stream_with_pinned(base: &Event, pin_event_id: Option<&str>) 
     if let Some(pid) = pin_event_id {
         tags.push(Tag::custom("pinned", [pid]));
     }
-    let builder = EventBuilder::new(Kind::LiveEvent, base.content.clone()).tags(tags);
-    crate::stores::publish_queue::enqueue_builder(
-        builder,
-        crate::stores::publish_queue::types::QueueEventType::Other("livestream".to_string()),
-    )
-    .await
-    .map_err(|e| e.to_string())
+    EventBuilder::new(Kind::LiveEvent, base.content.clone())
+        .tags(tags)
+        .custom_created_at(next_monotonic_created_at(
+            base.created_at.as_secs(),
+            now_secs,
+        ))
 }
 
-async fn republish_stream_edits(
+#[allow(clippy::too_many_arguments)]
+fn build_stream_edit_builder(
     base: &Event,
     title: &str,
     summary: &str,
@@ -1763,7 +1794,21 @@ async fn republish_stream_edits(
     streaming_url: &str,
     recording_url: &str,
     tags_csv: &str,
-) -> Result<Event, String> {
+    now_secs: u64,
+) -> EventBuilder {
+    let prev_status = base
+        .tags
+        .iter()
+        .find(|t| t.kind() == "status")
+        .and_then(|t| t.content())
+        .map(|s| s.trim().to_ascii_lowercase());
+    let has_starts = base
+        .tags
+        .iter()
+        .any(|t| t.kind() == "starts" && t.content().is_some_and(|s| !s.trim().is_empty()));
+    let refresh_starts = status.eq_ignore_ascii_case("live")
+        && (prev_status.as_deref() == Some("planned") || !has_starts);
+
     // Preserve secondary/backup `streaming` tags when editing primary stream fields.
     let secondary_streaming_tags: Vec<Tag> = base
         .tags
@@ -1777,7 +1822,9 @@ async fn republish_stream_edits(
     let mut tags: Vec<Tag> = base
         .tags
         .iter()
-        .filter(|t| !replace_keys.contains(&t.kind()))
+        .filter(|t| {
+            !replace_keys.contains(&t.kind()) && !(refresh_starts && t.kind() == "starts")
+        })
         .cloned()
         .collect();
     tags.push(Tag::custom("title", [title]));
@@ -1792,22 +1839,65 @@ async fn republish_stream_edits(
         tags.push(Tag::custom("recording", [recording_url]));
     }
     tags.push(Tag::custom("status", [status]));
-    if status == "ended" {
-        tags.push(Tag::custom(
-            "ends",
-            [crate::platform::timestamp::now_secs().to_string()],
-        ));
+    if refresh_starts {
+        tags.push(Tag::custom("starts", [now_secs.to_string()]));
     }
+    if status == "ended" {
+        tags.push(Tag::custom("ends", [now_secs.to_string()]));
+    }
+    let mut seen_tags = std::collections::HashSet::new();
     for raw_tag in tags_csv.split(',') {
         let norm = raw_tag.trim().trim_start_matches('#').to_ascii_lowercase();
-        if !norm.is_empty() {
+        if !norm.is_empty() && seen_tags.insert(norm.clone()) {
             tags.push(Tag::custom("t", [norm]));
         }
     }
-    let builder = EventBuilder::new(Kind::LiveEvent, base.content.clone()).tags(tags);
-    crate::stores::publish_queue::enqueue_builder(
+    EventBuilder::new(Kind::LiveEvent, base.content.clone())
+        .tags(tags)
+        .custom_created_at(next_monotonic_created_at(
+            base.created_at.as_secs(),
+            now_secs,
+        ))
+}
+
+async fn republish_stream_with_pinned(base: &Event, pin_event_id: Option<&str>) -> Result<Event, String> {
+    let now_secs = crate::platform::timestamp::now_secs();
+    let builder = build_stream_pinned_builder(base, pin_event_id, now_secs);
+    let stream_relays = extract_stream_relays(base);
+    crate::stores::publish_queue::enqueue_builder_to_relays_and_outbox(
         builder,
         crate::stores::publish_queue::types::QueueEventType::Other("livestream".to_string()),
+        &stream_relays,
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+async fn republish_stream_edits(
+    base: &Event,
+    title: &str,
+    summary: &str,
+    status: &str,
+    streaming_url: &str,
+    recording_url: &str,
+    tags_csv: &str,
+) -> Result<Event, String> {
+    let now_secs = crate::platform::timestamp::now_secs();
+    let builder = build_stream_edit_builder(
+        base,
+        title,
+        summary,
+        status,
+        streaming_url,
+        recording_url,
+        tags_csv,
+        now_secs,
+    );
+    let stream_relays = extract_stream_relays(base);
+    crate::stores::publish_queue::enqueue_builder_to_relays_and_outbox(
+        builder,
+        crate::stores::publish_queue::types::QueueEventType::Other("livestream".to_string()),
+        &stream_relays,
     )
     .await
     .map_err(|e| e.to_string())
@@ -1885,5 +1975,98 @@ fn render_no_stream_placeholder(
                 p { class: "text-zinc-300 text-xs mt-1.5", "{sub}" }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nostr::event::FinalizeEvent;
+    use nostr::key::Keys;
+
+    #[test]
+    fn planned_to_live_refreshes_starts_and_enforces_monotonic_created_at() {
+        let keys = Keys::generate();
+        let base = EventBuilder::new(Kind::LiveEvent, "")
+            .tags(vec![
+                Tag::identifier("stream-1"),
+                Tag::custom("title", ["Scheduled Show"]),
+                Tag::custom("status", ["planned"]),
+                Tag::custom("starts", ["1700009999"]),
+                Tag::custom(
+                    "relays",
+                    ["wss://stream.example.com/", "wss://backup.example.com"],
+                ),
+            ])
+            .custom_created_at(nostr::types::Timestamp::from(1_700_000_500))
+            .finalize(&keys)
+            .unwrap();
+
+        assert_eq!(
+            extract_stream_relays(&base),
+            vec![
+                "wss://stream.example.com".to_string(),
+                "wss://backup.example.com".to_string(),
+            ]
+        );
+
+        // Even when wall clock equals previous created_at, monotonic floor bumps to prev + 1.
+        let live_now = 1_700_000_500u64;
+        let updated = build_stream_edit_builder(
+            &base,
+            "Now Live",
+            "Going live!",
+            "live",
+            "https://cdn.example.com/live.m3u8",
+            "",
+            "nostr, #Nostr, live",
+            live_now,
+        )
+        .finalize(&keys)
+        .unwrap();
+
+        assert_eq!(updated.created_at.as_secs(), 1_700_000_501);
+        let starts: Vec<_> = updated
+            .tags
+            .iter()
+            .filter(|t| t.kind() == "starts")
+            .filter_map(|t| t.content())
+            .collect();
+        assert_eq!(starts, vec![live_now.to_string().as_str()]);
+        let t_tags: Vec<_> = updated
+            .tags
+            .iter()
+            .filter(|t| t.kind() == "t")
+            .filter_map(|t| t.content())
+            .collect();
+        assert_eq!(t_tags, vec!["nostr", "live"]);
+
+        // Subsequent live -> live edit preserves the live `starts` timestamp.
+        let edited_live = build_stream_edit_builder(
+            &updated,
+            "Updated Title",
+            "",
+            "live",
+            "https://cdn.example.com/live.m3u8",
+            "",
+            "nostr",
+            1_700_000_600,
+        )
+        .finalize(&keys)
+        .unwrap();
+        assert_eq!(edited_live.created_at.as_secs(), 1_700_000_600);
+        let starts_after: Vec<_> = edited_live
+            .tags
+            .iter()
+            .filter(|t| t.kind() == "starts")
+            .filter_map(|t| t.content())
+            .collect();
+        assert_eq!(starts_after, vec![live_now.to_string().as_str()]);
+
+        // Pin update also respects monotonic created_at when clock lags behind base.
+        let pinned = build_stream_pinned_builder(&edited_live, Some(&"ab".repeat(32)), 1_700_000_550)
+            .finalize(&keys)
+            .unwrap();
+        assert_eq!(pinned.created_at.as_secs(), 1_700_000_601);
     }
 }

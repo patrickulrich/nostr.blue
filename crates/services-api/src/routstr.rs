@@ -358,6 +358,47 @@ pub async fn get_balance_history(
     Ok(parse_balance_history(&value))
 }
 
+/// Format a signed millisatoshi history amount for display without truncating
+/// sub-satoshi amounts to `0 sats`.
+pub fn format_history_amount_msats(msats: i64) -> String {
+    if msats == 0 {
+        return "0 sats".to_string();
+    }
+    let sign = if msats < 0 { "-" } else { "" };
+    let abs = msats.unsigned_abs();
+    let whole = abs / 1000;
+    let rem = abs % 1000;
+    if rem == 0 {
+        let unit = if whole == 1 { "sat" } else { "sats" };
+        format!("{sign}{whole} {unit}")
+    } else {
+        let frac = format!("{rem:03}");
+        let trimmed = frac.trim_end_matches('0');
+        format!("{sign}{whole}.{trimmed} sats")
+    }
+}
+
+fn parse_history_amount_msats(item: &Value) -> Option<i64> {
+    if let Some(v) = number_field(item, &["amount_msats", "cost_msats", "msats", "delta_msats"])
+        && v.is_finite()
+    {
+        return Some(v.round() as i64);
+    }
+    if let Some(s) = number_field(item, &["amount_sats", "sats", "cost_sats"])
+        && s.is_finite()
+    {
+        return Some((s * 1000.0).round() as i64);
+    }
+    let amount = number_field(item, &["amount", "cost", "delta"]).filter(|v| v.is_finite())?;
+    let unit = string_field(item, &["unit", "currency"]).map(|u| u.trim().to_ascii_lowercase());
+    match unit.as_deref() {
+        Some("sat" | "sats" | "satoshi" | "satoshis") => Some((amount * 1000.0).round() as i64),
+        Some("btc") => Some((amount * 100_000_000_000.0).round() as i64),
+        Some("msat" | "msats" | "millisat" | "millisats") | None => Some(amount.round() as i64),
+        Some(_) => None,
+    }
+}
+
 pub fn parse_balance_history(value: &Value) -> Vec<RoutstrHistoryEntry> {
     let items = value
         .get("history")
@@ -376,13 +417,10 @@ pub fn parse_balance_history(value: &Value) -> Vec<RoutstrHistoryEntry> {
             let entry_type = string_field(item, &["type", "kind", "action"])
                 .unwrap_or_else(|| "usage".to_string());
             let model = string_field(item, &["model", "model_id"]);
-            let amount_msats = number_field(item, &["amount_msats", "cost_msats", "msats", "delta_msats"])
-                .map(|v| v.round() as i64)
-                .or_else(|| {
-                    number_field(item, &["amount_sats", "sats", "cost_sats"])
-                        .map(|s| (s * 1000.0).round() as i64)
-                });
-            let created_at = number_field(item, &["created_at", "timestamp", "ts"]).map(|v| v as u64);
+            let amount_msats = parse_history_amount_msats(item);
+            let created_at = number_field(item, &["created_at", "timestamp", "ts"])
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .map(|v| v as u64);
             let status = string_field(item, &["status"]);
             RoutstrHistoryEntry {
                 id,
@@ -659,6 +697,27 @@ mod tests {
         assert_eq!(entries[0].id, "req-1");
         assert_eq!(entries[0].amount_msats, Some(4200));
         assert_eq!(entries[0].model.as_deref(), Some("gpt-4o-mini"));
+
+        // Routstr v1/balance/history returns `amount` + `unit` (`msat` / `sat`).
+        let v1_payload = json!({
+            "transactions": [
+                { "id": "tx-msat", "type": "debit", "amount": -450, "unit": "msat", "model": "openai/gpt-4o" },
+                { "id": "tx-sat", "type": "topup", "amount": 250, "unit": "sat" },
+                { "id": "tx-default", "type": "usage", "amount": 1500 },
+                { "id": "tx-fiat", "type": "other", "amount": 5, "unit": "usd" }
+            ]
+        });
+        let v1_entries = parse_balance_history(&v1_payload);
+        assert_eq!(v1_entries.len(), 4);
+        assert_eq!(v1_entries[0].amount_msats, Some(-450));
+        assert_eq!(v1_entries[1].amount_msats, Some(250_000));
+        assert_eq!(v1_entries[2].amount_msats, Some(1500));
+        assert_eq!(v1_entries[3].amount_msats, None);
+
+        assert_eq!(format_history_amount_msats(0), "0 sats");
+        assert_eq!(format_history_amount_msats(1000), "1 sat");
+        assert_eq!(format_history_amount_msats(4200), "4.2 sats");
+        assert_eq!(format_history_amount_msats(-450), "-0.45 sats");
     }
 
     #[test]

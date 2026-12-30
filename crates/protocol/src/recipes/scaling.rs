@@ -16,10 +16,16 @@ pub fn parse_base_servings(raw: &str) -> Option<f64> {
     num_buf.parse::<f64>().ok().filter(|v| *v > 0.0 && v.is_finite())
 }
 
+/// Upper bound on culinary quantities to avoid `f64 -> u64` saturation/overflow.
+const MAX_SAFE_QUANTITY: f64 = 1e15;
+
 /// Format a positive quantity into clean culinary fractions (`0.5` → `"½"`, `1.25` → `"1 ¼"`).
 pub fn format_quantity(val: f64) -> String {
     if !val.is_finite() || val <= 0.0 {
         return "0".to_string();
+    }
+    if val >= MAX_SAFE_QUANTITY {
+        return format!("{MAX_SAFE_QUANTITY:.0}");
     }
     const FRACS: &[(f64, &str)] = &[
         (1.0 / 8.0, "⅛"),
@@ -33,13 +39,13 @@ pub fn format_quantity(val: f64) -> String {
         (7.0 / 8.0, "⅞"),
     ];
     let whole = val.floor() as u64;
-    let frac = val - (whole as f64);
+    let frac = (val - (whole as f64)).clamp(0.0, 1.0);
 
     if frac < 0.04 {
         return whole.max(1).to_string();
     }
     if frac > 0.96 {
-        return (whole + 1).to_string();
+        return whole.saturating_add(1).to_string();
     }
     for (target, sym) in FRACS {
         if (frac - target).abs() <= 0.045 {
@@ -104,6 +110,9 @@ pub fn parse_leading_quantity(s: &str) -> Option<(f64, usize)> {
         pos += 1;
     }
     let first_num: f64 = trimmed_start[..pos].parse().ok()?;
+    if !first_num.is_finite() || first_num < 0.0 {
+        return None;
+    }
 
     // Check ASCII fraction `a/b`
     if pos < bytes.len() && bytes[pos] == b'/' {
@@ -113,9 +122,13 @@ pub fn parse_leading_quantity(s: &str) -> Option<(f64, usize)> {
         }
         if denom_end > pos + 1
             && let Ok(denom) = trimmed_start[pos + 1..denom_end].parse::<f64>()
+            && denom.is_finite()
             && denom > 0.0
         {
-            return Some((first_num / denom, lead_ws + denom_end));
+            let ratio = first_num / denom;
+            if ratio.is_finite() {
+                return Some((ratio, lead_ws + denom_end));
+            }
         }
     }
 
@@ -123,7 +136,10 @@ pub fn parse_leading_quantity(s: &str) -> Option<(f64, usize)> {
     if let Some(ch) = trimmed_start[pos..].chars().next()
         && let Some(fv) = unicode_fraction_value(ch)
     {
-        return Some((first_num + fv, lead_ws + pos + ch.len_utf8()));
+        let sum = first_num + fv;
+        if sum.is_finite() {
+            return Some((sum, lead_ws + pos + ch.len_utf8()));
+        }
     }
 
     // Check mixed number `1 1/2` or `1 ½`
@@ -134,7 +150,10 @@ pub fn parse_leading_quantity(s: &str) -> Option<(f64, usize)> {
         if let Some(ch) = rest.chars().next()
             && let Some(fv) = unicode_fraction_value(ch)
         {
-            return Some((first_num + fv, lead_ws + pos + ws_len + ch.len_utf8()));
+            let sum = first_num + fv;
+            if sum.is_finite() {
+                return Some((sum, lead_ws + pos + ws_len + ch.len_utf8()));
+            }
         }
         // Look for `digits/digits`
         let rb = rest.as_bytes();
@@ -152,9 +171,14 @@ pub fn parse_leading_quantity(s: &str) -> Option<(f64, usize)> {
                     rest[..n_end].parse::<f64>(),
                     rest[n_end + 1..d_end].parse::<f64>(),
                 )
+                && n.is_finite()
+                && d.is_finite()
                 && d > 0.0
             {
-                return Some((first_num + n / d, lead_ws + pos + ws_len + d_end));
+                let sum = first_num + n / d;
+                if sum.is_finite() {
+                    return Some((sum, lead_ws + pos + ws_len + d_end));
+                }
             }
         }
     }
@@ -224,5 +248,17 @@ mod tests {
         assert_eq!(parse_base_servings("Serves 6-8"), Some(6.0));
         assert_eq!(parse_base_servings("about 12 cookies"), Some(12.0));
         assert_eq!(parse_base_servings("plenty"), None);
+    }
+
+    #[test]
+    fn test_format_quantity_handles_extreme_and_non_finite_values() {
+        assert_eq!(format_quantity(f64::NAN), "0");
+        assert_eq!(format_quantity(f64::INFINITY), "0");
+        assert_eq!(format_quantity(-5.0), "0");
+        assert_eq!(format_quantity(1e30), "1000000000000000");
+        assert_eq!(format_quantity(u64::MAX as f64), "1000000000000000");
+        // Huge ingredient string must never panic or overflow
+        let huge = format!("{} cups water", "9".repeat(400));
+        assert_eq!(scale_ingredient_line(&huge, 2.0), huge);
     }
 }

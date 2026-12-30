@@ -3710,7 +3710,8 @@ pub async fn send_group_media(
     reply_to: Option<String>,
 ) -> Result<DecryptedMarmotMessage, String> {
     use nostrblue_protocol::marmot_media::{
-        BLOSSOM_LOCATOR_KIND_V1, MarmotMediaAttachment, encrypt_marmot_media_v2,
+        BLOSSOM_LOCATOR_KIND_V1, MarmotMediaAttachment, encrypt_marmot_media_v1,
+        encrypt_marmot_media_v2, v1_blossom_locator_matches_hash,
     };
 
     let session_gen = auth_store::session_generation();
@@ -3765,7 +3766,11 @@ pub async fn send_group_media(
         }
         media_secret.copy_from_slice(&decoded);
 
-        let encrypted = encrypt_marmot_media_v2(&media_secret, &cleaned, &clean_mime, &clean_name)?;
+        let encrypted = if pin.encrypted_media_v2 {
+            encrypt_marmot_media_v2(&media_secret, &cleaned, &clean_mime, &clean_name)?
+        } else {
+            encrypt_marmot_media_v1(&media_secret, &cleaned, &clean_mime, &clean_name)?
+        };
 
         // Try each configured group Blossom endpoint in order before falling
         // back to the user's configured Blossom servers.
@@ -3802,6 +3807,14 @@ pub async fn send_group_media(
                 )
             })?,
         };
+
+        if !pin.encrypted_media_v2
+            && !v1_blossom_locator_matches_hash(&uploaded_url, &encrypted.ciphertext_sha256_hex)
+        {
+            return Err(format!(
+                "Blossom upload URL does not carry matching encrypted-media-v1 SHA-256 hash: {uploaded_url}"
+            ));
+        }
 
         let attachment = MarmotMediaAttachment {
             version: encrypted.version,
@@ -3952,13 +3965,26 @@ pub async fn fetch_and_decrypt_group_media_bytes(
         }
     }
 
+    let is_v1 = attachment.version == nostrblue_protocol::marmot_media::ENCRYPTED_MEDIA_VERSION_V1;
     let urls: Vec<String> = attachment
         .blossom_urls()
         .into_iter()
-        .filter(|u| nostrblue_protocol::validation::is_public_media_url(u))
+        .filter(|u| {
+            nostrblue_protocol::validation::is_public_media_url(u)
+                && (!is_v1
+                    || nostrblue_protocol::marmot_media::v1_blossom_locator_matches_hash(
+                        u,
+                        &attachment.ciphertext_sha256,
+                    ))
+        })
         .collect();
     if urls.is_empty() {
-        return Err("Attachment has no dial-safe public HTTPS blossom-v1 locator URL".to_string());
+        return Err(if is_v1 {
+            "encrypted-media-v1 attachment has no dial-safe public HTTPS blossom-v1 locator URL bound to ciphertext_sha256"
+                .to_string()
+        } else {
+            "Attachment has no dial-safe public HTTPS blossom-v1 locator URL".to_string()
+        });
     }
 
     let mut ciphertext = None;
@@ -4790,7 +4816,19 @@ async fn sync_pending_welcomes() -> Result<usize, String> {
         return Ok(0);
     }
 
+    struct InFlightWelcomeGuard {
+        wrap_id: String,
+    }
+    impl Drop for InFlightWelcomeGuard {
+        fn drop(&mut self) {
+            if let Ok(mut in_flight) = in_flight_welcomes_lock().lock() {
+                in_flight.remove(&self.wrap_id);
+            }
+        }
+    }
+
     let mut added = 0usize;
+    let mut pending_pairing: Vec<(u64, u16, String, InFlightWelcomeGuard)> = Vec::new();
     for wrap in wraps {
         if !auth_store::session_current(session_gen) {
             return Ok(added);
@@ -4803,6 +4841,21 @@ async fn sync_pending_welcomes() -> Result<usize, String> {
         if already_handled {
             continue;
         }
+        let already_seen = seen_events_lock()
+            .lock()
+            .map(|s| s.contains(&wrap_id))
+            .unwrap_or(false);
+        if already_seen {
+            continue;
+        }
+        if let Ok(mut in_flight) = in_flight_welcomes_lock().lock()
+            && !in_flight.insert(wrap_id.clone())
+        {
+            continue;
+        }
+        let guard = InFlightWelcomeGuard {
+            wrap_id: wrap_id.clone(),
+        };
         let Ok(raw) = dms::unwrap_gift_wrap_cached_with_raw(&*active_signer, &wrap).await else {
             continue;
         };
@@ -4810,24 +4863,70 @@ async fn sync_pending_welcomes() -> Result<usize, String> {
             return Ok(added);
         }
         let rumor_kind = raw.unwrapped.rumor.kind.as_u16();
-        if !matches!(
+        if matches!(
             rumor_kind,
             KIND_PQ_WELCOME_RUMOR | KIND_WELCOME_RUMOR | KIND_GROUP_RECOVERY_RUMOR
         ) {
-            continue;
-        }
-        if ingest_unwrapped_inbox_gift_wrap_async(
-            wrap.as_json(),
-            raw.seal_json,
-            raw.rumor_json,
-            wrap_id,
-            session_gen,
-        )
-        .await
-        .unwrap_or(false)
+            match ingest_unwrapped_inbox_gift_wrap_async(
+                wrap.as_json(),
+                raw.seal_json,
+                raw.rumor_json,
+                wrap_id.clone(),
+                session_gen,
+            )
+            .await
+            {
+                Ok(changed) => {
+                    if auth_store::session_current(session_gen)
+                        && let Ok(mut seen) = seen_events_lock().lock()
+                    {
+                        seen.insert(wrap_id);
+                    }
+                    if changed {
+                        added += 1;
+                    }
+                }
+                Err(e) => {
+                    log::debug!("Pending Marmot Welcome ingest failed (will retry): {e}");
+                }
+            }
+            drop(guard);
+        } else if (452..=456).contains(&rumor_kind)
+            && raw.unwrapped.sender.to_hex().eq_ignore_ascii_case(&pubkey_hex)
         {
-            added += 1;
+            // Replay self-authored device-pairing SAS rumors (452..=456) instead of
+            // dropping them during batch sync; sort chronologically before feeding MDK.
+            pending_pairing.push((
+                raw.unwrapped.rumor.created_at.as_secs(),
+                rumor_kind,
+                raw.unwrapped.rumor.content,
+                guard,
+            ));
         }
+    }
+
+    pending_pairing.sort_compact_by_key(|(created_at, kind, _, _)| (*created_at, *kind));
+    for (created_at, rumor_kind, content, guard) in pending_pairing {
+        if !auth_store::session_current(session_gen) {
+            return Ok(added);
+        }
+        let wrap_id = guard.wrap_id.clone();
+        match pairing_handle_message(rumor_kind, content, created_at).await {
+            Ok(_) => {
+                if auth_store::session_current(session_gen)
+                    && let Ok(mut seen) = seen_events_lock().lock()
+                {
+                    seen.insert(wrap_id);
+                }
+                added += 1;
+            }
+            Err(e) => {
+                log::debug!(
+                    "Pending Marmot pairing message (kind {rumor_kind}) handling failed: {e}"
+                );
+            }
+        }
+        drop(guard);
     }
 
     Ok(added)

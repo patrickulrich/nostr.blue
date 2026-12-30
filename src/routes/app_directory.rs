@@ -6,7 +6,7 @@
 
 use super::sidebar_icons::render_sidebar_icon;
 use super::Route;
-use crate::components::icons::{SearchIcon, SettingsIcon, ZapIcon};
+use crate::components::icons::{SearchIcon, SettingsIcon, XIcon, ZapIcon};
 use crate::components::nsite_card::NsiteIconOrb;
 use crate::stores::nsite::NSITE_PREFS;
 use crate::stores::sidebar_store::{
@@ -141,7 +141,7 @@ pub(super) fn AppDirectoryPanel(props: AppDirectoryPanelProps) -> Element {
             // Search / Jump input
             div { class: "px-3.5 py-2.5 border-b border-border shrink-0",
                 div { class: "relative",
-                    span { class: "absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground pointer-events-none",
+                    span { class: "absolute start-3 top-1/2 -translate-y-1/2 text-muted-foreground pointer-events-none",
                         SearchIcon { class: "w-3.5 h-3.5".to_string() }
                     }
                     input {
@@ -149,8 +149,17 @@ pub(super) fn AppDirectoryPanel(props: AppDirectoryPanelProps) -> Element {
                         value: "{filter_query}",
                         placeholder: "Jump to any app (Recipes, Nests, Wiki…)",
                         aria_label: "Filter apps",
-                        class: "w-full text-xs pl-8 pr-3 py-2 rounded-xl bg-background border border-border text-foreground placeholder:text-muted-foreground focus:outline-hidden focus:ring-2 focus:ring-blue-500/45",
+                        class: "w-full text-xs ps-8 pe-8 py-2 rounded-xl bg-background border border-border text-foreground placeholder:text-muted-foreground focus:outline-hidden focus:ring-2 focus:ring-blue-500/45",
                         oninput: move |e| filter_query.set(e.value()),
+                    }
+                    if !filter_query.read().is_empty() {
+                        button {
+                            r#type: "button",
+                            aria_label: "Clear app filter",
+                            class: "absolute end-2 top-1/2 -translate-y-1/2 p-0.5 rounded-full text-muted-foreground hover:text-foreground cursor-pointer",
+                            onclick: move |_| filter_query.set(String::new()),
+                            XIcon { class: "w-3.5 h-3.5".to_string() }
+                        }
                     }
                 }
             }
@@ -283,7 +292,7 @@ pub(super) fn AppDirectoryPanel(props: AppDirectoryPanelProps) -> Element {
                                                     },
                                                 }
                                                 if is_editing {
-                                                    span { class: "absolute -top-1 -right-1 w-4 h-4 rounded-full bg-red-500 text-white text-xs leading-none font-bold flex items-center justify-center shadow",
+                                                    span { class: "absolute -top-1 -end-1 w-4 h-4 rounded-full bg-red-500 text-white text-xs leading-none font-bold flex items-center justify-center shadow",
                                                         "×"
                                                     }
                                                 }
@@ -395,15 +404,15 @@ pub(super) fn AppDirectoryPanel(props: AppDirectoryPanelProps) -> Element {
                                                 }
                                                 if is_editing {
                                                     if in_fp {
-                                                        span { class: "absolute -top-1 -right-1 w-4 h-4 rounded-full bg-blue-500 text-white text-xs leading-none font-bold flex items-center justify-center",
+                                                        span { class: "absolute -top-1 -end-1 w-4 h-4 rounded-full bg-blue-500 text-white text-xs leading-none font-bold flex items-center justify-center",
                                                             "✓"
                                                         }
                                                     } else {
                                                         span {
                                                             class: if can_add {
-                                                                "absolute -top-1 -right-1 w-4 h-4 rounded-full bg-blue-500/20 text-blue-500 border border-blue-500/60 text-xs leading-none font-bold flex items-center justify-center"
+                                                                "absolute -top-1 -end-1 w-4 h-4 rounded-full bg-blue-500/20 text-blue-500 border border-blue-500/60 text-xs leading-none font-bold flex items-center justify-center"
                                                             } else {
-                                                                "absolute -top-1 -right-1 w-4 h-4 rounded-full bg-muted text-muted-foreground text-xs leading-none font-bold flex items-center justify-center"
+                                                                "absolute -top-1 -end-1 w-4 h-4 rounded-full bg-muted text-muted-foreground text-xs leading-none font-bold flex items-center justify-center"
                                                             },
                                                             "+"
                                                         }
@@ -473,15 +482,15 @@ pub(super) fn AppDirectoryPanel(props: AppDirectoryPanelProps) -> Element {
                                                     {render_sidebar_icon(&item, "w-5 h-5")}
                                                     if is_editing {
                                                         if in_fp {
-                                                            span { class: "absolute -top-1 -right-1 w-4 h-4 rounded-full bg-blue-500 text-white text-xs leading-none font-bold flex items-center justify-center",
+                                                            span { class: "absolute -top-1 -end-1 w-4 h-4 rounded-full bg-blue-500 text-white text-xs leading-none font-bold flex items-center justify-center",
                                                                 "✓"
                                                             }
                                                         } else {
                                                             span {
                                                                 class: if can_add {
-                                                                    "absolute -top-1 -right-1 w-4 h-4 rounded-full bg-blue-500/20 text-blue-500 border border-blue-500/60 text-xs leading-none font-bold flex items-center justify-center"
+                                                                    "absolute -top-1 -end-1 w-4 h-4 rounded-full bg-blue-500/20 text-blue-500 border border-blue-500/60 text-xs leading-none font-bold flex items-center justify-center"
                                                                 } else {
-                                                                    "absolute -top-1 -right-1 w-4 h-4 rounded-full bg-muted text-muted-foreground text-xs leading-none font-bold flex items-center justify-center"
+                                                                    "absolute -top-1 -end-1 w-4 h-4 rounded-full bg-muted text-muted-foreground text-xs leading-none font-bold flex items-center justify-center"
                                                                 },
                                                                 "+"
                                                             }

@@ -237,14 +237,108 @@ fn decode_qr_from_bytes(file_bytes: &[u8]) -> Result<String, String> {
     Err("Unable to decode any QR code in the image".to_string())
 }
 
-#[cfg(target_arch = "wasm32")]
-fn browser_has_barcode_detector() -> bool {
-    let Some(window) = web_sys::window() else {
-        return false;
-    };
-    js_sys::Reflect::get(&window, &wasm_bindgen::JsValue::from_str("BarcodeDetector"))
-        .ok()
-        .is_some_and(|v| v.is_function())
+#[cfg(any(all(feature = "web", target_arch = "wasm32"), test))]
+fn format_list_supports_qr_code<I, S>(formats: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    formats
+        .into_iter()
+        .any(|f| f.as_ref().eq_ignore_ascii_case("qr_code"))
+}
+
+#[cfg(all(feature = "web", target_arch = "wasm32"))]
+async fn init_native_qr_detector() -> Option<(wasm_bindgen::JsValue, js_sys::Function)> {
+    use wasm_bindgen::{JsCast, JsValue};
+    use wasm_bindgen_futures::JsFuture;
+
+    let window = web_sys::window()?;
+    let ctor_val = js_sys::Reflect::get(&window, &JsValue::from_str("BarcodeDetector")).ok()?;
+    let ctor = ctor_val.dyn_into::<js_sys::Function>().ok()?;
+
+    // Verify `"qr_code"` is actually reported by `BarcodeDetector.getSupportedFormats()`.
+    // Browsers on Linux/some WebViews expose `window.BarcodeDetector` with an empty
+    // supported format list or without `"qr_code"`.
+    let get_supported = js_sys::Reflect::get(&ctor, &JsValue::from_str("getSupportedFormats"))
+        .ok()?
+        .dyn_into::<js_sys::Function>()
+        .ok()?;
+    let formats_promise = get_supported
+        .call0(&ctor)
+        .ok()?
+        .dyn_into::<js_sys::Promise>()
+        .ok()?;
+    let formats_val = JsFuture::from(formats_promise).await.ok()?;
+    let formats_arr = js_sys::Array::from(&formats_val);
+    let supported: Vec<String> = (0..formats_arr.length())
+        .filter_map(|i| formats_arr.get(i).as_string())
+        .collect();
+    if !format_list_supports_qr_code(supported) {
+        log::info!(
+            "Native BarcodeDetector does not report qr_code support; using qr-wasm worker fallback"
+        );
+        return None;
+    }
+
+    let opts = js_sys::Object::new();
+    let formats = js_sys::Array::of1(&JsValue::from_str("qr_code"));
+    let _ = js_sys::Reflect::set(&opts, &JsValue::from_str("formats"), &formats);
+    let args = js_sys::Array::of1(&opts);
+    let detector = js_sys::Reflect::construct(&ctor, &args).ok()?;
+    let detect_fn = js_sys::Reflect::get(&detector, &JsValue::from_str("detect"))
+        .ok()?
+        .dyn_into::<js_sys::Function>()
+        .ok()?;
+    Some((detector, detect_fn))
+}
+
+#[cfg(all(feature = "web", target_arch = "wasm32"))]
+async fn detect_qr_with_native_detector(
+    detector: &wasm_bindgen::JsValue,
+    detect_fn: &js_sys::Function,
+    source: &wasm_bindgen::JsValue,
+) -> Result<Option<String>, String> {
+    use wasm_bindgen::{JsCast, JsValue};
+    use wasm_bindgen_futures::JsFuture;
+
+    let promise = detect_fn
+        .call1(detector, source)
+        .map_err(|e| format!("BarcodeDetector.detect threw: {e:?}"))?
+        .dyn_into::<js_sys::Promise>()
+        .map_err(|_| "BarcodeDetector.detect did not return a Promise".to_string())?;
+    let results_val = JsFuture::from(promise)
+        .await
+        .map_err(|e| format!("BarcodeDetector.detect rejected: {e:?}"))?;
+    let arr = js_sys::Array::from(&results_val);
+    for i in 0..arr.length() {
+        let entry = arr.get(i);
+        if let Ok(raw) = js_sys::Reflect::get(&entry, &JsValue::from_str("rawValue"))
+            && let Some(s) = raw.as_string()
+            && !s.trim().is_empty()
+        {
+            return Ok(Some(s));
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(all(feature = "web", target_arch = "wasm32"))]
+async fn decode_canvas_via_qr_worker(
+    ctx: &web_sys::CanvasRenderingContext2d,
+    cw: u32,
+    ch: u32,
+) -> Option<String> {
+    let image_data = ctx.get_image_data(0.0, 0.0, cw as f64, ch as f64).ok()?;
+    let rgba = image_data.data();
+    let mut luma = Vec::with_capacity((cw * ch) as usize);
+    for px in rgba.0.as_chunks::<4>().0 {
+        let y = (0.299 * f32::from(px[0])
+            + 0.587 * f32::from(px[1])
+            + 0.114 * f32::from(px[2])) as u8;
+        luma.push(y);
+    }
+    decode_qr_luma_via_worker(cw, ch, &luma).await.ok().flatten()
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -904,7 +998,7 @@ async fn run_live_scan(
 
     #[cfg(feature = "cashu")]
     let mut payload_tracker = LivePayloadTracker::new();
-    let use_native_detector = browser_has_barcode_detector();
+    let mut native_detector = init_native_qr_detector().await;
 
     let result: Result<Option<String>, String> = 'scan: loop {
         if *done.read() {
@@ -928,22 +1022,20 @@ async fn run_live_scan(
             continue;
         }
 
-        let decoded_text = if use_native_detector {
+        let decoded_text = if let Some((ref detector, ref detect_fn)) = native_detector {
             let canvas_val: wasm_bindgen::JsValue = canvas.clone().into();
-            crate::platform::web_image::try_native_barcode_detector(&canvas_val).await
-        } else {
-            let Some(image_data) = ctx.get_image_data(0.0, 0.0, cw as f64, ch as f64).ok() else {
-                continue;
-            };
-            let rgba = image_data.data();
-            let mut luma = Vec::with_capacity((cw * ch) as usize);
-            for px in rgba.0.as_chunks::<4>().0 {
-                let y = (0.299 * f32::from(px[0])
-                    + 0.587 * f32::from(px[1])
-                    + 0.114 * f32::from(px[2])) as u8;
-                luma.push(y);
+            match detect_qr_with_native_detector(detector, detect_fn, &canvas_val).await {
+                Ok(found) => found,
+                Err(err) => {
+                    log::warn!(
+                        "Native BarcodeDetector failed at runtime ({err}); falling back to qr-wasm worker"
+                    );
+                    native_detector = None;
+                    decode_canvas_via_qr_worker(&ctx, cw, ch).await
+                }
             }
-            decode_qr_luma_via_worker(cw, ch, &luma).await.ok().flatten()
+        } else {
+            decode_canvas_via_qr_worker(&ctx, cw, ch).await
         };
 
         let Some(text) = decoded_text else {
@@ -1219,6 +1311,14 @@ mod tests {
         assert_eq!(file_basename("/tmp/uploads/scan.jpg"), "scan.jpg");
         assert_eq!(file_basename("plain.webp"), "plain.webp");
         assert_eq!(file_basename(""), "");
+    }
+
+    #[test]
+    fn format_list_supports_qr_code_checks_for_qr_code_format() {
+        assert!(format_list_supports_qr_code(["ean_13", "qr_code"]));
+        assert!(format_list_supports_qr_code(["QR_CODE"]));
+        assert!(!format_list_supports_qr_code(["ean_13", "code_128"]));
+        assert!(!format_list_supports_qr_code::<[&str; 0], &str>([]));
     }
 }
 

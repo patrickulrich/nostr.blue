@@ -179,6 +179,8 @@ pub fn build_mempool_web_url(endpoint: &str, kind: &str, value: &str) -> Option<
     nostrblue_protocol::validation::is_valid_http_url(&full).then_some(full)
 }
 
+const MAX_MEMPOOL_JSON_BYTES: usize = 4 * 1024 * 1024;
+
 /// Fetch transaction details
 pub async fn get_transaction(endpoint: &str, txid: &str) -> Result<BitcoinTransaction, String> {
     let trimmed = txid.trim();
@@ -191,19 +193,20 @@ pub async fn get_transaction(endpoint: &str, txid: &str) -> Result<BitcoinTransa
         trimmed.to_ascii_lowercase()
     );
     validate_mempool_url(&url)?;
-    let response = http_client()
-        .map_err(|e| format!("HTTP client init failed: {}", e))?
-        .get(&url)
-        .send()
-        .await
-        .map_err(|e| format!("Request failed: {}", e))?;
+    let client = http_client().map_err(|e| format!("HTTP client init failed: {}", e))?;
+    let response =
+        nostrblue_platform::http::send_with_timeout(client.get(&url), "mempool get_transaction")
+            .await
+            .map_err(|e| format!("Request failed: {}", e))?;
     if !response.status().is_success() {
         return Err(format!("HTTP {}", response.status()));
     }
-    response
-        .json::<BitcoinTransaction>()
-        .await
-        .map_err(|e| format!("Failed to parse response: {}", e))
+    nostrblue_platform::http::read_response_json_bounded::<BitcoinTransaction>(
+        response,
+        MAX_MEMPOOL_JSON_BYTES,
+    )
+    .await
+    .map_err(|e| format!("Failed to parse response: {}", e))
 }
 /// Fetch address information
 pub async fn get_address(endpoint: &str, address: &str) -> Result<BitcoinAddress, String> {
@@ -213,19 +216,20 @@ pub async fn get_address(endpoint: &str, address: &str) -> Result<BitcoinAddress
     }
     let url = format!("{}/address/{}", endpoint.trim_end_matches('/'), trimmed);
     validate_mempool_url(&url)?;
-    let response = http_client()
-        .map_err(|e| format!("HTTP client init failed: {}", e))?
-        .get(&url)
-        .send()
-        .await
-        .map_err(|e| format!("Request failed: {}", e))?;
+    let client = http_client().map_err(|e| format!("HTTP client init failed: {}", e))?;
+    let response =
+        nostrblue_platform::http::send_with_timeout(client.get(&url), "mempool get_address")
+            .await
+            .map_err(|e| format!("Request failed: {}", e))?;
     if !response.status().is_success() {
         return Err(format!("HTTP {}", response.status()));
     }
-    response
-        .json::<BitcoinAddress>()
-        .await
-        .map_err(|e| format!("Failed to parse response: {}", e))
+    nostrblue_platform::http::read_response_json_bounded::<BitcoinAddress>(
+        response,
+        MAX_MEMPOOL_JSON_BYTES,
+    )
+    .await
+    .map_err(|e| format!("Failed to parse response: {}", e))
 }
 const MAX_MEMPOOL_TEXT_BYTES: usize = 4 * 1024;
 

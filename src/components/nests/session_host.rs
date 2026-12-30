@@ -71,15 +71,8 @@ pub async fn leave_active_nest_session() {
     if !coord.is_empty() {
         nests_audio::room::publish_presence_goodbye(&coord);
     }
-    nest_room_store::clear_session_audio_state();
-    if !pid.is_empty() {
-        let _ = nests_audio::room::leave_room(&pid).await;
-    }
     if !added.is_empty() {
         nest_room_store::clear_pool_added_relays();
-        if let Some(client) = nostr_client::get_client() {
-            crate::stores::relay::room_relays::cleanup_room_relays(&client, &added).await;
-        }
     }
     #[cfg(feature = "mobile_platform")]
     {
@@ -88,6 +81,15 @@ pub async fn leave_active_nest_session() {
         {
             let _ = nests_audio::android::stop_nest_notification();
         }
+    }
+    nest_room_store::clear_session_audio_state();
+    if !pid.is_empty() {
+        let _ = nests_audio::room::leave_room(&pid).await;
+    }
+    if !added.is_empty()
+        && let Some(client) = nostr_client::get_client()
+    {
+        crate::stores::relay::room_relays::cleanup_room_relays(&client, &added).await;
     }
 }
 
@@ -152,8 +154,14 @@ pub fn NestSessionHost() -> Element {
     let user_relays = crate::stores::relay::user_nip65_relays();
     let effective_relays = effective_room_relays(&user_relays, &naddr_hints, &room_relays);
 
-    // 1. Live kind-10312 presence subscription while joined.
+    // 1. Live kind-10312 presence subscription while joined (bounded by pinned freshness window).
     {
+        let pinned_now = crate::hooks::use_pinned_since((is_joined, active_coord.clone()));
+        let since_ts = nostr::types::Timestamp::from(
+            pinned_now
+                .as_secs()
+                .saturating_sub(nest_room_store::PRESENCE_FRESHNESS_SECS),
+        );
         let presence_filter = if is_joined && !active_coord.is_empty() {
             Some(
                 nostr::filter::Filter::new()
@@ -161,11 +169,13 @@ pub fn NestSessionHost() -> Element {
                     .custom_tag(
                         nostr::filter::SingleLetterTag::LOWERCASE_A,
                         active_coord.as_str(),
-                    ),
+                    )
+                    .since(since_ts),
             )
         } else {
             None
         };
+        let expected_coord = active_coord.clone();
         use_relay_subscription_to(
             presence_filter,
             None,
@@ -173,6 +183,7 @@ pub fn NestSessionHost() -> Element {
             move |event: &nostr::event::Event| {
                 if event.kind.as_u16() == 10312
                     && let Ok(presence) = parse_room_presence(event)
+                    && presence.room_coordinate == expected_coord
                 {
                     nest_room_store::upsert_participant(presence);
                 }
@@ -236,9 +247,12 @@ pub fn NestSessionHost() -> Element {
                                 "Disconnected: host updated room to a non-public audio endpoint."
                                     .to_string(),
                             ));
-                            spawn(async move {
-                                leave_active_nest_session().await;
-                            });
+                            crate::platform::spawn::spawn_forever_catch_unwind(
+                                "nest_unsafe_endpoint_leave",
+                                async move {
+                                    leave_active_nest_session().await;
+                                },
+                            );
                         }
                         return;
                     }
@@ -249,9 +263,12 @@ pub fn NestSessionHost() -> Element {
                     }
                     if was_open && now_closed && joined_now {
                         log::info!("Active Nest closed by host, disconnecting");
-                        spawn(async move {
-                            leave_active_nest_session().await;
-                        });
+                        crate::platform::spawn::spawn_forever_catch_unwind(
+                            "nest_host_closed_leave",
+                            async move {
+                                leave_active_nest_session().await;
+                            },
+                        );
                     }
                 }
             },
@@ -309,9 +326,12 @@ pub fn NestSessionHost() -> Element {
                                     .to_string(),
                             },
                         );
-                        spawn(async move {
-                            leave_active_nest_session().await;
-                        });
+                        crate::platform::spawn::spawn_forever_catch_unwind(
+                            "nest_admin_kick_leave",
+                            async move {
+                                leave_active_nest_session().await;
+                            },
+                        );
                     }
                     AdminAction::Mute => {
                         let publishing = *NEST_ROOM.resolve().is_publishing().peek();
@@ -476,7 +496,12 @@ pub fn NestSessionHost() -> Element {
                                 "Disconnected: room audio endpoints are not public HTTPS URLs."
                                     .to_string(),
                             ));
-                            leave_active_nest_session().await;
+                            crate::platform::spawn::spawn_forever_catch_unwind(
+                                "nest_demote_unsafe_leave",
+                                async move {
+                                    leave_active_nest_session().await;
+                                },
+                            );
                             return;
                         }
                         if *NEST_ROOM.resolve().is_joined().peek()
@@ -529,7 +554,10 @@ pub fn NestSessionHost() -> Element {
                 crate::platform::timer::sleep_ms(25_000 + jitter_ms).await;
                 tick = tick.wrapping_add(1);
                 let now_secs = crate::platform::timestamp::now_secs();
-                nest_room_store::prune_stale_participants(now_secs, 360);
+                nest_room_store::prune_stale_participants(
+                    now_secs,
+                    nest_room_store::PRESENCE_FRESHNESS_SECS,
+                );
                 if !*NEST_ROOM.resolve().is_joined().peek() {
                     break;
                 }
@@ -742,6 +770,69 @@ pub fn NestSessionHost() -> Element {
             });
         });
     }
+
+    // 7b. Tear down active Nest session on logout or account switch.
+    {
+        let mut prev_pubkey = use_signal(|| auth_store::AUTH_STATE.peek().pubkey.clone());
+        use_effect(move || {
+            let current_pk = auth_store::AUTH_STATE.read().pubkey.clone();
+            let prev_pk = prev_pubkey.peek().clone();
+            if prev_pk != current_pk {
+                prev_pubkey.set(current_pk.clone());
+                if prev_pk.is_some() {
+                    let needs_leave = {
+                        let s = NEST_ROOM.peek();
+                        s.is_joined
+                            || matches!(
+                                s.connection_state,
+                                ConnectionState::Connecting
+                                    | ConnectionState::Authenticating
+                                    | ConnectionState::Connected
+                                    | ConnectionState::Publishing
+                            )
+                            || !s.pool_added_relays.is_empty()
+                    };
+                    if needs_leave {
+                        crate::platform::spawn::spawn_forever_catch_unwind(
+                            "nest_auth_change_leave",
+                            async move {
+                                leave_active_nest_session().await;
+                            },
+                        );
+                    }
+                }
+            }
+        });
+    }
+
+    // 7c. Safety net on unmount (e.g. root teardown or forced deactivation).
+    // Never calls scope-bound `spawn` inside `use_drop`; `nest_room_store::reset()`
+    // schedules detached cleanup via `spawn_forever_catch_unwind`.
+    use_drop(move || {
+        #[cfg(feature = "mobile_platform")]
+        {
+            let _ = pip::set_nest_active(false);
+            #[cfg(all(target_os = "android", feature = "mobile_platform"))]
+            {
+                let _ = nests_audio::android::stop_nest_notification();
+            }
+        }
+        let needs_teardown = {
+            let s = NEST_ROOM.peek();
+            s.is_joined
+                || matches!(
+                    s.connection_state,
+                    ConnectionState::Connecting
+                        | ConnectionState::Authenticating
+                        | ConnectionState::Connected
+                        | ConnectionState::Publishing
+                )
+                || !s.pool_added_relays.is_empty()
+        };
+        if needs_teardown {
+            nest_room_store::reset();
+        }
+    });
 
     // 8. Android Foreground Service state sync + reactive PiP / notification action loop.
     #[cfg(feature = "mobile_platform")]

@@ -151,10 +151,16 @@ pub(super) async fn recipient_inbox_relays(
     if !cached.is_empty() {
         if recipient_inbox_needs_refresh(&recipient_pk) {
             mark_recipient_inbox_refreshed(recipient_pk);
+            let session_gen = crate::stores::auth_store::session_generation();
             let client_bg = client.clone();
             crate::platform::spawn::spawn_forever_catch_unwind(
                 "dm_recipient_inbox_refresh",
                 async move {
+                    if !crate::stores::auth_store::session_current(session_gen)
+                        || client_bg.is_shutdown()
+                    {
+                        return;
+                    }
                     let _ = fetch_recipient_inbox_relays_network(&client_bg, recipient_pk).await;
                 },
             );

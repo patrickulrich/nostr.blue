@@ -50,37 +50,62 @@
   installMemoryStorage('sessionStorage');
 
   // Establish private MessageChannel with parent nostr.blue host.
-  var channel = new MessageChannel();
-  var port = channel.port1;
+  // Handshake is resilient to either host-first or guest-first load order:
+  // retries with a fresh MessageChannel until `nb-nsite-ack` arrives and
+  // responds immediately if the host announces `nb-nsite-host-ready`.
+  var port = null;
   var pending = new Map();
   var seq = 1;
   var hostReady = false;
   var queued = [];
+  var handshakeTimer = null;
+  var handshakeAttempts = 0;
+  var MAX_HANDSHAKE_ATTEMPTS = 25;
 
-  port.onmessage = function (evt) {
-    var msg = evt.data;
-    if (!msg || typeof msg !== 'object') return;
-    if (msg.type === 'nb-nsite-ack') {
-      hostReady = true;
-      var toFlush = queued.slice();
-      queued.length = 0;
-      for (var i = 0; i < toFlush.length; i++) {
-        port.postMessage(toFlush[i]);
-      }
+  function stopHandshakeRetries() {
+    if (handshakeTimer !== null) {
+      clearInterval(handshakeTimer);
+      handshakeTimer = null;
+    }
+  }
+
+  function attemptHandshake() {
+    if (hostReady) {
+      stopHandshakeRetries();
       return;
     }
-    if (msg.id && pending.has(msg.id)) {
-      var entry = pending.get(msg.id);
-      pending.delete(msg.id);
-      if (msg.error) {
-        entry.reject(new Error(String(msg.error)));
-      } else {
-        entry.resolve(msg.result);
-      }
+    if (port) {
+      try { port.close(); } catch (_) {}
     }
-  };
+    var channel = new MessageChannel();
+    var myPort = channel.port1;
+    port = myPort;
 
-  function sendHandshake() {
+    myPort.onmessage = function (evt) {
+      if (myPort !== port) return;
+      var msg = evt.data;
+      if (!msg || typeof msg !== 'object') return;
+      if (msg.type === 'nb-nsite-ack') {
+        hostReady = true;
+        stopHandshakeRetries();
+        var toFlush = queued.slice();
+        queued.length = 0;
+        for (var i = 0; i < toFlush.length; i++) {
+          myPort.postMessage(toFlush[i]);
+        }
+        return;
+      }
+      if (msg.id && pending.has(msg.id)) {
+        var entry = pending.get(msg.id);
+        pending.delete(msg.id);
+        if (msg.error) {
+          entry.reject(new Error(String(msg.error)));
+        } else {
+          entry.resolve(msg.result);
+        }
+      }
+    };
+
     try {
       window.parent.postMessage(
         { type: 'nb-nsite-handshake', nonce: nonce },
@@ -91,7 +116,25 @@
       // If MessageChannel transfer fails, fail gracefully.
     }
   }
-  sendHandshake();
+
+  window.addEventListener('message', function (evt) {
+    if (hostReady) return;
+    if (evt.source !== window.parent) return;
+    var data = evt.data;
+    if (data && data.type === 'nb-nsite-host-ready') {
+      attemptHandshake();
+    }
+  });
+
+  attemptHandshake();
+  handshakeTimer = setInterval(function () {
+    if (hostReady || handshakeAttempts >= MAX_HANDSHAKE_ATTEMPTS) {
+      stopHandshakeRetries();
+      return;
+    }
+    handshakeAttempts += 1;
+    attemptHandshake();
+  }, 120);
 
   function rpcCall(method, params) {
     return new Promise(function (resolve, reject) {
@@ -150,18 +193,40 @@
     window.napplet = nappletApi;
   }
 
-  // On Android (`https://nsite.localhost/s-<site_key>/...`), keep in-site links inside the frame.
+  // Keep root-relative in-site links scoped inside the site's path prefix on
+  // Android (`https://nsite.localhost/s-<site_key>/...`) and Web Service Worker
+  // (`/__nsite__/<site_key>/...`) instead of escaping to the host app's root.
   document.addEventListener('click', function (evt) {
+    if (evt.defaultPrevented || evt.button !== 0 || evt.metaKey || evt.ctrlKey || evt.shiftKey || evt.altKey) {
+      return;
+    }
     var el = evt.target;
     while (el && el.tagName !== 'A') el = el.parentElement;
     if (!el) return;
+    var target = el.getAttribute('target');
+    if (target && target !== '_self') return;
     var href = el.getAttribute('href');
-    if (!href || href.startsWith('#') || href.startsWith('javascript:')) return;
+    if (!href || href.startsWith('#') || href.startsWith('javascript:') || href.startsWith('//')) return;
+    if (!href.startsWith('/')) return;
+
     if (window.location.hostname === 'nsite.localhost') {
-      var prefixMatch = window.location.pathname.match(/^\/(s-[a-f0-9]{32})(\/|$)/);
-      if (prefixMatch && href.startsWith('/') && !href.startsWith('/' + prefixMatch[1] + '/')) {
+      var androidMatch = window.location.pathname.match(/^\/(s-[a-f0-9]{32})(\/|$)/);
+      if (androidMatch) {
+        var androidPrefix = '/' + androidMatch[1];
+        if (href !== androidPrefix && !href.startsWith(androidPrefix + '/')) {
+          evt.preventDefault();
+          window.location.assign(androidPrefix + href);
+        }
+      }
+      return;
+    }
+
+    var webMatch = window.location.pathname.match(/^(\/__nsite__\/[^\/]+)(\/|$)/);
+    if (webMatch) {
+      var webPrefix = webMatch[1];
+      if (href !== webPrefix && !href.startsWith(webPrefix + '/')) {
         evt.preventDefault();
-        window.location.assign('/' + prefixMatch[1] + href);
+        window.location.assign(webPrefix + href);
       }
     }
   }, true);

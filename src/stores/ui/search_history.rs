@@ -89,6 +89,31 @@ pub fn clear_all() {
     save_to_storage(&history);
 }
 
+/// Pure in-memory reset called on logout (`account_reset::reset_account_signals`);
+/// storage key deletion happens separately in `account_reset::reset_all_account_state`.
+pub fn clear_memory() {
+    if let Some(cache) = HISTORY_CACHE.get() {
+        cache.lock().unwrap_or_else(|e| e.into_inner()).items.clear();
+    }
+}
+
+#[cfg(test)]
+pub fn seed_memory_for_test(query: &str) {
+    let cache = HISTORY_CACHE.get_or_init(|| std::sync::Mutex::new(SearchHistory::default()));
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .items
+        .push(RecentSearchItem::Query(query.to_string()));
+}
+
+#[cfg(test)]
+pub fn is_memory_empty_for_test() -> bool {
+    HISTORY_CACHE
+        .get()
+        .is_none_or(|c| c.lock().unwrap_or_else(|e| e.into_inner()).items.is_empty())
+}
+
 pub fn get_items() -> Vec<RecentSearchItem> {
     let cache = get_cache();
     cache.lock().unwrap_or_else(|e| e.into_inner()).items.clone()

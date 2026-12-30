@@ -111,6 +111,47 @@ pub fn get_hints(pubkey_hex: &str) -> Vec<String> {
     hints.get(pubkey_hex).cloned().unwrap_or_default()
 }
 
+/// Pure in-memory reset called on logout (`account_reset::reset_account_signals`);
+/// storage key deletion happens separately in `account_reset::reset_all_account_state`.
+pub fn clear_memory() {
+    if let Some(cache) = MRU_CACHE.get() {
+        cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pubkeys
+            .clear();
+    }
+    if let Some(hints) = HINTS_CACHE.get() {
+        hints.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn seed_memory_for_test(pubkey_hex: &str) {
+    let cache = MRU_CACHE.get_or_init(|| std::sync::Mutex::new(MentionMru::default()));
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pubkeys
+        .push(pubkey_hex.to_string());
+    let hints = get_hints_cache();
+    hints
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(pubkey_hex.to_string(), vec!["wss://relay.example".to_string()]);
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn is_memory_empty_for_test() -> bool {
+    let mru_empty = MRU_CACHE
+        .get()
+        .is_none_or(|c| c.lock().unwrap_or_else(|e| e.into_inner()).pubkeys.is_empty());
+    let hints_empty = HINTS_CACHE
+        .get()
+        .is_none_or(|c| c.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+    mru_empty && hints_empty
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -94,36 +94,51 @@ pub async fn publish_vanish_request_scoped(
 
     let mut successful_relays = Vec::new();
     let mut failed_relays: Vec<(String, String)> = Vec::new();
-    let mut futs = Vec::with_capacity(urls.len());
+    let connected_set: std::collections::HashSet<nostr::types::url::RelayUrl> = eph_guard
+        .connected
+        .iter()
+        .filter_map(|s| nostr::types::url::RelayUrl::parse(s).ok())
+        .collect();
+    let mut connected_urls = Vec::with_capacity(urls.len());
     for url in urls {
-        let client_clone = client.clone();
-        let ev_clone = event.clone();
-        futs.push(async move {
-            let url_str = url.to_string();
-            #[allow(clippy::disallowed_methods)]
-            // NIP-62 compliance check requires per-relay OK acknowledgment before wiping local state.
-            match client_clone
-                .send_event(&ev_clone)
-                .to([url.clone()])
-                .await
-            {
-                Ok(output) => {
-                    if output.success.contains_key(&url) {
-                        (url_str, Ok(()))
-                    } else if let Some(err) = output.failed.get(&url) {
-                        (url_str, Err(err.clone()))
+        if connected_set.contains(&url) {
+            connected_urls.push(url);
+        } else {
+            failed_relays.push((
+                url.to_string(),
+                "Could not connect to target relay".to_string(),
+            ));
+        }
+    }
+    if !connected_urls.is_empty() {
+        #[allow(clippy::disallowed_methods)]
+        // NIP-62 compliance check requires per-relay OK acknowledgment before wiping local state.
+        // Event is already saved locally above; batch all target relays in one SDK call to avoid
+        // N× duplicate Schnorr verification and database/gossip writes.
+        match client
+            .send_event(&event)
+            .to(connected_urls.clone())
+            .save_into_database(false)
+            .await
+        {
+            Ok(output) => {
+                for url in &connected_urls {
+                    let url_str = url.to_string();
+                    if output.success.contains_key(url) {
+                        successful_relays.push(url_str);
+                    } else if let Some(err) = output.failed.get(url) {
+                        failed_relays.push((url_str, err.clone()));
                     } else {
-                        (url_str, Err("Relay did not acknowledge OK".to_string()))
+                        failed_relays.push((url_str, "Relay did not acknowledge OK".to_string()));
                     }
                 }
-                Err(e) => (url_str, Err(e.to_string())),
             }
-        });
-    }
-    for (url_str, res) in join_all(futs).await {
-        match res {
-            Ok(()) => successful_relays.push(url_str),
-            Err(e) => failed_relays.push((url_str, e)),
+            Err(e) => {
+                let err_str = e.to_string();
+                for url in &connected_urls {
+                    failed_relays.push((url.to_string(), err_str.clone()));
+                }
+            }
         }
     }
     eph_guard.cleanup().await;
@@ -206,51 +221,67 @@ pub async fn send_presigned_event_confirmed(
     refuse_protected_rebroadcast(&event)?;
     let urls = parse_relay_urls(&relay_urls)?;
     let event_id = event.id.to_hex();
+    let url_strings: Vec<String> = urls.iter().map(ToString::to_string).collect();
+    let eph_guard =
+        crate::stores::relay::coverage::connect_ephemeral_relays_for_write_guarded(
+            &client,
+            &url_strings,
+        )
+        .await;
 
     let mut successful_relays = Vec::new();
     let mut failed_relays: Vec<(String, String)> = Vec::new();
-    let mut futs = Vec::with_capacity(urls.len());
+    let connected_set: std::collections::HashSet<nostr::types::url::RelayUrl> = eph_guard
+        .connected
+        .iter()
+        .filter_map(|s| nostr::types::url::RelayUrl::parse(s).ok())
+        .collect();
+    let mut connected_urls = Vec::with_capacity(urls.len());
     for url in urls {
-        let client_clone = client.clone();
-        let ev_clone = event.clone();
-        futs.push(async move {
-            let url_str = url.to_string();
-            let eph = crate::stores::relay::coverage::connect_ephemeral_relays_for_write_guarded(
-                &client_clone,
-                std::slice::from_ref(&url_str),
-            )
-            .await;
-            if eph.connected.is_empty() {
-                eph.cleanup().await;
-                return (url_str, Err("Could not connect to target relay".to_string()));
-            }
-            #[allow(clippy::disallowed_methods)]
-            // Publish-before-apply MLS commits require real per-relay OK confirmation before merging epoch state.
-            let res = match client_clone
-                .send_event(&ev_clone)
-                .to([url.clone()])
-                .await
-            {
-                Ok(output) => {
-                    if output.success.contains_key(&url) {
-                        (url_str, Ok(()))
-                    } else if let Some(err) = output.failed.get(&url) {
-                        (url_str, Err(err.clone()))
+        if connected_set.contains(&url) {
+            connected_urls.push(url);
+        } else {
+            failed_relays.push((
+                url.to_string(),
+                "Could not connect to target relay".to_string(),
+            ));
+        }
+    }
+    if !connected_urls.is_empty() {
+        #[allow(clippy::disallowed_methods)]
+        // Publish-before-apply MLS commits require real per-relay OK confirmation before merging
+        // epoch state. Send in one batch with `save_into_database(false)` so relay-rejected events
+        // are never persisted locally and Schnorr verification runs once.
+        match client
+            .send_event(&event)
+            .to(connected_urls.clone())
+            .save_into_database(false)
+            .await
+        {
+            Ok(output) => {
+                for url in &connected_urls {
+                    let url_str = url.to_string();
+                    if output.success.contains_key(url) {
+                        successful_relays.push(url_str);
+                    } else if let Some(err) = output.failed.get(url) {
+                        failed_relays.push((url_str, err.clone()));
                     } else {
-                        (url_str, Err("Relay did not acknowledge OK".to_string()))
+                        failed_relays.push((url_str, "Relay did not acknowledge OK".to_string()));
                     }
                 }
-                Err(e) => (url_str, Err(e.to_string())),
-            };
-            eph.cleanup().await;
-            res
-        });
-    }
-    for (url_str, res) in join_all(futs).await {
-        match res {
-            Ok(()) => successful_relays.push(url_str),
-            Err(e) => failed_relays.push((url_str, e)),
+            }
+            Err(e) => {
+                let err_str = e.to_string();
+                for url in &connected_urls {
+                    failed_relays.push((url.to_string(), err_str.clone()));
+                }
+            }
         }
+    }
+    eph_guard.cleanup().await;
+
+    if !successful_relays.is_empty() {
+        let _ = client.database().save_event(&event).await;
     }
 
     Ok(PublishResult {
@@ -273,9 +304,6 @@ pub async fn send_presigned_event_confirmed_with_timeout(
     relay_urls: Vec<String>,
     per_relay_timeout: std::time::Duration,
 ) -> std::result::Result<PublishResult, String> {
-    use futures::future::{select, Either};
-    use futures::pin_mut;
-
     let client = get_client().ok_or("Client not initialized")?;
     refuse_protected_rebroadcast(&event)?;
     let urls: Vec<nostr::types::url::RelayUrl> = parse_relay_urls(&relay_urls)?
@@ -286,59 +314,68 @@ pub async fn send_presigned_event_confirmed_with_timeout(
         return Err("No unblocked target relay URLs provided".to_string());
     }
     let event_id = event.id.to_hex();
+    let url_strings: Vec<String> = urls.iter().map(ToString::to_string).collect();
+    let eph_guard =
+        crate::stores::relay::coverage::connect_ephemeral_relays_for_write_guarded(
+            &client,
+            &url_strings,
+        )
+        .await;
 
     let mut successful_relays = Vec::new();
     let mut failed_relays: Vec<(String, String)> = Vec::new();
-    let mut futs = Vec::with_capacity(urls.len());
+    let connected_set: std::collections::HashSet<nostr::types::url::RelayUrl> = eph_guard
+        .connected
+        .iter()
+        .filter_map(|s| nostr::types::url::RelayUrl::parse(s).ok())
+        .collect();
+    let mut connected_urls = Vec::with_capacity(urls.len());
     for url in urls {
-        let client_clone = client.clone();
-        let ev_clone = event.clone();
-        futs.push(async move {
-            let url_str = url.to_string();
-            let eph = crate::stores::relay::coverage::connect_ephemeral_relays_for_write_guarded(
-                &client_clone,
-                std::slice::from_ref(&url_str),
-            )
-            .await;
-            if eph.connected.is_empty() {
-                eph.cleanup().await;
-                return (url_str, Err("Could not connect to target relay".to_string()));
-            }
-            let send_fut = async {
-                #[allow(clippy::disallowed_methods)]
-                // Freshness-gated protocol commands require immediate per-relay OK confirmation.
-                client_clone.send_event(&ev_clone).to([url.clone()]).await
-            };
-            let timeout_fut = crate::platform::timer::sleep(per_relay_timeout);
-            pin_mut!(send_fut, timeout_fut);
-            let res = match select(send_fut, timeout_fut).await {
-                Either::Left((Ok(output), _)) => {
-                    if output.success.contains_key(&url) {
-                        (url_str, Ok(()))
-                    } else if let Some(err) = output.failed.get(&url) {
-                        (url_str, Err(err.clone()))
+        if connected_set.contains(&url) {
+            connected_urls.push(url);
+        } else {
+            failed_relays.push((
+                url.to_string(),
+                "Could not connect to target relay".to_string(),
+            ));
+        }
+    }
+    if !connected_urls.is_empty() {
+        #[allow(clippy::disallowed_methods)]
+        // Freshness-gated protocol commands require immediate per-relay OK confirmation within
+        // `per_relay_timeout`; batch all connected relays with `save_into_database(false)` so
+        // rejected events are never persisted locally.
+        match client
+            .send_event(&event)
+            .to(connected_urls.clone())
+            .save_into_database(false)
+            .ok_timeout(per_relay_timeout)
+            .await
+        {
+            Ok(output) => {
+                for url in &connected_urls {
+                    let url_str = url.to_string();
+                    if output.success.contains_key(url) {
+                        successful_relays.push(url_str);
+                    } else if let Some(err) = output.failed.get(url) {
+                        failed_relays.push((url_str, err.clone()));
                     } else {
-                        (url_str, Err("Relay did not acknowledge OK".to_string()))
+                        failed_relays.push((url_str, "Relay did not acknowledge OK".to_string()));
                     }
                 }
-                Either::Left((Err(e), _)) => (url_str, Err(e.to_string())),
-                Either::Right((_, _)) => (
-                    url_str,
-                    Err(format!(
-                        "Timed out waiting for relay OK ({}s)",
-                        per_relay_timeout.as_secs()
-                    )),
-                ),
-            };
-            eph.cleanup().await;
-            res
-        });
-    }
-    for (url_str, res) in join_all(futs).await {
-        match res {
-            Ok(()) => successful_relays.push(url_str),
-            Err(e) => failed_relays.push((url_str, e)),
+            }
+            Err(e) => {
+                let err_str = e.to_string();
+                for url in &connected_urls {
+                    failed_relays.push((url.to_string(), err_str.clone()));
+                }
+            }
         }
+    }
+    eph_guard.cleanup().await;
+
+    if !successful_relays.is_empty() {
+        let _ = client.database().save_event(&event).await;
     }
 
     Ok(PublishResult {

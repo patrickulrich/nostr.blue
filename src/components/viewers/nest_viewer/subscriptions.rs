@@ -112,8 +112,16 @@ pub(super) fn use_nest_subscriptions(
 
     // Preview presence subscription (active ONLY when NOT joined; joined rooms
     // receive presence via root-mounted `NestSessionHost` with zero duplication).
+    // Bounded by a pinned `.since(...)` freshness window so historical speakers
+    // from prior sessions never resurface.
     {
         let coordinate = format!("30312:{}:{}", room_author, room_d_tag);
+        let pinned_now = crate::hooks::use_pinned_since((!is_joined, coordinate.clone()));
+        let since_ts = nostr::types::Timestamp::from(
+            pinned_now
+                .as_secs()
+                .saturating_sub(nest_room_store::PRESENCE_FRESHNESS_SECS),
+        );
         let presence_filter =
             if !is_joined && !room_author.is_empty() && *signer_relays_ready.read() {
                 Some(
@@ -122,11 +130,13 @@ pub(super) fn use_nest_subscriptions(
                         .custom_tag(
                             nostr::filter::SingleLetterTag::LOWERCASE_A,
                             coordinate.as_str(),
-                        ),
+                        )
+                        .since(since_ts),
                 )
             } else {
                 None
             };
+        let expected_coord = coordinate.clone();
         use_relay_subscription_to(
             presence_filter,
             None,
@@ -134,6 +144,7 @@ pub(super) fn use_nest_subscriptions(
             move |event: &nostr::event::Event| {
                 if event.kind.as_u16() == 10312
                     && let Ok(presence) = parse_room_presence(event)
+                    && presence.room_coordinate == expected_coord
                 {
                     nest_room_store::upsert_participant(presence);
                 }

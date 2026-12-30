@@ -118,48 +118,53 @@ pub fn ChatTimeline(
     let mut prev_count = use_signal(|| 0usize);
     let scroll_guard = use_stale_guard();
 
-    // Reset stickiness when switching rooms
-    use_effect(use_reactive(&room_key, move |_| {
-        is_first_load.set(true);
-        show_jump_pill.set(false);
-        unseen_below.set(0);
-        prev_count.set(0);
-        scroll_guard.bump();
-    }));
+    let mut last_room_key = use_signal(|| room_key.clone());
 
-    // Auto-scroll when message count changes (if first load or near bottom)
-    let cid_for_effect = container_id.clone();
-    use_effect(use_reactive(&message_count, move |count| {
-        let prev = *prev_count.peek();
-        prev_count.set(count);
-        if count == 0 {
-            return;
-        }
-        let cid = cid_for_effect.clone();
-        let stamp = scroll_guard.bump();
-        let was_first = *is_first_load.peek();
-        spawn(async move {
-            crate::platform::timer::sleep_ms(40).await;
-            if scroll_guard.is_stale(stamp) {
+    // Reset stickiness on room switch and auto-scroll when room, container ID,
+    // or message count changes (ensures switching between rooms that happen to
+    // have the same message count still scrolls cleanly to the latest message).
+    use_effect(use_reactive(
+        (&room_key, &container_id, &message_count),
+        move |(rk, cid, count)| {
+            let room_changed = *last_room_key.peek() != rk;
+            if room_changed {
+                last_room_key.set(rk);
+                is_first_load.set(true);
+                show_jump_pill.set(false);
+                unseen_below.set(0);
+                prev_count.set(0);
+                let _ = scroll_guard.bump();
+            }
+            let prev = *prev_count.peek();
+            prev_count.set(count);
+            if count == 0 {
                 return;
             }
-            let dist = measure_distance_from_bottom(&cid).await;
-            if was_first || dist <= 140.0 {
-                scroll_to_bottom(&cid, false).await;
-                if !scroll_guard.is_stale(stamp) {
-                    is_first_load.set(false);
-                    show_jump_pill.set(false);
-                    unseen_below.set(0);
+            let stamp = scroll_guard.bump();
+            let was_first = *is_first_load.peek();
+            spawn(async move {
+                crate::platform::timer::sleep_ms(40).await;
+                if scroll_guard.is_stale(stamp) {
+                    return;
                 }
-            } else {
-                show_jump_pill.set(true);
-                if count > prev {
-                    let delta = count - prev;
-                    unseen_below.with_mut(|n| *n = n.saturating_add(delta));
+                let dist = measure_distance_from_bottom(&cid).await;
+                if was_first || dist <= 140.0 {
+                    scroll_to_bottom(&cid, false).await;
+                    if !scroll_guard.is_stale(stamp) {
+                        is_first_load.set(false);
+                        show_jump_pill.set(false);
+                        unseen_below.set(0);
+                    }
+                } else {
+                    show_jump_pill.set(true);
+                    if count > prev {
+                        let delta = count - prev;
+                        unseen_below.with_mut(|n| *n = n.saturating_add(delta));
+                    }
                 }
-            }
-        });
-    }));
+            });
+        },
+    ));
 
     let cid_for_scroll = container_id.clone();
     let cid_for_jump = container_id.clone();
@@ -269,7 +274,7 @@ async fn measure_distance_from_bottom(element_id: &str) -> f64 {
     {
         let escaped = serde_json::to_string(element_id).unwrap_or_else(|_| "\"\"".to_string());
         let script = format!(
-            "(() => {{ const el = document.getElementById({escaped}); if (!el) return 0; return Math.max(0, el.scrollHeight - el.scrollTop - el.clientHeight); }})()"
+            "return (() => {{ const el = document.getElementById({escaped}); if (!el) return 0; return Math.max(0, el.scrollHeight - el.scrollTop - el.clientHeight); }})()"
         );
         document::eval(&script)
             .await

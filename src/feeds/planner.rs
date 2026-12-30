@@ -87,6 +87,34 @@ pub struct CustomFeedPage {
     pub added_relays: Vec<String>,
 }
 
+/// Deduplicate replaceable (`10000..20000`) and addressable (`30000..40000`)
+/// NIP-51 list events by canonical coordinate, retaining ONLY the newest
+/// event per coordinate under NIP-01 `(created_at, Reverse(id))` tie-breaking.
+fn dedup_nip51_list_events(events: Vec<Event>) -> Vec<Event> {
+    use std::cmp::Reverse;
+    use std::collections::HashMap;
+
+    let mut newest_by_coord: HashMap<(u16, PublicKey, String), Event> = HashMap::new();
+    for ev in events {
+        let kind_u16 = ev.kind.as_u16();
+        let coord_d = if ev.kind.is_addressable() {
+            crate::utils::event::tag_value(&ev, "d").unwrap_or_default()
+        } else {
+            // Replaceable kinds (e.g. kind 10015) occupy a single slot per (kind, pubkey).
+            String::new()
+        };
+        let key = (kind_u16, ev.pubkey, coord_d);
+        let replace = match newest_by_coord.get(&key) {
+            None => true,
+            Some(prev) => (ev.created_at, Reverse(ev.id)) > (prev.created_at, Reverse(prev.id)),
+        };
+        if replace {
+            newest_by_coord.insert(key, ev);
+        }
+    }
+    newest_by_coord.into_values().collect()
+}
+
 /// Resolve all [`FeedSource`] clauses in `def` into concrete authors, hashtags,
 /// geohashes, and explicit relay URLs.
 pub async fn resolve_feed_sources(def: &FeedDefinition) -> ResolvedFeedSources {
@@ -172,9 +200,10 @@ pub async fn resolve_feed_sources(def: &FeedDefinition) -> ResolvedFeedSources {
             kinds.push(Kind::from(crate::utils::list_kinds::INTEREST_SET));
         }
         let filter = Filter::new().author(owner_pk).kinds(kinds);
-        let events = nostr_client::fetch_events_db_merge(filter, Duration::from_secs(6))
+        let raw_events = nostr_client::fetch_events_db_merge(filter, Duration::from_secs(6))
             .await
             .unwrap_or_default();
+        let events = dedup_nip51_list_events(raw_events);
         for ev in events {
             let kind_u16 = ev.kind.as_u16();
             let d_tag = crate::utils::event::tag_value(&ev, "d").unwrap_or_default();
@@ -849,5 +878,67 @@ mod tests {
         let mut eng = base.clone();
         eng.sort_order = FeedSortOrder::Engagement;
         assert_ne!(base.cache_fingerprint(), eng.cache_fingerprint());
+    }
+
+    #[test]
+    fn dedup_nip51_list_events_keeps_only_newest_per_coordinate_with_nip01_tiebreak() {
+        use nostr::event::{FinalizeEvent, Tag};
+        let owner = Keys::generate();
+        let peer_old = Keys::generate().public_key();
+        let peer_new = Keys::generate().public_key();
+        let peer_other_list = Keys::generate().public_key();
+
+        // Addressable kind 30000 with same `d="friends"` at t=100 vs t=200.
+        let old_people = EventBuilder::new(Kind::from(crate::utils::list_kinds::NAMED_PEOPLE), "")
+            .custom_created_at(Timestamp::from(100))
+            .tags(vec![Tag::identifier("friends"), Tag::public_key(peer_old)])
+            .finalize(&owner)
+            .unwrap();
+        let new_people = EventBuilder::new(Kind::from(crate::utils::list_kinds::NAMED_PEOPLE), "")
+            .custom_created_at(Timestamp::from(200))
+            .tags(vec![Tag::identifier("friends"), Tag::public_key(peer_new)])
+            .finalize(&owner)
+            .unwrap();
+        // Different `d="work"` coordinate must survive alongside `"friends"`.
+        let other_people =
+            EventBuilder::new(Kind::from(crate::utils::list_kinds::NAMED_PEOPLE), "")
+                .custom_created_at(Timestamp::from(150))
+                .tags(vec![
+                    Tag::identifier("work"),
+                    Tag::public_key(peer_other_list),
+                ])
+                .finalize(&owner)
+                .unwrap();
+
+        // Replaceable kind 10015 (INTEREST_LIST): equal-timestamp tiebreak keeps lowest event id.
+        let interest_a = EventBuilder::new(Kind::from(crate::utils::list_kinds::INTEREST_LIST), "a")
+            .custom_created_at(Timestamp::from(300))
+            .tag(Tag::hashtag("rust"))
+            .finalize(&owner)
+            .unwrap();
+        let interest_b = EventBuilder::new(Kind::from(crate::utils::list_kinds::INTEREST_LIST), "b")
+            .custom_created_at(Timestamp::from(300))
+            .tag(Tag::hashtag("nostr"))
+            .finalize(&owner)
+            .unwrap();
+        let expected_interest_id = interest_a.id.min(interest_b.id);
+
+        let deduped = dedup_nip51_list_events(vec![
+            old_people.clone(),
+            new_people.clone(),
+            other_people.clone(),
+            interest_a,
+            interest_b,
+        ]);
+
+        assert_eq!(deduped.len(), 3);
+        let ids: HashSet<EventId> = deduped.iter().map(|e| e.id).collect();
+        assert!(ids.contains(&new_people.id), "newest 30000:friends must survive");
+        assert!(!ids.contains(&old_people.id), "stale 30000:friends must be dropped");
+        assert!(ids.contains(&other_people.id), "distinct 30000:work must survive");
+        assert!(
+            ids.contains(&expected_interest_id),
+            "equal-timestamp replaceable 10015 must keep lowest event id per NIP-01"
+        );
     }
 }

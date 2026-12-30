@@ -92,6 +92,7 @@ pub struct StoryPost {
 impl StoryPost {
     pub fn is_expired(&self, now: u64) -> bool {
         matches!(self.expires_at, Some(exp) if exp <= now)
+            || self.created_at.saturating_add(wire::STORY_WINDOW_SECS) <= now
     }
 
     /// Extracts the story of a public signed event, when it is one that has not expired.
@@ -806,5 +807,23 @@ mod tests {
                 "bad preview {bad_preview} must be stripped"
             );
         }
+    }
+
+    #[test]
+    fn story_post_is_expired_enforces_24h_window_even_without_expires_at() {
+        let mut p = post("s1", "author", 1_000);
+        p.expires_at = None;
+        assert!(!p.is_expired(1_000 + wire::STORY_WINDOW_SECS - 1));
+        assert!(p.is_expired(1_000 + wire::STORY_WINDOW_SECS));
+        assert!(p.is_expired(1_000 + wire::STORY_WINDOW_SECS + 10));
+
+        // Explicit earlier NIP-40 expiration still expires early.
+        p.expires_at = Some(2_000);
+        assert!(!p.is_expired(1_999));
+        assert!(p.is_expired(2_000));
+
+        // Explicit far-future expiration cannot extend a story past 24h.
+        p.expires_at = Some(1_000 + wire::STORY_WINDOW_SECS * 10);
+        assert!(p.is_expired(1_000 + wire::STORY_WINDOW_SECS));
     }
 }

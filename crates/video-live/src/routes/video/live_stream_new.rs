@@ -441,11 +441,23 @@ async fn publish_live_stream(req: PublishStreamRequest) -> Result<String, String
         .await
         .map_err(|e| format!("Failed to sign: {e}"))?;
     live_store::record_observed_live_streams(std::slice::from_ref(&event));
+    let write_relays = crate::stores::relay::get_write_relays();
+    let fanout_relays = build_stream_fanout_relays(&relay_list, &write_relays);
+    let (target_relays, metadata) = if fanout_relays.is_empty() {
+        (None, std::collections::HashMap::new())
+    } else {
+        let mut meta = std::collections::HashMap::new();
+        meta.insert(
+            crate::stores::publish_queue::processor::ALLOW_WRITE_FALLBACK.to_string(),
+            "1".to_string(),
+        );
+        (Some(fanout_relays), meta)
+    };
     crate::stores::publish_queue::enqueue_and_await(
         event,
         crate::stores::publish_queue::types::QueueEventType::Other("livestream".to_string()),
-        None,
-        std::collections::HashMap::new(),
+        target_relays,
+        metadata,
     )
     .await?;
 
@@ -466,4 +478,49 @@ async fn publish_live_stream(req: PublishStreamRequest) -> Result<String, String
     }
 
     Ok(naddr)
+}
+
+/// Merge the stream's declared `relays` tag with the user's NIP-65 write relays
+/// (trimmed, validated, case-insensitively deduplicated) so published kind-30311
+/// events reach both declared stream relays and the author's outbox.
+fn build_stream_fanout_relays(declared: &[String], write_relays: &[String]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut merged = Vec::new();
+    for raw in declared.iter().chain(write_relays.iter()) {
+        let trimmed = raw.trim().trim_end_matches('/');
+        if trimmed.is_empty() || nostr::types::url::RelayUrl::parse(trimmed).is_err() {
+            continue;
+        }
+        if seen.insert(trimmed.to_ascii_lowercase()) {
+            merged.push(trimmed.to_string());
+        }
+    }
+    merged
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_stream_fanout_relays_merges_and_deduplicates_declared_and_write_relays() {
+        let declared = vec![
+            "wss://stream.example.com/".to_string(),
+            "not-a-relay".to_string(),
+            "wss://shared.example.com".to_string(),
+        ];
+        let write_relays = vec![
+            "wss://SHARED.example.com/".to_string(),
+            "wss://outbox.example.com".to_string(),
+        ];
+        let merged = build_stream_fanout_relays(&declared, &write_relays);
+        assert_eq!(
+            merged,
+            vec![
+                "wss://stream.example.com".to_string(),
+                "wss://shared.example.com".to_string(),
+                "wss://outbox.example.com".to_string(),
+            ]
+        );
+    }
 }

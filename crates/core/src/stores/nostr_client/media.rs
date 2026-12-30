@@ -149,33 +149,11 @@ pub async fn publish_picture_moment(
     if let Some(ref title) = trimmed_title {
         tags.push(Tag::custom("title", vec![title.clone()]));
     }
-    let mut cleaned_urls: Vec<String> = Vec::with_capacity(params.image_urls.len());
-    for raw_url in &params.image_urls {
-        let url = raw_url.trim();
-        if url.is_empty() {
-            return Err("Image URLs cannot be empty".to_string());
-        }
-        nostr::types::url::Url::parse(url)
-            .map_err(|e| format!("Invalid image URL '{}': {}", url, e))?;
-        cleaned_urls.push(url.to_string());
-        let mut imeta_fields = crate::stores::media::imeta::peek_imeta_fields_for(url)
-            .unwrap_or_else(|| vec![format!("url {}", url)]);
-        let has_field = |fields: &[String], key: &str| {
-            let prefix = format!("{key} ");
-            fields.iter().any(|f| f.starts_with(&prefix))
-        };
-        if !has_field(&imeta_fields, "m")
-            && let Some(mime_type) = detect_mime_type(url)
-        {
-            imeta_fields.push(format!("m {}", mime_type));
-        }
-        if !has_field(&imeta_fields, "x")
-            && let Some(hash) = nostr_blossom::bud03::extract_sha256(url)
-        {
-            imeta_fields.push(format!("x {}", hash));
-        }
-        tags.push(Tag::custom("imeta", imeta_fields));
-    }
+    let (cleaned_urls, media_tags) = build_picture_moment_media_tags(
+        &params.image_urls,
+        crate::stores::media::imeta::peek_imeta_fields_for,
+    )?;
+    tags.extend(media_tags);
     if let Some(loc) = params
         .location
         .as_deref()
@@ -784,6 +762,159 @@ pub async fn publish_voice_message_reply(
     publish_voice_message_reply_tracked(audio_url, duration, waveform, reply_to, mime_type)
         .await
         .map(|result| result.event_id)
+}
+
+fn is_valid_http_media_url(candidate: &str) -> bool {
+    nostr::types::url::Url::parse(candidate.trim()).is_ok_and(|parsed| {
+        matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some()
+    })
+}
+
+/// Build validated NIP-68 `imeta` tags plus top-level `["m", mime]` and
+/// `["x", sha256]` tags for a kind-20 picture event.
+///
+/// Refuses invalid/non-HTTP(S) URLs, `imeta` tags lacking a valid `url` field,
+/// and bare NIP-92 `imeta` tags that carry only a `url` with no metadata.
+fn build_picture_moment_media_tags<F>(
+    image_urls: &[String],
+    lookup_imeta: F,
+) -> std::result::Result<(Vec<String>, Vec<nostr::event::Tag>), String>
+where
+    F: Fn(&str) -> Option<Vec<String>>,
+{
+    use nostr::event::Tag;
+
+    let mut cleaned_urls: Vec<String> = Vec::with_capacity(image_urls.len());
+    let mut tags: Vec<Tag> = Vec::new();
+    let mut seen_mimes: Vec<String> = Vec::new();
+    let mut seen_hashes: Vec<String> = Vec::new();
+
+    for raw_url in image_urls {
+        let url = raw_url.trim();
+        if url.is_empty() {
+            return Err("Image URLs cannot be empty".to_string());
+        }
+        if !is_valid_http_media_url(url) {
+            return Err(format!("Invalid image URL '{}'", url));
+        }
+        cleaned_urls.push(url.to_string());
+
+        let mut imeta_fields = lookup_imeta(url).unwrap_or_else(|| vec![format!("url {}", url)]);
+        let has_valid_url_field = imeta_fields
+            .iter()
+            .filter_map(|f| f.strip_prefix("url "))
+            .any(is_valid_http_media_url);
+        if !has_valid_url_field {
+            return Err(format!("Invalid imeta tag lacking a valid URL for '{}'", url));
+        }
+
+        let field_value = |fields: &[String], key: &str| -> Option<String> {
+            let prefix = format!("{key} ");
+            fields
+                .iter()
+                .find_map(|f| f.strip_prefix(&prefix))
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_string)
+        };
+
+        if field_value(&imeta_fields, "m").is_none()
+            && let Some(mime_type) = detect_mime_type(url)
+        {
+            imeta_fields.push(format!("m {}", mime_type));
+        }
+        if field_value(&imeta_fields, "x").is_none()
+            && let Some(hash) = nostr_blossom::bud03::extract_sha256(url)
+        {
+            imeta_fields.push(format!("x {}", hash));
+        }
+
+        let has_metadata_field = imeta_fields.iter().any(|f| {
+            !f.starts_with("url ")
+                && f.split_once(' ')
+                    .is_some_and(|(k, v)| !k.trim().is_empty() && !v.trim().is_empty())
+        });
+        if !has_metadata_field {
+            return Err(format!(
+                "Image '{}' is missing required NIP-92/NIP-68 metadata (MIME type, hash, dimensions, or alt text)",
+                url
+            ));
+        }
+
+        if let Some(mime) = field_value(&imeta_fields, "m")
+            && !seen_mimes.contains(&mime)
+        {
+            seen_mimes.push(mime);
+        }
+        if let Some(hash) = field_value(&imeta_fields, "x")
+            && !seen_hashes.contains(&hash)
+        {
+            seen_hashes.push(hash);
+        }
+
+        tags.push(Tag::custom("imeta", imeta_fields));
+    }
+
+    for mime in seen_mimes {
+        tags.push(Tag::custom("m", vec![mime]));
+    }
+    for hash in seen_hashes {
+        tags.push(Tag::custom("x", vec![hash]));
+    }
+
+    Ok((cleaned_urls, tags))
+}
+
+#[cfg(test)]
+mod picture_moment_tag_tests {
+    use super::build_picture_moment_media_tags;
+
+    #[test]
+    fn emits_imeta_plus_top_level_m_and_x_tags() {
+        let hash = "ab".repeat(32);
+        let url = format!("https://cdn.example/{hash}.jpg");
+        let (urls, tags) = build_picture_moment_media_tags(std::slice::from_ref(&url), |u| {
+            Some(vec![
+                format!("url {u}"),
+                "m image/jpeg".to_string(),
+                format!("x {hash}"),
+                "dim 1200x800".to_string(),
+            ])
+        })
+        .expect("valid picture tags");
+
+        assert_eq!(urls, vec![url]);
+        assert!(tags.iter().any(|t| t.kind() == "imeta"));
+        assert_eq!(
+            tags.iter().find(|t| t.kind() == "m").and_then(|t| t.content()),
+            Some("image/jpeg")
+        );
+        assert_eq!(
+            tags.iter().find(|t| t.kind() == "x").and_then(|t| t.content()),
+            Some(hash.as_str())
+        );
+    }
+
+    #[test]
+    fn refuses_bare_imeta_and_invalid_urls() {
+        let bare = vec!["https://cdn.example/extensionless".to_string()];
+        assert!(
+            build_picture_moment_media_tags(&bare, |_| None).is_err(),
+            "bare imeta lacking any metadata besides url must be rejected"
+        );
+
+        let missing_url = vec!["https://cdn.example/pic.jpg".to_string()];
+        assert!(
+            build_picture_moment_media_tags(&missing_url, |_| {
+                Some(vec!["m image/jpeg".to_string()])
+            })
+            .is_err(),
+            "imeta lacking a valid url field must be rejected"
+        );
+
+        let bad_scheme = vec!["javascript:alert(1)".to_string()];
+        assert!(build_picture_moment_media_tags(&bad_scheme, |_| None).is_err());
+    }
 }
 
 #[cfg(test)]

@@ -177,6 +177,27 @@ pub fn FaithBibleChapter(
         }
     });
 
+    // Keep `CURRENT_BOOKS` synchronized with the active route translation so
+    // the Jump Modal and canon pickers reflect Apocrypha and NT-only translations.
+    use_effect(use_reactive(&translation, move |active_translation| {
+        let _initialized = *bible_store::BIBLE_STORE_INITIALIZED.read();
+        let needs_books = bible_store::CURRENT_BOOKS.peek().is_empty()
+            || !bible_store::CURRENT_TRANSLATION
+                .peek()
+                .eq_ignore_ascii_case(&active_translation);
+        if needs_books && !active_translation.is_empty() {
+            spawn(async move {
+                if let Err(e) = bible_store::load_books(&active_translation).await {
+                    log::warn!(
+                        "Failed to refresh books for {}: {}",
+                        active_translation,
+                        e
+                    );
+                }
+            });
+        }
+    }));
+
     // Load chapter & community/user highlights whenever route changes
     use_effect(use_reactive(
         (&translation, &book, &chapter, &verse),
@@ -1666,7 +1687,7 @@ fn render_verse_content(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "ai_chat"))]
 mod tests {
     use super::format_bible_context_for_ai;
     use std::collections::HashMap;

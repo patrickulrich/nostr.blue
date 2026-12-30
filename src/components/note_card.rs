@@ -660,10 +660,10 @@ pub fn NoteCard(props: NoteCardProps) -> Element {
                         // Topic badge for kind 1111 posts with NIP-73 hashtag
                         {
                             if event.kind == Kind::Comment {
-                                if let Some(topic_name) = crate::stores::topic_store::extract_topic_name(&event) {
+                                if let Some(topic_name) = extract_topic_name_from_event(&event) {
                                     rsx! {
                                         div { class: "mb-1",
-                                            crate::components::topic::TopicBadge { topic: topic_name }
+                                            crate::routes::social_spaces_split::TopicBadgeLazy { topic: topic_name }
                                         }
                                     }
                                 } else {
@@ -695,10 +695,10 @@ pub fn NoteCard(props: NoteCardProps) -> Element {
                             let specialized_card: Option<Element> = match kind_num {
                                 31922 | 31923 => crate::utils::nip52::parse_calendar_event(&event)
                                     .ok()
-                                    .map(|cal| {
+                                    .map(|_| {
                                         rsx! {
-                                            crate::components::calendar::CalendarEventEmbedCard {
-                                                event: cal,
+                                            crate::routes::events_places_split::CalendarEventEmbedCardLazy {
+                                                event: Box::new((*event).clone()),
                                                 compact: false,
                                                 show_rsvp_row: true,
                                                 show_save: true,
@@ -707,73 +707,76 @@ pub fn NoteCard(props: NoteCardProps) -> Element {
                                     }),
                                 31924 => crate::utils::nip52::parse_calendar(&event)
                                     .ok()
-                                    .map(|cal| {
+                                    .map(|_| {
                                         rsx! {
-                                            crate::components::calendar::CalendarCollectionCard {
-                                                calendar: cal,
+                                            crate::routes::events_places_split::CalendarCollectionCardLazy {
+                                                event: Box::new((*event).clone()),
                                             }
                                         }
                                     }),
                                 31925 => crate::utils::nip52::parse_calendar_rsvp(&event)
                                     .ok()
-                                    .map(|rsvp| {
+                                    .map(|_| {
                                         rsx! {
-                                            crate::components::calendar::CalendarRsvpCard { rsvp }
+                                            crate::routes::events_places_split::CalendarRsvpCardLazy {
+                                                event: Box::new((*event).clone()),
+                                            }
                                         }
                                     }),
                                 31926 => crate::utils::nip52::parse_availability_template(&event)
                                     .ok()
-                                    .map(|template| {
+                                    .map(|_| {
                                         rsx! {
-                                            crate::components::calendar::AvailabilityEmbedCard { template }
+                                            crate::routes::events_places_split::AvailabilityEmbedCardLazy {
+                                                event: Box::new((*event).clone()),
+                                            }
                                         }
                                     }),
                                 30311 => Some(rsx! {
-                                    crate::components::live::LiveStreamCard {
-                                        event: (*event).clone(),
+                                    crate::routes::video_live_split::LiveStreamCardLazy {
+                                        event: Box::new((*event).clone()),
                                     }
                                 }),
                                 1311 => Some(rsx! {
-                                    crate::components::live::LiveChatContextCard {
-                                        event: (*event).clone(),
+                                    crate::routes::video_live_split::LiveChatContextCardLazy {
+                                        event: Box::new((*event).clone()),
                                     }
                                 }),
                                 1312 => Some(rsx! {
-                                    crate::components::live::LiveRaidCard {
-                                        event: (*event).clone(),
+                                    crate::routes::video_live_split::LiveRaidCardLazy {
+                                        event: Box::new((*event).clone()),
                                     }
                                 }),
                                 1313 => Some(rsx! {
-                                    crate::components::live::LiveClipCard {
-                                        event: (*event).clone(),
+                                    crate::routes::video_live_split::LiveClipCardLazy {
+                                        event: Box::new((*event).clone()),
                                     }
                                 }),
                                 30312 => crate::utils::nip53::parse_meeting_space(&event)
                                     .ok()
-                                    .map(|space| {
+                                    .map(|_| {
                                         rsx! {
-                                            crate::components::calendar::MeetingEmbedCard {
-                                                live: crate::utils::nip53::LiveActivityEvent::Space(space),
+                                            crate::routes::events_places_split::MeetingSpaceEmbedCardLazy {
+                                                event: Box::new((*event).clone()),
                                             }
                                         }
                                     }),
                                 30313 => crate::utils::nip53::parse_meeting_room_event(&event)
                                     .ok()
-                                    .map(|room| {
+                                    .map(|_| {
                                         rsx! {
-                                            crate::components::calendar::MeetingEmbedCard {
-                                                live: crate::utils::nip53::LiveActivityEvent::Meeting(room),
+                                            crate::routes::events_places_split::MeetingRoomEmbedCardLazy {
+                                                event: Box::new((*event).clone()),
                                             }
                                         }
                                     }),
-                                34550 => crate::stores::community_store::parse_community_event(&event)
-                                    .map(|community| {
-                                        rsx! {
-                                            crate::components::community::CommunityEmbedCard {
-                                                community,
-                                            }
+                                34550 => event.tags.identifier().map(|_| {
+                                    rsx! {
+                                        crate::routes::social_spaces_split::CommunityEmbedEventLazy {
+                                            event: Box::new((*event).clone()),
                                         }
-                                    }),
+                                    }
+                                }),
                                 4550 => nostrblue_protocol::nips::nip72::parse_approval(&event).map(
                                     |approval| {
                                         let comm_naddr = approval
@@ -787,11 +790,8 @@ pub fn NoteCard(props: NoteCardProps) -> Element {
                                         let comm_label = approval
                                             .community_a_tag
                                             .as_deref()
-                                            .and_then(|a| {
-                                                crate::stores::community_store::get_cached_community(a)
-                                                    .map(|c| c.display_name().to_string())
-                                                    .or_else(|| a.splitn(3, ':').nth(2).map(str::to_string))
-                                            })
+                                            .and_then(|a| a.splitn(3, ':').nth(2).map(str::to_string))
+                                            .filter(|s| !s.is_empty())
                                             .unwrap_or_else(|| "Community".to_string());
                                         let preview_text = approval
                                             .embedded_event
@@ -832,9 +832,7 @@ pub fn NoteCard(props: NoteCardProps) -> Element {
                                     .next()
                                     .and_then(|a_tag| {
                                         let slug = a_tag.splitn(3, ':').nth(2)?.to_string();
-                                        let label = crate::stores::community_store::get_cached_community(&a_tag)
-                                            .map(|c| c.display_name().to_string())
-                                            .unwrap_or_else(|| format!("n/{slug}"));
+                                        let label = format!("n/{slug}");
                                         let naddr = nostr::nips::nip01::Coordinate::parse(&a_tag)
                                             .ok()
                                             .and_then(|c| c.to_bech32().ok())?;
@@ -2008,6 +2006,59 @@ pub fn NoteCardSkeleton() -> Element {
             }
         }
     }
+}
+
+/// Lightweight protocol-only NIP-73/NIP-22 topic extractor so `NoteCard` never
+/// statically imports `nostrblue_social_spaces::stores::topic_store`.
+fn extract_topic_name_from_event(event: &nostr_sdk::prelude::Event) -> Option<String> {
+    use nostr_sdk::prelude::{ExternalContentId, Nip22Tag};
+    const LEGACY_TOPIC_URL_BASE: &str = "https://nostr.blue/topics/t/";
+    let url_to_topic = |url: &str| -> Option<String> {
+        url.strip_prefix(LEGACY_TOPIC_URL_BASE)
+            .map(|s| s.trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty())
+    };
+    for tag in event.tags.iter() {
+        if let Ok(Nip22Tag::ExternalContent {
+            content: ExternalContentId::Hashtag(name),
+            uppercase: true,
+            ..
+        }) = Nip22Tag::try_from(tag)
+        {
+            return Some(name.clone());
+        }
+    }
+    for tag in event.tags.iter() {
+        if let Ok(Nip22Tag::ExternalContent {
+            content: ExternalContentId::Hashtag(name),
+            ..
+        }) = Nip22Tag::try_from(tag)
+        {
+            return Some(name.clone());
+        }
+    }
+    for tag in event.tags.iter() {
+        if let Ok(Nip22Tag::ExternalContent {
+            content: ExternalContentId::Url(url),
+            uppercase: true,
+            ..
+        }) = Nip22Tag::try_from(tag)
+            && let Some(name) = url_to_topic(url.as_str())
+        {
+            return Some(name);
+        }
+    }
+    for tag in event.tags.iter() {
+        if let Ok(Nip22Tag::ExternalContent {
+            content: ExternalContentId::Url(url),
+            ..
+        }) = Nip22Tag::try_from(tag)
+            && let Some(name) = url_to_topic(url.as_str())
+        {
+            return Some(name);
+        }
+    }
+    None
 }
 
 #[cfg(test)]

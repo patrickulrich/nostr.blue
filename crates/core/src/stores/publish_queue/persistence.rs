@@ -77,12 +77,18 @@ mod native {
     const BATCH_FLUSH_DELAY: Duration = Duration::from_millis(75);
 
     static FILE_LOCK: Mutex<()> = Mutex::new(());
+    static FLUSH_SERIALIZE: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+        std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
     static QUEUE_CACHE: Mutex<Option<Vec<QueuedEvent>>> = Mutex::new(None);
     static DIRTY_GEN: AtomicU64 = AtomicU64::new(0);
     static FLUSHED_GEN: AtomicU64 = AtomicU64::new(0);
+    static LAST_WRITTEN_GEN: AtomicU64 = AtomicU64::new(0);
     static FLUSHER_RUNNING: AtomicBool = AtomicBool::new(false);
     #[cfg(test)]
     static TEST_QUEUE_PATH: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
+    #[cfg(test)]
+    static TEST_SERIAL_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+        std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
 
     fn queue_path() -> std::path::PathBuf {
         #[cfg(test)]
@@ -109,8 +115,14 @@ mod native {
         }
     }
 
-    fn save_queue_to_disk(events: &[QueuedEvent]) -> Result<(), String> {
+    fn save_queue_to_disk_if_newer(
+        target_gen: u64,
+        events: &[QueuedEvent],
+    ) -> Result<bool, String> {
         let _file_guard = FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if target_gen <= LAST_WRITTEN_GEN.load(Ordering::Acquire) {
+            return Ok(false);
+        }
         let path = queue_path();
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -119,7 +131,8 @@ mod native {
         let json = serde_json::to_string(events).map_err(|e| e.to_string())?;
         std::fs::write(&tmp, json).map_err(|e| e.to_string())?;
         std::fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
-        Ok(())
+        LAST_WRITTEN_GEN.store(target_gen, Ordering::Release);
+        Ok(true)
     }
 
     async fn ensure_cache_loaded() -> Result<(), String> {
@@ -144,6 +157,7 @@ mod native {
     }
 
     async fn flush_snapshot_once() -> Result<(), String> {
+        let _flush_guard = FLUSH_SERIALIZE.lock().await;
         let (target_gen, snapshot) = {
             let cache = QUEUE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
             let dirty_gen = DIRTY_GEN.load(Ordering::Acquire);
@@ -155,13 +169,18 @@ mod native {
             };
             (dirty_gen, list.clone())
         };
-        let res = tokio::task::spawn_blocking(move || save_queue_to_disk(&snapshot))
-            .await
-            .map_err(|e| format!("publish queue persist join error: {e}"))?;
-        if res.is_ok() {
-            FLUSHED_GEN.fetch_max(target_gen, Ordering::Release);
+        let res = tokio::task::spawn_blocking(move || {
+            save_queue_to_disk_if_newer(target_gen, &snapshot)
+        })
+        .await
+        .map_err(|e| format!("publish queue persist join error: {e}"))?;
+        match res {
+            Ok(_) => {
+                FLUSHED_GEN.fetch_max(target_gen, Ordering::Release);
+                Ok(())
+            }
+            Err(e) => Err(e),
         }
-        res
     }
 
     fn schedule_batched_flush() {
@@ -263,6 +282,7 @@ mod native {
 
         #[tokio::test]
         async fn batched_flush_persists_mutations_immediately_on_flush_pending_writes() {
+            let _serial = TEST_SERIAL_LOCK.lock().await;
             let dir = std::env::temp_dir().join(format!(
                 "nostr_blue_pq_persist_test_{}",
                 uuid::Uuid::new_v4()
@@ -309,6 +329,59 @@ mod native {
             remove_queued_event("pq-flush-1").await.unwrap();
             flush_pending_writes().await;
             assert!(load_queue_from_disk().is_empty());
+
+            *QUEUE_CACHE.lock().unwrap() = None;
+            *TEST_QUEUE_PATH.lock().unwrap() = None;
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[tokio::test]
+        async fn stale_snapshot_never_overwrites_newer_generation() {
+            let _serial = TEST_SERIAL_LOCK.lock().await;
+            let dir = std::env::temp_dir().join(format!(
+                "nostr_blue_pq_stale_test_{}",
+                uuid::Uuid::new_v4()
+            ));
+            let path = dir.join("publish_queue.json");
+            *TEST_QUEUE_PATH.lock().unwrap() = Some(path.clone());
+            *QUEUE_CACHE.lock().unwrap() = None;
+
+            let make_ev = |id: &str| QueuedEvent {
+                id: id.to_string(),
+                event_json: "{}".to_string(),
+                event_type: QueueEventType::Note,
+                event_id: format!("ev-{id}"),
+                pubkey: "pk-1".to_string(),
+                status: QueueEventStatus::Pending,
+                target_relays: None,
+                created_at: 100,
+                retry_count: 0,
+                max_retries: 3,
+                last_retry_at: None,
+                metadata: HashMap::new(),
+                kind: None,
+                d_tag: None,
+                owner_pubkey: None,
+                relay_outcomes: HashMap::new(),
+            };
+
+            let base_gen = LAST_WRITTEN_GEN.load(Ordering::Acquire).max(100);
+            let stale_gen = base_gen + 1;
+            let newer_gen = base_gen + 2;
+
+            // Newer generation lands on disk first.
+            let wrote_newer =
+                save_queue_to_disk_if_newer(newer_gen, &[make_ev("a"), make_ev("b")]).unwrap();
+            assert!(wrote_newer);
+
+            // An older in-flight snapshot arriving afterwards must be skipped.
+            let wrote_stale = save_queue_to_disk_if_newer(stale_gen, &[make_ev("a")]).unwrap();
+            assert!(!wrote_stale);
+
+            let persisted = load_queue_from_disk();
+            assert_eq!(persisted.len(), 2);
+            assert!(persisted.iter().any(|e| e.id == "a"));
+            assert!(persisted.iter().any(|e| e.id == "b"));
 
             *QUEUE_CACHE.lock().unwrap() = None;
             *TEST_QUEUE_PATH.lock().unwrap() = None;

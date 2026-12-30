@@ -1597,7 +1597,7 @@ pub fn RoutstrSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool)
                                                 }
                                                 if let Some(msats) = item.amount_msats {
                                                     span { class: "font-mono text-muted-foreground shrink-0",
-                                                        "{msats / 1000} sats"
+                                                        "{routstr::format_history_amount_msats(msats)}"
                                                     }
                                                 }
                                             }

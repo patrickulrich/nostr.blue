@@ -155,9 +155,8 @@ async function resolveStrictRef(dir, ref, allowHeadFallback = true) {
 // self-hosted URLs through a third-party proxy).
 const NEEDS_PROXY = ['github.com', 'gitlab.com', 'codeberg.org', 'gitea.com'];
 
-// Known GRASP servers (have CORS enabled per spec)
-// Initialized with fallback servers, dynamically updated via updateGraspServers message
-let graspServers = new Set([
+// Built-in GRASP servers (have CORS enabled per spec)
+const DEFAULT_GRASP_SERVERS = [
   'relay.ngit.dev',
   'gitnostr.com',
   'ngit.danconwaydev.com',
@@ -165,7 +164,10 @@ let graspServers = new Set([
   'git-01.uid.ovh',
   'git-02.uid.ovh',
   'git.jb55.com',
-]);
+];
+
+// Known GRASP servers (initialized from defaults, replaced on update/reset)
+let graspServers = new Set(DEFAULT_GRASP_SERVERS);
 
 /**
  * Reject non-HTTPS, credentialed, loopback, RFC1918/link-local/ULA, and local-domain URLs
@@ -1179,18 +1181,27 @@ const methods = {
 self.onmessage = async (e) => {
   const data = e.data;
 
-  // Handle GRASP server updates (non-RPC message)
+  // Handle GRASP server reset on logout / account switch (non-RPC message)
+  if (data.type === 'resetGraspServers') {
+    graspServers = new Set(DEFAULT_GRASP_SERVERS);
+    console.log('[GitWorker] Reset GRASP servers to defaults');
+    return;
+  }
+
+  // Handle GRASP server updates (non-RPC message): rebuild from defaults so removed/prior-account servers never linger
   if (data.type === 'updateGraspServers' && Array.isArray(data.servers)) {
     const hostnameRegex = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$/i;
+    const nextServers = new Set(DEFAULT_GRASP_SERVERS);
     data.servers.forEach(server => {
       const lower = typeof server === 'string' ? server.trim().toLowerCase() : '';
       const isCentralizedForge = NEEDS_PROXY.some(d => lower === d || lower.endsWith('.' + d));
-      if (lower && hostnameRegex.test(lower) && !isCentralizedForge) {
-        graspServers.add(lower);
+      if (lower && hostnameRegex.test(lower) && !isCentralizedForge && !isPrivateOrLocalHostname(lower)) {
+        nextServers.add(lower);
       } else {
         console.warn('[GitWorker] Invalid or blocked GRASP server ignored:', server);
       }
     });
+    graspServers = nextServers;
     console.log('[GitWorker] Updated GRASP servers:', [...graspServers]);
     return;
   }

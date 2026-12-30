@@ -1,6 +1,7 @@
 pub use nostrblue_core::stores::social::agent_attestation_store;
 pub mod attestation_store;
 pub use nostrblue_social_spaces::stores::channel_store;
+#[cfg(test)]
 pub use nostrblue_social_spaces::stores::community_store;
 pub use nostrblue_core::stores::social::content_policy;
 pub mod dms;

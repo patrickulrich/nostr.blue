@@ -107,6 +107,9 @@ pub struct RssEpisode {
     pub location: Option<String>,
     /// Alternate enclosures (podcast:alternateEnclosure)
     pub alternate_enclosures: Vec<AlternateEnclosure>,
+    /// Episode-level funding links (podcast:funding)
+    #[serde(default)]
+    pub funding: Vec<FundingLink>,
 }
 /// Alternate enclosure for different formats/bitrates
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -285,6 +288,7 @@ pub fn parse_podcast_feed(xml: &str, feed_url: &str) -> Result<RssPodcast, Strin
                             value: None,
                             location: None,
                             alternate_enclosures: Vec::new(),
+                            funding: Vec::new(),
                         });
                     }
                     "enclosure" => {
@@ -354,7 +358,14 @@ pub fn parse_podcast_feed(xml: &str, feed_url: &str) -> Result<RssPodcast, Strin
                         }
                     }
                     "podcast:funding" => {
-                        podcast.funding.push(parse_funding_element(e));
+                        let funding = parse_funding_element(e);
+                        if in_item {
+                            if let Some(ref mut ep) = current_episode {
+                                ep.funding.push(funding);
+                            }
+                        } else if in_channel {
+                            podcast.funding.push(funding);
+                        }
                     }
                     "podcast:trailer" => {
                         podcast.trailer = Some(parse_trailer_element(e));
@@ -508,6 +519,11 @@ pub fn parse_podcast_feed(xml: &str, feed_url: &str) -> Result<RssPodcast, Strin
                                         sb.title = Some(text);
                                     }
                                 }
+                                "podcast:funding" => {
+                                    if let Some(funding) = ep.funding.last_mut() {
+                                        funding.name = Some(text);
+                                    }
+                                }
                                 _ => {}
                             }
                         }
@@ -629,24 +645,59 @@ fn upgrade_to_https(url: String) -> String {
         url
     }
 }
-/// Parse duration string to seconds
-/// Supports formats: "HH:MM:SS", "MM:SS", "SS", or numeric seconds
-fn parse_duration(s: &str) -> Option<u64> {
-    if let Ok(secs) = s.parse::<u64>() {
-        return Some(secs);
+/// Parse a non-negative seconds component, supporting optional fractional
+/// seconds (e.g. `"1234.5"` or `"34.75"` -> rounded to nearest whole second)
+/// with checked integer arithmetic so untrusted XML can never overflow.
+fn parse_seconds_component(s: &str) -> Option<u64> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() || trimmed.starts_with('+') || trimmed.starts_with('-') {
+        return None;
     }
-    let parts: Vec<&str> = s.split(':').collect();
+    if let Ok(whole) = trimmed.parse::<u64>() {
+        return Some(whole);
+    }
+    let (int_str, frac_str) = trimmed.split_once('.')?;
+    if frac_str.is_empty() || !frac_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let int_part: u64 = if int_str.is_empty() {
+        0
+    } else {
+        int_str.parse().ok()?
+    };
+    if frac_str.as_bytes()[0] >= b'5' {
+        int_part.checked_add(1)
+    } else {
+        Some(int_part)
+    }
+}
+
+/// Parse duration string to seconds.
+/// Supports formats: `"HH:MM:SS"`, `"MM:SS"`, `"SS"`, and fractional seconds
+/// (e.g. `"1234.5"`, `"00:12:34.5"`), using checked arithmetic to prevent overflow.
+fn parse_duration(s: &str) -> Option<u64> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if !trimmed.contains(':') {
+        return parse_seconds_component(trimmed);
+    }
+    let parts: Vec<&str> = trimmed.split(':').collect();
     match parts.len() {
         3 => {
-            let hours: u64 = parts[0].parse().ok()?;
-            let mins: u64 = parts[1].parse().ok()?;
-            let secs: u64 = parts[2].parse().ok()?;
-            Some(hours * 3600 + mins * 60 + secs)
+            let hours: u64 = parts[0].trim().parse().ok()?;
+            let mins: u64 = parts[1].trim().parse().ok()?;
+            let secs: u64 = parse_seconds_component(parts[2])?;
+            hours
+                .checked_mul(3600)?
+                .checked_add(mins.checked_mul(60)?)?
+                .checked_add(secs)
         }
         2 => {
-            let mins: u64 = parts[0].parse().ok()?;
-            let secs: u64 = parts[1].parse().ok()?;
-            Some(mins * 60 + secs)
+            let mins: u64 = parts[0].trim().parse().ok()?;
+            let secs: u64 = parse_seconds_component(parts[1])?;
+            mins.checked_mul(60)?.checked_add(secs)
         }
         _ => None,
     }
@@ -668,7 +719,9 @@ fn parse_value_element(e: &quick_xml::events::BytesStart<'_>) -> ValueBlock {
         match key {
             "type" => block.value_type = value,
             "method" => block.method = value,
-            "suggested" => block.suggested = value.trim().parse().ok(),
+            "suggested" => {
+                block.suggested = nostrblue_protocol::podcast::parse_suggested_btc(&value);
+            }
             _ => {}
         }
     }
@@ -739,6 +792,8 @@ fn parse_soundbite_element(e: &quick_xml::events::BytesStart<'_>) -> Soundbite {
     soundbite
 }
 fn parse_person_element(e: &quick_xml::events::BytesStart<'_>) -> Person {
+    // Per Podcasting 2.0 spec, omitted `role` defaults to "host" and omitted
+    // `group` defaults to "cast".
     let mut person = Person {
         name: String::new(),
         role: None,
@@ -749,13 +804,20 @@ fn parse_person_element(e: &quick_xml::events::BytesStart<'_>) -> Person {
     for attr in e.attributes().flatten() {
         let key = attr.key.as_ref();
         let value = unescape_attr_value(&attr);
+        let trimmed = value.trim();
         match key {
-            "role" => person.role = Some(value),
-            "group" => person.group = Some(value),
-            "img" => person.img = Some(value),
-            "href" => person.href = Some(value),
+            "role" if !trimmed.is_empty() => person.role = Some(trimmed.to_string()),
+            "group" if !trimmed.is_empty() => person.group = Some(trimmed.to_string()),
+            "img" if !trimmed.is_empty() => person.img = Some(trimmed.to_string()),
+            "href" if !trimmed.is_empty() => person.href = Some(trimmed.to_string()),
             _ => {}
         }
+    }
+    if person.role.is_none() {
+        person.role = Some("host".to_string());
+    }
+    if person.group.is_none() {
+        person.group = Some("cast".to_string());
     }
     person
 }
@@ -884,6 +946,58 @@ mod tests {
         assert_eq!(parse_duration("1:30:00"), Some(5400));
         assert_eq!(parse_duration("30:00"), Some(1800));
         assert_eq!(parse_duration("45"), Some(45));
+        // Fractional seconds (P2-66)
+        assert_eq!(parse_duration("1234.5"), Some(1235));
+        assert_eq!(parse_duration("1234.4"), Some(1234));
+        assert_eq!(parse_duration("00:12:34.5"), Some(755));
+        assert_eq!(parse_duration("12:34.25"), Some(754));
+        // Overflow and invalid inputs never panic or wrap
+        assert_eq!(parse_duration("99999999999999999:00:00"), None);
+        assert_eq!(parse_duration("00:999999999999999999:00"), None);
+        assert_eq!(parse_duration("-10"), None);
+        assert_eq!(parse_duration("00:10:-5"), None);
+        assert_eq!(parse_duration("18446744073709551615.9"), None);
+    }
+
+    #[test]
+    fn test_item_funding_person_defaults_and_suggested_btc() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:podcast="https://podcastindex.org/namespace/1.0">
+<channel>
+    <title>Spec Show</title>
+    <podcast:funding url="https://example.com/show-donate">Show Donate</podcast:funding>
+    <podcast:person>Default Host</podcast:person>
+    <podcast:value type="lightning" method="keysend" suggested="0.00000005000">
+        <podcast:valueRecipient name="Host" type="node" address="03abc" split="100"/>
+    </podcast:value>
+    <item>
+        <title>Ep With Funding</title>
+        <guid>ep-fund</guid>
+        <enclosure url="https://example.com/ep.mp3" type="audio/mpeg"/>
+        <podcast:funding url="https://example.com/ep-charity">Episode Charity</podcast:funding>
+        <podcast:transcript url="https://example.com/ep.html" type="text/html" language="en"/>
+    </item>
+</channel>
+</rss>"#;
+        let feed = parse_podcast_feed(xml, "https://example.com/feed.xml").unwrap();
+        assert_eq!(feed.persons.len(), 1);
+        assert_eq!(feed.persons[0].name, "Default Host");
+        assert_eq!(feed.persons[0].role.as_deref(), Some("host"));
+        assert_eq!(feed.persons[0].group.as_deref(), Some("cast"));
+
+        assert_eq!(feed.funding.len(), 1);
+        assert_eq!(feed.funding[0].url, "https://example.com/show-donate");
+        assert_eq!(feed.funding[0].name.as_deref(), Some("Show Donate"));
+
+        let vb = feed.value.as_ref().expect("value block");
+        assert_eq!(vb.suggested_sats(), Some(5));
+
+        let ep = &feed.episodes[0];
+        assert_eq!(ep.funding.len(), 1);
+        assert_eq!(ep.funding[0].url, "https://example.com/ep-charity");
+        assert_eq!(ep.funding[0].name.as_deref(), Some("Episode Charity"));
+        assert_eq!(ep.transcripts.len(), 1);
+        assert_eq!(ep.transcripts[0].transcript_type, "text/html");
     }
     #[test]
     fn test_format_duration() {

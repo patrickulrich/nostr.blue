@@ -10,8 +10,61 @@ pub mod contributions;
 const PUBLIC: &str = "https://api.btcmap.org/v4";
 const SNAPSHOT: &str = "https://cdn.static.btcmap.org/api/v4/places.json";
 const PINS: &str = "id,lat,lon,icon,comments,boosted_until,updated_at,osm_id,name,verified_at,osm:payment:lightning,osm:payment:lightning_contactless,osm:payment:onchain,osm:payment:cashu";
+/// Maximum number of untagged search rows hydrated per viewport/text search via `/v4/places/{id}`.
+const MAX_VIEWPORT_HYDRATE: usize = 16;
+/// Number of concurrent `/v4/places/{id}` hydration requests per batch.
+const VIEWPORT_HYDRATE_CONCURRENCY: usize = 4;
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+fn lookup_fields() -> String {
+    format!(
+        "{PINS},opening_hours,osm:opening_hours,osm_json,address,description,phone,website,image,email,osm:timezone,payment_provider,required_app_url,osm:contact:nostr,osm:cuisine,osm:wheelchair"
+    )
+}
+
+fn non_empty_string(opt: Option<String>) -> Option<String> {
+    opt.and_then(|s| {
+        let trimmed = s.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    })
+}
+
+/// Extract an OSM tag value from BTCMap v4's `osm_json` payload, supporting both
+/// a flat tag object (`{"opening_hours": "...", "payment:lightning": "yes"}`) and
+/// an Overpass-style element wrapper (`{"type": "node", "id": 1, "tags": {...}}`).
+fn osm_tag(osm_json: Option<&serde_json::Value>, keys: &[&str]) -> Option<String> {
+    let obj = osm_json.and_then(|v| {
+        v.get("tags")
+            .and_then(|t| t.as_object())
+            .or_else(|| v.as_object())
+    })?;
+    for key in keys {
+        match obj.get(*key) {
+            Some(serde_json::Value::String(s)) => {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+            Some(serde_json::Value::Bool(b)) => {
+                return Some(if *b { "yes" } else { "no" }.to_string());
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn osm_id_from_json(osm_json: Option<&serde_json::Value>) -> Option<String> {
+    let obj = osm_json?.as_object()?;
+    let kind = obj.get("type")?.as_str()?;
+    if !matches!(kind, "node" | "way" | "relation") {
+        return None;
+    }
+    let id = obj.get("id")?.as_u64()?;
+    (id > 0).then(|| format!("{kind}:{id}"))
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Merchant {
     pub id: u64,
     pub lat: f64,
@@ -23,6 +76,76 @@ pub struct Merchant {
     pub deleted_at: Option<DateTime<Utc>>,
     #[serde(flatten)]
     pub metadata: Metadata,
+}
+
+#[derive(Deserialize)]
+struct RawMerchant {
+    id: u64,
+    lat: f64,
+    lon: f64,
+    #[serde(default)]
+    icon: Option<String>,
+    #[serde(default)]
+    comments: Option<u32>,
+    #[serde(default)]
+    boosted_until: Option<DateTime<Utc>>,
+    #[serde(default)]
+    updated_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    deleted_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    osm_id: Option<String>,
+    #[serde(default, deserialize_with = "verified_date")]
+    verified_at: Option<chrono::NaiveDate>,
+    #[serde(default, rename = "osm:payment:lightning")]
+    lightning: Option<String>,
+    #[serde(default, rename = "osm:payment:lightning_contactless")]
+    nfc: Option<String>,
+    #[serde(default, rename = "osm:payment:onchain")]
+    onchain: Option<String>,
+    #[serde(default, rename = "osm:payment:cashu")]
+    cashu: Option<String>,
+    #[serde(default)]
+    osm_json: Option<serde_json::Value>,
+}
+
+impl From<RawMerchant> for Merchant {
+    fn from(raw: RawMerchant) -> Self {
+        let osm = raw.osm_json.as_ref();
+        Self {
+            id: raw.id,
+            lat: raw.lat,
+            lon: raw.lon,
+            icon: raw.icon,
+            comments: raw.comments,
+            boosted_until: raw.boosted_until,
+            updated_at: raw.updated_at,
+            deleted_at: raw.deleted_at,
+            metadata: Metadata {
+                name: non_empty_string(raw.name).or_else(|| osm_tag(osm, &["name"])),
+                osm_id: non_empty_string(raw.osm_id).or_else(|| osm_id_from_json(osm)),
+                verified_at: raw.verified_at,
+                lightning: non_empty_string(raw.lightning)
+                    .or_else(|| osm_tag(osm, &["payment:lightning"])),
+                nfc: non_empty_string(raw.nfc)
+                    .or_else(|| osm_tag(osm, &["payment:lightning_contactless"])),
+                onchain: non_empty_string(raw.onchain)
+                    .or_else(|| osm_tag(osm, &["payment:onchain", "payment:bitcoin"])),
+                cashu: non_empty_string(raw.cashu).or_else(|| osm_tag(osm, &["payment:cashu"])),
+            },
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Merchant {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        RawMerchant::deserialize(deserializer).map(Self::from)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -61,6 +184,12 @@ impl std::ops::Deref for Merchant {
     }
 }
 impl Merchant {
+    pub fn has_payment_tags(&self) -> bool {
+        self.lightning.is_some()
+            || self.nfc.is_some()
+            || self.onchain.is_some()
+            || self.cashu.is_some()
+    }
     pub fn payments(&self) -> impl Iterator<Item = &'static str> {
         [
             ("Lightning", &self.lightning),
@@ -74,9 +203,8 @@ impl Merchant {
         })
     }
 }
-#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Details {
-    #[serde(flatten)]
     pub merchant: Merchant,
     pub address: Option<String>,
     pub description: Option<String>,
@@ -87,16 +215,215 @@ pub struct Details {
     pub email: Option<String>,
     pub localized_name: Option<BTreeMap<String, String>>,
     pub localized_opening_hours: Option<BTreeMap<String, String>>,
-    #[serde(rename = "osm:timezone")]
     pub timezone: Option<String>,
     pub payment_provider: Option<String>,
     pub required_app_url: Option<String>,
-    #[serde(rename = "osm:contact:nostr")]
     pub nostr: Option<String>,
-    #[serde(rename = "osm:cuisine")]
     pub cuisine: Option<String>,
-    #[serde(rename = "osm:wheelchair")]
     pub wheelchair: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RawDetails {
+    id: u64,
+    lat: f64,
+    lon: f64,
+    #[serde(default)]
+    icon: Option<String>,
+    #[serde(default)]
+    comments: Option<u32>,
+    #[serde(default)]
+    boosted_until: Option<DateTime<Utc>>,
+    #[serde(default)]
+    updated_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    deleted_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    osm_id: Option<String>,
+    #[serde(default, deserialize_with = "verified_date")]
+    verified_at: Option<chrono::NaiveDate>,
+    #[serde(default, rename = "osm:payment:lightning")]
+    lightning: Option<String>,
+    #[serde(default, rename = "osm:payment:lightning_contactless")]
+    nfc: Option<String>,
+    #[serde(default, rename = "osm:payment:onchain")]
+    onchain: Option<String>,
+    #[serde(default, rename = "osm:payment:cashu")]
+    cashu: Option<String>,
+    #[serde(default)]
+    address: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    opening_hours: Option<String>,
+    #[serde(default, rename = "osm:opening_hours")]
+    osm_opening_hours: Option<String>,
+    #[serde(default)]
+    website: Option<String>,
+    #[serde(default)]
+    phone: Option<String>,
+    #[serde(default)]
+    image: Option<String>,
+    #[serde(default)]
+    email: Option<String>,
+    #[serde(default)]
+    localized_name: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    localized_opening_hours: Option<BTreeMap<String, String>>,
+    #[serde(default, rename = "osm:timezone")]
+    timezone: Option<String>,
+    #[serde(default)]
+    payment_provider: Option<String>,
+    #[serde(default)]
+    required_app_url: Option<String>,
+    #[serde(default, rename = "osm:contact:nostr")]
+    nostr: Option<String>,
+    #[serde(default, rename = "osm:cuisine")]
+    cuisine: Option<String>,
+    #[serde(default, rename = "osm:wheelchair")]
+    wheelchair: Option<String>,
+    #[serde(default)]
+    osm_json: Option<serde_json::Value>,
+}
+
+impl From<RawDetails> for Details {
+    fn from(raw: RawDetails) -> Self {
+        let osm = raw.osm_json.as_ref();
+        let merchant = Merchant {
+            id: raw.id,
+            lat: raw.lat,
+            lon: raw.lon,
+            icon: raw.icon,
+            comments: raw.comments,
+            boosted_until: raw.boosted_until,
+            updated_at: raw.updated_at,
+            deleted_at: raw.deleted_at,
+            metadata: Metadata {
+                name: non_empty_string(raw.name).or_else(|| osm_tag(osm, &["name"])),
+                osm_id: non_empty_string(raw.osm_id).or_else(|| osm_id_from_json(osm)),
+                verified_at: raw.verified_at,
+                lightning: non_empty_string(raw.lightning)
+                    .or_else(|| osm_tag(osm, &["payment:lightning"])),
+                nfc: non_empty_string(raw.nfc)
+                    .or_else(|| osm_tag(osm, &["payment:lightning_contactless"])),
+                onchain: non_empty_string(raw.onchain)
+                    .or_else(|| osm_tag(osm, &["payment:onchain", "payment:bitcoin"])),
+                cashu: non_empty_string(raw.cashu).or_else(|| osm_tag(osm, &["payment:cashu"])),
+            },
+        };
+        Self {
+            merchant,
+            address: non_empty_string(raw.address),
+            description: non_empty_string(raw.description)
+                .or_else(|| osm_tag(osm, &["description"])),
+            opening_hours: non_empty_string(raw.opening_hours)
+                .or_else(|| non_empty_string(raw.osm_opening_hours))
+                .or_else(|| osm_tag(osm, &["opening_hours"])),
+            website: non_empty_string(raw.website)
+                .or_else(|| osm_tag(osm, &["website", "contact:website"])),
+            phone: non_empty_string(raw.phone)
+                .or_else(|| osm_tag(osm, &["phone", "contact:phone"])),
+            image: non_empty_string(raw.image),
+            email: non_empty_string(raw.email)
+                .or_else(|| osm_tag(osm, &["email", "contact:email"])),
+            localized_name: raw.localized_name,
+            localized_opening_hours: raw.localized_opening_hours,
+            timezone: non_empty_string(raw.timezone).or_else(|| osm_tag(osm, &["timezone"])),
+            payment_provider: non_empty_string(raw.payment_provider),
+            required_app_url: non_empty_string(raw.required_app_url),
+            nostr: non_empty_string(raw.nostr)
+                .or_else(|| osm_tag(osm, &["contact:nostr", "nostr"])),
+            cuisine: non_empty_string(raw.cuisine).or_else(|| osm_tag(osm, &["cuisine"])),
+            wheelchair: non_empty_string(raw.wheelchair)
+                .or_else(|| osm_tag(osm, &["wheelchair"])),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Details {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        RawDetails::deserialize(deserializer).map(Self::from)
+    }
+}
+
+impl Details {
+    /// Overlay non-empty fields from a hydrated `/v4/places/{id}` response onto `self`.
+    pub fn merge_from(&mut self, other: &Details) {
+        let dst = &mut self.merchant.metadata;
+        let src = &other.merchant.metadata;
+        if src.name.is_some() {
+            dst.name.clone_from(&src.name);
+        }
+        if src.osm_id.is_some() {
+            dst.osm_id.clone_from(&src.osm_id);
+        }
+        if src.verified_at.is_some() {
+            dst.verified_at = src.verified_at;
+        }
+        if src.lightning.is_some() {
+            dst.lightning.clone_from(&src.lightning);
+        }
+        if src.nfc.is_some() {
+            dst.nfc.clone_from(&src.nfc);
+        }
+        if src.onchain.is_some() {
+            dst.onchain.clone_from(&src.onchain);
+        }
+        if src.cashu.is_some() {
+            dst.cashu.clone_from(&src.cashu);
+        }
+        if other.address.is_some() {
+            self.address.clone_from(&other.address);
+        }
+        if other.description.is_some() {
+            self.description.clone_from(&other.description);
+        }
+        if other.opening_hours.is_some() {
+            self.opening_hours.clone_from(&other.opening_hours);
+        }
+        if other.website.is_some() {
+            self.website.clone_from(&other.website);
+        }
+        if other.phone.is_some() {
+            self.phone.clone_from(&other.phone);
+        }
+        if other.image.is_some() {
+            self.image.clone_from(&other.image);
+        }
+        if other.email.is_some() {
+            self.email.clone_from(&other.email);
+        }
+        if other.localized_name.is_some() {
+            self.localized_name.clone_from(&other.localized_name);
+        }
+        if other.localized_opening_hours.is_some() {
+            self.localized_opening_hours
+                .clone_from(&other.localized_opening_hours);
+        }
+        if other.timezone.is_some() {
+            self.timezone.clone_from(&other.timezone);
+        }
+        if other.payment_provider.is_some() {
+            self.payment_provider.clone_from(&other.payment_provider);
+        }
+        if other.required_app_url.is_some() {
+            self.required_app_url.clone_from(&other.required_app_url);
+        }
+        if other.nostr.is_some() {
+            self.nostr.clone_from(&other.nostr);
+        }
+        if other.cuisine.is_some() {
+            self.cuisine.clone_from(&other.cuisine);
+        }
+        if other.wheelchair.is_some() {
+            self.wheelchair.clone_from(&other.wheelchair);
+        }
+    }
 }
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct RankedCommunity {
@@ -271,29 +598,60 @@ impl Client {
         data.apply(rows, since.is_none())?;
         Ok(())
     }
+    async fn hydrate_missing_tags(&self, rows: &mut [Details], center: Point) {
+        let mut hydrate_indices: Vec<(usize, f64)> = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| !d.merchant.has_payment_tags())
+            .map(|(idx, d)| {
+                let dlat = d.merchant.lat - center.lat;
+                let dlon = d.merchant.lon - center.lon;
+                (idx, dlat * dlat + dlon * dlon)
+            })
+            .collect();
+        if hydrate_indices.is_empty() {
+            return;
+        }
+        hydrate_indices.sort_by(|a, b| a.1.total_cmp(&b.1));
+        hydrate_indices.truncate(MAX_VIEWPORT_HYDRATE);
+        for chunk in hydrate_indices.chunks(VIEWPORT_HYDRATE_CONCURRENCY) {
+            let batch = chunk.iter().map(|&(idx, _)| {
+                let id = rows[idx].merchant.id;
+                async move { (idx, self.lookup(&id.to_string(), "en").await) }
+            });
+            for (idx, res) in futures::future::join_all(batch).await {
+                if let Ok(full) = res {
+                    rows[idx].merge_from(&full);
+                }
+            }
+        }
+    }
     pub async fn viewport_search(
         &self,
         center: Point,
         radius_km: f64,
     ) -> Result<Vec<Details>, String> {
         let radius = radius_km.clamp(1.0, 250.0);
-        self.get(
-            "places/search",
-            &[
-                ("lat", &center.lat.to_string()),
-                ("lon", &center.lon.to_string()),
-                ("radius_km", &radius.to_string()),
-            ],
-            4 << 20,
-        )
-        .await
+        let mut rows: Vec<Details> = self
+            .get(
+                "places/search",
+                &[
+                    ("lat", &center.lat.to_string()),
+                    ("lon", &center.lon.to_string()),
+                    ("radius_km", &radius.to_string()),
+                ],
+                4 << 20,
+            )
+            .await?;
+        self.hydrate_missing_tags(&mut rows, center).await;
+        Ok(rows)
     }
     pub async fn search(&self, q: &str, p: Point) -> Result<Vec<Details>, String> {
         #[derive(Deserialize)]
         struct Results {
             results: Vec<Details>,
         }
-        let data: Results = self
+        let mut data: Results = self
             .get(
                 "search",
                 &[
@@ -305,6 +663,7 @@ impl Client {
                 2 << 20,
             )
             .await?;
+        self.hydrate_missing_tags(&mut data.results, p).await;
         Ok(data.results)
     }
     pub async fn images(&self, id: u64) -> Result<Vec<String>, String> {
@@ -341,9 +700,7 @@ impl Client {
         self.lookup(&osm.to_string()[4..], lang).await
     }
     async fn lookup(&self, id: &str, lang: &str) -> Result<Details, String> {
-        let fields = format!(
-            "{PINS},opening_hours,localized_opening_hours,address,description,phone,website,image,email,osm:timezone,payment_provider,required_app_url,osm:contact:nostr,osm:cuisine,osm:wheelchair"
-        );
+        let fields = lookup_fields();
         self.get(
             &format!("places/{id}"),
             &[("fields", &fields), ("lang", lang)],
@@ -494,5 +851,113 @@ mod tests {
         db.apply(vec![row], false).unwrap();
         assert!(db.merchants.is_empty());
         assert!(db.cursor > cursor);
+    }
+
+    #[test]
+    fn osm_json_extracts_payment_tags_and_opening_hours_flat_and_nested() {
+        // Flat `osm_json` tag map without top-level `osm:*` projections or `localized_opening_hours`.
+        let flat: Details = serde_json::from_value(json!({
+            "id": 101,
+            "lat": 47.37,
+            "lon": 8.54,
+            "osm_json": {
+                "name": "Satoshi Roasters",
+                "opening_hours": "Mo-Fr 07:30-18:00",
+                "payment:lightning": "yes",
+                "payment:cashu": "yes",
+                "contact:nostr": "npub1example",
+                "cuisine": "coffee_shop",
+                "wheelchair": "yes",
+                "timezone": "Europe/Zurich"
+            }
+        }))
+        .unwrap();
+        assert_eq!(flat.merchant.name.as_deref(), Some("Satoshi Roasters"));
+        assert_eq!(flat.opening_hours.as_deref(), Some("Mo-Fr 07:30-18:00"));
+        assert!(flat.localized_opening_hours.is_none());
+        assert_eq!(flat.nostr.as_deref(), Some("npub1example"));
+        assert_eq!(flat.cuisine.as_deref(), Some("coffee_shop"));
+        assert_eq!(flat.wheelchair.as_deref(), Some("yes"));
+        assert_eq!(flat.timezone.as_deref(), Some("Europe/Zurich"));
+        assert!(flat.merchant.has_payment_tags());
+        assert_eq!(
+            flat.merchant.payments().collect::<Vec<_>>(),
+            vec!["Lightning", "Cashu"]
+        );
+
+        // Overpass-style nested `osm_json.tags` object with `type`/`id`.
+        let nested: Details = serde_json::from_value(json!({
+            "id": 102,
+            "lat": 47.37,
+            "lon": 8.55,
+            "osm_json": {
+                "type": "node",
+                "id": 999888,
+                "tags": {
+                    "name": "Lightning Bakery",
+                    "opening_hours": "24/7",
+                    "payment:lightning_contactless": "yes",
+                    "payment:onchain": "yes"
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(nested.merchant.osm_id.as_deref(), Some("node:999888"));
+        assert_eq!(nested.opening_hours.as_deref(), Some("24/7"));
+        assert_eq!(
+            nested.merchant.payments().collect::<Vec<_>>(),
+            vec!["NFC", "On-chain"]
+        );
+    }
+
+    #[test]
+    fn lookup_fields_omits_nonexistent_localized_opening_hours_and_requests_osm_json() {
+        let fields = lookup_fields();
+        let parts: Vec<&str> = fields.split(',').collect();
+        assert!(!parts.contains(&"localized_opening_hours"));
+        assert!(parts.contains(&"opening_hours"));
+        assert!(parts.contains(&"osm:opening_hours"));
+        assert!(parts.contains(&"osm_json"));
+    }
+
+    #[test]
+    fn details_merge_from_hydrates_untagged_search_row_and_round_trips_merchant() {
+        let mut search_row: Details = serde_json::from_value(json!({
+            "id": 77,
+            "lat": 30.26,
+            "lon": -97.74,
+            "name": "Austin Coffee",
+            "osm_id": "node/12345"
+        }))
+        .unwrap();
+        assert!(!search_row.merchant.has_payment_tags());
+        assert!(search_row.opening_hours.is_none());
+
+        let hydrated: Details = serde_json::from_value(json!({
+            "id": 77,
+            "lat": 30.26,
+            "lon": -97.74,
+            "osm:opening_hours": "Mo-Su 08:00-19:00",
+            "osm_json": {
+                "payment:lightning": "yes",
+                "payment:onchain": "yes"
+            }
+        }))
+        .unwrap();
+        search_row.merge_from(&hydrated);
+        assert!(search_row.merchant.has_payment_tags());
+        assert_eq!(
+            search_row.opening_hours.as_deref(),
+            Some("Mo-Su 08:00-19:00")
+        );
+        assert_eq!(
+            search_row.merchant.payments().collect::<Vec<_>>(),
+            vec!["Lightning", "On-chain"]
+        );
+
+        // Serializing and deserializing `Merchant` preserves flat `osm:payment:*` catalog schema.
+        let serialized = serde_json::to_string(&search_row.merchant).unwrap();
+        let round_tripped: Merchant = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(round_tripped, search_row.merchant);
     }
 }

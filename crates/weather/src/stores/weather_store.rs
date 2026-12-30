@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use dioxus::prelude::*;
 use dioxus_stores::{GlobalStore, Store};
@@ -25,6 +26,46 @@ pub static WEATHER_DATA: GlobalStore<WeatherDataStore> = Global::new(WeatherData
 pub static WEATHER_LOADING: GlobalSignal<bool> = Signal::global(|| false);
 pub static WEATHER_ERROR: GlobalSignal<Option<String>> = Signal::global(|| None);
 
+/// Monotonic generation token guarding active-city loading & error updates so
+/// stale responses from a previously selected city never overwrite the active city.
+static WEATHER_FETCH_GEN: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn should_apply_current_fetch(
+    fetch_gen: u64,
+    latest_gen: u64,
+    fetched_loc_id: &str,
+    active_loc_id: Option<&str>,
+) -> bool {
+    fetch_gen == latest_gen && active_loc_id == Some(fetched_loc_id)
+}
+
+/// Invalidate any in-flight current-location fetch so its late completion
+/// cannot overwrite loading or error state after switching cities or logging out.
+pub fn invalidate_in_flight_fetches() {
+    WEATHER_FETCH_GEN.fetch_add(1, Ordering::SeqCst);
+}
+
+/// Evict cached weather payload for a removed location from both memory and storage.
+pub fn evict_weather_cache_for_location(id: &str) {
+    let key = format!("{WEATHER_CACHE_KEY_PREFIX}{id}");
+    let _ = storage::delete(&key);
+    if dioxus::core::Runtime::try_current().is_some() {
+        WEATHER_DATA.resolve().entries().write().remove(id);
+    }
+}
+
+/// Clear all cached weather payloads from both memory and persistent storage
+/// and invalidate any in-flight weather fetches (used on logout / account switch).
+pub fn clear_all_cached_weather() {
+    invalidate_in_flight_fetches();
+    let _ = storage::delete_by_prefix(WEATHER_CACHE_KEY_PREFIX);
+    if dioxus::core::Runtime::try_current().is_some() {
+        WEATHER_DATA.resolve().entries().write().clear();
+        *WEATHER_ERROR.write() = None;
+        *WEATHER_LOADING.write() = false;
+    }
+}
+
 pub fn init_from_cache() {
     let locs = location_store::LOCATIONS.peek().clone();
     let mut entries_store = WEATHER_DATA.resolve().entries();
@@ -44,6 +85,11 @@ pub fn init_from_cache() {
 
 pub async fn fetch_weather_for_location(loc: &SavedLocation) -> Result<WeatherData, String> {
     let data = fetch_all_weather(loc.lat, loc.lon).await?;
+    // Do not resurrect cached payloads for a location that was removed (or logged out)
+    // while the network request was in flight.
+    if dioxus::core::Runtime::try_current().is_some() && !location_store::has_location(&loc.id) {
+        return Ok(data);
+    }
     let key = format!("{}{}", WEATHER_CACHE_KEY_PREFIX, loc.id);
     let _ = storage::set(&key, &data);
     WEATHER_DATA
@@ -56,17 +102,33 @@ pub async fn fetch_weather_for_location(loc: &SavedLocation) -> Result<WeatherDa
 
 pub async fn fetch_weather_for_current_location() -> Result<(), String> {
     let loc = location_store::get_selected().ok_or("No location selected")?;
+    let fetch_gen = WEATHER_FETCH_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    let target_id = loc.id.clone();
     *WEATHER_LOADING.write() = true;
     *WEATHER_ERROR.write() = None;
 
     match fetch_weather_for_location(&loc).await {
         Ok(_) => {
-            *WEATHER_LOADING.write() = false;
+            if should_apply_current_fetch(
+                fetch_gen,
+                WEATHER_FETCH_GEN.load(Ordering::SeqCst),
+                &target_id,
+                location_store::get_selected_id().as_deref(),
+            ) {
+                *WEATHER_LOADING.write() = false;
+            }
             Ok(())
         }
         Err(e) => {
-            *WEATHER_ERROR.write() = Some(e.clone());
-            *WEATHER_LOADING.write() = false;
+            if should_apply_current_fetch(
+                fetch_gen,
+                WEATHER_FETCH_GEN.load(Ordering::SeqCst),
+                &target_id,
+                location_store::get_selected_id().as_deref(),
+            ) {
+                *WEATHER_ERROR.write() = Some(e.clone());
+                *WEATHER_LOADING.write() = false;
+            }
             Err(e)
         }
     }
@@ -434,5 +496,43 @@ mod tests {
         assert_eq!(sliced[0].time, "2026-06-15T14:00");
         let summary = natural_weather_summary(&data, now_utc, TemperatureUnit::Fahrenheit, TimeFormat::H12);
         assert!(summary.contains("Rain starting"), "got: {summary}");
+    }
+
+    #[test]
+    fn stale_city_fetch_guard_blocks_outdated_gen_and_wrong_active_city() {
+        assert!(should_apply_current_fetch(5, 5, "nyc", Some("nyc")));
+        assert!(!should_apply_current_fetch(4, 5, "nyc", Some("nyc")));
+        assert!(!should_apply_current_fetch(5, 5, "nyc", Some("tokyo")));
+        assert!(!should_apply_current_fetch(5, 5, "nyc", None));
+    }
+
+    #[test]
+    fn evict_and_clear_weather_cache_removes_memory_entries() {
+        let vdom = dioxus::prelude::VirtualDom::new(|| dioxus::prelude::rsx! { div {} });
+        let _rt_guard = dioxus::core::RuntimeGuard::new(vdom.runtime());
+
+        WEATHER_DATA
+            .resolve()
+            .entries()
+            .write()
+            .insert("nyc".to_string(), sample_weather(-14400));
+        WEATHER_DATA
+            .resolve()
+            .entries()
+            .write()
+            .insert("tokyo".to_string(), sample_weather(32400));
+
+        evict_weather_cache_for_location("nyc");
+        assert!(get_weather_for_location("nyc").is_none());
+        assert!(get_weather_for_location("tokyo").is_some());
+
+        *WEATHER_ERROR.write() = Some("stale error".to_string());
+        *WEATHER_LOADING.write() = true;
+        let gen_before = WEATHER_FETCH_GEN.load(Ordering::SeqCst);
+        clear_all_cached_weather();
+        assert!(!has_any_weather_data());
+        assert!(WEATHER_ERROR.peek().is_none());
+        assert!(!*WEATHER_LOADING.peek());
+        assert!(WEATHER_FETCH_GEN.load(Ordering::SeqCst) > gen_before);
     }
 }

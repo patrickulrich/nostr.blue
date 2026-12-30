@@ -33,6 +33,7 @@ fn is_negative_star_content(content: &str) -> bool {
 
 /// Star a repository (publish NIP-25 Kind 7 reaction with `a`, optional `e`, `p`, and `k=30617`).
 pub async fn publish_star(coordinate: &Coordinate) -> Result<EventId, NostrBlueError> {
+    let generation = auth_store::session_generation();
     let coord_str = format!(
         "{}:{}:{}",
         coordinate.kind.as_u16(),
@@ -58,13 +59,16 @@ pub async fn publish_star(coordinate: &Coordinate) -> Result<EventId, NostrBlueE
     let event = publish_code_event(builder, &relays, QueueEventType::GitHosting)
         .await
         .map_err(NostrBlueError::from)?;
-    star_repo(&coord_str);
+    if auth_store::session_current(generation) {
+        star_repo(&coord_str);
+    }
     Ok(event.id)
 }
 
 /// Unstar a repository: publishes a NIP-09 deletion for prior positive stars
 /// AND a NIP-25 `"-"` reaction so relays ignoring Kind 5 still treat it as unstarred.
 pub async fn remove_star(coordinate: &Coordinate) -> Result<(), NostrBlueError> {
+    let generation = auth_store::session_generation();
     let coord_str = format!(
         "{}:{}:{}",
         coordinate.kind.as_u16(),
@@ -97,6 +101,9 @@ pub async fn remove_star(coordinate: &Coordinate) -> Result<(), NostrBlueError> 
     }
 
     if let Ok(events) = fetch_code_events_multi(filters, &relays, FetchProfile::Ui).await {
+        if !auth_store::session_current(generation) {
+            return Ok(());
+        }
         let positive_ids: Vec<EventId> = events
             .iter()
             .filter(|e| is_positive_star_content(&e.content))
@@ -115,6 +122,9 @@ pub async fn remove_star(coordinate: &Coordinate) -> Result<(), NostrBlueError> 
         }
     }
 
+    if !auth_store::session_current(generation) {
+        return Ok(());
+    }
     // Also emit explicit `"-"` reaction so latest-per-pubkey resolution works everywhere.
     let unstar_builder = EventBuilder::new(Kind::Reaction, "-")
         .tag(Tag::coordinate(coordinate.clone(), None))
@@ -127,7 +137,9 @@ pub async fn remove_star(coordinate: &Coordinate) -> Result<(), NostrBlueError> 
         .await
         .map_err(NostrBlueError::from)?;
 
-    unstar_repo(&coord_str);
+    if auth_store::session_current(generation) {
+        unstar_repo(&coord_str);
+    }
     Ok(())
 }
 
@@ -180,6 +192,7 @@ pub async fn fetch_star_count(coordinate: &Coordinate) -> Result<u32, NostrBlueE
 
 /// Check if the current user has starred a repository (latest reaction wins).
 pub async fn check_user_star(coordinate: &Coordinate) -> Result<bool, NostrBlueError> {
+    let generation = auth_store::session_generation();
     let coord_str = format!(
         "{}:{}:{}",
         coordinate.kind.as_u16(),
@@ -207,6 +220,10 @@ pub async fn check_user_star(coordinate: &Coordinate) -> Result<bool, NostrBlueE
         .await
         .map_err(|e| NostrBlueError::from(format!("Failed to check star: {e}")))?;
 
+    if !auth_store::session_current(generation) {
+        return Ok(false);
+    }
+
     let latest = events
         .into_iter()
         .filter(|e| is_positive_star_content(&e.content) || is_negative_star_content(&e.content))
@@ -225,6 +242,7 @@ pub async fn check_user_star(coordinate: &Coordinate) -> Result<bool, NostrBlueE
 
 /// Load user's starred repositories from relays (resolving latest reaction per repo).
 pub async fn load_user_stars() -> Result<(), NostrBlueError> {
+    let generation = auth_store::session_generation();
     let my_pubkey_str = auth_store::get_pubkey().ok_or("Not logged in")?;
     let my_pubkey = PublicKey::parse(&my_pubkey_str)?;
     let filter = Filter::new()
@@ -234,6 +252,10 @@ pub async fn load_user_stars() -> Result<(), NostrBlueError> {
     let events = fetch_code_events_with_db_merge(filter, &[], FetchProfile::Std)
         .await
         .map_err(|e| NostrBlueError::from(format!("Failed to fetch stars: {e}")))?;
+
+    if !auth_store::session_current(generation) {
+        return Ok(());
+    }
 
     let mut latest_by_coord: HashMap<String, (u64, EventId, bool)> = HashMap::new();
     for event in events {
@@ -281,6 +303,7 @@ pub async fn load_user_stars() -> Result<(), NostrBlueError> {
 /// Load the user's NIP-51 Watched Repositories list (Kind 10018) from relays and
 /// merge into `WATCHED_REPOS` + localStorage.
 pub async fn load_watched_repos_from_relays() -> Result<HashSet<String>, String> {
+    let generation = auth_store::session_generation();
     let Some(my_pubkey_str) = auth_store::get_pubkey() else {
         return Ok(HashSet::new());
     };
@@ -290,6 +313,9 @@ pub async fn load_watched_repos_from_relays() -> Result<HashSet<String>, String>
         .author(my_pubkey)
         .limit(5);
     let events = fetch_code_events_with_db_merge(filter, &[], FetchProfile::Ui).await?;
+    if !auth_store::session_current(generation) {
+        return Ok(HashSet::new());
+    }
     let Some(newest) = events
         .into_iter()
         .max_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| b.id.cmp(&a.id)))

@@ -344,9 +344,10 @@ pub fn DMs() -> Element {
         (
             &*nostr_client::CLIENT_INITIALIZED.read(),
             &auth_store::AUTH_STATE.read().is_authenticated,
+            &*nostr_client::HAS_SIGNER.read(),
             &*crate::stores::relay::USER_RELAYS_APPLIED.read(),
         ),
-        move |(client_initialized, is_authenticated, user_relays_applied)| {
+        move |(client_initialized, is_authenticated, has_signer, user_relays_applied)| {
             if !client_initialized {
                 return;
             }
@@ -357,7 +358,7 @@ pub fn DMs() -> Element {
                 new_dm_mode.set(false);
                 return;
             }
-            if !user_relays_applied {
+            if !has_signer || !user_relays_applied {
                 return;
             }
             if let Some(pk) = auth_store::get_pubkey()

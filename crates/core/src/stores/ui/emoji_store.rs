@@ -76,8 +76,13 @@ pub static DISCOVERABLE_EMOJI_PACKS_LOADING: GlobalSignal<bool> = Signal::global
 const RECENT_EMOJIS_KEY: &str = "nostr_blue_recent_emojis";
 const MAX_RECENT: usize = 14;
 const DEFAULT_RECENT: &[&str] = &["❤️", "👍", "😂", "🔥", "😮", "😢", "🎉"];
+
+pub fn default_recent_emojis() -> Vec<String> {
+    DEFAULT_RECENT.iter().map(|s| s.to_string()).collect()
+}
+
 pub static RECENT_EMOJIS: GlobalSignal<Vec<String>> = Signal::global(|| {
-    load_recent_emojis().unwrap_or_else(|| DEFAULT_RECENT.iter().map(|s| s.to_string()).collect())
+    load_recent_emojis().unwrap_or_else(default_recent_emojis)
 });
 /// Load recent emojis from local storage.
 pub fn load_recent_emojis() -> Option<Vec<String>> {
@@ -346,13 +351,14 @@ pub fn init_emoji_fetch() {
     }
 }
 
-/// Forget the account's emoji list. Called at logout: a change to the list
-/// is published from what is in memory here, so the next account's first
-/// toggle must not carry this account's emojis and pack references.
+/// Forget the account's emoji list and recent emojis. Called at logout: a change to
+/// the list is published from what is in memory here, so the next account's first
+/// toggle must not carry this account's emojis, pack references, or recent picks.
 pub fn reset_custom_emojis() {
     CUSTOM_EMOJIS.resolve().data().write().clear();
     EMOJI_SETS.resolve().data().write().clear();
     EMOJI_PACK_REFS.resolve().data().write().clear();
+    *RECENT_EMOJIS.write() = default_recent_emojis();
 }
 
 pub fn is_pack_installed(coordinate: &str) -> bool {

@@ -37,23 +37,43 @@ pub fn NestChat(props: NestChatProps) -> Element {
     let a_tag = format!("30312:{}:{}", props.room_author, props.room_d_tag);
     let a_tag_for_send_keydown = a_tag.clone();
     let a_tag_for_send_click = a_tag.clone();
-    let chat_id_for_scroll = chat_container_id.clone();
+    let chat_id_for_onscroll = chat_container_id.clone();
 
     let backfill_guard = use_stale_guard();
+    let scroll_guard = use_stale_guard();
+    let mut loaded_room_tag: Signal<Option<String>> = use_signal(|| None);
+    let mut is_first_scroll = use_signal(|| true);
+    let mut user_scrolled_up = use_signal(|| false);
+    let mut last_scroll_cid = use_signal(|| chat_container_id.clone());
     let room_relays_for_send = props.room_relays.clone();
 
     use_effect(use_reactive(
         (&props.room_author, &props.room_d_tag, &props.room_relays),
         move |(author, dtag, room_relays)| {
+            let tag = format!("30312:{}:{}", author, dtag);
+            let switching_from_other_room = loaded_room_tag
+                .peek()
+                .as_deref()
+                .is_some_and(|prev| prev != tag.as_str());
+            if switching_from_other_room {
+                loaded_room_tag.set(Some(tag.clone()));
+                messages.set(Vec::new());
+                is_first_scroll.set(true);
+                user_scrolled_up.set(false);
+            }
+
             let has_signer_now = *HAS_SIGNER.read();
             let relays_applied = *crate::stores::relay::USER_RELAYS_APPLIED.read();
             if has_signer_now && !relays_applied {
                 return;
             }
+            if loaded_room_tag.peek().as_deref() != Some(tag.as_str()) {
+                loaded_room_tag.set(Some(tag.clone()));
+            }
             let stamp = backfill_guard.bump();
-            let tag = format!("30312:{}:{}", author, dtag);
-            messages.set(Vec::new());
-            loading.set(true);
+            if messages.peek().is_empty() {
+                loading.set(true);
+            }
             spawn(async move {
                 if PublicKey::parse(&author).is_ok() {
                     let filter = Filter::new()
@@ -94,9 +114,18 @@ pub fn NestChat(props: NestChatProps) -> Element {
                     }
                     match fetched {
                         Ok(events) => {
-                            let mut sorted = events;
-                            sorted.sort_compact_by_key(|a| a.created_at);
-                            messages.set(sorted);
+                            let mut merged = messages.peek().clone();
+                            for ev in events {
+                                if !merged.iter().any(|existing| existing.id == ev.id) {
+                                    merged.push(ev);
+                                }
+                            }
+                            merged.sort_compact_by_key(|a| a.created_at);
+                            if merged.len() > 200 {
+                                let excess = merged.len() - 200;
+                                merged.drain(0..excess);
+                            }
+                            messages.set(merged);
                         }
                         Err(e) => {
                             log::error!("Failed to fetch nest chat messages: {}", e);
@@ -147,36 +176,49 @@ pub fn NestChat(props: NestChatProps) -> Element {
         });
     }
 
-    #[allow(unused_variables)]
-    use_effect(move || {
-        let msg_count = messages.read().len();
-        let container_id = chat_id_for_scroll.clone();
-        spawn(async move {
-            if msg_count > 0 {
+    let msg_count_for_scroll = messages.read().len();
+    use_effect(use_reactive(
+        (&chat_container_id, &msg_count_for_scroll),
+        move |(container_id, msg_count)| {
+            if *last_scroll_cid.peek() != container_id {
+                last_scroll_cid.set(container_id.clone());
+                is_first_scroll.set(true);
+                user_scrolled_up.set(false);
+            }
+            if msg_count == 0 {
+                return;
+            }
+            let was_first = *is_first_scroll.peek();
+            if !was_first && *user_scrolled_up.peek() {
+                return;
+            }
+            let stamp = scroll_guard.bump();
+            spawn(async move {
                 crate::platform::timer::sleep_ms(50).await;
-                #[cfg(feature = "web")]
-                {
-                    if let Some(window) = web_sys::window()
-                        && let Some(doc) = window.document()
-                        && let Some(el) = doc.get_element_by_id(&container_id)
-                    {
-                        el.set_scroll_top(el.scroll_height());
+                if scroll_guard.is_stale(stamp) {
+                    return;
+                }
+                if !was_first {
+                    if *user_scrolled_up.peek() {
+                        return;
+                    }
+                    let dist = measure_nest_chat_distance_from_bottom(&container_id).await;
+                    if scroll_guard.is_stale(stamp) {
+                        return;
+                    }
+                    if dist > 120.0 {
+                        user_scrolled_up.set(true);
+                        return;
                     }
                 }
-                #[cfg(not(feature = "web"))]
-                {
-                    let element_id =
-                        serde_json::to_string(&container_id).unwrap_or_else(|_| "\"\"".to_string());
-                    let _ = document::eval(&format!(
-                        "(() => {{ const el = document.getElementById({}); if (el) el.scrollTop = el.scrollHeight; }})()",
-                        element_id,
-                    ))
-                    .await;
+                scroll_nest_chat_to_bottom(&container_id).await;
+                if !scroll_guard.is_stale(stamp) {
+                    is_first_scroll.set(false);
+                    user_scrolled_up.set(false);
                 }
-            }
-            let _ = msg_count;
-        });
-    });
+            });
+        },
+    ));
 
     use_effect(move || {
         let msg_count = messages.read().len();
@@ -206,6 +248,7 @@ pub fn NestChat(props: NestChatProps) -> Element {
                 {
                     Ok(event) => {
                         message_input.set(String::new());
+                        user_scrolled_up.set(false);
                         let already_exists = messages.read().iter().any(|e| e.id == event.id);
                         if !already_exists {
                             let mut msgs = messages.write();
@@ -252,6 +295,16 @@ pub fn NestChat(props: NestChatProps) -> Element {
             div {
                 id: "{chat_container_id}",
                 class: "flex-1 overflow-y-auto p-4 space-y-3 scrollbar-minimal",
+                onscroll: move |_| {
+                    let cid = chat_id_for_onscroll.clone();
+                    spawn(async move {
+                        let dist = measure_nest_chat_distance_from_bottom(&cid).await;
+                        let away = dist > 120.0;
+                        if *user_scrolled_up.peek() != away {
+                            user_scrolled_up.set(away);
+                        }
+                    });
+                },
                 if *loading.read() {
                     div { class: "flex items-center justify-center h-full text-sm text-muted-foreground",
                         "Loading messages…"
@@ -476,5 +529,51 @@ fn handle_chat_event(event: &nostr::event::Event, messages: &mut Signal<Vec<nost
         if len > 200 {
             msgs.drain(0..(len - 200));
         }
+    }
+}
+
+async fn measure_nest_chat_distance_from_bottom(element_id: &str) -> f64 {
+    #[cfg(feature = "web")]
+    {
+        if let Some(window) = web_sys::window()
+            && let Some(doc) = window.document()
+            && let Some(el) = doc.get_element_by_id(element_id)
+        {
+            let dist = el.scroll_height() - el.scroll_top() - el.client_height();
+            return f64::from(dist.max(0));
+        }
+        0.0
+    }
+    #[cfg(not(feature = "web"))]
+    {
+        let escaped = serde_json::to_string(element_id).unwrap_or_else(|_| "\"\"".to_string());
+        let script = format!(
+            "return (() => {{ const el = document.getElementById({escaped}); if (!el) return 0; return Math.max(0, el.scrollHeight - el.scrollTop - el.clientHeight); }})()"
+        );
+        document::eval(&script)
+            .await
+            .ok()
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0)
+    }
+}
+
+async fn scroll_nest_chat_to_bottom(element_id: &str) {
+    #[cfg(feature = "web")]
+    {
+        if let Some(window) = web_sys::window()
+            && let Some(doc) = window.document()
+            && let Some(el) = doc.get_element_by_id(element_id)
+        {
+            el.set_scroll_top(el.scroll_height());
+        }
+    }
+    #[cfg(not(feature = "web"))]
+    {
+        let escaped = serde_json::to_string(element_id).unwrap_or_else(|_| "\"\"".to_string());
+        let _ = document::eval(&format!(
+            "(() => {{ const el = document.getElementById({escaped}); if (el) el.scrollTop = el.scrollHeight; }})()"
+        ))
+        .await;
     }
 }

@@ -85,7 +85,7 @@ pub fn SiteBrowser(address: String) -> Element {
     let reload_stamp = reload_trigger.track();
     use_effect(use_reactive(
         (&address, &reload_stamp),
-        move |(addr, _tick)| {
+        move |(addr, tick)| {
             let stamp = guard.bump();
             loading.set(true);
             error.set(None);
@@ -136,7 +136,7 @@ pub fn SiteBrowser(address: String) -> Element {
                 let nonce = generate_bridge_nonce();
                 let site_key = manifest.site_key();
                 let site_title = manifest.display_title();
-                let iframe_id = format!("nb-nsite-frame-{site_key}-{reload_stamp}");
+                let iframe_id = format!("nb-nsite-frame-{site_key}-{tick}");
                 crate::stores::nsite::manifests::set_active_site_bridge_nonce(&site_key, &nonce);
 
                 // Prepare iframe source per platform.
@@ -147,9 +147,12 @@ pub fn SiteBrowser(address: String) -> Element {
 
                 match prepared_source {
                     Ok(src) => {
-                        // Start the static zero-interpolation RPC bridge BEFORE mounting the iframe
-                        // so the handshake listener is ready on frame 0.
+                        // Start the static zero-interpolation RPC bridge and wait for its
+                        // `bridge_ready` confirmation (bounded by a short fallback timeout)
+                        // BEFORE mounting the iframe so the handshake listener is armed on
+                        // frame 0 even on instant cached/srcdoc loads.
                         let (tx, rx) = oneshot::channel::<()>();
+                        let (ready_tx, ready_rx) = oneshot::channel::<()>();
                         bridge_close_tx.set(Some(tx));
                         spawn_host_bridge(
                             nonce,
@@ -157,8 +160,17 @@ pub fn SiteBrowser(address: String) -> Element {
                             site_key,
                             site_title,
                             rx,
+                            ready_tx,
                             bridge_connected,
                         );
+                        {
+                            let timeout = crate::platform::timer::sleep_ms(500);
+                            pin_mut!(ready_rx, timeout);
+                            let _ = select(ready_rx, timeout).await;
+                        }
+                        if guard.is_stale(stamp) {
+                            return;
+                        }
                         frame_src.set(Some(src));
                         loading.set(false);
                     }
@@ -630,10 +642,12 @@ fn spawn_host_bridge(
     site_key: String,
     site_title: String,
     mut close_rx: oneshot::Receiver<()>,
+    ready_tx: oneshot::Sender<()>,
     mut connected_sig: Signal<bool>,
 ) {
     let expected_origin = crate::services::nsite::expected_iframe_origin(&site_key);
     spawn(async move {
+        let mut ready_tx = Some(ready_tx);
         let mut eval = document::eval(NSITE_HOST_BRIDGE_JS);
         if eval
             .send(serde_json::json!({
@@ -667,7 +681,16 @@ fn spawn_host_bridge(
                 cancel_site_consents(&site_key);
                 break;
             };
+            if msg.kind == "bridge_ready" {
+                if let Some(tx) = ready_tx.take() {
+                    let _ = tx.send(());
+                }
+                continue;
+            }
             if msg.kind == "connected" {
+                if let Some(tx) = ready_tx.take() {
+                    let _ = tx.send(());
+                }
                 connected_sig.set(true);
                 continue;
             }

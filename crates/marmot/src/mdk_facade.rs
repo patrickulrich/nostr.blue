@@ -47,7 +47,8 @@ use cgka_traits::app_components::{
     GroupBlossomImageV1, LEAF_INSTANCE_COMPONENT_ID, ML_DSA_44_PUBLIC_KEY_LEN,
     ML_DSA_44_SIGNATURE_LEN, NOSTR_ROUTING_COMPONENT_ID, NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID,
     NostrRoutingV1, PRIVATE_USE_APP_COMPONENT_ID_START, canonicalize_marmot_media_type,
-    decode_device_roster_v1, decode_encrypted_media_policy_v2, decode_group_avatar_url_v1,
+    decode_device_roster_v1, decode_encrypted_media_policy_v1, decode_encrypted_media_policy_v2,
+    decode_group_avatar_url_v1,
     decode_group_blossom_image_v1, decode_nostr_routing_v1, decode_quic_varint,
     default_group_components, derive_suite_slot_hex, encode_device_roster_update_v1,
     encode_device_roster_v1, encode_encrypted_media_policy_v2, encode_group_avatar_url_v1,
@@ -1582,68 +1583,32 @@ impl MdkAccountSession {
         deletion_events: &[Event],
         now_secs: u64,
     ) -> Result<(u16, Vec<KeyPackage>), String> {
-        if let Some(cs) = requested {
-            let kps = if candidates.is_empty() {
-                Vec::new()
-            } else {
-                Self::parse_peer_key_package_events(candidates, deletion_events, Some(cs), now_secs)?
-            };
-            return Ok((cs, kps));
-        }
-
         if candidates.is_empty() {
-            // Solo group defaults to post-quantum 0x0020!
-            return Ok((CIPHERSUITE_PQ_0X0020, Vec::new()));
+            // Solo group uses requested suite or defaults to post-quantum 0x0020.
+            return Ok((requested.unwrap_or(CIPHERSUITE_PQ_0X0020), Vec::new()));
         }
 
-        // Device-preserving suite selection (matching MDK `member_key_packages.rs`):
-        // select PQ 0x0020 ONLY when EVERY valid logical device across EVERY
-        // invited account supports 0x0020; otherwise fall back to classical 0x0001
-        // so multi-device peers do not lose classical-only devices.
+        // Device-preserving suite selection (matching MDK `pq_creator_selection`):
+        // NEVER silently drop an invited peer or logical device whose KeyPackages
+        // do not support the chosen ciphersuite.
         let (valid, _, _) =
             Self::parse_valid_peer_candidates(candidates, deletion_events, now_secs);
         if valid.is_empty() {
             return Err("no valid current-profile peer KeyPackages found".to_string());
         }
         let device_keys = Self::assign_logical_device_keys(&valid);
-        let mut all_devices: BTreeSet<String> = BTreeSet::new();
-        let mut pq_devices: BTreeSet<String> = BTreeSet::new();
+        let mut device_suites: BTreeMap<String, (String, BTreeSet<u16>)> = BTreeMap::new();
         for ((_, meta, _, _), dev_key) in valid.iter().zip(device_keys) {
-            all_devices.insert(dev_key.clone());
-            if meta.ciphersuite == CIPHERSUITE_PQ_0X0020 {
-                pq_devices.insert(dev_key);
-            }
+            let entry = device_suites
+                .entry(dev_key)
+                .or_insert_with(|| (meta.credential_identity_hex.to_ascii_lowercase(), BTreeSet::new()));
+            entry.1.insert(meta.ciphersuite);
         }
 
-        if !all_devices.is_empty()
-            && all_devices.is_subset(&pq_devices)
-            && let Ok(pq_kps) = Self::parse_peer_key_package_events(
-                candidates,
-                deletion_events,
-                Some(CIPHERSUITE_PQ_0X0020),
-                now_secs,
-            )
-        {
-            return Ok((CIPHERSUITE_PQ_0X0020, pq_kps));
-        }
-
-        if let Ok(classical_kps) = Self::parse_peer_key_package_events(
-            candidates,
-            deletion_events,
-            Some(CIPHERSUITE_CLASSICAL_0X0001),
-            now_secs,
-        ) {
-            return Ok((CIPHERSUITE_CLASSICAL_0X0001, classical_kps));
-        }
-
-        // Fallback if peers only published PQ 0x0020 KPs with no 0x0001 slot.
-        let pq_kps = Self::parse_peer_key_package_events(
-            candidates,
-            deletion_events,
-            Some(CIPHERSUITE_PQ_0X0020),
-            now_secs,
-        )?;
-        Ok((CIPHERSUITE_PQ_0X0020, pq_kps))
+        let chosen_cs = select_founding_ciphersuite_for_devices(requested, &device_suites)?;
+        let kps =
+            Self::parse_peer_key_package_events(candidates, deletion_events, Some(chosen_cs), now_secs)?;
+        Ok((chosen_cs, kps))
     }
 
     // -----------------------------------------------------------------------
@@ -2080,6 +2045,7 @@ impl MdkAccountSession {
             GROUP_AVATAR_URL_COMPONENT_ID,
             GROUP_BLOSSOM_IMAGE_COMPONENT_ID,
             GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID,
+            GROUP_ENCRYPTED_MEDIA_V1_COMPONENT_ID,
         ];
         let components =
             if !is_disbanded && !group.removed && !group.unrecoverable && quarantined_reason.is_none()
@@ -2144,19 +2110,50 @@ impl MdkAccountSession {
         let media_v2 = components[5]
             .as_deref()
             .and_then(|b| decode_encrypted_media_policy_v2(b).ok());
-        let encrypted_media_v2 = media_v2.is_some()
-            || group
-                .required_capabilities
-                .app_components
-                .contains(GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID);
-        let blossom_endpoints: Vec<String> = media_v2
-            .map(|m| {
-                m.default_blob_endpoints
-                    .into_iter()
-                    .map(|ep| ep.base_url)
-                    .collect()
-            })
-            .unwrap_or_default();
+        let media_v1 = components[6]
+            .as_deref()
+            .and_then(|b| decode_encrypted_media_policy_v1(b).ok());
+        let requires_v2 = group
+            .required_capabilities
+            .app_components
+            .contains(GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID);
+        let requires_v1 = group
+            .required_capabilities
+            .app_components
+            .contains(GROUP_ENCRYPTED_MEDIA_V1_COMPONENT_ID);
+        let encrypted_media_v2 = select_group_encrypted_media_v2(
+            media_v2.is_some(),
+            requires_v2,
+            media_v1.is_some(),
+            requires_v1,
+        );
+        let blossom_endpoints: Vec<String> = if encrypted_media_v2 {
+            media_v2
+                .map(|m| {
+                    m.default_blob_endpoints
+                        .into_iter()
+                        .map(|ep| ep.base_url)
+                        .collect()
+                })
+                .or_else(|| {
+                    media_v1.map(|m| {
+                        m.default_blob_endpoints
+                            .into_iter()
+                            .map(|ep| ep.base_url)
+                            .collect()
+                    })
+                })
+                .unwrap_or_default()
+        } else {
+            media_v1
+                .map(|m| {
+                    m.default_blob_endpoints
+                        .into_iter()
+                        .map(|ep| ep.base_url)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
 
         let ciphersuite = engine
             .group_ciphersuite(gid)
@@ -7494,4 +7491,143 @@ fn parse_epoch_from_snapshot_name(name: &str) -> Option<u64> {
     // Match MDK's exact retained-anchor naming prefix (`openmls-retained-anchor-<epoch>`)
     // rather than fuzzily parsing trailing digits from unrelated snapshot names.
     name.strip_prefix("openmls-retained-anchor-")?.parse::<u64>().ok()
+}
+
+fn format_short_peer_list(peers: &BTreeSet<String>) -> String {
+    peers
+        .iter()
+        .map(|pk| &pk[..pk.len().min(12)])
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Choose a single founding ciphersuite that covers EVERY invited logical device
+/// without silently omitting any PQ-only or classical-only peer/device.
+fn select_founding_ciphersuite_for_devices(
+    requested: Option<u16>,
+    device_suites: &BTreeMap<String, (String, BTreeSet<u16>)>,
+) -> Result<u16, String> {
+    if device_suites.is_empty() {
+        return Err("no valid current-profile peer KeyPackages found".to_string());
+    }
+    if let Some(cs) = requested {
+        let mut incompatible_peers: BTreeSet<String> = BTreeSet::new();
+        for (account, suites) in device_suites.values() {
+            if !suites.contains(&cs) {
+                incompatible_peers.insert(account.clone());
+            }
+        }
+        if !incompatible_peers.is_empty() {
+            return Err(format!(
+                "cannot create group with ciphersuite 0x{cs:04x}: invited peer(s) [{}] have device(s) without a compatible 0x{cs:04x} KeyPackage",
+                format_short_peer_list(&incompatible_peers),
+            ));
+        }
+        return Ok(cs);
+    }
+
+    let all_support_pq = device_suites
+        .values()
+        .all(|(_, suites)| suites.contains(&CIPHERSUITE_PQ_0X0020));
+    if all_support_pq {
+        return Ok(CIPHERSUITE_PQ_0X0020);
+    }
+
+    let all_support_classical = device_suites
+        .values()
+        .all(|(_, suites)| suites.contains(&CIPHERSUITE_CLASSICAL_0X0001));
+    if all_support_classical {
+        return Ok(CIPHERSUITE_CLASSICAL_0X0001);
+    }
+
+    let mut pq_only_peers: BTreeSet<String> = BTreeSet::new();
+    let mut classical_only_peers: BTreeSet<String> = BTreeSet::new();
+    for (account, suites) in device_suites.values() {
+        if !suites.contains(&CIPHERSUITE_CLASSICAL_0X0001) {
+            pq_only_peers.insert(account.clone());
+        }
+        if !suites.contains(&CIPHERSUITE_PQ_0X0020) {
+            classical_only_peers.insert(account.clone());
+        }
+    }
+    Err(format!(
+        "cannot negotiate a common MLS ciphersuite for all invitees without dropping peers: PQ-only peer(s) [{}] vs classical-only peer(s) [{}]",
+        format_short_peer_list(&pq_only_peers),
+        format_short_peer_list(&classical_only_peers),
+    ))
+}
+
+/// Determine whether a group should emit `encrypted-media-v2` (`true`) or
+/// `encrypted-media-v1` (`false`) based on its `0x800b` (V2) and `0x8008` (V1)
+/// components/capabilities.
+fn select_group_encrypted_media_v2(
+    has_v2_component: bool,
+    requires_v2: bool,
+    has_v1_component: bool,
+    requires_v1: bool,
+) -> bool {
+    has_v2_component || requires_v2 || !(has_v1_component || requires_v1)
+}
+
+#[cfg(test)]
+mod founding_and_media_policy_tests {
+    use super::*;
+
+    fn suites(list: &[u16]) -> BTreeSet<u16> {
+        list.iter().copied().collect()
+    }
+
+    #[test]
+    fn choose_founding_ciphersuite_never_silently_drops_pq_only_peers() {
+        let alice = "aa".repeat(32);
+        let bob = "bb".repeat(32);
+
+        // Mixed PQ-only Alice + classical-only Bob MUST error instead of dropping Alice.
+        let mut mixed = BTreeMap::new();
+        mixed.insert("dev-a".to_string(), (alice.clone(), suites(&[CIPHERSUITE_PQ_0X0020])));
+        mixed.insert("dev-b".to_string(), (bob.clone(), suites(&[CIPHERSUITE_CLASSICAL_0X0001])));
+        let err = select_founding_ciphersuite_for_devices(None, &mixed)
+            .expect_err("incompatible mixed invitees must fail rather than drop PQ-only peer");
+        assert!(err.contains(&alice[..12]), "error should name PQ-only peer: {err}");
+        assert!(err.contains(&bob[..12]), "error should name classical-only peer: {err}");
+
+        // Explicit classical request with a PQ-only peer must also fail naming Alice.
+        let explicit_err =
+            select_founding_ciphersuite_for_devices(Some(CIPHERSUITE_CLASSICAL_0X0001), &mixed)
+                .expect_err("explicit classical must fail when peer is PQ-only");
+        assert!(explicit_err.contains(&alice[..12]), "got: {explicit_err}");
+
+        // Dual-suite Alice + PQ-only Bob negotiates PQ 0x0020 cleanly.
+        let mut all_pq = BTreeMap::new();
+        all_pq.insert(
+            "dev-a".to_string(),
+            (alice.clone(), suites(&[CIPHERSUITE_PQ_0X0020, CIPHERSUITE_CLASSICAL_0X0001])),
+        );
+        all_pq.insert("dev-b".to_string(), (bob.clone(), suites(&[CIPHERSUITE_PQ_0X0020])));
+        assert_eq!(
+            select_founding_ciphersuite_for_devices(None, &all_pq).unwrap(),
+            CIPHERSUITE_PQ_0X0020
+        );
+
+        // Dual-suite Alice + classical-only Bob negotiates classical 0x0001 preserving both.
+        let mut all_classical = BTreeMap::new();
+        all_classical.insert(
+            "dev-a".to_string(),
+            (alice, suites(&[CIPHERSUITE_PQ_0X0020, CIPHERSUITE_CLASSICAL_0X0001])),
+        );
+        all_classical.insert("dev-b".to_string(), (bob, suites(&[CIPHERSUITE_CLASSICAL_0X0001])));
+        assert_eq!(
+            select_founding_ciphersuite_for_devices(None, &all_classical).unwrap(),
+            CIPHERSUITE_CLASSICAL_0X0001
+        );
+    }
+
+    #[test]
+    fn v1_only_0x8008_groups_select_encrypted_media_v1() {
+        assert!(!select_group_encrypted_media_v2(false, false, true, false));
+        assert!(!select_group_encrypted_media_v2(false, false, false, true));
+        assert!(select_group_encrypted_media_v2(true, false, true, true));
+        assert!(select_group_encrypted_media_v2(false, true, false, false));
+        assert!(select_group_encrypted_media_v2(false, false, false, false));
+    }
 }

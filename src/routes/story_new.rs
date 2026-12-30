@@ -66,9 +66,18 @@ enum StoryAudience {
     CloseFriends,
 }
 
+/// Maximum raw byte size allowed for an inline base64 `data:` preview fallback
+/// when `platform::download::create_object_url` is unavailable (native targets).
+/// Larger images and all videos skip base64 DOM injection so huge 100+ MiB
+/// shared files never bloat DOM attributes or exhaust WebView memory.
+const MAX_INLINE_DATA_URI_BYTES: usize = 4 * 1024 * 1024;
+
 fn local_preview_uri(bytes: &[u8], mime: &str) -> (String, bool) {
     if let Some(obj) = crate::platform::download::create_object_url(bytes, mime) {
         return (obj, true);
+    }
+    if !mime.to_ascii_lowercase().starts_with("image/") || bytes.len() > MAX_INLINE_DATA_URI_BYTES {
+        return (String::new(), false);
     }
     use base64::engine::general_purpose::STANDARD as BASE64_STD;
     use base64::Engine;
@@ -123,6 +132,7 @@ pub fn StoryNew() -> Element {
         let overlays_repr = format!("{:?}", overlays.read().as_slice());
         calculate_multi_hash(&[
             &media_url.read(),
+            if local_media.read().is_some() { "local" } else { "" },
             if *is_video.read() { "video" } else { "photo" },
             &caption.read(),
             &alt_text.read(),
@@ -145,9 +155,9 @@ pub fn StoryNew() -> Element {
 
     let is_cf = *audience.read() == StoryAudience::CloseFriends;
     let cf_count = CLOSE_FRIENDS_MEMBERS.read().len();
-    let has_media = !media_url.read().is_empty();
-    let selected = (*editing.read()).filter(|&i| i < overlays.read().len());
     let has_local_bytes = local_media.read().is_some();
+    let has_media = !media_url.read().is_empty() || has_local_bytes;
+    let selected = (*editing.read()).filter(|&i| i < overlays.read().len());
     let can_publish = has_media
         && !*publishing.read()
         && has_signer
@@ -605,7 +615,29 @@ pub fn StoryNew() -> Element {
                                         onpointerup: move |_| drag.set(None),
                                         onpointerleave: move |_| drag.set(None),
                                         onpointercancel: move |_| drag.set(None),
-                                        if *is_video.read() {
+                                        if preview_src.is_empty() {
+                                            {
+                                                let local_meta = local_media.read().as_ref().map(|(f, _)| {
+                                                    (f.name.clone(), crate::utils::format::format_bytes(f.bytes.len()))
+                                                });
+                                                let (fname, fsize) = local_meta.unwrap_or_else(|| {
+                                                    ("Staged media".to_string(), String::new())
+                                                });
+                                                rsx! {
+                                                    div { class: "w-full h-full flex flex-col items-center justify-center gap-2 p-6 text-center text-white/85",
+                                                        if *is_video.read() {
+                                                            VideoIcon { class: "w-10 h-10 text-purple-400".to_string() }
+                                                        } else {
+                                                            CameraIcon { class: "w-10 h-10 text-pink-400".to_string() }
+                                                        }
+                                                        p { class: "text-sm font-semibold truncate max-w-full", "{fname}" }
+                                                        if !fsize.is_empty() {
+                                                            p { class: "text-xs text-white/60", "{fsize} · Ready to share" }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        } else if *is_video.read() {
                                             video {
                                                 id: "{PREVIEW_MEDIA_ID}",
                                                 class: "w-full h-full object-contain",

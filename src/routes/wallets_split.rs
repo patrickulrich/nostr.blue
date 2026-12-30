@@ -46,6 +46,8 @@ pub enum WalletsChunkArgs {
     },
     #[cfg(feature = "cashu")]
     CashuTokenCard { token: String },
+    #[cfg(feature = "cashu")]
+    LegacyWalletUpgradeBanner,
     #[cfg(feature = "scruple")]
     ScruplePayCheckoutModal {
         open: Signal<bool>,
@@ -110,6 +112,10 @@ fn render_wallets_chunk(args: WalletsChunkArgs) -> Element {
         #[cfg(feature = "cashu")]
         WalletsChunkArgs::CashuTokenCard { token } => {
             rsx! { nostrblue_wallets_ui::components::cashu::CashuTokenCard { token } }
+        }
+        #[cfg(feature = "cashu")]
+        WalletsChunkArgs::LegacyWalletUpgradeBanner => {
+            rsx! { nostrblue_wallets_ui::components::cashu::LegacyWalletUpgradeBanner {} }
         }
         #[cfg(feature = "scruple")]
         WalletsChunkArgs::ScruplePayCheckoutModal {
@@ -219,6 +225,19 @@ pub fn CashuTokenCardLazy(token: String) -> Element {
             loader: WALLETS_LOADER,
             args: WalletsChunkArgs::CashuTokenCard { token },
             label: "Cashu Token".to_string(),
+            compact: true,
+        }
+    }
+}
+
+#[cfg(feature = "cashu")]
+#[component]
+pub fn LegacyWalletUpgradeBannerLazy() -> Element {
+    rsx! {
+        LazyVerticalBoundary {
+            loader: WALLETS_LOADER,
+            args: WalletsChunkArgs::LegacyWalletUpgradeBanner,
+            label: "Wallet Upgrade".to_string(),
             compact: true,
         }
     }

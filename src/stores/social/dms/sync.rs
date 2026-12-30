@@ -1216,7 +1216,8 @@ async fn ingest_dm_events_batch(
     if !auth_store::session_current(session_gen) {
         return 0;
     }
-    let last_read_map = DM_LAST_READ.resolve().snapshot_entries();
+    let mut last_read_map = DM_LAST_READ.resolve().snapshot_entries();
+    let read_store = DM_LAST_READ.resolve();
     let active_key = ACTIVE_DM_CONVERSATION.peek().clone();
     let now = crate::platform::timestamp::now_secs();
     let max_ts = now.saturating_add(MAX_CURSOR_FUTURE_SKEW_SECS);
@@ -1264,10 +1265,22 @@ async fn ingest_dm_events_batch(
         }
     }
     let any_touched = !touched.is_empty();
+    let mut read_state_changed = false;
     for (key, mut conversation) in touched {
         conversation.messages.retain(|m| !m.is_expired());
         conversation.messages.sort_compact_by_key(|a| a.created_at());
-        if active_key.as_deref() == Some(conversation.pubkey.as_str()) {
+        let is_active = active_key.as_deref() == Some(conversation.pubkey.as_str());
+        if let Some(advanced_ts) =
+            self_authored_read_cursor_advance(&conversation, our_hex, max_ts)
+        {
+            let prev = last_read_map.get(&conversation.pubkey).copied().unwrap_or(0);
+            if advanced_ts > prev {
+                read_store.insert_entry(conversation.pubkey.clone(), advanced_ts);
+                last_read_map.insert(conversation.pubkey.clone(), advanced_ts);
+                read_state_changed = true;
+            }
+        }
+        if is_active {
             conversation.unread_count = 0;
         } else {
             let last_read = last_read_map.get(&conversation.pubkey).copied().unwrap_or(0);
@@ -1275,6 +1288,9 @@ async fn ingest_dm_events_batch(
                 compute_unread_for_messages(&conversation.messages, our_hex, last_read);
         }
         convo_store.insert_entry(key, conversation);
+    }
+    if read_state_changed {
+        super::groups::persist_read_state(&read_store.snapshot_entries());
     }
     if any_touched {
         bump_conversations_revision();
@@ -1286,6 +1302,25 @@ async fn ingest_dm_events_batch(
         newly_added
     );
     newly_added
+}
+
+/// Compute the highest clamped timestamp of a self-authored message in
+/// `conversation` so batch sync advances `DM_LAST_READ` when the signed-in
+/// user replied from another device (exempting note-to-self conversations).
+fn self_authored_read_cursor_advance(
+    conversation: &Conversation,
+    our_hex: &str,
+    max_ts: u64,
+) -> Option<u64> {
+    if our_hex.is_empty() || conversation.pubkey.eq_ignore_ascii_case(our_hex) {
+        return None;
+    }
+    conversation
+        .messages
+        .iter()
+        .filter(|m| m.sender().to_hex().eq_ignore_ascii_case(our_hex))
+        .map(|m| m.created_at().as_secs().min(max_ts))
+        .max()
 }
 
 
@@ -1609,6 +1644,66 @@ mod inbox_and_id_tests {
         assert_eq!(
             compute_unread_for_messages(&msgs, &me.public_key().to_hex(), 300),
             0
+        );
+    }
+
+    #[test]
+    fn batch_sync_self_authored_cursor_advance_clears_earlier_partner_unreads() {
+        let me = Keys::generate();
+        let bob = Keys::generate();
+        let me_hex = me.public_key().to_hex();
+        let bob_hex = bob.public_key().to_hex();
+
+        let make_msg = |sender: &Keys, ts: u64| {
+            let mut rumor = EventBuilder::new(Kind::PrivateDirectMessage, "hi")
+                .custom_created_at(Timestamp::from(ts))
+                .finalize_unsigned(sender.public_key());
+            rumor.ensure_id();
+            let wrap = EventBuilder::new(Kind::GiftWrap, "x")
+                .finalize(&Keys::generate())
+                .unwrap();
+            ConversationMessage::Nip17 {
+                gift_wrap: wrap,
+                rumor,
+                sender: sender.public_key(),
+            }
+        };
+
+        let mut convo = Conversation::new_for_key(bob_hex.clone(), vec![bob_hex], None);
+        convo.messages = vec![
+            make_msg(&bob, 1_500),
+            make_msg(&bob, 1_800),
+            make_msg(&me, 2_000),
+        ];
+
+        // Self-authored message from another device advances cursor to 2_000 -> 0 unread.
+        let advanced = self_authored_read_cursor_advance(&convo, &me_hex, 5_000);
+        assert_eq!(advanced, Some(2_000));
+        assert_eq!(
+            compute_unread_for_messages(&convo.messages, &me_hex, advanced.unwrap()),
+            0
+        );
+
+        // Partner reply after self message stays unread (1).
+        convo.messages.push(make_msg(&bob, 2_100));
+        assert_eq!(
+            compute_unread_for_messages(&convo.messages, &me_hex, advanced.unwrap()),
+            1
+        );
+
+        // Future-dated self message is clamped to `max_ts`.
+        convo.messages.push(make_msg(&me, 99_999));
+        assert_eq!(
+            self_authored_read_cursor_advance(&convo, &me_hex, 5_000),
+            Some(5_000)
+        );
+
+        // Note-to-self conversations must NOT auto-advance `DM_LAST_READ`.
+        let mut self_convo = Conversation::new_for_key(me_hex.clone(), vec![me_hex.clone()], None);
+        self_convo.messages = vec![make_msg(&me, 2_000)];
+        assert_eq!(
+            self_authored_read_cursor_advance(&self_convo, &me_hex, 5_000),
+            None
         );
     }
 }

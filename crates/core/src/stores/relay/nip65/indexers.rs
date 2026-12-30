@@ -189,15 +189,7 @@ pub async fn fetch_events_from_indexers(
         INDEXERS_EVER_DOWN.store(true, Ordering::SeqCst);
         return Err(INDEXERS_NOT_CONNECTED_ERR.to_string());
     }
-    // Indexers (re)connected after a disconnected window: pubkeys marked
-    // exhausted during that window were likely misses against the wrong or
-    // dead relay set, not genuinely missing metadata — retry them, along
-    // with any profile fetches that errored outright during the window.
-    if INDEXERS_EVER_DOWN.swap(false, Ordering::SeqCst) {
-        crate::stores::profiles::reset_profile_exhaustion();
-        crate::stores::profiles::retry_profile_fetch_errors();
-    }
-    let reached = connected.len();
+    let connected_count = connected.len();
     let targets: Vec<(RelayUrl, Vec<Filter>)> = connected
         .into_iter()
         .map(|u| (u, vec![filter.clone()]))
@@ -208,13 +200,34 @@ pub async fn fetch_events_from_indexers(
     use crate::stores::notification_dispatcher::{SubFrame, SubFrameStream};
     let sub_id = SubscriptionId::generate();
     let mut frames = SubFrameStream::open(client, sub_id.clone());
-    if let Err(e) = client
+    let sub_output = match client
         .subscribe(targets)
         .with_id(sub_id.clone())
         .await
     {
-        log::warn!("Indexer fetch subscribe failed: {e}");
-        return Err(format!("Indexer fetch failed: {e}"));
+        Ok(output) => output,
+        Err(e) => {
+            log::warn!("Indexer fetch subscribe failed: {e}");
+            return Err(format!("Indexer fetch failed: {e}"));
+        }
+    };
+    let reached = sub_output.success.len();
+    if reached == 0 {
+        INDEXERS_EVER_DOWN.store(true, Ordering::SeqCst);
+        log::warn!(
+            "Indexer fetch subscribed to 0/{} relay(s) ({} failed); keeping profile retries active",
+            connected_count,
+            sub_output.failed.len()
+        );
+        return Err(INDEXERS_NOT_CONNECTED_ERR.to_string());
+    }
+    // Indexers (re)connected and accepted a REQ after a disconnected window:
+    // pubkeys marked exhausted during that window were likely misses against
+    // the wrong or dead relay set, not genuinely missing metadata — retry them,
+    // along with any profile fetches that errored outright during the window.
+    if INDEXERS_EVER_DOWN.swap(false, Ordering::SeqCst) {
+        crate::stores::profiles::reset_profile_exhaustion();
+        crate::stores::profiles::retry_profile_fetch_errors();
     }
 
     // RAII cancellation guard: if an outer `select!` budget cancels this future
@@ -293,8 +306,10 @@ pub async fn fetch_events_from_indexers(
             }
         }
     }
-    unsub_guard.armed = false;
+    // Keep the drop guard armed across `unsubscribe().await` so outer future
+    // cancellation mid-unsubscribe still spawns fallback cleanup.
     let _ = client.unsubscribe(&sub_id).await;
+    unsub_guard.armed = false;
     Ok(events_by_id.into_values().collect())
 }
 

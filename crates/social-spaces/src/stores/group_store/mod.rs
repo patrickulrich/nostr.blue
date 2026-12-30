@@ -103,7 +103,11 @@ pub struct Group {
     pub is_restricted: bool,
     pub is_hidden: bool,
     pub is_closed: bool,
-    pub supported_kinds: Vec<u16>,
+    /// NIP-29 `supported_kinds` restriction from `kind:39000`:
+    /// - `None`: tag absent (default / unrestricted)
+    /// - `Some(vec![])`: explicit empty `["supported_kinds"]` tag (e.g. AV-only / no text kinds)
+    /// - `Some(kinds)`: explicitly permitted event kinds
+    pub supported_kinds: Option<Vec<u16>>,
     pub has_livekit: bool,
     pub parent_id: Option<String>,
     pub child_ids: Vec<String>,
@@ -251,6 +255,7 @@ pub struct GroupNote {
 pub struct GroupAdmin {
     pub pubkey: String,
     pub role: String,
+    pub roles: Vec<String>,
     pub permissions: Vec<GroupAdminPermission>,
 }
 
@@ -448,7 +453,17 @@ pub fn apply_groups_prefs(prefs: &GroupsPrefsData) {
     if dioxus::core::Runtime::try_current().is_none() {
         return;
     }
-    let set: HashSet<String> = prefs.muted_groups.iter().cloned().collect();
+    let set: HashSet<String> = prefs
+        .muted_groups
+        .iter()
+        .map(|entry| {
+            if let Some((relay, group_id)) = entry.split_once('\'') {
+                group_id_from_parts(relay, group_id)
+            } else {
+                entry.clone()
+            }
+        })
+        .collect();
     *MUTED_GROUPS.write() = set;
     *GROUP_VIEW_MODE.write() = prefs.view_mode;
 }
@@ -468,19 +483,34 @@ pub fn set_group_view_mode(mode: GroupViewMode) {
 
 // ─── URL & Key Helpers ──────────────────────────────────────────────────────
 
+/// Normalize a NIP-29 group relay URL consistently across cache keys, metadata,
+/// and `kind:10009` list entries (trims whitespace, canonicalizes scheme/host via
+/// `RelayUrl` when valid, and strips trailing slashes).
+pub fn normalize_group_relay_url(url: &str) -> String {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(parsed) = RelayUrl::parse(trimmed) {
+        return parsed.to_string().trim_end_matches('/').to_string();
+    }
+    trimmed.trim_end_matches('/').to_ascii_lowercase()
+}
+
 pub fn encode_relay_url(url: &str) -> String {
-    URL_SAFE_NO_PAD.encode(url.as_bytes())
+    let normalized = normalize_group_relay_url(url);
+    URL_SAFE_NO_PAD.encode(normalized.as_bytes())
 }
 
 pub fn decode_relay_url(encoded: &str) -> std::result::Result<String, String> {
     URL_SAFE_NO_PAD
         .decode(encoded.as_bytes())
-        .map(|bytes| String::from_utf8_lossy(&bytes).to_string())
+        .map(|bytes| normalize_group_relay_url(&String::from_utf8_lossy(&bytes)))
         .map_err(|e| format!("Invalid relay URL encoding: {e}"))
 }
 
 pub fn group_id_from_parts(relay_url: &str, group_id: &str) -> String {
-    format!("{relay_url}'{group_id}")
+    format!("{}'{}", normalize_group_relay_url(relay_url), group_id)
 }
 
 // ─── Cache Accessors ────────────────────────────────────────────────────────
@@ -580,10 +610,33 @@ pub fn is_group_admin(relay_url: &str, group_id: &str, user_pubkey: &str) -> boo
         .any(|a| a.pubkey.eq_ignore_ascii_case(user_pubkey))
 }
 
-/// Modern NIP-29 relays emit role-only `["p", pk, "admin"]` tags without
-/// index-3+ permission tokens. If `user_pubkey` is listed in `kind:39001`,
-/// treat empty `permissions` as full admin authority (while still honoring
-/// explicit granular permissions when a relay supplies them).
+fn role_implies_permission(role: &str, perm: &GroupAdminPermission) -> bool {
+    match role.trim().to_ascii_lowercase().as_str() {
+        "" | "admin" | "owner" | "founder" | "creator" | "superuser" => true,
+        "moderator" | "mod" => matches!(
+            perm,
+            GroupAdminPermission::AddUser
+                | GroupAdminPermission::RemoveUser
+                | GroupAdminPermission::DeleteEvent
+                | GroupAdminPermission::CreateInvite
+        ),
+        "janitor" => matches!(perm, GroupAdminPermission::DeleteEvent),
+        "inviter" | "recruiter" => matches!(
+            perm,
+            GroupAdminPermission::CreateInvite | GroupAdminPermission::AddUser
+        ),
+        "editor" => matches!(perm, GroupAdminPermission::EditMetadata),
+        // Unknown custom relay-defined admin roles in `kind:39001` fall back to
+        // full admin authority when the relay does not emit explicit permissions.
+        _ => true,
+    }
+}
+
+/// Evaluate whether `user_pubkey` has `perm` in `admins` (`kind:39001`).
+///
+/// Honors explicit granular permission tokens when supplied by the relay;
+/// otherwise checks all assigned roles on the entry (supporting multi-role
+/// `["p", pk, role1, role2, ...]` tags and fine-grained built-in role tiers).
 pub fn admin_can(
     relay_url: &str,
     group_id: &str,
@@ -605,7 +658,16 @@ pub(crate) fn admin_entry_can(
     else {
         return false;
     };
-    entry.permissions.is_empty() || entry.permissions.contains(&perm)
+    if !entry.permissions.is_empty() {
+        return entry.permissions.contains(&perm);
+    }
+    if entry.roles.is_empty() {
+        return role_implies_permission(&entry.role, &perm);
+    }
+    entry
+        .roles
+        .iter()
+        .any(|role| role_implies_permission(role, &perm))
 }
 
 pub fn cache_live_presence(relay_url: &str, group_id: &str, presence: GroupLivePresence) {
@@ -778,13 +840,15 @@ pub fn parse_group_metadata(event: &NostrEvent, relay_url: &str) -> Option<Group
             }
         })
         .collect();
+    let mut has_supported_kinds_tag = false;
     let mut supported_kinds: Vec<u16> = Vec::new();
     for t in event.tags.iter() {
         let s = t.as_slice();
         if matches!(
             s.first().map(String::as_str),
-            Some("supported-kinds") | Some("k") | Some("kind")
+            Some("supported_kinds") | Some("supported-kinds") | Some("k") | Some("kind")
         ) {
+            has_supported_kinds_tag = true;
             for raw in s.iter().skip(1) {
                 if let Ok(k) = raw.parse::<u16>()
                     && !supported_kinds.contains(&k)
@@ -797,7 +861,7 @@ pub fn parse_group_metadata(event: &NostrEvent, relay_url: &str) -> Option<Group
 
     Some(Group {
         id,
-        relay_url: relay_url.to_string(),
+        relay_url: normalize_group_relay_url(relay_url),
         name,
         about,
         picture,
@@ -806,7 +870,7 @@ pub fn parse_group_metadata(event: &NostrEvent, relay_url: &str) -> Option<Group
         is_restricted,
         is_hidden,
         is_closed,
-        supported_kinds,
+        supported_kinds: has_supported_kinds_tag.then_some(supported_kinds),
         has_livekit,
         parent_id,
         child_ids,
@@ -900,31 +964,66 @@ pub fn parse_group_message(event: &NostrEvent) -> Option<GroupMessage> {
     })
 }
 
-/// Parse the group-admin list (`kind:39001`).
+/// Parse the group-admin list (`kind:39001`), collecting all role labels from
+/// tag indices `2..` and merging multiple `p` tags for the same pubkey.
 pub fn parse_group_admins(event: &NostrEvent) -> Vec<GroupAdmin> {
     if event.kind.as_u16() != KIND_GROUP_ADMINS {
         return Vec::new();
     }
-    event
-        .tags
-        .iter()
-        .filter(|t| t.kind() == "p")
-        .filter_map(|t| {
-            let slice = t.as_slice();
-            let pubkey = slice.get(1)?.to_string();
-            let role = slice.get(2).map(|s| s.to_string()).unwrap_or_default();
-            let permissions: Vec<GroupAdminPermission> = slice
-                .iter()
-                .skip(3)
-                .filter_map(|s| GroupAdminPermission::from_str(s))
-                .collect();
-            Some(GroupAdmin {
-                pubkey,
-                role,
-                permissions,
-            })
-        })
-        .collect()
+    let mut admins: Vec<GroupAdmin> = Vec::new();
+    for t in event.tags.iter().filter(|t| t.kind() == "p") {
+        let slice = t.as_slice();
+        let Some(pubkey_raw) = slice.get(1).map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let mut parsed_roles: Vec<String> = Vec::new();
+        let mut parsed_permissions: Vec<GroupAdminPermission> = Vec::new();
+        for (offset, raw) in slice.iter().skip(2).enumerate() {
+            let token = raw.trim();
+            if token.is_empty() {
+                continue;
+            }
+            if offset >= 1
+                && let Some(perm) = GroupAdminPermission::from_str(token)
+            {
+                if !parsed_permissions.contains(&perm) {
+                    parsed_permissions.push(perm);
+                }
+            } else if !parsed_roles.iter().any(|r| r.eq_ignore_ascii_case(token)) {
+                parsed_roles.push(token.to_string());
+            }
+        }
+
+        if let Some(existing) = admins
+            .iter_mut()
+            .find(|a| a.pubkey.eq_ignore_ascii_case(pubkey_raw))
+        {
+            for r in parsed_roles {
+                if !existing.roles.iter().any(|er| er.eq_ignore_ascii_case(&r)) {
+                    existing.roles.push(r);
+                }
+            }
+            for p in parsed_permissions {
+                if !existing.permissions.contains(&p) {
+                    existing.permissions.push(p);
+                }
+            }
+            if existing.role.is_empty()
+                && let Some(first) = existing.roles.first()
+            {
+                existing.role = first.clone();
+            }
+        } else {
+            let primary_role = parsed_roles.first().cloned().unwrap_or_default();
+            admins.push(GroupAdmin {
+                pubkey: pubkey_raw.to_string(),
+                role: primary_role,
+                roles: parsed_roles,
+                permissions: parsed_permissions,
+            });
+        }
+    }
+    admins
 }
 
 pub fn parse_group_roles(event: &NostrEvent) -> Vec<GroupRole> {
@@ -1186,12 +1285,63 @@ mod parse_group_admins_tests {
             ])
             .finalize(&keys)
             .unwrap();
-        let g = parse_group_metadata(&meta_ev, "wss://groups.example").unwrap();
+        let g = parse_group_metadata(&meta_ev, "wss://groups.example/").unwrap();
+        assert_eq!(g.relay_url, "wss://groups.example");
         assert_eq!(g.banner.as_deref(), Some("https://example.com/banner.jpg"));
         assert_eq!(g.parent_id.as_deref(), Some("dev-root"));
         assert_eq!(g.child_ids, vec!["dev-wasm".to_string()]);
         assert!(g.has_livekit);
-        assert_eq!(g.supported_kinds, vec![9, 11, 1068]);
+        assert_eq!(g.supported_kinds, Some(vec![9, 11, 1068]));
+
+        // NIP-29 underscore `supported_kinds` tag, explicit empty (AV-only), and absent tag.
+        let spec_ev = EventBuilder::new(Kind::Custom(KIND_GROUP_METADATA), "")
+            .tags(vec![
+                Tag::parse(["d", "spec-kinds"]).unwrap(),
+                Tag::parse(["supported_kinds", "9", "1068"]).unwrap(),
+            ])
+            .finalize(&keys)
+            .unwrap();
+        let g_spec = parse_group_metadata(&spec_ev, "WSS://GROUPS.EXAMPLE/").unwrap();
+        assert_eq!(g_spec.relay_url, "wss://groups.example");
+        assert_eq!(g_spec.supported_kinds, Some(vec![9, 1068]));
+
+        let av_only_ev = EventBuilder::new(Kind::Custom(KIND_GROUP_METADATA), "")
+            .tags(vec![
+                Tag::parse(["d", "av-room"]).unwrap(),
+                Tag::parse(["livekit"]).unwrap(),
+                Tag::parse(["supported_kinds"]).unwrap(),
+            ])
+            .finalize(&keys)
+            .unwrap();
+        let g_av = parse_group_metadata(&av_only_ev, "wss://groups.example").unwrap();
+        assert_eq!(g_av.supported_kinds, Some(Vec::new()));
+
+        let default_ev = EventBuilder::new(Kind::Custom(KIND_GROUP_METADATA), "")
+            .tags(vec![Tag::parse(["d", "unrestricted"]).unwrap()])
+            .finalize(&keys)
+            .unwrap();
+        let g_default = parse_group_metadata(&default_ev, "wss://groups.example").unwrap();
+        assert_eq!(g_default.supported_kinds, None);
+
+        // Multi-role `kind:39001` parsing and fine-grained capability checks.
+        let multi_ev = admins_event(&[&["p", PK, "moderator", "editor"]]);
+        let multi_admins = parse_group_admins(&multi_ev);
+        assert_eq!(multi_admins.len(), 1);
+        assert_eq!(multi_admins[0].role, "moderator");
+        assert_eq!(
+            multi_admins[0].roles,
+            vec!["moderator".to_string(), "editor".to_string()]
+        );
+        assert!(admin_entry_can(&multi_admins, PK, GroupAdminPermission::DeleteEvent));
+        assert!(admin_entry_can(&multi_admins, PK, GroupAdminPermission::EditMetadata));
+        assert!(!admin_entry_can(&multi_admins, PK, GroupAdminPermission::DeleteGroup));
+        assert!(!admin_entry_can(&multi_admins, PK, GroupAdminPermission::EditGroupStatus));
+
+        // Relay URL normalization produces consistent keys.
+        assert_eq!(
+            group_id_from_parts("WSS://Groups.Example/", "rust"),
+            group_id_from_parts("wss://groups.example", "rust")
+        );
 
         let pin_ev = EventBuilder::new(Kind::Custom(KIND_GROUP_PINNED), "")
             .tags(vec![

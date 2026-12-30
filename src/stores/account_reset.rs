@@ -51,7 +51,7 @@ use crate::stores::{nostr_client, relay};
 /// The localStorage keys of the legacy global NIP-78 & device-global stores.
 /// They are global (not per-account), so the next login must not read the
 /// previous user's values from them before its own have loaded (`D9`).
-const LEGACY_NIP78_CACHE_KEYS: [&str; 18] = [
+const LEGACY_NIP78_CACHE_KEYS: [&str; 21] = [
     "nostr_blue_settings",
     "nostr_blue_sidebar_prefs",
     "nostr_blue_reaction_prefs",
@@ -70,6 +70,9 @@ const LEGACY_NIP78_CACHE_KEYS: [&str; 18] = [
     "nostr_blue_quran_favorite_editions",
     "nostr_blue_quran_last_position",
     "nostr_nutzap_auto_redeem",
+    "nostr_blue_search_history",
+    "nostr_blue_mention_mru",
+    "nostr_blue_recent_emojis",
 ];
 
 /// Reset every account-scoped in-memory signal and static to its logged-out
@@ -104,6 +107,7 @@ pub fn reset_all_account_state(pubkey: Option<&str>) {
         let _ = crate::platform::storage::delete(key);
     }
     let _ = crate::platform::storage::delete("nostr_blue_quran_recent_positions_v1");
+    let _ = crate::platform::storage::delete_by_prefix("nostr_blue_weather_data_");
     if let Some(pubkey) = pubkey {
         delete_per_pubkey_cache_keys(pubkey);
     }
@@ -377,6 +381,19 @@ fn reset_per_account_content() {
     crate::stores::social::pin_boards_store::clear_cache();
     crate::stores::recipe_store::clear_cache();
     crate::stores::kitchen_store::clear_kitchen_state();
+    crate::stores::ui::search_history::clear_memory();
+    crate::stores::ui::mention_mru::clear_memory();
+    crate::stores::media::gif_store::reset_account_state();
+    #[cfg(feature = "chess")]
+    {
+        *crate::stores::chess::lobby_state::CHESS_LOBBY.write() =
+            crate::stores::chess::lobby_state::ChessLobbyState::default();
+    }
+    #[cfg(feature = "places")]
+    {
+        nostrblue_events_places::stores::deflock_store::reset_account_state();
+        nostrblue_events_places::stores::places_store::reset_account_state();
+    }
 }
 
 /// Caches that hold the previous account's data: shop, DMs, search results,
@@ -952,6 +969,17 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("crates/core/src/stores/ui/emoji_store.rs", "EMOJI_PACK_REFS", "crates/core/src/stores/ui/emoji_store.rs"),
     ("stores/ui/create_menu_store.rs", "CREATE_MENU_PREFS", "stores/account_reset.rs"),
     ("crates/core/src/stores/ui/emoji_store.rs", "EMOJI_SETS", "crates/core/src/stores/ui/emoji_store.rs"),
+    ("crates/core/src/stores/ui/emoji_store.rs", "RECENT_EMOJIS", "crates/core/src/stores/ui/emoji_store.rs"),
+    ("stores/chess/lobby_state.rs", "CHESS_LOBBY", "stores/account_reset.rs"),
+    ("stores/media/gif_store.rs", "CURRENT_SEARCH_QUERY", "stores/media/gif_store.rs"),
+    ("stores/media/gif_store.rs", "GIF_LOADING", "stores/media/gif_store.rs"),
+    ("stores/media/gif_store.rs", "GIF_OLDEST_TIMESTAMP", "stores/media/gif_store.rs"),
+    ("stores/media/gif_store.rs", "GIF_RESULTS", "stores/media/gif_store.rs"),
+    ("stores/media/gif_store.rs", "GIF_SEARCH_SEQ", "stores/media/gif_store.rs"),
+    ("stores/media/gif_store.rs", "RECENT_GIFS", "stores/media/gif_store.rs"),
+    ("crates/events-places/src/stores/deflock_store.rs", "FILTERS", "crates/events-places/src/stores/deflock_store.rs"),
+    ("crates/events-places/src/stores/deflock_store.rs", "VIEWPORT", "crates/events-places/src/stores/deflock_store.rs"),
+    ("crates/events-places/src/stores/places_store.rs", "VIEWPORT", "crates/events-places/src/stores/places_store.rs"),
     ("stores/ui/notifications.rs", "ETAG_QTAG_SUBS", "stores/ui/notifications.rs"),
     ("stores/ui/notifications.rs", "LAST_PUBLISHED_AT", "stores/account_reset.rs"),
     ("stores/ui/notifications.rs", "NOTIFICATIONS_CHECKED_AT", "stores/account_reset.rs"),
@@ -1019,13 +1047,10 @@ const NOT_CLEARED_AT_LOGOUT: &[(&str, &str)] = &[
     ("crates/faith/src/stores/faith_store.rs", "AVAILABLE_COMMENTARIES"),
     ("crates/faith/src/stores/faith_store.rs", "VOTD_CATEGORIES"),
     ("crates/faith/src/stores/faith_store.rs", "VOTD_DATASET"),
-    ("stores/chess/lobby_state.rs", "CHESS_LOBBY"),
     ("crates/events-places/src/stores/deflock_store.rs", "CAMERAS"),
     ("crates/events-places/src/stores/deflock_store.rs", "CAMERAS_LOADING"),
     ("crates/events-places/src/stores/deflock_store.rs", "FETCHED_BBOXES"),
-    ("crates/events-places/src/stores/deflock_store.rs", "FILTERS"),
     ("crates/events-places/src/stores/deflock_store.rs", "LAST_ERROR"),
-    ("crates/events-places/src/stores/deflock_store.rs", "VIEWPORT"),
     ("crates/events-places/src/stores/downloads/maps.rs", "MAP_DOWNLOAD_PROGRESS"),
     ("crates/events-places/src/stores/downloads/maps.rs", "MAP_PACKS"),
     ("crates/audio/src/stores/downloads/store.rs", "DOWNLOADS"),
@@ -1037,12 +1062,6 @@ const NOT_CLEARED_AT_LOGOUT: &[(&str, &str)] = &[
     ("crates/core/src/stores/media/blossom_store/local_cache.rs", "LOCAL_CACHE_STATUS"),
     ("crates/core/src/stores/media/blossom_store/transfer.rs", "UPLOAD_PROGRESS"),
     ("crates/core/src/stores/media/blossom_store/transfer.rs", "UPLOAD_PROGRESS_GEN"),
-    ("stores/media/gif_store.rs", "CURRENT_SEARCH_QUERY"),
-    ("stores/media/gif_store.rs", "GIF_LOADING"),
-    ("stores/media/gif_store.rs", "GIF_OLDEST_TIMESTAMP"),
-    ("stores/media/gif_store.rs", "GIF_RESULTS"),
-    ("stores/media/gif_store.rs", "GIF_SEARCH_SEQ"),
-    ("stores/media/gif_store.rs", "RECENT_GIFS"),
     ("crates/core/src/stores/media/nip96_store.rs", "CURRENT_UPLOAD_ID"),
     ("crates/core/src/stores/media/nip96_store.rs", "NIP96_UPLOAD_PROGRESS"),
     ("crates/core/src/stores/memory_trim.rs", "MEMORY_TRIM_GENERATION"),
@@ -1064,7 +1083,6 @@ const NOT_CLEARED_AT_LOGOUT: &[(&str, &str)] = &[
     ("crates/events-places/src/stores/places_store.rs", "BTCMAP_CATALOG_KEY"),
     ("crates/events-places/src/stores/places_store.rs", "BTCMAP_LAST_SYNC_SECS"),
     ("crates/events-places/src/stores/places_store.rs", "PLACES"),
-    ("crates/events-places/src/stores/places_store.rs", "VIEWPORT"),
     ("crates/core/src/stores/profiles.rs", "PROFILE_CACHE_VERSION"),
     ("crates/core/src/stores/profiles.rs", "PROFILE_FETCH_ERRORED"),
     ("crates/core/src/stores/profiles.rs", "PROFILE_QUEUE_VERSION"),
@@ -1125,7 +1143,6 @@ const NOT_CLEARED_AT_LOGOUT: &[(&str, &str)] = &[
     ("crates/core/src/stores/ui/emoji_store.rs", "DISCOVERABLE_EMOJI_PACKS"),
     ("crates/core/src/stores/ui/emoji_store.rs", "DISCOVERABLE_EMOJI_PACKS_FETCH_TIME"),
     ("crates/core/src/stores/ui/emoji_store.rs", "DISCOVERABLE_EMOJI_PACKS_LOADING"),
-    ("crates/core/src/stores/ui/emoji_store.rs", "RECENT_EMOJIS"),
     ("crates/core/src/stores/ui/i18n.rs", "ACTIVE_LOCALE"),
     ("crates/core/src/stores/ui/i18n.rs", "LOCALE_OVERRIDE"),
     ("crates/core/src/stores/ui/i18n.rs", "LOCALE_CATALOG_VERSION"),
@@ -1680,6 +1697,11 @@ mod tests {
             "incoming_share::PENDING_INCOMING_SHARE, PENDING_SHARE_SEED",
             seed_incoming_share_state,
             incoming_share_state_cleared,
+        ),
+        (
+            "search_history, mention_mru, gif_store, CHESS_LOBBY, deflock/places viewports",
+            seed_session_aux_stores,
+            session_aux_stores_cleared,
         ),
     ];
 
@@ -2463,12 +2485,14 @@ mod tests {
             identifier: "seed".to_string(),
             author: "npub1seed".to_string(),
         });
+        *emoji::RECENT_EMOJIS.write() = vec!["🧪".to_string()];
     }
     fn emoji_list_cleared() -> bool {
         use crate::stores::ui::emoji_store as emoji;
         emoji::CUSTOM_EMOJIS.resolve().data().peek().is_empty()
             && emoji::EMOJI_SETS.resolve().data().peek().is_empty()
             && emoji::EMOJI_PACK_REFS.resolve().data().peek().is_empty()
+            && *emoji::RECENT_EMOJIS.peek() == emoji::default_recent_emojis()
     }
 
     fn seed_subscriptions_and_bookmarks() {
@@ -3040,6 +3064,98 @@ mod tests {
             && crate::stores::ui::incoming_share::PENDING_SHARE_SEED
                 .peek()
                 .is_none()
+    }
+
+    fn seed_session_aux_stores() {
+        use crate::stores::media::gif_store::{
+            GifMetadata, GifResultsStoreStoreExt, RecentGifsStoreStoreExt,
+        };
+        crate::stores::ui::search_history::seed_memory_for_test("secret query");
+        crate::stores::ui::mention_mru::seed_memory_for_test(&"aa".repeat(32));
+        let gif = GifMetadata {
+            url: "https://example.test/seed.gif".to_string(),
+            thumbnail: None,
+            dimensions: None,
+            size: None,
+            blurhash: None,
+            alt: None,
+            summary: None,
+            description: None,
+            created_at: nostr::types::Timestamp::from(1),
+        };
+        crate::stores::media::gif_store::GIF_RESULTS
+            .resolve()
+            .data()
+            .write()
+            .push(gif.clone());
+        crate::stores::media::gif_store::RECENT_GIFS
+            .resolve()
+            .data()
+            .write()
+            .push(gif);
+        *crate::stores::media::gif_store::GIF_LOADING.write() = true;
+        *crate::stores::media::gif_store::GIF_OLDEST_TIMESTAMP.write() =
+            Some(nostr::types::Timestamp::from(1));
+        *crate::stores::media::gif_store::CURRENT_SEARCH_QUERY.write() = "cats".to_string();
+        *crate::stores::media::gif_store::GIF_SEARCH_SEQ.write() = 9;
+        #[cfg(feature = "chess")]
+        {
+            crate::stores::chess::lobby_state::CHESS_LOBBY.write().is_loading = true;
+            crate::stores::chess::lobby_state::CHESS_LOBBY.write().error =
+                Some("seed error".to_string());
+        }
+        #[cfg(feature = "places")]
+        {
+            *nostrblue_events_places::stores::deflock_store::VIEWPORT.write() =
+                Some(nostrblue_protocol::places::Point { lat: 37.7, lon: -122.4 });
+            nostrblue_events_places::stores::deflock_store::FILTERS
+                .write()
+                .search_query = "flock".to_string();
+            *nostrblue_events_places::stores::places_store::VIEWPORT.write() =
+                Some((37.7, -122.4, 12.0));
+        }
+    }
+
+    fn session_aux_stores_cleared() -> bool {
+        use crate::stores::media::gif_store::{GifResultsStoreStoreExt, RecentGifsStoreStoreExt};
+        #[cfg(feature = "chess")]
+        let chess_ok = *crate::stores::chess::lobby_state::CHESS_LOBBY.peek()
+            == crate::stores::chess::lobby_state::ChessLobbyState::default();
+        #[cfg(not(feature = "chess"))]
+        let chess_ok = true;
+        #[cfg(feature = "places")]
+        let places_ok = nostrblue_events_places::stores::deflock_store::VIEWPORT
+            .peek()
+            .is_none()
+            && *nostrblue_events_places::stores::deflock_store::FILTERS.peek()
+                == nostrblue_events_places::stores::deflock_store::CameraFilters::default()
+            && nostrblue_events_places::stores::places_store::VIEWPORT
+                .peek()
+                .is_none();
+        #[cfg(not(feature = "places"))]
+        let places_ok = true;
+        crate::stores::ui::search_history::is_memory_empty_for_test()
+            && crate::stores::ui::mention_mru::is_memory_empty_for_test()
+            && crate::stores::media::gif_store::GIF_RESULTS
+                .resolve()
+                .data()
+                .peek()
+                .is_empty()
+            && crate::stores::media::gif_store::RECENT_GIFS
+                .resolve()
+                .data()
+                .peek()
+                .is_empty()
+            && !*crate::stores::media::gif_store::GIF_LOADING.peek()
+            && crate::stores::media::gif_store::GIF_OLDEST_TIMESTAMP
+                .peek()
+                .is_none()
+            && crate::stores::media::gif_store::CURRENT_SEARCH_QUERY
+                .peek()
+                .is_empty()
+            && *crate::stores::media::gif_store::GIF_SEARCH_SEQ.peek() == 0
+            && chess_ok
+            && places_ok
     }
 
     #[cfg(any(target_family = "wasm", feature = "mobile_platform"))]

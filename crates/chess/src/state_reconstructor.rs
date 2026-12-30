@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use nostr::event::{Event, EventId};
 use nostr::key::PublicKey;
@@ -194,6 +194,39 @@ fn is_draw_offer_event(ev: &Event, content: &JesterContent, head_event_id: Event
                 && !is_terminal_only_event(content)))
 }
 
+/// Find the earliest legal ply-1 move signed by `signer_filter` against `start_event`.
+fn find_earliest_ply1_move<'a>(
+    events: &'a [Event],
+    start_hex: &str,
+    start_ts: u64,
+    signer_filter: impl Fn(&PublicKey) -> bool,
+) -> Option<(&'a Event, String, GameState)> {
+    let mut candidates: Vec<(&'a Event, String, GameState)> = events
+        .iter()
+        .filter(|e| signer_filter(&e.pubkey) && e.created_at.as_secs() >= start_ts)
+        .filter(|e| has_valid_move_parent_tags(e, start_hex, None))
+        .filter_map(|e| {
+            let c = JesterContent::parse(&e.content)?;
+            if c.kind != JESTER_CONTENT_KIND_MOVE
+                || is_terminal_only_event(&c)
+                || c.history.len() != 1
+            {
+                return None;
+            }
+            let mut gs = GameState::new_game();
+            if !move_matches_history_tail(&gs, &c.history[0], c.mv.as_deref()) {
+                return None;
+            }
+            gs.make_move_san(&c.history[0]).ok()?;
+            Some((e, c.history[0].clone(), gs))
+        })
+        .collect();
+    candidates.sort_compact_by(|(a, _, _), (b, _, _)| {
+        a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id))
+    });
+    candidates.into_iter().next()
+}
+
 fn resolve_players(
     start_event: &Event,
     start_content: &JesterContent,
@@ -201,13 +234,33 @@ fn resolve_players(
     viewer_pubkey: Option<&PublicKey>,
 ) -> (Option<PublicKey>, Option<PublicKey>, bool) {
     let challenger_pubkey = start_event.pubkey;
-    let challenger_color = match start_content.player_color.as_deref() {
-        Some("black") => Color::Black,
-        _ => Color::White,
-    };
     let start_hex = start_event.id.to_hex();
     let start_ts = start_event.created_at.as_secs();
     let is_open_public = is_public_open_challenge(start_event);
+
+    // Per Jester v0, the Start creator is White unless a legacy `player_color: "black"`
+    // event was created. Even for legacy `"black"` Start events, if the creator played
+    // ply 1 first (e.g. an upstream Jester v0 client ignoring `player_color`), resolve
+    // the creator as White so the game recovers cleanly instead of deadlocking at ply 0.
+    let declared_black = start_content.player_color.as_deref() == Some("black");
+    let challenger_ply1 =
+        find_earliest_ply1_move(events, &start_hex, start_ts, |pk| *pk == challenger_pubkey);
+    let challenger_color = if !declared_black {
+        Color::White
+    } else if let Some((c_ev, _, _)) = challenger_ply1.as_ref() {
+        let non_challenger_ply1 =
+            find_earliest_ply1_move(events, &start_hex, start_ts, |pk| *pk != challenger_pubkey);
+        match non_challenger_ply1 {
+            Some((o_ev, _, _))
+                if (o_ev.created_at, o_ev.id) < (c_ev.created_at, c_ev.id) =>
+            {
+                Color::Black
+            }
+            _ => Color::White,
+        }
+    } else {
+        Color::Black
+    };
 
     // 1. Explicit `p` tag on start event strictly binds the opponent.
     let opponent_pubkey = if let Some(ptag_opp) = get_ptag_opponent(start_event) {
@@ -225,34 +278,6 @@ fn resolve_players(
         // or spectator after the invitee plays): bind opponent to the earliest legal
         // first-opponent move signed by someone other than the challenger.
         let expected_first_opp_ply = if challenger_color == Color::White { 2 } else { 1 };
-        let mut challenger_ply1: Option<(&Event, String, GameState)> = None;
-
-        if expected_first_opp_ply == 2 {
-            let mut ply1_candidates: Vec<(&Event, String, GameState)> = events
-                .iter()
-                .filter(|e| e.pubkey == challenger_pubkey && e.created_at.as_secs() >= start_ts)
-                .filter(|e| has_valid_move_parent_tags(e, &start_hex, None))
-                .filter_map(|e| {
-                    let c = JesterContent::parse(&e.content)?;
-                    if c.kind != JESTER_CONTENT_KIND_MOVE
-                        || is_terminal_only_event(&c)
-                        || c.history.len() != 1
-                    {
-                        return None;
-                    }
-                    let mut gs = GameState::new_game();
-                    if !move_matches_history_tail(&gs, &c.history[0], c.mv.as_deref()) {
-                        return None;
-                    }
-                    gs.make_move_san(&c.history[0]).ok()?;
-                    Some((e, c.history[0].clone(), gs))
-                })
-                .collect();
-            ply1_candidates.sort_compact_by(|(a, _, _), (b, _, _)| {
-                a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id))
-            });
-            challenger_ply1 = ply1_candidates.into_iter().next();
-        }
 
         let mut opp_candidates: Vec<&Event> = events
             .iter()
@@ -399,6 +424,45 @@ fn walk_verified_chain<'a>(
     }
 
     (chain, game_state, verified_history)
+}
+
+/// Return the set of event IDs that must NEVER be evicted under spam pressure:
+/// the start event, every move in the verified alternating-turn chain, and
+/// control/terminal events signed by the bound players referencing `start_event`.
+pub fn protected_game_event_ids(
+    events: &[Event],
+    expected_game_id: Option<&EventId>,
+    viewer_pubkey: Option<&PublicKey>,
+) -> HashSet<EventId> {
+    let mut protected = HashSet::new();
+    if let Some(expected_id) = expected_game_id {
+        protected.insert(*expected_id);
+    }
+    let Some(start_event) = find_start_event_by_id(events, expected_game_id) else {
+        return protected;
+    };
+    protected.insert(start_event.id);
+    let Some(start_content) = JesterContent::parse(&start_event.content) else {
+        return protected;
+    };
+    let (white_pubkey, black_pubkey, _) =
+        resolve_players(start_event, &start_content, events, viewer_pubkey);
+    let (chain, _, _) = walk_verified_chain(events, start_event, white_pubkey, black_pubkey);
+    for ev in &chain {
+        protected.insert(ev.id);
+    }
+    let start_hex = start_event.id.to_hex();
+    for ev in events {
+        let is_player = white_pubkey == Some(ev.pubkey) || black_pubkey == Some(ev.pubkey);
+        if is_player
+            && has_start_event_tag(ev, &start_hex)
+            && JesterContent::parse(&ev.content)
+                .is_some_and(|c| is_control_or_legacy_terminal(&c) || c.draw_offered == Some(true))
+        {
+            protected.insert(ev.id);
+        }
+    }
+    protected
 }
 
 /// Find the latest verified move event belonging to the game's alternating-turn
@@ -845,11 +909,13 @@ mod tests {
         let white_joiner = Keys::generate();
         let bystander = Keys::generate();
 
-        // Black creates an open public challenge: white_pubkey must be None, and any
-        // signed-in viewer (other than challenger) gets WhitePlayer to play ply 1!
+        // Legacy `player_color: "black"` open public challenge: white_pubkey must be None,
+        // and any signed-in viewer (other than challenger) gets WhitePlayer to play ply 1!
+        let mut legacy_black_start = JesterContent::new_start(Color::White);
+        legacy_black_start.player_color = Some("black".to_string());
         let start_black = sign_jester(
             &black_challenger,
-            &JesterContent::new_start(Color::Black),
+            &legacy_black_start,
             public_open_tags(),
             1_000,
         );
@@ -924,10 +990,12 @@ mod tests {
         let stranger = Keys::generate();
 
         // Upstream private challenge using only `jester_private_start_ref` (no `p` tag,
-        // no public sentinel).
+        // no public sentinel) with legacy `player_color: "black"`.
+        let mut legacy_black = JesterContent::new_start(Color::White);
+        legacy_black.player_color = Some("black".to_string());
         let private_start = sign_jester(
             &challenger,
-            &JesterContent::new_start(Color::Black),
+            &legacy_black,
             private_challenge_tags(&invitee.public_key(), false),
             1_000,
         );
@@ -1252,5 +1320,53 @@ mod tests {
         assert!(final_state.is_game_over);
         assert_eq!(final_state.result.as_deref(), Some("1/2-1/2"));
         assert_eq!(final_state.termination.as_deref(), Some("draw_agreement"));
+    }
+
+    #[test]
+    fn legacy_black_start_recovers_when_creator_moves_first_per_jester_v0() {
+        let creator = Keys::generate();
+        let opponent = Keys::generate();
+
+        let mut legacy_black = JesterContent::new_start(Color::White);
+        legacy_black.player_color = Some("black".to_string());
+        let start = sign_jester(
+            &creator,
+            &legacy_black,
+            private_challenge_tags(&opponent.public_key(), true),
+            1_000,
+        );
+        // Creator moves first as White per upstream Jester v0 semantics.
+        let m1 = sign_jester(
+            &creator,
+            &JesterContent::new_move("", "e4", &[]),
+            vec![Tag::event(start.id)],
+            1_010,
+        );
+        let m2 = sign_jester(
+            &opponent,
+            &JesterContent::new_move("", "e5", &["e4".into()]),
+            vec![Tag::event(start.id), Tag::event(m1.id)],
+            1_020,
+        );
+
+        let state = reconstruct_for_game(
+            &[start.clone(), m1.clone(), m2.clone()],
+            Some(&start.id),
+            Some(&creator.public_key()),
+        )
+        .unwrap();
+        assert_eq!(state.white_pubkey, Some(creator.public_key()));
+        assert_eq!(state.black_pubkey, Some(opponent.public_key()));
+        assert_eq!(state.viewer_role, ViewerRole::WhitePlayer);
+        assert_eq!(state.move_history, vec!["e4", "e5"]);
+
+        let protected = protected_game_event_ids(
+            &[start.clone(), m1.clone(), m2.clone()],
+            Some(&start.id),
+            Some(&creator.public_key()),
+        );
+        assert!(protected.contains(&start.id));
+        assert!(protected.contains(&m1.id));
+        assert!(protected.contains(&m2.id));
     }
 }

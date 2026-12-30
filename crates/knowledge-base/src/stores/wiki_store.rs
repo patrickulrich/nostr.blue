@@ -596,6 +596,7 @@ pub async fn fetch_user_wiki_relays(pubkey_hex: &str) -> Vec<String> {
 
 /// Load the signed-in user's NIP-51 kind `10101` & `10102` wiki preferences.
 pub async fn load_current_user_wiki_prefs() {
+    let generation = crate::stores::auth_store::session_generation();
     let Some(pk) = crate::stores::auth_store::get_pubkey() else {
         return;
     };
@@ -604,6 +605,9 @@ pub async fn load_current_user_wiki_prefs() {
         fetch_user_wiki_relays(&pk),
     )
     .await;
+    if !crate::stores::auth_store::session_current(generation) {
+        return;
+    }
     *WIKI_PREFERRED_AUTHORS.write() = authors;
     *WIKI_USER_RELAYS.write() = relays;
 }

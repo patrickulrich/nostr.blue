@@ -322,7 +322,7 @@ fn parse_directions(content: &str, strict: bool) -> Result<Vec<String>, Validati
                 )));
             }
             directions.push(step_text.to_string());
-            expected_step = step_num + 1;
+            expected_step = step_num.saturating_add(1);
         } else if !strict && (line.starts_with("- ") || line.starts_with("* ")) {
             let text = line[2..].trim();
             if !text.is_empty() {
@@ -521,5 +521,15 @@ Check out my other recipes!
     fn test_hash_10_can_is_not_subheading() {
         assert_eq!(parse_subheading("#10 can tomatoes"), None);
         assert_eq!(parse_subheading("### Sauce:"), Some("Sauce"));
+    }
+
+    #[test]
+    fn test_parse_directions_handles_usize_max_step_without_overflow() {
+        let content = format!(
+            "## Ingredients\n\n- Water\n\n## Directions\n\n{}. Boil water\n",
+            usize::MAX
+        );
+        let recipe = parse_recipe_lenient(&content);
+        assert_eq!(recipe.directions, vec!["Boil water".to_string()]);
     }
 }

@@ -1,7 +1,7 @@
 //! Encrypted Marmot Polls (`kind 1068` poll + `kind 1018` votes) and
 //! `CreatePollModal`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use dioxus::prelude::*;
 use nostrblue_core::lifecycle::marmot_ui_port;
@@ -13,7 +13,7 @@ use nostrblue_protocol::marmot_types::{
 use nostrblue_shared_ui::components::{Modal, ModalSize};
 use nostrblue_ui::toast::{ToastOptions, consume_toast};
 
-use super::message_index::parse_poll;
+use super::message_index::{POLL_REVISION_TAG, parse_poll};
 
 #[component]
 pub fn MarmotPollCard(
@@ -21,35 +21,71 @@ pub fn MarmotPollCard(
     message: DecryptedMarmotMessage,
     votes: HashMap<String, Vec<String>>,
     our_pubkey_hex: String,
+    #[props(default = 0)] current_revision: i64,
 ) -> Element {
     let toast = consume_toast();
     let voting = use_signal(|| false);
     let mut selected_multi: Signal<Vec<String>> = use_signal(Vec::new);
+    let local_revision = use_signal(|| current_revision);
 
     let poll = parse_poll(&message);
+    let valid_option_ids: HashSet<&str> = poll.options.iter().map(|o| o.id.as_str()).collect();
     let now = now_secs();
     let is_ended = poll.ends_at.is_some_and(|end| end <= now);
-    let total_voters = votes.len();
-    let my_votes = votes
-        .get(&our_pubkey_hex.to_ascii_lowercase())
-        .cloned()
-        .unwrap_or_default();
 
+    // Defensive tally: enforce unique valid options per voter and single-choice limit
+    // so ballot stuffing cannot inflate option counts or total voter tallies.
     let mut counts: HashMap<String, usize> = HashMap::new();
-    for chosen in votes.values() {
+    let mut total_voters: usize = 0;
+    let our_pk_lower = our_pubkey_hex.to_ascii_lowercase();
+    let mut my_votes: Vec<String> = Vec::new();
+    for (voter_pk, chosen) in &votes {
+        let mut unique_valid: Vec<String> = Vec::new();
         for opt_id in chosen {
+            if valid_option_ids.contains(opt_id.as_str())
+                && !unique_valid.iter().any(|existing| existing == opt_id)
+            {
+                unique_valid.push(opt_id.clone());
+            }
+        }
+        if unique_valid.is_empty() || (!poll.multiple_choice && unique_valid.len() != 1) {
+            continue;
+        }
+        total_voters += 1;
+        for opt_id in &unique_valid {
             *counts.entry(opt_id.clone()).or_insert(0) += 1;
+        }
+        if voter_pk.eq_ignore_ascii_case(&our_pk_lower) {
+            my_votes = unique_valid;
         }
     }
 
     let submit_vote = {
         let gid = group_id.clone();
         let poll_id = message.event_id.clone();
+        let valid_ids: HashSet<String> =
+            poll.options.iter().map(|o| o.id.clone()).collect();
+        let multiple_choice = poll.multiple_choice;
         move |option_ids: Vec<String>| {
             let mut voting = voting;
-            if *voting.peek() || option_ids.is_empty() || is_ended {
+            let mut local_revision = local_revision;
+            if *voting.peek() || is_ended {
                 return;
             }
+            let mut deduped: Vec<String> = Vec::new();
+            for id in option_ids {
+                if valid_ids.contains(&id) && !deduped.iter().any(|existing| existing == &id) {
+                    deduped.push(id);
+                }
+            }
+            if !multiple_choice && deduped.len() > 1 {
+                deduped.truncate(1);
+            }
+            let next_rev = (*local_revision.peek())
+                .max(current_revision)
+                .saturating_add(1)
+                .max(1);
+            local_revision.set(next_rev);
             let gid = gid.clone();
             let poll_id = poll_id.clone();
             let toast = toast;
@@ -59,8 +95,11 @@ pub fn MarmotPollCard(
                     voting.set(false);
                     return;
                 };
-                let mut tags = vec![vec!["e".to_string(), poll_id]];
-                for id in option_ids {
+                let mut tags = vec![
+                    vec!["e".to_string(), poll_id],
+                    vec![POLL_REVISION_TAG.to_string(), next_rev.to_string()],
+                ];
+                for id in deduped {
                     tags.push(vec!["response".to_string(), id]);
                 }
                 if let Err(e) = port
@@ -137,6 +176,9 @@ pub fn MarmotPollCard(
                                             next.push(opt_id_click.clone());
                                         }
                                         selected_multi.set(next);
+                                    } else if is_my_vote {
+                                        // Clicking the selected single-choice option withdraws the vote.
+                                        submit_click(Vec::new());
                                     } else {
                                         submit_click(vec![opt_id_click.clone()]);
                                     }
@@ -163,21 +205,40 @@ pub fn MarmotPollCard(
                 }
             }
             if poll.multiple_choice && !is_ended && !selected_multi.read().is_empty() {
-                button {
-                    r#type: "button",
-                    disabled: *voting.read(),
-                    class: "w-full py-1.5 rounded-lg bg-primary text-primary-foreground text-xs font-semibold hover:opacity-90 disabled:opacity-50 transition cursor-pointer",
-                    onclick: move |_| {
-                        let chosen = selected_multi.peek().clone();
-                        submit_vote(chosen);
-                        selected_multi.set(Vec::new());
-                    },
-                    "Submit Vote"
+                {
+                    let submit_multi = submit_vote.clone();
+                    rsx! {
+                        button {
+                            r#type: "button",
+                            disabled: *voting.read(),
+                            class: "w-full py-1.5 rounded-lg bg-primary text-primary-foreground text-xs font-semibold hover:opacity-90 disabled:opacity-50 transition cursor-pointer",
+                            onclick: move |_| {
+                                let chosen = selected_multi.peek().clone();
+                                submit_multi(chosen);
+                                selected_multi.set(Vec::new());
+                            },
+                            "Submit Vote"
+                        }
+                    }
                 }
             }
-            div { class: "text-[11px] text-muted-foreground",
-                "{total_voters} "
-                if total_voters == 1 { "vote" } else { "votes" }
+            div { class: "flex items-center justify-between gap-2 text-[11px] text-muted-foreground",
+                span {
+                    "{total_voters} "
+                    if total_voters == 1 { "vote" } else { "votes" }
+                }
+                if !is_ended && !my_votes.is_empty() {
+                    button {
+                        r#type: "button",
+                        disabled: *voting.read(),
+                        class: "text-xs font-medium text-muted-foreground hover:text-foreground underline cursor-pointer disabled:opacity-50",
+                        onclick: move |_| {
+                            selected_multi.set(Vec::new());
+                            submit_vote(Vec::new());
+                        },
+                        "Withdraw vote"
+                    }
+                }
             }
         }
     }

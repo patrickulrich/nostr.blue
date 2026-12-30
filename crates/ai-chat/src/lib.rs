@@ -20,6 +20,24 @@ static INIT: Once = Once::new();
 
 struct AiChatClientPort;
 
+async fn resolve_completion_model(
+    state: &stores::ai_provider_store::AiProviderState,
+    provider: &stores::ai_provider_store::AiProviderConfig,
+) -> String {
+    if let Some(preferred) = stores::ai_provider_store::preferred_model_for_provider(state, provider)
+    {
+        return preferred;
+    }
+    if let Ok(models) = services::ai_chat::get_available_models(provider).await
+        && let Some(chat_model) = models
+            .into_iter()
+            .find(|m| m.kind == services::ai_chat::ChatModelKind::Chat)
+    {
+        return chat_model.id;
+    }
+    stores::ai_provider_store::fallback_model_for_provider(provider).to_string()
+}
+
 impl lifecycle::AiClientPort for AiChatClientPort {
     fn is_configured(&self) -> bool {
         let state = stores::ai_provider_store::load_cached_provider_state().unwrap_or_default();
@@ -47,10 +65,7 @@ impl lifecycle::AiClientPort for AiChatClientPort {
                 .or_else(|| providers.iter().find(|p| !p.requires_setup()))
                 .ok_or("Configure an AI provider key in Settings → AI first.")?;
 
-            let model = provider
-                .default_model
-                .clone()
-                .unwrap_or_else(|| "gpt-4o-mini".to_string());
+            let model = resolve_completion_model(&state, provider).await;
             let mut messages = Vec::with_capacity(2);
             if let Some(sys) = req.system_prompt
                 && !sys.trim().is_empty()

@@ -316,9 +316,14 @@ pub fn Notifications() -> Element {
         if ver == 0 {
             return;
         }
+        let session_gen = auth_store::session_generation();
+        let expected_pk = auth_store::get_pubkey();
         spawn(async move {
             let refreshed = load_cached_notifications().await;
-            if refreshed.is_empty() {
+            if refreshed.is_empty()
+                || !auth_store::session_current(session_gen)
+                || auth_store::get_pubkey() != expected_pk
+            {
                 return;
             }
             notifications.with_mut(|current| {
@@ -362,7 +367,12 @@ pub fn Notifications() -> Element {
         let current_pk = auth_state.pubkey.clone();
         drop(auth_state);
         if *loaded_pubkey.peek() != current_pk {
+            if let Some(task) = active_task.write().take() {
+                task.cancel();
+            }
+            load_generation.bump();
             notifications.set(Vec::new());
+            pending_live.set(Vec::new());
             oldest_timestamp.set(None);
             has_more.set(true);
             visit_started.set(false);
@@ -404,6 +414,7 @@ pub fn Notifications() -> Element {
 
         load_generation.bump();
         let current_gen = load_generation.current();
+        let session_gen = auth_store::session_generation();
         loading.set(true);
         error.set(None);
         load_more_error.set(false);
@@ -426,7 +437,9 @@ pub fn Notifications() -> Element {
 
             // 1. Frame-0 local DB SWR hydration (instant paint before network stream)
             let cached = load_cached_notifications().await;
-            if load_generation.current() != current_gen {
+            if load_generation.current() != current_gen
+                || !auth_store::session_current(session_gen)
+            {
                 return;
             }
             if !cached.is_empty() && notifications.peek().is_empty() {
@@ -446,7 +459,9 @@ pub fn Notifications() -> Element {
             )
             .await;
 
-            if load_generation.current() != current_gen {
+            if load_generation.current() != current_gen
+                || !auth_store::session_current(session_gen)
+            {
                 return;
             }
             if auth_store::get_pubkey() != initial_pubkey {
@@ -457,7 +472,9 @@ pub fn Notifications() -> Element {
             let mut seen_ids: HashSet<nostr::event::EventId> = HashSet::new();
             let collector = DebouncedCollector::<NotificationType>::new(50);
             let result = stream_notifications(None, |notif| {
-                if load_generation.current() != current_gen {
+                if load_generation.current() != current_gen
+                    || !auth_store::session_current(session_gen)
+                {
                     return;
                 }
                 let event_id = get_event_id(&notif);
@@ -465,7 +482,9 @@ pub fn Notifications() -> Element {
                     collector.extend([notif], {
                         let mut notifications = notifications;
                         move |batch| {
-                            if load_generation.current() != current_gen {
+                            if load_generation.current() != current_gen
+                                || !auth_store::session_current(session_gen)
+                            {
                                 return;
                             }
                             notifications.with_mut(|current| {
@@ -487,7 +506,9 @@ pub fn Notifications() -> Element {
             })
             .await;
 
-            if load_generation.current() != current_gen {
+            if load_generation.current() != current_gen
+                || !auth_store::session_current(session_gen)
+            {
                 return;
             }
 
@@ -555,8 +576,12 @@ pub fn Notifications() -> Element {
         None
     };
     let live_my_pk = live_pubkey.unwrap_or_default();
+    let live_session_gen = auth_store::session_generation();
     use_relay_subscription(live_filter, move |ev| {
-        if live_my_pk.is_empty() {
+        if !auth_store::session_current(live_session_gen)
+            || live_my_pk.is_empty()
+            || auth_store::get_pubkey().as_deref() != Some(live_my_pk.as_str())
+        {
             return;
         }
         let Some(classified) = classify_notification(ev, &live_my_pk) else {
@@ -585,6 +610,7 @@ pub fn Notifications() -> Element {
         }
         load_generation.bump();
         let current_gen = load_generation.current();
+        let session_gen = auth_store::session_generation();
 
         refreshing.set(true);
         error.set(None);
@@ -595,7 +621,9 @@ pub fn Notifications() -> Element {
             let mut seen_ids: HashSet<nostr::event::EventId> = HashSet::new();
             let collector = DebouncedCollector::<NotificationType>::new(50);
             let result = stream_notifications(None, |notif| {
-                if load_generation.current() != current_gen {
+                if load_generation.current() != current_gen
+                    || !auth_store::session_current(session_gen)
+                {
                     return;
                 }
                 let event_id = get_event_id(&notif);
@@ -603,7 +631,9 @@ pub fn Notifications() -> Element {
                     collector.extend([notif], {
                         let mut notifications = notifications;
                         move |batch| {
-                            if load_generation.current() != current_gen {
+                            if load_generation.current() != current_gen
+                                || !auth_store::session_current(session_gen)
+                            {
                                 return;
                             }
                             notifications.with_mut(|current| {
@@ -625,7 +655,9 @@ pub fn Notifications() -> Element {
             })
             .await;
 
-            if load_generation.current() != current_gen {
+            if load_generation.current() != current_gen
+                || !auth_store::session_current(session_gen)
+            {
                 return;
             }
             let tail = collector.drain();
@@ -678,6 +710,7 @@ pub fn Notifications() -> Element {
         }
         load_generation.bump();
         let current_gen = load_generation.current();
+        let session_gen = auth_store::session_generation();
         let active_f = *active_filter.peek();
         loading.set(true);
         load_more_error.set(false);
@@ -697,7 +730,9 @@ pub fn Notifications() -> Element {
 
                 let collector = DebouncedCollector::<NotificationType>::new(50);
                 let result = stream_notifications(cursor, |notif| {
-                    if load_generation.current() != current_gen {
+                    if load_generation.current() != current_gen
+                        || !auth_store::session_current(session_gen)
+                    {
                         return;
                     }
                     let event_id = get_event_id(&notif);
@@ -709,7 +744,9 @@ pub fn Notifications() -> Element {
                         collector.extend([notif], {
                             let mut notifications = notifications;
                             move |batch| {
-                                if load_generation.current() != current_gen {
+                                if load_generation.current() != current_gen
+                                    || !auth_store::session_current(session_gen)
+                                {
                                     return;
                                 }
                                 notifications.with_mut(|current| {
@@ -732,7 +769,9 @@ pub fn Notifications() -> Element {
                 })
                 .await;
 
-                if load_generation.current() != current_gen {
+                if load_generation.current() != current_gen
+                    || !auth_store::session_current(session_gen)
+                {
                     return;
                 }
                 let tail = collector.drain();

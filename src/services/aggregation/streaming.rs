@@ -46,10 +46,16 @@ impl TaskSlot {
 #[derive(Debug)]
 pub struct InteractionStreamHandle {
     pub subscription_id: SubscriptionId,
+    /// Client that owns `subscription_id`, used so cleanup always sends `CLOSE`
+    /// to the exact client even across rebuilds.
+    client: std::sync::Arc<nostr_sdk::client::Client>,
     /// Task handle for cancellation (Dioxus pattern), shared with all clones.
     task: Option<std::rc::Rc<TaskSlot>>,
     /// Flipped to `false` once the stream task reaches its lifetime cap or exits.
     alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Coordinates one-shot `subscription_manager::unsubscribe` across task exit,
+    /// explicit `unsubscribe()`, and last-handle `Drop`.
+    closed: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Number of anchor event IDs covered by this stream.
     tracked_count: usize,
 }
@@ -77,15 +83,17 @@ impl Drop for InteractionStreamHandle {
         // holds one more. Cancel and close the relay REQ only when this was the last.
         if std::rc::Rc::strong_count(&slot) == 1 {
             slot.cancel();
-            if !std::thread::panicking() {
+            if !self
+                .closed
+                .swap(true, std::sync::atomic::Ordering::AcqRel)
+                && !std::thread::panicking()
+            {
+                let client = std::sync::Arc::clone(&self.client);
                 let sub_id = self.subscription_id.clone();
                 crate::platform::spawn::spawn_cleanup_catch_unwind(
                     "interaction_stream_drop_unsub",
                     async move {
-                        if let Some(client) = crate::stores::nostr_client::get_client() {
-                            crate::stores::subscription_manager::unsubscribe(&client, &sub_id)
-                                .await;
-                        }
+                        crate::stores::subscription_manager::unsubscribe(&client, &sub_id).await;
                     },
                 );
             }
@@ -117,8 +125,12 @@ impl InteractionStreamHandle {
                 self.subscription_id
             );
         }
-        if let Some(client) = crate::stores::nostr_client::get_client() {
-            crate::stores::subscription_manager::unsubscribe(&client, &self.subscription_id).await;
+        if !self
+            .closed
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            crate::stores::subscription_manager::unsubscribe(&self.client, &self.subscription_id)
+                .await;
         }
     }
 }
@@ -492,22 +504,46 @@ async fn stream_interaction_counts_since_inner(
     let tracked_count = tracked_ids.len();
     let tracked_ids = std::sync::Arc::new(tracked_ids);
     let alive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let closed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let alive_for_task = std::sync::Arc::clone(&alive);
+    let closed_for_task = std::sync::Arc::clone(&closed);
+    let client_for_task = std::sync::Arc::clone(&client);
+    let sub_id_for_task = subscription_id.clone();
     let task = crate::platform::spawn::spawn_catch_unwind("interaction_stream", async move {
-        struct AliveReset(std::sync::Arc<std::sync::atomic::AtomicBool>);
-        impl Drop for AliveReset {
+        struct StreamExitGuard {
+            alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
+            closed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+            client: std::sync::Arc<nostr_sdk::client::Client>,
+            sub_id: SubscriptionId,
+        }
+        impl Drop for StreamExitGuard {
             fn drop(&mut self) {
-                self.0.store(false, std::sync::atomic::Ordering::Release);
+                self.alive
+                    .store(false, std::sync::atomic::Ordering::Release);
+                if !self
+                    .closed
+                    .swap(true, std::sync::atomic::Ordering::AcqRel)
+                    && !std::thread::panicking()
+                {
+                    let client = std::sync::Arc::clone(&self.client);
+                    let sub_id = self.sub_id.clone();
+                    crate::platform::spawn::spawn_cleanup_catch_unwind(
+                        "interaction_stream_exit_unsub",
+                        async move {
+                            crate::stores::subscription_manager::unsubscribe(&client, &sub_id)
+                                .await;
+                        },
+                    );
+                }
             }
         }
-        let _alive_guard = AliveReset(alive_for_task);
-        let client = match get_client() {
-            Some(c) => c,
-            None => {
-                log::error!("Client not available for interaction stream handler");
-                return;
-            }
+        let _exit_guard = StreamExitGuard {
+            alive: alive_for_task,
+            closed: std::sync::Arc::clone(&closed_for_task),
+            client: std::sync::Arc::clone(&client_for_task),
+            sub_id: sub_id_for_task.clone(),
         };
+        let client = client_for_task;
         // Task-local cache of allowed NIP-57 zap recipients per anchor event id
         // (`{ author } ∪ zap split pubkeys`), populated lazily from event_cache/DB.
         let mut anchor_recipients_cache: HashMap<String, Vec<nostr::key::PublicKey>> =
@@ -815,15 +851,21 @@ async fn stream_interaction_counts_since_inner(
                 }
             }
         }
-        // The stream ended (client shut down / dropped, or the channel's
-        // last sender went away).
+        // The stream ended (600s lifetime cap, client shut down, or channel closed).
+        // Detach from the dispatcher synchronously and explicitly send `CLOSE` via
+        // `subscription_manager::unsubscribe` so relay REQs are never leaked.
         log::debug!("Interaction stream: stream ended");
-        listener.unregister().await;
+        drop(listener);
+        if !closed_for_task.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            crate::stores::subscription_manager::unsubscribe(&client, &sub_id_for_task).await;
+        }
     });
     Ok(InteractionStreamHandle {
         subscription_id,
+        client,
         task: Some(std::rc::Rc::new(TaskSlot::new(task))),
         alive,
+        closed,
         tracked_count,
     })
 }

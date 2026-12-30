@@ -153,10 +153,17 @@ for name, floor in expected_floors:
     if not matches:
         errors.append(f"Missing expected split chunk for vertical '{name}'")
         continue
-    sz = max(os.path.getsize(m) for m in matches)
+    if len(matches) > 1:
+        names = ", ".join(sorted(os.path.basename(m) for m in matches))
+        errors.append(
+            f"Found {len(matches)} duplicate split chunks for vertical '{name}' ({names}) — "
+            f"clean stale build outputs in '{search_dir}' so regressions cannot be masked"
+        )
+    newest = max(matches, key=os.path.getmtime)
+    sz = os.path.getsize(newest)
     if sz < floor:
         errors.append(
-            f"Split chunk '{name}' is too small ({sz} B < floor {floor} B) — "
+            f"Split chunk '{name}' ({os.path.basename(newest)}) is too small ({sz} B < floor {floor} B) — "
             f"likely a static call-graph edge leaked '{name}' back into main.wasm"
         )
 

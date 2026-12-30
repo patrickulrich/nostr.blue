@@ -17,6 +17,7 @@ use crate::routes::podcast::discovery::{
 };
 use crate::components::PodcastIndexInitializingState;
 use crate::services::podcast_index;
+use crate::stores::music_player::{self, MusicPlayerStateStoreExt, MUSIC_PLAYER};
 use crate::stores::{auth_store, nostr_client, podcast_subscription, relay};
 use crate::utils::podcast;
 use crate::utils::truncate_pubkey;
@@ -289,20 +290,20 @@ fn DiscoverTab(props: DiscoverTabProps) -> Element {
     let show_nostr = props.platform != "rss";
     let trending_days: u64 = 7;
     let has_signer = nostr_client::has_signer();
-    let active_podcast = {
-        let player = crate::stores::music_player::MUSIC_PLAYER.read();
-        player
-            .current_track
-            .clone()
-            .filter(|t| {
-                matches!(
-                    t.source,
-                    crate::stores::nostr_music::TrackSource::RssPodcast { .. }
-                        | crate::stores::nostr_music::TrackSource::NostrPodcast { .. }
-                )
-            })
-            .map(|t| (t, player.is_playing, player.current_time, player.duration))
-    };
+    // Subscribe ONLY to `current_track` and `is_playing` lenses so 250ms
+    // `current_time` ticks never re-render the Discover page or its rails.
+    let player_store = MUSIC_PLAYER.resolve();
+    let active_podcast = player_store
+        .current_track()
+        .cloned()
+        .filter(|t| {
+            matches!(
+                t.source,
+                crate::stores::nostr_music::TrackSource::RssPodcast { .. }
+                    | crate::stores::nostr_music::TrackSource::NostrPodcast { .. }
+            )
+        })
+        .map(|t| (t, player_store.is_playing().cloned()));
 
     let trigger_surprise = move |_| {
         if *surprise_loading.read() || !nostr_client::has_signer() {
@@ -331,47 +332,38 @@ fn DiscoverTab(props: DiscoverTabProps) -> Element {
     rsx! {
         div { class: "space-y-8",
             // Continue Listening / Surprise Me Lounge Strip
-            if let Some((ref track, playing, pos, dur)) = active_podcast {
-                {
-                    let pct = if dur > 0.0 { ((pos / dur) * 100.0).clamp(0.0, 100.0) } else { 0.0 };
-                    rsx! {
-                        div { class: "rounded-2xl border border-border bg-card p-4 flex items-center gap-4 shadow-xs",
-                            if let Some(ref art) = track.album_art_url {
-                                img {
-                                    src: "{art}",
-                                    alt: "{track.title}",
-                                    class: "w-14 h-14 rounded-xl object-cover shrink-0 shadow-xs",
-                                    referrerpolicy: "no-referrer",
-                                }
-                            } else {
-                                div { class: "w-14 h-14 rounded-xl bg-muted flex items-center justify-center shrink-0 text-muted-foreground",
-                                    icons::PodcastIcon { class: "w-6 h-6" }
-                                }
-                            }
-                            div { class: "flex-1 min-w-0 space-y-1",
-                                div { class: "text-[11px] font-semibold uppercase tracking-wider text-blue-600 dark:text-blue-400",
-                                    "Continue Listening"
-                                }
-                                div { class: "font-semibold text-sm text-foreground truncate", "{track.title}" }
-                                div { class: "text-xs text-muted-foreground truncate", "{track.artist}" }
-                                if dur > 0.0 {
-                                    div { class: "h-1 bg-muted rounded-full overflow-hidden mt-1.5 max-w-xs",
-                                        div { class: "h-full bg-blue-500 rounded-full", style: "width: {pct:.1}%" }
-                                    }
-                                }
-                            }
-                            button {
-                                r#type: "button",
-                                class: "px-4 py-2 rounded-full bg-gradient-to-r from-blue-500 to-blue-600 text-white text-xs font-semibold hover:from-blue-600 hover:to-blue-700 transition inline-flex items-center gap-1.5 shrink-0",
-                                onclick: move |_| crate::stores::music_player::toggle_play(),
-                                if playing {
-                                    icons::PauseIcon { class: "w-4 h-4" }
-                                    "Pause"
-                                } else {
-                                    icons::PlayIcon { class: "w-4 h-4" }
-                                    "Resume"
-                                }
-                            }
+            if let Some((ref track, playing)) = active_podcast {
+                div { class: "rounded-2xl border border-border bg-card p-4 flex items-center gap-4 shadow-xs",
+                    if let Some(ref art) = track.album_art_url {
+                        img {
+                            src: "{art}",
+                            alt: "{track.title}",
+                            class: "w-14 h-14 rounded-xl object-cover shrink-0 shadow-xs",
+                            referrerpolicy: "no-referrer",
+                        }
+                    } else {
+                        div { class: "w-14 h-14 rounded-xl bg-muted flex items-center justify-center shrink-0 text-muted-foreground",
+                            icons::PodcastIcon { class: "w-6 h-6" }
+                        }
+                    }
+                    div { class: "flex-1 min-w-0 space-y-1",
+                        div { class: "text-[11px] font-semibold uppercase tracking-wider text-blue-600 dark:text-blue-400",
+                            "Continue Listening"
+                        }
+                        div { class: "font-semibold text-sm text-foreground truncate", "{track.title}" }
+                        div { class: "text-xs text-muted-foreground truncate", "{track.artist}" }
+                        ContinueListeningProgressBar {}
+                    }
+                    button {
+                        r#type: "button",
+                        class: "px-4 py-2 rounded-full bg-gradient-to-r from-blue-500 to-blue-600 text-white text-xs font-semibold hover:from-blue-600 hover:to-blue-700 transition inline-flex items-center gap-1.5 shrink-0",
+                        onclick: move |_| music_player::toggle_play(),
+                        if playing {
+                            icons::PauseIcon { class: "w-4 h-4" }
+                            "Pause"
+                        } else {
+                            icons::PlayIcon { class: "w-4 h-4" }
+                            "Resume"
                         }
                     }
                 }
@@ -426,6 +418,24 @@ fn DiscoverTab(props: DiscoverTabProps) -> Element {
         }
     }
 }
+/// Isolated leaf progress bar for the Continue Listening banner so 250ms
+/// `current_time` updates only re-render this 2-div bar, never `DiscoverTab`.
+#[component]
+fn ContinueListeningProgressBar() -> Element {
+    let player_store = MUSIC_PLAYER.resolve();
+    let pos = player_store.current_time().cloned();
+    let dur = player_store.duration().cloned();
+    if dur <= 0.0 {
+        return rsx! {};
+    }
+    let pct = ((pos / dur) * 100.0).clamp(0.0, 100.0);
+    rsx! {
+        div { class: "h-1 bg-muted rounded-full overflow-hidden mt-1.5 max-w-xs",
+            div { class: "h-full bg-blue-500 rounded-full", style: "width: {pct:.1}%" }
+        }
+    }
+}
+
 /// Browse podcasts by category - shows both RSS and Nostr podcasts
 #[derive(Props, Clone, PartialEq)]
 struct BrowsePodcastsByCategoryProps {

@@ -29,6 +29,12 @@ struct Layer {
     /// Close callback invoked when an external dismissal trigger (e.g. Android
     /// hardware Back) asks to dismiss the topmost open overlay.
     on_close: Option<Callback<()>>,
+    /// Whether this overlay blocks lower overlays from handling dismissal when
+    /// it sits at the top of the stack (e.g. non-dismissible `Modal` / `Sheet`
+    /// dialogs). Custom full-screen overlays mounted outside a `DialogRoot`
+    /// without `on_close` leave this `false` so caller-managed back handlers
+    /// can dismiss them directly.
+    blocks_dismissal: bool,
 }
 
 thread_local! {
@@ -62,7 +68,7 @@ fn allow_close_again(id: u64) {
 }
 
 /// Put an overlay on the stack, and return its `z-index`.
-fn enter(id: u64, base: usize, on_close: Option<Callback<()>>) -> usize {
+fn enter(id: u64, base: usize, on_close: Option<Callback<()>>, blocks_dismissal: bool) -> usize {
     SHOWN.with(|shown| {
         let mut shown = shown.borrow_mut();
         let z = shown.last().map_or(base, |top| base.max(top.z + 1));
@@ -71,29 +77,42 @@ fn enter(id: u64, base: usize, on_close: Option<Callback<()>>) -> usize {
             z,
             closing: Cell::new(false),
             on_close,
+            blocks_dismissal: blocks_dismissal || on_close.is_some(),
         });
         z
     })
 }
 
 /// Update the close callback stored for an already-shown overlay.
-fn update_close(id: u64, on_close: Option<Callback<()>>) {
+fn update_close(id: u64, on_close: Option<Callback<()>>, blocks_dismissal: bool) {
     SHOWN.with(|shown| {
         if let Some(layer) = shown.borrow_mut().iter_mut().find(|layer| layer.id == id) {
             layer.on_close = on_close;
+            layer.blocks_dismissal = blocks_dismissal || on_close.is_some();
         }
     });
 }
 
 /// Request dismissal of the topmost open `Modal` or `Sheet` on the overlay stack.
-/// Returns `true` if a dismissible overlay handled the request.
+///
+/// Returns `true` when the topmost overlay either handled the close request or
+/// is a non-dismissible dialog blocking dismissal of any lower overlay behind
+/// it. Returns `false` when the stack is empty or the top entry is a custom
+/// non-dialog overlay whose dismissal is managed externally.
 pub fn request_close_topmost() -> bool {
-    let cb = SHOWN.with(|shown| shown.borrow().last().and_then(|top| top.on_close));
-    if let Some(cb) = cb {
-        cb.call(());
-        true
-    } else {
-        false
+    let top_action = SHOWN.with(|shown| {
+        shown
+            .borrow()
+            .last()
+            .map(|top| (top.on_close, top.blocks_dismissal))
+    });
+    match top_action {
+        Some((Some(cb), _)) => {
+            cb.call(());
+            true
+        }
+        Some((None, true)) => true,
+        _ => false,
     }
 }
 
@@ -191,11 +210,12 @@ pub fn OverlayShown(
     #[props(default)] on_close: Option<Callback<()>>,
 ) -> Element {
     let (id, base_z, mut shown) = (overlay.id, overlay.base_z, overlay.shown);
+    let blocks_dismissal = on_close.is_some() || crate::dialog::has_dialog_context();
     use_hook(|| {
-        enter(id, base_z, on_close);
+        enter(id, base_z, on_close, blocks_dismissal);
         shown.set(true);
     });
-    update_close(id, on_close);
+    update_close(id, on_close, blocks_dismissal);
     use_drop(move || {
         leave(id);
         if let Ok(mut w) = shown.try_write() {
@@ -407,6 +427,73 @@ mod tests {
             next.set(id.wrapping_add(1));
             id
         });
-        (id, enter(id, base, None))
+        (id, enter(id, base, None, false))
+    }
+
+    #[test]
+    fn non_dismissible_top_dialog_consumes_back_and_blocks_lower_overlay() {
+        use std::cell::Cell;
+        thread_local! {
+            static LOWER_CLOSED: Cell<bool> = const { Cell::new(false) };
+            static IDS: Cell<(Option<u64>, Option<u64>)> = const { Cell::new((None, None)) };
+        }
+        LOWER_CLOSED.with(|c| c.set(false));
+        IDS.with(|c| c.set((None, None)));
+
+        #[allow(non_snake_case)]
+        fn App() -> Element {
+            let lower = use_overlay(50);
+            let upper = use_overlay(50);
+            IDS.with(|c| c.set((Some(lower.id), Some(upper.id))));
+            let on_lower_close = use_callback(|()| {
+                LOWER_CLOSED.with(|c| c.set(true));
+            });
+            rsx! {
+                crate::dialog::DialogRoot {
+                    default_open: true,
+                    OverlayShown { overlay: lower, on_close: Some(on_lower_close) }
+                }
+                crate::dialog::DialogRoot {
+                    default_open: true,
+                    // Non-dismissible Modal passes `on_close: None` inside DialogRoot.
+                    OverlayShown { overlay: upper, on_close: None }
+                }
+            }
+        }
+
+        let mut vdom = VirtualDom::new(App);
+        vdom.rebuild_in_place();
+        vdom.render_immediate(&mut dioxus::core::NoOpMutations);
+
+        assert!(
+            request_close_topmost(),
+            "non-dismissible top dialog must consume dismissal instead of falling through"
+        );
+        assert!(
+            !LOWER_CLOSED.with(|c| c.get()),
+            "lower overlay must not be dismissed while a non-dismissible dialog sits above it"
+        );
+
+        let (lower_id, upper_id) = IDS.with(|c| c.get());
+        if let Some(id) = upper_id {
+            leave(id);
+        }
+        if let Some(id) = lower_id {
+            leave(id);
+        }
+    }
+
+    #[test]
+    fn custom_non_dialog_overlay_still_falls_through_to_external_handler() {
+        let (lower_id, _) = enter_new(50);
+        let (upper_id, _) = enter_new(50);
+
+        assert!(
+            !request_close_topmost(),
+            "non-dialog overlays without on_close leave dismissal to caller-managed handlers"
+        );
+
+        leave(upper_id);
+        leave(lower_id);
     }
 }

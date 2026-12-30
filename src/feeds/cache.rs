@@ -31,11 +31,12 @@ pub fn push_optimistic_feed_item(item: FeedItem) {
     nostrblue_core::lifecycle::bump_optimistic_feed_rev();
 }
 
-/// Drop every optimistic feed insert. Called at logout: the items are the
-/// account's own posts, shown as pending until the relays echo them back,
-/// and must not stay in the next account's feeds.
+/// Drop every optimistic feed insert and clear persisted feed index caches.
+/// Called at logout: optimistic items and WoT-scoped feed caches belong to the
+/// departing account and must not leak into the next session.
 pub fn clear_optimistic_feed_items() {
     OPTIMISTIC_FEED_INSERTS.write().clear();
+    clear_all_feed_caches();
 }
 
 /// Synchronously remove matching NIP-09 deleted events from optimistic feed
@@ -251,11 +252,38 @@ struct FeedIndexManifest {
     keys: Vec<(String, u64)>,
 }
 
+static FEED_CACHE_LOGOUT_HOOK: std::sync::Once = std::sync::Once::new();
+
+fn on_logout_clear_feed_caches(_pubkey: Option<&str>) {
+    clear_all_feed_caches();
+}
+
+fn ensure_logout_hook_registered() {
+    FEED_CACHE_LOGOUT_HOOK.call_once(|| {
+        nostrblue_core::lifecycle::register_logout_sync_hook(on_logout_clear_feed_caches);
+    });
+}
+
+/// Remove every persisted feed index record and its LRU manifest from
+/// `platform::storage`. Invoked automatically on logout so cached Home,
+/// Photos, and WoT-filtered feeds never survive logout or cross accounts.
+pub fn clear_all_feed_caches() {
+    if let Ok(manifest) = storage::get::<FeedIndexManifest>(FEED_INDEX_MANIFEST_KEY) {
+        for (storage_key, _) in manifest.keys {
+            let _ = storage::delete(&storage_key);
+        }
+    }
+    let _ = storage::delete_by_prefix(FEED_INDEX_PREFIX);
+    let _ = storage::delete(FEED_INDEX_MANIFEST_KEY);
+}
+
 fn read_index_record(key: &FeedCacheKey) -> Option<FeedIndexRecord> {
+    ensure_logout_hook_registered();
     storage::get::<FeedIndexRecord>(&key.storage_key()).ok()
 }
 
 fn write_index_record(key: &FeedCacheKey, record: &FeedIndexRecord) -> Result<(), String> {
+    ensure_logout_hook_registered();
     let storage_key = key.storage_key();
     storage::set(&storage_key, record)?;
 
@@ -521,5 +549,35 @@ mod tests {
         assert_eq!(merged.len(), 2);
         assert_eq!(merged[0].event().id, newer.id);
         assert_eq!(merged[1].event().id, old.id);
+    }
+
+    #[test]
+    #[cfg(not(feature = "web"))]
+    fn clear_all_feed_caches_removes_persisted_indices_and_manifest() {
+        let keys = Keys::generate();
+        let ev = EventBuilder::new(Kind::TextNote, "cached note")
+            .custom_created_at(Timestamp::from(500))
+            .finalize(&keys)
+            .unwrap();
+        let record = build_index_record(&[FeedItem::original(ev)], 600);
+        let key_home = FeedCacheKey::Global.with_fingerprint("v1:wot1:alice");
+        let key_photos = FeedCacheKey::PhotosGlobal.with_fingerprint("wot:alice");
+
+        write_index_record(&key_home, &record).expect("write home index");
+        write_index_record(&key_photos, &record).expect("write photos index");
+        assert!(read_index_record(&key_home).is_some());
+        assert!(read_index_record(&key_photos).is_some());
+
+        clear_all_feed_caches();
+
+        assert!(read_index_record(&key_home).is_none());
+        assert!(read_index_record(&key_photos).is_none());
+        assert!(storage::get::<FeedIndexManifest>(FEED_INDEX_MANIFEST_KEY).is_err());
+    }
+
+    #[test]
+    fn logout_hook_registration_and_clear_is_safe_on_all_targets() {
+        ensure_logout_hook_registered();
+        clear_all_feed_caches();
     }
 }

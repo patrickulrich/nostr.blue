@@ -20,8 +20,9 @@ use nostrblue_core::lifecycle::{
 use nostrblue_core::route_paths;
 use nostrblue_protocol::CompactSortExt;
 use nostrblue_protocol::marmot_types::{
-    DecryptedMarmotMessage, GroupLifecycle, KIND_INNER_CHAT_RUMOR, KIND_INNER_POLL,
-    KIND_INNER_SYSTEM, KIND_INNER_THREAD_REPLY,
+    DecryptedMarmotMessage, GroupLifecycle, KIND_INNER_ADMIN_REMOVE, KIND_INNER_CHAT_RUMOR,
+    KIND_INNER_DELETE, KIND_INNER_EDIT, KIND_INNER_POLL, KIND_INNER_SYSTEM,
+    KIND_INNER_THREAD_REPLY,
 };
 use nostrblue_protocol::messaging_types::{
     ChatFeedType, UnifiedChatAvatar, UnifiedChatBucket, UnifiedChatId, sanitize_chat_preview,
@@ -49,6 +50,120 @@ fn is_countable_marmot_unread_kind(kind: u16) -> bool {
         kind,
         KIND_INNER_CHAT_RUMOR | KIND_INNER_THREAD_REPLY | KIND_INNER_POLL
     )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MarmotDeletionKind {
+    Author,
+    Admin,
+}
+
+fn marmot_event_id_is_valid(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn parse_marmot_admin_remove_target(tags: &[Vec<String>], content: &str) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Decision {
+        v: u8,
+        action: String,
+    }
+    let decision: Decision = serde_json::from_str(content).ok()?;
+    if decision.v != 1 || decision.action != "remove" {
+        return None;
+    }
+    let mut targets: Vec<String> = tags
+        .iter()
+        .filter(|t| t.first().map(String::as_str) == Some("e"))
+        .map(|t| t.get(1).filter(|id| marmot_event_id_is_valid(id)).cloned())
+        .collect::<Option<Vec<_>>>()?;
+    (targets.len() == 1).then(|| targets.remove(0))
+}
+
+type MarmotDeletionsAndEdits<'a> = (
+    HashMap<String, MarmotDeletionKind>,
+    HashMap<String, (u64, &'a str, &'a str)>,
+);
+
+/// Resolve verified author/admin deletions and latest author edits over a
+/// group's decrypted messages so unified inbox previews never leak tombstoned
+/// or superseded plaintext and deleted messages never inflate unread badges.
+fn resolve_marmot_deletions_and_edits<'a>(
+    valid_msgs: &[&'a DecryptedMarmotMessage],
+) -> MarmotDeletionsAndEdits<'a> {
+    let mut by_id: HashMap<String, &'a DecryptedMarmotMessage> =
+        HashMap::with_capacity(valid_msgs.len());
+    for m in valid_msgs {
+        by_id.insert(m.event_id.to_ascii_lowercase(), m);
+    }
+
+    let mut deletions: HashMap<String, MarmotDeletionKind> = HashMap::new();
+    let mut latest_edits: HashMap<String, (u64, &'a str, &'a str)> = HashMap::new();
+
+    for m in valid_msgs {
+        match m.kind {
+            KIND_INNER_DELETE => {
+                for tag in &m.tags {
+                    if tag.first().map(String::as_str) == Some("e")
+                        && let Some(raw_target) = tag.get(1)
+                        && !raw_target.is_empty()
+                    {
+                        let target_key = raw_target.to_ascii_lowercase();
+                        let author_matches = by_id.get(&target_key).is_some_and(|orig| {
+                            orig.sender_pubkey_hex
+                                .eq_ignore_ascii_case(&m.sender_pubkey_hex)
+                        });
+                        if author_matches {
+                            deletions
+                                .entry(target_key)
+                                .or_insert(MarmotDeletionKind::Author);
+                        }
+                    }
+                }
+            }
+            KIND_INNER_ADMIN_REMOVE => {
+                if m.moderation_grant == Some(true)
+                    && let Some(target_id) = parse_marmot_admin_remove_target(&m.tags, &m.content)
+                {
+                    deletions.insert(target_id, MarmotDeletionKind::Admin);
+                }
+            }
+            KIND_INNER_EDIT => {
+                if let Some(raw_target) = m
+                    .tags
+                    .iter()
+                    .find(|t| t.first().map(String::as_str) == Some("e"))
+                    .and_then(|t| t.get(1))
+                    .filter(|s| !s.is_empty())
+                {
+                    let target_key = raw_target.to_ascii_lowercase();
+                    let author_matches = by_id.get(&target_key).is_none_or(|orig| {
+                        orig.sender_pubkey_hex
+                            .eq_ignore_ascii_case(&m.sender_pubkey_hex)
+                    });
+                    if author_matches {
+                        let cand = (m.created_at, m.event_id.as_str(), m.content.as_str());
+                        let replace = match latest_edits.get(&target_key) {
+                            None => true,
+                            Some(&(prev_ts, prev_id, _)) => {
+                                (cand.0, cand.1) >= (prev_ts, prev_id)
+                            }
+                        };
+                        if replace {
+                            latest_edits.insert(target_key, cand);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    (deletions, latest_edits)
 }
 
 fn marmot_message_mentions_pubkey(msg: &DecryptedMarmotMessage, pubkey_hex: &str) -> bool {
@@ -331,18 +446,33 @@ fn build_marmot_rows(
             .get(&room_key)
             .copied()
             .unwrap_or(0);
+        let valid_msgs: Vec<&DecryptedMarmotMessage> = msgs
+            .iter()
+            .filter(|m| !m.invalidated && !m.expires_at.is_some_and(|exp| exp <= now))
+            .collect();
+        let (deletions, latest_edits) = resolve_marmot_deletions_and_edits(&valid_msgs);
+
         let mut unread_count = 0u32;
         let mut unread_mention_count = 0u32;
         let mut latest_visible: Option<&DecryptedMarmotMessage> = None;
 
-        for m in &msgs {
-            if m.invalidated || m.expires_at.is_some_and(|exp| exp <= now) {
-                continue;
-            }
+        for &m in &valid_msgs {
+            let msg_key = m.event_id.to_ascii_lowercase();
+            let deletion = deletions.get(&msg_key).copied();
             if is_visible_marmot_preview_kind(m.kind) {
-                latest_visible = Some(m);
+                let replace = match latest_visible {
+                    None => true,
+                    Some(prev) => {
+                        (m.created_at, m.event_id.as_str())
+                            >= (prev.created_at, prev.event_id.as_str())
+                    }
+                };
+                if replace {
+                    latest_visible = Some(m);
+                }
             }
-            if is_countable_marmot_unread_kind(m.kind)
+            if deletion.is_none()
+                && is_countable_marmot_unread_kind(m.kind)
                 && !m.sender_pubkey_hex.eq_ignore_ascii_case(our_hex)
                 && dms::is_countable_unread_ts_pub(m.created_at, last_read, now)
             {
@@ -355,18 +485,30 @@ fn build_marmot_rows(
 
         let (preview, preview_sender_pubkey, last_activity_ts) = if let Some(last) = latest_visible
         {
-            let text = if last.kind == KIND_INNER_POLL {
-                format!("Poll: {}", sanitize_chat_preview(&last.content, 72))
-            } else if !last.content.trim().is_empty() {
-                sanitize_chat_preview(&last.content, 80)
-            } else if last
-                .tags
-                .iter()
-                .any(|t| t.first().map(String::as_str) == Some("imeta"))
-            {
-                "Encrypted attachment".to_string()
+            let last_key = last.event_id.to_ascii_lowercase();
+            let text = if let Some(del_kind) = deletions.get(&last_key).copied() {
+                match del_kind {
+                    MarmotDeletionKind::Author => "Message deleted by author".to_string(),
+                    MarmotDeletionKind::Admin => "Message removed by admin".to_string(),
+                }
             } else {
-                "Encrypted message".to_string()
+                let effective_content = latest_edits
+                    .get(&last_key)
+                    .map(|(_, _, c)| *c)
+                    .unwrap_or(last.content.as_str());
+                if last.kind == KIND_INNER_POLL {
+                    format!("Poll: {}", sanitize_chat_preview(effective_content, 72))
+                } else if !effective_content.trim().is_empty() {
+                    sanitize_chat_preview(effective_content, 80)
+                } else if last
+                    .tags
+                    .iter()
+                    .any(|t| t.first().map(String::as_str) == Some("imeta"))
+                {
+                    "Encrypted attachment".to_string()
+                } else {
+                    "Encrypted message".to_string()
+                }
             };
             (text, Some(last.sender_pubkey_hex.clone()), last.created_at)
         } else if g.lifecycle == GroupLifecycle::Disbanded {
@@ -756,6 +898,99 @@ mod tests {
                     "unsafe avatar_url {url} must not project to ImageUrl"
                 );
             }
+        });
+    }
+
+    #[test]
+    fn deleted_and_edited_marmot_messages_never_leak_plaintext_or_inflate_unreads() {
+        let vdom = VirtualDom::new(|| rsx! { div {} });
+        let rt = vdom.runtime();
+        let _guard = dioxus::core::RuntimeGuard::new(rt.clone());
+        rt.in_scope(dioxus::core::ScopeId::ROOT, || {
+            let me = "11".repeat(32);
+            let peer = "22".repeat(32);
+            let admin = "33".repeat(32);
+            let now = crate::platform::timestamp::now_secs();
+            let prefs = dms::DmPrefsData::default();
+            let empty_reads: HashMap<String, u64> = HashMap::new();
+            let empty_drafts: HashMap<String, String> = HashMap::new();
+
+            // Group 1: Author deletes a secret message (must scrub preview & exclude from unread).
+            let orig_id_1 = "aa".repeat(32);
+            let mut secret_msg = sample_msg("g_del_author", &orig_id_1, &peer, now - 20, Some(&me));
+            secret_msg.content = "TOP SECRET PLAINTEXT".to_string();
+            let mut author_del = sample_msg("g_del_author", &"ab".repeat(32), &peer, now - 10, None);
+            author_del.kind = KIND_INNER_DELETE;
+            author_del.content = String::new();
+            author_del.tags = vec![vec!["e".to_string(), orig_id_1.clone()]];
+
+            // Group 2: Admin removes a message with moderation_grant = Some(true).
+            let orig_id_2 = "bb".repeat(32);
+            let mut spam_msg = sample_msg("g_del_admin", &orig_id_2, &peer, now - 20, Some(&me));
+            spam_msg.content = "SENSITIVE REMOVED TEXT".to_string();
+            let mut admin_rem = sample_msg("g_del_admin", &"bc".repeat(32), &admin, now - 10, None);
+            admin_rem.kind = KIND_INNER_ADMIN_REMOVE;
+            admin_rem.moderation_grant = Some(true);
+            admin_rem.content = r#"{"v":1,"action":"remove"}"#.to_string();
+            admin_rem.tags = vec![vec!["e".to_string(), orig_id_2.clone()]];
+
+            // Group 3: Author edits original plaintext (preview must reflect latest edit only;
+            // unauthorized edit from another member must be ignored; unread stays 1).
+            let orig_id_3 = "cc".repeat(32);
+            let mut orig_msg = sample_msg("g_edit", &orig_id_3, &peer, now - 30, None);
+            orig_msg.content = "SECRET TYPO ORIGINAL".to_string();
+            let mut valid_edit = sample_msg("g_edit", &"cd".repeat(32), &peer, now - 20, None);
+            valid_edit.kind = KIND_INNER_EDIT;
+            valid_edit.content = "Clean edited message".to_string();
+            valid_edit.tags = vec![vec!["e".to_string(), orig_id_3.clone()]];
+            let mut forged_edit = sample_msg("g_edit", &"ce".repeat(32), &admin, now - 10, None);
+            forged_edit.kind = KIND_INNER_EDIT;
+            forged_edit.content = "FORGED HIJACK".to_string();
+            forged_edit.tags = vec![vec!["e".to_string(), orig_id_3.clone()]];
+
+            *MARMOT_GROUPS.write() = vec![
+                sample_group("g_del_author"),
+                sample_group("g_del_admin"),
+                sample_group("g_edit"),
+            ];
+            let store = MARMOT_MESSAGES.resolve();
+            store.insert_entry("g_del_author".to_string(), vec![secret_msg, author_del]);
+            store.insert_entry("g_del_admin".to_string(), vec![spam_msg, admin_rem]);
+            store.insert_entry(
+                "g_edit".to_string(),
+                vec![orig_msg, valid_edit, forged_edit],
+            );
+
+            let rows = build_marmot_rows(&me, &prefs, &empty_reads, &empty_drafts);
+            let r_author = rows
+                .iter()
+                .find(|r| r.id == UnifiedChatId::Marmot("g_del_author".to_string()))
+                .unwrap();
+            assert_eq!(r_author.preview, "Message deleted by author");
+            assert!(!r_author.preview.contains("TOP SECRET"));
+            assert_eq!(r_author.unread_count, 0);
+            assert_eq!(r_author.unread_mention_count, 0);
+
+            let r_admin = rows
+                .iter()
+                .find(|r| r.id == UnifiedChatId::Marmot("g_del_admin".to_string()))
+                .unwrap();
+            assert_eq!(r_admin.preview, "Message removed by admin");
+            assert!(!r_admin.preview.contains("SENSITIVE"));
+            assert_eq!(r_admin.unread_count, 0);
+            assert_eq!(r_admin.unread_mention_count, 0);
+
+            let r_edit = rows
+                .iter()
+                .find(|r| r.id == UnifiedChatId::Marmot("g_edit".to_string()))
+                .unwrap();
+            assert_eq!(r_edit.preview, "Clean edited message");
+            assert!(!r_edit.preview.contains("SECRET TYPO"));
+            assert!(!r_edit.preview.contains("FORGED"));
+            assert_eq!(r_edit.unread_count, 1);
+
+            store.clear_entries();
+            *MARMOT_GROUPS.write() = Vec::new();
         });
     }
 }
