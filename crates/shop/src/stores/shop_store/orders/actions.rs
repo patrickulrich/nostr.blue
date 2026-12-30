@@ -1,21 +1,40 @@
 //! Order placement, payment receipts, seller invoicing, causal reopens,
 //! digital delivery, buyer pending-order cancel, and Event Market handoff actions.
+//!
+//! Delivery invariant (`P1-156`): every outbound order mutation sends the NIP-17
+//! gift wrap and awaits recipient relay ACK FIRST, captures the real 64-hex
+//! `rumor.id` (`P1-153`), records the rumor durably in `ShopDatabase`, and ONLY
+//! then mutates local `BUYER_ORDERS`/`SELLER_ORDERS` state.
 
 use super::codec::{
-    build_order_message_tags, send_gift_wrapped_rumor, validate_payment_proof, OrderMessageContent,
+    build_order_message_tags, canonical_payment_medium, canonicalize_shipping_coord,
+    is_valid_scruplepay_settled_proof, normalize_type2_payment_option, send_gift_wrapped_rumor,
+    validate_payment_proof, OrderMessageContent,
 };
-use super::sync::push_timeline_entry;
+use super::sync::{
+    active_future_market_ready_event_id, pending_type2_amount_update, persist_local_order_rumor,
+    push_timeline_entry, resolve_order_causal_status,
+};
 use super::*;
-use crate::utils::nip99::{OrderMessageKind, OrderTimelineEntry};
+use crate::stores::shop_database::composite_order_key;
+use crate::utils::nip99::{sanitize_commerce_http_url, OrderMessageKind, OrderTimelineEntry};
 use nostrblue_protocol::nip99_commerce::{
-    compute_event_receipt_commitment, format_pickup_claim_code,
+    build_event_order_tags_v2, build_future_market_handoff_rumor_parts,
+    compute_pickup_claim_commitment, decode_pickup_claim_qr_payload, derive_pickup_claim_bundle,
+    derive_pickup_claim_ref, format_pickup_claim_code, is_valid_nostr_event_id_hex,
+    parse_coord_parts, try_build_reopen_status_tags, verify_event_receipt_commitment,
+    verify_pickup_claim_preimage, verify_pickup_claim_preimage_for_market, EventOrderTagsInput,
+    FutureMarketHandoffKind, FutureMarketHandoffRumor, WIRE_TAG_OPENMARKETS,
 };
 
-/// Send an encrypted order message to a recipient via NIP-17 gift wrap.
-pub async fn send_order_message(
+/// Send an encrypted Kind-16 order message with optional validated extra tags (e.g. Open
+/// Markets v2 `event_market` + embedded `evidence`), returning
+/// `(real_64_hex_rumor_id, finalized_rumor)`.
+pub(super) async fn send_order_message_internal(
     recipient_pubkey: &str,
     content: OrderMessageContent,
-) -> Result<String> {
+    extra_tags: Vec<Tag>,
+) -> Result<(String, nostr::event::UnsignedEvent)> {
     let client = nostr_client::NOSTR_CLIENT
         .read()
         .as_ref()
@@ -32,13 +51,40 @@ pub async fn send_order_message(
         .map_err(|e| format!("Failed to get sender pubkey: {}", e))?;
     let message_json = serde_json::to_string(&content)
         .map_err(|e| format!("Failed to serialize order message: {}", e))?;
+
     let order_tags = {
         let mut t = build_order_message_tags(&content);
-        if !t.iter().any(|tag| tag.kind() == "p") {
-            t.push(Tag::public_key(recipient_pk));
+        if !extra_tags.is_empty() {
+            // Strip any base tags that `extra_tags` authoritatively replaces (such as 2-element
+            // `event_market`/`event_occurrence` replaced by 3-element v2 tags, or `reopens`).
+            let override_kinds: HashSet<&str> = extra_tags.iter().map(|tag| tag.kind()).collect();
+            t.retain(|tag| {
+                let k = tag.kind();
+                !(override_kinds.contains(k)
+                    && matches!(
+                        k,
+                        "event_market"
+                            | "event_occurrence"
+                            | "event_schedule"
+                            | "event_auth"
+                            | "event_assignment"
+                            | "fulfillment"
+                            | "claim"
+                            | "evidence"
+                            | "reopens"
+                            | "p"
+                    )
+                    || (override_kinds.contains(WIRE_TAG_OPENMARKETS)
+                        && k == WIRE_TAG_OPENMARKETS))
+            });
+            t.extend(extra_tags);
         }
+        // Enforce strictly one `p` tag matching `recipient_pk` (two-party participant invariant).
+        t.retain(|tag| tag.kind() != "p");
+        t.push(Tag::public_key(recipient_pk));
         t
     };
+
     let rumor = {
         use nostr::event::FinalizeUnsignedEvent;
         let mut rumor = EventBuilder::new(Kind::Custom(KIND_ORDER_MESSAGE), message_json)
@@ -47,19 +93,36 @@ pub async fn send_order_message(
         rumor.ensure_id();
         rumor
     };
+    let rumor_id = rumor
+        .id
+        .ok_or("Failed to compute deterministic rumor ID")?
+        .to_hex()
+        .to_ascii_lowercase();
+
     send_gift_wrapped_rumor(
         &client,
         &signer,
         recipient_pk,
         sender_pk,
-        rumor,
+        rumor.clone(),
         "order message",
     )
     .await?;
-    Ok(content.order_id)
+    Ok((rumor_id, rumor))
 }
 
-/// Send a Kind 17 payment receipt to merchant via NIP-17 gift wrap.
+/// Send an encrypted Kind-16 order message to a recipient via NIP-17 gift wrap,
+/// returning the real 64-character hex `rumor.id` (`P1-153`).
+pub async fn send_order_message(
+    recipient_pubkey: &str,
+    content: OrderMessageContent,
+) -> Result<String> {
+    let (rumor_id, _) = send_order_message_internal(recipient_pubkey, content, Vec::new()).await?;
+    Ok(rumor_id)
+}
+
+/// Send a Kind 17 payment receipt to merchant via NIP-17 gift wrap, returning the real
+/// 64-character hex `rumor.id`.
 pub async fn send_payment_receipt(
     merchant_pubkey: &str,
     order_id: &str,
@@ -80,9 +143,13 @@ pub async fn send_payment_receipt(
     .await
 }
 
-/// Currency-aware Kind 17 payment receipt builder emitting a market-spec 4-element
-/// `["payment", payment_method, medium_reference, proof]` tag and
-/// `["amount", "<amount>", "<currency_unit>"]`.
+/// Currency-aware Kind 17 payment receipt builder emitting:
+/// - Canonical medium (`"ecash"` not `"cashu"`) on 4-element `["payment", medium, ref, proof]`
+/// - Strictly 2-element `["amount", "<sats>"]` for BTC receipts (`P1-115`)
+/// - 2-element `["amount", "<minor>"]` + explicit `["currency", "grains"|"bch-sat"]` for
+///   Scruple / BCH receipts (`P1-115`)
+///
+/// Returns the real 64-character hex `rumor.id` (`P1-153`).
 pub async fn send_payment_receipt_with_currency(
     merchant_pubkey: &str,
     order_id: &str,
@@ -92,6 +159,28 @@ pub async fn send_payment_receipt_with_currency(
     medium_reference: &str,
     proof: &str,
 ) -> Result<String> {
+    let (rumor_id, _) = send_payment_receipt_internal(
+        merchant_pubkey,
+        order_id,
+        amount_minor,
+        currency_unit,
+        payment_method,
+        medium_reference,
+        proof,
+    )
+    .await?;
+    Ok(rumor_id)
+}
+
+async fn send_payment_receipt_internal(
+    merchant_pubkey: &str,
+    order_id: &str,
+    amount_minor: u64,
+    currency_unit: &str,
+    payment_method: &str,
+    medium_reference: &str,
+    proof: &str,
+) -> Result<(String, nostr::event::UnsignedEvent)> {
     let client = nostr_client::NOSTR_CLIENT
         .read()
         .as_ref()
@@ -106,20 +195,22 @@ pub async fn send_payment_receipt_with_currency(
         .ok_or("Failed to get signer: no signer available")?;
     let sender_pk = crate::stores::nostr_client::get_cached_pubkey()
         .map_err(|e| format!("Failed to get sender pubkey: {}", e))?;
-    let amount_label = if currency_unit.eq_ignore_ascii_case("grains") {
+    let unit_low = currency_unit.trim().to_ascii_lowercase();
+    let is_grains = unit_low == "grains" || unit_low == "xsl";
+    let is_bch = unit_low == "bch-sat" || unit_low == "bch_sat" || unit_low == "bch";
+    let wire_medium = canonical_payment_medium(payment_method);
+    let amount_label = if is_grains {
         nostrblue_protocol::scruple_tips::format_scruple_auto(amount_minor)
-    } else if currency_unit.eq_ignore_ascii_case("bch-sat")
-        || currency_unit.eq_ignore_ascii_case("bch_sat")
-    {
+    } else if is_bch {
         nostrblue_protocol::bch_tips::format_bch_auto(amount_minor)
     } else {
         format!("{amount_minor} sats")
     };
     let content = format!(
         "Payment receipt for order {} - {} via {}",
-        order_id, amount_label, payment_method,
+        order_id, amount_label, wire_medium,
     );
-    let tags = vec![
+    let mut tags = vec![
         Tag::public_key(recipient_pk),
         Tag::custom("alt", vec!["Payment receipt".to_string()]),
         Tag::custom("subject", vec!["order-receipt".to_string()]),
@@ -127,16 +218,20 @@ pub async fn send_payment_receipt_with_currency(
         Tag::custom(
             "payment",
             vec![
-                payment_method.to_string(),
+                wire_medium,
                 medium_reference.to_string(),
                 proof.to_string(),
             ],
         ),
-        Tag::custom(
-            "amount",
-            vec![amount_minor.to_string(), currency_unit.to_string()],
-        ),
+        // Market-spec 2-element `["amount", "<value>"]` (`P1-115`)
+        Tag::custom("amount", vec![amount_minor.to_string()]),
     ];
+    if is_grains {
+        tags.push(Tag::custom("currency", vec!["grains".to_string()]));
+    } else if is_bch {
+        tags.push(Tag::custom("currency", vec!["bch-sat".to_string()]));
+    }
+
     let rumor = {
         use nostr::event::FinalizeUnsignedEvent;
         let mut rumor = EventBuilder::new(Kind::Custom(KIND_PAYMENT_RECEIPT), &content)
@@ -145,37 +240,171 @@ pub async fn send_payment_receipt_with_currency(
         rumor.ensure_id();
         rumor
     };
+    let rumor_id = rumor
+        .id
+        .ok_or("Failed to compute payment receipt rumor ID")?
+        .to_hex()
+        .to_ascii_lowercase();
     send_gift_wrapped_rumor(
         &client,
         &signer,
         recipient_pk,
         sender_pk,
-        rumor,
+        rumor.clone(),
         "payment receipt",
     )
     .await?;
-    Ok(order_id.to_string())
+    Ok((rumor_id, rumor))
 }
 
-fn generate_pickup_claim_pair(
-    first_item: Option<&CartItem>,
-    order_id: &str,
+/// Generated Open Markets v2 pickup claim material for a buyer order (`P1-164`).
+/// `claim_secret` stays strictly device-local on the buyer's `ShopOrder` and is
+/// NEVER transmitted in any Nostr rumor.
+#[derive(Clone, Debug, Default)]
+struct GeneratedPickupClaim {
+    /// Device-local secret preimage (NEVER sent over the wire).
+    claim_secret: Option<String>,
+    /// Commitment hash sent in the order rumor (`sha256([domain, 2, "commitment", secret])`).
+    commitment: Option<String>,
+    /// Privacy-preserving Event Market `claimRef` (`["claim", claim_ref]`).
+    claim_ref: Option<String>,
+    /// Human-readable `XXXX-XXXX-XXXX` lookup code.
+    display_code: Option<String>,
+}
+
+/// Locate the actual pickup / Event Market item for a merchant across ALL of their cart
+/// items rather than arbitrarily inspecting `first_item` (`P1-165`).
+fn find_merchant_pickup_item<'a>(
+    items: &'a [CartItem],
     merchant_pubkey: &str,
-) -> (Option<String>, Option<String>) {
-    let is_pickup = first_item.is_some_and(|i| {
-        i.fulfillment_mode.as_deref() == Some("pickup") || i.event_market_coord.is_some()
-    });
-    if !is_pickup {
-        return (None, None);
-    }
-    let secret = crate::utils::format::generate_unique_id();
-    let commitment = compute_event_receipt_commitment(order_id, merchant_pubkey, &secret);
-    let code = format_pickup_claim_code(&commitment);
-    (Some(code), Some(commitment))
+    asset_filter: Option<crate::services::payments::asset::PaymentAsset>,
+) -> Option<&'a CartItem> {
+    items.iter().find(|i| {
+        i.product.pubkey == merchant_pubkey
+            && asset_filter.is_none_or(|a| item_payment_asset(i) == a)
+            && (i.event_market_coord.is_some()
+                || i.fulfillment_mode.as_deref() == Some("pickup"))
+    })
 }
 
-/// Per-merchant checkout metadata (exact paid total including shipping + quote snapshot)
-/// passed from direct checkout into Kind-16 `OrderCreation` & Kind-17 `PaymentReceipt`.
+/// Find the first selected shipping option across all cart items for a merchant.
+fn find_merchant_shipping_selection(
+    items: &[CartItem],
+    merchant_pubkey: &str,
+    asset_filter: Option<crate::services::payments::asset::PaymentAsset>,
+) -> Option<String> {
+    items
+        .iter()
+        .filter(|i| {
+            i.product.pubkey == merchant_pubkey
+                && asset_filter.is_none_or(|a| item_payment_asset(i) == a)
+        })
+        .find_map(|i| i.selected_shipping.clone())
+}
+
+/// Generate a 256-bit random `claim_secret` and derive the Open Markets v2
+/// [`GeneratedPickupClaim`] (using `derive_pickup_claim_bundle` for Event Markets or
+/// `compute_pickup_claim_commitment` for non-event in-person pickup) (`P1-164`).
+fn generate_pickup_claim_info(
+    pickup_item: Option<&CartItem>,
+    event_tags: Option<&EventOrderTagsInput>,
+    merchant_pubkey: &str,
+) -> GeneratedPickupClaim {
+    let market_coord = event_tags
+        .map(|t| t.market_coordinate.as_str())
+        .or_else(|| pickup_item.and_then(|i| i.event_market_coord.as_deref()));
+    let occurrence_coord = event_tags
+        .map(|t| t.occurrence_coordinate.as_str())
+        .or_else(|| pickup_item.and_then(|i| i.event_occurrence_coord.as_deref()));
+    let fulfillment = event_tags
+        .map(|t| t.fulfillment_mode.as_str())
+        .or_else(|| pickup_item.and_then(|i| i.fulfillment_mode.as_deref()));
+
+    let is_pickup = fulfillment.is_some_and(|f| f.eq_ignore_ascii_case("pickup"))
+        || market_coord.is_some();
+    if !is_pickup {
+        return GeneratedPickupClaim::default();
+    }
+
+    // 256 bits of CSPRNG hex via two UUID v4 values (works on WASM and native, zero std::time).
+    let claim_secret = format!(
+        "{:032x}{:032x}",
+        uuid::Uuid::new_v4().as_u128(),
+        uuid::Uuid::new_v4().as_u128()
+    );
+
+    if let (Some(mkt), Some(occ)) = (market_coord, occurrence_coord)
+        && let Ok(bundle) = derive_pickup_claim_bundle(&claim_secret, mkt, occ, merchant_pubkey)
+    {
+        return GeneratedPickupClaim {
+            claim_secret: Some(bundle.claim_secret),
+            commitment: Some(bundle.commitment),
+            claim_ref: Some(bundle.claim_ref),
+            display_code: Some(bundle.display_code),
+        };
+    }
+
+    if let Ok(commitment) = compute_pickup_claim_commitment(&claim_secret) {
+        let display_code = format_pickup_claim_code(&commitment);
+        return GeneratedPickupClaim {
+            claim_secret: Some(claim_secret),
+            commitment: Some(commitment),
+            claim_ref: None,
+            display_code: Some(display_code),
+        };
+    }
+
+    GeneratedPickupClaim::default()
+}
+
+/// Build validated Open Markets v2 Event Market order tags from `meta.event_order_tags`,
+/// injecting `claim_ref` when generated locally (`P1-163`, `P1-164`).
+fn build_event_extra_tags(
+    meta: Option<&MerchantCheckoutMeta>,
+    claim: &GeneratedPickupClaim,
+) -> Result<Vec<Tag>> {
+    let Some(mut evt_input) = meta.and_then(|m| m.event_order_tags.clone()) else {
+        return Ok(Vec::new());
+    };
+    if evt_input.claim_ref.is_none() {
+        evt_input.claim_ref = claim.claim_ref.clone();
+    }
+    build_event_order_tags_v2(&evt_input)
+}
+
+/// Apply shipping quote & organizer fee fields from `MerchantCheckoutMeta` onto an
+/// `OrderMessageContent` payload (`P1-26`).
+fn apply_meta_to_order_message(
+    order_msg: &mut OrderMessageContent,
+    meta: Option<&MerchantCheckoutMeta>,
+    claim: &GeneratedPickupClaim,
+) {
+    if let Some(ref cref) = claim.claim_ref {
+        *order_msg = order_msg.clone().with_pickup_claim_ref(Some(cref));
+    }
+    let Some(m) = meta else {
+        return;
+    };
+    if m.organizer_fee_sats.is_some() || m.organizer_fee_proof.is_some() {
+        *order_msg = order_msg
+            .clone()
+            .with_organizer_fee(m.organizer_fee_sats, m.organizer_fee_proof.as_deref());
+    }
+    if let Some(obj) = order_msg.payload.as_object_mut() {
+        if let Some(sc) = m.shipping_cost_minor {
+            obj.insert("shipping_cost_minor".into(), sc.into());
+        }
+        if let Some(ref curr) = m.shipping_currency {
+            obj.insert("shipping_currency".into(), curr.clone().into());
+        }
+        if let Some(ref qj) = m.shipping_quote_json {
+            obj.insert("shipping_quote_json".into(), qj.clone().into());
+        }
+    }
+}
+
+/// Per-merchant checkout metadata passed from direct or pay-later checkout into
+/// Kind-16 `OrderCreation` & Kind-17 `PaymentReceipt` (shared contract across checkout & orders).
 #[derive(Clone, Debug, Default)]
 pub struct MerchantCheckoutMeta {
     pub total_minor: Option<u64>,
@@ -183,6 +412,12 @@ pub struct MerchantCheckoutMeta {
     pub shipping_cost_minor: Option<u64>,
     pub shipping_currency: Option<String>,
     pub shipping_quote_json: Option<String>,
+    pub payment_method_override: Option<String>,
+    pub payment_reference_override: Option<String>,
+    pub organizer_fee_sats: Option<u64>,
+    pub organizer_fee_proof: Option<String>,
+    pub event_order_tags: Option<nostrblue_protocol::nip99_commerce::EventOrderTagsInput>,
+    pub order_id_override: Option<String>,
 }
 
 /// Create and place a BTC/Lightning/Cashu shop order with one payment proof per merchant.
@@ -196,13 +431,15 @@ pub async fn create_shop_order_with_proofs(
     merchant_meta: HashMap<String, MerchantCheckoutMeta>,
 ) -> Result<String> {
     let buyer_pubkey = nostr_client::get_cached_pubkey()
-        .map(|pk| pk.to_hex())
+        .map(|pk| pk.to_hex().to_ascii_lowercase())
         .map_err(|_| "Cannot checkout - not authenticated".to_string())?;
     if items.is_empty() {
         return Err("Cannot create order with no items".to_string());
     }
-    validate_payment_proof(payment_method, payment_proof)?;
-    let order_id = crate::utils::format::generate_unique_id();
+    if merchant_proofs.is_empty() {
+        validate_payment_proof(payment_method, payment_proof)?;
+    }
+    let base_order_id = crate::utils::format::generate_unique_id();
     let mut merchants: HashMap<String, (Vec<OrderItem>, u64)> = HashMap::new();
     for item in &items {
         let merchant_pubkey = item.product.pubkey.clone();
@@ -218,7 +455,12 @@ pub async fn create_shop_order_with_proofs(
         })?;
         let item_total = price_sats
             .checked_mul(item.quantity as u64)
-            .ok_or_else(|| format!("Arithmetic overflow calculating total for '{}'", item.product.title))?;
+            .ok_or_else(|| {
+                format!(
+                    "Arithmetic overflow calculating total for '{}'",
+                    item.product.title
+                )
+            })?;
         let entry = merchants
             .entry(merchant_pubkey)
             .or_insert((Vec::new(), 0u64));
@@ -228,24 +470,54 @@ pub async fn create_shop_order_with_proofs(
             .checked_add(item_total)
             .ok_or_else(|| "Arithmetic overflow calculating merchant subtotal".to_string())?;
     }
-    let medium_reference = match payment_method {
-        "cashu" => "ecash".to_string(),
-        "lightning" => "lightning".to_string(),
-        "bitcoin" => "bitcoin".to_string(),
-        _ => payment_method.to_string(),
-    };
+
     let merchant_count = merchants.len();
     let now = now_secs();
     let mut created_orders = Vec::with_capacity(merchant_count);
+    let mut primary_return_order_id: Option<String> = None;
 
     for (merchant_pubkey, (merchant_items, item_subtotal)) in &merchants {
-        let merchant_order_id = if merchant_count > 1 {
-            format!("{}-{}", order_id, truncate_pubkey(merchant_pubkey))
-        } else {
-            order_id.clone()
-        };
-        let first_item = items.iter().find(|i| &i.product.pubkey == merchant_pubkey);
         let meta = merchant_meta.get(merchant_pubkey);
+        let merchant_order_id = meta
+            .and_then(|m| m.order_id_override.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                if merchant_count > 1 {
+                    format!("{}-{}", base_order_id, truncate_pubkey(merchant_pubkey))
+                } else {
+                    base_order_id.clone()
+                }
+            });
+        if primary_return_order_id.is_none() {
+            primary_return_order_id = Some(merchant_order_id.clone());
+        }
+
+        let eff_method = meta
+            .and_then(|m| m.payment_method_override.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(payment_method);
+        let merchant_proof = merchant_proofs
+            .get(merchant_pubkey)
+            .cloned()
+            .unwrap_or_else(|| payment_proof.to_string());
+        validate_payment_proof(eff_method, &merchant_proof)?;
+
+        let medium_reference = meta
+            .and_then(|m| m.payment_reference_override.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| match eff_method.trim().to_ascii_lowercase().as_str() {
+                "cashu" | "ecash" => "ecash".to_string(),
+                "lightning" => "lightning".to_string(),
+                "bitcoin" => "bitcoin".to_string(),
+                other => other.to_string(),
+            });
+
+        let pickup_item = find_merchant_pickup_item(&items, merchant_pubkey, None);
         let effective_total = meta
             .and_then(|m| m.total_minor)
             .filter(|&v| v > 0)
@@ -253,9 +525,29 @@ pub async fn create_shop_order_with_proofs(
         let eff_shipping_option = meta
             .and_then(|m| m.shipping_option.clone())
             .or_else(|| shipping_option.clone())
-            .or_else(|| first_item.and_then(|i| i.selected_shipping.clone()));
-        let (claim_code, claim_commitment) =
-            generate_pickup_claim_pair(first_item, &merchant_order_id, merchant_pubkey);
+            .or_else(|| find_merchant_shipping_selection(&items, merchant_pubkey, None))
+            .map(|s| canonicalize_shipping_coord(&s))
+            .filter(|s| !s.is_empty());
+
+        let claim = generate_pickup_claim_info(
+            pickup_item,
+            meta.and_then(|m| m.event_order_tags.as_ref()),
+            merchant_pubkey,
+        );
+        let evt_extra_tags = build_event_extra_tags(meta, &claim)?;
+
+        let eff_market_coord = meta
+            .and_then(|m| m.event_order_tags.as_ref())
+            .map(|t| t.market_coordinate.clone())
+            .or_else(|| pickup_item.and_then(|i| i.event_market_coord.clone()));
+        let eff_occ_coord = meta
+            .and_then(|m| m.event_order_tags.as_ref())
+            .map(|t| t.occurrence_coordinate.clone())
+            .or_else(|| pickup_item.and_then(|i| i.event_occurrence_coord.clone()));
+        let eff_fulfillment = meta
+            .and_then(|m| m.event_order_tags.as_ref())
+            .map(|t| t.fulfillment_mode.clone())
+            .or_else(|| pickup_item.and_then(|i| i.fulfillment_mode.clone()));
 
         let mut order_msg = OrderMessageContent::new_order(
             &merchant_order_id,
@@ -265,45 +557,49 @@ pub async fn create_shop_order_with_proofs(
             eff_shipping_option.clone(),
         )
         .with_order_extras(
-            first_item.and_then(|i| i.fulfillment_mode.as_deref()),
-            first_item.and_then(|i| i.event_market_coord.as_deref()),
-            first_item.and_then(|i| i.event_occurrence_coord.as_deref()),
-            claim_code.as_deref(),
-            claim_commitment.as_deref(),
+            eff_fulfillment.as_deref(),
+            eff_market_coord.as_deref(),
+            eff_occ_coord.as_deref(),
+            claim.display_code.as_deref(),
+            claim.commitment.as_deref(),
             None,
         );
-        if let Some(m) = meta
-            && let Some(obj) = order_msg.payload.as_object_mut()
-        {
-            if let Some(sc) = m.shipping_cost_minor {
-                obj.insert("shipping_cost_minor".into(), sc.into());
-            }
-            if let Some(ref curr) = m.shipping_currency {
-                obj.insert("shipping_currency".into(), curr.clone().into());
-            }
-            if let Some(ref qj) = m.shipping_quote_json {
-                obj.insert("shipping_quote_json".into(), qj.clone().into());
-            }
-        }
-        send_order_message(merchant_pubkey, order_msg).await?;
-        let merchant_proof = merchant_proofs
-            .get(merchant_pubkey)
-            .cloned()
-            .unwrap_or_else(|| payment_proof.to_string());
-        // Per market-spec, buyer payment proofs are sent as Kind-17 PaymentReceipt (not overloaded
-        // onto Kind-16 Type-2 PaymentRequest, which is merchant -> buyer).
-        if let Err(e) = send_payment_receipt(
+        apply_meta_to_order_message(&mut order_msg, meta, &claim);
+
+        // 1. Send Kind-16 OrderCreation and await recipient relay ACK FIRST.
+        let (order_rumor_id, order_rumor) =
+            send_order_message_internal(merchant_pubkey, order_msg, evt_extra_tags).await?;
+
+        // 2. Send Kind-17 PaymentReceipt and PROPAGATE ANY ERROR (`P1-156`) so crash-recovery
+        //    receipts are never deleted when receipt delivery fails!
+        let (receipt_rumor_id, receipt_rumor) = send_payment_receipt_internal(
             merchant_pubkey,
             &merchant_order_id,
             effective_total,
-            payment_method,
+            "sat",
+            eff_method,
             &medium_reference,
             &merchant_proof,
         )
-        .await
-        {
-            log::warn!("Failed to send payment receipt: {}", e);
-        }
+        .await?;
+
+        let order_key = composite_order_key(&merchant_order_id, &buyer_pubkey, merchant_pubkey);
+        persist_local_order_rumor(
+            &order_key,
+            &merchant_order_id,
+            &buyer_pubkey,
+            merchant_pubkey,
+            &order_rumor,
+        )
+        .await;
+        persist_local_order_rumor(
+            &order_key,
+            &merchant_order_id,
+            &buyer_pubkey,
+            merchant_pubkey,
+            &receipt_rumor,
+        )
+        .await;
 
         let mut order = ShopOrder {
             order_id: merchant_order_id.clone(),
@@ -321,24 +617,40 @@ pub async fn create_shop_order_with_proofs(
             created_at: now,
             updated_at: now,
             paid_at: Some(now),
-            payment_method: Some(payment_method.to_string()),
+            payment_method: Some(eff_method.to_string()),
             payment_proof: Some(merchant_proof),
-            event_market_coord: first_item.and_then(|i| i.event_market_coord.clone()),
-            event_occurrence_coord: first_item.and_then(|i| i.event_occurrence_coord.clone()),
-            fulfillment_mode: first_item.and_then(|i| i.fulfillment_mode.clone()),
-            pickup_claim_code: claim_code,
-            pickup_receipt_commitment: claim_commitment,
+            event_market_coord: eff_market_coord,
+            event_occurrence_coord: eff_occ_coord,
+            fulfillment_mode: eff_fulfillment,
+            pickup_claim_code: claim.display_code,
+            pickup_claim_secret: claim.claim_secret,
+            pickup_claim_ref: claim.claim_ref,
+            pickup_receipt_commitment: claim.commitment,
             ..Default::default()
         };
         push_timeline_entry(
             &mut order,
             OrderTimelineEntry {
-                event_id: format!("created:{merchant_order_id}:{now}"),
+                event_id: order_rumor_id,
                 timestamp: now,
                 actor_pubkey: buyer_pubkey.clone(),
                 kind: OrderMessageKind::Order,
                 status: Some("pending".into()),
-                summary: format!("Order placed & paid via {payment_method}"),
+                summary: format!("Order placed & paid via {eff_method}"),
+                reopens_event_id: None,
+                tracking_number: None,
+                carrier: None,
+            },
+        );
+        push_timeline_entry(
+            &mut order,
+            OrderTimelineEntry {
+                event_id: receipt_rumor_id,
+                timestamp: now,
+                actor_pubkey: buyer_pubkey.clone(),
+                kind: OrderMessageKind::PaymentReceipt,
+                status: None,
+                summary: format!("Sent {eff_method} payment receipt"),
                 reopens_event_id: None,
                 tracking_number: None,
                 carrier: None,
@@ -350,7 +662,11 @@ pub async fn create_shop_order_with_proofs(
     for order in created_orders {
         add_buyer_order(order).await;
     }
-    Ok(order_id)
+    Ok(if merchant_count == 1 {
+        primary_return_order_id.unwrap_or(base_order_id)
+    } else {
+        base_order_id
+    })
 }
 
 /// Create and place a Scruple-denominated (`XSL` / `grains`) marketplace order.
@@ -364,13 +680,15 @@ pub async fn create_scruple_shop_order_with_proofs(
     merchant_meta: HashMap<String, MerchantCheckoutMeta>,
 ) -> Result<String> {
     let buyer_pubkey = nostr_client::get_cached_pubkey()
-        .map(|pk| pk.to_hex())
+        .map(|pk| pk.to_hex().to_ascii_lowercase())
         .map_err(|_| "Cannot checkout - not authenticated".to_string())?;
     if items.is_empty() {
         return Err("Cannot create order with no items".to_string());
     }
-    validate_payment_proof(payment_method, payment_proof)?;
-    let order_id = crate::utils::format::generate_unique_id();
+    if merchant_proofs.is_empty() {
+        validate_payment_proof(payment_method, payment_proof)?;
+    }
+    let base_order_id = crate::utils::format::generate_unique_id();
     let mut merchants: HashMap<String, (Vec<OrderItem>, u64)> = HashMap::new();
     for item in &items {
         let item_grains = calculate_item_total_grains(item)?;
@@ -384,20 +702,46 @@ pub async fn create_scruple_shop_order_with_proofs(
         entry.1 = entry
             .1
             .checked_add(item_grains)
-            .ok_or_else(|| "Arithmetic overflow calculating merchant Scruple subtotal".to_string())?;
+            .ok_or_else(|| {
+                "Arithmetic overflow calculating merchant Scruple subtotal".to_string()
+            })?;
     }
     let merchant_count = merchants.len();
     let now = now_secs();
     let mut created_orders = Vec::with_capacity(merchant_count);
+    let mut primary_return_order_id: Option<String> = None;
 
     for (merchant_pubkey, (merchant_items, item_subtotal_grains)) in &merchants {
-        let merchant_order_id = if merchant_count > 1 {
-            format!("{}-{}", order_id, truncate_pubkey(merchant_pubkey))
-        } else {
-            order_id.clone()
-        };
-        let first_item = items.iter().find(|i| &i.product.pubkey == merchant_pubkey);
         let meta = merchant_meta.get(merchant_pubkey);
+        let merchant_order_id = meta
+            .and_then(|m| m.order_id_override.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                if merchant_count > 1 {
+                    format!("{}-{}", base_order_id, truncate_pubkey(merchant_pubkey))
+                } else {
+                    base_order_id.clone()
+                }
+            });
+        if primary_return_order_id.is_none() {
+            primary_return_order_id = Some(merchant_order_id.clone());
+        }
+
+        let (base_medium, merchant_proof) = merchant_proofs
+            .get(merchant_pubkey)
+            .cloned()
+            .unwrap_or_else(|| (payment_method.to_string(), payment_proof.to_string()));
+        let merchant_medium = meta
+            .and_then(|m| m.payment_method_override.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or(base_medium);
+        validate_payment_proof(&merchant_medium, &merchant_proof)?;
+
+        let pickup_item = find_merchant_pickup_item(&items, merchant_pubkey, None);
         let subtotal_grains = meta
             .and_then(|m| m.total_minor)
             .filter(|&v| v > 0)
@@ -405,20 +749,42 @@ pub async fn create_scruple_shop_order_with_proofs(
         let eff_shipping_option = meta
             .and_then(|m| m.shipping_option.clone())
             .or_else(|| shipping_option.clone())
-            .or_else(|| first_item.and_then(|i| i.selected_shipping.clone()));
-        let (claim_code, claim_commitment) =
-            generate_pickup_claim_pair(first_item, &merchant_order_id, merchant_pubkey);
-        let (merchant_medium, merchant_proof) = merchant_proofs
-            .get(merchant_pubkey)
-            .cloned()
-            .unwrap_or_else(|| (payment_method.to_string(), payment_proof.to_string()));
-        let receipt_sub_medium = if merchant_medium == "scruple_ecash"
-            || merchant_proof.starts_with("scashA")
-        {
-            "ecash"
-        } else {
-            "onchain"
-        };
+            .or_else(|| find_merchant_shipping_selection(&items, merchant_pubkey, None))
+            .map(|s| canonicalize_shipping_coord(&s))
+            .filter(|s| !s.is_empty());
+
+        let claim = generate_pickup_claim_info(
+            pickup_item,
+            meta.and_then(|m| m.event_order_tags.as_ref()),
+            merchant_pubkey,
+        );
+        let evt_extra_tags = build_event_extra_tags(meta, &claim)?;
+
+        let receipt_sub_medium = meta
+            .and_then(|m| m.payment_reference_override.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                if merchant_medium == "scruple_ecash" || merchant_proof.starts_with("scashA") {
+                    "ecash"
+                } else {
+                    "onchain"
+                }
+            });
+
+        let eff_market_coord = meta
+            .and_then(|m| m.event_order_tags.as_ref())
+            .map(|t| t.market_coordinate.clone())
+            .or_else(|| pickup_item.and_then(|i| i.event_market_coord.clone()));
+        let eff_occ_coord = meta
+            .and_then(|m| m.event_order_tags.as_ref())
+            .map(|t| t.occurrence_coordinate.clone())
+            .or_else(|| pickup_item.and_then(|i| i.event_occurrence_coord.clone()));
+        let eff_fulfillment = meta
+            .and_then(|m| m.event_order_tags.as_ref())
+            .map(|t| t.fulfillment_mode.clone())
+            .or_else(|| pickup_item.and_then(|i| i.fulfillment_mode.clone()));
+
         let mut order_msg = OrderMessageContent::new_order_with_currency(
             &merchant_order_id,
             merchant_items.clone(),
@@ -430,28 +796,20 @@ pub async fn create_scruple_shop_order_with_proofs(
             eff_shipping_option.clone(),
         )
         .with_order_extras(
-            first_item.and_then(|i| i.fulfillment_mode.as_deref()),
-            first_item.and_then(|i| i.event_market_coord.as_deref()),
-            first_item.and_then(|i| i.event_occurrence_coord.as_deref()),
-            claim_code.as_deref(),
-            claim_commitment.as_deref(),
+            eff_fulfillment.as_deref(),
+            eff_market_coord.as_deref(),
+            eff_occ_coord.as_deref(),
+            claim.display_code.as_deref(),
+            claim.commitment.as_deref(),
             None,
         );
-        if let Some(m) = meta
-            && let Some(obj) = order_msg.payload.as_object_mut()
-        {
-            if let Some(sc) = m.shipping_cost_minor {
-                obj.insert("shipping_cost_minor".into(), sc.into());
-            }
-            if let Some(ref curr) = m.shipping_currency {
-                obj.insert("shipping_currency".into(), curr.clone().into());
-            }
-            if let Some(ref qj) = m.shipping_quote_json {
-                obj.insert("shipping_quote_json".into(), qj.clone().into());
-            }
-        }
-        send_order_message(merchant_pubkey, order_msg).await?;
-        let _ = send_payment_receipt_with_currency(
+        apply_meta_to_order_message(&mut order_msg, meta, &claim);
+
+        let (order_rumor_id, order_rumor) =
+            send_order_message_internal(merchant_pubkey, order_msg, evt_extra_tags).await?;
+
+        // Propagate Kind-17 receipt error (`P1-156`)!
+        let (receipt_rumor_id, receipt_rumor) = send_payment_receipt_internal(
             merchant_pubkey,
             &merchant_order_id,
             subtotal_grains,
@@ -459,6 +817,24 @@ pub async fn create_scruple_shop_order_with_proofs(
             "scruple",
             receipt_sub_medium,
             &merchant_proof,
+        )
+        .await?;
+
+        let order_key = composite_order_key(&merchant_order_id, &buyer_pubkey, merchant_pubkey);
+        persist_local_order_rumor(
+            &order_key,
+            &merchant_order_id,
+            &buyer_pubkey,
+            merchant_pubkey,
+            &order_rumor,
+        )
+        .await;
+        persist_local_order_rumor(
+            &order_key,
+            &merchant_order_id,
+            &buyer_pubkey,
+            merchant_pubkey,
+            &receipt_rumor,
         )
         .await;
 
@@ -481,22 +857,38 @@ pub async fn create_scruple_shop_order_with_proofs(
             paid_at: Some(now),
             payment_method: Some(merchant_medium),
             payment_proof: Some(merchant_proof),
-            event_market_coord: first_item.and_then(|i| i.event_market_coord.clone()),
-            event_occurrence_coord: first_item.and_then(|i| i.event_occurrence_coord.clone()),
-            fulfillment_mode: first_item.and_then(|i| i.fulfillment_mode.clone()),
-            pickup_claim_code: claim_code,
-            pickup_receipt_commitment: claim_commitment,
+            event_market_coord: eff_market_coord,
+            event_occurrence_coord: eff_occ_coord,
+            fulfillment_mode: eff_fulfillment,
+            pickup_claim_code: claim.display_code,
+            pickup_claim_secret: claim.claim_secret,
+            pickup_claim_ref: claim.claim_ref,
+            pickup_receipt_commitment: claim.commitment,
             ..Default::default()
         };
         push_timeline_entry(
             &mut order,
             OrderTimelineEntry {
-                event_id: format!("created:{merchant_order_id}:{now}"),
+                event_id: order_rumor_id,
                 timestamp: now,
                 actor_pubkey: buyer_pubkey.clone(),
                 kind: OrderMessageKind::Order,
                 status: Some("pending".into()),
                 summary: "Scruple order placed & paid".into(),
+                reopens_event_id: None,
+                tracking_number: None,
+                carrier: None,
+            },
+        );
+        push_timeline_entry(
+            &mut order,
+            OrderTimelineEntry {
+                event_id: receipt_rumor_id,
+                timestamp: now,
+                actor_pubkey: buyer_pubkey.clone(),
+                kind: OrderMessageKind::PaymentReceipt,
+                status: None,
+                summary: "Sent Scruple payment receipt".into(),
                 reopens_event_id: None,
                 tracking_number: None,
                 carrier: None,
@@ -508,7 +900,11 @@ pub async fn create_scruple_shop_order_with_proofs(
     for order in created_orders {
         add_buyer_order(order).await;
     }
-    Ok(order_id)
+    Ok(if merchant_count == 1 {
+        primary_return_order_id.unwrap_or(base_order_id)
+    } else {
+        base_order_id
+    })
 }
 
 /// Create and place a Bitcoin Cash (`BCH` / `bch-sat`) marketplace order.
@@ -524,13 +920,15 @@ pub async fn create_bch_shop_order_with_proofs(
     merchant_meta: HashMap<String, MerchantCheckoutMeta>,
 ) -> Result<String> {
     let buyer_pubkey = nostr_client::get_cached_pubkey()
-        .map(|pk| pk.to_hex())
+        .map(|pk| pk.to_hex().to_ascii_lowercase())
         .map_err(|_| "Cannot checkout - not authenticated".to_string())?;
     if items.is_empty() {
         return Err("Cannot create order with no items".to_string());
     }
-    validate_payment_proof(payment_method, payment_proof)?;
-    let order_id = crate::utils::format::generate_unique_id();
+    if merchant_proofs.is_empty() {
+        validate_payment_proof(payment_method, payment_proof)?;
+    }
+    let base_order_id = crate::utils::format::generate_unique_id();
     let mut merchants: HashMap<String, (Vec<OrderItem>, u64)> = HashMap::new();
     for item in &items {
         let entry = merchants
@@ -545,7 +943,9 @@ pub async fn create_bch_shop_order_with_proofs(
             entry.1 = entry
                 .1
                 .checked_add(item_bch)
-                .ok_or_else(|| "Arithmetic overflow calculating merchant BCH subtotal".to_string())?;
+                .ok_or_else(|| {
+                    "Arithmetic overflow calculating merchant BCH subtotal".to_string()
+                })?;
         }
     }
     for (pk, entry) in &mut merchants {
@@ -560,15 +960,38 @@ pub async fn create_bch_shop_order_with_proofs(
     let merchant_count = merchants.len();
     let now = now_secs();
     let mut created_orders = Vec::with_capacity(merchant_count);
+    let mut primary_return_order_id: Option<String> = None;
 
     for (merchant_pubkey, (merchant_items, subtotal_bch_sats)) in &merchants {
-        let merchant_order_id = if merchant_count > 1 {
-            format!("{}-{}", order_id, truncate_pubkey(merchant_pubkey))
-        } else {
-            order_id.clone()
-        };
-        let first_item = items.iter().find(|i| &i.product.pubkey == merchant_pubkey);
         let meta = merchant_meta.get(merchant_pubkey);
+        let merchant_order_id = meta
+            .and_then(|m| m.order_id_override.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                if merchant_count > 1 {
+                    format!("{}-{}", base_order_id, truncate_pubkey(merchant_pubkey))
+                } else {
+                    base_order_id.clone()
+                }
+            });
+        if primary_return_order_id.is_none() {
+            primary_return_order_id = Some(merchant_order_id.clone());
+        }
+
+        let eff_method = meta
+            .and_then(|m| m.payment_method_override.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(payment_method);
+        let merchant_proof = merchant_proofs
+            .get(merchant_pubkey)
+            .cloned()
+            .unwrap_or_else(|| payment_proof.to_string());
+        validate_payment_proof(eff_method, &merchant_proof)?;
+
+        let pickup_item = find_merchant_pickup_item(&items, merchant_pubkey, None);
         let effective_bch_sats = meta
             .and_then(|m| m.total_minor)
             .filter(|&v| v > 0)
@@ -576,13 +999,36 @@ pub async fn create_bch_shop_order_with_proofs(
         let eff_shipping_option = meta
             .and_then(|m| m.shipping_option.clone())
             .or_else(|| shipping_option.clone())
-            .or_else(|| first_item.and_then(|i| i.selected_shipping.clone()));
-        let (claim_code, claim_commitment) =
-            generate_pickup_claim_pair(first_item, &merchant_order_id, merchant_pubkey);
-        let merchant_proof = merchant_proofs
-            .get(merchant_pubkey)
-            .cloned()
-            .unwrap_or_else(|| payment_proof.to_string());
+            .or_else(|| find_merchant_shipping_selection(&items, merchant_pubkey, None))
+            .map(|s| canonicalize_shipping_coord(&s))
+            .filter(|s| !s.is_empty());
+
+        let claim = generate_pickup_claim_info(
+            pickup_item,
+            meta.and_then(|m| m.event_order_tags.as_ref()),
+            merchant_pubkey,
+        );
+        let evt_extra_tags = build_event_extra_tags(meta, &claim)?;
+
+        let medium_ref = meta
+            .and_then(|m| m.payment_reference_override.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("onchain");
+
+        let eff_market_coord = meta
+            .and_then(|m| m.event_order_tags.as_ref())
+            .map(|t| t.market_coordinate.clone())
+            .or_else(|| pickup_item.and_then(|i| i.event_market_coord.clone()));
+        let eff_occ_coord = meta
+            .and_then(|m| m.event_order_tags.as_ref())
+            .map(|t| t.occurrence_coordinate.clone())
+            .or_else(|| pickup_item.and_then(|i| i.event_occurrence_coord.clone()));
+        let eff_fulfillment = meta
+            .and_then(|m| m.event_order_tags.as_ref())
+            .map(|t| t.fulfillment_mode.clone())
+            .or_else(|| pickup_item.and_then(|i| i.fulfillment_mode.clone()));
+
         let mut order_msg = OrderMessageContent::new_order_with_currency(
             &merchant_order_id,
             merchant_items.clone(),
@@ -594,35 +1040,45 @@ pub async fn create_bch_shop_order_with_proofs(
             eff_shipping_option.clone(),
         )
         .with_order_extras(
-            first_item.and_then(|i| i.fulfillment_mode.as_deref()),
-            first_item.and_then(|i| i.event_market_coord.as_deref()),
-            first_item.and_then(|i| i.event_occurrence_coord.as_deref()),
-            claim_code.as_deref(),
-            claim_commitment.as_deref(),
+            eff_fulfillment.as_deref(),
+            eff_market_coord.as_deref(),
+            eff_occ_coord.as_deref(),
+            claim.display_code.as_deref(),
+            claim.commitment.as_deref(),
             None,
         );
-        if let Some(m) = meta
-            && let Some(obj) = order_msg.payload.as_object_mut()
-        {
-            if let Some(sc) = m.shipping_cost_minor {
-                obj.insert("shipping_cost_minor".into(), sc.into());
-            }
-            if let Some(ref curr) = m.shipping_currency {
-                obj.insert("shipping_currency".into(), curr.clone().into());
-            }
-            if let Some(ref qj) = m.shipping_quote_json {
-                obj.insert("shipping_quote_json".into(), qj.clone().into());
-            }
-        }
-        send_order_message(merchant_pubkey, order_msg).await?;
-        let _ = send_payment_receipt_with_currency(
+        apply_meta_to_order_message(&mut order_msg, meta, &claim);
+
+        let (order_rumor_id, order_rumor) =
+            send_order_message_internal(merchant_pubkey, order_msg, evt_extra_tags).await?;
+
+        // Propagate Kind-17 receipt error (`P1-156`)!
+        let (receipt_rumor_id, receipt_rumor) = send_payment_receipt_internal(
             merchant_pubkey,
             &merchant_order_id,
             effective_bch_sats,
             "bch-sat",
             "bch",
-            "onchain",
+            medium_ref,
             &merchant_proof,
+        )
+        .await?;
+
+        let order_key = composite_order_key(&merchant_order_id, &buyer_pubkey, merchant_pubkey);
+        persist_local_order_rumor(
+            &order_key,
+            &merchant_order_id,
+            &buyer_pubkey,
+            merchant_pubkey,
+            &order_rumor,
+        )
+        .await;
+        persist_local_order_rumor(
+            &order_key,
+            &merchant_order_id,
+            &buyer_pubkey,
+            merchant_pubkey,
+            &receipt_rumor,
         )
         .await;
 
@@ -645,22 +1101,38 @@ pub async fn create_bch_shop_order_with_proofs(
             paid_at: Some(now),
             payment_method: Some("bch_onchain".to_string()),
             payment_proof: Some(merchant_proof),
-            event_market_coord: first_item.and_then(|i| i.event_market_coord.clone()),
-            event_occurrence_coord: first_item.and_then(|i| i.event_occurrence_coord.clone()),
-            fulfillment_mode: first_item.and_then(|i| i.fulfillment_mode.clone()),
-            pickup_claim_code: claim_code,
-            pickup_receipt_commitment: claim_commitment,
+            event_market_coord: eff_market_coord,
+            event_occurrence_coord: eff_occ_coord,
+            fulfillment_mode: eff_fulfillment,
+            pickup_claim_code: claim.display_code,
+            pickup_claim_secret: claim.claim_secret,
+            pickup_claim_ref: claim.claim_ref,
+            pickup_receipt_commitment: claim.commitment,
             ..Default::default()
         };
         push_timeline_entry(
             &mut order,
             OrderTimelineEntry {
-                event_id: format!("created:{merchant_order_id}:{now}"),
+                event_id: order_rumor_id,
                 timestamp: now,
                 actor_pubkey: buyer_pubkey.clone(),
                 kind: OrderMessageKind::Order,
                 status: Some("pending".into()),
                 summary: "Bitcoin Cash order placed & paid".into(),
+                reopens_event_id: None,
+                tracking_number: None,
+                carrier: None,
+            },
+        );
+        push_timeline_entry(
+            &mut order,
+            OrderTimelineEntry {
+                event_id: receipt_rumor_id,
+                timestamp: now,
+                actor_pubkey: buyer_pubkey.clone(),
+                kind: OrderMessageKind::PaymentReceipt,
+                status: None,
+                summary: "Sent Bitcoin Cash payment receipt".into(),
                 reopens_event_id: None,
                 tracking_number: None,
                 carrier: None,
@@ -672,24 +1144,30 @@ pub async fn create_bch_shop_order_with_proofs(
     for order in created_orders {
         add_buyer_order(order).await;
     }
-    Ok(order_id)
+    Ok(if merchant_count == 1 {
+        primary_return_order_id.unwrap_or(base_order_id)
+    } else {
+        base_order_id
+    })
 }
 
-/// Place a Pay-Later / Request-Invoice order partitioned strictly by `(merchant, asset)`.
-pub async fn create_pay_later_order(
+/// Place a Pay-Later / Request-Invoice order partitioned strictly by `(merchant, asset)`
+/// with full per-merchant shipping/policy/Event Market checkout metadata (`P1-26`, `P1-116`).
+pub async fn create_pay_later_order_with_meta(
     items: Vec<CartItem>,
     shipping_address: Option<String>,
     shipping_option: Option<String>,
     buyer_note: Option<String>,
+    merchant_meta: HashMap<String, MerchantCheckoutMeta>,
 ) -> Result<String> {
     use crate::services::payments::asset::PaymentAsset;
     let buyer_pubkey = nostr_client::get_cached_pubkey()
-        .map(|pk| pk.to_hex())
+        .map(|pk| pk.to_hex().to_ascii_lowercase())
         .map_err(|_| "Cannot checkout - not authenticated".to_string())?;
     if items.is_empty() {
         return Err("Cannot create order with no items".to_string());
     }
-    let order_id = crate::utils::format::generate_unique_id();
+    let base_order_id = crate::utils::format::generate_unique_id();
     let mut groups: HashMap<(String, PaymentAsset), (Vec<OrderItem>, u64)> = HashMap::new();
     for item in &items {
         let asset = item_payment_asset(item);
@@ -728,28 +1206,87 @@ pub async fn create_pay_later_order(
 
     let now = now_secs();
     let group_count = groups.len();
+    let mut primary_return_order_id: Option<String> = None;
+
     for ((merchant_pubkey, asset), (merchant_items, subtotal)) in &groups {
-        let merchant_order_id = if group_count > 1 {
-            let suffix = match asset {
-                PaymentAsset::BtcSats => "btc",
-                PaymentAsset::ScrupleGrains => "xsl",
-                PaymentAsset::BchSats => "bch",
-            };
-            format!("{}-{}-{}", order_id, truncate_pubkey(merchant_pubkey), suffix)
-        } else {
-            order_id.clone()
-        };
-        let first_item = items.iter().find(|item| {
-            &item.product.pubkey == merchant_pubkey && item_payment_asset(item) == *asset
-        });
-        let (claim_code, claim_commitment) =
-            generate_pickup_claim_pair(first_item, &merchant_order_id, merchant_pubkey);
+        let meta = merchant_meta.get(merchant_pubkey);
+        let merchant_order_id = meta
+            .and_then(|m| m.order_id_override.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|oid| {
+                if group_count > 1 {
+                    let suffix = match asset {
+                        PaymentAsset::BtcSats => "btc",
+                        PaymentAsset::ScrupleGrains => "xsl",
+                        PaymentAsset::BchSats => "bch",
+                    };
+                    format!("{oid}-{suffix}")
+                } else {
+                    oid.to_string()
+                }
+            })
+            .unwrap_or_else(|| {
+                if group_count > 1 {
+                    let suffix = match asset {
+                        PaymentAsset::BtcSats => "btc",
+                        PaymentAsset::ScrupleGrains => "xsl",
+                        PaymentAsset::BchSats => "bch",
+                    };
+                    format!(
+                        "{}-{}-{}",
+                        base_order_id,
+                        truncate_pubkey(merchant_pubkey),
+                        suffix
+                    )
+                } else {
+                    base_order_id.clone()
+                }
+            });
+        if primary_return_order_id.is_none() {
+            primary_return_order_id = Some(merchant_order_id.clone());
+        }
+
+        let pickup_item = find_merchant_pickup_item(&items, merchant_pubkey, Some(*asset));
+        let eff_shipping_option = meta
+            .and_then(|m| m.shipping_option.clone())
+            .or_else(|| shipping_option.clone())
+            .or_else(|| find_merchant_shipping_selection(&items, merchant_pubkey, Some(*asset)))
+            .map(|s| canonicalize_shipping_coord(&s))
+            .filter(|s| !s.is_empty());
+
+        let effective_minor = meta
+            .and_then(|m| m.total_minor)
+            .filter(|&v| v > 0)
+            .unwrap_or(*subtotal);
+
+        let claim = generate_pickup_claim_info(
+            pickup_item,
+            meta.and_then(|m| m.event_order_tags.as_ref()),
+            merchant_pubkey,
+        );
+        let evt_extra_tags = build_event_extra_tags(meta, &claim)?;
+
+        let eff_market_coord = meta
+            .and_then(|m| m.event_order_tags.as_ref())
+            .map(|t| t.market_coordinate.clone())
+            .or_else(|| pickup_item.and_then(|i| i.event_market_coord.clone()));
+        let eff_occ_coord = meta
+            .and_then(|m| m.event_order_tags.as_ref())
+            .map(|t| t.occurrence_coordinate.clone())
+            .or_else(|| pickup_item.and_then(|i| i.event_occurrence_coord.clone()));
+        let eff_fulfillment = meta
+            .and_then(|m| m.event_order_tags.as_ref())
+            .map(|t| t.fulfillment_mode.clone())
+            .or_else(|| pickup_item.and_then(|i| i.fulfillment_mode.clone()));
+
         let (amount_sats, currency, amount_grains, amount_bch_sats) = match asset {
-            PaymentAsset::BtcSats => (*subtotal, Some("sat"), None, None),
-            PaymentAsset::ScrupleGrains => (0, Some("grains"), Some(*subtotal), None),
-            PaymentAsset::BchSats => (0, Some("bch-sat"), None, Some(*subtotal)),
+            PaymentAsset::BtcSats => (effective_minor, Some("sat"), None, None),
+            PaymentAsset::ScrupleGrains => (0, Some("grains"), Some(effective_minor), None),
+            PaymentAsset::BchSats => (0, Some("bch-sat"), None, Some(effective_minor)),
         };
-        let order_msg = OrderMessageContent::new_order_with_currency(
+
+        let mut order_msg = OrderMessageContent::new_order_with_currency(
             &merchant_order_id,
             merchant_items.clone(),
             shipping_address.clone(),
@@ -757,17 +1294,30 @@ pub async fn create_pay_later_order(
             currency,
             amount_grains,
             amount_bch_sats,
-            shipping_option.clone(),
+            eff_shipping_option.clone(),
         )
         .with_order_extras(
-            first_item.and_then(|i| i.fulfillment_mode.as_deref()),
-            first_item.and_then(|i| i.event_market_coord.as_deref()),
-            first_item.and_then(|i| i.event_occurrence_coord.as_deref()),
-            claim_code.as_deref(),
-            claim_commitment.as_deref(),
+            eff_fulfillment.as_deref(),
+            eff_market_coord.as_deref(),
+            eff_occ_coord.as_deref(),
+            claim.display_code.as_deref(),
+            claim.commitment.as_deref(),
             buyer_note.as_deref(),
         );
-        send_order_message(merchant_pubkey, order_msg).await?;
+        apply_meta_to_order_message(&mut order_msg, meta, &claim);
+
+        let (order_rumor_id, order_rumor) =
+            send_order_message_internal(merchant_pubkey, order_msg, evt_extra_tags).await?;
+
+        let order_key = composite_order_key(&merchant_order_id, &buyer_pubkey, merchant_pubkey);
+        persist_local_order_rumor(
+            &order_key,
+            &merchant_order_id,
+            &buyer_pubkey,
+            merchant_pubkey,
+            &order_rumor,
+        )
+        .await;
 
         let mut order = ShopOrder {
             order_id: merchant_order_id.clone(),
@@ -779,23 +1329,28 @@ pub async fn create_pay_later_order(
             amount_grains,
             amount_bch_sats,
             status: OrderStatus::Pending,
-            shipping_option: first_item.and_then(|i| i.selected_shipping.clone()),
+            shipping_option: eff_shipping_option,
             shipping_address: shipping_address.clone(),
+            shipping_cost_minor: meta.and_then(|m| m.shipping_cost_minor),
+            shipping_currency: meta.and_then(|m| m.shipping_currency.clone()),
+            shipping_quote_json: meta.and_then(|m| m.shipping_quote_json.clone()),
             created_at: now,
             updated_at: now,
             note: buyer_note.clone(),
             payment_method: Some("pay_later".to_string()),
-            event_market_coord: first_item.and_then(|i| i.event_market_coord.clone()),
-            event_occurrence_coord: first_item.and_then(|i| i.event_occurrence_coord.clone()),
-            fulfillment_mode: first_item.and_then(|i| i.fulfillment_mode.clone()),
-            pickup_claim_code: claim_code,
-            pickup_receipt_commitment: claim_commitment,
+            event_market_coord: eff_market_coord,
+            event_occurrence_coord: eff_occ_coord,
+            fulfillment_mode: eff_fulfillment,
+            pickup_claim_code: claim.display_code,
+            pickup_claim_secret: claim.claim_secret,
+            pickup_claim_ref: claim.claim_ref,
+            pickup_receipt_commitment: claim.commitment,
             ..Default::default()
         };
         push_timeline_entry(
             &mut order,
             OrderTimelineEntry {
-                event_id: format!("created:{merchant_order_id}:{now}"),
+                event_id: order_rumor_id,
                 timestamp: now,
                 actor_pubkey: buyer_pubkey.clone(),
                 kind: OrderMessageKind::Order,
@@ -808,89 +1363,195 @@ pub async fn create_pay_later_order(
         );
         add_buyer_order(order).await;
     }
-    Ok(order_id)
+    Ok(if group_count == 1 {
+        primary_return_order_id.unwrap_or(base_order_id)
+    } else {
+        base_order_id
+    })
 }
 
-/// Seller action: send a Kind-16 Type-2 Payment Request.
+/// Place a Pay-Later / Request-Invoice order partitioned strictly by `(merchant, asset)`.
+pub async fn create_pay_later_order(
+    items: Vec<CartItem>,
+    shipping_address: Option<String>,
+    shipping_option: Option<String>,
+    buyer_note: Option<String>,
+) -> Result<String> {
+    create_pay_later_order_with_meta(
+        items,
+        shipping_address,
+        shipping_option,
+        buyer_note,
+        HashMap::new(),
+    )
+    .await
+}
+
+/// Seller action: send a Kind-16 Type-2 Payment Request with mandatory `["amount", ...]`
+/// and strictly 3-element `["payment", canonical_medium, real_reference]` (`P1-115`, `P1-156`).
 pub async fn send_seller_payment_request(
     order_id: &str,
     method: &str,
     payment_request: &str,
 ) -> Result<()> {
+    let (canon_method, real_ref) = normalize_type2_payment_option(method, payment_request, None)
+        .ok_or_else(|| {
+            "Payment request requires a real invoice, address, mint URL, or offer (placeholders are not allowed)"
+                .to_string()
+        })?;
     let now = now_secs();
     let my_pk = nostr_client::get_cached_pubkey()
-        .map(|p| p.to_hex())
-        .unwrap_or_default();
-    let (buyer_pubkey, updated) = {
+        .map(|p| p.to_hex().to_ascii_lowercase())
+        .map_err(|_| "Sign in to send a payment request".to_string())?;
+    let snapshot = find_order_by_key_or_id(&SELLER_ORDERS.peek(), order_id)
+        .cloned()
+        .ok_or("Order not found")?;
+    if matches!(snapshot.status, OrderStatus::Cancelled | OrderStatus::Completed) {
+        return Err("Cannot send a payment request on a closed order".to_string());
+    }
+    let (unit, amount_minor) = if snapshot.is_scruple() {
+        (Some("grains"), snapshot.amount_grains)
+    } else if snapshot.is_bch() {
+        (Some("bch-sat"), snapshot.amount_bch_sats)
+    } else {
+        (
+            Some("sat"),
+            (snapshot.amount_sats > 0).then_some(snapshot.amount_sats),
+        )
+    };
+    let msg = OrderMessageContent::new_payment_request_with_amount(
+        &snapshot.order_id,
+        &canon_method,
+        &real_ref,
+        unit,
+        amount_minor,
+    );
+    // Send and await recipient relay ACK FIRST before mutating local state (`P1-156`).
+    let (rumor_id, rumor) =
+        send_order_message_internal(&snapshot.buyer_pubkey, msg, Vec::new()).await?;
+    let order_key = order_composite_key(&snapshot);
+    persist_local_order_rumor(
+        &order_key,
+        &snapshot.order_id,
+        &snapshot.buyer_pubkey,
+        &snapshot.merchant_pubkey,
+        &rumor,
+    )
+    .await;
+
+    let updated = {
         let mut orders = SELLER_ORDERS.write();
-        let order = orders
-            .iter_mut()
-            .find(|o| o.order_id == order_id)
+        let order = find_order_mut_by_key_or_id(&mut orders, &order_key)
             .ok_or("Order not found")?;
-        order.payment_request = Some(payment_request.to_string());
-        order.payment_method = Some(method.to_string());
+        order.payment_request = Some(real_ref.clone());
+        order.payment_method = Some(canon_method.clone());
         order.payment_options = vec![OrderPaymentOption {
-            medium: method.to_string(),
-            reference: payment_request.to_string(),
+            medium: canon_method.clone(),
+            reference: real_ref,
             detail: None,
         }];
         order.updated_at = now;
         push_timeline_entry(
             order,
             OrderTimelineEntry {
-                event_id: format!("payreq:{order_id}:{now}"),
+                event_id: rumor_id,
                 timestamp: now,
                 actor_pubkey: my_pk,
                 kind: OrderMessageKind::PaymentRequest,
                 status: None,
-                summary: format!("Sent {method} payment request"),
+                summary: format!("Sent {canon_method} payment request"),
                 reopens_event_id: None,
                 tracking_number: None,
                 carrier: None,
             },
         );
-        (order.buyer_pubkey.clone(), order.clone())
+        order.clone()
     };
-    let msg = OrderMessageContent::new_payment(order_id, method, payment_request);
-    send_order_message(&buyer_pubkey, msg).await?;
     let _ = update_persisted_order(&updated).await;
     Ok(())
 }
 
-/// Seller action: send a multi-option Kind-16 Type-2 Payment Request.
+/// Seller action: send a multi-option Kind-16 Type-2 Payment Request with strictly 3-element
+/// `["payment", medium, real_reference]` tags and mandatory `["amount", ...]` (`P1-115`, `P1-156`).
 #[cfg_attr(not(any(feature = "scruple", feature = "bch")), allow(dead_code))]
 pub async fn send_seller_payment_options(
     order_id: &str,
     options: Vec<OrderPaymentOption>,
 ) -> Result<()> {
-    if options.is_empty() {
-        return Err("At least one payment option is required".to_string());
+    let normalized_options: Vec<OrderPaymentOption> = options
+        .into_iter()
+        .filter_map(|opt| {
+            normalize_type2_payment_option(&opt.medium, &opt.reference, opt.detail.as_deref()).map(
+                |(m, r)| OrderPaymentOption {
+                    medium: m,
+                    reference: r,
+                    detail: None,
+                },
+            )
+        })
+        .collect();
+    if normalized_options.is_empty() {
+        return Err("At least one valid payment option with a real reference is required".to_string());
     }
     let now = now_secs();
-    let (buyer_pubkey, currency, amount_minor, updated) = {
-        let mut orders = SELLER_ORDERS.write();
-        let order = orders
-            .iter_mut()
-            .find(|o| o.order_id == order_id)
-            .ok_or("Order not found")?;
-        let first_display = options
-            .first()
-            .and_then(|o| o.detail.clone().or_else(|| Some(o.reference.clone())));
-        order.payment_request = first_display;
-        order.payment_method = options.first().map(|o| o.medium.clone());
-        order.payment_options = options.clone();
-        order.updated_at = now;
-        let (curr, amt) = if order.is_scruple() {
-            (Some("grains"), order.amount_grains)
-        } else if order.is_bch() {
-            (Some("bch-sat"), order.amount_bch_sats)
-        } else {
-            (Some("sat"), Some(order.amount_sats))
-        };
-        (order.buyer_pubkey.clone(), curr, amt, order.clone())
+    let my_pk = nostr_client::get_cached_pubkey()
+        .map(|p| p.to_hex().to_ascii_lowercase())
+        .map_err(|_| "Sign in to send payment options".to_string())?;
+    let snapshot = find_order_by_key_or_id(&SELLER_ORDERS.peek(), order_id)
+        .cloned()
+        .ok_or("Order not found")?;
+    if matches!(snapshot.status, OrderStatus::Cancelled | OrderStatus::Completed) {
+        return Err("Cannot send payment options on a closed order".to_string());
+    }
+    let (curr, amt) = if snapshot.is_scruple() {
+        (Some("grains"), snapshot.amount_grains)
+    } else if snapshot.is_bch() {
+        (Some("bch-sat"), snapshot.amount_bch_sats)
+    } else {
+        (Some("sat"), Some(snapshot.amount_sats))
     };
-    let msg = OrderMessageContent::new_payment_options(order_id, options, currency, amount_minor);
-    send_order_message(&buyer_pubkey, msg).await?;
+    let msg = OrderMessageContent::new_payment_options(
+        &snapshot.order_id,
+        normalized_options.clone(),
+        curr,
+        amt,
+    );
+    let (rumor_id, rumor) =
+        send_order_message_internal(&snapshot.buyer_pubkey, msg, Vec::new()).await?;
+    let order_key = order_composite_key(&snapshot);
+    persist_local_order_rumor(
+        &order_key,
+        &snapshot.order_id,
+        &snapshot.buyer_pubkey,
+        &snapshot.merchant_pubkey,
+        &rumor,
+    )
+    .await;
+
+    let updated = {
+        let mut orders = SELLER_ORDERS.write();
+        let order = find_order_mut_by_key_or_id(&mut orders, &order_key)
+            .ok_or("Order not found")?;
+        order.payment_request = normalized_options.first().map(|o| o.reference.clone());
+        order.payment_method = normalized_options.first().map(|o| o.medium.clone());
+        order.payment_options = normalized_options;
+        order.updated_at = now;
+        push_timeline_entry(
+            order,
+            OrderTimelineEntry {
+                event_id: rumor_id,
+                timestamp: now,
+                actor_pubkey: my_pk,
+                kind: OrderMessageKind::PaymentRequest,
+                status: None,
+                summary: "Sent payment options to buyer".into(),
+                reopens_event_id: None,
+                tracking_number: None,
+                carrier: None,
+            },
+        );
+        order.clone()
+    };
     let _ = update_persisted_order(&updated).await;
     Ok(())
 }
@@ -932,7 +1593,48 @@ pub async fn generate_and_send_seller_cashu_invoice(
     Ok(bolt11)
 }
 
+/// Buyer action: explicitly approve a merchant's Type-2 updated order total (`P1-114`).
+pub async fn accept_buyer_updated_payment_amount(order_key_or_id: &str) -> Result<()> {
+    let now = now_secs();
+    let my_pk = nostr_client::get_cached_pubkey()
+        .map(|p| p.to_hex().to_ascii_lowercase())
+        .map_err(|_| "Sign in to review order total".to_string())?;
+    let updated = {
+        let mut orders = BUYER_ORDERS.write();
+        let order = find_order_mut_by_key_or_id(&mut orders, order_key_or_id)
+            .ok_or("Order not found")?;
+        let (new_minor, unit) = pending_type2_amount_update(order)
+            .ok_or("No pending updated total to approve on this order")?;
+        if order.is_scruple() {
+            order.amount_grains = Some(new_minor);
+        } else if order.is_bch() {
+            order.amount_bch_sats = Some(new_minor);
+        } else {
+            order.amount_sats = new_minor;
+        }
+        order.updated_at = now;
+        push_timeline_entry(
+            order,
+            OrderTimelineEntry {
+                event_id: format!("accept_amt:{}:{new_minor}:{now}", order.order_id),
+                timestamp: now,
+                actor_pubkey: my_pk,
+                kind: OrderMessageKind::StatusUpdate,
+                status: Some(format!("accepted_amount:{new_minor}:{unit}")),
+                summary: format!("Buyer approved updated total ({new_minor} {unit})"),
+                reopens_event_id: None,
+                tracking_number: None,
+                carrier: None,
+            },
+        );
+        order.clone()
+    };
+    update_persisted_order(&updated).await?;
+    Ok(())
+}
+
 /// Buyer action: record payment for an existing Pay-Later / invoiced order.
+/// Delivers the Kind-17 receipt and awaits recipient relay ACK BEFORE mutating local state (`P1-156`).
 pub async fn record_buyer_order_payment(
     order_id: &str,
     payment_method: &str,
@@ -941,13 +1643,63 @@ pub async fn record_buyer_order_payment(
     validate_payment_proof(payment_method, payment_proof)?;
     let now = now_secs();
     let my_pk = nostr_client::get_cached_pubkey()
-        .map(|p| p.to_hex())
-        .unwrap_or_default();
-    let (merchant_pubkey, unit, amount_minor, updated) = {
+        .map(|p| p.to_hex().to_ascii_lowercase())
+        .map_err(|_| "Sign in to submit payment receipt".to_string())?;
+    let snapshot = find_order_by_key_or_id(&BUYER_ORDERS.peek(), order_id)
+        .cloned()
+        .ok_or("Order not found")?;
+    let (unit, amount_minor) = if snapshot.is_scruple() {
+        ("grains", snapshot.amount_grains.unwrap_or(0))
+    } else if snapshot.is_bch() {
+        ("bch-sat", snapshot.amount_bch_sats.unwrap_or(0))
+    } else {
+        ("sat", snapshot.amount_sats)
+    };
+    let payment_method_lower = payment_method.trim().to_ascii_lowercase();
+    let (wire_method, medium_ref) = match payment_method_lower.as_str() {
+        "cashu" | "ecash" => ("ecash", "ecash"),
+        "lightning" => ("lightning", "lightning"),
+        "bitcoin" => ("bitcoin", "bitcoin"),
+        "bch_onchain" | "bch" | "bitcoincash" => ("bch", "onchain"),
+        "scruple_ecash" => ("scruple", "ecash"),
+        "scruple_onchain" => ("scruple", "onchain"),
+        "scruple" => {
+            if payment_proof.starts_with("scashA")
+                || is_valid_scruplepay_settled_proof(payment_proof)
+            {
+                ("scruple", "ecash")
+            } else {
+                ("scruple", "onchain")
+            }
+        }
+        other => (other, other),
+    };
+
+    // Deliver Kind-17 receipt and propagate any relay ACK error (`P1-156`)!
+    let (rumor_id, rumor) = send_payment_receipt_internal(
+        &snapshot.merchant_pubkey,
+        &snapshot.order_id,
+        amount_minor,
+        unit,
+        wire_method,
+        medium_ref,
+        payment_proof,
+    )
+    .await?;
+
+    let order_key = order_composite_key(&snapshot);
+    persist_local_order_rumor(
+        &order_key,
+        &snapshot.order_id,
+        &snapshot.buyer_pubkey,
+        &snapshot.merchant_pubkey,
+        &rumor,
+    )
+    .await;
+
+    let updated = {
         let mut orders = BUYER_ORDERS.write();
-        let order = orders
-            .iter_mut()
-            .find(|o| o.order_id == order_id)
+        let order = find_order_mut_by_key_or_id(&mut orders, &order_key)
             .ok_or("Order not found")?;
         order.paid_at = Some(now);
         order.updated_at = now;
@@ -956,7 +1708,7 @@ pub async fn record_buyer_order_payment(
         push_timeline_entry(
             order,
             OrderTimelineEntry {
-                event_id: format!("paid:{order_id}:{now}"),
+                event_id: rumor_id,
                 timestamp: now,
                 actor_pubkey: my_pk,
                 kind: OrderMessageKind::PaymentReceipt,
@@ -967,46 +1719,13 @@ pub async fn record_buyer_order_payment(
                 carrier: None,
             },
         );
-        let (u, amt) = if order.is_scruple() {
-            ("grains", order.amount_grains.unwrap_or(0))
-        } else if order.is_bch() {
-            ("bch-sat", order.amount_bch_sats.unwrap_or(0))
-        } else {
-            ("sat", order.amount_sats)
-        };
-        (order.merchant_pubkey.clone(), u, amt, order.clone())
+        order.clone()
     };
-    let (wire_method, medium_ref) = match payment_method {
-        "cashu" => ("cashu", "ecash"),
-        "lightning" => ("lightning", "lightning"),
-        "bitcoin" => ("bitcoin", "bitcoin"),
-        "bch_onchain" | "bch" | "bitcoincash" => ("bch", "onchain"),
-        "scruple_ecash" => ("scruple", "ecash"),
-        "scruple_onchain" => ("scruple", "onchain"),
-        "scruple" => {
-            if payment_proof.starts_with("scashA") {
-                ("scruple", "ecash")
-            } else {
-                ("scruple", "onchain")
-            }
-        }
-        other => (other, other),
-    };
-    let _ = send_payment_receipt_with_currency(
-        &merchant_pubkey,
-        order_id,
-        amount_minor,
-        unit,
-        wire_method,
-        medium_ref,
-        payment_proof,
-    )
-    .await;
     let _ = update_persisted_order(&updated).await;
     Ok(())
 }
 
-/// Update order status / shipping (seller action).
+/// Update order status / shipping (seller action, backward-compatible wrapper).
 pub async fn update_order_status(
     order_id: &str,
     new_status: OrderStatus,
@@ -1014,94 +1733,176 @@ pub async fn update_order_status(
     tracking_number: Option<String>,
     carrier: Option<String>,
 ) -> Result<()> {
+    update_order_status_with_tracking_url(
+        order_id,
+        new_status,
+        shipping_status,
+        tracking_number,
+        carrier,
+        None,
+    )
+    .await
+}
+
+/// Update order status / shipping / optional validated `tracking_url` (seller action).
+/// Enforces `http://`/`https://` URL validation (`P1-28`), non-regression & `Cancelled`
+/// shipping guard (`P1-153`), and relay ACK before local mutation (`P1-156`).
+pub async fn update_order_status_with_tracking_url(
+    order_id: &str,
+    new_status: OrderStatus,
+    shipping_status: Option<ShippingStatus>,
+    tracking_number: Option<String>,
+    carrier: Option<String>,
+    tracking_url: Option<String>,
+) -> Result<()> {
+    let clean_tracking_url = match tracking_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(sanitize_commerce_http_url(raw).ok_or_else(|| {
+            "Tracking URL must use a valid http:// or https:// address".to_string()
+        })?),
+        None => None,
+    };
+    let clean_tracking_num = tracking_number
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let clean_carrier = carrier
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
     let now = now_secs();
     let my_pk = nostr_client::get_cached_pubkey()
-        .map(|p| p.to_hex())
-        .unwrap_or_default();
-    let (buyer_pubkey, order_for_persist, messages) = {
+        .map(|p| p.to_hex().to_ascii_lowercase())
+        .map_err(|_| "Sign in to update order status".to_string())?;
+    let snapshot = find_order_by_key_or_id(&SELLER_ORDERS.peek(), order_id)
+        .cloned()
+        .ok_or("Order not found")?;
+
+    // Guard sticky terminal states (`P1-153`).
+    if snapshot.status == OrderStatus::Completed && new_status != OrderStatus::Completed {
+        return Err("Completed orders cannot regress to an earlier status".to_string());
+    }
+    if snapshot.status == OrderStatus::Cancelled && new_status != OrderStatus::Cancelled {
+        return Err(
+            "Cancelled orders cannot be updated directly; use Reopen Order instead".to_string(),
+        );
+    }
+
+    let mut messages = Vec::new();
+    if let Some(ship_status) = shipping_status {
+        messages.push(OrderMessageContent::new_shipping_with_tracking_url(
+            &snapshot.order_id,
+            ship_status.as_str(),
+            clean_carrier.as_deref().unwrap_or(""),
+            clean_tracking_num.as_deref().unwrap_or(""),
+            clean_tracking_url.as_deref(),
+        ));
+        if new_status == OrderStatus::Completed {
+            messages.push(OrderMessageContent::new_status(
+                &snapshot.order_id,
+                new_status.as_str(),
+                None,
+            ));
+        }
+    } else if clean_tracking_num.is_some() || clean_tracking_url.is_some() {
+        messages.push(OrderMessageContent::new_shipping_with_tracking_url(
+            &snapshot.order_id,
+            ShippingStatus::Shipped.as_str(),
+            clean_carrier.as_deref().unwrap_or(""),
+            clean_tracking_num.as_deref().unwrap_or(""),
+            clean_tracking_url.as_deref(),
+        ));
+    } else {
+        messages.push(OrderMessageContent::new_status(
+            &snapshot.order_id,
+            new_status.as_str(),
+            None,
+        ));
+    }
+
+    let order_key = order_composite_key(&snapshot);
+    let mut sent_rumor_ids: Vec<(String, OrderMessageKind)> = Vec::with_capacity(messages.len());
+    for content in messages {
+        let kind = match content.get_type() {
+            Some(OrderMessageType::ShippingUpdate) => OrderMessageKind::ShippingUpdate,
+            _ => OrderMessageKind::StatusUpdate,
+        };
+        let (rumor_id, rumor) =
+            send_order_message_internal(&snapshot.buyer_pubkey, content, Vec::new()).await?;
+        persist_local_order_rumor(
+            &order_key,
+            &snapshot.order_id,
+            &snapshot.buyer_pubkey,
+            &snapshot.merchant_pubkey,
+            &rumor,
+        )
+        .await;
+        sent_rumor_ids.push((rumor_id, kind));
+    }
+
+    let order_for_persist = {
         let mut orders = SELLER_ORDERS.write();
-        let order = orders
-            .iter_mut()
-            .find(|o| o.order_id == order_id)
+        let order = find_order_mut_by_key_or_id(&mut orders, &order_key)
             .ok_or("Order not found")?;
         order.status = new_status;
         order.updated_at = now;
         if let Some(ref ship_status) = shipping_status {
             order.shipping_status = Some(*ship_status);
             if *ship_status == ShippingStatus::Shipped {
-                order.shipped_at = Some(now);
+                order.shipped_at = order.shipped_at.or(Some(now));
             } else if *ship_status == ShippingStatus::Delivered {
                 order.delivered_at = Some(now);
             }
         }
-        if let Some(ref tracking) = tracking_number {
+        if let Some(ref tracking) = clean_tracking_num {
             order.tracking_number = Some(tracking.clone());
         }
-        if let Some(ref c) = carrier {
+        if let Some(ref c) = clean_carrier {
             order.carrier = Some(c.clone());
         }
-        let summary = if shipping_status.is_some() || tracking_number.is_some() {
-            format!(
-                "Fulfillment updated ({})",
-                shipping_status
-                    .map(|s| s.as_str())
-                    .unwrap_or(new_status.as_str())
-            )
-        } else {
-            format!("Order marked {}", new_status.as_str())
-        };
-        push_timeline_entry(
-            order,
-            OrderTimelineEntry {
-                event_id: format!("status:{order_id}:{now}"),
-                timestamp: now,
-                actor_pubkey: my_pk,
-                kind: if shipping_status.is_some() {
-                    OrderMessageKind::ShippingUpdate
-                } else {
-                    OrderMessageKind::StatusUpdate
-                },
-                status: Some(new_status.as_str().to_string()),
-                summary,
-                reopens_event_id: None,
-                tracking_number: tracking_number.clone(),
-                carrier: carrier.clone(),
-            },
-        );
-        let mut messages = Vec::new();
-        if let Some(ship_status) = shipping_status {
-            messages.push(OrderMessageContent::new_shipping_with_status(
-                order_id,
-                ship_status.as_str(),
-                carrier.as_deref().unwrap_or(""),
-                tracking_number.as_deref().unwrap_or(""),
-            ));
-            if new_status == OrderStatus::Completed {
-                messages.push(OrderMessageContent::new_status(
-                    order_id,
-                    new_status.as_str(),
-                    None,
-                ));
-            }
-        } else if tracking_number.is_some() {
-            messages.push(OrderMessageContent::new_shipping_with_status(
-                order_id,
-                ShippingStatus::Shipped.as_str(),
-                carrier.as_deref().unwrap_or(""),
-                tracking_number.as_deref().unwrap_or(""),
-            ));
-        } else {
-            messages.push(OrderMessageContent::new_status(
-                order_id,
-                new_status.as_str(),
-                None,
-            ));
+        if let Some(ref tu) = clean_tracking_url {
+            order.tracking_url = Some(tu.clone());
         }
-        (order.buyer_pubkey.clone(), order.clone(), messages)
+        for (rumor_id, kind) in sent_rumor_ids {
+            let summary = if kind == OrderMessageKind::ShippingUpdate {
+                format!(
+                    "Fulfillment updated ({})",
+                    shipping_status
+                        .map(|s| s.as_str())
+                        .unwrap_or(new_status.as_str())
+                )
+            } else {
+                format!("Order marked {}", new_status.as_str())
+            };
+            push_timeline_entry(
+                order,
+                OrderTimelineEntry {
+                    event_id: rumor_id,
+                    timestamp: now,
+                    actor_pubkey: my_pk.clone(),
+                    kind,
+                    status: Some(if kind == OrderMessageKind::ShippingUpdate {
+                        shipping_status
+                            .map(|s| s.as_str().to_string())
+                            .unwrap_or_else(|| "shipped".to_string())
+                    } else {
+                        new_status.as_str().to_string()
+                    }),
+                    summary,
+                    reopens_event_id: None,
+                    tracking_number: clean_tracking_num.clone(),
+                    carrier: clean_carrier.clone(),
+                },
+            );
+        }
+        order.clone()
     };
-    for content in messages {
-        send_order_message(&buyer_pubkey, content).await?;
-    }
     if let Err(e) = update_persisted_order(&order_for_persist).await {
         log::warn!("Failed to persist seller order update: {}", e);
     }
@@ -1109,16 +1910,38 @@ pub async fn update_order_status(
 }
 
 /// Seller action: explicitly verify & confirm a buyer's reported payment.
+/// Sends confirmation and awaits relay ACK BEFORE mutating local state (`P1-156`).
 pub async fn mark_seller_payment_verified(order_id: &str) -> Result<()> {
     let now = now_secs();
     let my_pk = nostr_client::get_cached_pubkey()
-        .map(|p| p.to_hex())
-        .unwrap_or_default();
-    let (buyer_pubkey, updated) = {
+        .map(|p| p.to_hex().to_ascii_lowercase())
+        .map_err(|_| "Sign in to verify payment".to_string())?;
+    let snapshot = find_order_by_key_or_id(&SELLER_ORDERS.peek(), order_id)
+        .cloned()
+        .ok_or("Order not found")?;
+    if snapshot.status == OrderStatus::Cancelled {
+        return Err("Cannot confirm payment on a cancelled order; reopen it first".to_string());
+    }
+    let msg = OrderMessageContent::new_status(
+        &snapshot.order_id,
+        "confirmed",
+        Some("Payment verified"),
+    );
+    let (rumor_id, rumor) =
+        send_order_message_internal(&snapshot.buyer_pubkey, msg, Vec::new()).await?;
+    let order_key = order_composite_key(&snapshot);
+    persist_local_order_rumor(
+        &order_key,
+        &snapshot.order_id,
+        &snapshot.buyer_pubkey,
+        &snapshot.merchant_pubkey,
+        &rumor,
+    )
+    .await;
+
+    let updated = {
         let mut orders = SELLER_ORDERS.write();
-        let order = orders
-            .iter_mut()
-            .find(|o| o.order_id == order_id)
+        let order = find_order_mut_by_key_or_id(&mut orders, &order_key)
             .ok_or("Order not found")?;
         order.paid_at = order.paid_at.or(Some(now));
         order.payment_verified_at = Some(now);
@@ -1129,7 +1952,7 @@ pub async fn mark_seller_payment_verified(order_id: &str) -> Result<()> {
         push_timeline_entry(
             order,
             OrderTimelineEntry {
-                event_id: format!("verified:{order_id}:{now}"),
+                event_id: rumor_id,
                 timestamp: now,
                 actor_pubkey: my_pk,
                 kind: OrderMessageKind::StatusUpdate,
@@ -1140,15 +1963,16 @@ pub async fn mark_seller_payment_verified(order_id: &str) -> Result<()> {
                 carrier: None,
             },
         );
-        (order.buyer_pubkey.clone(), order.clone())
+        order.clone()
     };
-    let msg = OrderMessageContent::new_status(order_id, "confirmed", Some("Payment verified"));
-    send_order_message(&buyer_pubkey, msg).await?;
     let _ = update_persisted_order(&updated).await;
     Ok(())
 }
 
 /// Seller action: causally reopen an accidentally cancelled order (`["reopens", cancel_id]`).
+/// Enforces real 64-hex `cancel_event_id` matching the active cancellation, restores
+/// pre-cancellation status (never promoting unpaid orders to `Confirmed`), validates wire
+/// tags via `try_build_reopen_status_tags`, and awaits relay ACK BEFORE mutating local state (`P1-153`, `P1-156`).
 pub async fn reopen_cancelled_seller_order(
     order_id: &str,
     restored_status: OrderStatus,
@@ -1156,45 +1980,114 @@ pub async fn reopen_cancelled_seller_order(
 ) -> Result<()> {
     let now = now_secs();
     let my_pk = nostr_client::get_cached_pubkey()
-        .map(|p| p.to_hex())
-        .unwrap_or_default();
-    let (buyer_pubkey, updated) = {
+        .map(|p| p.to_hex().to_ascii_lowercase())
+        .map_err(|_| "Sign in to reopen order".to_string())?;
+    let snapshot = find_order_by_key_or_id(&SELLER_ORDERS.peek(), order_id)
+        .cloned()
+        .ok_or("Order not found")?;
+    if snapshot.status != OrderStatus::Cancelled {
+        return Err("Order is not currently cancelled".to_string());
+    }
+
+    let causal = resolve_order_causal_status(&snapshot);
+    let active_cancel = causal
+        .as_ref()
+        .and_then(|c| c.active_cancellation.as_ref());
+
+    let real_cancel_id = if is_valid_nostr_event_id_hex(cancel_event_id) {
+        let norm = cancel_event_id.trim().to_ascii_lowercase();
+        if let Some(active) = active_cancel
+            && is_valid_nostr_event_id_hex(&active.event_id)
+            && !active.event_id.eq_ignore_ascii_case(&norm)
+        {
+            return Err(format!(
+                "Reopen ID does not match active cancellation ({})",
+                active.event_id
+            ));
+        }
+        norm
+    } else if let Some(active) = active_cancel
+        && is_valid_nostr_event_id_hex(&active.event_id)
+    {
+        active.event_id.clone()
+    } else {
+        return Err(
+            "Cannot reopen this cancelled order: missing real 64-hex cancellation rumor ID"
+                .to_string(),
+        );
+    };
+
+    // Never reopen an unpaid order as Confirmed/Processing; restore Pending instead (`P1-153`).
+    let is_paid = snapshot.paid_at.is_some() || snapshot.payment_verified_at.is_some();
+    let effective_status = if !is_paid
+        && matches!(
+            restored_status,
+            OrderStatus::Confirmed | OrderStatus::Processing | OrderStatus::Completed
+        ) {
+        OrderStatus::Pending
+    } else if matches!(restored_status, OrderStatus::Cancelled) {
+        return Err("Reopen target status cannot be cancelled".to_string());
+    } else {
+        restored_status
+    };
+
+    // Validate tags via protocol checked builder (`P1-153`); `build_order_message_tags`
+    // emits the canonical single-occurrence `order`/`type`/`status`/`reopens`/`subject` tags.
+    let _ = try_build_reopen_status_tags(
+        &snapshot.order_id,
+        &snapshot.buyer_pubkey,
+        effective_status.as_str(),
+        &real_cancel_id,
+    )?;
+
+    let msg = OrderMessageContent::new_reopen_status(
+        &snapshot.order_id,
+        effective_status.as_str(),
+        &real_cancel_id,
+        Some("Order reopened by merchant"),
+    );
+    let (rumor_id, rumor) =
+        send_order_message_internal(&snapshot.buyer_pubkey, msg, Vec::new()).await?;
+    let order_key = order_composite_key(&snapshot);
+    persist_local_order_rumor(
+        &order_key,
+        &snapshot.order_id,
+        &snapshot.buyer_pubkey,
+        &snapshot.merchant_pubkey,
+        &rumor,
+    )
+    .await;
+
+    let updated = {
         let mut orders = SELLER_ORDERS.write();
-        let order = orders
-            .iter_mut()
-            .find(|o| o.order_id == order_id)
+        let order = find_order_mut_by_key_or_id(&mut orders, &order_key)
             .ok_or("Order not found")?;
-        order.status = restored_status;
-        order.reopened_from = Some(cancel_event_id.to_string());
+        order.status = effective_status;
+        order.reopened_from = Some(real_cancel_id.clone());
         order.updated_at = now;
         push_timeline_entry(
             order,
             OrderTimelineEntry {
-                event_id: format!("reopen:{order_id}:{now}"),
+                event_id: rumor_id,
                 timestamp: now,
                 actor_pubkey: my_pk,
                 kind: OrderMessageKind::StatusUpdate,
-                status: Some(restored_status.as_str().to_string()),
-                summary: format!("Order reopened → {}", restored_status.as_str()),
-                reopens_event_id: Some(cancel_event_id.to_string()),
+                status: Some(effective_status.as_str().to_string()),
+                summary: format!("Order reopened → {}", effective_status.as_str()),
+                reopens_event_id: Some(real_cancel_id),
                 tracking_number: None,
                 carrier: None,
             },
         );
-        (order.buyer_pubkey.clone(), order.clone())
+        order.clone()
     };
-    let msg = OrderMessageContent::new_reopen_status(
-        order_id,
-        restored_status.as_str(),
-        cancel_event_id,
-        Some("Order reopened by merchant"),
-    );
-    send_order_message(&buyer_pubkey, msg).await?;
     let _ = update_persisted_order(&updated).await;
     Ok(())
 }
 
 /// Seller action: deliver digital download URL / license key / SHA-256 hash to buyer.
+/// Enforces `http://`/`https://` validation on `download_url` (`P1-28`), rejects delivering
+/// on `Cancelled` orders (`P1-153`), and awaits relay ACK BEFORE mutating local state (`P1-156`).
 pub async fn deliver_digital_order(
     order_id: &str,
     download_url: Option<String>,
@@ -1202,19 +2095,73 @@ pub async fn deliver_digital_order(
     content_hash: Option<String>,
     note: Option<String>,
 ) -> Result<()> {
+    let clean_download_url = match download_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(sanitize_commerce_http_url(raw).ok_or_else(|| {
+            "Download URL must use a valid http:// or https:// address".to_string()
+        })?),
+        None => None,
+    };
+    let clean_license_key = license_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let clean_content_hash = content_hash
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let clean_note = note
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    if clean_download_url.is_none() && clean_license_key.is_none() {
+        return Err("Provide a valid http(s) download URL or license key".to_string());
+    }
+
     let now = now_secs();
     let my_pk = nostr_client::get_cached_pubkey()
-        .map(|p| p.to_hex())
-        .unwrap_or_default();
-    let (buyer_pubkey, updated) = {
+        .map(|p| p.to_hex().to_ascii_lowercase())
+        .map_err(|_| "Sign in to deliver digital goods".to_string())?;
+    let snapshot = find_order_by_key_or_id(&SELLER_ORDERS.peek(), order_id)
+        .cloned()
+        .ok_or("Order not found")?;
+    if snapshot.status == OrderStatus::Cancelled {
+        return Err("Cannot deliver digital goods for a cancelled order".to_string());
+    }
+
+    let msg = OrderMessageContent::new_digital_delivery(
+        &snapshot.order_id,
+        clean_download_url.clone(),
+        clean_license_key.clone(),
+        clean_content_hash.clone(),
+        clean_note,
+    );
+    let (rumor_id, rumor) =
+        send_order_message_internal(&snapshot.buyer_pubkey, msg, Vec::new()).await?;
+    let order_key = order_composite_key(&snapshot);
+    persist_local_order_rumor(
+        &order_key,
+        &snapshot.order_id,
+        &snapshot.buyer_pubkey,
+        &snapshot.merchant_pubkey,
+        &rumor,
+    )
+    .await;
+
+    let updated = {
         let mut orders = SELLER_ORDERS.write();
-        let order = orders
-            .iter_mut()
-            .find(|o| o.order_id == order_id)
+        let order = find_order_mut_by_key_or_id(&mut orders, &order_key)
             .ok_or("Order not found")?;
-        order.download_url = download_url.clone();
-        order.license_key = license_key.clone();
-        order.digital_content_hash = content_hash.clone();
+        order.download_url = clean_download_url;
+        order.license_key = clean_license_key;
+        order.digital_content_hash = clean_content_hash;
         order.status = OrderStatus::Completed;
         order.shipping_status = Some(ShippingStatus::Delivered);
         order.delivered_at = Some(now);
@@ -1222,7 +2169,7 @@ pub async fn deliver_digital_order(
         push_timeline_entry(
             order,
             OrderTimelineEntry {
-                event_id: format!("digital:{order_id}:{now}"),
+                event_id: rumor_id,
                 timestamp: now,
                 actor_pubkey: my_pk,
                 kind: OrderMessageKind::ShippingUpdate,
@@ -1233,44 +2180,54 @@ pub async fn deliver_digital_order(
                 carrier: None,
             },
         );
-        (order.buyer_pubkey.clone(), order.clone())
+        order.clone()
     };
-    let msg = OrderMessageContent::new_digital_delivery(
-        order_id,
-        download_url,
-        license_key,
-        content_hash,
-        note,
-    );
-    send_order_message(&buyer_pubkey, msg).await?;
     let _ = update_persisted_order(&updated).await;
     Ok(())
 }
 
 /// Buyer action: cancel an unpaid pending order and notify the merchant.
+/// Sends cancellation and awaits relay ACK BEFORE mutating local state (`P1-156`).
 pub async fn cancel_buyer_pending_order(order_id: &str, reason: Option<&str>) -> Result<()> {
     let now = now_secs();
     let my_pk = nostr_client::get_cached_pubkey()
-        .map(|p| p.to_hex())
-        .unwrap_or_default();
-    let (merchant_pubkey, updated) = {
+        .map(|p| p.to_hex().to_ascii_lowercase())
+        .map_err(|_| "Sign in to cancel order".to_string())?;
+    let snapshot = find_order_by_key_or_id(&BUYER_ORDERS.peek(), order_id)
+        .cloned()
+        .ok_or("Order not found")?;
+    if snapshot.paid_at.is_some()
+        || snapshot.payment_verified_at.is_some()
+        || matches!(
+            snapshot.status,
+            OrderStatus::Cancelled | OrderStatus::Completed
+        )
+    {
+        return Err("Only unpaid open orders can be cancelled directly by the buyer".into());
+    }
+    let msg = OrderMessageContent::new_status(&snapshot.order_id, "cancelled", reason);
+    let (rumor_id, rumor) =
+        send_order_message_internal(&snapshot.merchant_pubkey, msg, Vec::new()).await?;
+    let order_key = order_composite_key(&snapshot);
+    persist_local_order_rumor(
+        &order_key,
+        &snapshot.order_id,
+        &snapshot.buyer_pubkey,
+        &snapshot.merchant_pubkey,
+        &rumor,
+    )
+    .await;
+
+    let updated = {
         let mut orders = BUYER_ORDERS.write();
-        let order = orders
-            .iter_mut()
-            .find(|o| o.order_id == order_id)
+        let order = find_order_mut_by_key_or_id(&mut orders, &order_key)
             .ok_or("Order not found")?;
-        if order.paid_at.is_some()
-            || order.payment_verified_at.is_some()
-            || matches!(order.status, OrderStatus::Cancelled | OrderStatus::Completed)
-        {
-            return Err("Only unpaid open orders can be cancelled directly by the buyer".into());
-        }
         order.status = OrderStatus::Cancelled;
         order.updated_at = now;
         push_timeline_entry(
             order,
             OrderTimelineEntry {
-                event_id: format!("cancel:{order_id}:{now}"),
+                event_id: rumor_id,
                 timestamp: now,
                 actor_pubkey: my_pk,
                 kind: OrderMessageKind::StatusUpdate,
@@ -1283,32 +2240,243 @@ pub async fn cancel_buyer_pending_order(order_id: &str, reason: Option<&str>) ->
                 carrier: None,
             },
         );
-        (order.merchant_pubkey.clone(), order.clone())
+        order.clone()
     };
-    let msg = OrderMessageContent::new_status(order_id, "cancelled", reason);
-    send_order_message(&merchant_pubkey, msg).await?;
     let _ = update_persisted_order(&updated).await;
     Ok(())
 }
 
+/// Cryptographically verify a buyer's scanned or typed pickup QR payload / `claim_secret`
+/// preimage against an order's stored commitment / Event Market `claimRef` (`P1-164`).
+pub fn verify_order_pickup_claim(order: &ShopOrder, scanned_or_entered_qr: &str) -> Result<String> {
+    let (claim_secret, qr_claim_ref) = decode_pickup_claim_qr_payload(scanned_or_entered_qr)?;
+    if let (Some(qr_ref), Some(expected_ref)) = (&qr_claim_ref, &order.pickup_claim_ref)
+        && !qr_ref.eq_ignore_ascii_case(expected_ref)
+    {
+        return Err("Scanned pickup QR belongs to a different order claim reference".to_string());
+    }
+
+    let commitment_ok = order
+        .pickup_receipt_commitment
+        .as_deref()
+        .is_some_and(|comm| verify_pickup_claim_preimage(&claim_secret, comm));
+
+    let market_ref_ok = match (
+        order.pickup_claim_ref.as_deref(),
+        order.event_market_coord.as_deref(),
+        order.event_occurrence_coord.as_deref(),
+    ) {
+        (Some(expected_ref), Some(mkt), Some(occ)) => verify_pickup_claim_preimage_for_market(
+            &claim_secret,
+            expected_ref,
+            mkt,
+            occ,
+            &order.merchant_pubkey,
+        ),
+        _ => false,
+    };
+
+    if commitment_ok || market_ref_ok {
+        return Ok(claim_secret);
+    }
+
+    // Legacy v1 compatibility (only for orders created prior to v2 preimage claims).
+    if order.pickup_claim_ref.is_none()
+        && let Some(comm) = order.pickup_receipt_commitment.as_deref()
+        && verify_event_receipt_commitment(comm, &order.order_id, &order.merchant_pubkey, &claim_secret)
+    {
+        return Ok(claim_secret);
+    }
+
+    Err("Pickup claim secret does not match this order's commitment".to_string())
+}
+
+/// Send an Open Markets v2 Merchant↔Organizer `future_market_*` Kind-16 machine rumor
+/// strictly via `build_future_market_handoff_rumor_parts` (ZERO `WIRE_TAG_COMMERCE_EXT`,
+/// ZERO `order`/`orderId`, ZERO buyer pubkey leakage) (`P1-152`).
+async fn send_future_market_handoff_rumor(
+    counterparty_pubkey: &str,
+    handoff: &FutureMarketHandoffRumor,
+) -> Result<(String, nostr::event::UnsignedEvent)> {
+    let client = nostr_client::NOSTR_CLIENT
+        .read()
+        .as_ref()
+        .ok_or("Client not initialized")?
+        .clone();
+    if !*nostr_client::HAS_SIGNER.read() {
+        return Err("No signer attached".to_string());
+    }
+    let recipient_pk = PublicKey::parse(counterparty_pubkey)
+        .map_err(|e| format!("Invalid handoff recipient pubkey: {e}"))?;
+    let signer = crate::stores::signer::get_signer()
+        .ok_or("Failed to get signer: no signer available")?;
+    let sender_pk = crate::stores::nostr_client::get_cached_pubkey()
+        .map_err(|e| format!("Failed to get sender pubkey: {e}"))?;
+
+    let (tags, content_json) =
+        build_future_market_handoff_rumor_parts(counterparty_pubkey, handoff)?;
+    let rumor = {
+        use nostr::event::FinalizeUnsignedEvent;
+        let mut r = EventBuilder::new(Kind::Custom(KIND_ORDER_MESSAGE), content_json)
+            .tags(tags)
+            .finalize_unsigned(sender_pk);
+        r.ensure_id();
+        r
+    };
+    let rumor_id = rumor
+        .id
+        .ok_or("Failed to compute handoff rumor ID")?
+        .to_hex()
+        .to_ascii_lowercase();
+    send_gift_wrapped_rumor(
+        &client,
+        &signer,
+        recipient_pk,
+        sender_pk,
+        rumor.clone(),
+        "event market handoff",
+    )
+    .await?;
+    Ok((rumor_id, rumor))
+}
+
 /// Seller/Organizer action: send an Event Market pickup handoff update
 /// (`future_market_ready`, `future_market_revoked`, `future_market_handed_out`).
+///
+/// Enforces:
+/// - Verified payment & non-terminal order state before `ready`/`handed_out` (`P1-153`)
+/// - Privacy-preserving v2 Merchant↔Organizer handoff rumors via
+///   `build_future_market_handoff_rumor_parts` (`P1-152`)
+/// - Standard buyer Kind-16 Type-3 status notifications (never leaking organizer handoff tags)
+/// - Relay ACK before local state mutation (`P1-156`).
 pub async fn send_event_handoff_update(
     order_id: &str,
     handoff_event: &str,
     note: Option<&str>,
 ) -> Result<()> {
+    let handoff_kind = FutureMarketHandoffKind::from_wire(handoff_event)
+        .ok_or_else(|| format!("Unsupported Event Market handoff action '{handoff_event}'"))?;
     let now = now_secs();
     let my_pk = nostr_client::get_cached_pubkey()
-        .map(|p| p.to_hex())
-        .unwrap_or_default();
-    let (buyer_pubkey, updated) = {
+        .map(|p| p.to_hex().to_ascii_lowercase())
+        .map_err(|_| "Sign in to update Event Market handoff".to_string())?;
+    let snapshot = find_order_by_key_or_id(&SELLER_ORDERS.peek(), order_id)
+        .cloned()
+        .ok_or("Order not found")?;
+
+    // Payment & terminal guards (`P1-153`)
+    if matches!(
+        snapshot.status,
+        OrderStatus::Cancelled | OrderStatus::Completed
+    ) {
+        return Err("Cannot change Event Market handoff on a cancelled or completed order".into());
+    }
+    let payment_verified = snapshot.payment_verified_at.is_some()
+        || matches!(snapshot.status, OrderStatus::Confirmed | OrderStatus::Processing);
+    if matches!(
+        handoff_kind,
+        FutureMarketHandoffKind::FutureMarketReady | FutureMarketHandoffKind::FutureMarketHandedOut
+    ) && !payment_verified
+    {
+        return Err(
+            "Verify payment before marking an Event Market order ready or handed out".into(),
+        );
+    }
+
+    let order_key = order_composite_key(&snapshot);
+    let organizer_pk = snapshot
+        .event_market_coord
+        .as_deref()
+        .and_then(parse_coord_parts)
+        .map(|(_, pk, _)| pk)
+        .filter(|pk| !pk.eq_ignore_ascii_case(&my_pk));
+
+    let effective_claim_ref = snapshot.pickup_claim_ref.clone().or_else(|| {
+        let mkt = snapshot.event_market_coord.as_deref()?;
+        let occ = snapshot.event_occurrence_coord.as_deref()?;
+        let comm = snapshot.pickup_receipt_commitment.as_deref()?;
+        derive_pickup_claim_ref(mkt, occ, &snapshot.merchant_pubkey, comm).ok()
+    });
+    let active_ready_id = active_future_market_ready_event_id(&snapshot);
+
+    // 1. If there is a distinct Event Market organizer AND we have a `claim_ref`, send the
+    //    Open Markets v2 Merchant↔Organizer machine rumor (ZERO `orderId`/buyer leakage!).
+    let mut primary_rumor_id: Option<String> = None;
+    if let (Some(org_pk), Some(claim_ref)) = (&organizer_pk, &effective_claim_ref) {
+        let ready_id_for_wire = match handoff_kind {
+            FutureMarketHandoffKind::FutureMarketReady => None,
+            FutureMarketHandoffKind::FutureMarketRevoked
+            | FutureMarketHandoffKind::FutureMarketHandedOut => {
+                let Some(rid) = active_ready_id.clone() else {
+                    return Err(
+                        "Mark order ready for organizer handoff before revoking or handing out"
+                            .to_string(),
+                    );
+                };
+                Some(rid)
+            }
+        };
+        let handoff = FutureMarketHandoffRumor {
+            kind: handoff_kind,
+            claim_ref: claim_ref.clone(),
+            ready_event_id: ready_id_for_wire,
+            market_coordinate: snapshot.event_market_coord.clone(),
+            occurrence_coordinate: snapshot.event_occurrence_coord.clone(),
+            note: note
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+        };
+        let (rid, rumor) = send_future_market_handoff_rumor(org_pk, &handoff).await?;
+        persist_local_order_rumor(
+            &order_key,
+            &snapshot.order_id,
+            &snapshot.buyer_pubkey,
+            &snapshot.merchant_pubkey,
+            &rumor,
+        )
+        .await;
+        primary_rumor_id = Some(rid);
+    }
+
+    // 2. Notify buyer via standard Kind-16 Type-3 status update (never emitting non-standard
+    //    `type="5"` or leaking organizer handoff machine rumors to buyer!).
+    let (buyer_status, buyer_note) = match handoff_kind {
+        FutureMarketHandoffKind::FutureMarketReady => (
+            "processing",
+            note.unwrap_or("Order ready for Event Market pickup"),
+        ),
+        FutureMarketHandoffKind::FutureMarketRevoked => (
+            snapshot.status.as_str(),
+            note.unwrap_or("Event Market pickup handoff rescheduled"),
+        ),
+        FutureMarketHandoffKind::FutureMarketHandedOut => (
+            "completed",
+            note.unwrap_or("Order handed out at Event Market"),
+        ),
+    };
+    let buyer_msg =
+        OrderMessageContent::new_status(&snapshot.order_id, buyer_status, Some(buyer_note));
+    let (buyer_rumor_id, buyer_rumor) =
+        send_order_message_internal(&snapshot.buyer_pubkey, buyer_msg, Vec::new()).await?;
+    persist_local_order_rumor(
+        &order_key,
+        &snapshot.order_id,
+        &snapshot.buyer_pubkey,
+        &snapshot.merchant_pubkey,
+        &buyer_rumor,
+    )
+    .await;
+
+    let timeline_event_id = primary_rumor_id.unwrap_or(buyer_rumor_id);
+    let updated = {
         let mut orders = SELLER_ORDERS.write();
-        let order = orders
-            .iter_mut()
-            .find(|o| o.order_id == order_id)
+        let order = find_order_mut_by_key_or_id(&mut orders, &order_key)
             .ok_or("Order not found")?;
-        if handoff_event == "future_market_handed_out" {
+        if order.pickup_claim_ref.is_none() {
+            order.pickup_claim_ref = effective_claim_ref;
+        }
+        if handoff_kind == FutureMarketHandoffKind::FutureMarketHandedOut {
             order.status = OrderStatus::Completed;
             order.shipping_status = Some(ShippingStatus::Delivered);
             order.delivered_at = Some(now);
@@ -1317,25 +2485,167 @@ pub async fn send_event_handoff_update(
         push_timeline_entry(
             order,
             OrderTimelineEntry {
-                event_id: format!("handoff:{order_id}:{now}"),
+                event_id: timeline_event_id,
                 timestamp: now,
                 actor_pubkey: my_pk,
-                kind: match handoff_event {
-                    "future_market_ready" => OrderMessageKind::FutureMarketReady,
-                    "future_market_revoked" => OrderMessageKind::FutureMarketRevoked,
-                    _ => OrderMessageKind::FutureMarketHandedOut,
+                kind: match handoff_kind {
+                    FutureMarketHandoffKind::FutureMarketReady => {
+                        OrderMessageKind::FutureMarketReady
+                    }
+                    FutureMarketHandoffKind::FutureMarketRevoked => {
+                        OrderMessageKind::FutureMarketRevoked
+                    }
+                    FutureMarketHandoffKind::FutureMarketHandedOut => {
+                        OrderMessageKind::FutureMarketHandedOut
+                    }
                 },
-                status: None,
-                summary: note.unwrap_or(handoff_event).to_string(),
+                status: (handoff_kind == FutureMarketHandoffKind::FutureMarketHandedOut)
+                    .then(|| "completed".to_string()),
+                summary: note.unwrap_or(handoff_kind.as_str()).to_string(),
                 reopens_event_id: None,
                 tracking_number: None,
                 carrier: None,
             },
         );
-        (order.buyer_pubkey.clone(), order.clone())
+        order.clone()
     };
-    let msg = OrderMessageContent::new_event_handoff(order_id, handoff_event, note);
-    send_order_message(&buyer_pubkey, msg).await?;
     let _ = update_persisted_order(&updated).await;
     Ok(())
+}
+
+/// Verify the buyer's scanned/typed pickup claim QR preimage against the order's
+/// commitment / Event Market `claimRef` BEFORE marking the order handed out (`P1-164`).
+pub async fn verify_and_hand_out_event_order(
+    order_id: &str,
+    scanned_or_entered_qr: &str,
+    note: Option<&str>,
+) -> Result<()> {
+    let snapshot = find_order_by_key_or_id(&SELLER_ORDERS.peek(), order_id)
+        .cloned()
+        .ok_or("Order not found")?;
+    if snapshot.pickup_receipt_commitment.is_some() || snapshot.pickup_claim_ref.is_some() {
+        let _ = verify_order_pickup_claim(&snapshot, scanned_or_entered_qr)?;
+    }
+    send_event_handoff_update(&order_composite_key(&snapshot), "future_market_handed_out", note)
+        .await
+}
+
+#[cfg(test)]
+mod order_action_tests {
+    use super::*;
+    use crate::utils::nip99::{ProductFormat, ProductPrice, ProductType, ProductVisibility};
+    use nostrblue_protocol::nip99_commerce::encode_pickup_claim_qr_payload;
+
+    fn sample_cart_item(
+        merchant_pk: &str,
+        d_tag: &str,
+        fulfillment_mode: Option<&str>,
+        event_market_coord: Option<&str>,
+        event_occurrence_coord: Option<&str>,
+    ) -> CartItem {
+        CartItem {
+            product: Product {
+                d_tag: d_tag.into(),
+                event_id: "11".repeat(32),
+                pubkey: merchant_pk.into(),
+                naddr: format!("naddr1{d_tag}"),
+                coordinate: format!("30402:{merchant_pk}:{d_tag}"),
+                created_at: 100,
+                published_at: None,
+                title: d_tag.into(),
+                price: ProductPrice::new(10_000.0, "sats"),
+                description: None,
+                summary: None,
+                product_type: ProductType::Simple,
+                format: ProductFormat::Physical,
+                visibility: ProductVisibility::OnSale,
+                stock: Some(5),
+                images: Vec::new(),
+                specs: Vec::new(),
+                categories: Vec::new(),
+                shipping_options: Vec::new(),
+                shipping_option_refs: Vec::new(),
+                shipping_adjustments: None,
+                shipping_adjustments_malformed: false,
+                price_evidence_malformed: false,
+                collections: Vec::new(),
+                parent_product: None,
+                location: None,
+                geohash: None,
+                weight: None,
+                dimensions: None,
+                condition: None,
+                download_url: None,
+                license_key: None,
+                content_hash: None,
+                file_size: None,
+                file_type: None,
+                status: None,
+                content_warning: None,
+            },
+            quantity: 1,
+            selected_shipping: None,
+            event_market_coord: event_market_coord.map(str::to_string),
+            event_occurrence_coord: event_occurrence_coord.map(str::to_string),
+            fulfillment_mode: fulfillment_mode.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn find_merchant_pickup_item_locates_non_first_pickup_item() {
+        let merch = "22".repeat(32);
+        let org = "33".repeat(32);
+        let mkt = format!("30409:{org}:farmers-market");
+        let occ = format!("31923:{org}:farmers-market-sat");
+
+        let shipping_item = sample_cart_item(&merch, "first-shipped", Some("shipping"), None, None);
+        let pickup_item =
+            sample_cart_item(&merch, "second-pickup", Some("pickup"), Some(&mkt), Some(&occ));
+        let cart = vec![shipping_item, pickup_item];
+
+        let found = find_merchant_pickup_item(&cart, &merch, None).expect("finds 2nd item");
+        assert_eq!(found.product.d_tag, "second-pickup");
+        assert_eq!(found.event_market_coord.as_deref(), Some(mkt.as_str()));
+        assert_eq!(found.event_occurrence_coord.as_deref(), Some(occ.as_str()));
+    }
+
+    #[test]
+    fn pickup_claim_secret_qr_verifies_and_rejects_commitment_replay() {
+        let merch = "22".repeat(32);
+        let org = "33".repeat(32);
+        let mkt = format!("30409:{org}:farmers-market");
+        let occ = format!("31923:{org}:farmers-market-sat");
+        let pickup_item =
+            sample_cart_item(&merch, "bread", Some("pickup"), Some(&mkt), Some(&occ));
+
+        let generated = generate_pickup_claim_info(Some(&pickup_item), None, &merch);
+        let secret = generated.claim_secret.as_deref().expect("claim_secret generated");
+        let commitment = generated.commitment.as_deref().expect("commitment derived");
+        let claim_ref = generated.claim_ref.as_deref().expect("claim_ref derived");
+        assert_ne!(secret, commitment);
+        assert_ne!(secret, claim_ref);
+
+        let seller_order = ShopOrder {
+            order_id: "ord-qr-1".into(),
+            buyer_pubkey: "44".repeat(32),
+            merchant_pubkey: merch,
+            event_market_coord: Some(mkt),
+            event_occurrence_coord: Some(occ),
+            fulfillment_mode: Some("pickup".into()),
+            pickup_claim_ref: Some(claim_ref.to_string()),
+            pickup_receipt_commitment: Some(commitment.to_string()),
+            pickup_claim_code: generated.display_code,
+            // Seller NEVER has `pickup_claim_secret`!
+            pickup_claim_secret: None,
+            ..Default::default()
+        };
+
+        // Buyer QR encodes `claim_secret` (NEVER commitment hash!)
+        let qr = encode_pickup_claim_qr_payload(secret, Some(claim_ref)).unwrap();
+        assert!(verify_order_pickup_claim(&seller_order, &qr).is_ok());
+
+        // Presenting the transmitted commitment hash instead of the secret MUST fail!
+        assert!(verify_order_pickup_claim(&seller_order, commitment).is_err());
+        assert!(verify_order_pickup_claim(&seller_order, claim_ref).is_err());
+    }
 }

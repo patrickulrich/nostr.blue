@@ -106,6 +106,50 @@ pub struct CatalogFacets {
     pub merchant_count: usize,
 }
 
+/// Returns `true` iff `product` can be added directly to the cart and checked out.
+///
+/// `ProductType::Variable` parent listings are container/umbrella listings that
+/// require selecting a concrete `ProductType::Variation` child and are NEVER
+/// directly purchasable.
+pub fn is_product_directly_purchasable(product: &Product) -> bool {
+    product.product_type != ProductType::Variable && product.is_purchasable()
+}
+
+/// Return concrete `ProductType::Variation` children belonging to `target`'s family
+/// within `catalog` (excluding any `ProductType::Variable` parent container).
+pub fn concrete_family_variations(target: &Product, catalog: &[Product]) -> Vec<Product> {
+    find_family_variants(target, catalog)
+        .into_iter()
+        .filter(|p| p.product_type == ProductType::Variation)
+        .collect()
+}
+
+/// Check whether `product` is in stock within `catalog`.
+///
+/// - Concrete listings (`Simple` / `Variation`): must be directly purchasable, not
+///   sold, and have `stock > 0` (or `None` unlimited).
+/// - `ProductType::Variable` parent listings: NEVER treat the parent's `stock: None`
+///   as directly purchasable unlimited stock; a variable parent is in stock iff at
+///   least one concrete `ProductType::Variation` child in `catalog` is visible,
+///   directly purchasable, and in stock.
+pub fn is_product_in_stock_in_catalog(product: &Product, catalog: &[Product]) -> bool {
+    if product.product_type == ProductType::Variable {
+        if product.is_sold() || !product.is_visible() {
+            return false;
+        }
+        return concrete_family_variations(product, catalog)
+            .into_iter()
+            .any(|child| {
+                !child.coordinate.eq_ignore_ascii_case(&product.coordinate)
+                    && child.is_visible()
+                    && is_product_directly_purchasable(&child)
+                    && child.is_in_stock()
+                    && !child.is_sold()
+            });
+    }
+    is_product_directly_purchasable(product) && product.is_in_stock() && !product.is_sold()
+}
+
 /// Compute dynamic facets across a catalog slice.
 pub fn compute_catalog_facets(products: &[Product]) -> CatalogFacets {
     let mut cat_counts: HashMap<String, usize> = HashMap::new();
@@ -126,7 +170,7 @@ pub fn compute_catalog_facets(products: &[Product]) -> CatalogFacets {
         } else {
             digital_count += 1;
         }
-        if p.is_in_stock() && !p.is_sold() {
+        if is_product_in_stock_in_catalog(p, products) {
             in_stock_count += 1;
         }
         if p.geohash.as_deref().is_some_and(|g| !g.trim().is_empty()) {
@@ -229,7 +273,7 @@ where
             {
                 return false;
             }
-            if filters.in_stock_only && (!product.is_in_stock() || product.is_sold()) {
+            if filters.in_stock_only && !is_product_in_stock_in_catalog(product, products) {
                 return false;
             }
             if let Some(ref cond) = filters.condition {
@@ -321,20 +365,50 @@ impl ProductFamilyGroup {
         })
     }
 
-    /// Lowest-priced variant in the family (used for `"From ..."` display).
-    pub fn lowest_price_variant(&self) -> &Product {
+    /// Concrete `ProductType::Variation` members (excludes non-purchasable `Variable` parent).
+    pub fn concrete_variations(&self) -> Vec<&Product> {
         self.variants
             .iter()
-            .min_by(|a, b| {
-                let sa = a.price.to_sats().unwrap_or(u64::MAX);
-                let sb = b.price.to_sats().unwrap_or(u64::MAX);
-                sa.cmp(&sb).then_with(|| {
-                    a.price
-                        .amount
-                        .partial_cmp(&b.price.amount)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                })
+            .filter(|v| v.product_type == ProductType::Variation)
+            .collect()
+    }
+
+    /// True if at least one member of this family is directly purchasable and in stock.
+    pub fn has_purchasable_variation(&self) -> bool {
+        self.variants
+            .iter()
+            .any(|v| is_product_directly_purchasable(v) && v.is_in_stock() && !v.is_sold())
+    }
+
+    /// Lowest-priced variant in the family (used for `"From ..."` display).
+    /// Prefers concrete purchasable variations over a non-purchasable `Variable` parent
+    /// when concrete variations exist.
+    pub fn lowest_price_variant(&self) -> &Product {
+        let price_cmp = |a: &&Product, b: &&Product| {
+            let sa = a.price.to_sats().unwrap_or(u64::MAX);
+            let sb = b.price.to_sats().unwrap_or(u64::MAX);
+            sa.cmp(&sb).then_with(|| {
+                a.price
+                    .amount
+                    .partial_cmp(&b.price.amount)
+                    .unwrap_or(std::cmp::Ordering::Equal)
             })
+        };
+        let purchasable_concrete = self
+            .variants
+            .iter()
+            .filter(|v| is_product_directly_purchasable(v) && v.is_in_stock() && !v.is_sold())
+            .min_by(price_cmp);
+        if let Some(best) = purchasable_concrete {
+            return best;
+        }
+        let any_concrete = self
+            .variants
+            .iter()
+            .filter(|v| v.product_type != ProductType::Variable)
+            .min_by(price_cmp);
+        any_concrete
+            .or_else(|| self.variants.iter().min_by(price_cmp))
             .unwrap_or(&self.primary)
     }
 }
@@ -633,5 +707,51 @@ mod tests {
         sort_products(&mut products, ProductSortBy::FreshDiverse);
         let ids: Vec<&str> = products.iter().map(|p| p.d_tag.as_str()).collect();
         assert_eq!(ids, vec!["a1", "a2", "b1", "a3"]);
+    }
+
+    #[test]
+    fn variable_parent_is_never_directly_purchasable_and_derives_stock_from_children() {
+        let mpk = "1".repeat(64);
+        let mut parent = sample_product("shirt", &mpk, 500);
+        parent.product_type = ProductType::Variable;
+        parent.stock = None;
+
+        assert!(!is_product_directly_purchasable(&parent));
+        assert!(!is_product_in_stock_in_catalog(&parent, std::slice::from_ref(&parent)));
+
+        // Out-of-stock variation child keeps parent out of stock.
+        let mut child_oos = sample_product("shirt-s", &mpk, 490);
+        child_oos.product_type = ProductType::Variation;
+        child_oos.parent_product = Some(parent.coordinate.clone());
+        child_oos.stock = Some(0);
+        let catalog_oos = vec![parent.clone(), child_oos.clone()];
+        assert!(!is_product_in_stock_in_catalog(&parent, &catalog_oos));
+        assert_eq!(compute_catalog_facets(&catalog_oos).in_stock_count, 0);
+        let filtered_oos = filter_products_with_wot(
+            &catalog_oos,
+            &ShopFilterState {
+                in_stock_only: true,
+                ..Default::default()
+            },
+            Option::<fn(&str) -> bool>::None,
+        );
+        assert!(filtered_oos.is_empty());
+
+        // Adding an in-stock concrete variation child makes both child and parent in-stock.
+        let mut child_in_stock = sample_product("shirt-m", &mpk, 480);
+        child_in_stock.product_type = ProductType::Variation;
+        child_in_stock.parent_product = Some(parent.coordinate.clone());
+        child_in_stock.stock = Some(5);
+        child_in_stock.price = ProductPrice::new(2500.0, "sats");
+        let catalog_ok = vec![parent.clone(), child_oos, child_in_stock.clone()];
+        assert!(is_product_directly_purchasable(&child_in_stock));
+        assert!(is_product_in_stock_in_catalog(&parent, &catalog_ok));
+        assert_eq!(compute_catalog_facets(&catalog_ok).in_stock_count, 2);
+
+        // Family grouping picks the concrete purchasable variation for `lowest_price_variant`.
+        let groups = group_products_into_families(catalog_ok);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].lowest_price_variant().d_tag, "shirt-m");
+        assert!(groups[0].has_purchasable_variation());
     }
 }

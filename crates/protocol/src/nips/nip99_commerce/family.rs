@@ -4,23 +4,23 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// Spec keys commonly used to denote product variations across NIP-99 clients.
-const VARIATION_AXIS_KEYS: &[&str] = &[
-    "size",
-    "color",
-    "colour",
-    "material",
-    "edition",
-    "style",
-    "flavor",
-    "flavour",
-    "capacity",
-    "storage",
-    "finish",
-    "variant",
-    "option",
-    "pack",
-    "model",
+use super::{
+    convert_shipping_minor_exact, currency_fraction_digits, is_valid_currency_code,
+    normalize_currency_identity, ShippingPricingRates,
+};
+
+/// Reserved / non-axis metadata `spec` keys excluded from shopper-selectable
+/// variation axes (e.g. family grouping keys and catalog identifier codes).
+const NON_AXIS_SPEC_KEYS: &[&str] = &[
+    "family",
+    "product_family",
+    "sku",
+    "upc",
+    "ean",
+    "gtin",
+    "isbn",
+    "mpn",
+    "barcode",
 ];
 
 /// Extract the family key for a product if it participates in a multi-variation family.
@@ -57,31 +57,50 @@ pub fn resolve_family_key(
     None
 }
 
-/// Extract variation key-value attributes (e.g. `Size -> Large`, `Color -> Black`)
+/// Extract variation key-value attributes (e.g. `Size -> Large`, `Roast -> Dark`)
 /// from a product's `spec` pairs.
+///
+/// Accepts any valid non-reserved `spec` key (not limited to a fixed allowlist),
+/// strips an optional `variation:` prefix, and excludes non-axis metadata keys
+/// such as `sku`, `family`, `product_family`, and barcode/catalog identifiers.
 pub fn extract_variation_attributes(specs: &[(String, String)]) -> BTreeMap<String, String> {
     let mut attrs = BTreeMap::new();
     for (k, v) in specs {
         let key_clean = k.trim();
         let val_clean = v.trim();
-        if key_clean.is_empty() || val_clean.is_empty() {
+        if key_clean.is_empty()
+            || val_clean.is_empty()
+            || key_clean.chars().any(|c| c.is_control())
+            || val_clean.chars().any(|c| c.is_control())
+        {
             continue;
         }
         let lower = key_clean.to_ascii_lowercase();
-        if lower == "family" || lower == "product_family" || lower == "sku" {
+        let axis_raw = lower
+            .strip_prefix("variation:")
+            .map(str::trim)
+            .unwrap_or(lower.as_str());
+        if axis_raw.is_empty() || NON_AXIS_SPEC_KEYS.contains(&axis_raw) {
             continue;
         }
-        if let Some(stripped) = lower.strip_prefix("variation:") {
-            let label = title_case_axis(stripped);
+        let label = format_axis_label(axis_raw);
+        if !label.is_empty() {
             attrs.insert(label, val_clean.to_string());
-        } else if VARIATION_AXIS_KEYS.contains(&lower.as_str()) {
-            attrs.insert(title_case_axis(&lower), val_clean.to_string());
         }
     }
     attrs
 }
 
-fn title_case_axis(raw: &str) -> String {
+fn format_axis_label(raw: &str) -> String {
+    raw.split(['_', '-'])
+        .flat_map(|part| part.split_whitespace())
+        .filter(|w| !w.is_empty())
+        .map(title_case_word)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn title_case_word(raw: &str) -> String {
     let trimmed = raw.trim();
     let mut chars = trimmed.chars();
     match chars.next() {
@@ -240,25 +259,172 @@ pub fn is_axis_option_available(
     })
 }
 
-/// Choose the representative lowest-priced child index for `"From $X"` display,
-/// preferring purchasable in-stock variants when any exist.
-pub fn pick_family_min_price_index(children: &[FamilyVariantCandidate]) -> Option<usize> {
-    if children.is_empty() {
+/// Normalize a candidate price into `(canonical_currency_group, comparable_minor_units)`.
+///
+/// Exact same-asset denominations share a group so e.g. `0.001 BTC` (`100_000_000 msats`)
+/// compares accurately against `50_000 SATS` (`50_000_000 msats`), while distinct
+/// unconvertible currencies (`USD` vs `SATS`, `USD` vs `EUR`) remain in separate groups.
+fn comparable_price_key(amount: f64, currency: &str) -> Option<(String, u128)> {
+    if !amount.is_finite() || amount < 0.0 || !is_valid_currency_code(currency) {
         return None;
     }
-    let has_in_stock = children
-        .iter()
-        .any(|c| c.purchasable && c.stock != Some(0));
-    children
+    let norm = normalize_currency_identity(currency);
+    match norm.as_str() {
+        "BTC" => {
+            let msats = (amount * 100_000_000_000.0).round();
+            (msats.is_finite() && msats >= 0.0 && msats <= u128::MAX as f64)
+                .then_some(("BTC_UNIT".to_string(), msats as u128))
+        }
+        "SATS" => {
+            let msats = (amount * 1_000.0).round();
+            (msats.is_finite() && msats >= 0.0 && msats <= u128::MAX as f64)
+                .then_some(("BTC_UNIT".to_string(), msats as u128))
+        }
+        "MSATS" => {
+            let msats = amount.round();
+            (msats.is_finite() && msats >= 0.0 && msats <= u128::MAX as f64)
+                .then_some(("BTC_UNIT".to_string(), msats as u128))
+        }
+        "BCH" => {
+            let bch_sats = (amount * 100_000_000.0).round();
+            (bch_sats.is_finite() && bch_sats >= 0.0 && bch_sats <= u128::MAX as f64)
+                .then_some(("BCH_UNIT".to_string(), bch_sats as u128))
+        }
+        "BCH-SAT" => {
+            let bch_sats = amount.round();
+            (bch_sats.is_finite() && bch_sats >= 0.0 && bch_sats <= u128::MAX as f64)
+                .then_some(("BCH_UNIT".to_string(), bch_sats as u128))
+        }
+        "XSL" => {
+            let grains = (amount * 100_000_000.0).round();
+            (grains.is_finite() && grains >= 0.0 && grains <= u128::MAX as f64)
+                .then_some(("XSL_UNIT".to_string(), grains as u128))
+        }
+        "GRAINS" => {
+            let grains = amount.round();
+            (grains.is_finite() && grains >= 0.0 && grains <= u128::MAX as f64)
+                .then_some(("XSL_UNIT".to_string(), grains as u128))
+        }
+        other => {
+            let scale = 10_f64.powi(currency_fraction_digits(other) as i32);
+            let minor = (amount * scale).round();
+            (minor.is_finite() && minor >= 0.0 && minor <= u128::MAX as f64)
+                .then_some((other.to_string(), minor as u128))
+        }
+    }
+}
+
+/// Choose the representative lowest-priced child index for `"From $X"` display,
+/// preferring purchasable in-stock variants when any exist.
+///
+/// Safety invariants:
+/// - Ignores candidates with `NaN`, `Infinity`, negative prices, or malformed currency codes.
+/// - Compares exact unit-converted minor units within the same asset family (`BTC`/`SATS`,
+///   `BCH`/`BCH-SAT`, `XSL`/`GRAINS`) or same ISO fiat currency.
+/// - Returns `None` when eligible candidates span incompatible currencies (e.g. `1 USD` vs
+///   `1000 SATS`) instead of comparing raw floats across currencies; use
+///   [`pick_family_min_price_index_with_rates`] or [`pick_family_min_price_index_by_currency`]
+///   for mixed-currency families.
+pub fn pick_family_min_price_index(children: &[FamilyVariantCandidate]) -> Option<usize> {
+    let valid: Vec<(usize, &FamilyVariantCandidate, String, u128)> = children
         .iter()
         .enumerate()
-        .filter(|(_, c)| !has_in_stock || (c.purchasable && c.stock != Some(0)))
-        .min_by(|(_, a), (_, b)| {
-            a.price_amount
-                .partial_cmp(&b.price_amount)
-                .unwrap_or(std::cmp::Ordering::Equal)
+        .filter_map(|(idx, c)| {
+            let (group, minor) = comparable_price_key(c.price_amount, &c.price_currency)?;
+            Some((idx, c, group, minor))
         })
-        .map(|(idx, _)| idx)
+        .collect();
+    if valid.is_empty() {
+        return None;
+    }
+    let has_in_stock = valid
+        .iter()
+        .any(|(_, c, _, _)| c.purchasable && c.stock != Some(0));
+    let eligible: Vec<&(usize, &FamilyVariantCandidate, String, u128)> = valid
+        .iter()
+        .filter(|(_, c, _, _)| !has_in_stock || (c.purchasable && c.stock != Some(0)))
+        .collect();
+    let first_group = &eligible.first()?.2;
+    if eligible.iter().any(|(_, _, g, _)| g != first_group) {
+        // Mixed incompatible currencies — refuse nonsensical raw float comparison.
+        return None;
+    }
+    eligible
+        .into_iter()
+        .min_by_key(|(_, _, _, minor)| *minor)
+        .map(|(idx, _, _, _)| *idx)
+}
+
+/// Group eligible family candidates by canonical currency group and return the
+/// lowest-priced candidate index for each group.
+pub fn pick_family_min_price_index_by_currency(
+    children: &[FamilyVariantCandidate],
+) -> BTreeMap<String, usize> {
+    let valid: Vec<(usize, &FamilyVariantCandidate, String, u128)> = children
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, c)| {
+            let (group, minor) = comparable_price_key(c.price_amount, &c.price_currency)?;
+            Some((idx, c, group, minor))
+        })
+        .collect();
+    let has_in_stock = valid
+        .iter()
+        .any(|(_, c, _, _)| c.purchasable && c.stock != Some(0));
+    let mut best: BTreeMap<String, (usize, u128)> = BTreeMap::new();
+    for (idx, c, group, minor) in valid {
+        if has_in_stock && (!c.purchasable || c.stock == Some(0)) {
+            continue;
+        }
+        best.entry(group)
+            .and_modify(|entry| {
+                if minor < entry.1 {
+                    *entry = (idx, minor);
+                }
+            })
+            .or_insert((idx, minor));
+    }
+    best.into_iter().map(|(k, (idx, _))| (k, idx)).collect()
+}
+
+/// Choose the lowest-priced child index across a possibly mixed-currency family
+/// using exact rational FX conversion (`rates`) into satoshis. Falls back to
+/// [`pick_family_min_price_index`] for single-currency families and returns `None`
+/// if any eligible variant cannot be converted with the supplied `rates`.
+pub fn pick_family_min_price_index_with_rates(
+    children: &[FamilyVariantCandidate],
+    rates: &ShippingPricingRates,
+) -> Option<usize> {
+    if let Some(same_cur) = pick_family_min_price_index(children) {
+        return Some(same_cur);
+    }
+    let valid: Vec<(usize, &FamilyVariantCandidate)> = children
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| {
+            c.price_amount.is_finite()
+                && c.price_amount >= 0.0
+                && is_valid_currency_code(&c.price_currency)
+        })
+        .collect();
+    if valid.is_empty() {
+        return None;
+    }
+    let has_in_stock = valid
+        .iter()
+        .any(|(_, c)| c.purchasable && c.stock != Some(0));
+    let mut best: Option<(usize, u64)> = None;
+    for (idx, c) in valid {
+        if has_in_stock && (!c.purchasable || c.stock == Some(0)) {
+            continue;
+        }
+        let minor = super::money_to_minor_units(c.price_amount, &c.price_currency)?;
+        let sats = convert_shipping_minor_exact(minor, &c.price_currency, "SATS", rates).ok()?;
+        if best.is_none_or(|(_, prev)| sats < prev) {
+            best = Some((idx, sats));
+        }
+    }
+    best.map(|(idx, _)| idx)
 }
 
 #[cfg(test)]
@@ -339,5 +505,67 @@ mod tests {
         );
         assert!(!is_axis_option_available(&children, &BTreeMap::new(), "Color", "Black"));
         assert!(is_axis_option_available(&children, &BTreeMap::new(), "Color", "Sand"));
+    }
+
+    #[test]
+    fn test_custom_spec_axes_accepted_and_sku_excluded() {
+        let attrs = extract_variation_attributes(&[
+            ("roast".into(), "Dark".into()),
+            ("grind_type".into(), "Espresso".into()),
+            ("variation:voltage".into(), "220V".into()),
+            ("sku".into(), "COF-DK-ESP".into()),
+            ("variation:sku".into(), "IGNORED".into()),
+            ("upc".into(), "012345678905".into()),
+            ("family".into(), "house-blend".into()),
+        ]);
+        assert_eq!(attrs.get("Roast").map(String::as_str), Some("Dark"));
+        assert_eq!(attrs.get("Grind Type").map(String::as_str), Some("Espresso"));
+        assert_eq!(attrs.get("Voltage").map(String::as_str), Some("220V"));
+        assert!(!attrs.contains_key("Sku"));
+        assert!(!attrs.contains_key("Upc"));
+        assert!(!attrs.contains_key("Family"));
+    }
+
+    #[test]
+    fn test_pick_family_min_price_rejects_mixed_currencies_and_converts_btc_units() {
+        let merchant = "a".repeat(64);
+        let mk = |d: &str, amount: f64, currency: &str| FamilyVariantCandidate {
+            coordinate: format!("30402:{merchant}:{d}"),
+            pubkey: merchant.clone(),
+            attributes: BTreeMap::new(),
+            stock: Some(5),
+            purchasable: true,
+            price_amount: amount,
+            price_currency: currency.into(),
+            has_own_images: true,
+        };
+
+        // 0.001 BTC = 100,000 sats > 50,000 SATS (index 1 MUST win, NOT 0.001 < 50000!)
+        let btc_and_sats = vec![mk("btc", 0.001, "BTC"), mk("sats", 50_000.0, "SATS")];
+        assert_eq!(pick_family_min_price_index(&btc_and_sats), Some(1));
+
+        // Mixed incompatible currencies (1 USD vs 1000 SATS) must NOT compare raw floats
+        let mixed = vec![mk("usd", 25.0, "USD"), mk("sats", 1_000.0, "SATS")];
+        assert_eq!(pick_family_min_price_index(&mixed), None);
+        let by_cur = pick_family_min_price_index_by_currency(&mixed);
+        assert_eq!(by_cur.get("USD"), Some(&0));
+        assert_eq!(by_cur.get("BTC_UNIT"), Some(&1));
+
+        // With FX rates ($100,000/BTC -> 1,000 sats = $1 < $25), index 1 wins
+        let rates = ShippingPricingRates {
+            btc_usd: Some(100_000.0),
+            bch_usd: None,
+            fiat_usd_rates: BTreeMap::new(),
+        };
+        assert_eq!(pick_family_min_price_index_with_rates(&mixed, &rates), Some(1));
+
+        // NaN / negative / Infinity candidates are ignored
+        let with_bad = vec![
+            mk("nan", f64::NAN, "USD"),
+            mk("neg", -10.0, "USD"),
+            mk("inf", f64::INFINITY, "USD"),
+            mk("ok", 19.99, "USD"),
+        ];
+        assert_eq!(pick_family_min_price_index(&with_bad), Some(3));
     }
 }

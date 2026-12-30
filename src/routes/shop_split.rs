@@ -15,43 +15,58 @@ pub use nostrblue_shop::routes::ShopBrowseQuery;
 
 static SHOP_CHUNK_INIT: Once = Once::new();
 
+fn register_shopper_presets_adapter() {
+    lifecycle::register_vertical_prefs_adapter(
+        "shopper_presets",
+        lifecycle::VerticalPrefsAdapter {
+            apply_json: |val| {
+                if val.is_null() {
+                    nostrblue_shop::stores::shop_store::apply_synced_shopper_presets_clear();
+                } else if let Ok(presets) = serde_json::from_value::<
+                    nostrblue_shop::stores::shop_store::ShopperPresetsData,
+                >(val)
+                {
+                    nostrblue_shop::stores::shop_store::apply_synced_shopper_presets(presets);
+                }
+            },
+            snapshot_json: || {
+                nostrblue_shop::stores::shop_store::snapshot_shopper_presets_for_sync()
+                    .and_then(|p| serde_json::to_value(p).ok())
+            },
+        },
+    );
+}
+
 fn ensure_shop_chunk_initialized() {
     SHOP_CHUNK_INIT.call_once(|| {
         nostrblue_shop::init();
-        lifecycle::register_vertical_prefs_adapter(
-            "shopper_presets",
-            lifecycle::VerticalPrefsAdapter {
-                apply_json: |val| {
-                    if let Ok(presets) = serde_json::from_value::<
-                        nostrblue_shop::stores::shop_store::ShopperPresetsData,
-                    >(val)
-                    {
-                        nostrblue_shop::stores::shop_store::apply_synced_shopper_presets(presets);
-                    }
-                },
-                snapshot_json: || {
-                    nostrblue_shop::stores::shop_store::snapshot_shopper_presets_for_sync()
-                        .and_then(|p| serde_json::to_value(p).ok())
-                },
-            },
-        );
         lifecycle::register_vertical_signal_reset_hook(|| {
             nostrblue_shop::stores::shop_store::clear_caches();
             nostrblue_shop::stores::shop_store::reset_orders_loaded_flag();
         });
         // Use a detached runtime-lifetime task (never scope-bound `spawn`) so
-        // unmounting the first transient shop component cannot cancel DB init,
-        // and register/drain buffered NIP-17 commerce rumors ONLY AFTER
-        // `init_shop_store()` has opened `SHOP_DB` and loaded persisted orders.
+        // unmounting the first transient shop component cannot cancel DB init.
+        // Strict startup order:
+        // 1. `init_shop_store()` opens `SHOP_DB` and restores persisted orders +
+        //    encrypted device-local shopper presets (so `device_local_only` is known).
+        // 2. Register the `shopper_presets` vertical prefs adapter ONLY AFTER
+        //    device-local presets are loaded so buffered NIP-78 blobs cannot race
+        //    against or overwrite a local `device_local_only` opt-out.
+        // 3. Register/drain buffered NIP-17 commerce rumors AFTER `SHOP_DB` &
+        //    persisted orders are loaded.
         if dioxus::core::Runtime::try_current().is_some() {
             crate::platform::spawn::spawn_forever_catch_unwind("shop_chunk_init", async {
                 if let Err(e) = nostrblue_shop::stores::shop_store::init_shop_store().await {
                     log::warn!("Failed to initialize shop store: {e}");
                 }
+                nostrblue_shop::stores::shop_store::load_device_local_shopper_presets().await;
+                register_shopper_presets_adapter();
                 lifecycle::register_commerce_rumor_ingestor(
                     nostrblue_shop::stores::shop_store::ingest_unwrapped_commerce_rumor,
                 );
             });
+        } else {
+            register_shopper_presets_adapter();
         }
     });
 }

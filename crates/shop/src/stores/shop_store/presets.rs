@@ -13,8 +13,10 @@
 
 use dioxus::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 use super::SHOP_DB;
+use crate::stores::shop_database::ShopDatabase;
 
 /// Saved checkout shipping destination preset.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,6 +96,10 @@ pub struct ShopperPresetsData {
     /// and NEVER serialized into the NIP-44 `UserPrefsBlob` synced to relays.
     #[serde(default)]
     pub device_local_only: bool,
+    /// Monotonic last-modified timestamp (Unix seconds) used to prevent stale
+    /// remote snapshots from regressing newer local edits or deletions.
+    #[serde(default)]
+    pub updated_at: u64,
     /// Schema revision.
     #[serde(default = "default_presets_version")]
     pub version: u32,
@@ -133,6 +139,52 @@ impl ShopperPresetsData {
 pub static SHOPPER_PRESETS: GlobalSignal<ShopperPresetsData> =
     GlobalSignal::new(ShopperPresetsData::default);
 
+async fn ensure_shop_db() -> Result<Arc<ShopDatabase>, String> {
+    if let Some(db) = SHOP_DB.peek().clone() {
+        return Ok(db);
+    }
+    let db = ShopDatabase::new()
+        .await
+        .map_err(|e| format!("Encrypted local shop database is unavailable: {e}"))?;
+    let db_arc = Arc::new(db);
+    *SHOP_DB.write() = Some(db_arc.clone());
+    Ok(db_arc)
+}
+
+/// Pure reconciliation rule for authoritative (non-cache) NIP-78 shopper presets.
+///
+/// - When the local device opted into `device_local_only`, remote payloads and
+///   remote clears are ignored so local encrypted PII is never clobbered.
+/// - When remote explicitly sends `None` (all addresses deleted or another device
+///   switched to `device_local_only`), synced presets are cleared to empty so
+///   deleted PII is NEVER resurrected on the next save.
+/// - When remote sends a `Some(remote)` payload, strictly newer local edits are
+///   preserved and `remote.device_local_only` is coerced to `false`.
+pub fn resolve_synced_presets_update(
+    current: &ShopperPresetsData,
+    incoming: Option<ShopperPresetsData>,
+) -> Option<ShopperPresetsData> {
+    if current.device_local_only {
+        return None;
+    }
+    match incoming {
+        Some(mut remote) => {
+            remote.device_local_only = false;
+            if remote.updated_at > 0 && current.updated_at > remote.updated_at {
+                return None;
+            }
+            Some(remote)
+        }
+        None => {
+            if current.is_empty() && current.updated_at == 0 {
+                None
+            } else {
+                Some(ShopperPresetsData::default())
+            }
+        }
+    }
+}
+
 /// Snapshot presets for `UserPrefsBlob` (returns `None` when the user opted into
 /// `device_local_only` or when no presets are saved).
 pub fn snapshot_shopper_presets_for_sync() -> Option<ShopperPresetsData> {
@@ -146,31 +198,62 @@ pub fn snapshot_shopper_presets_for_sync() -> Option<ShopperPresetsData> {
 /// Apply shopper presets restored from an authoritative (non-cache) NIP-44 `UserPrefsBlob`.
 pub fn apply_synced_shopper_presets(remote: ShopperPresetsData) {
     super::ensure_shop_reset_hook_registered();
-    if SHOPPER_PRESETS.peek().device_local_only {
-        // Respect the local device's explicit opt-out from cloud sync.
-        return;
+    let current = SHOPPER_PRESETS.peek().clone();
+    if let Some(next) = resolve_synced_presets_update(&current, Some(remote)) {
+        *SHOPPER_PRESETS.write() = next;
     }
-    *SHOPPER_PRESETS.write() = remote;
 }
 
-/// Load device-local shopper presets from `ShopDatabase` on store initialization.
+/// Apply an explicit remote clear (`shopper_presets: None` / `null`) from an
+/// authoritative (non-cache) NIP-44 `UserPrefsBlob` so deleted shipping PII is
+/// cleared across devices instead of being resurrected on next save.
+pub fn apply_synced_shopper_presets_clear() {
+    super::ensure_shop_reset_hook_registered();
+    let current = SHOPPER_PRESETS.peek().clone();
+    if let Some(next) = resolve_synced_presets_update(&current, None) {
+        *SHOPPER_PRESETS.write() = next;
+    }
+}
+
+/// Load encrypted device-local shopper presets from `ShopDatabase` on store initialization.
+/// Opens `SHOP_DB` lazily if it has not yet been initialized.
 pub async fn load_device_local_shopper_presets() {
-    let db = SHOP_DB.peek().clone();
-    let Some(db) = db.as_ref() else {
-        return;
+    let db = match ensure_shop_db().await {
+        Ok(db) => db,
+        Err(e) => {
+            log::warn!("Skipping device-local shopper presets load: {e}");
+            return;
+        }
     };
-    if let Ok(Some(json)) = db.load_device_local_presets_json().await
-        && let Ok(parsed) = serde_json::from_str::<ShopperPresetsData>(&json)
-    {
-        *SHOPPER_PRESETS.write() = parsed;
+    match db.load_device_local_presets_json().await {
+        Ok(Some(json)) => match serde_json::from_str::<ShopperPresetsData>(&json) {
+            Ok(parsed) => {
+                *SHOPPER_PRESETS.write() = parsed;
+            }
+            Err(e) => {
+                log::warn!("Failed to parse device-local shopper presets JSON: {e}");
+            }
+        },
+        Ok(None) => {}
+        Err(e) => {
+            log::warn!("Failed to read encrypted device-local shopper presets: {e}");
+        }
     }
 }
 
-/// Persist updated shopper presets either strictly locally (`device_local_only`)
-/// or synced via NIP-44 `UserPrefsBlob`.
+/// Persist updated shopper presets either strictly locally (`device_local_only`,
+/// encrypted via `ShopDatabase` / `platform::secure_storage`) or synced via
+/// NIP-44 `UserPrefsBlob`.
+///
+/// Fails explicitly (without mutating in-memory state or claiming success) if
+/// `device_local_only == true` and encrypted local storage cannot be initialized
+/// or written.
 pub async fn save_shopper_presets(mut next: ShopperPresetsData) -> Result<(), String> {
     super::ensure_shop_reset_hook_registered();
     next.version = 1;
+    let prev_ts = SHOPPER_PRESETS.peek().updated_at;
+    next.updated_at = crate::platform::timestamp::now_secs().max(prev_ts.saturating_add(1));
+
     // Normalize country codes
     next.preferred_country = next
         .preferred_country
@@ -184,20 +267,19 @@ pub async fn save_shopper_presets(mut next: ShopperPresetsData) -> Result<(), St
         next.addresses[0].is_default = true;
     }
 
-    *SHOPPER_PRESETS.write() = next.clone();
-
     if next.device_local_only {
-        let db = SHOP_DB.peek().clone();
-        if let Some(db) = db {
-            let json = serde_json::to_string(&next)
-                .map_err(|e| format!("Failed to serialize shopper presets: {e}"))?;
-            db.save_device_local_presets_json(&json).await?;
-        }
-        // Trigger a main prefs sync so any previously synced cloud copy is cleared
+        // Initialize `SHOP_DB` lazily if needed and persist encrypted BEFORE
+        // updating `SHOPPER_PRESETS` — never silently drop saves when `SHOP_DB` is `None`.
+        let db = ensure_shop_db().await?;
+        let json = serde_json::to_string(&next)
+            .map_err(|e| format!("Failed to serialize shopper presets: {e}"))?;
+        db.save_device_local_presets_json(&json).await?;
+        *SHOPPER_PRESETS.write() = next;
+        // Trigger a main prefs sync so any previously synced cloud copy is cleared.
         nostrblue_core::lifecycle::run_prefs_enqueue_main_hooks().await;
     } else {
-        let db = SHOP_DB.peek().clone();
-        if let Some(db) = db {
+        *SHOPPER_PRESETS.write() = next;
+        if let Ok(db) = ensure_shop_db().await {
             let _ = db.clear_device_local_presets().await;
         }
         nostrblue_core::lifecycle::run_prefs_enqueue_main_hooks().await;
@@ -245,4 +327,60 @@ pub async fn set_presets_device_local_only(device_local_only: bool) -> Result<()
 /// Clear in-memory shopper presets (called on logout via `clear_caches`).
 pub fn clear_shopper_presets_memory() {
     *SHOPPER_PRESETS.write() = ShopperPresetsData::default();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_presets(email: &str, device_local_only: bool, updated_at: u64) -> ShopperPresetsData {
+        ShopperPresetsData {
+            addresses: vec![SavedShippingAddress {
+                id: "addr-1".to_string(),
+                label: "Home".to_string(),
+                recipient_name: "Alice".to_string(),
+                street1: "123 Market St".to_string(),
+                city: "Austin".to_string(),
+                postal_code: "78701".to_string(),
+                country: "US".to_string(),
+                is_default: true,
+                ..Default::default()
+            }],
+            default_email: Some(email.to_string()),
+            device_local_only,
+            updated_at,
+            version: 1,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn remote_none_clears_previously_synced_pii() {
+        let local = sample_presets("alice@example.com", false, 1_000);
+        let next = resolve_synced_presets_update(&local, None)
+            .expect("authoritative None must clear previously synced PII");
+        assert!(next.is_empty());
+        assert!(!next.device_local_only);
+    }
+
+    #[test]
+    fn remote_clear_and_update_respect_device_local_opt_out() {
+        let local = sample_presets("private@example.com", true, 1_000);
+        assert!(resolve_synced_presets_update(&local, None).is_none());
+        let remote = sample_presets("remote@example.com", false, 2_000);
+        assert!(resolve_synced_presets_update(&local, Some(remote)).is_none());
+    }
+
+    #[test]
+    fn stale_remote_does_not_overwrite_newer_local_and_clears_device_local_flag() {
+        let local = sample_presets("newer@example.com", false, 2_000);
+        let older_remote = sample_presets("older@example.com", false, 1_500);
+        assert!(resolve_synced_presets_update(&local, Some(older_remote)).is_none());
+
+        let newer_remote = sample_presets("cloud@example.com", true, 2_500);
+        let applied = resolve_synced_presets_update(&local, Some(newer_remote))
+            .expect("newer remote should apply");
+        assert_eq!(applied.default_email.as_deref(), Some("cloud@example.com"));
+        assert!(!applied.device_local_only);
+    }
 }

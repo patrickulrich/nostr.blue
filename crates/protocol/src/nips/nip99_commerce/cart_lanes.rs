@@ -1,10 +1,10 @@
 //! Multi-asset and fulfillment-lane checkout batch partitioning.
 //!
 //! Ensures every checkout batch is coherent across settlement asset (`BTC`,
-//! `BCH`, `Scruple`), merchant pubkey, and physical fulfillment lane (`Shipping`
-//! vs distinct `EventPickup` market occurrences). Digital items may share a
-//! checkout batch with at most one coherent physical lane for the same
-//! `(merchant, asset)`.
+//! `BCH`, `Scruple`), merchant pubkey, and fulfillment lane (`Digital`,
+//! `Shipping`, or distinct `EventPickup` market occurrences). Digital items may
+//! coalesce ONLY into a sole `Shipping` batch for the same `(merchant, asset)`
+//! and are NEVER coalesced into `EventPickup` batches.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -105,9 +105,10 @@ pub struct CheckoutBatch {
 /// - Items with different merchants or different settlement assets never mix.
 /// - Distinct physical lanes (`Shipping` vs `EventPickup`, or two different
 ///   Event Market occurrences) are always partitioned into separate batches.
-/// - `Digital` items for a `(merchant, asset)` coalesce into the single physical
-///   batch for that `(merchant, asset)` when there is **exactly one** physical
-///   lane; otherwise they form their own `FulfillmentLane::Digital` batch.
+/// - `Digital` items for a `(merchant, asset)` coalesce ONLY into a sole
+///   `FulfillmentLane::Shipping` batch for that `(merchant, asset)`. They are
+///   NEVER coalesced into `FulfillmentLane::EventPickup` batches so Event Market
+///   pickup metadata and Digital Delivery UI never collide or drop.
 pub fn partition_checkout_batches(items: &[CartLaneItem]) -> Vec<CheckoutBatch> {
     let mut by_merchant_asset: BTreeMap<(String, CheckoutAssetKey), Vec<CartLaneItem>> =
         BTreeMap::new();
@@ -138,8 +139,14 @@ pub fn partition_checkout_batches(items: &[CartLaneItem]) -> Vec<CheckoutBatch> 
             }
         }
 
-        if physical_lanes.len() == 1 && !digital_items.is_empty() {
-            // Safe to coalesce digital items into the single physical lane batch
+        let only_shipping = physical_lanes.len() == 1
+            && physical_lanes
+                .keys()
+                .next()
+                .is_some_and(|lane| matches!(lane, FulfillmentLane::Shipping));
+        if only_shipping && !digital_items.is_empty() {
+            // Safe to coalesce digital items into the sole standard Shipping batch,
+            // never into an EventPickup batch.
             let (lane, mut lane_items) = physical_lanes.into_iter().next().unwrap();
             lane_items.extend(digital_items);
             let batch_key = format!("{merchant}:{}:{}", asset.code(), lane.lane_key());
@@ -232,5 +239,34 @@ mod tests {
         ]);
         // BTC: Digital separate + Shipping separate + EventPickup separate; Scruple: Shipping separate
         assert_eq!(batches.len(), 4);
+    }
+
+    #[test]
+    fn test_never_coalesces_digital_into_event_pickup_batch() {
+        let m = "a".repeat(64);
+        let pickup = FulfillmentLane::EventPickup {
+            market_coord: format!("30409:{m}:mkt"),
+            occurrence_coord: format!("31923:{m}:occ1"),
+        };
+        let batches = partition_checkout_batches(&[
+            mk_item("coffee", &m, CheckoutAssetKey::Btc, pickup.clone()),
+            mk_item("ebook", &m, CheckoutAssetKey::Btc, FulfillmentLane::Digital),
+        ]);
+        assert_eq!(batches.len(), 2);
+        let digital_batch = batches
+            .iter()
+            .find(|b| b.primary_lane == FulfillmentLane::Digital)
+            .expect("digital items must keep their own batch");
+        assert!(digital_batch.has_digital_items);
+        assert_eq!(digital_batch.items.len(), 1);
+        assert_eq!(digital_batch.items[0].item_key, "ebook");
+
+        let pickup_batch = batches
+            .iter()
+            .find(|b| b.primary_lane == pickup)
+            .expect("event pickup items must stay in their own batch");
+        assert!(!pickup_batch.has_digital_items);
+        assert_eq!(pickup_batch.items.len(), 1);
+        assert_eq!(pickup_batch.items[0].item_key, "coffee");
     }
 }

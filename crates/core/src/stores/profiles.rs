@@ -138,6 +138,15 @@ impl Profile {
             .max(0)
             >= CACHE_TTL_SECONDS
     }
+    /// Return the account's Lightning payment destination (`lud16` preferred,
+    /// falling back to `lud06`), trimmed and guaranteed non-empty.
+    pub fn lightning_destination(&self) -> Option<&str> {
+        self.lud16
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.lud06.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+    }
     /// Read the market-spec `payment_preference` from the kind-0 metadata content
     /// (`manual` | `ecash` | `lud16`). Returns None when unset (defaults to `manual`).
     #[allow(dead_code)]
@@ -681,6 +690,77 @@ pub async fn fetch_profile_from_relays(pubkey: &str) -> Result<Profile, String> 
         }
         Err(e) => db_fallback.ok_or(e),
     }
+}
+/// Fetch a fresh kind-0 profile directly from indexers and connected relays,
+/// bypassing BOTH the 24-hour `PROFILE_CACHE` TTL and the local SDK database
+/// settlement shortcut.
+///
+/// Intended for payment/checkout preflight so merchant payout fields (`lud16`,
+/// `lud06`, `bch_address`, `clink_offer`, `payment_preference`) are never read
+/// from stale cache entries. Fails closed (`Err`) if both indexer and relay
+/// queries fail rather than silently returning stale cached payment details.
+pub async fn fetch_profile_fresh(pubkey: &str) -> Result<Profile, String> {
+    let public_key = PublicKey::from_bech32(pubkey)
+        .or_else(|_| PublicKey::from_hex(pubkey))
+        .map_err(|e| format!("Invalid pubkey: {}", e))?;
+    let pk_hex = public_key.to_hex();
+    let client = nostr_client::get_client().ok_or_else(|| "Client not initialized".to_string())?;
+    let filter = Filter::new()
+        .kind(Kind::Metadata)
+        .author(public_key)
+        .limit(5);
+
+    let indexer_fut = crate::stores::relay::nip65::fetch_events_from_indexers(
+        &client,
+        filter.clone(),
+        PROFILE_FETCH_TIMEOUT,
+    );
+    let relay_fut = nostr_client::fetch_with_client(
+        &client,
+        nostr_client::FetchTarget::Auto(vec![filter]),
+        nostr_client::FetchProfile::Ui,
+    );
+    let (indexer_res, relay_res) = futures::future::join(indexer_fut, relay_fut).await;
+
+    let mut all_events: Vec<Event> = Vec::new();
+    let mut any_ok = false;
+    let mut err_parts: Vec<String> = Vec::new();
+    match indexer_res {
+        Ok(events) => {
+            any_ok = true;
+            all_events.extend(events);
+        }
+        Err(e) => err_parts.push(format!("indexers: {e}")),
+    }
+    match relay_res {
+        Ok(events) => {
+            any_ok = true;
+            all_events.extend(events);
+        }
+        Err(e) => err_parts.push(format!("relays: {e}")),
+    }
+    if !any_ok {
+        return Err(format!(
+            "Failed to fetch fresh profile for {}: {}",
+            pk_hex,
+            err_parts.join("; ")
+        ));
+    }
+
+    let verified: Vec<Event> = all_events
+        .into_iter()
+        .filter(|ev| ev.kind == Kind::Metadata && ev.pubkey == public_key && ev.verify().is_ok())
+        .collect();
+    if let Some(newest) = newest_metadata_by_author(verified).into_iter().next() {
+        let parsed = parse_profile_event(&newest)?;
+        upsert_profile_from_event(&newest);
+        mark_profile_revalidated(&pk_hex);
+        log::info!("Fetched fresh profile for {} from relays/indexers", pk_hex);
+        return Ok(parsed);
+    }
+
+    mark_profile_revalidated(&pk_hex);
+    Ok(empty_profile(&pk_hex))
 }
 async fn fetch_profile_from_indexers(
     pubkey: &str,
@@ -2267,5 +2347,20 @@ mod tests {
         assert_eq!(tracked.display_name.as_deref(), Some("Alice Warmed"));
         assert_eq!(tracked.nip05.as_deref(), Some("_@alice.example"));
         evict_profile(&pk_hex);
+    }
+
+    #[test]
+    fn profile_lightning_destination_prefers_lud16_with_lud06_fallback() {
+        let mut p = empty_profile("pk");
+        assert_eq!(p.lightning_destination(), None);
+        p.lud06 = Some("  lnurl1dp68gurn8ghj7um9wfmxjcm99e3k7mf0v9cxj0m385ekvcenxc6r2c35xvukxefcv5mkvv34x5ekzd3ev56nyd3hxqurzepexejxxepnxscrvwfnv9nxzcn9xq6xyefhvgcxxcmyxymnserxfq5fns  ".to_string());
+        assert_eq!(
+            p.lightning_destination(),
+            Some("lnurl1dp68gurn8ghj7um9wfmxjcm99e3k7mf0v9cxj0m385ekvcenxc6r2c35xvukxefcv5mkvv34x5ekzd3ev56nyd3hxqurzepexejxxepnxscrvwfnv9nxzcn9xq6xyefhvgcxxcmyxymnserxfq5fns")
+        );
+        p.lud16 = Some("   ".to_string());
+        assert!(p.lightning_destination().is_some_and(|s| s.starts_with("lnurl1")));
+        p.lud16 = Some("  merchant@example.com  ".to_string());
+        assert_eq!(p.lightning_destination(), Some("merchant@example.com"));
     }
 }

@@ -25,8 +25,9 @@ use dioxus::prelude::*;
 use nostr::prelude::{EventBuilder, Kind, Tag, ToBech32};
 use nostrblue_protocol::nip52::KIND_CALENDAR_RSVP;
 use nostrblue_protocol::nip99_commerce::{
-    is_assignment_product_suitable, EventAssignmentInventory, EventAuthReductionState,
-    EventFulfillmentMethod, EventMarketAuthState, EventPickupHandoffMode, EventRosterMerchant,
+    is_assignment_product_suitable_full, EventAssignmentInventory, EventAuthReductionState,
+    EventFulfillmentMethod, EventMarketAuthState, EventMarketOrganizerFee, EventMarketStatus,
+    EventPickupHandoffMode, EventRosterMerchant,
 };
 use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use std::collections::HashMap;
@@ -83,6 +84,35 @@ fn handoff_badge(mode: EventPickupHandoffMode) -> (&'static str, &'static str) {
             "bg-amber-500/12 text-amber-700 dark:text-amber-300",
         ),
     }
+}
+
+fn format_fee_summary(fee: &EventMarketOrganizerFee, now: u64) -> String {
+    let bps = fee.fee_bps.unwrap_or(0);
+    let min_sats = fee.min_fee_sats.unwrap_or(0);
+    let mut parts = Vec::new();
+    if bps > 0 {
+        parts.push(format!("{:.2}% ({bps} bps)", bps as f64 / 100.0));
+    }
+    if min_sats > 0 {
+        parts.push(format!("min {min_sats} sats"));
+    }
+    let rate = if parts.is_empty() {
+        "active".to_string()
+    } else {
+        parts.join(" · ")
+    };
+    let mut summary = format!("Organizer fee: {rate}");
+    if let Some(ref addr) = fee.lightning_address {
+        summary.push_str(&format!(" → {addr}"));
+    }
+    if let Some(exp) = fee.expires_at {
+        if now >= exp {
+            summary.push_str(&format!(" (expired {})", format_ts(exp)));
+        } else {
+            summary.push_str(&format!(" (until {})", format_ts(exp)));
+        }
+    }
+    summary
 }
 
 #[component]
@@ -263,22 +293,51 @@ pub fn ShopEventDetail(naddr: String) -> Element {
                         };
 
                         // Map explicit kind-30410 assignments for the selected occurrence
-                        let mut assignments_by_prod: HashMap<String, &nostrblue_protocol::nip99_commerce::EventMarketAssignment> =
-                            HashMap::new();
+                        // (keyed by canonical normalized product coordinate).
+                        let active_occ_norm = active_occ_coord
+                            .as_deref()
+                            .map(shop_store::normalize_shop_coord);
+                        let mut assignments_by_prod: HashMap<
+                            String,
+                            &nostrblue_protocol::nip99_commerce::EventMarketAssignment,
+                        > = HashMap::new();
                         for a in &b.assignments {
-                            if active_occ_coord
-                                .as_deref()
-                                .is_none_or(|c| c == a.occurrence_coordinate)
+                            if active_occ_norm.as_deref().is_some_and(|c| {
+                                shop_store::normalize_shop_coord(&a.occurrence_coordinate) == c
+                            }) && b.authorized_merchants.contains(&a.merchant_pubkey)
                             {
-                                assignments_by_prod.insert(a.product_coordinate.clone(), a);
+                                assignments_by_prod
+                                    .insert(shop_store::normalize_shop_coord(&a.product_coordinate), a);
                             }
                         }
 
-                        let has_explicit_assignments = !assignments_by_prod.is_empty();
-                        let shown_products: Vec<Product> = event_products
-                            .read()
+                        // Event authority & fee status checks (fail closed; never bypass fees
+                        // or fall back to whole-storefront listings when assignments are missing).
+                        let market_open = b.roster.status == EventMarketStatus::Open;
+                        let occ_active = active_occ.as_ref().is_some_and(|o| o.end_secs > now);
+                        let fee_malformed = b.roster.organizer_fee_malformed;
+                        let fee_active_effective = b
+                            .roster
+                            .organizer_fee
+                            .as_ref()
+                            .is_some_and(|f| f.is_effective_at(now));
+                        let fee_expired = b
+                            .roster
+                            .organizer_fee
+                            .as_ref()
+                            .is_some_and(|f| f.is_active() && f.is_expired_at(now));
+                        let has_organizer_handoff_vendor = roster_meta_by_pk
+                            .values()
+                            .any(|m| m.handoff_mode == EventPickupHandoffMode::OrganizerHandoff);
+
+                        let all_loaded_products = event_products.read().clone();
+                        let shown_products: Vec<Product> = all_loaded_products
                             .iter()
-                            .filter(|p| p.is_visible())
+                            .filter(|p| p.is_visible() && p.is_purchasable())
+                            .filter(|p| {
+                                b.authorized_merchants
+                                    .contains(&p.pubkey.to_ascii_lowercase())
+                            })
                             .filter(|p| {
                                 selected_merchant
                                     .read()
@@ -286,8 +345,33 @@ pub fn ShopEventDetail(naddr: String) -> Element {
                                     .is_none_or(|m| p.pubkey.eq_ignore_ascii_case(m))
                             })
                             .filter(|p| {
-                                !has_explicit_assignments
-                                    || assignments_by_prod.contains_key(&p.coordinate)
+                                let norm_coord = shop_store::normalize_shop_coord(&p.coordinate);
+                                let Some(asg) = assignments_by_prod.get(&norm_coord) else {
+                                    return false;
+                                };
+                                let parent_is_var = p
+                                    .parent_product
+                                    .as_deref()
+                                    .is_some_and(|pp| {
+                                        let pp_norm = shop_store::normalize_shop_coord(pp);
+                                        all_loaded_products.iter().any(|x| {
+                                            shop_store::normalize_shop_coord(&x.coordinate) == pp_norm
+                                                && x.pubkey.eq_ignore_ascii_case(&p.pubkey)
+                                                && x.product_type == ProductType::Variable
+                                        })
+                                    });
+                                is_assignment_product_suitable_full(
+                                    p.product_type.as_str(),
+                                    p.format.is_digital(),
+                                    p.listing_status(),
+                                    p.price_evidence_malformed,
+                                    p.stock,
+                                    parent_is_var,
+                                    asg.inventory,
+                                    &asg.fulfillment_methods,
+                                    asg.stock_pool.as_ref(),
+                                )
+                                .is_ok()
                             })
                             .cloned()
                             .collect();
@@ -422,23 +506,53 @@ pub fn ShopEventDetail(naddr: String) -> Element {
                                                 "Pickup: {pickup}"
                                             }
                                         }
-                                        if let Some(ref fee) = b.roster.organizer_fee
-                                            && fee.state.eq_ignore_ascii_case("active")
+                                        if fee_malformed {
+                                            span { class: "px-2.5 py-0.5 rounded-full bg-destructive/15 text-destructive font-semibold",
+                                                "Malformed Organizer Fee (checkout blocked)"
+                                            }
+                                        } else if let Some(ref fee) = b.roster.organizer_fee
+                                            && fee.is_active()
                                         {
                                             {
-                                                let fee_label = if let Some(bps) = fee.fee_bps {
-                                                    format!("Organizer fee: {:.2}%", bps as f64 / 100.0)
-                                                } else if let Some(flat) = fee.flat_sats {
-                                                    format!("Organizer fee: {flat} sats")
+                                                let fee_label = format_fee_summary(fee, now);
+                                                let badge_cls = if fee_expired {
+                                                    "px-2.5 py-0.5 rounded-full bg-destructive/15 text-destructive font-medium"
                                                 } else {
-                                                    "Organizer fee applies".to_string()
+                                                    "px-2.5 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 font-medium"
                                                 };
                                                 rsx! {
-                                                    span { class: "px-2.5 py-0.5 rounded-full bg-muted text-foreground font-medium",
-                                                        "{fee_label}"
-                                                    }
+                                                    span { class: "{badge_cls}", "{fee_label}" }
                                                 }
                                             }
+                                        }
+                                        if !market_open {
+                                            span { class: "px-2.5 py-0.5 rounded-full bg-destructive/15 text-destructive font-semibold",
+                                                "Market Closed"
+                                            }
+                                        } else if active_occ.is_some() && !occ_active {
+                                            span { class: "px-2.5 py-0.5 rounded-full bg-muted text-muted-foreground font-semibold",
+                                                "Occurrence Ended"
+                                            }
+                                        }
+                                    }
+
+                                    // Fail-closed organizer fee / readiness advisories
+                                    if fee_malformed {
+                                        div { class: "rounded-xl border border-destructive/40 bg-destructive/10 px-3.5 py-2.5 text-xs text-destructive",
+                                            "This Event Market declares a malformed organizer fee tag. Direct cart checkout is blocked fail-closed until the organizer publishes valid fee terms."
+                                        }
+                                    } else if fee_expired {
+                                        div { class: "rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-700 dark:text-amber-300",
+                                            "This Event Market's organizer fee terms have expired. Direct cart checkout is paused until the organizer renews or disables the fee on the roster."
+                                        }
+                                    } else if fee_active_effective {
+                                        div { class: "rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-700 dark:text-amber-300",
+                                            "This Event Market requires an organizer fee (max(ceil(subtotal × bps / 10,000), min sats)). Direct merchant-only cart checkout is disabled so organizer fees are never bypassed."
+                                        }
+                                    }
+                                    if has_organizer_handoff_vendor && !b.organizer_has_dm_inbox {
+                                        div { class: "rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-700 dark:text-amber-300",
+                                            "Organizer has not published NIP-17 DM inbox relays (kind 10050). Organizer Handoff booth pickups are paused until configured."
                                         }
                                     }
 
@@ -538,10 +652,10 @@ pub fn ShopEventDetail(naddr: String) -> Element {
                                                                         &m_for_call,
                                                                         next_state,
                                                                     ).await {
-                                                                        Ok(()) => {
+                                                                        Ok(published_seq) => {
                                                                             t.success(
                                                                                 format!(
-                                                                                    "Published v2 {} (seq {next_seq})",
+                                                                                    "Published v2 {} (seq {published_seq})",
                                                                                     next_state.as_str()
                                                                                 ),
                                                                                 ToastOptions::new().duration(Duration::from_secs(2)),
@@ -665,7 +779,9 @@ pub fn ShopEventDetail(naddr: String) -> Element {
                                                     } else {
                                                         for mp in my_prods.iter() {
                                                             {
-                                                                let assigned = assignments_by_prod.contains_key(&mp.coordinate);
+                                                                let norm_p_coord = shop_store::normalize_shop_coord(&mp.coordinate);
+                                                                let existing_asg = assignments_by_prod.get(&norm_p_coord).copied();
+                                                                let assigned = existing_asg.is_some();
                                                                 let p_coord = mp.coordinate.clone();
                                                                 let rc = roster_coord.clone();
                                                                 let oc = occ_c.clone();
@@ -681,23 +797,44 @@ pub fn ShopEventDetail(naddr: String) -> Element {
                                                                     Some(q) => EventAssignmentInventory::Tracked(q),
                                                                     None => EventAssignmentInventory::Untracked,
                                                                 };
+                                                                let prod_methods = if mp.format.is_digital() {
+                                                                    vec![EventFulfillmentMethod::Digital]
+                                                                } else {
+                                                                    vec![EventFulfillmentMethod::Pickup]
+                                                                };
                                                                 let parent_is_var = mp
                                                                     .parent_product
                                                                     .as_deref()
                                                                     .is_some_and(|pp| {
+                                                                        let pp_norm = shop_store::normalize_shop_coord(pp);
                                                                         my_prods.iter().any(|x| {
-                                                                            x.coordinate.eq_ignore_ascii_case(pp)
+                                                                            shop_store::normalize_shop_coord(&x.coordinate) == pp_norm
                                                                                 && x.product_type == ProductType::Variable
                                                                         })
                                                                     });
-                                                                let suitability = is_assignment_product_suitable(
+                                                                let suitability = is_assignment_product_suitable_full(
                                                                     mp.product_type.as_str(),
                                                                     mp.format.is_digital(),
+                                                                    mp.listing_status(),
+                                                                    mp.price_evidence_malformed,
                                                                     mp.stock,
                                                                     parent_is_var,
                                                                     inv,
-                                                                    &[EventFulfillmentMethod::Pickup],
+                                                                    &prod_methods,
+                                                                    None,
                                                                 );
+                                                                let show_qty_input = !assigned
+                                                                    && mp.stock.is_some_and(|s| s > 0)
+                                                                    && mp.is_purchasable()
+                                                                    && mp.product_type != ProductType::Variable;
+                                                                let qty_placeholder = mp
+                                                                    .stock
+                                                                    .map(|s| format!("Qty (1..={s})"))
+                                                                    .unwrap_or_else(|| "Qty".to_string());
+                                                                let remove_tracked_marker = existing_asg.and_then(|a| match a.inventory {
+                                                                    EventAssignmentInventory::Tracked(_) => Some(0u32),
+                                                                    EventAssignmentInventory::Untracked => None,
+                                                                });
                                                                 let coord_for_qty = p_coord.clone();
                                                                 rsx! {
                                                                     div {
@@ -710,12 +847,13 @@ pub fn ShopEventDetail(naddr: String) -> Element {
                                                                             }
                                                                         }
                                                                         div { class: "flex items-center gap-2 shrink-0",
-                                                                            if !assigned && suitability.is_ok() {
+                                                                            if show_qty_input {
                                                                                 input {
                                                                                     r#type: "number",
                                                                                     min: "1",
-                                                                                    placeholder: "Qty (opt)",
-                                                                                    class: "w-20 px-2 py-1 rounded-lg border border-border bg-background text-xs font-mono",
+                                                                                    max: "{mp.stock.unwrap_or(1)}",
+                                                                                    placeholder: "{qty_placeholder}",
+                                                                                    class: "w-24 px-2 py-1 rounded-lg border border-border bg-background text-xs font-mono",
                                                                                     value: "{qty_str}",
                                                                                     oninput: move |e| {
                                                                                         tracked_qty_by_coord
@@ -738,6 +876,16 @@ pub fn ShopEventDetail(naddr: String) -> Element {
                                                                                     let oc = oc.clone();
                                                                                     let pc = p_coord.clone();
                                                                                     let mpk = mpk.clone();
+                                                                                    let methods = if assigned {
+                                                                                        Vec::new()
+                                                                                    } else {
+                                                                                        prod_methods.clone()
+                                                                                    };
+                                                                                    let qty_arg = if assigned {
+                                                                                        remove_tracked_marker
+                                                                                    } else {
+                                                                                        parsed_qty
+                                                                                    };
                                                                                     let t = toast;
                                                                                     spawn(async move {
                                                                                         match shop_store::publish_event_market_product_assignment(
@@ -746,8 +894,8 @@ pub fn ShopEventDetail(naddr: String) -> Element {
                                                                                             &pc,
                                                                                             &mpk,
                                                                                             !assigned,
-                                                                                            parsed_qty,
-                                                                                            vec![EventFulfillmentMethod::Pickup],
+                                                                                            qty_arg,
+                                                                                            methods,
                                                                                         ).await {
                                                                                             Ok(()) => {
                                                                                                 reload_guard.bump();
@@ -764,6 +912,8 @@ pub fn ShopEventDetail(naddr: String) -> Element {
                                                                                     "Saving..."
                                                                                 } else if assigned {
                                                                                     "Assigned (Remove)"
+                                                                                } else if mp.format.is_digital() {
+                                                                                    "Assign Digital"
                                                                                 } else {
                                                                                     "Assign for Pickup"
                                                                                 }
@@ -837,27 +987,62 @@ pub fn ShopEventDetail(naddr: String) -> Element {
                                 }
                             }
 
-                            // Event Catalog Grid (with direct Pickup Cart integration)
+                            // Event Catalog Grid (strictly assigned kind-30410 products with
+                            // enforced authority, fee, occurrence expiry, inbox, & tracked stock gates)
                             if shown_products.is_empty() {
                                 div { class: "rounded-2xl border border-border bg-card p-10 text-center space-y-2",
                                     ShoppingBagIcon { class: "w-9 h-9 text-muted-foreground/50 mx-auto" }
-                                    p { class: "text-sm font-semibold text-foreground", "No event products listed yet" }
-                                    p { class: "text-xs text-muted-foreground", "Authorized vendors can assign products to this event occurrence for booth pickup." }
+                                    p { class: "text-sm font-semibold text-foreground", "No assigned event products yet" }
+                                    p { class: "text-xs text-muted-foreground", "Only explicitly assigned (kind 30410) listings from organizer-authorized vendors appear for this occurrence." }
                                 }
                             } else {
                                 div { class: "grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-4",
                                     for prod in shown_products.iter() {
                                         {
-                                            let assignment = assignments_by_prod.get(&prod.coordinate).copied();
-                                            let event_stock_badge = assignment.and_then(|a| match a.inventory {
-                                                EventAssignmentInventory::Tracked(q) => Some(format!("{q} at event")),
+                                            let norm_coord = shop_store::normalize_shop_coord(&prod.coordinate);
+                                            let assignment = assignments_by_prod.get(&norm_coord).copied();
+                                            let tracked_cap = assignment.and_then(|a| match a.inventory {
+                                                EventAssignmentInventory::Tracked(q) => Some(q),
                                                 EventAssignmentInventory::Untracked => None,
                                             });
-                                            let p_for_pickup = prod.clone();
+                                            let pool_cap = assignment.and_then(|a| {
+                                                a.stock_pool
+                                                    .as_ref()
+                                                    .filter(|sp| sp.state.eq_ignore_ascii_case("active"))
+                                                    .map(|sp| sp.quantity)
+                                            });
+                                            let effective_limit = [prod.stock, tracked_cap, pool_cap]
+                                                .into_iter()
+                                                .flatten()
+                                                .min();
+                                            let in_cart_qty: u32 = shop_store::CART_ITEMS
+                                                .read()
+                                                .iter()
+                                                .filter(|ci| {
+                                                    shop_store::normalize_shop_coord(&ci.product.coordinate)
+                                                        == norm_coord
+                                                })
+                                                .map(|ci| ci.quantity)
+                                                .sum();
+                                            let stock_exhausted =
+                                                effective_limit.is_some_and(|cap| cap == 0 || in_cart_qty >= cap);
+                                            let event_stock_badge = tracked_cap.map(|q| format!("{q} at event"));
+                                            let mut p_for_add = prod.clone();
+                                            p_for_add.stock = effective_limit;
                                             let m_coord = roster_coord.clone();
                                             let o_coord = active_occ_coord.clone();
-                                            let allow_pickup_add =
-                                                !prod.format.is_digital() || cfg!(feature = "direct_digital_payments");
+                                            let is_digital = prod.format.is_digital();
+                                            let fulfillment_mode_str = if is_digital {
+                                                "digital"
+                                            } else if assignment.is_some_and(|a| {
+                                                a.fulfillment_methods.contains(&EventFulfillmentMethod::Pickup)
+                                            }) {
+                                                "pickup"
+                                            } else {
+                                                "shipping"
+                                            };
+                                            let allow_digital_platform =
+                                                !is_digital || cfg!(feature = "direct_digital_payments");
                                             let img = prod.images.first().map(|i| i.url.clone());
                                             let npub = nostr::key::PublicKey::from_hex(&prod.pubkey)
                                                 .ok()
@@ -868,9 +1053,51 @@ pub fn ShopEventDetail(naddr: String) -> Element {
                                                 .filter(|s| !s.trim().is_empty())
                                                 .unwrap_or_else(|| format_npub_short(&prod.pubkey));
                                             let meta = roster_meta_by_pk.get(&prod.pubkey.to_ascii_lowercase());
-                                            let handoff_lbl = meta
-                                                .map(|m| handoff_badge(m.handoff_mode).0)
-                                                .unwrap_or("Event Pickup");
+                                            let is_org_handoff = meta.is_some_and(|m| {
+                                                m.handoff_mode == EventPickupHandoffMode::OrganizerHandoff
+                                            });
+                                            let handoff_lbl = if is_digital {
+                                                "Digital"
+                                            } else if fulfillment_mode_str == "shipping" {
+                                                "Event Shipping"
+                                            } else {
+                                                meta.map(|m| handoff_badge(m.handoff_mode).0)
+                                                    .unwrap_or("Event Pickup")
+                                            };
+                                            let add_block_reason: Option<&'static str> = if fee_malformed {
+                                                Some("Fee metadata invalid")
+                                            } else if fee_expired {
+                                                Some("Event fee expired")
+                                            } else if fee_active_effective {
+                                                Some("Split-fee checkout required")
+                                            } else if !market_open {
+                                                Some("Market closed")
+                                            } else if !occ_active {
+                                                Some("Occurrence ended")
+                                            } else if fulfillment_mode_str == "pickup"
+                                                && is_org_handoff
+                                                && !b.organizer_has_dm_inbox
+                                            {
+                                                Some("Organizer inbox unavailable")
+                                            } else if stock_exhausted {
+                                                Some("Event stock limit reached")
+                                            } else {
+                                                None
+                                            };
+                                            let add_btn_label = if is_digital {
+                                                "Add Digital Item"
+                                            } else if fulfillment_mode_str == "shipping" {
+                                                "Add for Shipping"
+                                            } else {
+                                                "Add for Pickup"
+                                            };
+                                            let toast_label = if is_digital {
+                                                "Added digital item to cart"
+                                            } else if fulfillment_mode_str == "shipping" {
+                                                "Added for Event Shipping"
+                                            } else {
+                                                "Added for Event Pickup"
+                                            };
                                             rsx! {
                                                 article {
                                                     key: "evprod-{prod.coordinate}",
@@ -915,24 +1142,33 @@ pub fn ShopEventDetail(naddr: String) -> Element {
                                                             class: "text-[11px] text-muted-foreground hover:text-foreground truncate",
                                                             "{vname}"
                                                         }
-                                                        if allow_pickup_add {
-                                                            button {
-                                                                r#type: "button",
-                                                                class: "mt-auto w-full py-2 rounded-xl text-xs font-semibold bg-primary text-primary-foreground hover:bg-primary/90 transition cursor-pointer",
-                                                                onclick: move |_| {
-                                                                    shop_store::add_to_cart_with_context(
-                                                                        p_for_pickup.clone(),
-                                                                        1,
-                                                                        Some(m_coord.clone()),
-                                                                        o_coord.clone(),
-                                                                        Some("pickup".to_string()),
-                                                                    );
-                                                                    toast.success(
-                                                                        "Added for Event Pickup".to_string(),
-                                                                        ToastOptions::new().duration(Duration::from_secs(2)),
-                                                                    );
-                                                                },
-                                                                "Add for Pickup"
+                                                        if allow_digital_platform {
+                                                            if let Some(reason) = add_block_reason {
+                                                                button {
+                                                                    r#type: "button",
+                                                                    disabled: true,
+                                                                    class: "mt-auto w-full py-2 rounded-xl text-xs font-semibold bg-muted text-muted-foreground cursor-not-allowed opacity-75",
+                                                                    "{reason}"
+                                                                }
+                                                            } else {
+                                                                button {
+                                                                    r#type: "button",
+                                                                    class: "mt-auto w-full py-2 rounded-xl text-xs font-semibold bg-primary text-primary-foreground hover:bg-primary/90 transition cursor-pointer",
+                                                                    onclick: move |_| {
+                                                                        shop_store::add_to_cart_with_context(
+                                                                            p_for_add.clone(),
+                                                                            1,
+                                                                            Some(m_coord.clone()),
+                                                                            o_coord.clone(),
+                                                                            Some(fulfillment_mode_str.to_string()),
+                                                                        );
+                                                                        toast.success(
+                                                                            toast_label.to_string(),
+                                                                            ToastOptions::new().duration(Duration::from_secs(2)),
+                                                                        );
+                                                                    },
+                                                                    "{add_btn_label}"
+                                                                }
                                                             }
                                                         }
                                                     }

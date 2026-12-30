@@ -1,11 +1,10 @@
 //! Modular Multi-Asset, Lane-Partitioned Checkout (`Route::ShopCheckout`).
 //!
-//! Replaces the 3,383-LOC `shop_checkout.rs` monolith with clean, focused steps
-//! backed by `Store<CheckoutFormState>` + `PanelErrorBoundary` + Compact Back `ShopHeader`:
-//! - `authority.rs`: Live `30402` + `kind 5` + `30406` + indexer `0`/`10050`/`10019`/`10022`/`10133` pre-flight
-//! - `review.rs`: Fulfillment lane & multi-asset partition switcher + price drift acceptance
-//! - `shipping.rs`: Encrypted shopper presets (`SHOPPER_PRESETS`) + deterministic weight-banded policy quoting
-//! - `payment.rs`: Multi-merchant `BTC`/`BCH`/`Scruple` payment execution + `LightningInvoicePanel` + encrypted crash receipts
+//! Backed by `Store<CheckoutFormState>` + `PanelErrorBoundary` + Compact Back `ShopHeader`:
+//! - `authority.rs`: Live `30402` + `kind 5` + `30405` + `30406` + `0`/`10050`/`10019`/`10022`/`10133` + Event Market pre-flight
+//! - `review.rs`: Fulfillment lane & multi-asset partition switcher + actionable price/stock recovery
+//! - `shipping.rs`: Encrypted shopper presets (`SHOPPER_PRESETS`) + scoped weight-banded policies & flat options
+//! - `payment.rs`: Multi-merchant `BTC`/`BCH`/`Scruple` + organizer fee settlement + durable claim locks + crash receipts
 //! - `complete.rs`: Confirmation + next-lane continuation
 
 pub mod authority;
@@ -27,14 +26,80 @@ use crate::stores::{profiles, shop_store};
 use crate::utils::format::format_npub_short;
 use dioxus::prelude::*;
 use nostrblue_protocol::nip99_commerce::{
-    partition_checkout_batches, CheckoutBatch, FulfillmentLane,
+    calculate_organizer_fee_sats_at, partition_checkout_batches, CheckoutBatch, FulfillmentLane,
 };
 use state::{
     build_shipping_pricing_rates, cart_items_to_lane_items, checkout_asset_to_payment_asset,
     group_fiat_items_for_bch, group_items_for_asset, items_for_checkout_batch,
-    quote_merchant_shipping_policy, CheckoutFormState, CheckoutFormStateStoreExt, CheckoutStep,
-    MerchantPayment,
+    resolve_merchant_shipping, CheckoutFormState, CheckoutFormStateStoreExt, CheckoutStep,
+    MerchantPayment, MerchantShippingQuote,
 };
+use std::collections::BTreeMap;
+
+/// Convert a merchant's product subtotal into satoshis so active Event Market
+/// organizer fees (`calculate_organizer_fee_sats_at`) are always priced accurately.
+fn product_subtotal_to_sats_for_organizer_fee(
+    effective_asset: PaymentAsset,
+    product_subtotal_minor: u64,
+    m_items: &[crate::utils::nip99::CartItem],
+) -> Result<u64, String> {
+    match effective_asset {
+        PaymentAsset::BtcSats => Ok(product_subtotal_minor),
+        PaymentAsset::BchSats => {
+            // Try direct item-to-sats conversion first (e.g., fiat items paid in BCH)
+            let mut direct_sats = 0u64;
+            let mut all_direct = !m_items.is_empty();
+            for item in m_items {
+                match shop_store::calculate_item_total_sats(item) {
+                    Ok(s) => {
+                        direct_sats = direct_sats
+                            .checked_add(s)
+                            .ok_or_else(|| "Organizer fee subtotal overflow".to_string())?;
+                    }
+                    Err(_) => {
+                        all_direct = false;
+                        break;
+                    }
+                }
+            }
+            if all_direct {
+                return Ok(direct_sats);
+            }
+            // Convert BCH-sats → USD → BTC-sats via live FX tables
+            let btc_usd = BTC_PRICES
+                .resolve()
+                .data()
+                .peek()
+                .get("USD")
+                .copied()
+                .filter(|&v| v > 0.0);
+            let bch_usd = BCH_PRICES
+                .resolve()
+                .data()
+                .peek()
+                .get("USD")
+                .copied()
+                .filter(|&v| v > 0.0);
+            match (btc_usd, bch_usd) {
+                (Some(btc_p), Some(bch_p)) => {
+                    let bch_major = (product_subtotal_minor as f64) / 100_000_000.0;
+                    let usd = bch_major * bch_p;
+                    let sats = ((usd / btc_p) * 100_000_000.0).round();
+                    if sats.is_finite() && sats >= 0.0 {
+                        Ok(sats as u64)
+                    } else {
+                        Err("Unable to convert BCH Event Market subtotal to satoshis for organizer fee.".to_string())
+                    }
+                }
+                _ => Err("Live BTC/BCH FX rates unavailable to calculate Event Market organizer fee.".to_string()),
+            }
+        }
+        PaymentAsset::ScrupleGrains => Err(
+            "Active BTC organizer fee cannot be priced for Scruple-denominated Event Market items without a satoshi conversion rate."
+                .to_string(),
+        ),
+    }
+}
 
 #[component]
 pub fn ShopCheckout() -> Element {
@@ -67,9 +132,35 @@ pub fn ShopCheckout() -> Element {
         });
     });
 
-    // Subscribe to FX ticks so quotes recompute reactively
-    let _btc_tick = BTC_PRICES.resolve().data().read().len();
-    let _bch_tick = BCH_PRICES.resolve().data().read().len();
+    // Build real FX rates signature (NOT `.len()`!) so quotes recompute whenever FX prices change (`P1-23`).
+    let fx_signature = {
+        let btc_store = BTC_PRICES.resolve();
+        let bch_store = BCH_PRICES.resolve();
+        let btc_data = btc_store.data();
+        let bch_data = bch_store.data();
+        let btc_map = btc_data.read();
+        let bch_map = bch_data.read();
+        let btc_sorted: BTreeMap<&String, u64> =
+            btc_map.iter().map(|(k, v)| (k, v.to_bits())).collect();
+        let bch_sorted: BTreeMap<&String, u64> =
+            bch_map.iter().map(|(k, v)| (k, v.to_bits())).collect();
+        let mut sig = String::with_capacity(256);
+        for (k, bits) in btc_sorted {
+            sig.push_str("btc:");
+            sig.push_str(k);
+            sig.push('=');
+            sig.push_str(&bits.to_string());
+            sig.push(';');
+        }
+        for (k, bits) in bch_sorted {
+            sig.push_str("bch:");
+            sig.push_str(k);
+            sig.push('=');
+            sig.push_str(&bits.to_string());
+            sig.push(';');
+        }
+        sig
+    };
 
     let cart_items = shop_store::CART_ITEMS.read().clone();
     let batches: Vec<CheckoutBatch> =
@@ -85,10 +176,30 @@ pub fn ShopCheckout() -> Element {
         .map(|b| items_for_checkout_batch(&cart_items, b))
         .unwrap_or_default();
 
-    // Trigger live checkout authority pre-flight whenever the active batch items or manual nonce change
+    // Full cart-item signature covering coords, quantities, prices, selected shipping, and event context (`P1-23`).
+    let items_signature: String = active_items
+        .iter()
+        .map(|item| {
+            format!(
+                "{}|{}|{}|{}|{}|{}|{}|{}",
+                item.product.coordinate,
+                item.quantity,
+                item.product.price.amount.to_bits(),
+                item.product.price.currency,
+                item.selected_shipping.as_deref().unwrap_or(""),
+                item.event_market_coord.as_deref().unwrap_or(""),
+                item.event_occurrence_coord.as_deref().unwrap_or(""),
+                item.fulfillment_mode.as_deref().unwrap_or(""),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(";");
+
+    // Trigger live checkout authority pre-flight whenever active items (IDs, qty, price, shipping, event ctx)
+    // or manual re-verify nonce change (`P1-23`).
     let preflight_dep = (
         active_batch.as_ref().map(|b| b.batch_key.clone()),
-        active_items.len(),
+        items_signature.clone(),
         preflight_nonce.track(),
     );
     let active_items_for_preflight = active_items.clone();
@@ -146,7 +257,7 @@ pub fn ShopCheckout() -> Element {
         batch_asset
     };
 
-    // Hydrate merchant payment routes + weight-banded shipping quotes for active batch
+    // Hydrate live merchant payment routes, exclusive shipping quotes, and Event Market organizer fees (`P1-23`, `P1-161`, `P1-166`).
     let prep_dep = (
         active_batch.as_ref().map(|b| b.batch_key.clone()),
         effective_asset,
@@ -154,11 +265,16 @@ pub fn ShopCheckout() -> Element {
         form.state_region().read().clone(),
         form.postal_code().read().clone(),
         preflight.read().as_ref().map(|r| r.verified_at),
-        active_items.len(),
+        items_signature,
+        fx_signature,
     );
     let active_items_for_prep = active_items.clone();
     use_effect(use_reactive(&prep_dep, move |_| {
-        if merchant_payments.peek().iter().any(|p| p.paid) {
+        if merchant_payments
+            .peek()
+            .iter()
+            .any(|p| p.paid || p.organizer_fee_paid)
+        {
             return;
         }
         let items_now = active_items_for_prep.clone();
@@ -174,13 +290,11 @@ pub fn ShopCheckout() -> Element {
         } else {
             group_items_for_asset(&items_now, effective_asset)
         } {
-            Ok(g) => {
-                pricing_error.set(None);
-                g
-            }
+            Ok(g) => g,
             Err(e) => {
                 pricing_error.set(Some(e));
                 merchant_payments.set(Vec::new());
+                all_merchants_have_route.set(false);
                 return;
             }
         };
@@ -191,101 +305,168 @@ pub fn ShopCheckout() -> Element {
         let rates_snap = build_shipping_pricing_rates();
 
         spawn(async move {
+            let now = crate::platform::timestamp::now_secs();
             let mut all_ok = true;
             let mut missing = Vec::new();
             let mut payments = Vec::new();
+            let mut prep_blocking_err: Option<String> = None;
 
-            for (pk, m_items, mut amount) in grouped {
-                let profile_res = profiles::fetch_profile(pk.clone()).await;
-                let name = profile_res
+            for (pk, m_items, product_subtotal) in grouped {
+                let pk_lower = pk.to_ascii_lowercase();
+                let auth_opt = preflight_snap
                     .as_ref()
-                    .ok()
-                    .and_then(|p| p.display_name.clone().or_else(|| p.name.clone()))
-                    .filter(|s| !s.trim().is_empty())
+                    .and_then(|r| r.merchant_authorities.get(&pk_lower));
+
+                // Prefer live preflight Kind-0 winner; fall back to `fetch_profile_fresh` (NEVER 24h-stale cache — `P1-166`).
+                let fresh_profile = if auth_opt.is_some() {
+                    None
+                } else {
+                    profiles::fetch_profile_fresh(&pk).await.ok()
+                };
+
+                let name = auth_opt
+                    .and_then(|a| a.live_profile_name.clone())
+                    .or_else(|| {
+                        fresh_profile
+                            .as_ref()
+                            .and_then(|p| p.display_name.clone().or_else(|| p.name.clone()))
+                            .filter(|s| !s.trim().is_empty())
+                    })
+                    .or_else(|| {
+                        profiles::get_profile(&pk)
+                            .and_then(|p| p.display_name.or(p.name))
+                            .filter(|s| !s.trim().is_empty())
+                    })
                     .unwrap_or_else(|| format_npub_short(&pk));
 
-                // Layer weight-banded shipping quote onto merchant subtotal across BTC, BCH, and Scruple
+                // Resolve ONE exclusive merchant-level shipping quote (fail closed — NEVER swallow errors or stack — `P1-23`, `P1-116`, `P1-117`, `P1-143`).
                 let mut shipping_sats = 0u64;
-                let mut shipping_option = m_items
-                    .iter()
-                    .find_map(|i| i.selected_shipping.clone());
+                let mut shipping_option: Option<String> = None;
                 let mut shipping_cost_minor: Option<u64> = None;
                 let mut shipping_currency: Option<String> = None;
-                let merchant_shipping_opt = preflight_snap
-                    .as_ref()
-                    .and_then(|r| r.merchant_authorities.get(&pk.to_ascii_lowercase()))
-                    .and_then(|a| a.shipping_policy.as_ref());
-                let policy_quote = merchant_shipping_opt
-                    .and_then(|opt| opt.policy_table.as_ref())
-                    .and_then(|table| {
-                        quote_merchant_shipping_policy(table, &m_items, &dest_snap, &rates_snap).ok()
-                    });
-                if let Some(ref pq) = policy_quote {
-                    if let Some(opt) = merchant_shipping_opt {
-                        shipping_option = Some(opt.coordinate.clone());
+                let mut policy_quote = None;
+                let amount: u64;
+
+                match resolve_merchant_shipping(
+                    &m_items,
+                    auth_opt,
+                    &dest_snap,
+                    &rates_snap,
+                    effective_asset,
+                ) {
+                    MerchantShippingQuote::NotRequired
+                    | MerchantShippingQuote::IncludedOrArranged => {
+                        amount = product_subtotal;
                     }
-                    shipping_cost_minor = Some(pq.amount_minor);
-                    shipping_currency = Some(pq.currency.clone());
-                    match effective_asset {
-                        PaymentAsset::BtcSats => {
-                            if let Some(sats) = pq.amount_sats {
-                                shipping_sats = sats;
-                                amount = amount.saturating_add(sats);
+                    MerchantShippingQuote::Policy {
+                        policy_coord,
+                        quote,
+                        shipping_minor_in_asset,
+                        ..
+                    } => {
+                        shipping_sats = shipping_minor_in_asset;
+                        shipping_option = Some(policy_coord);
+                        shipping_cost_minor = Some(quote.amount_minor);
+                        shipping_currency = Some(quote.currency.clone());
+                        policy_quote = Some(quote);
+                        match product_subtotal.checked_add(shipping_minor_in_asset) {
+                            Some(sum) => amount = sum,
+                            None => {
+                                prep_blocking_err = Some(format!(
+                                    "{name}: Order total overflow after adding shipping."
+                                ));
+                                break;
                             }
                         }
-                        PaymentAsset::BchSats => {
-                            let bch_ship = if pq.amount_minor == 0 {
-                                Some(0)
-                            } else if pq.currency.eq_ignore_ascii_case("BCH-SAT")
-                                || pq.currency.eq_ignore_ascii_case("BCH_SAT")
-                                || pq.currency.eq_ignore_ascii_case("BCH")
-                            {
-                                Some(pq.amount_minor)
-                            } else {
-                                let digits = nostrblue_protocol::nip99_commerce::currency_fraction_digits(&pq.currency);
-                                let major = (pq.amount_minor as f64) / 10_f64.powi(digits as i32);
-                                crate::services::btc_price::fiat_to_bch_sats(major, &pq.currency)
+                    }
+                    MerchantShippingQuote::Flat {
+                        option_coord,
+                        total_minor_in_asset,
+                        currency,
+                        ..
+                    } => {
+                        shipping_sats = total_minor_in_asset;
+                        shipping_option = Some(option_coord);
+                        shipping_cost_minor = Some(total_minor_in_asset);
+                        shipping_currency = Some(currency);
+                        match product_subtotal.checked_add(total_minor_in_asset) {
+                            Some(sum) => amount = sum,
+                            None => {
+                                prep_blocking_err = Some(format!(
+                                    "{name}: Order total overflow after adding flat shipping."
+                                ));
+                                break;
+                            }
+                        }
+                    }
+                    MerchantShippingQuote::SelectionRequired { reason }
+                    | MerchantShippingQuote::Blocked { reason } => {
+                        prep_blocking_err = Some(format!("{name}: {reason}"));
+                        break;
+                    }
+                }
+
+                // Resolve Event Market organizer fee & verified v2 evidence (`P1-161`, `P1-163`, `P1-165`)
+                let mut organizer_pubkey: Option<String> = None;
+                let mut organizer_fee_sats: u64 = 0;
+                let mut organizer_fee_lightning_address: Option<String> = None;
+                let mut event_order_tags = None;
+
+                if let Some(em) = auth_opt.and_then(|a| a.event_market.as_ref()) {
+                    organizer_pubkey = Some(em.organizer_pubkey.clone());
+                    event_order_tags = em.order_tags.clone();
+                    if em.organizer_fee_malformed {
+                        prep_blocking_err = Some(format!(
+                            "{}: Malformed Event Market organizer fee metadata; checkout blocked.",
+                            em.market_title
+                        ));
+                        break;
+                    }
+                    if let Some(ref fee) = em.organizer_fee {
+                        if let Err(e) = fee.validate() {
+                            prep_blocking_err = Some(format!(
+                                "{}: Invalid organizer fee terms: {e}",
+                                em.market_title
+                            ));
+                            break;
+                        }
+                        if fee.is_active() && fee.is_expired_at(now) {
+                            prep_blocking_err = Some(format!(
+                                "{}: Organizer fee terms have expired; checkout blocked until renewed.",
+                                em.market_title
+                            ));
+                            break;
+                        }
+                        if fee.is_effective_at(now) {
+                            let subtotal_sats = match product_subtotal_to_sats_for_organizer_fee(
+                                effective_asset,
+                                product_subtotal,
+                                &m_items,
+                            ) {
+                                Ok(s) => s,
+                                Err(e) => {
+                                    prep_blocking_err = Some(format!("{}: {e}", em.market_title));
+                                    break;
+                                }
                             };
-                            if let Some(sats) = bch_ship {
-                                shipping_sats = sats;
-                                amount = amount.saturating_add(sats);
+                            let calc = calculate_organizer_fee_sats_at(subtotal_sats, fee, now);
+                            if calc > 0 {
+                                let Some(addr) = fee
+                                    .lightning_address
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|a| shop_store::feeds::is_valid_lightning_target(a))
+                                else {
+                                    prep_blocking_err = Some(format!(
+                                        "{}: Active organizer fee is missing a valid Lightning address.",
+                                        em.market_title
+                                    ));
+                                    break;
+                                };
+                                organizer_fee_sats = calc;
+                                organizer_fee_lightning_address = Some(addr.to_string());
                             }
                         }
-                        PaymentAsset::ScrupleGrains => {
-                            if pq.currency.eq_ignore_ascii_case("GRAINS")
-                                || pq.currency.eq_ignore_ascii_case("XSL")
-                            {
-                                shipping_sats = pq.amount_minor;
-                                amount = amount.saturating_add(pq.amount_minor);
-                            }
-                        }
-                    }
-                } else if let Some(ref ship_ref) = shipping_option
-                    && let Some(ship_opt) = shop_store::get_cached_shipping(ship_ref)
-                {
-                    let flat_minor = match effective_asset {
-                        PaymentAsset::BtcSats => ship_opt.to_sats(),
-                        PaymentAsset::BchSats => ship_opt.to_bch_sats().or_else(|| {
-                            if ship_opt.base_price == 0.0 {
-                                Some(0)
-                            } else {
-                                crate::services::btc_price::fiat_to_bch_sats(
-                                    ship_opt.base_price,
-                                    &ship_opt.currency,
-                                )
-                            }
-                        }),
-                        PaymentAsset::ScrupleGrains => ship_opt.to_grains(),
-                    };
-                    if let Some(cost) = flat_minor {
-                        shipping_sats = cost;
-                        shipping_cost_minor = Some(cost);
-                        shipping_currency = Some(match effective_asset {
-                            PaymentAsset::BtcSats => "SATS".to_string(),
-                            PaymentAsset::BchSats => "BCH-SAT".to_string(),
-                            PaymentAsset::ScrupleGrains => "GRAINS".to_string(),
-                        });
-                        amount = amount.saturating_add(cost);
                     }
                 }
 
@@ -294,54 +475,93 @@ pub fn ShopCheckout() -> Element {
                         #[cfg(feature = "cashu")]
                         let (cashu_mints, cashu_p2pk) =
                             match nostrblue_core::lifecycle::shop_wallet_settlement_port() {
-                                Some(port) => match port.fetch_recipient_nutzap_target(pk.clone()).await {
-                                    Some(target) => (target.sat_mints, target.p2pk_pubkey),
-                                    None => (Vec::new(), None),
-                                },
+                                Some(port) => {
+                                    match port.fetch_recipient_nutzap_target(pk.clone()).await {
+                                        Some(target) => (target.sat_mints, target.p2pk_pubkey),
+                                        None => (Vec::new(), None),
+                                    }
+                                }
                                 None => (Vec::new(), None),
                             };
                         #[cfg(not(feature = "cashu"))]
                         let (cashu_mints, cashu_p2pk): (Vec<String>, Option<String>) =
                             (Vec::new(), None);
 
-                        let lud16_opt = profile_res
-                            .as_ref()
-                            .ok()
-                            .and_then(|p| p.lud16.clone())
-                            .filter(|s| !s.trim().is_empty());
+                        // Live Kind-0 `lud16` / `lud06` / NIP-A3 `lightning` resolution (`P1-166`).
+                        let (lud16_opt, lud06_opt, lightning_target_opt) = if let Some(auth) = auth_opt {
+                            (
+                                auth.lud16.clone(),
+                                auth.lud06.clone(),
+                                auth.lightning_target
+                                    .clone()
+                                    .or_else(|| auth.lud16.clone())
+                                    .or_else(|| auth.lud06.clone()),
+                            )
+                        } else if let Some(ref p) = fresh_profile {
+                            let l16 = p
+                                .lud16
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| shop_store::feeds::is_valid_lightning_target(s))
+                                .map(str::to_string);
+                            let l06 = p
+                                .lud06
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| shop_store::feeds::is_valid_lightning_target(s))
+                                .map(str::to_string);
+                            let best = p
+                                .lightning_destination()
+                                .filter(|s| shop_store::feeds::is_valid_lightning_target(s))
+                                .map(str::to_string);
+                            (l16, l06, best)
+                        } else {
+                            (None, None, None)
+                        };
+
+                        let has_lightning = lightning_target_opt.is_some();
                         let has_cashu = !cashu_mints.is_empty() && cashu_p2pk.is_some();
-                        if lud16_opt.is_none() && !has_cashu {
+                        if !has_lightning && !has_cashu {
                             all_ok = false;
                             missing.push(name.clone());
                         }
-                        if lud16_opt.is_some() || has_cashu {
-                            payments.push(MerchantPayment {
-                                pubkey: pk,
-                                name,
-                                asset: PaymentAsset::BtcSats,
-                                lud16: lud16_opt.unwrap_or_default(),
-                                amount_sats: amount,
-                                amount_grains: 0,
-                                amount_bch_sats: 0,
-                                shipping_sats,
-                                shipping_option,
-                                shipping_cost_minor,
-                                shipping_currency,
-                                policy_quote,
-                                cashu_mints,
-                                cashu_p2pk,
-                                scruple_federations: Vec::new(),
-                                scruple_lock_pubkey: None,
-                                scruple_l1_address: None,
-                                bch_address: None,
-                                items: m_items,
-                                invoice: None,
-                                payment_hash: None,
-                                paid: false,
-                                preimage: None,
-                                payment_medium: None,
-                            });
-                        }
+                        payments.push(MerchantPayment {
+                            pubkey: pk,
+                            name,
+                            asset: PaymentAsset::BtcSats,
+                            lud16: lud16_opt.unwrap_or_default(),
+                            lud06: lud06_opt,
+                            lightning_target: lightning_target_opt.unwrap_or_default(),
+                            amount_sats: amount,
+                            amount_grains: 0,
+                            amount_bch_sats: 0,
+                            shipping_sats,
+                            shipping_option,
+                            shipping_cost_minor,
+                            shipping_currency,
+                            policy_quote,
+                            cashu_mints,
+                            cashu_p2pk,
+                            scruple_federations: Vec::new(),
+                            scruple_lock_pubkey: None,
+                            scruple_l1_address: None,
+                            bch_address: None,
+                            items: m_items,
+                            invoice: None,
+                            payment_hash: None,
+                            paid: false,
+                            preimage: None,
+                            payment_medium: None,
+                            payment_reference: None,
+                            organizer_pubkey,
+                            organizer_fee_sats,
+                            organizer_fee_lightning_address,
+                            organizer_fee_paid: false,
+                            organizer_fee_proof: None,
+                            organizer_fee_invoice: None,
+                            organizer_fee_payment_hash: None,
+                            event_order_tags,
+                        });
                     }
                     PaymentAsset::ScrupleGrains => {
                         payto_targets_cache::fetch_targets(pk.clone()).await;
@@ -353,10 +573,12 @@ pub fn ShopCheckout() -> Element {
                         #[cfg(feature = "scruple")]
                         let (scruple_feds, scruple_lock_pk) =
                             match nostrblue_core::lifecycle::shop_wallet_settlement_port() {
-                                Some(port) => match port.fetch_recipient_scruple_tip_info(pk.clone()).await {
-                                    Some(info) => (info.federations, info.active_sqisign_pk),
-                                    None => (Vec::new(), None),
-                                },
+                                Some(port) => {
+                                    match port.fetch_recipient_scruple_tip_info(pk.clone()).await {
+                                        Some(info) => (info.federations, info.active_sqisign_pk),
+                                        None => (Vec::new(), None),
+                                    }
+                                }
                                 None => (Vec::new(), None),
                             };
                         #[cfg(not(feature = "scruple"))]
@@ -364,37 +586,49 @@ pub fn ShopCheckout() -> Element {
                             Vec<(String, String)>,
                             Option<String>,
                         ) = (Vec::new(), None);
-                        if !scruple_feds.is_empty() || scruple_lock_pk.is_some() || payto_l1.is_some() {
-                            payments.push(MerchantPayment {
-                                pubkey: pk,
-                                name,
-                                asset: PaymentAsset::ScrupleGrains,
-                                lud16: String::new(),
-                                amount_sats: 0,
-                                amount_grains: amount,
-                                amount_bch_sats: 0,
-                                shipping_sats,
-                                shipping_option,
-                                shipping_cost_minor,
-                                shipping_currency,
-                                policy_quote,
-                                cashu_mints: Vec::new(),
-                                cashu_p2pk: None,
-                                scruple_federations: scruple_feds,
-                                scruple_lock_pubkey: scruple_lock_pk,
-                                scruple_l1_address: payto_l1,
-                                bch_address: None,
-                                items: m_items,
-                                invoice: None,
-                                payment_hash: None,
-                                paid: false,
-                                preimage: None,
-                                payment_medium: None,
-                            });
-                        } else {
+                        let has_scruple =
+                            !scruple_feds.is_empty() || scruple_lock_pk.is_some() || payto_l1.is_some();
+                        if !has_scruple {
                             all_ok = false;
-                            missing.push(name);
+                            missing.push(name.clone());
                         }
+                        payments.push(MerchantPayment {
+                            pubkey: pk,
+                            name,
+                            asset: PaymentAsset::ScrupleGrains,
+                            lud16: String::new(),
+                            lud06: None,
+                            lightning_target: String::new(),
+                            amount_sats: 0,
+                            amount_grains: amount,
+                            amount_bch_sats: 0,
+                            shipping_sats,
+                            shipping_option,
+                            shipping_cost_minor,
+                            shipping_currency,
+                            policy_quote,
+                            cashu_mints: Vec::new(),
+                            cashu_p2pk: None,
+                            scruple_federations: scruple_feds,
+                            scruple_lock_pubkey: scruple_lock_pk,
+                            scruple_l1_address: payto_l1,
+                            bch_address: None,
+                            items: m_items,
+                            invoice: None,
+                            payment_hash: None,
+                            paid: false,
+                            preimage: None,
+                            payment_medium: None,
+                            payment_reference: None,
+                            organizer_pubkey,
+                            organizer_fee_sats,
+                            organizer_fee_lightning_address,
+                            organizer_fee_paid: false,
+                            organizer_fee_proof: None,
+                            organizer_fee_invoice: None,
+                            organizer_fee_payment_hash: None,
+                            event_order_tags,
+                        });
                     }
                     PaymentAsset::BchSats => {
                         payto_targets_cache::fetch_targets(pk.clone()).await;
@@ -406,59 +640,93 @@ pub fn ShopCheckout() -> Element {
                                 nostrblue_protocol::bch_tips::normalize_cashaddr(&t.address).ok()
                             });
                         #[cfg(feature = "bch")]
-                        let store_bch = match nostrblue_core::lifecycle::shop_wallet_settlement_port() {
+                        let store_bch = match nostrblue_core::lifecycle::shop_wallet_settlement_port()
+                        {
                             Some(port) => port.fetch_recipient_bch_address(pk.clone()).await,
                             None => None,
                         };
                         #[cfg(not(feature = "bch"))]
                         let store_bch: Option<String> = None;
-                        let profile_bch = profile_res
+                        let cached_fresh_bch = if fresh_profile.is_none()
+                            && auth_opt.is_some_and(|a| a.has_bch_config)
+                        {
+                            profiles::get_cached_profile(&pk)
+                                .and_then(|p| p.bch_address)
+                                .and_then(|raw| {
+                                    nostrblue_protocol::bch_tips::normalize_cashaddr(&raw).ok()
+                                })
+                        } else {
+                            None
+                        };
+                        let profile_bch = fresh_profile
                             .as_ref()
-                            .ok()
                             .and_then(|p| p.bch_address.as_deref())
                             .and_then(|raw| {
                                 nostrblue_protocol::bch_tips::normalize_cashaddr(raw).ok()
-                            });
+                            })
+                            .or(cached_fresh_bch);
                         let bch_addr = payto_bch.or(store_bch).or(profile_bch);
-                        if bch_addr.is_some() {
-                            payments.push(MerchantPayment {
-                                pubkey: pk,
-                                name,
-                                asset: PaymentAsset::BchSats,
-                                lud16: String::new(),
-                                amount_sats: 0,
-                                amount_grains: 0,
-                                amount_bch_sats: amount,
-                                shipping_sats,
-                                shipping_option,
-                                shipping_cost_minor,
-                                shipping_currency,
-                                policy_quote,
-                                cashu_mints: Vec::new(),
-                                cashu_p2pk: None,
-                                scruple_federations: Vec::new(),
-                                scruple_lock_pubkey: None,
-                                scruple_l1_address: None,
-                                bch_address: bch_addr,
-                                items: m_items,
-                                invoice: None,
-                                payment_hash: None,
-                                paid: false,
-                                preimage: None,
-                                payment_medium: None,
-                            });
-                        } else {
+                        if bch_addr.is_none() {
                             all_ok = false;
-                            missing.push(name);
+                            missing.push(name.clone());
                         }
+                        payments.push(MerchantPayment {
+                            pubkey: pk,
+                            name,
+                            asset: PaymentAsset::BchSats,
+                            lud16: String::new(),
+                            lud06: None,
+                            lightning_target: String::new(),
+                            amount_sats: 0,
+                            amount_grains: 0,
+                            amount_bch_sats: amount,
+                            shipping_sats,
+                            shipping_option,
+                            shipping_cost_minor,
+                            shipping_currency,
+                            policy_quote,
+                            cashu_mints: Vec::new(),
+                            cashu_p2pk: None,
+                            scruple_federations: Vec::new(),
+                            scruple_lock_pubkey: None,
+                            scruple_l1_address: None,
+                            bch_address: bch_addr,
+                            items: m_items,
+                            invoice: None,
+                            payment_hash: None,
+                            paid: false,
+                            preimage: None,
+                            payment_medium: None,
+                            payment_reference: None,
+                            organizer_pubkey,
+                            organizer_fee_sats,
+                            organizer_fee_lightning_address,
+                            organizer_fee_paid: false,
+                            organizer_fee_proof: None,
+                            organizer_fee_invoice: None,
+                            organizer_fee_payment_hash: None,
+                            event_order_tags,
+                        });
                     }
                 }
             }
 
-            if payment_prep_guard.is_stale(stamp) || merchant_payments.peek().iter().any(|p| p.paid)
+            if payment_prep_guard.is_stale(stamp)
+                || merchant_payments
+                    .peek()
+                    .iter()
+                    .any(|p| p.paid || p.organizer_fee_paid)
             {
                 return;
             }
+            if let Some(err) = prep_blocking_err {
+                pricing_error.set(Some(err));
+                all_merchants_have_route.set(false);
+                merchants_without_route.set(Vec::new());
+                merchant_payments.set(Vec::new());
+                return;
+            }
+            pricing_error.set(None);
             all_merchants_have_route.set(all_ok && !payments.is_empty());
             merchants_without_route.set(missing);
             merchant_payments.set(payments);
@@ -553,6 +821,7 @@ pub fn ShopCheckout() -> Element {
                             CheckoutStep::Shipping => rsx! {
                                 shipping::ShippingStep {
                                     active_items,
+                                    effective_asset,
                                     preflight: preflight.read().clone(),
                                 }
                             },

@@ -1,50 +1,42 @@
-//! Checkout Step 2: Encrypted Shopper Presets, Address Entry & Weight-Banded Shipping Quotes.
+//! Checkout Step 2: Encrypted Shopper Presets, Address Entry, Scoped Weight-Banded
+//! Policies & Destination/Product-Authorized Flat Shipping Selection (`P1-23`, `P1-116`,
+//! `P1-117`, `P1-143`, `P1-168`).
 
 use super::state::{
-    build_shipping_pricing_rates, quote_merchant_shipping_policy, CheckoutFormState,
-    CheckoutFormStateStoreExt, CheckoutStep,
+    build_shipping_pricing_rates, eligible_flat_shipping_options_for_merchant,
+    eligible_policies_for_merchant, is_shipped_physical_item, quote_error_label,
+    quote_merchant_shipping_policy, resolve_merchant_shipping, CheckoutFormState,
+    CheckoutFormStateStoreExt, CheckoutStep, MerchantShippingQuote,
 };
 use crate::components::icons::{
     AlertTriangleIcon, CheckCircleIcon, LockIcon, PlusIcon, TrashIcon,
 };
-use crate::stores::shop_store::{self, CheckoutPreflightReport, SavedShippingAddress};
+use crate::services::payments::asset::PaymentAsset;
 use crate::stores::profiles;
-use crate::utils::format::format_npub_short;
+use crate::stores::shop_store::{
+    self, canonicalize_shipping_coord, CheckoutPreflightReport, SavedShippingAddress,
+};
+use crate::utils::format::{format_npub_short, format_sats_with_separator};
 use crate::utils::nip99::CartItem;
 use dioxus::prelude::*;
-use nostrblue_protocol::nip99_commerce::{
-    currency_fraction_digits, shipping_dimension_warnings, ShippingQuoteError,
-};
+use nostrblue_protocol::bch_tips::format_bch_auto;
+use nostrblue_protocol::nip99_commerce::{currency_fraction_digits, shipping_dimension_warnings};
+use nostrblue_protocol::scruple_tips::format_scruple_auto;
 use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use std::time::Duration;
 
-fn quote_error_label(err: ShippingQuoteError) -> &'static str {
-    match err {
-        ShippingQuoteError::UnsupportedDestination => {
-            "This seller's shipping policy does not currently ship to the entered destination."
-        }
-        ShippingQuoteError::MissingWeight => {
-            "An item in this cart is missing a product weight required for table-rate quoting."
-        }
-        ShippingQuoteError::Overweight => {
-            "Combined package weight exceeds this seller's maximum shipping weight tier."
-        }
-        ShippingQuoteError::CurrencyMismatch => {
-            "Item currency does not match the seller's v1 shipping table currency."
-        }
-        ShippingQuoteError::RateRequired => {
-            "Live FX exchange rate unavailable to convert shipping quote."
-        }
-        ShippingQuoteError::InvalidItems | ShippingQuoteError::InvalidPolicy => {
-            "Shipping policy configuration could not be quoted cleanly."
-        }
-        ShippingQuoteError::NotRequired => "No physical shipping required.",
+fn format_asset_minor(asset: PaymentAsset, minor: u64) -> String {
+    match asset {
+        PaymentAsset::BtcSats => format!("{} sats", format_sats_with_separator(minor)),
+        PaymentAsset::BchSats => format_bch_auto(minor),
+        PaymentAsset::ScrupleGrains => format_scruple_auto(minor),
     }
 }
 
 #[component]
 pub fn ShippingStep(
     active_items: Vec<CartItem>,
+    effective_asset: PaymentAsset,
     preflight: Option<CheckoutPreflightReport>,
 ) -> Element {
     let toast = consume_toast();
@@ -57,12 +49,13 @@ pub fn ShippingStep(
     let destination = form.read().destination();
     let rates = build_shipping_pricing_rates();
 
-    // Auto-populate default saved preset on first entry if form is blank.
+    // Auto-populate default saved preset reactively once SHOPPER_PRESETS hydrates (`P1-168`).
     use_effect(move || {
+        let default_opt = shop_store::SHOPPER_PRESETS.read().default_address().cloned();
         let form_snap = form.peek();
         if form_snap.street1.trim().is_empty()
             && form_snap.selected_preset_id.is_none()
-            && let Some(def) = shop_store::SHOPPER_PRESETS.peek().default_address().cloned()
+            && let Some(def) = default_opt
         {
             drop(form_snap);
             form.selected_preset_id().set(Some(def.id));
@@ -79,8 +72,8 @@ pub fn ShippingStep(
         }
     });
 
-    // Check if any merchant's shipping policy table has a blocking quote error
-    let mut policy_block_error: Option<String> = None;
+    // Fail-closed shipping validation across EVERY merchant in this batch (`P1-23`).
+    let mut shipping_block_error: Option<String> = None;
 
     rsx! {
         div { class: "space-y-5",
@@ -341,20 +334,83 @@ pub fn ShippingStep(
                 }
             }
 
-            // ── Per-Merchant Shipping Quotes (Weight-Banded Policy or Flat Options) ──
+            // ── Per-Merchant Shipping Quotes (Exclusive Scoped Policy XOR Authorized Flat Option) ──
             for (merchant_pk, m_items) in grouped.iter() {
                 {
-                    let name = profiles::get_profile_tracked(merchant_pk)
-                        .and_then(|p| p.display_name.or(p.name))
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or_else(|| format_npub_short(merchant_pk));
+                    let pk_lower = merchant_pk.to_ascii_lowercase();
                     let auth = preflight
                         .as_ref()
-                        .and_then(|r| r.merchant_authorities.get(&merchant_pk.to_ascii_lowercase()));
-                    let policy_opt = auth.and_then(|a| a.shipping_policy.as_ref());
-                    let flat_opts = auth
-                        .map(|a| a.flat_shipping_options.clone())
+                        .and_then(|r| r.merchant_authorities.get(&pk_lower));
+                    let name = auth
+                        .and_then(|a| a.live_profile_name.clone())
+                        .or_else(|| {
+                            profiles::get_profile_tracked(merchant_pk)
+                                .and_then(|p| p.display_name.or(p.name))
+                                .filter(|s| !s.trim().is_empty())
+                        })
+                        .unwrap_or_else(|| format_npub_short(merchant_pk));
+
+                    let shipped_items: Vec<&CartItem> = m_items
+                        .iter()
+                        .filter(|i| is_shipped_physical_item(i))
+                        .collect();
+                    let shipped_owned: Vec<CartItem> =
+                        shipped_items.iter().map(|i| (*i).clone()).collect();
+                    let shipped_naddrs: Vec<String> = shipped_items
+                        .iter()
+                        .map(|i| i.product.naddr.clone())
+                        .collect();
+
+                    let eligible_policies = auth
+                        .map(|a| eligible_policies_for_merchant(&shipped_items, a))
                         .unwrap_or_default();
+                    let eligible_flats = auth
+                        .map(|a| eligible_flat_shipping_options_for_merchant(&shipped_items, a, &destination))
+                        .unwrap_or_default();
+
+                    let resolved = resolve_merchant_shipping(
+                        m_items,
+                        auth,
+                        &destination,
+                        &rates,
+                        effective_asset,
+                    );
+
+                    // Consistent canonical `30406:` coordinate currently selected across all shipped items
+                    let active_selected_coord: Option<String> = match &resolved {
+                        MerchantShippingQuote::Policy { policy_coord, .. } => Some(policy_coord.clone()),
+                        MerchantShippingQuote::Flat { option_coord, .. } => Some(option_coord.clone()),
+                        _ => {
+                            let coords: Vec<Option<String>> = shipped_items
+                                .iter()
+                                .map(|i| {
+                                    i.selected_shipping
+                                        .as_deref()
+                                        .and_then(canonicalize_shipping_coord)
+                                })
+                                .collect();
+                            match coords.first().cloned().flatten() {
+                                Some(first)
+                                    if coords.iter().all(|c| c.as_deref() == Some(first.as_str())) =>
+                                {
+                                    Some(first)
+                                }
+                                _ => None,
+                            }
+                        }
+                    };
+
+                    if destination.country.len() == 2 && shipping_block_error.is_none() {
+                        match &resolved {
+                            MerchantShippingQuote::Blocked { reason } => {
+                                shipping_block_error = Some(format!("{name}: {reason}"));
+                            }
+                            MerchantShippingQuote::SelectionRequired { reason } => {
+                                shipping_block_error = Some(format!("{name}: {reason}"));
+                            }
+                            _ => {}
+                        }
+                    }
 
                     let dim_warnings: Vec<&'static str> = m_items
                         .iter()
@@ -363,21 +419,10 @@ pub fn ShippingStep(
                         })
                         .collect();
 
-                    let quote_res = policy_opt
-                        .and_then(|o| o.policy_table.as_ref())
-                        .map(|table| {
-                            (
-                                table,
-                                quote_merchant_shipping_policy(table, m_items, &destination, &rates),
-                            )
-                        });
-                    if let Some((_, Err(err))) = &quote_res
-                        && !matches!(err, ShippingQuoteError::NotRequired)
-                        && destination.country.len() == 2
-                        && policy_block_error.is_none()
-                    {
-                        policy_block_error = Some(format!("{name}: {}", quote_error_label(*err)));
-                    }
+                    let total_choices = eligible_policies.len() + eligible_flats.len();
+                    let col_map = auth
+                        .map(|a| a.collection_shipping_map.clone())
+                        .unwrap_or_default();
 
                     rsx! {
                         section {
@@ -385,91 +430,221 @@ pub fn ShippingStep(
                             class: "rounded-2xl border border-border/80 bg-card p-4 space-y-3 text-xs",
                             div { class: "flex items-center justify-between gap-2",
                                 h3 { class: "text-sm font-bold text-foreground", "Shipping from {name}" }
-                                span { class: "text-muted-foreground", "{m_items.len()} item(s)" }
+                                span { class: "text-muted-foreground", "{shipped_items.len()} shipped item(s)" }
                             }
 
-                            if let Some((table, res)) = quote_res {
-                                match res {
-                                    Ok(q) => {
-                                        let divisor = 10f64.powi(currency_fraction_digits(&q.currency) as i32);
-                                        rsx! {
-                                            div { class: "rounded-xl border border-emerald-500/30 bg-emerald-500/8 p-3 space-y-1.5",
-                                                div { class: "flex items-center justify-between gap-2 font-semibold text-foreground",
-                                                    span { class: "inline-flex items-center gap-1.5",
-                                                        CheckCircleIcon { class: "w-4 h-4 text-emerald-600 dark:text-emerald-400" }
-                                                        "Weight-Calculated Shipping ({q.rule.country})"
-                                                    }
-                                                    span { class: "font-mono tabular-nums text-emerald-700 dark:text-emerald-300",
-                                                        if q.free_shipping_applied {
-                                                            "FREE"
-                                                        } else {
-                                                            {format!("{:.2} {}", q.amount_minor as f64 / divisor, q.currency)}
-                                                        }
-                                                    }
-                                                }
-                                                p { class: "text-[11px] text-muted-foreground tabular-nums",
-                                                    "Package weight: {q.combined_weight_grams}g (tier ≤{q.band_max_weight_grams}g)"
-                                                    if q.handling_minor > 0 {
-                                                        {format!(" · Handling: {:.2} {}", q.handling_minor as f64 / divisor, q.currency)}
-                                                    }
-                                                    if let Some(sats) = q.amount_sats {
-                                                        " · ≈ {sats} sats"
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                    Err(err) if destination.country.len() == 2 => rsx! {
-                                        div { class: "rounded-xl border border-destructive/30 bg-destructive/10 p-3 text-destructive flex items-start gap-2",
-                                            AlertTriangleIcon { class: "w-4 h-4 shrink-0 mt-0.5" }
-                                            span { "{quote_error_label(err)}" }
-                                        }
-                                    },
-                                    Err(_) => rsx! {
-                                        p { class: "text-muted-foreground",
-                                            "Enter your 2-letter destination country (e.g. {table.origin_country}) to calculate exact shipping."
-                                        }
-                                    },
-                                }
-                            } else if !flat_opts.is_empty() {
-                                div { class: "space-y-1.5",
-                                    for opt in flat_opts.iter() {
-                                        {
-                                            let opt_naddr = opt.naddr.clone();
-                                            let first_naddr = m_items.first().map(|i| i.product.naddr.clone()).unwrap_or_default();
-                                            let selected = m_items
-                                                .first()
-                                                .and_then(|i| i.selected_shipping.as_deref())
-                                                == Some(opt_naddr.as_str());
-                                            rsx! {
-                                                button {
-                                                    key: "fopt-{opt.coordinate}",
-                                                    r#type: "button",
-                                                    class: if selected {
-                                                        "w-full text-left rounded-xl border-2 border-primary bg-primary/8 px-3 py-2.5 flex items-center justify-between gap-2 cursor-pointer"
-                                                    } else {
-                                                        "w-full text-left rounded-xl border border-border bg-background hover:bg-accent px-3 py-2.5 flex items-center justify-between gap-2 cursor-pointer"
-                                                    },
-                                                    onclick: move |_| {
-                                                        shop_store::set_cart_item_shipping(&first_naddr, Some(opt_naddr.clone()));
-                                                    },
-                                                    div {
-                                                        p { class: "font-semibold text-foreground", "{opt.title}" }
-                                                        if let Some(dur) = opt.display_duration() {
-                                                            p { class: "text-[11px] text-muted-foreground", "Est. {dur}" }
-                                                        }
-                                                    }
-                                                    span { class: "font-mono font-semibold text-primary tabular-nums",
-                                                        "{opt.display_price()}"
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
+                            if destination.country.len() != 2 {
+                                p { class: "text-muted-foreground",
+                                    "Enter your 2-letter ISO destination country above to view eligible shipping methods and exact rates."
                                 }
                             } else {
-                                p { class: "text-muted-foreground",
-                                    "Standard shipping included or arranged directly with merchant."
+                                // Render scoped weight-banded policies (ONLY for items referencing them — `P1-143`)
+                                if !eligible_policies.is_empty() {
+                                    div { class: "space-y-1.5",
+                                        for pol in eligible_policies.iter() {
+                                            {
+                                                let canon_coord = canonicalize_shipping_coord(&pol.coordinate)
+                                                    .unwrap_or_else(|| pol.coordinate.clone());
+                                                let is_sel = active_selected_coord.as_deref() == Some(canon_coord.as_str());
+                                                let pk_click = merchant_pk.clone();
+                                                let naddrs_click = shipped_naddrs.clone();
+                                                let coord_click = canon_coord.clone();
+                                                let quote_preview = pol
+                                                    .policy_table
+                                                    .as_ref()
+                                                    .map(|t| quote_merchant_shipping_policy(t, &shipped_owned, &destination, &rates));
+                                                rsx! {
+                                                    button {
+                                                        key: "pol-{canon_coord}",
+                                                        r#type: "button",
+                                                        class: if is_sel {
+                                                            "w-full text-left rounded-xl border-2 border-primary bg-primary/8 px-3 py-2.5 space-y-1 cursor-pointer"
+                                                        } else {
+                                                            "w-full text-left rounded-xl border border-border bg-background hover:bg-accent px-3 py-2.5 space-y-1 cursor-pointer"
+                                                        },
+                                                        onclick: move |_| {
+                                                            shop_store::set_merchant_cart_shipping(
+                                                                &pk_click,
+                                                                &naddrs_click,
+                                                                Some(coord_click.clone()),
+                                                            );
+                                                        },
+                                                        div { class: "flex items-center justify-between gap-2",
+                                                            span { class: "font-semibold text-foreground inline-flex items-center gap-1.5",
+                                                                if is_sel {
+                                                                    CheckCircleIcon { class: "w-3.5 h-3.5 text-primary shrink-0" }
+                                                                }
+                                                                "{pol.title} (Weight-Calculated)"
+                                                            }
+                                                            if let Some(Ok(ref q)) = quote_preview {
+                                                                {
+                                                                    let divisor = 10f64.powi(currency_fraction_digits(&q.currency) as i32);
+                                                                    rsx! {
+                                                                        span { class: "font-mono font-semibold text-primary tabular-nums",
+                                                                            if q.free_shipping_applied {
+                                                                                "FREE"
+                                                                            } else {
+                                                                                {format!("{:.2} {}", q.amount_minor as f64 / divisor, q.currency)}
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                        match quote_preview {
+                                                            Some(Ok(ref q)) => {
+                                                                let divisor = 10f64.powi(currency_fraction_digits(&q.currency) as i32);
+                                                                rsx! {
+                                                                    p { class: "text-[11px] text-muted-foreground tabular-nums",
+                                                                        "Package weight: {q.combined_weight_grams}g (tier ≤{q.band_max_weight_grams}g · {q.rule.country})"
+                                                                        if q.handling_minor > 0 {
+                                                                            {format!(" · Handling: {:.2} {}", q.handling_minor as f64 / divisor, q.currency)}
+                                                                        }
+                                                                        if let Some(sats) = q.amount_sats {
+                                                                            " · ≈ {sats} sats"
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                            Some(Err(err)) => rsx! {
+                                                                p { class: "text-[11px] text-destructive",
+                                                                    "{quote_error_label(err)}"
+                                                                }
+                                                            },
+                                                            None => rsx! {},
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Render destination- & product-authorized flat Kind-30406 options (`P1-23`, `P1-116`, `P1-117`)
+                                if !eligible_flats.is_empty() {
+                                    div { class: "space-y-1.5",
+                                        for opt in eligible_flats.iter() {
+                                            {
+                                                let canon_coord = canonicalize_shipping_coord(&opt.coordinate)
+                                                    .unwrap_or_else(|| opt.coordinate.clone());
+                                                let is_sel = active_selected_coord.as_deref() == Some(canon_coord.as_str());
+                                                let pk_click = merchant_pk.clone();
+                                                let naddrs_click = shipped_naddrs.clone();
+                                                let coord_click = canon_coord.clone();
+                                                let flat_cost_res = shop_store::calculate_merchant_flat_shipping_minor(
+                                                    opt,
+                                                    &shipped_items,
+                                                    effective_asset,
+                                                    &col_map,
+                                                );
+                                                rsx! {
+                                                    button {
+                                                        key: "fopt-{canon_coord}",
+                                                        r#type: "button",
+                                                        class: if is_sel {
+                                                            "w-full text-left rounded-xl border-2 border-primary bg-primary/8 px-3 py-2.5 flex items-center justify-between gap-2 cursor-pointer"
+                                                        } else {
+                                                            "w-full text-left rounded-xl border border-border bg-background hover:bg-accent px-3 py-2.5 flex items-center justify-between gap-2 cursor-pointer"
+                                                        },
+                                                        onclick: move |_| {
+                                                            shop_store::set_merchant_cart_shipping(
+                                                                &pk_click,
+                                                                &naddrs_click,
+                                                                Some(coord_click.clone()),
+                                                            );
+                                                        },
+                                                        div { class: "min-w-0",
+                                                            p { class: "font-semibold text-foreground inline-flex items-center gap-1.5",
+                                                                if is_sel {
+                                                                    CheckCircleIcon { class: "w-3.5 h-3.5 text-primary shrink-0" }
+                                                                }
+                                                                "{opt.title}"
+                                                            }
+                                                            if let Some(dur) = opt.display_duration() {
+                                                                p { class: "text-[11px] text-muted-foreground", "Est. {dur}" }
+                                                            }
+                                                            match &flat_cost_res {
+                                                                Ok((_, extra)) if *extra > 0 => rsx! {
+                                                                    p { class: "text-[11px] text-muted-foreground tabular-nums",
+                                                                        "Includes +{format_asset_minor(effective_asset, *extra)} item extra shipping"
+                                                                    }
+                                                                },
+                                                                Err(e) => rsx! {
+                                                                    p { class: "text-[11px] text-destructive", "{e}" }
+                                                                },
+                                                                _ => rsx! {},
+                                                            }
+                                                        }
+                                                        span { class: "font-mono font-semibold text-primary tabular-nums shrink-0",
+                                                            match &flat_cost_res {
+                                                                Ok((base, extra)) => format_asset_minor(effective_asset, base.saturating_add(*extra)),
+                                                                Err(_) => opt.display_price(),
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Resolved shipping outcome banner
+                                match &resolved {
+                                    MerchantShippingQuote::Policy { policy_title, shipping_minor_in_asset, .. } => rsx! {
+                                        div { class: "rounded-xl border border-emerald-500/30 bg-emerald-500/8 px-3 py-2 flex items-center justify-between gap-2 text-emerald-700 dark:text-emerald-300",
+                                            span { class: "inline-flex items-center gap-1.5 font-medium",
+                                                CheckCircleIcon { class: "w-3.5 h-3.5 shrink-0" }
+                                                "Selected: {policy_title}"
+                                            }
+                                            span { class: "font-mono font-semibold tabular-nums",
+                                                if *shipping_minor_in_asset == 0 {
+                                                    "FREE"
+                                                } else {
+                                                    "{format_asset_minor(effective_asset, *shipping_minor_in_asset)}"
+                                                }
+                                            }
+                                        }
+                                    },
+                                    MerchantShippingQuote::Flat { option_title, base_minor_in_asset, extra_minor_in_asset, total_minor_in_asset, .. } => rsx! {
+                                        div { class: "rounded-xl border border-emerald-500/30 bg-emerald-500/8 px-3 py-2 flex items-center justify-between gap-2 text-emerald-700 dark:text-emerald-300",
+                                            span { class: "inline-flex items-center gap-1.5 font-medium",
+                                                CheckCircleIcon { class: "w-3.5 h-3.5 shrink-0" }
+                                                "Selected: {option_title}"
+                                                if *extra_minor_in_asset > 0 {
+                                                    span { class: "text-[11px] opacity-85",
+                                                        "(base {format_asset_minor(effective_asset, *base_minor_in_asset)} + extra {format_asset_minor(effective_asset, *extra_minor_in_asset)})"
+                                                    }
+                                                }
+                                            }
+                                            span { class: "font-mono font-semibold tabular-nums",
+                                                "{format_asset_minor(effective_asset, *total_minor_in_asset)}"
+                                            }
+                                        }
+                                    },
+                                    MerchantShippingQuote::SelectionRequired { reason } => rsx! {
+                                        div { class: "rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-amber-800 dark:text-amber-200 flex items-center gap-2",
+                                            AlertTriangleIcon { class: "w-4 h-4 shrink-0" }
+                                            span {
+                                                if total_choices > 0 {
+                                                    "{reason}"
+                                                } else {
+                                                    "Select a shipping method above before continuing."
+                                                }
+                                            }
+                                        }
+                                    },
+                                    MerchantShippingQuote::Blocked { reason } => rsx! {
+                                        div { class: "rounded-xl border border-destructive/30 bg-destructive/10 p-3 text-destructive flex items-start gap-2",
+                                            AlertTriangleIcon { class: "w-4 h-4 shrink-0 mt-0.5" }
+                                            span { "{reason}" }
+                                        }
+                                    },
+                                    MerchantShippingQuote::IncludedOrArranged => rsx! {
+                                        p { class: "text-muted-foreground",
+                                            "Standard shipping included or arranged directly with merchant."
+                                        }
+                                    },
+                                    MerchantShippingQuote::NotRequired => rsx! {},
                                 }
                             }
 
@@ -483,7 +658,7 @@ pub fn ShippingStep(
                 }
             }
 
-            if let Some(ref blk) = policy_block_error {
+            if let Some(ref blk) = shipping_block_error {
                 div { class: "rounded-xl border border-destructive/30 bg-destructive/10 p-3 text-xs text-destructive",
                     "{blk}"
                 }
@@ -498,7 +673,7 @@ pub fn ShippingStep(
                 }
                 button {
                     r#type: "button",
-                    disabled: !form.read().has_minimum_address() || policy_block_error.is_some(),
+                    disabled: !form.read().has_minimum_address() || shipping_block_error.is_some(),
                     class: "py-3 rounded-2xl text-sm font-semibold bg-primary text-primary-foreground hover:bg-primary/90 disabled:opacity-50 transition cursor-pointer",
                     onclick: move |_| form.step().set(CheckoutStep::Payment),
                     "Continue to Payment"

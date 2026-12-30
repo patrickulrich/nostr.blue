@@ -25,11 +25,14 @@ use crate::stores::shop_store::{
     ProductFormData, ProductVariationRow,
 };
 use crate::utils::nip99::{
-    Product, ProductShippingAdjustments, ProductType, ProductVisibility,
+    Product, ProductImage, ProductShippingAdjustments, ProductType, ProductVisibility,
 };
 use dioxus::prelude::*;
 use nostrblue_protocol::nip99_commerce::{
-    normalize_currency_identity, shipping_dimension_warnings, SourcePriceQuote,
+    is_valid_currency_code, normalize_currency_identity, parse_dimensions_cm,
+    shipping_dimension_warnings, validate_amount_for_currency,
+    validate_decimal_precision_for_currency, weight_to_grams, ProductShippingOptionRef,
+    SourcePriceQuote,
 };
 
 const CURRENCY_CHOICES: &[(&str, &str)] = &[
@@ -72,6 +75,13 @@ struct Kept {
     product_type: ProductType,
     parent_product: Option<String>,
     specs: Vec<(String, String)>,
+    sku: Option<String>,
+    price_frequency: Option<String>,
+    image_metas: Vec<ProductImage>,
+    shipping_option_refs: Vec<ProductShippingOptionRef>,
+    collections: Vec<String>,
+    event_market_refs: Vec<String>,
+    file_size: Option<u64>,
 }
 
 impl Kept {
@@ -84,10 +94,17 @@ impl Kept {
             product_type: ProductType::Simple,
             parent_product: None,
             specs: Vec::new(),
+            sku: None,
+            price_frequency: None,
+            image_metas: Vec::new(),
+            shipping_option_refs: Vec::new(),
+            collections: Vec::new(),
+            event_market_refs: Vec::new(),
+            file_size: None,
         }
     }
 
-    fn of(product: &Product) -> Self {
+    fn of(product: &Product, event_market_refs: Vec<String>) -> Self {
         Self {
             d_tag: product.d_tag.clone(),
             coordinate: product.coordinate.clone(),
@@ -100,35 +117,24 @@ impl Kept {
                 .iter()
                 .map(|s| (s.key.clone(), s.value.clone()))
                 .collect(),
+            sku: None,
+            price_frequency: product.price.frequency.clone(),
+            image_metas: product.images.clone(),
+            shipping_option_refs: product.shipping_option_refs.clone(),
+            collections: product.collections.clone(),
+            event_market_refs,
+            file_size: product.file_size,
         }
     }
 }
 
 fn parse_weight_to_grams(val: &str, unit: &str) -> Option<u64> {
     let n = val.trim().parse::<f64>().ok()?;
-    if !n.is_finite() || n <= 0.0 {
-        return None;
-    }
-    let grams = match unit {
-        "kg" => n * 1_000.0,
-        "oz" => n * 28.3495,
-        "lb" => n * 453.592,
-        _ => n,
-    };
-    Some(grams.round() as u64)
+    weight_to_grams(n, unit)
 }
 
 fn parse_dims_to_cm(dims: &str, unit: &str) -> Option<(f64, f64, f64)> {
-    let parts: Vec<f64> = dims
-        .split(['x', 'X', '×'])
-        .filter_map(|p| p.trim().parse::<f64>().ok())
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .collect();
-    if parts.len() != 3 {
-        return None;
-    }
-    let scale = if unit == "in" { 2.54 } else { 1.0 };
-    Some((parts[0] * scale, parts[1] * scale, parts[2] * scale))
+    parse_dimensions_cm(dims, unit)
 }
 
 fn generate_variation_rows(
@@ -207,7 +213,6 @@ pub fn ShopProductForm(naddr: Option<String>) -> Element {
     let mut stock = use_signal(String::new);
     let mut categories = use_signal(Vec::<String>::new);
     let mut selected_shipping_coords = use_signal(Vec::<String>::new);
-    let mut shipping_regions = use_signal(String::new);
     let mut condition = use_signal(|| "new".to_string());
     let mut location = use_signal(String::new);
     let mut geohash = use_signal(String::new);
@@ -245,10 +250,12 @@ pub fn ShopProductForm(naddr: Option<String>) -> Element {
     let mut error = use_signal(|| None::<String>);
     let mut success = use_signal(|| false);
 
-    // Load seller's Kind-30406 shipping options (and products when editing for sibling view)
+    // Load seller's Kind-30406 shipping options (flat zones & weight-banded policies),
+    // Kind-30405 collections (for collection shipping inheritance), and products when editing.
     use_effect(move || {
         spawn(async move {
             let _ = shop_store::fetch_my_shipping_options().await;
+            let _ = shop_store::fetch_my_collections().await;
             if editing && shop_store::MY_PRODUCTS.peek().is_empty() {
                 let _ = shop_store::fetch_my_products().await;
             }
@@ -263,6 +270,7 @@ pub fn ShopProductForm(naddr: Option<String>) -> Element {
             .collect::<Vec<_>>()
             .join("\n");
         let cats = categories.read().join(",");
+        let ship_coords = selected_shipping_coords.read().join(",");
         calculate_multi_hash(&[
             &title.read(),
             &description.read(),
@@ -272,12 +280,16 @@ pub fn ShopProductForm(naddr: Option<String>) -> Element {
             &imgs,
             &stock.read(),
             &cats,
-            &shipping_regions.read(),
+            &ship_coords,
             &condition.read(),
             &location.read(),
             &geohash.read(),
             &weight_value.read(),
+            &weight_unit.read(),
             &dim_value.read(),
+            &dim_unit.read(),
+            &weight_allowance_g.read(),
+            &handling_amount.read(),
             &download_url.read(),
             if *is_digital.read() { "digital" } else { "physical" },
         ])
@@ -298,6 +310,14 @@ pub fn ShopProductForm(naddr: Option<String>) -> Element {
             }
             match fetched {
                 Ok(Some(product)) => {
+                    let event_market_refs = shop_store::fetch_product_event_market_refs(
+                        &product.coordinate,
+                        &product.event_id,
+                    )
+                    .await;
+                    if stale.is_stale(stamp) {
+                        return;
+                    }
                     title.set(product.title.clone());
                     description.set(product.description.clone().unwrap_or_default());
                     price.set(product.price.amount.to_string());
@@ -308,13 +328,24 @@ pub fn ShopProductForm(naddr: Option<String>) -> Element {
                         stock.set(s.to_string());
                     }
                     categories.set(product.categories.clone());
-                    let (coords, flat): (Vec<String>, Vec<String>) = product
-                        .shipping_options
-                        .iter()
-                        .cloned()
-                        .partition(|s| s.starts_with("30406:"));
+                    let mut coords: Vec<String> = Vec::new();
+                    for r in &product.shipping_option_refs {
+                        if let Some(canon) =
+                            shop_store::canonicalize_product_shipping_option_coord(&r.coordinate)
+                            && !coords.contains(&canon)
+                        {
+                            coords.push(canon);
+                        }
+                    }
+                    for raw in &product.shipping_options {
+                        if let Some(canon) =
+                            shop_store::canonicalize_product_shipping_option_coord(raw)
+                            && !coords.contains(&canon)
+                        {
+                            coords.push(canon);
+                        }
+                    }
                     selected_shipping_coords.set(coords);
-                    shipping_regions.set(flat.join(", "));
                     media_items.set(
                         product
                             .images
@@ -357,7 +388,7 @@ pub fn ShopProductForm(naddr: Option<String>) -> Element {
                         st.sensitive_reason = cw.clone();
                         nostr_opts_load.set(st);
                     }
-                    kept.set(Kept::of(&product));
+                    kept.set(Kept::of(&product, event_market_refs));
                     unsaved.mark_saved(*form_hash.read());
                 }
                 Ok(None) => load_error.set(Some("Product not found".to_string())),
@@ -367,7 +398,17 @@ pub fn ShopProductForm(naddr: Option<String>) -> Element {
         });
     }));
 
-    let price_valid = price.read().parse::<f64>().map(|p| p > 0.0).unwrap_or(false);
+    let price_valid = {
+        let p_str = price.read();
+        let cur = currency.read();
+        let trimmed = p_str.trim();
+        !trimmed.is_empty()
+            && is_valid_currency_code(&cur)
+            && validate_decimal_precision_for_currency(trimmed, &cur).is_ok()
+            && trimmed
+                .parse::<f64>()
+                .is_ok_and(|p| p.is_finite() && p > 0.0 && validate_amount_for_currency(p, &cur).is_ok())
+    };
     let can_submit = !*loading.read()
         && load_error.read().is_none()
         && !*success.read()
@@ -416,9 +457,46 @@ pub fn ShopProductForm(naddr: Option<String>) -> Element {
         if *saving.peek() || *loading.peek() || *success.peek() {
             return;
         }
-        saving.set(true);
         error.set(None);
         let is_digital_val = *is_digital.read();
+        let cur = currency.read().trim().to_string();
+        if !is_valid_currency_code(&cur) {
+            error.set(Some(format!("Unsupported currency code '{cur}'.")));
+            return;
+        }
+        let price_str = price.read().trim().to_string();
+        if let Err(e) = validate_decimal_precision_for_currency(&price_str, &cur) {
+            error.set(Some(format!("Invalid price: {e}")));
+            return;
+        }
+        let price_amount = match price_str.parse::<f64>() {
+            Ok(v) if v.is_finite() && v > 0.0 => v,
+            _ => {
+                error.set(Some("Price must be a positive number.".to_string()));
+                return;
+            }
+        };
+        if let Err(e) = validate_amount_for_currency(price_amount, &cur) {
+            error.set(Some(format!("Invalid price: {e}")));
+            return;
+        }
+
+        let stock_str = stock.read().trim().to_string();
+        let stock_opt = if stock_str.is_empty() {
+            None
+        } else {
+            match stock_str.parse::<u32>() {
+                Ok(n) => Some(n),
+                Err(_) => {
+                    error.set(Some(
+                        "Stock quantity must be a whole number (0 or higher), or blank for unlimited."
+                            .to_string(),
+                    ));
+                    return;
+                }
+            }
+        };
+
         let Kept {
             d_tag,
             published_at,
@@ -426,53 +504,114 @@ pub fn ShopProductForm(naddr: Option<String>) -> Element {
             product_type,
             parent_product,
             specs,
+            sku,
+            price_frequency,
+            image_metas: kept_image_metas,
+            shipping_option_refs: kept_shipping_refs,
+            collections,
+            event_market_refs,
+            file_size,
             ..
         } = kept.read().clone();
 
-        let mut shipping_options = selected_shipping_coords.read().clone();
-        for flat in shipping_regions
-            .read()
-            .split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-        {
-            if !shipping_options.contains(&flat) {
-                shipping_options.push(flat);
+        // Physical weight & dimensions: normalize strictly to integer `"g"` and `"cm"` (`P1-145`).
+        let weight_opt = if is_digital_val {
+            None
+        } else {
+            let w_raw = weight_value.read().trim().to_string();
+            if w_raw.is_empty() {
+                None
+            } else {
+                let w_unit = weight_unit.read().clone();
+                match parse_weight_to_grams(&w_raw, &w_unit) {
+                    Some(grams) => Some((grams as f64, "g".to_string())),
+                    None => {
+                        error.set(Some(
+                            "Item weight must be a positive number (g, kg, oz, or lb).".to_string(),
+                        ));
+                        return;
+                    }
+                }
             }
-        }
-        let loc_opt = {
-            let l = location.read().trim().to_string();
-            (!l.is_empty()).then_some(l)
         };
-        let geo_opt = {
-            let g = geohash.read().trim().to_ascii_lowercase();
-            (!g.is_empty()).then_some(g)
+        let dims_opt = if is_digital_val {
+            None
+        } else {
+            let d_raw = dim_value.read().trim().to_string();
+            if d_raw.is_empty() {
+                None
+            } else {
+                let d_unit = dim_unit.read().clone();
+                match parse_dims_to_cm(&d_raw, &d_unit) {
+                    Some((l, w, h)) => {
+                        let li = l.round().max(1.0) as u64;
+                        let wi = w.round().max(1.0) as u64;
+                        let hi = h.round().max(1.0) as u64;
+                        Some((format!("{li}x{wi}x{hi}"), "cm".to_string()))
+                    }
+                    None => {
+                        error.set(Some(
+                            "Dimensions must be three positive numbers like 20x15x5 (cm, mm, m, in, or ft)."
+                                .to_string(),
+                        ));
+                        return;
+                    }
+                }
+            }
         };
-        let weight_opt = weight_value
-            .read()
-            .trim()
-            .parse::<f64>()
-            .ok()
-            .filter(|w| w.is_finite() && *w > 0.0)
-            .map(|w| (w, weight_unit.read().clone()));
-        let dims_opt = {
-            let d = dim_value.read().trim().to_string();
-            (!d.is_empty()).then_some((d, dim_unit.read().clone()))
-        };
-        let adj_opt = {
-            let wa = weight_allowance_g.read().trim().parse::<u64>().ok().filter(|&v| v > 0);
-            let cur = currency.read().clone();
-            let h = handling_amount
-                .read()
-                .trim()
-                .parse::<f64>()
-                .ok()
-                .filter(|v| v.is_finite() && *v > 0.0)
-                .map(|v| SourcePriceQuote {
-                    amount: v,
-                    currency: cur.clone(),
-                    normalized_currency: normalize_currency_identity(&cur),
-                });
+
+        // Per-product shipping adjustments: fail closed on invalid input and emit canonical currency (`P1-146`).
+        let adj_opt = if is_digital_val {
+            None
+        } else {
+            let wa_raw = weight_allowance_g.read().trim().to_string();
+            let wa = if wa_raw.is_empty() {
+                None
+            } else {
+                match wa_raw.parse::<u64>() {
+                    Ok(0) => None,
+                    Ok(v) => Some(v),
+                    Err(_) => {
+                        error.set(Some(
+                            "Extra packing weight must be a whole number of grams.".to_string(),
+                        ));
+                        return;
+                    }
+                }
+            };
+            let h_raw = handling_amount.read().trim().to_string();
+            let h = if h_raw.is_empty() {
+                None
+            } else {
+                if let Err(e) = validate_decimal_precision_for_currency(&h_raw, &cur) {
+                    error.set(Some(format!("Invalid per-item handling fee: {e}")));
+                    return;
+                }
+                let parsed = match h_raw.parse::<f64>() {
+                    Ok(v) if v.is_finite() && v >= 0.0 => v,
+                    _ => {
+                        error.set(Some(
+                            "Per-item handling fee must be a valid non-negative number."
+                                .to_string(),
+                        ));
+                        return;
+                    }
+                };
+                if parsed == 0.0 {
+                    None
+                } else {
+                    if let Err(e) = validate_amount_for_currency(parsed, &cur) {
+                        error.set(Some(format!("Invalid per-item handling fee: {e}")));
+                        return;
+                    }
+                    let canonical_cur = normalize_currency_identity(&cur);
+                    Some(SourcePriceQuote {
+                        amount: parsed,
+                        currency: canonical_cur.clone(),
+                        normalized_currency: canonical_cur,
+                    })
+                }
+            };
             if wa.is_some() || h.is_some() {
                 Some(ProductShippingAdjustments {
                     weight_allowance_grams: wa,
@@ -481,6 +620,66 @@ pub fn ShopProductForm(naddr: Option<String>) -> Element {
             } else {
                 None
             }
+        };
+
+        // Reconcile validated `30406:`/`30405:` shipping coordinates & preserve `extra_cost` (`P1-117`, `P1-145`, `P1-150`).
+        let mut shipping_options: Vec<String> = Vec::new();
+        let mut shipping_option_refs: Vec<ProductShippingOptionRef> = Vec::new();
+        if !is_digital_val {
+            for raw in selected_shipping_coords.read().iter() {
+                let Some(canon) = shop_store::canonicalize_product_shipping_option_coord(raw) else {
+                    error.set(Some(format!(
+                        "Invalid shipping coordinate '{raw}'; only Kind-30406 or Kind-30405 coordinates are allowed."
+                    )));
+                    return;
+                };
+                if shipping_options.contains(&canon) {
+                    continue;
+                }
+                let preserved = kept_shipping_refs
+                    .iter()
+                    .find(|r| {
+                        shop_store::canonicalize_product_shipping_option_coord(&r.coordinate)
+                            .as_deref()
+                            == Some(canon.as_str())
+                    });
+                let extra_cost = if let Some(prev) = preserved {
+                    if prev.extra_cost_malformed {
+                        error.set(Some(format!(
+                            "Shipping option '{canon}' has malformed extra_cost; remove and re-add it."
+                        )));
+                        return;
+                    }
+                    if let Some(ec) = prev.extra_cost
+                        && let Err(e) = validate_amount_for_currency(ec, &cur)
+                    {
+                        error.set(Some(format!(
+                            "Preserved shipping extra_cost for '{canon}' is invalid for {cur}: {e}"
+                        )));
+                        return;
+                    }
+                    prev.extra_cost
+                } else {
+                    None
+                };
+                shipping_options.push(canon.clone());
+                let d_tag = canon.splitn(3, ':').nth(2).map(str::to_string);
+                shipping_option_refs.push(ProductShippingOptionRef {
+                    coordinate: canon,
+                    d_tag,
+                    extra_cost,
+                    extra_cost_malformed: false,
+                });
+            }
+        }
+
+        let loc_opt = {
+            let l = location.read().trim().to_string();
+            (!l.is_empty()).then_some(l)
+        };
+        let geo_opt = {
+            let g = geohash.read().trim().to_ascii_lowercase();
+            (!g.is_empty()).then_some(g)
         };
         let opt_str = |s: &Signal<String>| {
             let v = s.read().trim().to_string();
@@ -495,23 +694,77 @@ pub fn ShopProductForm(naddr: Option<String>) -> Element {
             }
         };
 
-        let images: Vec<String> = media_items
-            .read()
+        // Reconcile media items with preserved NIP-92 `imeta` fields (`dimensions`, `blurhash`, `mime`).
+        let current_media = media_items.read().clone();
+        let images: Vec<String> = current_media.iter().map(|m| m.url.clone()).collect();
+        let image_metas: Vec<ProductImage> = current_media
             .iter()
-            .map(|m| m.url.clone())
+            .enumerate()
+            .map(|(idx, m)| {
+                let mut meta = kept_image_metas
+                    .iter()
+                    .find(|km| km.url == m.url)
+                    .cloned()
+                    .unwrap_or_else(|| ProductImage {
+                        url: m.url.clone(),
+                        dimensions: None,
+                        sort_order: Some(idx as i32),
+                        alt: None,
+                        blurhash: None,
+                        mime: None,
+                    });
+                meta.sort_order = Some(idx as i32);
+                let alt_trimmed = m.alt.trim();
+                if !alt_trimmed.is_empty() {
+                    meta.alt = Some(alt_trimmed.to_string());
+                } else {
+                    meta.alt = None;
+                }
+                meta
+            })
             .collect();
+
+        let rows_for_family = if !editing && *has_variations.read() {
+            variation_rows.read().clone()
+        } else {
+            Vec::new()
+        };
+        for (idx, row) in rows_for_family.iter().enumerate() {
+            if !row.price_amount.is_finite() || row.price_amount <= 0.0 {
+                error.set(Some(format!(
+                    "Variation #{} ('{}') must have a positive price.",
+                    idx + 1,
+                    row.label
+                )));
+                return;
+            }
+            if let Err(e) = validate_amount_for_currency(row.price_amount, &cur) {
+                error.set(Some(format!(
+                    "Variation #{} ('{}') price invalid: {e}",
+                    idx + 1,
+                    row.label
+                )));
+                return;
+            }
+        }
 
         let form_data = ProductFormData {
             title: title.read().clone(),
             description: description.read().clone(),
-            price_amount: price.read().parse().unwrap_or(0.0),
-            price_currency: currency.read().clone(),
+            price_amount,
+            price_currency: cur,
+            price_frequency,
             images,
+            image_metas,
             categories: categories.read().clone(),
             is_digital: is_digital_val,
-            stock: stock.read().parse().ok(),
+            stock: stock_opt,
             specs,
+            sku,
             shipping_options,
+            shipping_option_refs,
+            collections,
+            event_market_refs,
             condition: if is_digital_val {
                 None
             } else {
@@ -525,23 +778,18 @@ pub fn ShopProductForm(naddr: Option<String>) -> Element {
             product_type,
             parent_product,
             visibility: *visibility.read(),
-            weight: if is_digital_val { None } else { weight_opt },
-            dimensions: if is_digital_val { None } else { dims_opt },
-            shipping_adjustments: if is_digital_val { None } else { adj_opt },
+            weight: weight_opt,
+            dimensions: dims_opt,
+            shipping_adjustments: adj_opt,
             download_url: if is_digital_val { opt_str(&download_url) } else { None },
             license_key: if is_digital_val { opt_str(&license_key) } else { None },
             content_hash: if is_digital_val { opt_str(&content_hash) } else { None },
-            file_size: None,
+            file_size: if is_digital_val { file_size } else { None },
             file_type: if is_digital_val { opt_str(&file_type) } else { None },
             content_warning: cw_opt,
         };
 
-        let rows_for_family = if !editing && *has_variations.read() {
-            variation_rows.read().clone()
-        } else {
-            Vec::new()
-        };
-
+        saving.set(true);
         spawn(async move {
             let saved = if editing {
                 update_product(&d_tag, form_data).await.map(|_| ())
@@ -564,10 +812,26 @@ pub fn ShopProductForm(naddr: Option<String>) -> Element {
     });
 
     let my_shipping = shop_store::MY_SHIPPING_OPTIONS.read().clone();
+    let my_collections = shop_store::MY_COLLECTIONS.read().clone();
     let has_policy_table = my_shipping.iter().any(|s| s.policy_table.is_some());
-    let flat_shipping_opts: Vec<_> = my_shipping
+    let collections_with_shipping: Vec<_> = my_collections
         .iter()
-        .filter(|s| s.policy_table.is_none())
+        .filter(|c| !c.shipping_options.is_empty())
+        .collect();
+    let known_coords: std::collections::HashSet<String> = my_shipping
+        .iter()
+        .filter_map(|s| shop_store::canonicalize_product_shipping_option_coord(&s.coordinate))
+        .chain(
+            collections_with_shipping
+                .iter()
+                .filter_map(|c| shop_store::canonicalize_product_shipping_option_coord(&c.coordinate)),
+        )
+        .collect();
+    let external_selected_coords: Vec<String> = selected_shipping_coords
+        .read()
+        .iter()
+        .filter(|c| !known_coords.contains(c.as_str()))
+        .cloned()
         .collect();
     let fanout_enabled = *shop_store::COMMERCE_RELAY_FANOUT.read();
 
@@ -675,6 +939,7 @@ pub fn ShopProductForm(naddr: Option<String>) -> Element {
                                         media_items.set(Vec::new());
                                         stock.set(String::new());
                                         categories.set(Vec::new());
+                                        selected_shipping_coords.set(Vec::new());
                                         variation_rows.set(Vec::new());
                                         has_variations.set(false);
                                         weight_value.set(String::new());
@@ -685,6 +950,7 @@ pub fn ShopProductForm(naddr: Option<String>) -> Element {
                                         license_key.set(String::new());
                                         content_hash.set(String::new());
                                         file_type.set(String::new());
+                                        kept.set(Kept::new());
                                         success.set(false);
                                         unsaved.reset();
                                     },
@@ -1127,7 +1393,10 @@ pub fn ShopProductForm(naddr: Option<String>) -> Element {
                                             value: "{dim_unit}",
                                             onchange: move |e| dim_unit.set(e.value()),
                                             option { value: "cm", "cm" }
+                                            option { value: "mm", "mm" }
+                                            option { value: "m", "m" }
                                             option { value: "in", "in" }
+                                            option { value: "ft", "ft" }
                                         }
                                     }
                                 }
@@ -1162,22 +1431,56 @@ pub fn ShopProductForm(naddr: Option<String>) -> Element {
                             }
                         }
 
-                        // Structured Kind-30406 flat shipping zones selector
-                        div { class: "space-y-2 pt-2 border-t border-border/60",
-                            div { class: "flex items-center justify-between",
-                                span { class: "text-xs font-semibold text-foreground", "Flat Shipping Zones (Kind 30406)" }
-                                Link {
-                                    to: crate::route_paths::shop_shipping_new(),
-                                    class: "text-xs font-semibold text-primary hover:underline",
-                                    "+ New Flat Zone"
+                        // Structured Kind-30406 shipping options (weight-banded policies + flat zones)
+                        // and Kind-30405 collection shipping inheritance (`P1-117`, `P1-143`, `P1-145`).
+                        div { class: "space-y-2.5 pt-2 border-t border-border/60",
+                            div { class: "flex flex-wrap items-center justify-between gap-2",
+                                span { class: "text-xs font-semibold text-foreground",
+                                    "Shipping Options & Policies (Kind 30406)"
+                                }
+                                div { class: "flex items-center gap-3",
+                                    Link {
+                                        to: crate::route_paths::shop_shipping_policy(),
+                                        class: "text-xs font-semibold text-primary hover:underline",
+                                        if has_policy_table { "Manage Weight Policies" } else { "+ Weight Policy" }
+                                    }
+                                    Link {
+                                        to: crate::route_paths::shop_shipping_new(),
+                                        class: "text-xs font-semibold text-primary hover:underline",
+                                        "+ New Flat Zone"
+                                    }
                                 }
                             }
-                            if !flat_shipping_opts.is_empty() {
+                            if !my_shipping.is_empty() {
                                 div { class: "grid grid-cols-1 sm:grid-cols-2 gap-2",
-                                    for opt in flat_shipping_opts.iter() {
+                                    for opt in my_shipping.iter() {
                                         {
-                                            let coord = opt.coordinate.clone();
+                                            let coord = shop_store::canonicalize_product_shipping_option_coord(
+                                                &opt.coordinate,
+                                            )
+                                            .unwrap_or_else(|| opt.coordinate.clone());
                                             let checked = selected_shipping_coords.read().contains(&coord);
+                                            let is_policy = opt.is_policy_table();
+                                            let policy_subtitle = opt.policy_table.as_ref().map(|t| {
+                                                let zone_label = match (t.domestic.is_some(), t.international.is_some()) {
+                                                    (true, true) => "Domestic + Intl",
+                                                    (true, false) => "Domestic",
+                                                    (false, true) => "International",
+                                                    (false, false) => "No zones",
+                                                };
+                                                format!("Weight Policy · {} · {} ({})", t.origin_country, t.currency, zone_label)
+                                            });
+                                            let extra_badge = kept
+                                                .read()
+                                                .shipping_option_refs
+                                                .iter()
+                                                .find(|r| {
+                                                    shop_store::canonicalize_product_shipping_option_coord(&r.coordinate)
+                                                        .as_deref()
+                                                        == Some(coord.as_str())
+                                                })
+                                                .and_then(|r| r.extra_cost)
+                                                .map(|ec| format!("+{} {}", ec, currency.read()));
                                             rsx! {
                                                 label {
                                                     key: "sh-{coord}",
@@ -1201,22 +1504,111 @@ pub fn ShopProductForm(naddr: Option<String>) -> Element {
                                                                 }
                                                             },
                                                         }
-                                                        span { class: "font-medium truncate", "{opt.title}" }
+                                                        div { class: "min-w-0",
+                                                            p { class: "font-medium truncate text-foreground", "{opt.title}" }
+                                                            if let Some(ref sub) = policy_subtitle {
+                                                                p { class: "text-[10px] text-primary font-medium truncate", "{sub}" }
+                                                            }
+                                                            if let Some(ref eb) = extra_badge {
+                                                                p { class: "text-[10px] text-muted-foreground truncate", "Extra surcharge: {eb}" }
+                                                            }
+                                                        }
                                                     }
-                                                    span { class: "font-semibold text-primary shrink-0", "{opt.display_price()}" }
+                                                    span { class: "font-semibold text-primary shrink-0",
+                                                        if is_policy {
+                                                            "Table Rate"
+                                                        } else {
+                                                            "{opt.display_price()}"
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                p { class: "text-[11px] text-muted-foreground",
+                                    "Create a Kind-30406 flat zone or weight-banded shipping policy to attach structured shipping coordinates to this product."
+                                }
+                            }
+
+                            if !collections_with_shipping.is_empty() {
+                                div { class: "space-y-1.5 pt-1",
+                                    span { class: "text-[11px] font-semibold text-muted-foreground",
+                                        "Inherit Shipping from Collection (Kind 30405)"
+                                    }
+                                    div { class: "grid grid-cols-1 sm:grid-cols-2 gap-2",
+                                        for col in collections_with_shipping.iter() {
+                                            {
+                                                let coord = shop_store::canonicalize_product_shipping_option_coord(
+                                                    &col.coordinate,
+                                                )
+                                                .unwrap_or_else(|| col.coordinate.clone());
+                                                let checked = selected_shipping_coords.read().contains(&coord);
+                                                let count = col.shipping_options.len();
+                                                rsx! {
+                                                    label {
+                                                        key: "colsh-{coord}",
+                                                        class: if checked {
+                                                            "flex items-center justify-between gap-2 p-2.5 rounded-xl border-2 border-primary bg-primary/5 text-xs cursor-pointer"
+                                                        } else {
+                                                            "flex items-center justify-between gap-2 p-2.5 rounded-xl border border-border bg-background text-xs cursor-pointer"
+                                                        },
+                                                        div { class: "flex items-center gap-2 min-w-0",
+                                                            input {
+                                                                r#type: "checkbox",
+                                                                checked,
+                                                                onchange: move |evt| {
+                                                                    let mut list = selected_shipping_coords.write();
+                                                                    if evt.checked() {
+                                                                        if !list.contains(&coord) {
+                                                                            list.push(coord.clone());
+                                                                        }
+                                                                    } else {
+                                                                        list.retain(|c| c != &coord);
+                                                                    }
+                                                                },
+                                                            }
+                                                            span { class: "font-medium truncate", "{col.title}" }
+                                                        }
+                                                        span { class: "text-[11px] text-muted-foreground shrink-0",
+                                                            "{count} option(s)"
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
                                     }
                                 }
                             }
-                            ComposerField { label: "Additional Shipping Regions (optional, comma-separated)".to_string(),
-                                input {
-                                    r#type: "text",
-                                    class: "w-full px-3.5 py-2.5 bg-background border border-border rounded-xl text-sm",
-                                    placeholder: "Worldwide, US, EU",
-                                    value: "{shipping_regions}",
-                                    oninput: move |e| shipping_regions.set(e.value()),
+
+                            if !external_selected_coords.is_empty() {
+                                div { class: "space-y-1 pt-1",
+                                    span { class: "text-[11px] font-semibold text-muted-foreground",
+                                        "Attached External Shipping Coordinates"
+                                    }
+                                    div { class: "flex flex-wrap gap-1.5",
+                                        for ext in external_selected_coords.iter() {
+                                            {
+                                                let ext_c = ext.clone();
+                                                rsx! {
+                                                    span {
+                                                        key: "extsh-{ext_c}",
+                                                        class: "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-muted border border-border text-[11px] font-mono",
+                                                        span { class: "truncate max-w-52", "{ext_c}" }
+                                                        button {
+                                                            r#type: "button",
+                                                            class: "text-muted-foreground hover:text-destructive cursor-pointer",
+                                                            onclick: move |_| {
+                                                                selected_shipping_coords.write().retain(|c| c != &ext_c);
+                                                            },
+                                                            XIcon { class: "w-3 h-3".to_string() }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }

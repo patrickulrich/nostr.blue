@@ -8,7 +8,7 @@
 //! - Symmetric lowercase-normalized collection mutual-acknowledgment verification (`kind 30405`)
 //! - Round-robin merchant diversity interleaving and geohash 8-neighbor proximity matching
 //! - Event Markets v2 (`kind 30409` rosters, organizer-signed `kind 3841` DAG, `kind 30410` assignments)
-//! - NIP-17 commerce order / payment receipt wire codecs, Type-5 inline order chat, and triage queues (`kinds 16 & 17`)
+//! - NIP-17 commerce order / payment receipt wire codecs, order chat, and triage queues (`kinds 14, 16 & 17`)
 //! - Multi-asset + fulfillment-lane checkout batch partitioning
 
 pub mod cart_lanes;
@@ -45,10 +45,16 @@ pub const KIND_EVENT_MARKET: u16 = 30409;
 pub const KIND_EVENT_MARKET_AUTH: u16 = 3841;
 /// Event Market Occurrence Product Assignment (addressable, deterministic d-tag).
 pub const KIND_EVENT_MARKET_ASSIGNMENT: u16 = 30410;
+/// NIP-17 Order General Communication rumor kind (`kind 14` with `["subject", order_id]`).
+pub const KIND_COMMERCE_CHAT: u16 = 14;
 /// NIP-17 Commerce Order Message rumor kind.
 pub const KIND_COMMERCE_ORDER_MESSAGE: u16 = 16;
 /// NIP-17 Commerce Payment Receipt rumor kind.
 pub const KIND_COMMERCE_PAYMENT_RECEIPT: u16 = 17;
+
+/// Maximum safe integer minor-unit amount (21,000,000 BTC/BCH/XSL = 2.1e15 sats/grains).
+/// Prevents malicious/extreme floats from saturating integer conversions.
+pub const MAX_SAFE_MINOR_UNITS: u64 = 2_100_000_000_000_000;
 
 /// Standard Open Markets protocol namespace marker tag.
 pub const WIRE_TAG_OPENMARKETS: &str = "openmarkets";
@@ -141,6 +147,102 @@ pub fn normalize_currency_identity(raw: &str) -> String {
         "GRAIN" | "GRAINS" => "GRAINS".to_string(),
         other => other.to_string(),
     }
+}
+
+/// Returns `true` if `raw` normalizes to a supported canonical currency code:
+/// - Known crypto/unit identities: `SATS`, `MSATS`, `BTC`, `BCH`, `BCH-SAT`, `XSL`, `GRAINS`
+/// - Valid 3-letter ASCII uppercase ISO-4217 code (e.g. `USD`, `EUR`, `JPY`).
+pub fn is_valid_currency_code(raw: &str) -> bool {
+    let norm = normalize_currency_identity(raw);
+    if norm.is_empty() {
+        return false;
+    }
+    if matches!(
+        norm.as_str(),
+        "SATS" | "MSATS" | "BTC" | "BCH" | "BCH-SAT" | "XSL" | "GRAINS"
+    ) {
+        return true;
+    }
+    norm.len() == 3 && norm.bytes().all(|b| b.is_ascii_uppercase())
+}
+
+/// Returns `true` if `s` is a canonical non-negative base-10 decimal (`0` or `[1-9]\d*(.\d+)?`).
+pub fn is_canonical_non_negative_decimal(s: &str) -> bool {
+    if s.is_empty() {
+        return false;
+    }
+    let (whole, frac) = match s.split_once('.') {
+        Some((w, f)) => (w, Some(f)),
+        None => (s, None),
+    };
+    let whole_ok = whole == "0"
+        || (!whole.is_empty()
+            && !whole.starts_with('0')
+            && whole.bytes().all(|b| b.is_ascii_digit()));
+    let frac_ok = match frac {
+        None => true,
+        Some(f) => !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()),
+    };
+    whole_ok && frac_ok
+}
+
+/// Strictly validate a decimal price string against `currency`'s canonical code
+/// and minor-unit precision:
+/// - Rejects invalid currency codes, `NaN`, `Infinity`, negative numbers, and
+///   scientific notation
+/// - Rejects fractional satoshis / grains / zero-decimal fiat (`SAT`/`SATS`/`JPY`/etc.)
+/// - Rejects sub-sat BTC/BCH/XSL (more than 8 significant fractional digits)
+/// - Rejects sub-cent 2-decimal fiat (more than 2 significant fractional digits)
+/// - Rejects values exceeding [`MAX_SAFE_MINOR_UNITS`].
+pub fn validate_decimal_precision_for_currency(
+    raw_decimal: &str,
+    currency: &str,
+) -> Result<f64, String> {
+    let trimmed = raw_decimal.trim();
+    if !is_valid_currency_code(currency) {
+        return Err(format!("Unsupported or malformed currency code: '{currency}'"));
+    }
+    if !is_canonical_non_negative_decimal(trimmed) {
+        return Err(format!("Malformed non-negative decimal: '{trimmed}'"));
+    }
+    let max_frac = currency_fraction_digits(currency) as usize;
+    if let Some((_, frac)) = trimmed.split_once('.') {
+        let sig_frac = frac.trim_end_matches('0');
+        if sig_frac.len() > max_frac {
+            return Err(format!(
+                "Amount '{trimmed}' exceeds {max_frac} decimal places for {currency}"
+            ));
+        }
+    }
+    let amount: f64 = trimmed
+        .parse()
+        .map_err(|_| format!("Invalid decimal number: '{trimmed}'"))?;
+    validate_amount_for_currency(amount, currency)?;
+    Ok(amount)
+}
+
+/// Validate a numeric `f64` amount against `currency`'s canonical code and
+/// minor-unit precision, returning exact minor units (`u64`) on success.
+pub fn validate_amount_for_currency(amount: f64, currency: &str) -> Result<u64, String> {
+    if !is_valid_currency_code(currency) {
+        return Err(format!("Unsupported or malformed currency code: '{currency}'"));
+    }
+    if !amount.is_finite() || amount < 0.0 {
+        return Err("Amount must be finite and non-negative".to_string());
+    }
+    let max_frac = currency_fraction_digits(currency);
+    let scale = 10_f64.powi(max_frac as i32);
+    let scaled = amount * scale;
+    let rounded = scaled.round();
+    if !rounded.is_finite() || rounded < 0.0 || rounded > MAX_SAFE_MINOR_UNITS as f64 {
+        return Err("Amount exceeds maximum safe range".to_string());
+    }
+    if (scaled - rounded).abs() > 1e-6 {
+        return Err(format!(
+            "Amount {amount} exceeds {max_frac} decimal places for {currency}"
+        ));
+    }
+    Ok(rounded as u64)
 }
 
 /// Format a listing price accurately in its native currency without rounding
@@ -373,16 +475,29 @@ pub fn geohash_matches_with_neighbors(
         .any(|cell| gh.starts_with(cell) || cell.starts_with(&gh))
 }
 
+/// Returns `true` if `s` is a 64-character ASCII hex string (Nostr event ID or pubkey).
+pub fn is_valid_hex_64(s: &str) -> bool {
+    let trimmed = s.trim();
+    trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Shared coordinate parser `(kind, lowercase_64_hex_pubkey, d_tag)`.
-pub(crate) fn parse_coord_parts(coord: &str) -> Option<(u16, String, String)> {
+pub fn parse_coord_parts(coord: &str) -> Option<(u16, String, String)> {
     let mut parts = coord.trim().splitn(3, ':');
     let kind: u16 = parts.next()?.parse().ok()?;
     let pubkey = parts.next()?.trim().to_ascii_lowercase();
     let d_tag = parts.next()?;
-    if pubkey.len() != 64 || !pubkey.chars().all(|c| c.is_ascii_hexdigit()) || d_tag.is_empty() {
+    if !is_valid_hex_64(&pubkey) || d_tag.is_empty() {
         return None;
     }
     Some((kind, pubkey, d_tag.to_string()))
+}
+
+/// Parse and validate a `kind 30402` product coordinate (`30402:<64-hex-pubkey>:<d-tag>`),
+/// returning `(lowercase_64_hex_merchant_pubkey, exact_case_d_tag)`.
+pub fn parse_product_coordinate(coord: &str) -> Option<(String, String)> {
+    let (kind, pubkey, d_tag) = parse_coord_parts(coord)?;
+    (kind == KIND_PRODUCT).then_some((pubkey, d_tag))
 }
 
 /// Canonicalize an addressable coordinate (`<kind>:<lowercase_pubkey>:<d_tag>`).
@@ -434,5 +549,51 @@ mod tests {
         assert!(cells.len() >= 9);
         assert!(geohash_matches_with_neighbors(Some(&cells[1]), "9q8y", 4));
         assert!(!geohash_matches_with_neighbors(Some("u4pruyd"), "9q8y", 4));
+    }
+
+    #[test]
+    fn test_currency_and_decimal_precision_validation() {
+        assert!(is_valid_currency_code("USD"));
+        assert!(is_valid_currency_code("sats"));
+        assert!(is_valid_currency_code("sat"));
+        assert!(is_valid_currency_code("BTC"));
+        assert!(is_valid_currency_code("BCH"));
+        assert!(is_valid_currency_code("bch-sat"));
+        assert!(is_valid_currency_code("XSL"));
+        assert!(is_valid_currency_code("grains"));
+        assert!(!is_valid_currency_code(""));
+        assert!(!is_valid_currency_code("US"));
+        assert!(!is_valid_currency_code("USDD"));
+        assert!(!is_valid_currency_code("123"));
+
+        // Valid amounts
+        assert_eq!(validate_decimal_precision_for_currency("1000", "SATS"), Ok(1000.0));
+        assert_eq!(validate_decimal_precision_for_currency("0.00000001", "BTC"), Ok(1e-8));
+        assert_eq!(validate_decimal_precision_for_currency("25.50", "USD"), Ok(25.5));
+        assert_eq!(validate_decimal_precision_for_currency("1500", "JPY"), Ok(1500.0));
+
+        // Rejected fractional sats, sub-sat BTC, sub-cent fiat, NaN/Inf/neg
+        assert!(validate_decimal_precision_for_currency("10.5", "SAT").is_err());
+        assert!(validate_decimal_precision_for_currency("10.5", "SATS").is_err());
+        assert!(validate_decimal_precision_for_currency("0.000000001", "BTC").is_err());
+        assert!(validate_decimal_precision_for_currency("12.345", "USD").is_err());
+        assert!(validate_decimal_precision_for_currency("1500.5", "JPY").is_err());
+        assert!(validate_decimal_precision_for_currency("-5", "USD").is_err());
+        assert!(validate_decimal_precision_for_currency("NaN", "USD").is_err());
+        assert!(validate_decimal_precision_for_currency("Infinity", "USD").is_err());
+        assert!(validate_amount_for_currency(f64::NAN, "USD").is_err());
+        assert!(validate_amount_for_currency(f64::INFINITY, "USD").is_err());
+        assert!(validate_amount_for_currency(-1.0, "SATS").is_err());
+        assert!(validate_amount_for_currency(1.5, "SATS").is_err());
+        assert!(validate_amount_for_currency(1e-9, "BTC").is_err());
+        assert_eq!(validate_amount_for_currency(1e-8, "BTC"), Ok(1));
+
+        let pk = "a".repeat(64);
+        assert_eq!(
+            parse_product_coordinate(&format!("30402:{}:Widget-1", pk.to_uppercase())),
+            Some((pk.clone(), "Widget-1".to_string()))
+        );
+        assert!(parse_product_coordinate("30402:nothex:widget").is_none());
+        assert!(parse_product_coordinate(&format!("37515:{pk}:place")).is_none());
     }
 }

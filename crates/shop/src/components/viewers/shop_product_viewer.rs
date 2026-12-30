@@ -39,7 +39,9 @@ use nostrblue_core::lifecycle::{
 };
 use crate::stores::{auth_store, nostr_client, profiles, shop_store};
 use crate::utils::format::format_npub_short;
-use crate::utils::nip99::{parse_product, ListingStatus, Product, ProductReview, ShippingOption};
+use crate::utils::nip99::{
+    parse_product, ListingStatus, Product, ProductReview, ProductType, ShippingOption,
+};
 use dioxus::prelude::*;
 use dioxus::router::Navigator;
 use nostr::prelude::{Event as NostrEvent, EventBuilder, Filter, Kind, SingleLetterTag, Tag};
@@ -210,7 +212,7 @@ pub fn ShopProductViewer(naddr: String) -> Element {
                 crate::services::btc_price::ensure_prices_fresh().await;
             });
             let reviews_fut = shop_store::fetch_product_reviews(&coord);
-            let catalog_fut = shop_store::fetch_products_by_merchant(&merchant_pk, 60);
+            let catalog_fut = shop_store::fetch_merchant_catalog_live(&merchant_pk, 60);
             let shipping_fut = async move {
                 if need_shipping {
                     Some(shop_store::fetch_shipping_options(&shipping_refs).await)
@@ -296,6 +298,19 @@ pub fn ShopProductViewer(naddr: String) -> Element {
                 } else if let Some(prod) = resolved_product {
                     {
                         let variants = shop_store::find_family_variants(&prod, &merchant_catalog.read());
+                        let concrete_variations =
+                            shop_store::concrete_family_variations(&prod, &merchant_catalog.read());
+                        let is_variable_parent = prod.product_type == ProductType::Variable;
+                        let selector_variants: Vec<Product> = if !concrete_variations.is_empty() {
+                            concrete_variations.clone()
+                        } else {
+                            variants.clone()
+                        };
+                        let has_in_stock_variation = concrete_variations.iter().any(|v| {
+                            shop_store::is_product_directly_purchasable(v)
+                                && v.is_in_stock()
+                                && !v.is_sold()
+                        });
                         let more_from_merchant: Vec<Product> = merchant_catalog
                             .read()
                             .iter()
@@ -307,7 +322,7 @@ pub fn ShopProductViewer(naddr: String) -> Element {
                             .as_deref()
                             .is_some_and(|me| me.eq_ignore_ascii_case(&prod.pubkey));
                         let listing_status = prod.listing_status();
-                        let is_purchasable = prod.is_purchasable();
+                        let is_purchasable = shop_store::is_product_directly_purchasable(&prod);
                         let is_digital = prod.format.is_digital();
                         let allow_in_app_checkout = !is_digital || cfg!(feature = "direct_digital_payments");
 
@@ -453,7 +468,21 @@ pub fn ShopProductViewer(naddr: String) -> Element {
                                                             }
                                                         },
                                                         ListingStatus::Active => rsx! {
-                                                            if let Some(s) = prod.stock {
+                                                            if is_variable_parent {
+                                                                if !concrete_variations.is_empty() && has_in_stock_variation {
+                                                                    span { class: "px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-primary/15 text-primary",
+                                                                        "Select Option"
+                                                                    }
+                                                                } else if !concrete_variations.is_empty() {
+                                                                    span { class: "px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-destructive/12 text-destructive",
+                                                                        "Out of Stock"
+                                                                    }
+                                                                } else {
+                                                                    span { class: "px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-muted text-muted-foreground",
+                                                                        "Options Unavailable"
+                                                                    }
+                                                                }
+                                                            } else if let Some(s) = prod.stock {
                                                                 span { class: "px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 tabular-nums",
                                                                     "{s} in stock"
                                                                 }
@@ -497,21 +526,81 @@ pub fn ShopProductViewer(naddr: String) -> Element {
                                             }
                                         }
 
-                                        // Product Variation Selector
-                                        if variants.len() > 1 {
+                                        // Product Variation Selector (excludes non-purchasable Variable parent)
+                                        if selector_variants.len() > 1 {
                                             div { class: "pt-4 border-t border-border/60",
                                                 ProductVariationSelector {
                                                     current: prod.clone(),
-                                                    variants: variants.clone(),
+                                                    variants: selector_variants.clone(),
                                                     on_select_variant: move |next_p: Product| {
                                                         navigator.replace(crate::route_paths::shop_product_detail(&(next_p.naddr)));
                                                     },
                                                 }
                                             }
+                                        } else if is_variable_parent && concrete_variations.len() == 1 {
+                                            {
+                                                let only_var = concrete_variations[0].clone();
+                                                let var_title = only_var.title.clone();
+                                                let var_naddr = only_var.naddr.clone();
+                                                let unavailable = !shop_store::is_product_directly_purchasable(&only_var);
+                                                rsx! {
+                                                    div { class: "pt-4 border-t border-border/60 space-y-2",
+                                                        span { class: "text-xs font-semibold uppercase tracking-wider text-muted-foreground",
+                                                            "Options (1)"
+                                                        }
+                                                        div { class: "flex flex-wrap gap-2",
+                                                            button {
+                                                                r#type: "button",
+                                                                class: if unavailable {
+                                                                    "px-3 py-1.5 rounded-xl text-xs font-medium border border-border/60 bg-muted/35 text-muted-foreground/70 line-through transition cursor-pointer"
+                                                                } else {
+                                                                    "px-3 py-1.5 rounded-xl text-xs font-medium border border-border bg-card hover:border-primary/50 text-foreground transition cursor-pointer"
+                                                                },
+                                                                onclick: move |_| {
+                                                                    navigator.replace(crate::route_paths::shop_product_detail(&var_naddr));
+                                                                },
+                                                                "{var_title}"
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
                                         }
 
-                                        // Primary CTA Stack (with Play Store digital-goods gating)
-                                        if is_purchasable {
+                                        // Primary CTA Stack (blocks Variable parent direct purchase; includes Play Store digital-goods gating)
+                                        if prod.is_family_selectable() {
+                                            div { class: "pt-4 border-t border-border/60 space-y-2.5",
+                                                if concrete_variations.is_empty() {
+                                                    div { class: "rounded-xl border border-border bg-muted/40 px-3.5 py-3 text-xs text-muted-foreground text-center",
+                                                        "No purchasable variations are currently available for this listing."
+                                                    }
+                                                } else if has_in_stock_variation {
+                                                    div { class: "rounded-xl border border-primary/25 bg-primary/5 px-3.5 py-3 text-xs text-foreground text-center font-medium",
+                                                        "Select an option above to choose a variation before adding to cart."
+                                                    }
+                                                    if concrete_variations.len() == 1 {
+                                                        {
+                                                            let first_naddr = concrete_variations[0].naddr.clone();
+                                                            let first_title = concrete_variations[0].title.clone();
+                                                            rsx! {
+                                                                button {
+                                                                    r#type: "button",
+                                                                    class: "w-full py-3 px-4 rounded-xl text-sm font-semibold bg-primary text-primary-foreground hover:bg-primary/90 transition cursor-pointer",
+                                                                    onclick: move |_| {
+                                                                        navigator.replace(crate::route_paths::shop_product_detail(&first_naddr));
+                                                                    },
+                                                                    "Select {first_title}"
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                } else {
+                                                    div { class: "rounded-xl border border-destructive/25 bg-destructive/5 px-3.5 py-3 text-xs text-destructive text-center font-medium",
+                                                        "All variations of this listing are currently out of stock."
+                                                    }
+                                                }
+                                            }
+                                        } else if is_purchasable {
                                             div { class: "pt-4 border-t border-border/60 space-y-3",
                                                 if allow_in_app_checkout {
                                                     div { class: "flex items-center justify-between gap-3",
@@ -624,7 +713,9 @@ pub fn ShopProductViewer(naddr: String) -> Element {
                                                     MailIcon { class: "w-3.5 h-3.5" }
                                                     "Message Seller"
                                                 }
-                                                if lud16.is_some() || lud06.is_some() {
+                                                if lud16.as_deref().is_some_and(shop_store::is_valid_lightning_target)
+                                                    || lud06.as_deref().is_some_and(shop_store::is_valid_lightning_target)
+                                                {
                                                     button {
                                                         r#type: "button",
                                                         class: "inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl text-xs font-medium border border-border hover:bg-accent transition cursor-pointer",

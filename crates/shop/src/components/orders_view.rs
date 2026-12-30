@@ -4,9 +4,9 @@
 //! - `use_shop_orders(OrderSide)` gated cleanly on `CLIENT_INITIALIZED` + `HAS_SIGNER` + `USER_RELAYS_APPLIED`
 //! - `OrderListRow`: O(1) active-selection row using Dioxus 0.7 `use_set_compare_equal`
 //! - `OrderTimelineView`: Chronological Kind-16/17 timeline with causal `reopens` markers
-//! - `OrderInlineChatPanel`: Inline encrypted Kind-16 Type-5 chat isolated from `/dms`
-//! - `OrderPickupQrCard`: Event Market Pickup Claim Code (`XXXX-XXXX-XXXX`) + expandable QR modal
-//! - `OrderDigitalDeliveryCard`: Download link, license key, and SHA-256 verification hash
+//! - `OrderInlineChatPanel`: Inline encrypted Kind-16 `["type","message"]` chat isolated from `/dms`
+//! - `OrderPickupQrCard`: Event Market Pickup Claim Code (`XXXX-XXXX-XXXX`) + preimage QR modal
+//! - `OrderDigitalDeliveryCard`: Sanitized `http(s)` download link, license key, and SHA-256 hash
 
 use nostrblue_protocol::CompactSortExt;
 use crate::components::icons::{
@@ -175,7 +175,8 @@ pub fn OrderListRow(
     active_compare: SetCompare<String>,
     on_select: EventHandler<String>,
 ) -> Element {
-    let is_selected = use_set_compare_equal(order.order_id.clone(), active_compare);
+    let order_key = shop_store::order_composite_key(&order);
+    let is_selected = use_set_compare_equal(order_key.clone(), active_compare);
     let counterparty_pk = match side {
         OrderSide::Buyer => &order.merchant_pubkey,
         OrderSide::Seller => &order.buyer_pubkey,
@@ -203,7 +204,7 @@ pub fn OrderListRow(
     } else {
         order.order_id.clone()
     };
-    let oid = order.order_id.clone();
+    let oid = order_key;
 
     let row_cls = if *is_selected.read() {
         "w-full text-left rounded-2xl border-2 border-primary bg-primary/6 p-3.5 space-y-2 transition cursor-pointer"
@@ -353,7 +354,7 @@ pub fn OrderTimelineView(order: ShopOrder) -> Element {
     }
 }
 
-/// Inline encrypted Kind-16 Type-5 order conversation (isolated from `/dms`).
+/// Inline encrypted Kind-16 `["type","message"]` order conversation (isolated from `/dms`).
 #[component]
 pub fn OrderInlineChatPanel(
     order: ShopOrder,
@@ -364,7 +365,7 @@ pub fn OrderInlineChatPanel(
     let mut chat_error = use_signal(|| Option::<String>::None);
     let mut is_submitting = use_signal(|| false);
     let my_pk = auth_store::get_pubkey().unwrap_or_default();
-    let order_id_for_send = order.order_id.clone();
+    let order_id_for_send = shop_store::order_composite_key(&order);
 
     let messages = &order.chat_messages;
 
@@ -467,17 +468,24 @@ pub fn OrderInlineChatPanel(
     }
 }
 
-/// Event Market Pickup Claim Code (`XXXX-XXXX-XXXX`) + expandable QR modal.
+/// Event Market Pickup Claim Code (`XXXX-XXXX-XXXX`) + expandable preimage QR modal (`P1-164`).
+///
+/// Security invariant: the buyer QR strictly encodes the device-local `pickup_claim_secret`
+/// preimage via `encode_pickup_claim_qr_payload` — NEVER the already-transmitted
+/// `pickup_receipt_commitment` hash!
 #[component]
 pub fn OrderPickupQrCard(order: ShopOrder) -> Element {
     let mut show_qr_modal = use_signal(|| false);
     let Some(ref claim_code) = order.pickup_claim_code else {
         return rsx! {};
     };
-    let qr_payload = order
-        .pickup_receipt_commitment
-        .clone()
-        .unwrap_or_else(|| format!("nostrblue-pickup:{}:{}", order.order_id, claim_code));
+    let qr_payload: Option<String> = order.pickup_claim_secret.as_deref().and_then(|secret| {
+        nostrblue_protocol::nip99_commerce::encode_pickup_claim_qr_payload(
+            secret,
+            order.pickup_claim_ref.as_deref(),
+        )
+        .ok()
+    });
 
     rsx! {
         div { class: "rounded-2xl border border-emerald-500/35 bg-emerald-500/8 p-4 space-y-2.5 text-xs",
@@ -486,12 +494,14 @@ pub fn OrderPickupQrCard(order: ShopOrder) -> Element {
                     ShieldIcon { class: "w-4 h-4 shrink-0" }
                     span { "Event Pickup Claim Code" }
                 }
-                button {
-                    r#type: "button",
-                    class: "inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-600 text-white font-semibold hover:bg-emerald-700 transition cursor-pointer",
-                    onclick: move |_| show_qr_modal.set(true),
-                    QrCodeIcon { class: "w-3.5 h-3.5" }
-                    "Show QR"
+                if qr_payload.is_some() {
+                    button {
+                        r#type: "button",
+                        class: "inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-600 text-white font-semibold hover:bg-emerald-700 transition cursor-pointer",
+                        onclick: move |_| show_qr_modal.set(true),
+                        QrCodeIcon { class: "w-3.5 h-3.5" }
+                        "Show Pickup QR"
+                    }
                 }
             }
             div { class: "flex items-center gap-2",
@@ -507,30 +517,48 @@ pub fn OrderPickupQrCard(order: ShopOrder) -> Element {
                     class: "p-2 hover:bg-accent rounded-xl transition shrink-0".to_string(),
                 }
             }
-            p { class: "text-[11px] text-muted-foreground",
-                "Show this claim code or QR at the merchant's Event Market booth to verify pickup handoff."
+            if qr_payload.is_some() {
+                p { class: "text-[11px] text-muted-foreground",
+                    "Show the Pickup QR at the Event Market booth so the merchant or organizer can verify your secret claim preimage."
+                }
+            } else {
+                p { class: "text-[11px] text-muted-foreground",
+                    "Lookup code only — the private pickup QR secret is stored solely on the buyer's ordering device."
+                }
             }
         }
 
-        if *show_qr_modal.read() {
+        if *show_qr_modal.read()
+            && let Some(ref payload) = qr_payload
+        {
             Modal {
                 open: show_qr_modal,
                 on_close: move |_| show_qr_modal.set(false),
                 size: ModalSize::Sm,
                 div { class: "p-5 space-y-4 text-center",
                     DialogTitle { "Event Pickup Verification QR" }
-                    DialogDescription { "Present this code to the merchant or organizer at pickup." }
+                    DialogDescription { "Present this QR code to the merchant or organizer at pickup to prove ownership." }
                     div { class: "flex justify-center",
                         div { class: "bg-white p-4 rounded-2xl border border-border",
                             QrCodeSvg {
-                                value: qr_payload,
-                                label: Some("Event Market Pickup Claim QR".to_string()),
+                                value: payload.clone(),
+                                label: Some("Event Market Pickup Claim Preimage QR".to_string()),
                                 class: Some("w-48 h-48".to_string()),
                             }
                         }
                     }
                     code { class: "block font-mono text-lg font-bold tracking-widest text-foreground",
                         "{claim_code}"
+                    }
+                    div { class: "flex items-center justify-center gap-2",
+                        CopyButton {
+                            value: payload.clone(),
+                            icon: false,
+                            label: "Copy Pickup Proof".to_string(),
+                            copied_label: "Copied!".to_string(),
+                            title: "Copy pickup verification payload".to_string(),
+                            class: "px-3 py-1.5 rounded-lg border border-border bg-background hover:bg-accent text-xs font-medium transition".to_string(),
+                        }
                     }
                     button {
                         r#type: "button",
@@ -544,10 +572,11 @@ pub fn OrderPickupQrCard(order: ShopOrder) -> Element {
     }
 }
 
-/// Digital Goods Delivery Card (download URL, license key, SHA-256 verification hash).
+/// Digital Goods Delivery Card (sanitized `http(s)` download URL, license key, SHA-256 hash).
 #[component]
 pub fn OrderDigitalDeliveryCard(order: ShopOrder) -> Element {
-    if order.download_url.is_none()
+    let safe_download_url = order.safe_download_url();
+    if safe_download_url.is_none()
         && order.license_key.is_none()
         && order.digital_content_hash.is_none()
     {
@@ -560,7 +589,7 @@ pub fn OrderDigitalDeliveryCard(order: ShopOrder) -> Element {
                 DownloadIcon { class: "w-4 h-4 shrink-0" }
                 span { "Digital Delivery" }
             }
-            if let Some(ref url) = order.download_url {
+            if let Some(ref url) = safe_download_url {
                 div { class: "flex items-center gap-2",
                     a {
                         href: "{url}",

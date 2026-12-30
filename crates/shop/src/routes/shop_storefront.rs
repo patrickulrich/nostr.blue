@@ -18,11 +18,11 @@ use crate::components::viewers::profile::trust_sheet::{ProfileTrustBadge, Profil
 use crate::components::wot::wot_author_tier;
 use crate::components::{Nip05Badge, ResilientImage, ZapModal};
 use crate::hooks::{use_nostr_resource_public_for, NostrResourceState};
-use crate::stores::{auth_store, nostr_client, profiles, relay, shop_store};
+use crate::stores::{auth_store, nostr_client, profiles, shop_store};
 use crate::utils::format::format_npub_short;
 use crate::utils::nip99::{Product, ProductCollection, ProductReview, ShippingOption};
 use dioxus::prelude::*;
-use nostr::prelude::{Filter, FromBech32, Kind, PublicKey, ToBech32};
+use nostr::prelude::{FromBech32, PublicKey, ToBech32};
 use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use std::time::Duration;
 
@@ -41,9 +41,7 @@ struct StorefrontData {
     collections: Vec<ProductCollection>,
     shipping_opts: Vec<ShippingOption>,
     reviews: Vec<ProductReview>,
-    has_cashu_mint: bool,
-    has_bch_config: bool,
-    has_scruple_config: bool,
+    payout_caps: shop_store::MerchantPayoutCapabilities,
 }
 
 fn decode_pubkey_hex(npub_or_hex: &str) -> Option<String> {
@@ -51,35 +49,6 @@ fn decode_pubkey_hex(npub_or_hex: &str) -> Option<String> {
         return Some(pk.to_hex());
     }
     PublicKey::from_hex(npub_or_hex).ok().map(|pk| pk.to_hex())
-}
-
-async fn fetch_merchant_payment_caps(pubkey_hex: &str) -> (bool, bool, bool) {
-    let Some(client) = nostr_client::get_client() else {
-        return (false, false, false);
-    };
-    let Ok(pk) = PublicKey::from_hex(pubkey_hex) else {
-        return (false, false, false);
-    };
-    let filter = Filter::new()
-        .author(pk)
-        .kinds([Kind::Custom(10_019), Kind::Custom(10_022), Kind::Custom(10_133)])
-        .limit(6);
-    let mut has_cashu = false;
-    let mut has_bch = false;
-    let mut has_scruple = false;
-    if let Ok(events) =
-        relay::nip65::fetch_events_from_indexers(&client, filter, Duration::from_secs(4)).await
-    {
-        for ev in events {
-            match ev.kind.as_u16() {
-                10_019 => has_cashu = true,
-                10_022 => has_bch = true,
-                10_133 => has_scruple = true,
-                _ => {}
-            }
-        }
-    }
-    (has_cashu, has_bch, has_scruple)
 }
 
 #[component]
@@ -116,11 +85,11 @@ pub fn ShopStorefront(npub: String) -> Element {
         spawn(async {
             crate::services::btc_price::ensure_prices_fresh().await;
         });
-        let (prods_res, cols_res, ship_res, caps, _) = futures::join!(
-            shop_store::fetch_products_by_merchant(&pk, 150),
+        let (prods_res, cols_res, ship_res, payout_caps, _) = futures::join!(
+            shop_store::fetch_merchant_catalog_live(&pk, 150),
             shop_store::fetch_merchant_collections(&pk),
             shop_store::fetch_merchant_shipping_options(&pk),
-            fetch_merchant_payment_caps(&pk),
+            shop_store::fetch_merchant_payout_capabilities(&pk),
             profiles::fetch_profile(pk.clone()),
         );
         let products = prods_res.unwrap_or_default();
@@ -134,9 +103,7 @@ pub fn ShopStorefront(npub: String) -> Element {
             collections: cols_res.unwrap_or_default(),
             shipping_opts: ship_res.unwrap_or_default(),
             reviews,
-            has_cashu_mint: caps.0,
-            has_bch_config: caps.1,
-            has_scruple_config: caps.2,
+            payout_caps,
         })
     });
 
@@ -251,7 +218,30 @@ pub fn ShopStorefront(npub: String) -> Element {
     let share_url = format!("https://nostr.blue/marketplace/store/{canonical_npub}");
     let pk_for_dm = pubkey_hex.clone();
     let pk_for_follow = pubkey_hex.clone();
-    let has_lightning = lud16.is_some() || lud06.is_some();
+    let effective_lud16 = data
+        .payout_caps
+        .lud16
+        .clone()
+        .or_else(|| lud16.filter(|s| shop_store::is_valid_lightning_target(s)))
+        .or_else(|| {
+            data.payout_caps
+                .lightning_target
+                .clone()
+                .filter(|s| s.contains('@'))
+        });
+    let effective_lud06 = data
+        .payout_caps
+        .lud06
+        .clone()
+        .or_else(|| lud06.filter(|s| shop_store::is_valid_lightning_target(s)))
+        .or_else(|| {
+            data.payout_caps
+                .lightning_target
+                .clone()
+                .filter(|s| s.to_ascii_lowercase().starts_with("lnurl1"))
+        });
+    let has_lightning =
+        data.payout_caps.has_lightning || effective_lud16.is_some() || effective_lud06.is_some();
 
     rsx! {
         document::Title { "{display_name} · Storefront · nostr.blue" }
@@ -323,17 +313,17 @@ pub fn ShopStorefront(npub: String) -> Element {
                                                 "Lightning"
                                             }
                                         }
-                                        if cfg!(feature = "cashu") && data.has_cashu_mint {
+                                        if cfg!(feature = "cashu") && data.payout_caps.has_cashu_10019 {
                                             span { class: "px-2 py-0.5 rounded-full text-[10px] font-semibold bg-purple-500/12 text-purple-700 dark:text-purple-300",
                                                 "Cashu"
                                             }
                                         }
-                                        if cfg!(feature = "bch") && data.has_bch_config {
+                                        if cfg!(feature = "bch") && data.payout_caps.has_bch {
                                             span { class: "px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/12 text-emerald-700 dark:text-emerald-300",
                                                 "Bitcoin Cash"
                                             }
                                         }
-                                        if cfg!(feature = "scruple") && data.has_scruple_config {
+                                        if cfg!(feature = "scruple") && data.payout_caps.has_scruple {
                                             span { class: "px-2 py-0.5 rounded-full text-[10px] font-semibold bg-teal-500/12 text-teal-700 dark:text-teal-300",
                                                 "Scruple"
                                             }
@@ -747,8 +737,8 @@ pub fn ShopStorefront(npub: String) -> Element {
                 ZapModal {
                     recipient_pubkey: pubkey_hex.clone(),
                     recipient_name: display_name.clone(),
-                    lud16,
-                    lud06,
+                    lud16: effective_lud16,
+                    lud06: effective_lud06,
                     on_close: move |_| show_zap_modal.set(false),
                 }
             }

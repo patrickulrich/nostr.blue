@@ -11,11 +11,14 @@ use crate::components::composer::{
 };
 use crate::components::icons::{MapPinIcon, PlusIcon, TrashIcon};
 use crate::hooks::{calculate_multi_hash, use_unsaved_changes};
-use crate::stores::shop_store::{self, EventMarketFormData};
+use crate::stores::{auth_store, shop_store};
+use crate::stores::shop_store::EventMarketFormData;
 use crate::utils::format::format_npub_short;
 use dioxus::prelude::*;
 use nostr::prelude::{FromBech32, PublicKey};
-use nostrblue_protocol::nip99_commerce::{EventMarketOrganizerFee, EventPickupHandoffMode};
+use nostrblue_protocol::nip99_commerce::{
+    is_valid_fee_lightning_address, EventMarketOrganizerFee, EventPickupHandoffMode,
+};
 use std::collections::HashMap;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -45,14 +48,58 @@ pub fn ShopEventNew() -> Element {
     let mut vendor_error = use_signal(|| Option::<String>::None);
     let mut vendors = use_signal(Vec::<VendorDraftRow>::new);
 
-    // Optional Organizer Fee
+    // Optional Organizer Fee (Open Markets v2: bps, min_fee_sats floor, Lightning address, optional expiry)
     let mut has_fee = use_signal(|| false);
     let mut fee_bps = use_signal(String::new);
-    let mut fee_flat_sats = use_signal(String::new);
-    let mut fee_note = use_signal(String::new);
+    let mut fee_min_sats = use_signal(String::new);
+    let mut fee_lightning_address = use_signal(String::new);
+    let mut fee_expiry_days = use_signal(String::new);
 
     let mut publishing = use_signal(|| false);
     let mut error = use_signal(|| Option::<String>::None);
+
+    let my_pubkey_lower = auth_store::get_pubkey().map(|s| s.trim().to_ascii_lowercase());
+
+    let fee_validation_error: Option<String> = if *has_fee.read() {
+        let raw_bps = fee_bps.read();
+        let bps_str = raw_bps.trim();
+        let parsed_bps = if bps_str.is_empty() {
+            Ok(0u32)
+        } else {
+            bps_str.parse::<u32>()
+        };
+        let raw_min = fee_min_sats.read();
+        let min_str = raw_min.trim();
+        let parsed_min = if min_str.is_empty() {
+            Ok(0u64)
+        } else {
+            min_str.parse::<u64>()
+        };
+        let raw_exp = fee_expiry_days.read();
+        let exp_str = raw_exp.trim();
+        let parsed_exp = if exp_str.is_empty() {
+            Ok(None)
+        } else {
+            exp_str.parse::<u64>().map(Some)
+        };
+        let addr_raw = fee_lightning_address.read();
+        let addr = addr_raw.trim();
+
+        match (parsed_bps, parsed_min, parsed_exp) {
+            (Err(_), _, _) => Some("Fee basis points must be an integer between 0 and 10,000.".into()),
+            (Ok(b), _, _) if b > 10_000 => Some("Fee basis points cannot exceed 10,000 (100%).".into()),
+            (_, Err(_), _) => Some("Minimum fee floor must be a non-negative integer in sats.".into()),
+            (_, _, Err(_)) | (_, _, Ok(Some(0))) => {
+                Some("Fee expiry must be a positive number of days (or leave blank).".into())
+            }
+            (Ok(b), Ok(m), Ok(_)) if (b > 0 || m > 0) && !is_valid_fee_lightning_address(addr) => {
+                Some("Active organizer fee requires a valid Lightning address (e.g., host@example.com).".into())
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
 
     let form_hash = use_memo(move || {
         let b = banner_items
@@ -66,6 +113,7 @@ pub fn ShopEventNew() -> Element {
             .map(|v| format!("{}:{}:{}", v.pubkey_hex, v.handoff_mode.as_str(), v.booth_label))
             .collect::<Vec<_>>()
             .join("|");
+        let fee_flag = if *has_fee.read() { "1" } else { "0" };
         calculate_multi_hash(&[
             &title.read(),
             &summary.read(),
@@ -77,11 +125,18 @@ pub fn ShopEventNew() -> Element {
             &duration_hours.read(),
             &b,
             &vs,
+            fee_flag,
+            &fee_bps.read(),
+            &fee_min_sats.read(),
+            &fee_lightning_address.read(),
+            &fee_expiry_days.read(),
         ])
     });
     let unsaved = use_unsaved_changes(form_hash);
 
-    let can_submit = !*publishing.read() && !title.read().trim().is_empty();
+    let can_submit = !*publishing.read()
+        && !title.read().trim().is_empty()
+        && fee_validation_error.is_none();
 
     let handle_submit = use_callback(move |_: ()| {
         if *publishing.peek() {
@@ -98,39 +153,87 @@ pub fn ShopEventNew() -> Element {
         let start_ts = now_ts.saturating_add(days.saturating_mul(86_400));
         let end_ts = start_ts.saturating_add(hours.saturating_mul(3600));
 
+        let self_pk_lower = auth_store::get_pubkey().map(|s| s.trim().to_ascii_lowercase());
         let mut merchant_pubkeys = Vec::new();
         let mut merchant_handoff_modes = HashMap::new();
         let mut merchant_booth_labels = HashMap::new();
         for row in vendors.read().iter() {
-            merchant_pubkeys.push(row.pubkey_hex.clone());
-            merchant_handoff_modes.insert(row.pubkey_hex.clone(), row.handoff_mode);
+            let pk_lower = row.pubkey_hex.trim().to_ascii_lowercase();
+            // Open Markets v2 disallows self-selling organizer_handoff
+            let safe_mode = if self_pk_lower.as_deref() == Some(pk_lower.as_str())
+                && row.handoff_mode == EventPickupHandoffMode::OrganizerHandoff
+            {
+                EventPickupHandoffMode::MerchantPresent
+            } else {
+                row.handoff_mode
+            };
+            merchant_pubkeys.push(pk_lower.clone());
+            merchant_handoff_modes.insert(pk_lower.clone(), safe_mode);
             if !row.booth_label.trim().is_empty() {
-                merchant_booth_labels
-                    .insert(row.pubkey_hex.clone(), row.booth_label.trim().to_string());
+                merchant_booth_labels.insert(pk_lower, row.booth_label.trim().to_string());
             }
         }
 
         let organizer_fee = if *has_fee.read() {
-            let bps = fee_bps.read().trim().parse::<u32>().ok().filter(|&b| b > 0);
-            let flat = fee_flat_sats
-                .read()
-                .trim()
-                .parse::<u64>()
-                .ok()
-                .filter(|&s| s > 0);
-            if bps.is_some() || flat.is_some() {
-                Some(EventMarketOrganizerFee {
-                    state: "active".to_string(),
-                    fee_bps: bps,
-                    flat_sats: flat,
-                    currency: Some("sats".to_string()),
-                    note: {
-                        let n = fee_note.read().trim().to_string();
-                        (!n.is_empty()).then_some(n)
-                    },
-                })
+            let raw_bps = fee_bps.read();
+            let bps_str = raw_bps.trim();
+            let bps = if bps_str.is_empty() {
+                0u32
             } else {
+                match bps_str.parse::<u32>() {
+                    Ok(v) if v <= 10_000 => v,
+                    _ => {
+                        error.set(Some(
+                            "Fee basis points must be an integer between 0 and 10,000.".into(),
+                        ));
+                        return;
+                    }
+                }
+            };
+            let raw_min = fee_min_sats.read();
+            let min_str = raw_min.trim();
+            let min_sats = if min_str.is_empty() {
+                0u64
+            } else {
+                match min_str.parse::<u64>() {
+                    Ok(v) => v,
+                    Err(_) => {
+                        error.set(Some(
+                            "Minimum fee floor must be a non-negative integer in sats.".into(),
+                        ));
+                        return;
+                    }
+                }
+            };
+            let raw_exp = fee_expiry_days.read();
+            let exp_str = raw_exp.trim();
+            let expires_at = if exp_str.is_empty() {
                 None
+            } else {
+                match exp_str.parse::<u64>() {
+                    Ok(d) if d > 0 => Some(now_ts.saturating_add(d.saturating_mul(86_400))),
+                    _ => {
+                        error.set(Some(
+                            "Fee expiry must be a positive number of days (or leave blank).".into(),
+                        ));
+                        return;
+                    }
+                }
+            };
+            let addr = fee_lightning_address.read().trim().to_ascii_lowercase();
+            let candidate = EventMarketOrganizerFee {
+                state: "active".to_string(),
+                fee_bps: Some(bps),
+                min_fee_sats: Some(min_sats),
+                lightning_address: (!addr.is_empty()).then_some(addr),
+                expires_at,
+            };
+            match candidate.validate() {
+                Ok(valid) => Some(valid),
+                Err(msg) => {
+                    error.set(Some(msg));
+                    return;
+                }
             }
         } else {
             None
@@ -380,41 +483,59 @@ pub fn ShopEventNew() -> Element {
                 if !vendors.read().is_empty() {
                     div { class: "space-y-2 pt-1",
                         for (idx, row) in vendors.read().iter().enumerate() {
-                            div {
-                                key: "vr-{row.pubkey_hex}",
-                                class: "grid grid-cols-12 gap-2 items-center p-2.5 rounded-xl bg-muted/30 border border-border/70 text-xs",
-                                span { class: "col-span-4 font-mono font-medium text-foreground truncate",
-                                    "{format_npub_short(&row.pubkey_hex)}"
-                                }
-                                select {
-                                    class: "col-span-4 px-2 py-1.5 rounded-lg border border-border bg-background text-xs",
-                                    value: "{row.handoff_mode.as_str()}",
-                                    onchange: move |e| {
-                                        if let Some(slot) = vendors.write().get_mut(idx) {
-                                            slot.handoff_mode = EventPickupHandoffMode::from_str_lossy(&e.value());
+                            {
+                                let is_self_row = my_pubkey_lower
+                                    .as_deref()
+                                    .is_some_and(|me| me == row.pubkey_hex);
+                                rsx! {
+                                    div {
+                                        key: "vr-{row.pubkey_hex}",
+                                        class: "grid grid-cols-12 gap-2 items-center p-2.5 rounded-xl bg-muted/30 border border-border/70 text-xs",
+                                        div { class: "col-span-4 min-w-0",
+                                            span { class: "block font-mono font-medium text-foreground truncate",
+                                                "{format_npub_short(&row.pubkey_hex)}"
+                                            }
+                                            if is_self_row {
+                                                span { class: "text-[10px] text-muted-foreground", "Organizer (booth only)" }
+                                            }
                                         }
-                                    },
-                                    option { value: "merchant_present", "Vendor Booth" }
-                                    option { value: "organizer_handoff", "Organizer Handoff" }
-                                }
-                                input {
-                                    r#type: "text",
-                                    class: "col-span-3 px-2 py-1.5 rounded-lg border border-border bg-background text-xs",
-                                    placeholder: "Booth / Table",
-                                    value: "{row.booth_label}",
-                                    oninput: move |e| {
-                                        if let Some(slot) = vendors.write().get_mut(idx) {
-                                            slot.booth_label = e.value();
+                                        select {
+                                            class: "col-span-4 px-2 py-1.5 rounded-lg border border-border bg-background text-xs",
+                                            value: if is_self_row { "merchant_present" } else { row.handoff_mode.as_str() },
+                                            onchange: move |e| {
+                                                if let Some(slot) = vendors.write().get_mut(idx) {
+                                                    slot.handoff_mode = if is_self_row {
+                                                        EventPickupHandoffMode::MerchantPresent
+                                                    } else {
+                                                        EventPickupHandoffMode::from_str_lossy(&e.value())
+                                                    };
+                                                }
+                                            },
+                                            option { value: "merchant_present", "Vendor Booth" }
+                                            if !is_self_row {
+                                                option { value: "organizer_handoff", "Organizer Handoff" }
+                                            }
                                         }
-                                    },
-                                }
-                                button {
-                                    r#type: "button",
-                                    class: "col-span-1 p-1 text-muted-foreground hover:text-destructive cursor-pointer flex justify-center",
-                                    onclick: move |_| {
-                                        vendors.write().remove(idx);
-                                    },
-                                    TrashIcon { class: "w-3.5 h-3.5" }
+                                        input {
+                                            r#type: "text",
+                                            class: "col-span-3 px-2 py-1.5 rounded-lg border border-border bg-background text-xs",
+                                            placeholder: "Booth / Table",
+                                            value: "{row.booth_label}",
+                                            oninput: move |e| {
+                                                if let Some(slot) = vendors.write().get_mut(idx) {
+                                                    slot.booth_label = e.value();
+                                                }
+                                            },
+                                        }
+                                        button {
+                                            r#type: "button",
+                                            class: "col-span-1 p-1 text-muted-foreground hover:text-destructive cursor-pointer flex justify-center",
+                                            onclick: move |_| {
+                                                vendors.write().remove(idx);
+                                            },
+                                            TrashIcon { class: "w-3.5 h-3.5" }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -422,7 +543,7 @@ pub fn ShopEventNew() -> Element {
                 }
             }
 
-            // Optional Organizer Fee Disclosure
+            // Optional Organizer Fee Disclosure (Open Markets v2)
             ComposerCard {
                 title: Some("Organizer Fee Terms (Optional)".to_string()),
                 label { class: "flex items-center gap-2 text-xs font-medium text-foreground cursor-pointer",
@@ -432,39 +553,57 @@ pub fn ShopEventNew() -> Element {
                         checked: *has_fee.read(),
                         onchange: move |evt| has_fee.set(evt.checked()),
                     }
-                    span { "Declare an organizer booth / pickup handling fee on the roster" }
+                    span { "Declare organizer fee terms on the roster" }
                 }
                 if *has_fee.read() {
-                    div { class: "grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2 text-xs",
-                        ComposerField { label: "Fee (basis points, 100 = 1%)".to_string(),
-                            input {
-                                r#type: "number",
-                                min: "0",
-                                max: "5000",
-                                class: "w-full px-3 py-2 rounded-xl border border-border bg-background font-mono",
-                                placeholder: "e.g., 250",
-                                value: "{fee_bps}",
-                                oninput: move |e| fee_bps.set(e.value()),
+                    div { class: "space-y-3 pt-2 text-xs",
+                        p { class: "text-[11px] text-muted-foreground",
+                            "Formula: max(ceil(subtotal × bps / 10,000), min sats). Setting both to 0 publishes disabled fee terms."
+                        }
+                        div { class: "grid grid-cols-1 sm:grid-cols-2 gap-3",
+                            ComposerField { label: "Fee Rate (basis points, 100 = 1%)".to_string(),
+                                input {
+                                    r#type: "number",
+                                    min: "0",
+                                    max: "10000",
+                                    class: "w-full px-3 py-2 rounded-xl border border-border bg-background font-mono",
+                                    placeholder: "e.g., 250",
+                                    value: "{fee_bps}",
+                                    oninput: move |e| fee_bps.set(e.value()),
+                                }
+                            }
+                            ComposerField { label: "Minimum Fee Floor (sats)".to_string(),
+                                input {
+                                    r#type: "number",
+                                    min: "0",
+                                    class: "w-full px-3 py-2 rounded-xl border border-border bg-background font-mono",
+                                    placeholder: "e.g., 500",
+                                    value: "{fee_min_sats}",
+                                    oninput: move |e| fee_min_sats.set(e.value()),
+                                }
+                            }
+                            ComposerField { label: "Organizer Lightning Address".to_string(),
+                                input {
+                                    r#type: "text",
+                                    class: "w-full px-3 py-2 rounded-xl border border-border bg-background font-mono",
+                                    placeholder: "host@example.com",
+                                    value: "{fee_lightning_address}",
+                                    oninput: move |e| fee_lightning_address.set(e.value()),
+                                }
+                            }
+                            ComposerField { label: "Fee Expiry (days from now, optional)".to_string(),
+                                input {
+                                    r#type: "number",
+                                    min: "1",
+                                    class: "w-full px-3 py-2 rounded-xl border border-border bg-background font-mono",
+                                    placeholder: "Optional (no expiry)",
+                                    value: "{fee_expiry_days}",
+                                    oninput: move |e| fee_expiry_days.set(e.value()),
+                                }
                             }
                         }
-                        ComposerField { label: "Flat Fee (sats)".to_string(),
-                            input {
-                                r#type: "number",
-                                min: "0",
-                                class: "w-full px-3 py-2 rounded-xl border border-border bg-background font-mono",
-                                placeholder: "0",
-                                value: "{fee_flat_sats}",
-                                oninput: move |e| fee_flat_sats.set(e.value()),
-                            }
-                        }
-                        ComposerField { label: "Fee Note".to_string(),
-                            input {
-                                r#type: "text",
-                                class: "w-full px-3 py-2 rounded-xl border border-border bg-background",
-                                placeholder: "Covers venue & booth setup",
-                                value: "{fee_note}",
-                                oninput: move |e| fee_note.set(e.value()),
-                            }
+                        if let Some(ref ferr) = fee_validation_error {
+                            p { class: "text-xs text-destructive font-medium", "{ferr}" }
                         }
                     }
                 }

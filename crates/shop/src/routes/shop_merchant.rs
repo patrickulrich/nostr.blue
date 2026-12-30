@@ -21,80 +21,15 @@ use crate::stores::shop_store::AnalyticsRange;
 use crate::stores::{auth_store, nostr_client, profiles, relay, shop_store};
 use crate::utils::nip99::{ListingStatus, Product, ProductType};
 use dioxus::prelude::*;
-use nostr::prelude::{Event, Filter, Kind, PublicKey, ToBech32};
+use nostr::prelude::ToBech32;
 use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use std::time::Duration;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct PublishedPayoutRails {
-    has_cashu_10019: bool,
-    has_bch_10133: bool,
-    has_scruple_10022: bool,
-    has_other_10133: bool,
-}
-
-impl PublishedPayoutRails {
-    fn any(self) -> bool {
-        self.has_cashu_10019
-            || self.has_bch_10133
-            || self.has_scruple_10022
-            || self.has_other_10133
-    }
-}
-
-/// Validate the newest published merchant payout configuration events across
-/// Cashu NIP-61 (`10019`), NIP-A3 payment targets (`10133`), and Scruple (`10022`).
-fn parse_published_payout_rails(events: &[Event]) -> PublishedPayoutRails {
-    let newest_of = |kind_num: u16| -> Option<&Event> {
-        events
-            .iter()
-            .filter(|e| e.kind.as_u16() == kind_num)
-            .max_by_key(|e| (e.created_at, e.id))
-    };
-
-    let has_cashu_10019 = newest_of(10019).is_some_and(|ev| {
-        let has_mint = ev.tags.iter().any(|t| {
-            let s = t.as_slice();
-            s.first().map(String::as_str) == Some("mint")
-                && s.get(1).is_some_and(|v| !v.trim().is_empty())
-        });
-        let has_pubkey = ev.tags.iter().any(|t| {
-            let s = t.as_slice();
-            s.first().map(String::as_str) == Some("pubkey")
-                && s.get(1).is_some_and(|v| !v.trim().is_empty())
-        });
-        has_mint && has_pubkey
-    });
-
-    let mut has_bch_10133 = false;
-    let mut has_other_10133 = false;
-    if let Some(ev_10133) = newest_of(10133) {
-        let targets = crate::utils::nips::nipa3::parse_payto_targets(ev_10133);
-        has_bch_10133 = targets.iter().any(|t| {
-            t.payto_type == "bitcoincash"
-                && nostrblue_protocol::nips::bch_tips::is_valid_cashaddr(&t.address)
-        });
-        has_other_10133 = targets.iter().any(|t| match t.payto_type.as_str() {
-            "lightning" => !t.address.trim().is_empty(),
-            "spark" => nostrblue_protocol::nips::spark_uri::is_valid_mainnet_spark_address(
-                &t.address,
-            ),
-            "scruple" => nostrblue_protocol::nips::scruple_tips::is_valid_scruple_l1_address(
-                &t.address,
-            ),
-            _ => false,
-        });
-    }
-
-    let has_scruple_10022 = newest_of(10022)
-        .is_some_and(|ev| nostrblue_protocol::nips::scruple_tips::parse_tip_config(ev).is_ok());
-
-    PublishedPayoutRails {
-        has_cashu_10019,
-        has_bch_10133,
-        has_scruple_10022,
-        has_other_10133,
-    }
+/// Order Inbox Relays readiness requires a verified published NIP-17 Kind-10050
+/// relay list (`dm_relays_updated_at > 0 && !dm_relays.is_empty()`), never local
+/// fallback defaults (`dm_relays_updated_at == 0`).
+fn has_published_dm_inbox_relays(metadata: Option<&relay::RelayListMetadata>) -> bool {
+    metadata.is_some_and(|m| m.dm_relays_updated_at > 0 && !m.dm_relays.is_empty())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -106,7 +41,7 @@ fn compute_merchant_has_payout(
     has_local_bch: bool,
     has_local_scruple: bool,
     has_local_spark: bool,
-    published: PublishedPayoutRails,
+    published: &shop_store::MerchantPayoutCapabilities,
 ) -> bool {
     has_lud
         || has_profile_bch
@@ -115,7 +50,7 @@ fn compute_merchant_has_payout(
         || has_local_bch
         || has_local_scruple
         || has_local_spark
-        || published.any()
+        || published.any_published()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -161,7 +96,7 @@ pub fn ShopMerchant() -> Element {
     let mut pending_delete_product = use_signal(|| Option::<PendingProductDelete>::None);
     let mut pending_delete_shipping = use_signal(|| Option::<String>::None);
     let mut pending_delete_collection = use_signal(|| Option::<String>::None);
-    let mut published_payout_rails = use_signal(PublishedPayoutRails::default);
+    let mut published_payout_caps = use_signal(shop_store::MerchantPayoutCapabilities::default);
     let payout_fetch_guard = use_stale_guard();
 
     use_effect(move || {
@@ -180,25 +115,11 @@ pub fn ShopMerchant() -> Element {
             });
             let payout_fut = async {
                 let Some(pk_hex) = my_pk_hex else {
-                    return PublishedPayoutRails::default();
+                    return shop_store::MerchantPayoutCapabilities::default();
                 };
-                let Ok(pk) = PublicKey::from_hex(&pk_hex) else {
-                    return PublishedPayoutRails::default();
-                };
-                let filter = Filter::new()
-                    .author(pk)
-                    .kinds([
-                        Kind::Custom(10019),
-                        Kind::Custom(10133),
-                        Kind::Custom(10022),
-                    ])
-                    .limit(10);
-                match nostr_client::fetch(filter, nostr_client::FetchProfile::Fast).await {
-                    Ok(events) => parse_published_payout_rails(&events),
-                    Err(_) => PublishedPayoutRails::default(),
-                }
+                shop_store::fetch_merchant_payout_capabilities(&pk_hex).await
             };
-            let (_, _, _, _, rails) = futures::join!(
+            let (_, _, _, _, caps) = futures::join!(
                 shop_store::fetch_my_products(),
                 shop_store::fetch_my_shipping_options(),
                 shop_store::fetch_my_collections(),
@@ -206,7 +127,7 @@ pub fn ShopMerchant() -> Element {
                 payout_fut,
             );
             if !payout_fetch_guard.is_stale(stamp) {
-                published_payout_rails.set(rails);
+                published_payout_caps.set(caps);
             }
         });
     });
@@ -252,18 +173,25 @@ pub fn ShopMerchant() -> Element {
         .as_ref()
         .and_then(|p| p.display_name.as_deref().or(p.name.as_deref()))
         .is_some_and(|s| !s.trim().is_empty());
-    let has_lud = profile
-        .as_ref()
-        .and_then(|p| p.lud16.as_deref().or(p.lud06.as_deref()))
-        .is_some_and(|s| !s.trim().is_empty());
-    let has_profile_bch = profile
-        .as_ref()
-        .and_then(|p| {
-            ["bch_address", "bch", "bitcoincash"]
-                .iter()
-                .find_map(|key| p.custom.get(*key).and_then(|v| v.as_str()))
-        })
-        .is_some_and(nostrblue_protocol::nips::bch_tips::is_valid_cashaddr);
+    let published_caps = published_payout_caps.read().clone();
+    let has_lud = published_caps.has_lightning
+        || profile.as_ref().is_some_and(|p| {
+            p.lud16
+                .as_deref()
+                .is_some_and(shop_store::is_valid_lightning_target)
+                || p.lud06
+                    .as_deref()
+                    .is_some_and(shop_store::is_valid_lightning_target)
+        });
+    let has_profile_bch = published_caps.has_bch_profile
+        || profile
+            .as_ref()
+            .and_then(|p| {
+                ["bch_address", "bch", "bitcoincash"]
+                    .iter()
+                    .find_map(|key| p.custom.get(*key).and_then(|v| v.as_str()))
+            })
+            .is_some_and(nostrblue_protocol::nips::bch_tips::is_valid_cashaddr);
     let has_nwc = crate::stores::nwc_store::is_connected();
     let (has_local_cashu, has_local_bch, has_local_scruple, has_local_spark) =
         if let Some(port) = nostrblue_core::lifecycle::shop_wallet_settlement_port() {
@@ -276,7 +204,6 @@ pub fn ShopMerchant() -> Element {
         } else {
             (false, false, false, false)
         };
-    let published_rails = *published_payout_rails.read();
     let has_payout = compute_merchant_has_payout(
         has_lud,
         has_profile_bch,
@@ -285,14 +212,9 @@ pub fn ShopMerchant() -> Element {
         has_local_bch,
         has_local_scruple,
         has_local_spark,
-        published_rails,
+        &published_caps,
     );
-    let has_dm_relays = !relay::USER_RELAY_METADATA
-        .read()
-        .as_ref()
-        .map(|m| m.dm_relays.clone())
-        .unwrap_or_default()
-        .is_empty();
+    let has_dm_relays = has_published_dm_inbox_relays(relay::USER_RELAY_METADATA.read().as_ref());
     let active_products_count = my_products
         .iter()
         .filter(|p| matches!(p.listing_status(), ListingStatus::Active | ListingStatus::PreOrder))
@@ -1126,6 +1048,7 @@ mod tests {
     use super::*;
     use nostr::event::{EventBuilder, FinalizeEvent, Tag};
     use nostr::key::Keys;
+    use nostr::prelude::Kind;
 
     #[test]
     fn published_payout_rails_validates_10019_10133_and_10022() {
@@ -1136,7 +1059,7 @@ mod tests {
             .tag(Tag::parse(["mint", "https://mint.example"]).unwrap())
             .finalize(&keys)
             .unwrap();
-        assert!(!parse_published_payout_rails(&[bad_10019]).has_cashu_10019);
+        assert!(!shop_store::parse_merchant_payout_capabilities(&[bad_10019], None).has_cashu_10019);
 
         // Complete 10019 with mint + pubkey passes.
         let good_10019 = EventBuilder::new(Kind::Custom(10019), "")
@@ -1144,14 +1067,14 @@ mod tests {
             .tag(Tag::parse(["pubkey", &"aa".repeat(32)]).unwrap())
             .finalize(&keys)
             .unwrap();
-        assert!(parse_published_payout_rails(&[good_10019]).has_cashu_10019);
+        assert!(shop_store::parse_merchant_payout_capabilities(&[good_10019], None).has_cashu_10019);
 
         // Valid NIP-A3 10133 bitcoincash CashAddr passes; garbage address fails.
         let bad_10133 = EventBuilder::new(Kind::Custom(10133), "")
             .tag(Tag::parse(["payto", "bitcoincash", "not-a-cashaddr"]).unwrap())
             .finalize(&keys)
             .unwrap();
-        assert!(!parse_published_payout_rails(&[bad_10133]).has_bch_10133);
+        assert!(!shop_store::parse_merchant_payout_capabilities(&[bad_10133], None).has_bch_10133);
 
         let good_10133 = EventBuilder::new(Kind::Custom(10133), "")
             .tag(
@@ -1164,7 +1087,7 @@ mod tests {
             )
             .finalize(&keys)
             .unwrap();
-        assert!(parse_published_payout_rails(&[good_10133]).has_bch_10133);
+        assert!(shop_store::parse_merchant_payout_capabilities(&[good_10133], None).has_bch_10133);
 
         // Valid Scruple 10022 (83-byte / 166-hex SQIsign pubkey + mint).
         let sqi_pk = "ab".repeat(83);
@@ -1180,20 +1103,20 @@ mod tests {
             )
             .finalize(&keys)
             .unwrap();
-        assert!(parse_published_payout_rails(&[good_10022]).has_scruple_10022);
+        assert!(shop_store::parse_merchant_payout_capabilities(&[good_10022], None).has_scruple_10022);
     }
 
     #[test]
     fn merchant_has_payout_accepts_every_supported_rail() {
-        let none = PublishedPayoutRails::default();
-        assert!(!compute_merchant_has_payout(false, false, false, false, false, false, false, none));
-        assert!(compute_merchant_has_payout(true, false, false, false, false, false, false, none));
-        assert!(compute_merchant_has_payout(false, true, false, false, false, false, false, none));
-        assert!(compute_merchant_has_payout(false, false, true, false, false, false, false, none));
-        assert!(compute_merchant_has_payout(false, false, false, true, false, false, false, none));
-        assert!(compute_merchant_has_payout(false, false, false, false, true, false, false, none));
-        assert!(compute_merchant_has_payout(false, false, false, false, false, true, false, none));
-        assert!(compute_merchant_has_payout(false, false, false, false, false, false, true, none));
+        let none = shop_store::MerchantPayoutCapabilities::default();
+        assert!(!compute_merchant_has_payout(false, false, false, false, false, false, false, &none));
+        assert!(compute_merchant_has_payout(true, false, false, false, false, false, false, &none));
+        assert!(compute_merchant_has_payout(false, true, false, false, false, false, false, &none));
+        assert!(compute_merchant_has_payout(false, false, true, false, false, false, false, &none));
+        assert!(compute_merchant_has_payout(false, false, false, true, false, false, false, &none));
+        assert!(compute_merchant_has_payout(false, false, false, false, true, false, false, &none));
+        assert!(compute_merchant_has_payout(false, false, false, false, false, true, false, &none));
+        assert!(compute_merchant_has_payout(false, false, false, false, false, false, true, &none));
         assert!(compute_merchant_has_payout(
             false,
             false,
@@ -1202,10 +1125,39 @@ mod tests {
             false,
             false,
             false,
-            PublishedPayoutRails {
+            &shop_store::MerchantPayoutCapabilities {
                 has_scruple_10022: true,
+                has_scruple: true,
                 ..Default::default()
             }
         ));
+    }
+
+    #[test]
+    fn order_inbox_relays_rejects_local_fallback_defaults() {
+        assert!(!has_published_dm_inbox_relays(None));
+        let fallback_only = relay::RelayListMetadata {
+            relays: Vec::new(),
+            dm_relays: vec!["wss://auth.nostr1.com".to_string()],
+            updated_at: 0,
+            dm_relays_updated_at: 0,
+        };
+        assert!(!has_published_dm_inbox_relays(Some(&fallback_only)));
+
+        let empty_published = relay::RelayListMetadata {
+            relays: Vec::new(),
+            dm_relays: Vec::new(),
+            updated_at: 0,
+            dm_relays_updated_at: 1_700_000_000,
+        };
+        assert!(!has_published_dm_inbox_relays(Some(&empty_published)));
+
+        let published = relay::RelayListMetadata {
+            relays: Vec::new(),
+            dm_relays: vec!["wss://auth.nostr1.com".to_string()],
+            updated_at: 0,
+            dm_relays_updated_at: 1_700_000_000,
+        };
+        assert!(has_published_dm_inbox_relays(Some(&published)));
     }
 }

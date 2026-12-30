@@ -15,8 +15,8 @@ use crate::utils::event::{tag_value, tag_values, tag_list, build_naddr};
 use nostr_sdk::prelude::*;
 #[allow(unused_imports)]
 pub use nostrblue_protocol::nip99_commerce::{
-    ListingStatus, OrderChatEntry, OrderFlowKind, OrderMessageKind, OrderTimelineEntry,
-    ProductShippingAdjustments, ProductShippingOptionRef, SellerOrderQueue,
+    sanitize_commerce_http_url, ListingStatus, OrderChatEntry, OrderFlowKind, OrderMessageKind,
+    OrderTimelineEntry, ProductShippingAdjustments, ProductShippingOptionRef, SellerOrderQueue,
     ShippingPolicyTable,
 };
 use serde::{Deserialize, Serialize};
@@ -320,6 +320,18 @@ impl OrderMessageType {
             OrderMessageType::PaymentReceipt => 2,
         }
     }
+    /// Canonical wire `type` tag value for Kind-16 rumors.
+    /// Per market-spec / Open Markets v2, order chat uses `"message"` (never non-standard `"5"`).
+    pub fn wire_type_tag(&self) -> &'static str {
+        match self {
+            OrderMessageType::OrderCreation => "1",
+            OrderMessageType::PaymentRequest => "2",
+            OrderMessageType::StatusUpdate => "3",
+            OrderMessageType::ShippingUpdate => "4",
+            OrderMessageType::Message => "message",
+            OrderMessageType::PaymentReceipt => "2",
+        }
+    }
     /// Convert to string for JSON serialization
     pub fn as_str(&self) -> &'static str {
         match self {
@@ -397,87 +409,64 @@ impl ProductPrice {
             || self.currency.eq_ignore_ascii_case("bch-sat")
             || self.currency.eq_ignore_ascii_case("bch_sat")
     }
-    /// Check if this price is denominated in fiat (not BTC/sats, Scruple, or BCH).
+    /// Check if this price is denominated in fiat (not BTC/sats/msats, Scruple, or BCH).
     pub fn is_fiat(&self) -> bool {
         !self.is_scruple()
             && !self.is_bch()
             && !self.is_sats()
             && !self.currency.eq_ignore_ascii_case("btc")
+            && !self.currency.eq_ignore_ascii_case("msat")
+            && !self.currency.eq_ignore_ascii_case("msats")
     }
     /// Get price in Bitcoin Cash satoshis (`1 BCH = 100,000,000 bch-sat`).
-    /// Returns `None` for non-BCH currencies (never silently converts BTC/XSL/fiat to BCH).
+    /// Returns `None` for non-BCH currencies or amounts violating minor-unit precision.
     pub fn to_bch_sats(&self) -> Option<u64> {
-        if self.amount < 0.0 || !self.amount.is_finite() {
+        if !self.is_bch() {
             return None;
         }
-        if self.currency.eq_ignore_ascii_case("bch-sat")
-            || self.currency.eq_ignore_ascii_case("bch_sat")
-        {
-            let rounded = self.amount.round();
-            if !rounded.is_finite() || rounded < 0.0 || rounded > Self::MAX_SAFE_MINOR_UNITS as f64 {
-                return None;
-            }
-            return Some(rounded as u64);
-        }
-        if self.currency.eq_ignore_ascii_case("bch") {
-            let sats = (self.amount * 100_000_000.0).round();
-            if sats < 0.0 || !sats.is_finite() || sats > Self::MAX_SAFE_MINOR_UNITS as f64 {
-                return None;
-            }
-            return Some(sats as u64);
-        }
-        None
+        nostrblue_protocol::nip99_commerce::validate_amount_for_currency(
+            self.amount,
+            &self.currency,
+        )
+        .ok()
     }
     /// Maximum safe integer minor-unit amount (21,000,000 BTC/XSL = 2.1e15 sats/grains).
     /// Prevents large/malicious floats from silently saturating to `u64::MAX`.
-    const MAX_SAFE_MINOR_UNITS: u64 = 2_100_000_000_000_000;
+    const MAX_SAFE_MINOR_UNITS: u64 = nostrblue_protocol::nip99_commerce::MAX_SAFE_MINOR_UNITS;
 
     /// Get price in Scruple grains (`1 XSL = 100,000,000 grains`).
-    /// Returns `None` for non-Scruple currencies (never silently converts BTC/fiat to XSL).
+    /// Returns `None` for non-Scruple currencies or amounts violating minor-unit precision.
     pub fn to_grains(&self) -> Option<u64> {
-        if self.amount < 0.0 || !self.amount.is_finite() {
+        if !self.is_scruple() {
             return None;
         }
-        if self.currency.eq_ignore_ascii_case("grain")
-            || self.currency.eq_ignore_ascii_case("grains")
-        {
-            let rounded = self.amount.round();
-            if !rounded.is_finite() || rounded < 0.0 || rounded > Self::MAX_SAFE_MINOR_UNITS as f64 {
-                return None;
-            }
-            return Some(rounded as u64);
-        }
-        if self.currency.eq_ignore_ascii_case("xsl") {
-            let grains = (self.amount * 100_000_000.0).round();
-            if grains < 0.0 || !grains.is_finite() || grains > Self::MAX_SAFE_MINOR_UNITS as f64 {
-                return None;
-            }
-            return Some(grains as u64);
-        }
-        None
+        nostrblue_protocol::nip99_commerce::validate_amount_for_currency(
+            self.amount,
+            &self.currency,
+        )
+        .ok()
     }
-    /// Get price in satoshis
-    /// Returns the amount directly if currency is sats/sat or converts BTC directly.
+    /// Get price in satoshis.
+    /// Returns the amount directly if currency is sats/sat or converts BTC directly
+    /// (rejecting NaN, Infinity, negative, fractional sats, and sub-sat BTC > 8 decimals).
     /// Converts from fiat using exchange rate if available.
-    /// Returns None if currency is Scruple or BCH, conversion is not possible (no exchange rate), or amount is invalid.
+    /// Returns None if currency is Scruple/BCH, conversion is unavailable, or amount is invalid.
     pub fn to_sats(&self) -> Option<u64> {
-        if self.amount < 0.0 || !self.amount.is_finite() || self.is_scruple() || self.is_bch() {
+        if !self.amount.is_finite() || self.amount < 0.0 || self.is_scruple() || self.is_bch() {
             return None;
         }
-        if self.currency.eq_ignore_ascii_case("sats") || self.currency.eq_ignore_ascii_case("sat") {
-            let rounded = self.amount.round();
-            if !rounded.is_finite() || rounded < 0.0 || rounded > Self::MAX_SAFE_MINOR_UNITS as f64 {
-                return None;
-            }
-            return Some(rounded as u64);
+        if self.is_sats() || self.currency.eq_ignore_ascii_case("btc") {
+            return nostrblue_protocol::nip99_commerce::validate_amount_for_currency(
+                self.amount,
+                &self.currency,
+            )
+            .ok();
         }
-        if self.currency.eq_ignore_ascii_case("btc") {
-            let sats = (self.amount * 100_000_000.0).round();
-            if sats < 0.0 || !sats.is_finite() || sats > Self::MAX_SAFE_MINOR_UNITS as f64 {
-                return None;
-            }
-            return Some(sats as u64);
-        }
+        nostrblue_protocol::nip99_commerce::validate_amount_for_currency(
+            self.amount,
+            &self.currency,
+        )
+        .ok()?;
         crate::services::btc_price::fiat_to_sats(self.amount, &self.currency)
             .filter(|&s| s <= Self::MAX_SAFE_MINOR_UNITS)
     }
@@ -616,9 +605,66 @@ impl Product {
     pub fn is_visible(&self) -> bool {
         self.listing_status().is_browse_visible()
     }
-    /// Check if product can currently be purchased (direct link or browse).
+    /// Check if product can currently be purchased directly in checkout.
+    /// Returns `false` for `Variable` parent listings (buyer must choose a concrete
+    /// `Variation` child), hidden (`Unlisted`) listings, out-of-stock (`stock == Some(0)`),
+    /// sold listings, or listings with malformed price evidence.
     pub fn is_purchasable(&self) -> bool {
-        self.listing_status().is_purchasable() && !self.price_evidence_malformed
+        nostrblue_protocol::nip99_commerce::is_listing_purchasable(
+            self.listing_status(),
+            self.product_type == ProductType::Variable,
+            self.stock,
+        ) && !self.price_evidence_malformed
+    }
+    /// True when this listing is a `Variable` parent whose family is active/pre-order
+    /// and eligible for selecting a concrete child `Variation`.
+    pub fn is_family_selectable(&self) -> bool {
+        self.product_type == ProductType::Variable
+            && self.listing_status().is_purchasable()
+            && !self.price_evidence_malformed
+    }
+    /// True if any `shipping_option` tag carried a malformed `extra_cost` or invalid target.
+    pub fn has_malformed_shipping_options(&self) -> bool {
+        self.shipping_option_refs
+            .iter()
+            .any(|r| r.extra_cost_malformed)
+    }
+    /// True if either `shipping_option` refs or per-product `shipping_adjustments` are malformed
+    /// (checkout & seller verification MUST fail closed instead of charging 0).
+    pub fn has_malformed_shipping_metadata(&self) -> bool {
+        self.shipping_adjustments_malformed || self.has_malformed_shipping_options()
+    }
+    /// `30405:` collection coordinates referenced via `shipping_option` tags.
+    pub fn shipping_collection_refs(&self) -> Vec<&ProductShippingOptionRef> {
+        self.shipping_option_refs
+            .iter()
+            .filter(|r| r.is_collection_ref())
+            .collect()
+    }
+    /// Direct `30406:` shipping option coordinates referenced via `shipping_option` tags.
+    pub fn direct_shipping_option_refs(&self) -> Vec<&ProductShippingOptionRef> {
+        self.shipping_option_refs
+            .iter()
+            .filter(|r| r.is_shipping_option_ref())
+            .collect()
+    }
+    /// Look up structured `extra_cost` for a `30406:` or `30405:` shipping option reference.
+    /// Fails closed (`Err`) when the matched reference carries `extra_cost_malformed == true`.
+    pub fn shipping_extra_cost_for(&self, coordinate: &str) -> Result<Option<f64>, String> {
+        let target = nostrblue_protocol::nip99_commerce::normalize_coordinate(coordinate)
+            .unwrap_or_else(|| coordinate.trim().to_ascii_lowercase());
+        for r in &self.shipping_option_refs {
+            if r.coordinate.eq_ignore_ascii_case(&target) {
+                if r.extra_cost_malformed {
+                    return Err(format!(
+                        "Malformed extra_cost on shipping_option reference '{}'",
+                        r.coordinate
+                    ));
+                }
+                return Ok(r.extra_cost);
+            }
+        }
+        Ok(None)
     }
     /// Normalized product weight in integer grams.
     pub fn weight_grams(&self) -> Option<u64> {
@@ -762,64 +808,45 @@ impl ShippingOption {
     /// Weight-banded policy tables MUST be quoted via `quote_shipping_policy` (always `None` here).
     /// Free flat shipping (`base_price == 0.0`) returns `Some(0)` regardless of currency.
     pub fn to_bch_sats(&self) -> Option<u64> {
-        if self.is_policy_table() {
-            return None;
-        }
-        if self.base_price < 0.0 || !self.base_price.is_finite() {
+        if self.is_policy_table() || !self.base_price.is_finite() || self.base_price < 0.0 {
             return None;
         }
         if self.base_price == 0.0 {
             return Some(0);
         }
-        if self.currency.eq_ignore_ascii_case("bch-sat")
-            || self.currency.eq_ignore_ascii_case("bch_sat")
-        {
-            return Some(self.base_price.round() as u64);
+        if !self.is_bch() {
+            return None;
         }
-        if self.currency.eq_ignore_ascii_case("bch") {
-            let sats = (self.base_price * 100_000_000.0).round();
-            if sats < 0.0 || !sats.is_finite() || sats > u64::MAX as f64 {
-                return None;
-            }
-            return Some(sats as u64);
-        }
-        None
+        nostrblue_protocol::nip99_commerce::validate_amount_for_currency(
+            self.base_price,
+            &self.currency,
+        )
+        .ok()
     }
     /// Convert shipping price to Scruple grains.
     /// Weight-banded policy tables MUST be quoted via `quote_shipping_policy` (always `None` here).
     /// Free flat shipping (`base_price == 0.0`) returns `Some(0)` regardless of currency.
     pub fn to_grains(&self) -> Option<u64> {
-        if self.is_policy_table() {
-            return None;
-        }
-        if self.base_price < 0.0 || !self.base_price.is_finite() {
+        if self.is_policy_table() || !self.base_price.is_finite() || self.base_price < 0.0 {
             return None;
         }
         if self.base_price == 0.0 {
             return Some(0);
         }
-        if self.currency.eq_ignore_ascii_case("grain")
-            || self.currency.eq_ignore_ascii_case("grains")
-        {
-            return Some(self.base_price.round() as u64);
+        if !self.is_scruple() {
+            return None;
         }
-        if self.currency.eq_ignore_ascii_case("xsl") {
-            let grains = (self.base_price * 100_000_000.0).round();
-            if grains < 0.0 || !grains.is_finite() || grains > u64::MAX as f64 {
-                return None;
-            }
-            return Some(grains as u64);
-        }
-        None
+        nostrblue_protocol::nip99_commerce::validate_amount_for_currency(
+            self.base_price,
+            &self.currency,
+        )
+        .ok()
     }
     /// Convert shipping price to satoshis.
     /// Weight-banded policy tables MUST be quoted via `quote_shipping_policy` (always `None` here).
-    /// Returns None if currency is not supported or conversion fails.
+    /// Returns None if currency is not supported, precision is invalid, or conversion fails.
     pub fn to_sats(&self) -> Option<u64> {
-        if self.is_policy_table() {
-            return None;
-        }
-        if self.base_price < 0.0 || !self.base_price.is_finite() {
+        if self.is_policy_table() || !self.base_price.is_finite() || self.base_price < 0.0 {
             return None;
         }
         if self.base_price == 0.0 {
@@ -828,17 +855,23 @@ impl ShippingOption {
         if self.is_scruple() || self.is_bch() {
             return None;
         }
-        if self.currency.eq_ignore_ascii_case("sats") || self.currency.eq_ignore_ascii_case("sat") {
-            return Some(self.base_price.round() as u64);
+        if self.currency.eq_ignore_ascii_case("sats")
+            || self.currency.eq_ignore_ascii_case("sat")
+            || self.currency.eq_ignore_ascii_case("btc")
+        {
+            return nostrblue_protocol::nip99_commerce::validate_amount_for_currency(
+                self.base_price,
+                &self.currency,
+            )
+            .ok();
         }
-        if self.currency.eq_ignore_ascii_case("btc") {
-            let sats = (self.base_price * 100_000_000.0).round();
-            if sats < 0.0 || !sats.is_finite() || sats > u64::MAX as f64 {
-                return None;
-            }
-            return Some(sats as u64);
-        }
+        nostrblue_protocol::nip99_commerce::validate_amount_for_currency(
+            self.base_price,
+            &self.currency,
+        )
+        .ok()?;
         crate::services::btc_price::fiat_to_sats(self.base_price, &self.currency)
+            .filter(|&s| s <= nostrblue_protocol::nip99_commerce::MAX_SAFE_MINOR_UNITS)
     }
     /// Display delivery estimate
     pub fn display_duration(&self) -> Option<String> {
@@ -872,36 +905,63 @@ pub struct ProductReview {
     pub communication_rating: Option<f64>,
     pub custom_ratings: Vec<(String, f64)>,
 }
+/// Check whether `reviewer_pubkey` matches the merchant pubkey embedded in a
+/// `30402:<64-hex>:<d>` product coordinate (case-insensitive).
+pub fn is_merchant_self_review(reviewer_pubkey: &str, product_coordinate: &str) -> bool {
+    let Some((merchant_pk, _)) =
+        nostrblue_protocol::nip99_commerce::parse_product_coordinate(product_coordinate)
+    else {
+        return false;
+    };
+    reviewer_pubkey.trim().eq_ignore_ascii_case(&merchant_pk)
+}
+
 impl ProductReview {
+    /// Merchant pubkey extracted from `product_coordinate` (`30402:<64-hex>:<d>`).
+    pub fn merchant_pubkey(&self) -> Option<String> {
+        nostrblue_protocol::nip99_commerce::parse_product_coordinate(&self.product_coordinate)
+            .map(|(pk, _)| pk)
+    }
+
+    /// True if this review was authored by the product's own merchant.
+    pub fn is_self_review(&self) -> bool {
+        is_merchant_self_review(&self.reviewer_pubkey, &self.product_coordinate)
+    }
+
     /// Calculate total score per market-spec formula
     /// Total = (Thumb × 0.5) + (0.5 × (Σ(Category Ratings) ÷ Number of Categories))
+    /// Ignores any non-finite or out-of-range (`!(0.0..=1.0)`) category scores defensively.
     pub fn total_score(&self) -> f64 {
-        let mut category_sum = 0.0;
-        let mut category_count = 0;
-        if let Some(v) = self.value_rating {
-            category_sum += v;
-            category_count += 1;
-        }
-        if let Some(v) = self.quality_rating {
-            category_sum += v;
-            category_count += 1;
-        }
-        if let Some(v) = self.delivery_rating {
-            category_sum += v;
-            category_count += 1;
-        }
-        if let Some(v) = self.communication_rating {
-            category_sum += v;
-            category_count += 1;
-        }
-        for (_, v) in &self.custom_ratings {
-            category_sum += v;
-            category_count += 1;
-        }
-        if category_count == 0 {
+        let thumb = if (0.0..=1.0).contains(&self.thumb_rating) {
             self.thumb_rating
         } else {
-            (self.thumb_rating * 0.5) + (0.5 * (category_sum / category_count as f64))
+            0.0
+        };
+        let mut category_sum = 0.0;
+        let mut category_count = 0usize;
+        for opt in [
+            self.value_rating,
+            self.quality_rating,
+            self.delivery_rating,
+            self.communication_rating,
+        ] {
+            if let Some(v) = opt
+                && (0.0..=1.0).contains(&v)
+            {
+                category_sum += v;
+                category_count += 1;
+            }
+        }
+        for (_, v) in &self.custom_ratings {
+            if (0.0..=1.0).contains(v) {
+                category_sum += *v;
+                category_count += 1;
+            }
+        }
+        if category_count == 0 {
+            thumb
+        } else {
+            (thumb * 0.5) + (0.5 * (category_sum / category_count as f64))
         }
     }
     /// Convert 0-1 score to 5-star rating
@@ -969,6 +1029,9 @@ pub struct ShopOrder {
     pub shipping_option: Option<String>,
     pub shipping_address: Option<String>,
     pub tracking_number: Option<String>,
+    /// Optional validated carrier tracking URL (`http://` or `https://` only).
+    #[serde(default)]
+    pub tracking_url: Option<String>,
     pub carrier: Option<String>,
     pub email: Option<String>,
     pub phone: Option<String>,
@@ -1013,6 +1076,13 @@ pub struct ShopOrder {
     /// Human-readable Event Market pickup claim code (`XXXX-XXXX-XXXX`).
     #[serde(default)]
     pub pickup_claim_code: Option<String>,
+    /// Buyer-local Event Market pickup claim secret preimage (NEVER sent on the wire;
+    /// encoded into buyer pickup QR and verified against `pickup_receipt_commitment`).
+    #[serde(default)]
+    pub pickup_claim_secret: Option<String>,
+    /// Event Market v2 `claimRef` hash linking Merchant↔Organizer handoff notifications.
+    #[serde(default)]
+    pub pickup_claim_ref: Option<String>,
     /// SHA-256 Event Market pickup receipt commitment for QR verification.
     #[serde(default)]
     pub pickup_receipt_commitment: Option<String>,
@@ -1041,6 +1111,20 @@ pub struct ShopOrder {
 }
 
 impl ShopOrder {
+    /// Sanitized `http(s)://` download URL (rejects `javascript:`, `lightning:`, `data:`, etc.).
+    pub fn safe_download_url(&self) -> Option<String> {
+        self.download_url
+            .as_deref()
+            .and_then(sanitize_commerce_http_url)
+    }
+
+    /// Sanitized `http(s)://` shipment tracking URL (rejects non-HTTP(S) schemes).
+    pub fn safe_tracking_url(&self) -> Option<String> {
+        self.tracking_url
+            .as_deref()
+            .and_then(sanitize_commerce_http_url)
+    }
+
     /// Immutable fulfillment flow derived from this order's snapshot.
     pub fn flow_kind(&self) -> OrderFlowKind {
         match self.fulfillment_mode.as_deref().map(str::trim) {
@@ -1227,7 +1311,19 @@ pub fn parse_product(event: &Event) -> Result<Product, String> {
     let visibility = tag_value(event, "visibility")
         .and_then(|s| ProductVisibility::from_str(&s))
         .unwrap_or_default();
-    let stock = tag_value(event, "stock").and_then(|s| s.parse().ok());
+    let stock = match tag_value(event, "stock") {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                // Fail closed to Some(0) (out-of-stock) on malformed/negative stock values
+                // instead of falling back to None (unlimited stock).
+                Some(trimmed.parse::<u32>().unwrap_or(0))
+            }
+        }
+        None => None,
+    };
     let summary = tag_value(event, "summary");
     let images = nostrblue_protocol::nip99_commerce::parse_product_media_tags(event)
         .into_iter()
@@ -1242,42 +1338,59 @@ pub fn parse_product(event: &Event) -> Result<Product, String> {
         .collect();
     let specs = parse_spec_tags(event);
     let categories = tag_values(event, "t");
-    // Structured shipping option refs (preserving optional element-2 extra_cost)
-    // plus lenient fallback to legacy flat `shipping` region tags.
+    // Structured shipping option refs (preserving both `30406:` shipping options AND
+    // `30405:` shipping collection refs plus currency-validated optional `extra_cost`)
+    // alongside lenient fallback to legacy flat `shipping` region tags.
     let shipping_option_refs =
-        nostrblue_protocol::nip99_commerce::parse_product_shipping_option_refs(event);
+        nostrblue_protocol::nip99_commerce::parse_product_shipping_option_refs_with_currency(
+            event,
+            Some(&price.currency),
+        );
     let shipping_adjustments_res =
         nostrblue_protocol::nip99_commerce::parse_product_shipping_adjustments(event);
     let shipping_adjustments_malformed = shipping_adjustments_res.is_err();
     let shipping_adjustments = shipping_adjustments_res.ok().flatten();
     let mut shipping_options: Vec<String> = shipping_option_refs
         .iter()
+        .filter(|r| !r.coordinate.is_empty())
         .map(|r| r.coordinate.clone())
         .collect();
     for raw in tag_values(event, "shipping_option") {
-        if !shipping_options.contains(&raw) {
-            shipping_options.push(raw);
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let canonical = nostrblue_protocol::nip99_commerce::normalize_coordinate(trimmed)
+            .unwrap_or_else(|| trimmed.to_string());
+        if !shipping_options
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&canonical))
+        {
+            shipping_options.push(canonical);
         }
     }
     for region in tag_values(event, "shipping") {
-        if !shipping_options.contains(&region) {
-            shipping_options.push(region);
+        let trimmed = region.trim();
+        if !trimmed.is_empty() && !shipping_options.iter().any(|existing| existing == trimmed) {
+            shipping_options.push(trimmed.to_string());
         }
     }
     let published_at = tag_value(event, "published_at").and_then(|s| s.parse().ok());
     let collections = tag_values(event, "a")
         .into_iter()
         .filter(|a| a.starts_with("30405:"))
+        .map(|a| nostrblue_protocol::nip99_commerce::normalize_coordinate(&a).unwrap_or(a))
         .collect();
     let parent_product = tag_values(event, "a")
         .into_iter()
-        .find(|a| a.starts_with("30402:"));
+        .find(|a| a.starts_with("30402:"))
+        .map(|a| nostrblue_protocol::nip99_commerce::normalize_coordinate(&a).unwrap_or(a));
     let location = tag_value(event, "location");
     let geohash = tag_value(event, "g");
     let weight = parse_weight_tag(event, "weight");
     let dimensions = parse_dim_tag(event);
     let condition = tag_value(event, "condition");
-    let download_url = tag_value(event, "download");
+    let download_url = tag_value(event, "download").and_then(|u| sanitize_commerce_http_url(&u));
     let license_key = tag_value(event, "license");
     let content_hash = parse_hash_tag(event, "sha256");
     let file_size = tag_value(event, "size").and_then(|s| s.parse().ok());
@@ -1357,7 +1470,7 @@ pub fn parse_collection(event: &Event) -> Result<ProductCollection, String> {
         products,
         description: Some(event.content.clone()).filter(|s| !s.is_empty()),
         summary: tag_value(event, "summary"),
-        image: tag_value(event, "image"),
+        image: tag_value(event, "image").and_then(|u| sanitize_commerce_http_url(&u)),
         location: tag_value(event, "location"),
         geohash: tag_value(event, "g"),
         shipping_options: tag_values(event, "shipping_option"),
@@ -1433,7 +1546,13 @@ pub fn parse_shipping(event: &Event) -> Result<ShippingOption, String> {
         policy_table,
     })
 }
-/// Parse a Kind 31555 event into a ProductReview
+/// Parse a Kind 31555 event into a ProductReview.
+///
+/// Enforces:
+/// - `d` tag MUST follow `a:30402:<64-hex-merchant-pubkey>:<d-tag>`
+/// - If an `a` tag is present, it MUST match the `d`-tag product coordinate
+/// - Rejects merchant self-reviews (`reviewer_pubkey == merchant_pubkey`)
+/// - All standard and custom ratings validated in `0.0..=1.0` via `normalized_rating`.
 pub fn parse_review(event: &Event) -> Result<ProductReview, String> {
     if event.kind.as_u16() != KIND_REVIEW {
         return Err(format!(
@@ -1443,11 +1562,30 @@ pub fn parse_review(event: &Event) -> Result<ProductReview, String> {
         ));
     }
     let d_tag = tag_value(event, "d").ok_or("Missing required 'd' tag")?;
-    let product_coordinate = if let Some(stripped) = d_tag.strip_prefix("a:") {
-        stripped.to_string()
-    } else {
-        d_tag.clone()
-    };
+    let raw_target = d_tag
+        .strip_prefix("a:")
+        .ok_or("Review 'd' tag must start with 'a:30402:<64-hex>:<d>'")?;
+    let (merchant_pk, prod_d) =
+        nostrblue_protocol::nip99_commerce::parse_product_coordinate(raw_target)
+            .ok_or("Review 'd' tag must target a valid 'a:30402:<64-hex>:<d>' product coordinate")?;
+    let product_coordinate = format!("{KIND_PRODUCT}:{merchant_pk}:{prod_d}");
+
+    if let Some(a_tag) = tag_value(event, "a") {
+        let Some((a_pk, a_d)) =
+            nostrblue_protocol::nip99_commerce::parse_product_coordinate(&a_tag)
+        else {
+            return Err("Review 'a' tag is not a valid 30402 product coordinate".to_string());
+        };
+        if a_pk != merchant_pk || a_d != prod_d {
+            return Err("Review 'a' tag does not match 'd' tag target coordinate".to_string());
+        }
+    }
+
+    let reviewer_pubkey = event.pubkey.to_hex().to_ascii_lowercase();
+    if is_merchant_self_review(&reviewer_pubkey, &product_coordinate) {
+        return Err("Merchant cannot submit a self-review for their own listing".to_string());
+    }
+
     let thumb_rating = parse_rating_tag(event, "thumb").ok_or("Missing required 'thumb' rating")?;
     let value_rating = parse_rating_tag(event, "value");
     let quality_rating = parse_rating_tag(event, "quality");
@@ -1457,7 +1595,7 @@ pub fn parse_review(event: &Event) -> Result<ProductReview, String> {
     Ok(ProductReview {
         d_tag,
         event_id: event.id.to_hex(),
-        reviewer_pubkey: event.pubkey.to_hex(),
+        reviewer_pubkey,
         created_at: event.created_at.as_secs(),
         product_coordinate,
         thumb_rating,
@@ -1470,14 +1608,21 @@ pub fn parse_review(event: &Event) -> Result<ProductReview, String> {
     })
 }
 /// Parse price tag: ["price", amount, currency, frequency?]
+/// Rejects NaN, Infinity, negative numbers, invalid currencies, fractional sats,
+/// and sub-sat BTC precision (> 8 decimal places).
 fn parse_price_tag(event: &Event) -> Option<ProductPrice> {
     let tag = event
         .tags
         .iter()
         .find(|t| t.as_slice().first().map(|s| s.as_str()) == Some("price"))?;
     let slice = tag.as_slice();
-    let amount = slice.get(1)?.parse::<f64>().ok()?;
+    let raw_amount = slice.get(1)?;
     let currency = slice.get(2)?;
+    let amount = nostrblue_protocol::nip99_commerce::validate_decimal_precision_for_currency(
+        raw_amount,
+        currency,
+    )
+    .ok()?;
     let frequency = slice.get(3).filter(|s| !s.is_empty());
     Some(match frequency {
         Some(freq) => ProductPrice::with_frequency(amount, currency, freq),
@@ -1485,15 +1630,22 @@ fn parse_price_tag(event: &Event) -> Option<ProductPrice> {
     })
 }
 /// Parse shipping price tag: ["price", base_cost, currency]
+/// Rejects NaN, Infinity, negative numbers, invalid currencies, fractional sats,
+/// and sub-sat BTC precision (> 8 decimal places).
 fn parse_shipping_price_tag(event: &Event) -> Option<(f64, String)> {
     let tag = event
         .tags
         .iter()
         .find(|t| t.as_slice().first().map(|s| s.as_str()) == Some("price"))?;
     let slice = tag.as_slice();
-    let base_price = slice.get(1)?.parse::<f64>().ok()?;
-    let currency = slice.get(2)?.to_string();
-    Some((base_price, currency))
+    let raw_price = slice.get(1)?;
+    let currency = slice.get(2)?;
+    let base_price = nostrblue_protocol::nip99_commerce::validate_decimal_precision_for_currency(
+        raw_price,
+        currency,
+    )
+    .ok()?;
+    Some((base_price, currency.trim().to_ascii_uppercase()))
 }
 /// Parse type tag: ["type", type, format] (market-spec) with a lenient fallback to a
 /// legacy standalone `["format", "digital"|"physical"]` tag emitted by older builds.
@@ -1549,9 +1701,14 @@ fn parse_weight_tag(event: &Event, tag_name: &str) -> Option<(f64, String)> {
         .iter()
         .find(|t| t.as_slice().first().map(|s| s.as_str()) == Some(tag_name))?;
     let slice = tag.as_slice();
-    let value = slice.get(1)?.parse::<f64>().ok()?;
-    let unit = slice.get(2)?.to_string();
-    Some((value, unit))
+    let value = slice
+        .get(1)?
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v > 0.0)?;
+    let unit = slice.get(2)?.trim().to_string();
+    (!unit.is_empty()).then_some((value, unit))
 }
 /// Parse dim tag: ["dim", l×w×h, unit]
 fn parse_dim_tag(event: &Event) -> Option<(String, String)> {
@@ -1603,32 +1760,50 @@ fn parse_price_unit_tag(event: &Event, tag_name: &str) -> Option<(f64, String)> 
         .iter()
         .find(|t| t.as_slice().first().map(|s| s.as_str()) == Some(tag_name))?;
     let slice = tag.as_slice();
-    let price = slice.get(1)?.parse::<f64>().ok()?;
-    let unit = slice.get(2)?.to_string();
-    Some((price, unit))
+    let price = slice
+        .get(1)?
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v >= 0.0)?;
+    let unit = slice.get(2)?.trim().to_string();
+    (!unit.is_empty()).then_some((price, unit))
 }
 /// Parse rating tag with specific category: ["rating", score, category]
 fn parse_rating_tag(event: &Event, category: &str) -> Option<f64> {
     nostrblue_protocol::places::normalized_rating(event, category)
 }
-/// Parse custom rating tags (not thumb, value, quality, delivery, communication)
+/// Parse custom rating tags (not thumb, value, quality, delivery, communication),
+/// reusing `normalized_rating` so NaN, Infinity, <0.0, and >1.0 are strictly rejected.
 fn parse_custom_ratings(event: &Event) -> Vec<(String, f64)> {
     let standard_categories = ["thumb", "value", "quality", "delivery", "communication"];
-    event
-        .tags
-        .iter()
-        .filter(|t| t.as_slice().first().map(|s| s.as_str()) == Some("rating"))
-        .filter_map(|t| {
-            let slice = t.as_slice();
-            let score = slice.get(1)?.parse::<f64>().ok()?;
-            let category = slice.get(2)?.to_string();
-            if standard_categories.contains(&category.as_str()) {
-                None
-            } else {
-                Some((category, score))
-            }
-        })
-        .collect()
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for tag in event.tags.iter() {
+        let slice = tag.as_slice();
+        if slice.first().map(|s| s.as_str()) != Some("rating") {
+            continue;
+        }
+        let Some(raw_category) = slice.get(2) else {
+            continue;
+        };
+        let category = raw_category.trim();
+        if category.is_empty()
+            || standard_categories
+                .iter()
+                .any(|std_cat| std_cat.eq_ignore_ascii_case(category))
+        {
+            continue;
+        }
+        let key = category.to_ascii_lowercase();
+        if !seen.insert(key) {
+            continue;
+        }
+        if let Some(score) = nostrblue_protocol::places::normalized_rating(event, raw_category) {
+            out.push((category.to_string(), score));
+        }
+    }
+    out
 }
 #[cfg(test)]
 mod tests {
@@ -1818,12 +1993,13 @@ mod tests {
         assert!(product.shipping_options.contains(&"Worldwide".to_string()));
     }
 
-    /// B3/B4 fix: a spec-compliant kind-31555 review (`d = "a:30402:..."`, 0..=1 ratings)
+    /// B3/B4 fix: a spec-compliant kind-31555 review (`d = "a:30402:<64-hex>:<d>"`, 0..=1 ratings)
     /// parses with the correct product coordinate and sane aggregate score.
     #[test]
     fn test_parse_spec_compliant_review() {
-        let keys = Keys::generate();
-        let coord = "30402:abcmerchant:widget".to_string();
+        let reviewer = Keys::generate();
+        let merchant = Keys::generate();
+        let coord = format!("30402:{}:widget", merchant.public_key().to_hex());
         let tags = vec![
             Tag::identifier(format!("a:{}", coord)),
             Tag::custom("rating",
@@ -1838,14 +2014,225 @@ mod tests {
         ];
         let event = EventBuilder::new(Kind::Custom(KIND_REVIEW), "Great!")
             .tags(tags)
-            .finalize(&keys)
+            .finalize(&reviewer)
             .expect("sign");
         let review = parse_review(&event).expect("parse review");
         assert_eq!(review.product_coordinate, coord);
+        assert!(!review.is_self_review());
         assert_eq!(review.thumb_rating, 1.0);
         assert_eq!(review.value_rating, Some(0.8));
         assert_eq!(review.quality_rating, Some(0.9));
         // (1.0 * 0.5) + (0.5 * ((0.8 + 0.9) / 2)) = 0.5 + 0.425 = 0.925
         assert!((review.total_score() - 0.925).abs() < 0.001);
+    }
+
+    #[test]
+    fn test_review_rejects_bad_custom_ratings_invalid_target_and_self_review() {
+        let merchant = Keys::generate();
+        let reviewer = Keys::generate();
+        let coord = format!("30402:{}:camera", merchant.public_key().to_hex());
+
+        // Self-review rejected
+        let self_ev = EventBuilder::new(Kind::Custom(KIND_REVIEW), "5 stars from me")
+            .tags([
+                Tag::identifier(format!("a:{coord}")),
+                Tag::custom("rating", ["1.0", "thumb"]),
+            ])
+            .finalize(&merchant)
+            .unwrap();
+        assert!(parse_review(&self_ev).is_err());
+        assert!(is_merchant_self_review(
+            &merchant.public_key().to_hex(),
+            &coord
+        ));
+
+        // Invalid target format rejected (missing a: prefix or non-64-hex pubkey)
+        let bad_target = EventBuilder::new(Kind::Custom(KIND_REVIEW), "ok")
+            .tags([
+                Tag::identifier("30402:nothex:camera"),
+                Tag::custom("rating", ["1.0", "thumb"]),
+            ])
+            .finalize(&reviewer)
+            .unwrap();
+        assert!(parse_review(&bad_target).is_err());
+
+        // Out-of-range / NaN / Infinity custom ratings rejected; valid custom ratings preserved
+        let custom_ev = EventBuilder::new(Kind::Custom(KIND_REVIEW), "solid")
+            .tags([
+                Tag::identifier(format!("a:{coord}")),
+                Tag::custom("rating", ["1.0", "thumb"]),
+                Tag::custom("rating", ["NaN", "evil_nan"]),
+                Tag::custom("rating", ["Infinity", "evil_inf"]),
+                Tag::custom("rating", ["5.0", "evil_high"]),
+                Tag::custom("rating", ["-0.2", "evil_neg"]),
+                Tag::custom("rating", ["0.75", "packaging"]),
+            ])
+            .finalize(&reviewer)
+            .unwrap();
+        let rev = parse_review(&custom_ev).expect("valid review");
+        assert_eq!(rev.custom_ratings, vec![("packaging".to_string(), 0.75)]);
+    }
+
+    #[test]
+    fn test_product_url_sanitization_purchasability_and_shipping_fail_closed() {
+        let merch = Keys::generate();
+        let mpk = merch.public_key().to_hex();
+
+        // Dangerous download_url schemes rejected; https accepted
+        let bad_dl = build_product_event(
+            vec![
+                Tag::identifier("ebook"),
+                Tag::custom("title", ["Ebook"]),
+                Tag::custom("price", ["1000", "SATS"]),
+                Tag::custom("download", ["javascript:alert(1)"]),
+            ],
+            "",
+        );
+        assert!(parse_product(&bad_dl).unwrap().download_url.is_none());
+
+        let ln_dl = build_product_event(
+            vec![
+                Tag::identifier("ebook2"),
+                Tag::custom("title", ["Ebook"]),
+                Tag::custom("price", ["1000", "SATS"]),
+                Tag::custom("download", ["lightning:lnbc1test"]),
+            ],
+            "",
+        );
+        assert!(parse_product(&ln_dl).unwrap().download_url.is_none());
+
+        let good_dl = build_product_event(
+            vec![
+                Tag::identifier("ebook3"),
+                Tag::custom("title", ["Ebook"]),
+                Tag::custom("price", ["1000", "SATS"]),
+                Tag::custom("download", ["https://files.example.com/book.pdf"]),
+            ],
+            "",
+        );
+        assert_eq!(
+            parse_product(&good_dl).unwrap().download_url.as_deref(),
+            Some("https://files.example.com/book.pdf")
+        );
+
+        let order = ShopOrder {
+            download_url: Some("data:text/html,hi".into()),
+            tracking_url: Some("https://track.example.com/123".into()),
+            ..Default::default()
+        };
+        assert!(order.safe_download_url().is_none());
+        assert_eq!(
+            order.safe_tracking_url().as_deref(),
+            Some("https://track.example.com/123")
+        );
+
+        // Variable parent, hidden visibility, and stock == 0 are all non-purchasable
+        let var_parent = build_product_event(
+            vec![
+                Tag::identifier("shirt"),
+                Tag::custom("title", ["Shirt"]),
+                Tag::custom("price", ["25", "USD"]),
+                Tag::custom("type", ["variable", "physical"]),
+            ],
+            "",
+        );
+        let p_var = parse_product(&var_parent).unwrap();
+        assert!(!p_var.is_purchasable());
+        assert!(p_var.is_family_selectable());
+
+        let hidden = build_product_event(
+            vec![
+                Tag::identifier("secret"),
+                Tag::custom("title", ["Secret"]),
+                Tag::custom("price", ["25", "USD"]),
+                Tag::custom("visibility", ["hidden"]),
+            ],
+            "",
+        );
+        assert!(!parse_product(&hidden).unwrap().is_purchasable());
+
+        let oos = build_product_event(
+            vec![
+                Tag::identifier("gone"),
+                Tag::custom("title", ["Gone"]),
+                Tag::custom("price", ["25", "USD"]),
+                Tag::custom("stock", ["0"]),
+            ],
+            "",
+        );
+        let p_oos = parse_product(&oos).unwrap();
+        assert_eq!(p_oos.stock, Some(0));
+        assert!(!p_oos.is_purchasable());
+
+        let bad_stock = build_product_event(
+            vec![
+                Tag::identifier("badstock"),
+                Tag::custom("title", ["BadStock"]),
+                Tag::custom("price", ["25", "USD"]),
+                Tag::custom("stock", ["-3"]),
+            ],
+            "",
+        );
+        let p_bad_stock = parse_product(&bad_stock).unwrap();
+        assert_eq!(p_bad_stock.stock, Some(0));
+        assert!(!p_bad_stock.is_purchasable());
+
+        // Preserves 30405: collection refs + 30406: shipping refs, fails closed on bad extra_cost
+        let ship_ev = build_product_event(
+            vec![
+                Tag::identifier("mug"),
+                Tag::custom("title", ["Mug"]),
+                Tag::custom("price", ["1500", "SATS"]),
+                Tag::custom(
+                    "shipping_option",
+                    [format!("30405:{mpk}:domestic"), "500".to_string()],
+                ),
+                Tag::custom(
+                    "shipping_option",
+                    [format!("30406:{mpk}:express"), "1.5".to_string()],
+                ),
+            ],
+            "",
+        );
+        let p_ship = parse_product(&ship_ev).unwrap();
+        assert_eq!(p_ship.shipping_collection_refs().len(), 1);
+        assert_eq!(p_ship.direct_shipping_option_refs().len(), 1);
+        assert!(p_ship.has_malformed_shipping_options());
+        assert_eq!(
+            p_ship
+                .shipping_extra_cost_for(&format!("30405:{mpk}:domestic"))
+                .unwrap(),
+            Some(500.0)
+        );
+        assert!(p_ship
+            .shipping_extra_cost_for(&format!("30406:{mpk}:express"))
+            .is_err());
+
+        // Fractional sats & sub-sat BTC rejected on both ProductPrice and ShippingOption
+        assert!(ProductPrice::new(10.5, "SATS").to_sats().is_none());
+        assert!(ProductPrice::new(0.000000001, "BTC").to_sats().is_none());
+        assert_eq!(ProductPrice::new(0.00000001, "BTC").to_sats(), Some(1));
+        assert!(ProductPrice::new(f64::NAN, "SATS").to_sats().is_none());
+
+        let bad_ship_ev = EventBuilder::new(Kind::Custom(KIND_SHIPPING), "")
+            .tags([
+                Tag::identifier("s1"),
+                Tag::custom("title", ["Bad Ship"]),
+                Tag::custom("price", ["12.5", "SATS"]),
+                Tag::custom("country", ["US"]),
+                Tag::custom("service", ["standard"]),
+            ])
+            .finalize(&merch)
+            .unwrap();
+        assert!(parse_shipping(&bad_ship_ev).is_err());
+
+        let mut ship_opt = ShippingOption {
+            currency: "SATS".into(),
+            base_price: 1.5,
+            ..Default::default()
+        };
+        assert!(ship_opt.to_sats().is_none());
+        ship_opt.base_price = 0.0;
+        assert_eq!(ship_opt.to_sats(), Some(0));
     }
 }

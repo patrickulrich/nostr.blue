@@ -1,13 +1,19 @@
-//! Cross-Platform Per-Account Shop Order, Payment Receipt & Cart Database
+//! Cross-Platform Per-Account Shop Order, Rumor Log, Payment Receipt & Cart Database
 //!
-//! Persists buyer and seller orders, crash-recovery payment receipts (BTC, BCH,
-//! and Scruple), and optional device-local shopper presets isolated per account
-//! pubkey so PII and payment proofs never leak across accounts on a shared device:
-//! - Web: per-account IndexedDB (`nostr_blue_shop_<pk16>`, `DB_VERSION = 2` with
-//!   object stores `"shop_orders"`, `"shop_receipts"`, and `"shop_presets"`).
+//! Persists scoped buyer and seller orders (keyed by composite `(order_id, buyer_pubkey,
+//! merchant_pubkey)`), durable unwrapped NIP-17 commerce rumor logs (for deterministic
+//! chronological `(created_at, rumor_id)` replay across restarts), crash-recovery payment
+//! receipts (BTC, BCH, and Scruple), and encrypted device-local shopper presets isolated
+//! per account pubkey so PII and payment proofs never leak across accounts on a shared device:
+//! - Web: per-account IndexedDB (`nostr_blue_shop_<pk16>`, `DB_VERSION = 4` with
+//!   object stores `"shop_orders"`, `"shop_receipts"`, `"shop_presets"` (legacy migration
+//!   only), `"shop_consumed_proofs"`, and `"shop_order_rumors"`), plus WebCrypto AES-GCM-256
+//!   encrypted `platform::secure_storage` (`shop_presets_local_v1:<pk16>`) for device-local
+//!   shopper presets PII.
 //! - Native Desktop / Android: encrypted at rest via `platform::secure_storage`
-//!   under per-account keys `shop_orders_v2:<pk16>`, `shop_receipts_v1:<pk16>`,
-//!   and `shop_presets_local_v1:<pk16>`.
+//!   under per-account keys `shop_orders_v2:<pk16>`, `shop_order_rumors_v1:<pk16>`,
+//!   `shop_receipts_v1:<pk16>`, `shop_consumed_proofs_v1:<pk16>`, and
+//!   `shop_presets_local_v1:<pk16>`.
 
 use nostrblue_protocol::CompactSortExt;
 use crate::stores::auth_store;
@@ -20,7 +26,7 @@ use crate::platform::indexeddb::IdbKvDb;
 #[cfg(target_arch = "wasm32")]
 const DB_NAME_PREFIX: &str = "nostr_blue_shop_";
 #[cfg(target_arch = "wasm32")]
-const DB_VERSION: u32 = 3;
+const DB_VERSION: u32 = 4;
 #[cfg(target_arch = "wasm32")]
 const STORE_SHOP_ORDERS: &str = "shop_orders";
 #[cfg(target_arch = "wasm32")]
@@ -29,19 +35,118 @@ const STORE_SHOP_RECEIPTS: &str = "shop_receipts";
 const STORE_SHOP_PRESETS: &str = "shop_presets";
 #[cfg(target_arch = "wasm32")]
 const STORE_CONSUMED_PROOFS: &str = "shop_consumed_proofs";
+#[cfg(target_arch = "wasm32")]
+const STORE_ORDER_RUMORS: &str = "shop_order_rumors";
+
+const PRESETS_BLOB_PREFIX: &str = "shop_presets_local_v1";
 
 #[cfg(not(target_arch = "wasm32"))]
 const NATIVE_ORDERS_BLOB_PREFIX: &str = "shop_orders_v2";
 #[cfg(not(target_arch = "wasm32"))]
-const NATIVE_RECEIPTS_BLOB_PREFIX: &str = "shop_receipts_v1";
+const NATIVE_ORDER_RUMORS_BLOB_PREFIX: &str = "shop_order_rumors_v1";
 #[cfg(not(target_arch = "wasm32"))]
-const NATIVE_PRESETS_BLOB_PREFIX: &str = "shop_presets_local_v1";
+const NATIVE_RECEIPTS_BLOB_PREFIX: &str = "shop_receipts_v1";
 #[cfg(not(target_arch = "wasm32"))]
 const NATIVE_CONSUMED_PROOFS_BLOB_PREFIX: &str = "shop_consumed_proofs_v1";
 
 const CART_STORAGE_PREFIX: &str = "nostr_blue_shop_cart_v2";
 #[cfg(target_arch = "wasm32")]
 const DEVICE_LOCAL_PRESETS_KEY: &str = "active";
+
+/// Canonical composite storage key scoping an order to `(order_id, buyer_pubkey, merchant_pubkey)`
+/// so independent counterparties sharing an `order_id` can never collide or overwrite each other.
+pub fn composite_order_key(order_id: &str, buyer_pubkey: &str, merchant_pubkey: &str) -> String {
+    format!(
+        "v2:{}:{}:{}",
+        buyer_pubkey.trim().to_ascii_lowercase(),
+        merchant_pubkey.trim().to_ascii_lowercase(),
+        order_id.trim(),
+    )
+}
+
+/// Compute the canonical composite storage key for a [`ShopOrder`].
+pub fn composite_order_key_for_order(order: &ShopOrder) -> String {
+    composite_order_key(&order.order_id, &order.buyer_pubkey, &order.merchant_pubkey)
+}
+
+/// Deterministic storage key for a persisted rumor within a scoped order.
+pub fn order_rumor_record_key(order_key: &str, rumor_id: &str) -> String {
+    format!(
+        "{}::{}",
+        order_key.trim(),
+        rumor_id.trim().to_ascii_lowercase()
+    )
+}
+
+fn order_matches_scope(
+    order: &ShopOrder,
+    order_id: &str,
+    buyer_pubkey: &str,
+    merchant_pubkey: &str,
+) -> bool {
+    order.order_id.trim() == order_id.trim()
+        && order
+            .buyer_pubkey
+            .trim()
+            .eq_ignore_ascii_case(buyer_pubkey.trim())
+        && order
+            .merchant_pubkey
+            .trim()
+            .eq_ignore_ascii_case(merchant_pubkey.trim())
+}
+
+fn deduplicate_orders_by_composite_key(
+    orders: impl IntoIterator<Item = ShopOrder>,
+) -> Vec<ShopOrder> {
+    let mut by_key: std::collections::HashMap<String, ShopOrder> = std::collections::HashMap::new();
+    for order in orders {
+        let key = composite_order_key_for_order(&order);
+        by_key
+            .entry(key)
+            .and_modify(|prev| {
+                if order.updated_at >= prev.updated_at {
+                    *prev = order.clone();
+                }
+            })
+            .or_insert(order);
+    }
+    let mut list: Vec<ShopOrder> = by_key.into_values().collect();
+    list.sort_compact_by_key(|o| std::cmp::Reverse(o.updated_at));
+    list
+}
+
+/// Durable unwrapped NIP-17 commerce rumor persisted per scoped order so order state
+/// can be deterministically projected in `(created_at, rumor_id)` chronological order
+/// across restarts regardless of relay arrival order.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedOrderRumor {
+    /// Canonical composite key from [`composite_order_key`].
+    pub order_key: String,
+    pub order_id: String,
+    pub buyer_pubkey: String,
+    pub merchant_pubkey: String,
+    /// Lowercase hex rumor identifier.
+    pub rumor_id: String,
+    /// Rumor `created_at` Unix timestamp (seconds).
+    pub created_at: u64,
+    /// Authenticated sender pubkey (lowercase hex).
+    pub sender_pubkey: String,
+    /// Nostr rumor kind (e.g. `16` order message, `17` payment receipt).
+    pub kind: u16,
+    /// Serialized rumor JSON payload.
+    pub rumor_json: String,
+}
+
+/// Sort persisted commerce rumors deterministically by `(created_at, rumor_id)` ascending.
+pub fn sort_order_rumors_chronologically(rumors: &mut [PersistedOrderRumor]) {
+    rumors.sort_compact_by(|a, b| {
+        a.created_at.cmp(&b.created_at).then_with(|| {
+            a.rumor_id
+                .to_ascii_lowercase()
+                .cmp(&b.rumor_id.to_ascii_lowercase())
+        })
+    });
+}
 
 /// Multi-asset crash-recovery payment receipt persisted until the corresponding
 /// Kind-16/17 order confirmation completes cleanly.
@@ -79,21 +184,24 @@ fn cart_storage_key() -> String {
     }
 }
 
-/// Cross-platform per-account orders & receipts database.
+/// Cross-platform per-account orders, rumor log, receipts & encrypted presets database.
 #[derive(Debug)]
 pub struct ShopDatabase {
+    presets_blob_key: String,
     #[cfg(target_arch = "wasm32")]
     db: IdbKvDb,
     #[cfg(not(target_arch = "wasm32"))]
     orders_blob_key: String,
     #[cfg(not(target_arch = "wasm32"))]
-    receipts_blob_key: String,
+    rumors_blob_key: String,
     #[cfg(not(target_arch = "wasm32"))]
-    presets_blob_key: String,
+    receipts_blob_key: String,
     #[cfg(not(target_arch = "wasm32"))]
     consumed_proofs_blob_key: String,
     #[cfg(not(target_arch = "wasm32"))]
     orders: std::sync::Mutex<std::collections::HashMap<String, ShopOrder>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    rumors: std::sync::Mutex<std::collections::HashMap<String, PersistedOrderRumor>>,
     #[cfg(not(target_arch = "wasm32"))]
     receipts: std::sync::Mutex<std::collections::HashMap<String, PersistedShopReceipt>>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -110,6 +218,7 @@ unsafe impl Sync for ShopDatabase {}
 impl ShopDatabase {
     pub async fn new() -> Result<Self, String> {
         let scope = active_account_scope().unwrap_or_else(|| "guest".to_string());
+        let presets_blob_key = format!("{PRESETS_BLOB_PREFIX}:{scope}");
         #[cfg(target_arch = "wasm32")]
         {
             let db_name = format!("{DB_NAME_PREFIX}{scope}");
@@ -121,23 +230,27 @@ impl ShopDatabase {
                     STORE_SHOP_RECEIPTS,
                     STORE_SHOP_PRESETS,
                     STORE_CONSUMED_PROOFS,
+                    STORE_ORDER_RUMORS,
                 ],
                 &[],
             )
             .await
             .map_err(|e| format!("Failed to open shop database: {e}"))?;
             log::info!("Shop IndexedDB v{DB_VERSION} initialized for account scope {scope}");
-            Ok(Self { db })
+            Ok(Self {
+                presets_blob_key,
+                db,
+            })
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
             let orders_blob_key = format!("{NATIVE_ORDERS_BLOB_PREFIX}:{scope}");
+            let rumors_blob_key = format!("{NATIVE_ORDER_RUMORS_BLOB_PREFIX}:{scope}");
             let receipts_blob_key = format!("{NATIVE_RECEIPTS_BLOB_PREFIX}:{scope}");
-            let presets_blob_key = format!("{NATIVE_PRESETS_BLOB_PREFIX}:{scope}");
             let consumed_proofs_blob_key =
                 format!("{NATIVE_CONSUMED_PROOFS_BLOB_PREFIX}:{scope}");
 
-            let orders_map: std::collections::HashMap<String, ShopOrder> =
+            let raw_orders_map: std::collections::HashMap<String, ShopOrder> =
                 match crate::platform::secure_storage::lookup_blob(&orders_blob_key).await {
                     crate::platform::secure_storage::BlobLookup::Found(json) => {
                         serde_json::from_str(&json).unwrap_or_default()
@@ -150,6 +263,43 @@ impl ShopDatabase {
                         std::collections::HashMap::new()
                     }
                 };
+            // Transparently re-key any legacy bare `order_id` rows under composite keys
+            // while keeping the newest revision on duplicate entries.
+            let mut orders_map: std::collections::HashMap<String, ShopOrder> =
+                std::collections::HashMap::with_capacity(raw_orders_map.len());
+            for order in raw_orders_map.into_values() {
+                let key = composite_order_key_for_order(&order);
+                orders_map
+                    .entry(key)
+                    .and_modify(|prev| {
+                        if order.updated_at >= prev.updated_at {
+                            *prev = order.clone();
+                        }
+                    })
+                    .or_insert(order);
+            }
+
+            let raw_rumors_map: std::collections::HashMap<String, PersistedOrderRumor> =
+                match crate::platform::secure_storage::lookup_blob(&rumors_blob_key).await {
+                    crate::platform::secure_storage::BlobLookup::Found(json) => {
+                        serde_json::from_str(&json).unwrap_or_default()
+                    }
+                    crate::platform::secure_storage::BlobLookup::NotFound => {
+                        std::collections::HashMap::new()
+                    }
+                    crate::platform::secure_storage::BlobLookup::Error(e) => {
+                        log::warn!(
+                            "Shop encrypted rumor log load failed ({rumors_blob_key}): {e}"
+                        );
+                        std::collections::HashMap::new()
+                    }
+                };
+            let mut rumors_map: std::collections::HashMap<String, PersistedOrderRumor> =
+                std::collections::HashMap::with_capacity(raw_rumors_map.len());
+            for rumor in raw_rumors_map.into_values() {
+                let key = order_rumor_record_key(&rumor.order_key, &rumor.rumor_id);
+                rumors_map.insert(key, rumor);
+            }
 
             let receipts_map: std::collections::HashMap<String, PersistedShopReceipt> =
                 match crate::platform::secure_storage::lookup_blob(&receipts_blob_key).await {
@@ -185,33 +335,171 @@ impl ShopDatabase {
                 };
 
             log::info!(
-                "Shop encrypted native storage initialized for scope {scope} ({} orders, {} receipts, {} consumed proofs)",
+                "Shop encrypted native storage initialized for scope {scope} ({} orders, {} rumors, {} receipts, {} consumed proofs)",
                 orders_map.len(),
+                rumors_map.len(),
                 receipts_map.len(),
                 consumed_proofs_map.len(),
             );
             Ok(Self {
-                orders_blob_key,
-                receipts_blob_key,
                 presets_blob_key,
+                orders_blob_key,
+                rumors_blob_key,
+                receipts_blob_key,
                 consumed_proofs_blob_key,
                 orders: std::sync::Mutex::new(orders_map),
+                rumors: std::sync::Mutex::new(rumors_map),
                 receipts: std::sync::Mutex::new(receipts_map),
                 consumed_proofs: std::sync::Mutex::new(consumed_proofs_map),
             })
         }
     }
 
+    /// Save an order under its composite `(order_id, buyer_pubkey, merchant_pubkey)` key.
     pub async fn save_order(&self, order: &ShopOrder) -> Result<(), String> {
+        self.save_order_scoped(order).await
+    }
+
+    /// Persist an order keyed by composite `(order_id, buyer_pubkey, merchant_pubkey)`,
+    /// migrating and removing any matching same-scope legacy bare `order_id` row.
+    pub async fn save_order_scoped(&self, order: &ShopOrder) -> Result<(), String> {
+        let key = composite_order_key_for_order(order);
+        let legacy_key = order.order_id.trim();
         #[cfg(target_arch = "wasm32")]
         {
-            self.db.put_json(STORE_SHOP_ORDERS, &order.order_id, order).await
+            let remove_legacy = !legacy_key.is_empty()
+                && legacy_key != key
+                && self
+                    .db
+                    .get_json::<ShopOrder>(STORE_SHOP_ORDERS, legacy_key)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|old| {
+                        order_matches_scope(
+                            &old,
+                            &order.order_id,
+                            &order.buyer_pubkey,
+                            &order.merchant_pubkey,
+                        )
+                    });
+            let mut writing = self.db.writing(&[STORE_SHOP_ORDERS])?;
+            writing.put_json(STORE_SHOP_ORDERS, &key, order)?;
+            if remove_legacy {
+                writing.delete(STORE_SHOP_ORDERS, legacy_key)?;
+            }
+            writing.commit(STORE_SHOP_ORDERS).await
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
             let json = {
                 let mut guard = self.orders.lock().unwrap_or_else(|e| e.into_inner());
-                guard.insert(order.order_id.clone(), order.clone());
+                if !legacy_key.is_empty()
+                    && legacy_key != key
+                    && guard.get(legacy_key).is_some_and(|old| {
+                        order_matches_scope(
+                            old,
+                            &order.order_id,
+                            &order.buyer_pubkey,
+                            &order.merchant_pubkey,
+                        )
+                    })
+                {
+                    guard.remove(legacy_key);
+                }
+                guard.insert(key, order.clone());
+                serde_json::to_string(&*guard)
+                    .map_err(|e| format!("Failed to serialize shop orders: {e}"))?
+            };
+            crate::platform::secure_storage::set_blob(&self.orders_blob_key, &json).await
+        }
+    }
+
+    /// Look up a single order by composite `(order_id, buyer_pubkey, merchant_pubkey)` key,
+    /// falling back cleanly to a verified matching legacy bare-`order_id` row if present.
+    pub async fn get_order_scoped(
+        &self,
+        order_id: &str,
+        buyer_pubkey: &str,
+        merchant_pubkey: &str,
+    ) -> Result<Option<ShopOrder>, String> {
+        let key = composite_order_key(order_id, buyer_pubkey, merchant_pubkey);
+        let legacy_key = order_id.trim();
+        #[cfg(target_arch = "wasm32")]
+        {
+            if let Some(found) = self.db.get_json::<ShopOrder>(STORE_SHOP_ORDERS, &key).await? {
+                return Ok(Some(found));
+            }
+            if !legacy_key.is_empty() && legacy_key != key {
+                let legacy = self
+                    .db
+                    .get_json::<ShopOrder>(STORE_SHOP_ORDERS, legacy_key)
+                    .await?;
+                return Ok(legacy.filter(|o| {
+                    order_matches_scope(o, order_id, buyer_pubkey, merchant_pubkey)
+                }));
+            }
+            Ok(None)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let guard = self.orders.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(found) = guard.get(&key) {
+                return Ok(Some(found.clone()));
+            }
+            if !legacy_key.is_empty() && legacy_key != key {
+                return Ok(guard
+                    .get(legacy_key)
+                    .filter(|o| order_matches_scope(o, order_id, buyer_pubkey, merchant_pubkey))
+                    .cloned());
+            }
+            Ok(None)
+        }
+    }
+
+    /// Delete a single scoped order by `(order_id, buyer_pubkey, merchant_pubkey)` (plus
+    /// any matching same-scope legacy bare-`order_id` row).
+    pub async fn delete_order_scoped(
+        &self,
+        order_id: &str,
+        buyer_pubkey: &str,
+        merchant_pubkey: &str,
+    ) -> Result<(), String> {
+        let key = composite_order_key(order_id, buyer_pubkey, merchant_pubkey);
+        let legacy_key = order_id.trim();
+        #[cfg(target_arch = "wasm32")]
+        {
+            let remove_legacy = !legacy_key.is_empty()
+                && legacy_key != key
+                && self
+                    .db
+                    .get_json::<ShopOrder>(STORE_SHOP_ORDERS, legacy_key)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|old| {
+                        order_matches_scope(&old, order_id, buyer_pubkey, merchant_pubkey)
+                    });
+            let mut writing = self.db.writing(&[STORE_SHOP_ORDERS])?;
+            writing.delete(STORE_SHOP_ORDERS, &key)?;
+            if remove_legacy {
+                writing.delete(STORE_SHOP_ORDERS, legacy_key)?;
+            }
+            writing.commit(STORE_SHOP_ORDERS).await
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let json = {
+                let mut guard = self.orders.lock().unwrap_or_else(|e| e.into_inner());
+                guard.remove(&key);
+                if !legacy_key.is_empty()
+                    && legacy_key != key
+                    && guard.get(legacy_key).is_some_and(|old| {
+                        order_matches_scope(old, order_id, buyer_pubkey, merchant_pubkey)
+                    })
+                {
+                    guard.remove(legacy_key);
+                }
                 serde_json::to_string(&*guard)
                     .map_err(|e| format!("Failed to serialize shop orders: {e}"))?
             };
@@ -222,19 +510,137 @@ impl ShopDatabase {
     pub async fn get_all_orders(&self) -> Result<Vec<ShopOrder>, String> {
         #[cfg(target_arch = "wasm32")]
         {
-            self.db.get_all_json(STORE_SHOP_ORDERS).await
+            let raw: Vec<ShopOrder> = self.db.get_all_json(STORE_SHOP_ORDERS).await?;
+            Ok(deduplicate_orders_by_composite_key(raw))
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
             let guard = self.orders.lock().unwrap_or_else(|e| e.into_inner());
-            let mut list: Vec<ShopOrder> = guard.values().cloned().collect();
-            list.sort_compact_by_key(|o| std::cmp::Reverse(o.updated_at));
-            Ok(list)
+            Ok(deduplicate_orders_by_composite_key(guard.values().cloned()))
         }
     }
 
     pub async fn update_order(&self, order: &ShopOrder) -> Result<(), String> {
-        self.save_order(order).await
+        self.save_order_scoped(order).await
+    }
+
+    /// Persist a single unwrapped NIP-17 commerce rumor idempotently under
+    /// `(order_key, rumor_id)` for deterministic chronological order projection.
+    pub async fn save_order_rumor(&self, rumor: &PersistedOrderRumor) -> Result<(), String> {
+        let record_key = order_rumor_record_key(&rumor.order_key, &rumor.rumor_id);
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.db
+                .put_json(STORE_ORDER_RUMORS, &record_key, rumor)
+                .await
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let json = {
+                let mut guard = self.rumors.lock().unwrap_or_else(|e| e.into_inner());
+                guard.insert(record_key, rumor.clone());
+                serde_json::to_string(&*guard)
+                    .map_err(|e| format!("Failed to serialize shop order rumors: {e}"))?
+            };
+            crate::platform::secure_storage::set_blob(&self.rumors_blob_key, &json).await
+        }
+    }
+
+    /// Check whether `(order_key, rumor_id)` is already present in the durable rumor log.
+    pub async fn has_order_rumor(&self, order_key: &str, rumor_id: &str) -> Result<bool, String> {
+        let record_key = order_rumor_record_key(order_key, rumor_id);
+        #[cfg(target_arch = "wasm32")]
+        {
+            Ok(self.db.get(STORE_ORDER_RUMORS, &record_key).await?.is_some())
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let guard = self.rumors.lock().unwrap_or_else(|e| e.into_inner());
+            Ok(guard.contains_key(&record_key))
+        }
+    }
+
+    /// Load all persisted commerce rumors for one scoped `order_key`, sorted
+    /// deterministically by `(created_at, rumor_id)` ascending.
+    pub async fn load_order_rumors_for_key(
+        &self,
+        order_key: &str,
+    ) -> Result<Vec<PersistedOrderRumor>, String> {
+        let target = order_key.trim();
+        let mut list: Vec<PersistedOrderRumor> = {
+            #[cfg(target_arch = "wasm32")]
+            {
+                let all: Vec<PersistedOrderRumor> = self.db.get_all_json(STORE_ORDER_RUMORS).await?;
+                all.into_iter()
+                    .filter(|r| r.order_key.trim() == target)
+                    .collect()
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let guard = self.rumors.lock().unwrap_or_else(|e| e.into_inner());
+                guard
+                    .values()
+                    .filter(|r| r.order_key.trim() == target)
+                    .cloned()
+                    .collect()
+            }
+        };
+        sort_order_rumors_chronologically(&mut list);
+        Ok(list)
+    }
+
+    /// Load every persisted commerce rumor across all orders, sorted
+    /// deterministically by `(created_at, rumor_id)` ascending.
+    pub async fn load_all_order_rumors(&self) -> Result<Vec<PersistedOrderRumor>, String> {
+        let mut list: Vec<PersistedOrderRumor> = {
+            #[cfg(target_arch = "wasm32")]
+            {
+                self.db.get_all_json(STORE_ORDER_RUMORS).await?
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let guard = self.rumors.lock().unwrap_or_else(|e| e.into_inner());
+                guard.values().cloned().collect()
+            }
+        };
+        sort_order_rumors_chronologically(&mut list);
+        Ok(list)
+    }
+
+    /// Delete every persisted commerce rumor belonging to `order_key`.
+    pub async fn delete_order_rumors(&self, order_key: &str) -> Result<(), String> {
+        let target = order_key.trim();
+        #[cfg(target_arch = "wasm32")]
+        {
+            let prefix = format!("{target}::");
+            let keys = self.db.get_all_keys(STORE_ORDER_RUMORS).await?;
+            let to_delete: Vec<String> = keys
+                .into_iter()
+                .filter(|k| k.starts_with(&prefix))
+                .collect();
+            if to_delete.is_empty() {
+                return Ok(());
+            }
+            let mut writing = self.db.writing(&[STORE_ORDER_RUMORS])?;
+            for k in &to_delete {
+                writing.delete(STORE_ORDER_RUMORS, k)?;
+            }
+            writing.commit(STORE_ORDER_RUMORS).await
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let json = {
+                let mut guard = self.rumors.lock().unwrap_or_else(|e| e.into_inner());
+                let before = guard.len();
+                guard.retain(|_, r| r.order_key.trim() != target);
+                if guard.len() == before {
+                    return Ok(());
+                }
+                serde_json::to_string(&*guard)
+                    .map_err(|e| format!("Failed to serialize shop order rumors: {e}"))?
+            };
+            crate::platform::secure_storage::set_blob(&self.rumors_blob_key, &json).await
+        }
     }
 
     /// Persist a crash-recovery payment receipt across BTC, BCH, and Scruple.
@@ -293,49 +699,93 @@ impl ShopDatabase {
         }
     }
 
-    /// Save raw JSON for device-local-only shopper presets (never uploaded to relays).
+    /// Save raw JSON for device-local-only shopper presets encrypted at rest via
+    /// `platform::secure_storage` on ALL targets (WebCrypto AES-GCM-256 vault on Web
+    /// WASM; OS keyring / Android Keystore ChaCha20-Poly1305 on native). Never writes
+    /// plaintext shipping/contact PII into unencrypted IndexedDB.
     pub async fn save_device_local_presets_json(&self, json: &str) -> Result<(), String> {
+        crate::platform::secure_storage::set_blob(&self.presets_blob_key, json).await?;
         #[cfg(target_arch = "wasm32")]
         {
-            self.db
-                .put(STORE_SHOP_PRESETS, DEVICE_LOCAL_PRESETS_KEY, json)
-                .await
+            // Purge any legacy plaintext row from older Web IndexedDB schemas.
+            let _ = self
+                .db
+                .delete(STORE_SHOP_PRESETS, DEVICE_LOCAL_PRESETS_KEY)
+                .await;
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            crate::platform::secure_storage::set_blob(&self.presets_blob_key, json).await
-        }
+        Ok(())
     }
 
-    /// Load raw JSON for device-local-only shopper presets.
+    /// Load raw JSON for device-local-only shopper presets from encrypted
+    /// `platform::secure_storage`. On Web WASM, transparently migrates any legacy
+    /// plaintext IndexedDB entry into the encrypted WebCrypto vault and removes the
+    /// plaintext row once encryption succeeds.
     pub async fn load_device_local_presets_json(&self) -> Result<Option<String>, String> {
-        #[cfg(target_arch = "wasm32")]
-        {
-            self.db.get(STORE_SHOP_PRESETS, DEVICE_LOCAL_PRESETS_KEY).await
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            match crate::platform::secure_storage::lookup_blob(&self.presets_blob_key).await {
-                crate::platform::secure_storage::BlobLookup::Found(json) => Ok(Some(json)),
-                crate::platform::secure_storage::BlobLookup::NotFound => Ok(None),
-                crate::platform::secure_storage::BlobLookup::Error(e) => Err(e),
+        match crate::platform::secure_storage::lookup_blob(&self.presets_blob_key).await {
+            crate::platform::secure_storage::BlobLookup::Found(json) => {
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let _ = self
+                        .db
+                        .delete(STORE_SHOP_PRESETS, DEVICE_LOCAL_PRESETS_KEY)
+                        .await;
+                }
+                Ok(Some(json))
+            }
+            crate::platform::secure_storage::BlobLookup::Error(e) => Err(e),
+            crate::platform::secure_storage::BlobLookup::NotFound => {
+                #[cfg(target_arch = "wasm32")]
+                {
+                    if let Some(legacy_json) = self
+                        .db
+                        .get(STORE_SHOP_PRESETS, DEVICE_LOCAL_PRESETS_KEY)
+                        .await?
+                    {
+                        match crate::platform::secure_storage::set_blob(
+                            &self.presets_blob_key,
+                            &legacy_json,
+                        )
+                        .await
+                        {
+                            Ok(()) => {
+                                let _ = self
+                                    .db
+                                    .delete(STORE_SHOP_PRESETS, DEVICE_LOCAL_PRESETS_KEY)
+                                    .await;
+                                log::info!(
+                                    "Migrated legacy plaintext Web shopper presets into encrypted secure_storage"
+                                );
+                            }
+                            Err(e) => {
+                                log::warn!(
+                                    "Could not yet migrate legacy Web shopper presets into encrypted secure_storage: {e}"
+                                );
+                            }
+                        }
+                        return Ok(Some(legacy_json));
+                    }
+                    Ok(None)
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    Ok(None)
+                }
             }
         }
     }
 
-    /// Delete device-local shopper presets.
+    /// Delete device-local shopper presets from encrypted secure storage (and any
+    /// legacy plaintext Web IndexedDB entry).
     pub async fn clear_device_local_presets(&self) -> Result<(), String> {
+        let _ = crate::platform::secure_storage::delete_blob(&self.presets_blob_key).await;
         #[cfg(target_arch = "wasm32")]
         {
-            self.db
+            let _ = self
+                .db
                 .delete(STORE_SHOP_PRESETS, DEVICE_LOCAL_PRESETS_KEY)
-                .await
+                .await;
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let _ = crate::platform::secure_storage::delete_blob(&self.presets_blob_key).await;
-            Ok(())
-        }
+        Ok(())
     }
 
     /// Look up which `order_id` already consumed a verified payment proof fingerprint
@@ -402,4 +852,67 @@ pub fn load_persisted_cart() -> Vec<CartItem> {
 /// Delete persisted cart storage for the active account (called on logout).
 pub fn clear_persisted_cart() {
     let _ = crate::platform::storage::delete(&cart_storage_key());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_order(order_id: &str, buyer: &str, merchant: &str, updated_at: u64) -> ShopOrder {
+        ShopOrder {
+            order_id: order_id.to_string(),
+            buyer_pubkey: buyer.to_string(),
+            merchant_pubkey: merchant.to_string(),
+            updated_at,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn composite_order_key_normalizes_case_and_isolates_counterparties() {
+        let k1 = composite_order_key("ord-1", "AABB", "CCDD");
+        let k2 = composite_order_key("ord-1", "aabb", "ccdd");
+        let k3 = composite_order_key("ord-1", "eeee", "ccdd");
+        assert_eq!(k1, k2);
+        assert_ne!(k1, k3);
+        assert_eq!(k1, "v2:aabb:ccdd:ord-1");
+    }
+
+    #[test]
+    fn deduplicate_orders_preserves_distinct_buyers_sharing_order_id() {
+        let buyer_a_old = sample_order("dup-1", "aaaa", "mmmm", 100);
+        let buyer_a_new = sample_order("dup-1", "AAAA", "mmmm", 200);
+        let buyer_b = sample_order("dup-1", "bbbb", "mmmm", 150);
+
+        let deduped = deduplicate_orders_by_composite_key([buyer_a_old, buyer_b, buyer_a_new]);
+        assert_eq!(deduped.len(), 2);
+        assert_eq!(deduped[0].updated_at, 200);
+        assert_eq!(deduped[0].buyer_pubkey, "AAAA");
+        assert_eq!(deduped[1].updated_at, 150);
+        assert_eq!(deduped[1].buyer_pubkey, "bbbb");
+    }
+
+    #[test]
+    fn sort_order_rumors_chronologically_orders_by_timestamp_then_id() {
+        let key = composite_order_key("ord-9", "1111", "2222");
+        let mk = |rumor_id: &str, created_at: u64| PersistedOrderRumor {
+            order_key: key.clone(),
+            order_id: "ord-9".to_string(),
+            buyer_pubkey: "1111".to_string(),
+            merchant_pubkey: "2222".to_string(),
+            rumor_id: rumor_id.to_string(),
+            created_at,
+            sender_pubkey: "1111".to_string(),
+            kind: 16,
+            rumor_json: "{}".to_string(),
+        };
+        let mut rumors = vec![mk("ffff", 200), mk("bbbb", 100), mk("aaaa", 100)];
+        sort_order_rumors_chronologically(&mut rumors);
+        let ids: Vec<&str> = rumors.iter().map(|r| r.rumor_id.as_str()).collect();
+        assert_eq!(ids, vec!["aaaa", "bbbb", "ffff"]);
+        assert_eq!(
+            order_rumor_record_key(&key, "AAAA"),
+            format!("{key}::aaaa")
+        );
+    }
 }

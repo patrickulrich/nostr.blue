@@ -56,6 +56,8 @@ pub fn ShopMerchantOrders() -> Element {
     let mut updating = use_signal(|| false);
     let mut tracking_number = use_signal(String::new);
     let mut carrier = use_signal(String::new);
+    let mut tracking_url_input = use_signal(String::new);
+    let mut pickup_verify_input = use_signal(String::new);
     let mut payment_req_input = use_signal(String::new);
     let mut sending_payment_req = use_signal(|| false);
     // Digital delivery form state
@@ -96,7 +98,7 @@ pub fn ShopMerchantOrders() -> Element {
     let selected_order: Option<ShopOrder> = selected_order_id
         .read()
         .as_ref()
-        .and_then(|id| all_orders.iter().find(|o| &o.order_id == id).cloned());
+        .and_then(|key| shop_store::find_order_by_key_or_id(&all_orders, key).cloned());
     let has_selected = selected_order.is_some();
 
     let urgent_count = all_orders
@@ -220,20 +222,24 @@ pub fn ShopMerchantOrders() -> Element {
                                 } else {
                                     for order in shown.iter() {
                                         {
+                                            let row_key = shop_store::order_composite_key(order);
                                             let row_track = order.tracking_number.clone().unwrap_or_default();
                                             let row_carrier = order.carrier.clone().unwrap_or_default();
-                                            let row_dl_url = order.download_url.clone().unwrap_or_default();
+                                            let row_track_url = order.safe_tracking_url().unwrap_or_default();
+                                            let row_dl_url = order.safe_download_url().unwrap_or_default();
                                             let row_dl_lic = order.license_key.clone().unwrap_or_default();
                                             let row_dl_sha = order.digital_content_hash.clone().unwrap_or_default();
                                             rsx! {
                                                 OrderListRow {
-                                                    key: "so-{order.order_id}",
+                                                    key: "so-{row_key}",
                                                     order: order.clone(),
                                                     side: OrderSide::Seller,
                                                     active_compare,
                                                     on_select: move |id: String| {
                                                         tracking_number.set(row_track.clone());
                                                         carrier.set(row_carrier.clone());
+                                                        tracking_url_input.set(row_track_url.clone());
+                                                        pickup_verify_input.set(String::new());
                                                         digital_url.set(row_dl_url.clone());
                                                         digital_license.set(row_dl_lic.clone());
                                                         digital_sha256.set(row_dl_sha.clone());
@@ -271,7 +277,9 @@ pub fn ShopMerchantOrders() -> Element {
                                             );
                                             let (flow_lbl, flow_cls) = flow_kind_badge(order.flow_kind());
                                             let flow = order.flow_kind();
-                                            let oid = order.order_id.clone();
+                                            let oid = shop_store::order_composite_key(&order);
+                                            let order_id_label = order.order_id.clone();
+                                            let safe_tracking_url = order.safe_tracking_url();
                                             let reload_cb = shop_orders.reload;
                                             let dm_pk = buyer_pk.clone();
 
@@ -375,6 +383,18 @@ pub fn ShopMerchantOrders() -> Element {
                                                                 p { class: "whitespace-pre-line text-foreground", "{addr}" }
                                                             }
                                                         }
+                                                        if let Some(ref turl) = safe_tracking_url {
+                                                            div { class: "rounded-xl border border-border/60 bg-muted/20 p-3 flex items-center gap-2",
+                                                                span { class: "text-[11px] font-bold uppercase tracking-wider text-muted-foreground shrink-0", "Track Link" }
+                                                                a {
+                                                                    href: "{turl}",
+                                                                    target: "_blank",
+                                                                    rel: "noopener noreferrer",
+                                                                    class: "text-primary hover:underline truncate font-medium",
+                                                                    "{turl}"
+                                                                }
+                                                            }
+                                                        }
                                                     }
 
                                                     // Event Pickup Claim Code (for merchant verification at booth)
@@ -385,13 +405,18 @@ pub fn ShopMerchantOrders() -> Element {
                                                     if order.paid_at.is_none() && order.status == OrderStatus::Pending {
                                                         {
                                                             let oid_nwc = oid.clone();
+                                                            let memo_nwc = format!("Order {order_id_label}");
                                                             #[cfg(feature = "cashu")]
                                                             let oid_cashu = oid.clone();
+                                                            #[cfg(feature = "cashu")]
+                                                            let memo_cashu = format!("Order {order_id_label}");
                                                             let oid_req = oid.clone();
                                                             #[cfg(feature = "bch")]
                                                             let oid_bch = oid.clone();
                                                             #[cfg(feature = "scruple")]
                                                             let oid_xsl = oid.clone();
+                                                            #[cfg(feature = "scruple")]
+                                                            let oid_sp_label = order_id_label.clone();
                                                             let sats = order.amount_sats;
                                                             let is_btc = !order.is_bch() && !order.is_scruple();
                                                             rsx! {
@@ -407,10 +432,11 @@ pub fn ShopMerchantOrders() -> Element {
                                                                                 class: "inline-flex items-center gap-1.5 px-3 py-2 rounded-xl font-semibold bg-primary text-primary-foreground hover:bg-primary/90 disabled:opacity-50 cursor-pointer",
                                                                                 onclick: move |_| {
                                                                                     let o = oid_nwc.clone();
+                                                                                    let memo = memo_nwc.clone();
                                                                                     let t = toast;
                                                                                     sending_payment_req.set(true);
                                                                                     spawn(async move {
-                                                                                        match shop_store::generate_and_send_seller_nwc_invoice(&o, sats, &format!("Order {o}")).await {
+                                                                                        match shop_store::generate_and_send_seller_nwc_invoice(&o, sats, &memo).await {
                                                                                             Ok(_) => {
                                                                                                 t.success("NWC Lightning invoice sent to buyer".to_string(), ToastOptions::new().duration(Duration::from_secs(3)));
                                                                                                 reload_cb.call(());
@@ -437,11 +463,12 @@ pub fn ShopMerchantOrders() -> Element {
                                                                                             class: "inline-flex items-center gap-1.5 px-3 py-2 rounded-xl font-semibold border border-purple-500/40 bg-purple-500/10 text-purple-700 dark:text-purple-300 hover:bg-purple-500/20 disabled:opacity-50 cursor-pointer",
                                                                                             onclick: move |_| {
                                                                                                 let o = oid_cashu.clone();
+                                                                                                let memo = memo_cashu.clone();
                                                                                                 let m = mint_url.clone();
                                                                                                 let t = toast;
                                                                                                 sending_payment_req.set(true);
                                                                                                 spawn(async move {
-                                                                                                    match shop_store::generate_and_send_seller_cashu_invoice(&o, m, sats, &format!("Order {o}")).await {
+                                                                                                    match shop_store::generate_and_send_seller_cashu_invoice(&o, m, sats, &memo).await {
                                                                                                         Ok(_) => {
                                                                                                             t.success("Cashu mint Lightning invoice sent".to_string(), ToastOptions::new().duration(Duration::from_secs(3)));
                                                                                                             reload_cb.call(());
@@ -476,18 +503,27 @@ pub fn ShopMerchantOrders() -> Element {
                                                                                         class: "px-3 py-2 rounded-xl font-semibold border border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-50 cursor-pointer",
                                                                                         onclick: move |_| {
                                                                                             let o = oid_bch.clone();
+                                                                                            let t = toast;
                                                                                             sending_payment_req.set(true);
                                                                                             spawn(async move {
-                                                                                                if let Some(port) = nostrblue_core::lifecycle::shop_wallet_settlement_port()
-                                                                                                    && let Ok(addr) = port.allocate_bch_receive_address().await
-                                                                                                {
-                                                                                                    let opts = vec![OrderPaymentOption {
-                                                                                                        medium: "bch".into(),
-                                                                                                        reference: "onchain".into(),
-                                                                                                        detail: Some(addr),
-                                                                                                    }];
-                                                                                                    if shop_store::send_seller_payment_options(&o, opts).await.is_ok() {
-                                                                                                        reload_cb.call(());
+                                                                                                if let Some(port) = nostrblue_core::lifecycle::shop_wallet_settlement_port() {
+                                                                                                    match port.allocate_bch_receive_address().await {
+                                                                                                        Ok(addr) => {
+                                                                                                            // Strictly 3-element Type-2 tag (`P1-115`)
+                                                                                                            let opts = vec![OrderPaymentOption {
+                                                                                                                medium: "bch".into(),
+                                                                                                                reference: addr,
+                                                                                                                detail: None,
+                                                                                                            }];
+                                                                                                            match shop_store::send_seller_payment_options(&o, opts).await {
+                                                                                                                Ok(()) => {
+                                                                                                                    t.success("Fresh BCH address sent to buyer".to_string(), ToastOptions::new().duration(Duration::from_secs(3)));
+                                                                                                                    reload_cb.call(());
+                                                                                                                }
+                                                                                                                Err(e) => t.error(e, ToastOptions::new().duration(Duration::from_secs(4))),
+                                                                                                            }
+                                                                                                        }
+                                                                                                        Err(e) => t.error(e, ToastOptions::new().duration(Duration::from_secs(4))),
                                                                                                     }
                                                                                                 }
                                                                                                 sending_payment_req.set(false);
@@ -517,6 +553,7 @@ pub fn ShopMerchantOrders() -> Element {
                                                                                 let has_sp_connector = wallet_info.has_scruplepay_connector;
                                                                                 let order_grains = order.amount_grains.unwrap_or(0);
                                                                                 let oid_sp = oid_xsl.clone();
+                                                                                let sp_disp = oid_sp_label.clone();
                                                                                 rsx! {
                                                                                     if has_sp_connector && order_grains >= 2 {
                                                                                         button {
@@ -525,14 +562,15 @@ pub fn ShopMerchantOrders() -> Element {
                                                                                             class: "px-3 py-2 rounded-xl font-semibold bg-teal-600 hover:bg-teal-700 text-white disabled:opacity-50 cursor-pointer",
                                                                                             onclick: move |_| {
                                                                                                 let o = oid_sp.clone();
+                                                                                                let disp = sp_disp.clone();
                                                                                                 let t = toast;
                                                                                                 sending_payment_req.set(true);
                                                                                                 spawn(async move {
                                                                                                     let inv_res = match nostrblue_core::lifecycle::shop_wallet_settlement_port() {
                                                                                                         Some(port) => port.create_merchant_scruplepay_invoice(
-                                                                                                            o.clone(),
+                                                                                                            disp.clone(),
                                                                                                             order_grains,
-                                                                                                            format!("Order #{o}"),
+                                                                                                            format!("Order #{disp}"),
                                                                                                         ).await,
                                                                                                         None => Err("Scruple wallet not available".to_string()),
                                                                                                     };
@@ -560,28 +598,34 @@ pub fn ShopMerchantOrders() -> Element {
                                                                                         class: "px-3 py-2 rounded-xl font-semibold border border-teal-500/40 bg-teal-500/10 text-teal-700 dark:text-teal-300 hover:bg-teal-500/20 disabled:opacity-50 cursor-pointer",
                                                                                         onclick: move |_| {
                                                                                             let mut opts = Vec::new();
+                                                                                            // Strictly 3-element Type-2 tags (`P1-115`)
                                                                                             if let Some(ref pk) = lock_pk {
                                                                                                 for (fed_id, _) in &feds {
                                                                                                     opts.push(OrderPaymentOption {
-                                                                                                        medium: "scruple".into(),
-                                                                                                        reference: "ecash".into(),
-                                                                                                        detail: Some(format!("{fed_id}:{pk}")),
+                                                                                                        medium: "scruple_ecash".into(),
+                                                                                                        reference: format!("{fed_id}:{pk}"),
+                                                                                                        detail: None,
                                                                                                     });
                                                                                                 }
                                                                                             }
                                                                                             if let Some(ref addr) = l1_addr {
                                                                                                 opts.push(OrderPaymentOption {
-                                                                                                    medium: "scruple".into(),
-                                                                                                    reference: "onchain".into(),
-                                                                                                    detail: Some(addr.clone()),
+                                                                                                    medium: "scruple_onchain".into(),
+                                                                                                    reference: addr.clone(),
+                                                                                                    detail: None,
                                                                                                 });
                                                                                             }
                                                                                             if opts.is_empty() { return; }
                                                                                             let o = oid_xsl.clone();
+                                                                                            let t = toast;
                                                                                             sending_payment_req.set(true);
                                                                                             spawn(async move {
-                                                                                                if shop_store::send_seller_payment_options(&o, opts).await.is_ok() {
-                                                                                                    reload_cb.call(());
+                                                                                                match shop_store::send_seller_payment_options(&o, opts).await {
+                                                                                                    Ok(()) => {
+                                                                                                        t.success("Scruple payment options sent to buyer".to_string(), ToastOptions::new().duration(Duration::from_secs(3)));
+                                                                                                        reload_cb.call(());
+                                                                                                    }
+                                                                                                    Err(e) => t.error(e, ToastOptions::new().duration(Duration::from_secs(4))),
                                                                                                 }
                                                                                                 sending_payment_req.set(false);
                                                                                             });
@@ -604,7 +648,7 @@ pub fn ShopMerchantOrders() -> Element {
                                                                         input {
                                                                             r#type: "text",
                                                                             class: "flex-1 px-3 py-2 rounded-xl border border-border bg-background text-xs font-mono",
-                                                                            placeholder: "Or paste lnbc1..., creq..., bitcoincash:q..., xsl1..., scruple-ecash:..., https://pay.../i/...",
+                                                                            placeholder: "Or paste lnbc1..., lno1..., bc1..., creq..., bitcoincash:q..., xsl1..., https://pay.../i/...",
                                                                             value: "{payment_req_input}",
                                                                             oninput: move |e| payment_req_input.set(e.value()),
                                                                         }
@@ -627,21 +671,32 @@ pub fn ShopMerchantOrders() -> Element {
                                                                                                 | nostrblue_protocol::scruple_uri::ParsedScrupleInput::L1PaymentRequest { .. }
                                                                                         )
                                                                                     );
-                                                                                let method = if low.starts_with("creq") {
-                                                                                    "cashu"
+                                                                                let is_btc_addr = low.starts_with("bitcoin:")
+                                                                                    || low.starts_with("bc1")
+                                                                                    || ((req.starts_with('1') || req.starts_with('3'))
+                                                                                        && (25..=35).contains(&req.len()));
+                                                                                let method = if low.starts_with("creq") || low.starts_with("cashu:") {
+                                                                                    "ecash"
                                                                                 } else if is_scruple_req {
                                                                                     "scruple"
                                                                                 } else if nostrblue_protocol::bch_tips::normalize_cashaddr(&req).is_ok() {
                                                                                     "bch"
+                                                                                } else if is_btc_addr {
+                                                                                    "bitcoin"
                                                                                 } else {
                                                                                     "lightning"
                                                                                 };
                                                                                 let o = oid_req.clone();
+                                                                                let t = toast;
                                                                                 sending_payment_req.set(true);
                                                                                 spawn(async move {
-                                                                                    if shop_store::send_seller_payment_request(&o, method, &req).await.is_ok() {
-                                                                                        payment_req_input.set(String::new());
-                                                                                        reload_cb.call(());
+                                                                                    match shop_store::send_seller_payment_request(&o, method, &req).await {
+                                                                                        Ok(()) => {
+                                                                                            payment_req_input.set(String::new());
+                                                                                            t.success("Payment request sent to buyer".to_string(), ToastOptions::new().duration(Duration::from_secs(3)));
+                                                                                            reload_cb.call(());
+                                                                                        }
+                                                                                        Err(e) => t.error(e, ToastOptions::new().duration(Duration::from_secs(4))),
                                                                                     }
                                                                                     sending_payment_req.set(false);
                                                                                 });
@@ -751,14 +806,17 @@ pub fn ShopMerchantOrders() -> Element {
                                                                         { rsx! {} }
                                                                     }
 
-                                                                    // Scruple eCash claim + L1 Electrum verification
+                                                                     // Scruple eCash claim + ScruplePay hosted notice + L1 Electrum verification
                                                                     {
                                                                         #[cfg(feature = "scruple")]
                                                                         {
-                                                                            let is_scash = proof.starts_with("scashA");
-                                                                            let is_l1_txid = order.is_scruple()
+                                                                            let is_scruplepay_settled = proof.trim().starts_with("scruplepay_settled:");
+                                                                            let is_scash = !is_scruplepay_settled && proof.trim().starts_with("scashA");
+                                                                            let is_l1_txid = !is_scruplepay_settled
+                                                                                && order.is_scruple()
                                                                                 && proof.len() == 64
                                                                                 && proof.chars().all(|c| c.is_ascii_hexdigit());
+                                                                            let is_cancelled = order.status == OrderStatus::Cancelled;
                                                                             let p_sc = proof.clone();
                                                                             let p_l1 = proof.clone();
                                                                             let exp_g = order.amount_grains.unwrap_or(0);
@@ -767,8 +825,6 @@ pub fn ShopMerchantOrders() -> Element {
                                                                                 .scruple_ecash_option()
                                                                                 .map(|(fid, _)| vec![fid])
                                                                                 .unwrap_or_default();
-                                                                            // Never fall back to `SCRUPLE_WALLET.current_l1_address()` (breaks after address
-                                                                            // rotation — `P2-2`): require the order's stored L1 address or explicit merchant entry.
                                                                             let stored_l1_addr = order.scruple_l1_option().or_else(|| {
                                                                                 order
                                                                                     .payment_request
@@ -790,7 +846,15 @@ pub fn ShopMerchantOrders() -> Element {
                                                                                     .then_some(manual_addr_trim)
                                                                             });
                                                                             rsx! {
-                                                                                if is_scash {
+                                                                                if is_scruplepay_settled {
+                                                                                    div { class: "rounded-xl border border-teal-500/35 bg-teal-500/10 p-2.5 text-[11px] text-teal-800 dark:text-teal-200",
+                                                                                        "Hosted ScruplePay settlement reference — funds settle directly into your ScruplePay store (no raw bearer token swap required). Confirm settlement in your ScruplePay store, then click Mark Payment Verified."
+                                                                                    }
+                                                                                } else if is_scash && is_cancelled {
+                                                                                    div { class: "rounded-xl border border-destructive/40 bg-destructive/10 p-2.5 text-[11px] text-destructive font-medium",
+                                                                                        "Order is cancelled — reopen the order before claiming Scruple eCash bearer tokens."
+                                                                                    }
+                                                                                } else if is_scash {
                                                                                     button {
                                                                                         r#type: "button",
                                                                                         disabled: *scruple_verify_busy.read(),
@@ -806,7 +870,7 @@ pub fn ShopMerchantOrders() -> Element {
                                                                                                 let excluded_nfs: Vec<String> = shop_store::SELLER_ORDERS
                                                                                                     .peek()
                                                                                                     .iter()
-                                                                                                    .filter(|o| o.order_id != oid_inner)
+                                                                                                    .filter(|o| shop_store::order_composite_key(o) != oid_inner)
                                                                                                     .filter_map(|o| o.payment_proof.as_deref())
                                                                                                     .filter(|p| p.trim().starts_with("scashA"))
                                                                                                     .flat_map(|p| {
@@ -879,7 +943,7 @@ pub fn ShopMerchantOrders() -> Element {
                                                                                                         let excluded: Vec<String> = shop_store::SELLER_ORDERS
                                                                                                             .peek()
                                                                                                             .iter()
-                                                                                                            .filter(|o| o.order_id != oid_inner && o.payment_verified_at.is_some())
+                                                                                                            .filter(|o| shop_store::order_composite_key(o) != oid_inner && o.payment_verified_at.is_some())
                                                                                                             .filter_map(|o| o.payment_proof.clone())
                                                                                                             .filter(|p| p.len() == 64 && p.bytes().all(|b| b.is_ascii_hexdigit()))
                                                                                                             .collect();
@@ -916,17 +980,23 @@ pub fn ShopMerchantOrders() -> Element {
                                                                         { rsx! {} }
                                                                     }
 
-                                                                    if order.payment_verified_at.is_none() {
+                                                                    if order.payment_verified_at.is_none() && order.status != OrderStatus::Cancelled {
                                                                         button {
                                                                             r#type: "button",
                                                                             disabled: *updating.read(),
                                                                             class: "inline-flex items-center gap-1.5 px-3 py-2 rounded-xl font-semibold bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50 cursor-pointer",
                                                                             onclick: move |_| {
                                                                                 let o = oid_verify.clone();
+                                                                                let t = toast;
                                                                                 updating.set(true);
                                                                                 spawn(async move {
-                                                                                    let _ = shop_store::mark_seller_payment_verified(&o).await;
-                                                                                    reload_cb.call(());
+                                                                                    match shop_store::mark_seller_payment_verified(&o).await {
+                                                                                        Ok(()) => {
+                                                                                            t.success("Payment marked verified".to_string(), ToastOptions::new().duration(Duration::from_secs(3)));
+                                                                                            reload_cb.call(());
+                                                                                        }
+                                                                                        Err(e) => t.error(e, ToastOptions::new().duration(Duration::from_secs(4))),
+                                                                                    }
                                                                                     updating.set(false);
                                                                                 });
                                                                             },
@@ -943,62 +1013,186 @@ pub fn ShopMerchantOrders() -> Element {
                                                     div { class: "pt-3 border-t border-border/70 space-y-3 text-xs",
                                                         h3 { class: "font-bold uppercase tracking-wider text-muted-foreground", "Fulfillment Actions" }
 
-                                                        // Causal reopen for cancelled orders
+                                                        // Causal reopen for cancelled orders (`P1-153`):
+                                                        // requires real 64-hex active cancellation event ID and restores
+                                                        // pre-cancellation status (never promoting unpaid orders to Confirmed).
                                                         if order.status == OrderStatus::Cancelled {
                                                             {
                                                                 let oid_reopen = oid.clone();
-                                                                let cancel_ev_id = order
-                                                                    .timeline
-                                                                    .iter()
-                                                                    .rev()
-                                                                    .find(|t| t.status.as_deref() == Some("cancelled"))
-                                                                    .map(|t| t.event_id.clone())
-                                                                    .unwrap_or_else(|| format!("cancel:{oid}"));
-                                                                rsx! {
-                                                                    button {
-                                                                        r#type: "button",
-                                                                        disabled: *updating.read(),
-                                                                        class: "px-4 py-2 rounded-xl font-semibold bg-primary text-primary-foreground hover:bg-primary/90 disabled:opacity-50 cursor-pointer",
-                                                                        onclick: move |_| {
-                                                                            let o = oid_reopen.clone();
-                                                                            let ce = cancel_ev_id.clone();
-                                                                            updating.set(true);
-                                                                            spawn(async move {
-                                                                                let _ = shop_store::reopen_cancelled_seller_order(&o, OrderStatus::Confirmed, &ce).await;
-                                                                                reload_cb.call(());
-                                                                                updating.set(false);
-                                                                            });
-                                                                        },
-                                                                        "Reopen Order (Restore to Confirmed)"
+                                                                let causal = shop_store::resolve_order_causal_status(&order);
+                                                                let real_cancel_id = causal
+                                                                    .as_ref()
+                                                                    .and_then(|c| c.active_cancellation.as_ref())
+                                                                    .map(|a| a.event_id.clone())
+                                                                    .filter(|id| nostrblue_protocol::nip99_commerce::is_valid_nostr_event_id_hex(id));
+                                                                let is_paid = order.paid_at.is_some()
+                                                                    || order.payment_verified_at.is_some();
+                                                                let restored_status = if !is_paid {
+                                                                    OrderStatus::Pending
+                                                                } else {
+                                                                    causal
+                                                                        .as_ref()
+                                                                        .and_then(|c| c.pre_cancel_status.as_deref())
+                                                                        .and_then(OrderStatus::from_str)
+                                                                        .filter(|st| *st != OrderStatus::Cancelled)
+                                                                        .unwrap_or(OrderStatus::Confirmed)
+                                                                };
+                                                                let restored_label = restored_status.as_str();
+                                                                if let Some(cancel_ev_id) = real_cancel_id {
+                                                                    rsx! {
+                                                                        button {
+                                                                            r#type: "button",
+                                                                            disabled: *updating.read(),
+                                                                            class: "px-4 py-2 rounded-xl font-semibold bg-primary text-primary-foreground hover:bg-primary/90 disabled:opacity-50 cursor-pointer",
+                                                                            onclick: move |_| {
+                                                                                let o = oid_reopen.clone();
+                                                                                let ce = cancel_ev_id.clone();
+                                                                                let t = toast;
+                                                                                updating.set(true);
+                                                                                spawn(async move {
+                                                                                    match shop_store::reopen_cancelled_seller_order(&o, restored_status, &ce).await {
+                                                                                        Ok(()) => {
+                                                                                            t.success(format!("Order reopened ({})", restored_status.as_str()), ToastOptions::new().duration(Duration::from_secs(3)));
+                                                                                            reload_cb.call(());
+                                                                                        }
+                                                                                        Err(e) => t.error(e, ToastOptions::new().duration(Duration::from_secs(4))),
+                                                                                    }
+                                                                                    updating.set(false);
+                                                                                });
+                                                                            },
+                                                                            "Reopen Order (Restore to {restored_label})"
+                                                                        }
+                                                                    }
+                                                                } else {
+                                                                    rsx! {
+                                                                        p { class: "text-[11px] text-muted-foreground bg-muted/40 rounded-xl px-3 py-2",
+                                                                            "Cannot causally reopen this order because no verified 64-hex cancellation event ID is recorded."
+                                                                        }
                                                                     }
                                                                 }
                                                             }
                                                         } else if flow == OrderFlowKind::EventPickup {
-                                                            // Event Market Pickup Handoff buttons
-                                                            div { class: "flex flex-wrap gap-2",
-                                                                for (ev_code, lbl, cls) in [
-                                                                    ("future_market_ready", "Mark Ready for Pickup", "bg-primary text-primary-foreground"),
-                                                                    ("future_market_handed_out", "Handed Out / Complete", "bg-emerald-600 text-white"),
-                                                                    ("future_market_revoked", "Revoke Pickup Slot", "border border-destructive/40 text-destructive"),
-                                                                ] {
-                                                                    {
-                                                                        let o = oid.clone();
-                                                                        rsx! {
+                                                            // Event Market Pickup Handoff with payment/terminal guards (`P1-153`)
+                                                            // and cryptographic buyer QR/preimage verification (`P1-164`).
+                                                            {
+                                                                let event_payment_verified = order.payment_verified_at.is_some()
+                                                                    || matches!(order.status, OrderStatus::Confirmed | OrderStatus::Processing);
+                                                                let requires_claim_preimage = order.pickup_receipt_commitment.is_some()
+                                                                    || order.pickup_claim_ref.is_some();
+                                                                let o_ready = oid.clone();
+                                                                let o_hand = oid.clone();
+                                                                let o_revoke = oid.clone();
+                                                                rsx! {
+                                                                    if order.status == OrderStatus::Completed {
+                                                                        div { class: "rounded-xl border border-emerald-500/35 bg-emerald-500/10 p-3 text-emerald-700 dark:text-emerald-300 font-semibold",
+                                                                            "Event Market pickup completed and handed out."
+                                                                        }
+                                                                    } else {
+                                                                        if !event_payment_verified {
+                                                                            div { class: "rounded-xl border border-amber-500/35 bg-amber-500/10 p-2.5 text-[11px] text-amber-800 dark:text-amber-200",
+                                                                                "Verify payment before marking this Event Market order ready for pickup or handing it out."
+                                                                            }
+                                                                        }
+                                                                        div { class: "flex flex-wrap gap-2",
                                                                             button {
-                                                                                key: "eh-{ev_code}",
                                                                                 r#type: "button",
-                                                                                disabled: *updating.read(),
-                                                                                class: "px-3.5 py-2 rounded-xl font-semibold transition disabled:opacity-50 cursor-pointer {cls}",
+                                                                                disabled: *updating.read() || !event_payment_verified,
+                                                                                class: "px-3.5 py-2 rounded-xl font-semibold transition disabled:opacity-50 cursor-pointer bg-primary text-primary-foreground",
                                                                                 onclick: move |_| {
-                                                                                    let o_c = o.clone();
+                                                                                    let o_c = o_ready.clone();
+                                                                                    let t = toast;
                                                                                     updating.set(true);
                                                                                     spawn(async move {
-                                                                                        let _ = shop_store::send_event_handoff_update(&o_c, ev_code, Some(lbl)).await;
-                                                                                        reload_cb.call(());
+                                                                                        match shop_store::send_event_handoff_update(&o_c, "future_market_ready", Some("Mark Ready for Pickup")).await {
+                                                                                            Ok(()) => {
+                                                                                                t.success("Marked ready for Event Market pickup".to_string(), ToastOptions::new().duration(Duration::from_secs(3)));
+                                                                                                reload_cb.call(());
+                                                                                            }
+                                                                                            Err(e) => t.error(e, ToastOptions::new().duration(Duration::from_secs(4))),
+                                                                                        }
                                                                                         updating.set(false);
                                                                                     });
                                                                                 },
-                                                                                "{lbl}"
+                                                                                "Mark Ready for Pickup"
+                                                                            }
+                                                                            button {
+                                                                                r#type: "button",
+                                                                                disabled: *updating.read(),
+                                                                                class: "px-3.5 py-2 rounded-xl font-semibold transition disabled:opacity-50 cursor-pointer border border-destructive/40 text-destructive",
+                                                                                onclick: move |_| {
+                                                                                    let o_c = o_revoke.clone();
+                                                                                    let t = toast;
+                                                                                    updating.set(true);
+                                                                                    spawn(async move {
+                                                                                        match shop_store::send_event_handoff_update(&o_c, "future_market_revoked", Some("Revoke Pickup Slot")).await {
+                                                                                            Ok(()) => {
+                                                                                                t.success("Pickup handoff slot revoked".to_string(), ToastOptions::new().duration(Duration::from_secs(3)));
+                                                                                                reload_cb.call(());
+                                                                                            }
+                                                                                            Err(e) => t.error(e, ToastOptions::new().duration(Duration::from_secs(4))),
+                                                                                        }
+                                                                                        updating.set(false);
+                                                                                    });
+                                                                                },
+                                                                                "Revoke Pickup Slot"
+                                                                            }
+                                                                        }
+                                                                        div { class: "rounded-2xl border border-emerald-500/30 bg-emerald-500/5 p-3 space-y-2",
+                                                                            if requires_claim_preimage {
+                                                                                p { class: "text-[11px] font-semibold text-emerald-800 dark:text-emerald-200",
+                                                                                    "Verify Buyer Pickup QR / Claim Secret Before Handout"
+                                                                                }
+                                                                                input {
+                                                                                    r#type: "text",
+                                                                                    class: "w-full px-3 py-2 rounded-xl border border-border bg-background text-xs font-mono",
+                                                                                    placeholder: "Scan or paste buyer's pickup QR payload or secret preimage...",
+                                                                                    value: "{pickup_verify_input}",
+                                                                                    oninput: move |e| pickup_verify_input.set(e.value()),
+                                                                                }
+                                                                            }
+                                                                            button {
+                                                                                r#type: "button",
+                                                                                disabled: *updating.read()
+                                                                                    || !event_payment_verified
+                                                                                    || (requires_claim_preimage && pickup_verify_input.read().trim().is_empty()),
+                                                                                class: "w-full px-3.5 py-2 rounded-xl font-semibold transition disabled:opacity-50 cursor-pointer bg-emerald-600 text-white hover:bg-emerald-700",
+                                                                                onclick: move |_| {
+                                                                                    let o_c = o_hand.clone();
+                                                                                    let qr_val = pickup_verify_input.read().trim().to_string();
+                                                                                    let t = toast;
+                                                                                    updating.set(true);
+                                                                                    spawn(async move {
+                                                                                        let res = if requires_claim_preimage {
+                                                                                            shop_store::verify_and_hand_out_event_order(
+                                                                                                &o_c,
+                                                                                                &qr_val,
+                                                                                                Some("Handed out at Event Market"),
+                                                                                            )
+                                                                                            .await
+                                                                                        } else {
+                                                                                            shop_store::send_event_handoff_update(
+                                                                                                &o_c,
+                                                                                                "future_market_handed_out",
+                                                                                                Some("Handed out at Event Market"),
+                                                                                            )
+                                                                                            .await
+                                                                                        };
+                                                                                        match res {
+                                                                                            Ok(()) => {
+                                                                                                pickup_verify_input.set(String::new());
+                                                                                                t.success("Pickup preimage verified & order marked handed out".to_string(), ToastOptions::new().duration(Duration::from_secs(3)));
+                                                                                                reload_cb.call(());
+                                                                                            }
+                                                                                            Err(e) => t.error(e, ToastOptions::new().duration(Duration::from_secs(4))),
+                                                                                        }
+                                                                                        updating.set(false);
+                                                                                    });
+                                                                                },
+                                                                                if requires_claim_preimage {
+                                                                                    "Verify Pickup QR & Hand Out"
+                                                                                } else {
+                                                                                    "Handed Out / Complete"
+                                                                                }
                                                                             }
                                                                         }
                                                                     }
@@ -1046,14 +1240,20 @@ pub fn ShopMerchantOrders() -> Element {
                                                                             class: "w-full py-2.5 rounded-xl font-semibold bg-primary text-primary-foreground hover:bg-primary/90 disabled:opacity-50 cursor-pointer",
                                                                             onclick: move |_| {
                                                                                 let o = oid_dig.clone();
+                                                                                let t = toast;
                                                                                 let url = { let s = digital_url.read().trim().to_string(); (!s.is_empty()).then_some(s) };
                                                                                 let lic = { let s = digital_license.read().trim().to_string(); (!s.is_empty()).then_some(s) };
                                                                                 let sha = { let s = digital_sha256.read().trim().to_string(); (!s.is_empty()).then_some(s) };
                                                                                 let note = { let s = digital_note.read().trim().to_string(); (!s.is_empty()).then_some(s) };
                                                                                 updating.set(true);
                                                                                 spawn(async move {
-                                                                                    let _ = shop_store::deliver_digital_order(&o, url, lic, sha, note).await;
-                                                                                    reload_cb.call(());
+                                                                                    match shop_store::deliver_digital_order(&o, url, lic, sha, note).await {
+                                                                                        Ok(()) => {
+                                                                                            t.success("Digital delivery sent to buyer".to_string(), ToastOptions::new().duration(Duration::from_secs(3)));
+                                                                                            reload_cb.call(());
+                                                                                        }
+                                                                                        Err(e) => t.error(e, ToastOptions::new().duration(Duration::from_secs(4))),
+                                                                                    }
                                                                                     updating.set(false);
                                                                                 });
                                                                             },
@@ -1076,10 +1276,16 @@ pub fn ShopMerchantOrders() -> Element {
                                                                                     class: "px-3.5 py-2 rounded-xl font-semibold bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50 cursor-pointer",
                                                                                     onclick: move |_| {
                                                                                         let o_c = o.clone();
+                                                                                        let t = toast;
                                                                                         updating.set(true);
                                                                                         spawn(async move {
-                                                                                            let _ = shop_store::update_order_status(&o_c, OrderStatus::Confirmed, None, None, None).await;
-                                                                                            reload_cb.call(());
+                                                                                            match shop_store::update_order_status(&o_c, OrderStatus::Confirmed, None, None, None).await {
+                                                                                                Ok(()) => {
+                                                                                                    t.success("Order confirmed".to_string(), ToastOptions::new().duration(Duration::from_secs(3)));
+                                                                                                    reload_cb.call(());
+                                                                                                }
+                                                                                                Err(e) => t.error(e, ToastOptions::new().duration(Duration::from_secs(4))),
+                                                                                            }
                                                                                             updating.set(false);
                                                                                         });
                                                                                     },
@@ -1098,10 +1304,16 @@ pub fn ShopMerchantOrders() -> Element {
                                                                                     class: "px-3.5 py-2 rounded-xl font-semibold bg-primary text-primary-foreground hover:bg-primary/90 disabled:opacity-50 cursor-pointer",
                                                                                     onclick: move |_| {
                                                                                         let o_c = o.clone();
+                                                                                        let t = toast;
                                                                                         updating.set(true);
                                                                                         spawn(async move {
-                                                                                            let _ = shop_store::update_order_status(&o_c, OrderStatus::Processing, None, None, None).await;
-                                                                                            reload_cb.call(());
+                                                                                            match shop_store::update_order_status(&o_c, OrderStatus::Processing, None, None, None).await {
+                                                                                                Ok(()) => {
+                                                                                                    t.success("Order marked processing".to_string(), ToastOptions::new().duration(Duration::from_secs(3)));
+                                                                                                    reload_cb.call(());
+                                                                                                }
+                                                                                                Err(e) => t.error(e, ToastOptions::new().duration(Duration::from_secs(4))),
+                                                                                            }
                                                                                             updating.set(false);
                                                                                         });
                                                                                     },
@@ -1120,10 +1332,16 @@ pub fn ShopMerchantOrders() -> Element {
                                                                                     class: "px-3.5 py-2 rounded-xl font-semibold border border-destructive/40 text-destructive hover:bg-destructive/10 disabled:opacity-50 cursor-pointer",
                                                                                     onclick: move |_| {
                                                                                         let o_c = o.clone();
+                                                                                        let t = toast;
                                                                                         updating.set(true);
                                                                                         spawn(async move {
-                                                                                            let _ = shop_store::update_order_status(&o_c, OrderStatus::Cancelled, None, None, None).await;
-                                                                                            reload_cb.call(());
+                                                                                            match shop_store::update_order_status(&o_c, OrderStatus::Cancelled, None, None, None).await {
+                                                                                                Ok(()) => {
+                                                                                                    t.success("Order cancelled".to_string(), ToastOptions::new().duration(Duration::from_secs(3)));
+                                                                                                    reload_cb.call(());
+                                                                                                }
+                                                                                                Err(e) => t.error(e, ToastOptions::new().duration(Duration::from_secs(4))),
+                                                                                            }
                                                                                             updating.set(false);
                                                                                         });
                                                                                     },
@@ -1154,6 +1372,13 @@ pub fn ShopMerchantOrders() -> Element {
                                                                                     oninput: move |e| carrier.set(e.value()),
                                                                                 }
                                                                             }
+                                                                            input {
+                                                                                r#type: "url",
+                                                                                class: "w-full px-3 py-2 rounded-xl border border-border bg-background text-xs",
+                                                                                placeholder: "Tracking URL (optional, https://...)",
+                                                                                value: "{tracking_url_input}",
+                                                                                oninput: move |e| tracking_url_input.set(e.value()),
+                                                                            }
                                                                             div { class: "flex flex-wrap gap-2",
                                                                                 button {
                                                                                     r#type: "button",
@@ -1161,12 +1386,28 @@ pub fn ShopMerchantOrders() -> Element {
                                                                                     class: "px-4 py-2 rounded-xl font-semibold bg-primary text-primary-foreground hover:bg-primary/90 disabled:opacity-50 cursor-pointer",
                                                                                     onclick: move |_| {
                                                                                         let o_c = o_ship.clone();
+                                                                                        let t = toast;
                                                                                         let trk = { let s = tracking_number.read().trim().to_string(); (!s.is_empty()).then_some(s) };
                                                                                         let car = { let s = carrier.read().trim().to_string(); (!s.is_empty()).then_some(s) };
+                                                                                        let turl = { let s = tracking_url_input.read().trim().to_string(); (!s.is_empty()).then_some(s) };
                                                                                         updating.set(true);
                                                                                         spawn(async move {
-                                                                                            let _ = shop_store::update_order_status(&o_c, OrderStatus::Processing, Some(ShippingStatus::Shipped), trk, car).await;
-                                                                                            reload_cb.call(());
+                                                                                            match shop_store::update_order_status_with_tracking_url(
+                                                                                                &o_c,
+                                                                                                OrderStatus::Processing,
+                                                                                                Some(ShippingStatus::Shipped),
+                                                                                                trk,
+                                                                                                car,
+                                                                                                turl,
+                                                                                            )
+                                                                                            .await
+                                                                                            {
+                                                                                                Ok(()) => {
+                                                                                                    t.success("Shipping & tracking sent to buyer".to_string(), ToastOptions::new().duration(Duration::from_secs(3)));
+                                                                                                    reload_cb.call(());
+                                                                                                }
+                                                                                                Err(e) => t.error(e, ToastOptions::new().duration(Duration::from_secs(4))),
+                                                                                            }
                                                                                             updating.set(false);
                                                                                         });
                                                                                     },
@@ -1178,10 +1419,16 @@ pub fn ShopMerchantOrders() -> Element {
                                                                                     class: "px-4 py-2 rounded-xl font-semibold bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50 cursor-pointer",
                                                                                     onclick: move |_| {
                                                                                         let o_c = o_del.clone();
+                                                                                        let t = toast;
                                                                                         updating.set(true);
                                                                                         spawn(async move {
-                                                                                            let _ = shop_store::update_order_status(&o_c, OrderStatus::Completed, Some(ShippingStatus::Delivered), None, None).await;
-                                                                                            reload_cb.call(());
+                                                                                            match shop_store::update_order_status(&o_c, OrderStatus::Completed, Some(ShippingStatus::Delivered), None, None).await {
+                                                                                                Ok(()) => {
+                                                                                                    t.success("Order marked delivered & complete".to_string(), ToastOptions::new().duration(Duration::from_secs(3)));
+                                                                                                    reload_cb.call(());
+                                                                                                }
+                                                                                                Err(e) => t.error(e, ToastOptions::new().duration(Duration::from_secs(4))),
+                                                                                            }
                                                                                             updating.set(false);
                                                                                         });
                                                                                     },

@@ -920,14 +920,16 @@ impl PrefsBlob for UserPrefsBlob {
             }
         }
 
-        // Encrypted shopper presets — restore ONLY from authoritative encrypted relay/live blobs,
-        // never from plaintext localStorage cache.
-        if !matches!(source, BlobSource::Cache)
-            && let Some(ref remote_presets) = self.shopper_presets
-        {
+        // Encrypted shopper presets — restore/clear ONLY from authoritative encrypted
+        // relay/live blobs, never from plaintext localStorage cache. Propagate explicit
+        // `None` as `Value::Null` so remote deletion or `device_local_only` opt-out clears
+        // previously synced PII instead of resurrecting it across devices.
+        if !matches!(source, BlobSource::Cache) {
             nostrblue_core::lifecycle::apply_vertical_prefs_json(
                 "shopper_presets",
-                remote_presets.clone(),
+                self.shopper_presets
+                    .clone()
+                    .unwrap_or(serde_json::Value::Null),
                 true,
             );
         }

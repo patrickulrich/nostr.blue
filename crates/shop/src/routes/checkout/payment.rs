@@ -1,24 +1,37 @@
 //! Checkout Step 3: Multi-Merchant Multi-Asset Payment Execution (`payment.rs`).
 //!
-//! - Evaluates `WalletRailPicker` across ALL merchants in the batch (fixing the single-merchant bug)
-//! - Uses shared `LightningInvoicePanel` for QR/Copy/instant-pay fallback
-//! - Persists multi-asset crash-recovery receipts inside encrypted `ShopDatabase`
+//! - Synchronous click-race lock + durable per-order claim lock (`platform::storage`)
+//!   with deterministic `order_id_override` (`P1-26`)
+//! - Runs settlement & Kind-16 order submission in `spawn_forever_catch_unwind` with
+//!   unmount-safe `.try_write()`/`.try_peek()` guards so navigating away mid-payment
+//!   never cancels order submission after funds leave (`P1-26`)
+//! - Evaluates `WalletRailPicker` across ALL merchants including Cashu mint intersection
+//!   AND Scruple federation intersection (`P1-26`)
+//! - Supports both `lud16` and `lud06` LNURL endpoints (`P1-166`)
+//! - Settles Event Market organizer fees prior to merchant principal settlement, blocks
+//!   direct Pay-Later bypass while an organizer fee is active, and attaches verified v2
+//!   Event Market tags & organizer fee proofs (`P1-161`, `P1-163`, `P1-165`)
+//! - Passes real per-merchant `payment_method_override`, `payment_reference_override`,
+//!   and full canonical `30406:` shipping metadata to both paid AND Pay-Later orders
+//!   (`P1-26`, `P1-116`)
 //! - Enforces Play Store feature isolation (`cashu`, `bch`, `scruple`, `spark`, `external_payment_uris`)
 
 use super::state::{
-    btc_checkout_cashu_target, check_merchant_invoice, clear_persisted_receipts_db,
-    persist_merchant_receipt_db, proofs_by_merchant, scruple_proofs_by_merchant, CheckoutFormState,
-    CheckoutFormStateStoreExt, CheckoutStep, MerchantPayment,
+    btc_checkout_cashu_target, check_merchant_invoice, checkout_batch_fingerprint,
+    clear_persisted_receipts_db, persist_merchant_receipt_db, persist_organizer_fee_receipt_db,
+    proofs_by_merchant, scruple_checkout_ecash_target, scruple_proofs_by_merchant,
+    CheckoutFormState, CheckoutFormStateStoreExt, CheckoutStep, MerchantPayment,
 };
 use crate::components::icons::{AlertTriangleIcon, CheckCircleIcon, ShieldIcon};
 use crate::components::{CopyButton, LightningInvoicePanel, QrCodeSvg, WalletRailPicker};
+use crate::platform::spawn::spawn_forever_catch_unwind;
 use crate::services::lnurl;
 use crate::services::payments::asset::PaymentAsset;
 use crate::services::payments::coordinator::{self, CoordinatorPayOutcome, PaymentTarget};
 use crate::stores::nwc_store::{self, NwcPayOutcome};
 use crate::stores::shop_database::PersistedShopReceipt;
 use crate::stores::shop_store::{
-    self, create_bch_shop_order_with_proofs, create_pay_later_order,
+    self, create_bch_shop_order_with_proofs, create_pay_later_order_with_meta,
     create_scruple_shop_order_with_proofs, create_shop_order_with_proofs,
 };
 use crate::utils::format::format_sats_with_separator;
@@ -29,25 +42,291 @@ use nostrblue_protocol::bch_tips::format_bch_auto;
 use nostrblue_protocol::bch_uri::format_bch_payment_uri;
 use nostrblue_protocol::scruple_tips::format_scruple_auto;
 use nostrblue_protocol::wallet_keys::rail_ids;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+/// Durable per-order checkout claim lock persisted before ANY wallet/LNURL I/O (`P1-26`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct CheckoutClaimLock {
+    fingerprint: String,
+    order_id: String,
+    claimed_at: u64,
+}
+
+fn claim_lock_storage_key(fingerprint: &str) -> String {
+    let scope = crate::stores::nostr_client::get_cached_pubkey()
+        .map(|pk| pk.to_hex().to_ascii_lowercase())
+        .unwrap_or_else(|_| "anon".to_string());
+    format!("shop_checkout_claim_v1:{scope}:{fingerprint}")
+}
+
+fn deterministic_order_id_for_fingerprint(fingerprint: &str) -> String {
+    let prefix: String = fingerprint.chars().take(24).collect();
+    format!("ord-{prefix}")
+}
+
+fn read_claim_lock(fingerprint: &str) -> Option<CheckoutClaimLock> {
+    let key = claim_lock_storage_key(fingerprint);
+    crate::platform::storage::get::<CheckoutClaimLock>(&key).ok()
+}
+
+fn acquire_or_resume_claim_lock(
+    fingerprint: &str,
+    allow_existing_resume: bool,
+) -> Result<CheckoutClaimLock, CheckoutClaimLock> {
+    if let Some(existing) = read_claim_lock(fingerprint) {
+        if allow_existing_resume {
+            return Ok(existing);
+        }
+        return Err(existing);
+    }
+    let lock = CheckoutClaimLock {
+        fingerprint: fingerprint.to_string(),
+        order_id: deterministic_order_id_for_fingerprint(fingerprint),
+        claimed_at: crate::platform::timestamp::now_secs(),
+    };
+    let key = claim_lock_storage_key(fingerprint);
+    if let Err(e) = crate::platform::storage::set(&key, &lock) {
+        log::warn!("Failed to persist checkout claim lock: {e}");
+    } else if let Err(e) = crate::platform::storage::flush() {
+        log::warn!("Failed to flush checkout claim lock: {e}");
+    }
+    Ok(lock)
+}
+
+fn clear_claim_lock(fingerprint: &str) {
+    let key = claim_lock_storage_key(fingerprint);
+    let _ = crate::platform::storage::delete(&key);
+    let _ = crate::platform::storage::flush();
+}
+
+/// Unmount-safe `Signal` setter for detached `spawn_forever_catch_unwind` tasks (`P1-26`).
+fn try_set<T: 'static>(mut sig: Signal<T>, value: T) {
+    if let Ok(mut w) = sig.try_write() {
+        *w = value;
+    }
+}
+
+/// Fetch a BOLT11 invoice from EITHER a `lud16` Lightning Address (`user@domain`)
+/// OR a `lud06` bech32 LNURL-pay string (`lnurl1...`) (`P1-166`).
+async fn fetch_lnurl_invoice(
+    target: &str,
+    amount_sats: u64,
+    comment: Option<&str>,
+) -> Result<String, String> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Err("No Lightning address or LNURL configured".to_string());
+    }
+    if trimmed.to_ascii_lowercase().starts_with("lnurl1") {
+        let url = lnurl::decode_lud06(trimmed).map_err(|e| e.to_string())?;
+        let pay_info = lnurl::fetch_lnurl_pay_info_simple(&url)
+            .await
+            .map_err(|e| e.to_string())?;
+        let amount_msats = amount_sats
+            .checked_mul(1_000)
+            .ok_or_else(|| "Invoice amount overflow".to_string())?;
+        if amount_msats == 0
+            || amount_msats < pay_info.min_sendable
+            || amount_msats > pay_info.max_sendable
+        {
+            return Err(format!(
+                "Amount ({amount_sats} sats) is outside recipient LNURL limits ({}..={} sats)",
+                pay_info.min_sendable.div_ceil(1_000),
+                pay_info.max_sendable / 1_000
+            ));
+        }
+        let resp = lnurl::request_simple_invoice(&pay_info.callback, amount_msats, comment)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(resp.pr)
+    } else {
+        lnurl::get_invoice_from_lud16(trimmed, amount_sats, comment)
+            .await
+            .map_err(|e| e.to_string())
+    }
+}
+
+enum Bolt11PayResult {
+    Paid { proof: String },
+    Ambiguous { reason: String },
+    Failed { reason: String },
+    ManualQrRequired,
+}
+
+#[cfg_attr(not(any(feature = "spark", feature = "cashu")), allow(unused_variables))]
+async fn try_pay_bolt11_via_rail(
+    rail: &str,
+    amount_sats: u64,
+    invoice: &str,
+    payment_hash: &str,
+    recipient_pk: Option<&str>,
+) -> Bolt11PayResult {
+    #[cfg(feature = "spark")]
+    if rail == rail_ids::SPARK {
+        let target = PaymentTarget {
+            amount_sats,
+            bolt11: Some(invoice.to_string()),
+            recipient_pubkey: recipient_pk.map(str::to_string),
+            ..Default::default()
+        };
+        return match coordinator::pay_via_rail(rail_ids::SPARK, &target, None).await {
+            CoordinatorPayOutcome::Paid { proof, .. } => {
+                let rec = if proof.len() == 64 && proof.chars().all(|c| c.is_ascii_hexdigit()) {
+                    proof
+                } else if payment_hash.len() == 64
+                    && payment_hash.chars().all(|c| c.is_ascii_hexdigit())
+                {
+                    format!("spark_settled:{payment_hash}")
+                } else {
+                    "manual_payment".to_string()
+                };
+                Bolt11PayResult::Paid { proof: rec }
+            }
+            CoordinatorPayOutcome::Ambiguous { reason, .. } => {
+                Bolt11PayResult::Ambiguous { reason }
+            }
+            CoordinatorPayOutcome::Failed { reason, .. } => Bolt11PayResult::Failed { reason },
+        };
+    }
+
+    #[cfg(feature = "cashu")]
+    if rail == rail_ids::CASHU_LIGHTNING {
+        let target = PaymentTarget {
+            amount_sats,
+            bolt11: Some(invoice.to_string()),
+            recipient_pubkey: recipient_pk.map(str::to_string),
+            ..Default::default()
+        };
+        return match coordinator::pay_via_rail(rail_ids::CASHU_LIGHTNING, &target, None).await {
+            CoordinatorPayOutcome::Paid { proof, .. } => Bolt11PayResult::Paid { proof },
+            CoordinatorPayOutcome::Ambiguous { reason, .. } => {
+                Bolt11PayResult::Ambiguous { reason }
+            }
+            CoordinatorPayOutcome::Failed { reason, .. } => Bolt11PayResult::Failed { reason },
+        };
+    }
+
+    if rail == rail_ids::WEBLN {
+        let target = PaymentTarget {
+            amount_sats,
+            bolt11: Some(invoice.to_string()),
+            ..Default::default()
+        };
+        return match coordinator::pay_via_rail(rail_ids::WEBLN, &target, None).await {
+            CoordinatorPayOutcome::Paid { proof, .. } => Bolt11PayResult::Paid { proof },
+            CoordinatorPayOutcome::Ambiguous { reason, .. } => {
+                Bolt11PayResult::Ambiguous { reason }
+            }
+            CoordinatorPayOutcome::Failed { reason, .. } => Bolt11PayResult::Failed { reason },
+        };
+    }
+
+    if rail == rail_ids::NWC && nwc_store::is_connected() {
+        return match nwc_store::pay_invoice_verified(invoice.to_string()).await {
+            NwcPayOutcome::Paid { preimage, .. } => {
+                let rec = preimage
+                    .filter(|p| !p.is_empty())
+                    .unwrap_or_else(|| format!("nwc_settled:{payment_hash}"));
+                Bolt11PayResult::Paid { proof: rec }
+            }
+            NwcPayOutcome::Ambiguous(reason) => Bolt11PayResult::Ambiguous { reason },
+            NwcPayOutcome::Failed(reason) => Bolt11PayResult::Failed { reason },
+        };
+    }
+
+    Bolt11PayResult::ManualQrRequired
+}
+
+/// Build complete per-merchant `MerchantCheckoutMeta` carrying canonical `30406:` shipping
+/// coordinates, quote snapshot, real payment method & reference overrides, organizer fee
+/// proof, verified v2 Event Market tags, and deterministic `order_id_override` (`P1-26`,
+/// `P1-116`, `P1-161`, `P1-163`, `P1-165`).
+fn build_merchant_meta(
+    asset: PaymentAsset,
+    payments: &[MerchantPayment],
+    claimed_order_id: Option<&str>,
+    is_pay_later: bool,
+) -> HashMap<String, shop_store::MerchantCheckoutMeta> {
+    payments
+        .iter()
+        .map(|p| {
+            let total_minor = match asset {
+                PaymentAsset::BtcSats => Some(p.amount_sats),
+                PaymentAsset::ScrupleGrains => Some(p.amount_grains),
+                PaymentAsset::BchSats => Some(p.amount_bch_sats),
+            };
+            let canonical_ship_opt = p
+                .shipping_option
+                .as_deref()
+                .and_then(shop_store::canonicalize_shipping_coord)
+                .or_else(|| p.shipping_option.clone());
+            let real_reference = if is_pay_later {
+                None
+            } else {
+                p.payment_reference
+                    .clone()
+                    .or_else(|| p.invoice.clone())
+                    .or_else(|| p.bch_address.clone())
+                    .or_else(|| p.scruple_l1_address.clone())
+                    .or_else(|| p.cashu_mints.first().cloned())
+                    .or_else(|| {
+                        p.scruple_federations.first().map(|(fid, url)| {
+                            if !url.is_empty() {
+                                url.clone()
+                            } else {
+                                fid.clone()
+                            }
+                        })
+                    })
+            };
+            #[allow(clippy::needless_update)]
+            let meta = shop_store::MerchantCheckoutMeta {
+                total_minor,
+                shipping_option: canonical_ship_opt,
+                shipping_cost_minor: p.shipping_cost_minor,
+                shipping_currency: p.shipping_currency.clone(),
+                shipping_quote_json: p
+                    .policy_quote
+                    .as_ref()
+                    .and_then(|q| serde_json::to_string(q).ok()),
+                payment_method_override: if is_pay_later {
+                    None
+                } else {
+                    p.payment_medium.clone()
+                },
+                payment_reference_override: real_reference,
+                organizer_fee_sats: (p.organizer_fee_sats > 0).then_some(p.organizer_fee_sats),
+                organizer_fee_proof: p.organizer_fee_proof.clone(),
+                event_order_tags: p.event_order_tags.clone(),
+                order_id_override: claimed_order_id.map(str::to_string),
+                ..Default::default()
+            };
+            (p.pubkey.clone(), meta)
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn submit_paid_shop_order(
+async fn submit_paid_shop_order_detached(
     asset: PaymentAsset,
     batch_items: Vec<CartItem>,
-    mut merchant_payments: Signal<Vec<MerchantPayment>>,
-    mut lightning_invoice: Signal<Option<String>>,
-    mut show_invoice_qr: Signal<bool>,
-    mut show_scruple_manual_idx: Signal<Option<usize>>,
-    mut show_bch_manual_idx: Signal<Option<usize>>,
-    mut payment_processing: Signal<bool>,
-    mut order_id: Signal<Option<String>>,
-    mut order_warning: Signal<Option<String>>,
-    mut pending_order_retry: Signal<bool>,
+    payments: Vec<MerchantPayment>,
+    shipping_address: Option<String>,
+    claim_fingerprint: String,
+    claimed_order_id: Option<String>,
+    merchant_payments: Signal<Vec<MerchantPayment>>,
+    lightning_invoice: Signal<Option<String>>,
+    show_invoice_qr: Signal<bool>,
+    paying_organizer_fee: Signal<bool>,
+    show_scruple_manual_idx: Signal<Option<usize>>,
+    show_bch_manual_idx: Signal<Option<usize>>,
+    payment_processing: Signal<bool>,
+    order_id: Signal<Option<String>>,
+    order_warning: Signal<Option<String>>,
+    pending_order_retry: Signal<bool>,
     form: Store<CheckoutFormState>,
 ) {
-    payment_processing.set(true);
-    let payments = merchant_payments.peek().clone();
     let items: Vec<CartItem> = if payments.is_empty() {
         batch_items
     } else {
@@ -56,36 +335,22 @@ async fn submit_paid_shop_order(
             .flat_map(|p| p.items.iter().cloned())
             .collect()
     };
-    let shipping = form.peek().formatted_shipping_address();
     let all_preimages: Vec<String> = payments
         .iter()
         .filter_map(|p| p.preimage.clone())
         .collect();
     let proof = all_preimages.join(",");
 
-    let merchant_meta: HashMap<String, shop_store::MerchantCheckoutMeta> = payments
-        .iter()
-        .map(|p| {
-            let total_minor = match asset {
-                PaymentAsset::BtcSats => Some(p.amount_sats),
-                PaymentAsset::ScrupleGrains => Some(p.amount_grains),
-                PaymentAsset::BchSats => Some(p.amount_bch_sats),
-            };
-            (
-                p.pubkey.clone(),
-                shop_store::MerchantCheckoutMeta {
-                    total_minor,
-                    shipping_option: p.shipping_option.clone(),
-                    shipping_cost_minor: p.shipping_cost_minor,
-                    shipping_currency: p.shipping_currency.clone(),
-                    shipping_quote_json: p
-                        .policy_quote
-                        .as_ref()
-                        .and_then(|q| serde_json::to_string(q).ok()),
-                },
-            )
-        })
-        .collect();
+    let merchant_meta = build_merchant_meta(asset, &payments, claimed_order_id.as_deref(), false);
+    let single_shipping_opt = if payments.len() == 1 {
+        payments[0]
+            .shipping_option
+            .as_deref()
+            .and_then(shop_store::canonicalize_shipping_coord)
+            .or_else(|| payments[0].shipping_option.clone())
+    } else {
+        None
+    };
 
     let submit_result = match asset {
         PaymentAsset::ScrupleGrains => {
@@ -105,8 +370,8 @@ async fn submit_paid_shop_order(
             };
             create_scruple_shop_order_with_proofs(
                 items.clone(),
-                shipping,
-                None,
+                shipping_address,
+                single_shipping_opt,
                 payment_medium,
                 &proof,
                 merchant_proofs,
@@ -122,8 +387,8 @@ async fn submit_paid_shop_order(
                 .collect();
             create_bch_shop_order_with_proofs(
                 items.clone(),
-                shipping,
-                None,
+                shipping_address,
+                single_shipping_opt,
                 "bch_onchain",
                 &proof,
                 merchant_proofs,
@@ -136,6 +401,16 @@ async fn submit_paid_shop_order(
             let merchant_proofs = proofs_by_merchant(&payments);
             let payment_medium = if payments
                 .iter()
+                .all(|p| p.payment_medium.as_deref() == Some("cashu"))
+            {
+                "cashu"
+            } else if payments
+                .iter()
+                .all(|p| p.payment_medium.as_deref() == Some("lightning"))
+            {
+                "lightning"
+            } else if payments
+                .iter()
                 .any(|p| p.preimage.as_deref().is_some_and(|s| s.starts_with("cashu")))
             {
                 "cashu"
@@ -144,8 +419,8 @@ async fn submit_paid_shop_order(
             };
             create_shop_order_with_proofs(
                 items.clone(),
-                shipping,
-                None,
+                shipping_address,
+                single_shipping_opt,
                 payment_medium,
                 &proof,
                 merchant_proofs,
@@ -158,96 +433,302 @@ async fn submit_paid_shop_order(
     match submit_result {
         Ok(id) => {
             clear_persisted_receipts_db(&payments).await;
-            order_id.set(Some(id));
-            order_warning.set(None);
-            pending_order_retry.set(false);
+            clear_claim_lock(&claim_fingerprint);
             shop_store::remove_cart_items_for_batch(&items);
-            show_invoice_qr.set(false);
-            show_scruple_manual_idx.set(None);
-            show_bch_manual_idx.set(None);
-            lightning_invoice.set(None);
-            merchant_payments.set(Vec::new());
-            form.step().set(CheckoutStep::Complete);
+            try_set(order_id, Some(id));
+            try_set(order_warning, None);
+            try_set(pending_order_retry, false);
+            try_set(show_invoice_qr, false);
+            try_set(paying_organizer_fee, false);
+            try_set(show_scruple_manual_idx, None);
+            try_set(show_bch_manual_idx, None);
+            try_set(lightning_invoice, None);
+            try_set(merchant_payments, Vec::new());
+            let mut step_store = form.step();
+            if let Ok(mut w) = step_store.try_write() {
+                *w = CheckoutStep::Complete;
+            }
         }
         Err(e) => {
             log::error!("Failed to send order after payment: {e}");
-            pending_order_retry.set(true);
-            show_invoice_qr.set(false);
-            show_scruple_manual_idx.set(None);
-            show_bch_manual_idx.set(None);
-            lightning_invoice.set(None);
-            order_warning.set(Some(format!(
-                "Payments succeeded, but sending the encrypted Kind-16 order failed: {e}. Your receipts are preserved securely below — click \"Retry Sending Order\" or copy proofs to contact the seller."
-            )));
+            // Keep claim lock AND persisted receipts intact so user can safely retry sending Kind-16!
+            try_set(pending_order_retry, true);
+            try_set(show_invoice_qr, false);
+            try_set(paying_organizer_fee, false);
+            try_set(show_scruple_manual_idx, None);
+            try_set(show_bch_manual_idx, None);
+            try_set(lightning_invoice, None);
+            try_set(
+                order_warning,
+                Some(format!(
+                    "Payments succeeded, but sending the encrypted Kind-16 order failed: {e}. Your receipts are preserved securely below — click \"Retry Sending Order\" or copy proofs to contact the seller."
+                )),
+            );
         }
     }
-    payment_processing.set(false);
+    try_set(payment_processing, false);
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn process_merchant_payments(
+async fn process_merchant_payments_detached(
     start_idx: usize,
+    is_resume: bool,
     asset: PaymentAsset,
     batch_items: Vec<CartItem>,
+    mut payments_state: Vec<MerchantPayment>,
+    shipping_address: Option<String>,
+    buyer_note: Option<String>,
     chosen_rail: String,
-    mut merchant_payments: Signal<Vec<MerchantPayment>>,
-    mut current_merchant_idx: Signal<usize>,
-    mut lightning_invoice: Signal<Option<String>>,
-    mut show_invoice_qr: Signal<bool>,
-    mut show_scruple_manual_idx: Signal<Option<usize>>,
-    mut show_bch_manual_idx: Signal<Option<usize>>,
-    mut payment_processing: Signal<bool>,
-    mut payment_error: Signal<Option<String>>,
-    mut ambiguous_payment: Signal<Option<String>>,
-    mut order_id: Signal<Option<String>>,
-    mut order_warning: Signal<Option<String>>,
+    merchant_payments: Signal<Vec<MerchantPayment>>,
+    current_merchant_idx: Signal<usize>,
+    lightning_invoice: Signal<Option<String>>,
+    show_invoice_qr: Signal<bool>,
+    paying_organizer_fee: Signal<bool>,
+    show_scruple_manual_idx: Signal<Option<usize>>,
+    show_bch_manual_idx: Signal<Option<usize>>,
+    payment_processing: Signal<bool>,
+    payment_error: Signal<Option<String>>,
+    ambiguous_payment: Signal<Option<String>>,
+    claim_lock_warning: Signal<Option<String>>,
+    order_id: Signal<Option<String>>,
+    order_warning: Signal<Option<String>>,
     pending_order_retry: Signal<bool>,
     form: Store<CheckoutFormState>,
 ) {
-    payment_processing.set(true);
-    payment_error.set(None);
+    try_set(payment_error, None);
 
-    if chosen_rail == rail_ids::PAY_LATER {
-        let shipping = form.peek().formatted_shipping_address();
-        let note = {
-            let n = form.peek().delivery_notes.trim().to_string();
-            (!n.is_empty()).then_some(n)
-        };
-        match create_pay_later_order(batch_items.clone(), shipping, None, note).await {
-            Ok(id) => {
-                order_id.set(Some(id));
-                order_warning.set(None);
-                shop_store::remove_cart_items_for_batch(&batch_items);
-                form.step().set(CheckoutStep::Complete);
-            }
-            Err(e) => payment_error.set(Some(e)),
-        }
-        payment_processing.set(false);
+    let has_active_organizer_fee = payments_state.iter().any(|p| p.organizer_fee_sats > 0);
+    if chosen_rail == rail_ids::PAY_LATER && has_active_organizer_fee {
+        try_set(
+            payment_error,
+            Some(
+                "Pay Later cannot be used while an Event Market organizer fee is active. Please settle with an instant or QR payment method."
+                    .to_string(),
+            ),
+        );
+        try_set(payment_processing, false);
         return;
     }
 
-    let total_merchants = merchant_payments.peek().len();
+    let fingerprint = checkout_batch_fingerprint(asset, &payments_state, shipping_address.as_deref());
+    let any_paid_in_session =
+        is_resume || payments_state.iter().any(|p| p.paid || p.organizer_fee_paid);
+    let claim = match acquire_or_resume_claim_lock(&fingerprint, any_paid_in_session) {
+        Ok(lock) => {
+            try_set(claim_lock_warning, None);
+            lock
+        }
+        Err(existing) => {
+            try_set(
+                claim_lock_warning,
+                Some(format!(
+                    "An active or previously attempted payment claim exists for this exact cart (order {}). Verify your wallet and Orders history before unlocking retry.",
+                    existing.order_id
+                )),
+            );
+            try_set(payment_processing, false);
+            return;
+        }
+    };
+
+    let release_lock_if_nothing_paid = |state: &[MerchantPayment]| {
+        if !state.iter().any(|p| p.paid || p.organizer_fee_paid) {
+            clear_claim_lock(&fingerprint);
+        }
+    };
+
+    if chosen_rail == rail_ids::PAY_LATER {
+        let items: Vec<CartItem> = if payments_state.is_empty() {
+            batch_items
+        } else {
+            payments_state
+                .iter()
+                .flat_map(|p| p.items.iter().cloned())
+                .collect()
+        };
+        let merchant_meta =
+            build_merchant_meta(asset, &payments_state, Some(&claim.order_id), true);
+        let single_shipping_opt = if payments_state.len() == 1 {
+            payments_state[0]
+                .shipping_option
+                .as_deref()
+                .and_then(shop_store::canonicalize_shipping_coord)
+                .or_else(|| payments_state[0].shipping_option.clone())
+        } else {
+            None
+        };
+        match create_pay_later_order_with_meta(
+            items.clone(),
+            shipping_address,
+            single_shipping_opt,
+            buyer_note,
+            merchant_meta,
+        )
+        .await
+        {
+            Ok(id) => {
+                clear_claim_lock(&fingerprint);
+                shop_store::remove_cart_items_for_batch(&items);
+                try_set(order_id, Some(id));
+                try_set(order_warning, None);
+                try_set(merchant_payments, Vec::new());
+                let mut step_store = form.step();
+                if let Ok(mut w) = step_store.try_write() {
+                    *w = CheckoutStep::Complete;
+                }
+            }
+            Err(e) => {
+                clear_claim_lock(&fingerprint);
+                try_set(payment_error, Some(e));
+            }
+        }
+        try_set(payment_processing, false);
+        return;
+    }
+
+    let total_merchants = payments_state.len();
     if total_merchants == 0 {
-        payment_error.set(Some(
-            "No merchant instant payment address available for this asset. Choose Pay Later / Request Invoice instead."
-                .to_string(),
-        ));
-        payment_processing.set(false);
+        clear_claim_lock(&fingerprint);
+        try_set(
+            payment_error,
+            Some(
+                "No merchant instant payment address available for this asset. Choose Pay Later / Request Invoice instead."
+                    .to_string(),
+            ),
+        );
+        try_set(payment_processing, false);
         return;
     }
 
     for idx in start_idx..total_merchants {
-        let current = {
-            let guard = merchant_payments.peek();
-            match guard.get(idx) {
-                Some(p) => p.clone(),
-                None => break,
+        if idx >= payments_state.len() {
+            break;
+        }
+        try_set(current_merchant_idx, idx);
+
+        // ── Step A: Event Market Organizer Fee Settlement BEFORE merchant principal (`P1-161`) ──
+        if payments_state[idx].organizer_fee_sats > 0 && !payments_state[idx].organizer_fee_paid {
+            let org_sats = payments_state[idx].organizer_fee_sats;
+            let merch_name = payments_state[idx].name.clone();
+            let org_pubkey = payments_state[idx].organizer_pubkey.clone();
+            let Some(org_addr) = payments_state[idx]
+                .organizer_fee_lightning_address
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+            else {
+                release_lock_if_nothing_paid(&payments_state);
+                try_set(
+                    payment_error,
+                    Some(format!(
+                        "Event Market organizer fee for {merch_name} is missing a Lightning payout address."
+                    )),
+                );
+                try_set(payment_processing, false);
+                return;
+            };
+
+            let (org_inv, org_hash) = match payments_state[idx]
+                .organizer_fee_invoice
+                .as_deref()
+                .and_then(|inv| {
+                    check_merchant_invoice(inv, org_sats)
+                        .ok()
+                        .map(|h| (inv.to_string(), h))
+                }) {
+                Some(valid) => valid,
+                None => {
+                    let inv = match fetch_lnurl_invoice(
+                        &org_addr,
+                        org_sats,
+                        Some(&format!("Event Market organizer fee: {merch_name}")),
+                    )
+                    .await
+                    {
+                        Ok(inv) => inv,
+                        Err(e) => {
+                            release_lock_if_nothing_paid(&payments_state);
+                            try_set(
+                                payment_error,
+                                Some(format!(
+                                    "Failed to fetch Event Market organizer fee invoice ({org_addr}): {e}"
+                                )),
+                            );
+                            try_set(payment_processing, false);
+                            return;
+                        }
+                    };
+                    match check_merchant_invoice(&inv, org_sats) {
+                        Ok(hash) => (inv, hash),
+                        Err(e) => {
+                            release_lock_if_nothing_paid(&payments_state);
+                            try_set(
+                                payment_error,
+                                Some(format!(
+                                    "Refusing invalid Event Market organizer fee invoice: {e}"
+                                )),
+                            );
+                            try_set(payment_processing, false);
+                            return;
+                        }
+                    }
+                }
+            };
+
+            payments_state[idx].organizer_fee_invoice = Some(org_inv.clone());
+            payments_state[idx].organizer_fee_payment_hash = Some(org_hash.clone());
+            try_set(merchant_payments, payments_state.clone());
+            try_set(lightning_invoice, Some(org_inv.clone()));
+
+            match try_pay_bolt11_via_rail(
+                &chosen_rail,
+                org_sats,
+                &org_inv,
+                &org_hash,
+                org_pubkey.as_deref(),
+            )
+            .await
+            {
+                Bolt11PayResult::Paid { proof } => {
+                    payments_state[idx].organizer_fee_paid = true;
+                    payments_state[idx].organizer_fee_proof = Some(proof);
+                    persist_organizer_fee_receipt_db(&payments_state[idx]).await;
+                    try_set(merchant_payments, payments_state.clone());
+                }
+                Bolt11PayResult::Ambiguous { reason } => {
+                    let msg = format!(
+                        "Event Market organizer fee payment status for {merch_name} is uncertain ({reason}). Verify your wallet before retrying."
+                    );
+                    try_set(ambiguous_payment, Some(msg.clone()));
+                    try_set(payment_error, Some(msg));
+                    try_set(payment_processing, false);
+                    return;
+                }
+                Bolt11PayResult::Failed { reason } => {
+                    try_set(
+                        payment_error,
+                        Some(format!(
+                            "Organizer fee instant payment declined ({reason}); pay the organizer fee invoice QR to continue."
+                        )),
+                    );
+                    try_set(paying_organizer_fee, true);
+                    try_set(show_invoice_qr, true);
+                    try_set(payment_processing, false);
+                    return;
+                }
+                Bolt11PayResult::ManualQrRequired => {
+                    try_set(paying_organizer_fee, true);
+                    try_set(show_invoice_qr, true);
+                    try_set(payment_processing, false);
+                    return;
+                }
             }
-        };
+        }
+
+        // ── Step B: Merchant Principal Settlement ──
+        let current = payments_state[idx].clone();
         if current.paid {
             continue;
         }
-        current_merchant_idx.set(idx);
 
         // Scruple multi-rail settlement
         if asset == PaymentAsset::ScrupleGrains {
@@ -263,15 +744,29 @@ async fn process_merchant_payments(
                     ..Default::default()
                 };
                 match coordinator::pay_via_rail(&chosen_rail, &target, None).await {
-                    CoordinatorPayOutcome::Paid { proof_medium, proof, .. } => {
-                        let mut updated = merchant_payments.peek().clone();
-                        if idx < updated.len() {
-                            updated[idx].paid = true;
-                            updated[idx].preimage = Some(proof);
-                            updated[idx].payment_medium = Some(proof_medium);
-                            persist_merchant_receipt_db(&updated[idx]).await;
-                            merchant_payments.set(updated);
-                        }
+                    CoordinatorPayOutcome::Paid {
+                        proof_medium,
+                        proof,
+                        reference,
+                        ..
+                    } => {
+                        let fallback_ref = if proof_medium == "scruple_ecash" {
+                            current.scruple_federations.first().map(|(fid, url)| {
+                                if !url.is_empty() {
+                                    url.clone()
+                                } else {
+                                    fid.clone()
+                                }
+                            })
+                        } else {
+                            current.scruple_l1_address.clone()
+                        };
+                        payments_state[idx].paid = true;
+                        payments_state[idx].preimage = Some(proof);
+                        payments_state[idx].payment_medium = Some(proof_medium);
+                        payments_state[idx].payment_reference = reference.or(fallback_ref);
+                        persist_merchant_receipt_db(&payments_state[idx]).await;
+                        try_set(merchant_payments, payments_state.clone());
                         continue;
                     }
                     CoordinatorPayOutcome::Ambiguous { reason, .. } => {
@@ -279,28 +774,36 @@ async fn process_merchant_payments(
                             "Scruple payment status for {} is uncertain ({reason}). Verify your Scruple wallet before retrying.",
                             current.name
                         );
-                        ambiguous_payment.set(Some(msg.clone()));
-                        payment_error.set(Some(msg));
-                        payment_processing.set(false);
+                        try_set(ambiguous_payment, Some(msg.clone()));
+                        try_set(payment_error, Some(msg));
+                        try_set(payment_processing, false);
                         return;
                     }
                     CoordinatorPayOutcome::Failed { reason, .. } => {
-                        payment_error.set(Some(format!("Scruple payment to {} failed: {reason}", current.name)));
-                        payment_processing.set(false);
+                        release_lock_if_nothing_paid(&payments_state);
+                        try_set(
+                            payment_error,
+                            Some(format!("Scruple payment to {} failed: {reason}", current.name)),
+                        );
+                        try_set(payment_processing, false);
                         return;
                     }
                 }
             }
             if current.scruple_l1_address.is_some() {
-                show_scruple_manual_idx.set(Some(idx));
-                payment_processing.set(false);
+                try_set(show_scruple_manual_idx, Some(idx));
+                try_set(payment_processing, false);
                 return;
             }
-            payment_error.set(Some(format!(
-                "{} has no Scruple L1 address published. Use Pay Later instead.",
-                current.name
-            )));
-            payment_processing.set(false);
+            release_lock_if_nothing_paid(&payments_state);
+            try_set(
+                payment_error,
+                Some(format!(
+                    "{} has no Scruple L1 address published.",
+                    current.name
+                )),
+            );
+            try_set(payment_processing, false);
             return;
         }
 
@@ -316,15 +819,19 @@ async fn process_merchant_payments(
                     ..Default::default()
                 };
                 match coordinator::pay_via_rail(&chosen_rail, &target, None).await {
-                    CoordinatorPayOutcome::Paid { proof_medium, proof, .. } => {
-                        let mut updated = merchant_payments.peek().clone();
-                        if idx < updated.len() {
-                            updated[idx].paid = true;
-                            updated[idx].preimage = Some(proof);
-                            updated[idx].payment_medium = Some(proof_medium);
-                            persist_merchant_receipt_db(&updated[idx]).await;
-                            merchant_payments.set(updated);
-                        }
+                    CoordinatorPayOutcome::Paid {
+                        proof_medium,
+                        proof,
+                        reference,
+                        ..
+                    } => {
+                        payments_state[idx].paid = true;
+                        payments_state[idx].preimage = Some(proof);
+                        payments_state[idx].payment_medium = Some(proof_medium);
+                        payments_state[idx].payment_reference =
+                            reference.or_else(|| current.bch_address.clone());
+                        persist_merchant_receipt_db(&payments_state[idx]).await;
+                        try_set(merchant_payments, payments_state.clone());
                         continue;
                     }
                     CoordinatorPayOutcome::Ambiguous { reason, .. } => {
@@ -332,28 +839,36 @@ async fn process_merchant_payments(
                             "Bitcoin Cash payment status for {} is uncertain ({reason}). Check Wallet → Bitcoin Cash before retrying.",
                             current.name
                         );
-                        ambiguous_payment.set(Some(msg.clone()));
-                        payment_error.set(Some(msg));
-                        payment_processing.set(false);
+                        try_set(ambiguous_payment, Some(msg.clone()));
+                        try_set(payment_error, Some(msg));
+                        try_set(payment_processing, false);
                         return;
                     }
                     CoordinatorPayOutcome::Failed { reason, .. } => {
-                        payment_error.set(Some(format!("BCH payment to {} failed: {reason}", current.name)));
-                        payment_processing.set(false);
+                        release_lock_if_nothing_paid(&payments_state);
+                        try_set(
+                            payment_error,
+                            Some(format!("BCH payment to {} failed: {reason}", current.name)),
+                        );
+                        try_set(payment_processing, false);
                         return;
                     }
                 }
             }
             if current.bch_address.is_some() {
-                show_bch_manual_idx.set(Some(idx));
-                payment_processing.set(false);
+                try_set(show_bch_manual_idx, Some(idx));
+                try_set(payment_processing, false);
                 return;
             }
-            payment_error.set(Some(format!(
-                "{} has no Bitcoin Cash address published. Use Pay Later instead.",
-                current.name
-            )));
-            payment_processing.set(false);
+            release_lock_if_nothing_paid(&payments_state);
+            try_set(
+                payment_error,
+                Some(format!(
+                    "{} has no Bitcoin Cash address published.",
+                    current.name
+                )),
+            );
+            try_set(payment_processing, false);
             return;
         }
 
@@ -361,11 +876,15 @@ async fn process_merchant_payments(
         #[cfg(feature = "cashu")]
         if chosen_rail == rail_ids::CASHU_DIRECT {
             let Some(ref p2pk) = current.cashu_p2pk else {
-                payment_error.set(Some(format!(
-                    "{} has not published a NIP-61 Cashu P2PK key.",
-                    current.name
-                )));
-                payment_processing.set(false);
+                release_lock_if_nothing_paid(&payments_state);
+                try_set(
+                    payment_error,
+                    Some(format!(
+                        "{} has not published a NIP-61 Cashu P2PK key.",
+                        current.name
+                    )),
+                );
+                try_set(payment_processing, false);
                 return;
             };
             let target = PaymentTarget {
@@ -376,15 +895,16 @@ async fn process_merchant_payments(
                 ..Default::default()
             };
             match coordinator::pay_via_rail(rail_ids::CASHU_DIRECT, &target, None).await {
-                CoordinatorPayOutcome::Paid { proof, .. } => {
-                    let mut updated = merchant_payments.peek().clone();
-                    if idx < updated.len() {
-                        updated[idx].paid = true;
-                        updated[idx].preimage = Some(proof);
-                        updated[idx].payment_medium = Some("cashu".to_string());
-                        persist_merchant_receipt_db(&updated[idx]).await;
-                        merchant_payments.set(updated);
-                    }
+                CoordinatorPayOutcome::Paid {
+                    proof, reference, ..
+                } => {
+                    payments_state[idx].paid = true;
+                    payments_state[idx].preimage = Some(proof);
+                    payments_state[idx].payment_medium = Some("cashu".to_string());
+                    payments_state[idx].payment_reference =
+                        reference.or_else(|| current.cashu_mints.first().cloned());
+                    persist_merchant_receipt_db(&payments_state[idx]).await;
+                    try_set(merchant_payments, payments_state.clone());
                     continue;
                 }
                 CoordinatorPayOutcome::Ambiguous { reason, .. } => {
@@ -392,20 +912,31 @@ async fn process_merchant_payments(
                         "Cashu payment status for {} is uncertain ({reason}). Check your Cashu wallet before retrying.",
                         current.name
                     );
-                    ambiguous_payment.set(Some(msg.clone()));
-                    payment_error.set(Some(msg));
-                    payment_processing.set(false);
+                    try_set(ambiguous_payment, Some(msg.clone()));
+                    try_set(payment_error, Some(msg));
+                    try_set(payment_processing, false);
                     return;
                 }
                 CoordinatorPayOutcome::Failed { reason, .. } => {
-                    payment_error.set(Some(format!("Cashu payment to {} failed: {reason}", current.name)));
-                    payment_processing.set(false);
+                    release_lock_if_nothing_paid(&payments_state);
+                    try_set(
+                        payment_error,
+                        Some(format!("Cashu payment to {} failed: {reason}", current.name)),
+                    );
+                    try_set(payment_processing, false);
                     return;
                 }
             }
         }
 
-        // Lightning invoice fetch & strict BOLT11 verification
+        // Lightning invoice fetch (`lud16` or `lud06`) & strict BOLT11 verification (`P1-166`)
+        let ln_target = if !current.lightning_target.trim().is_empty() {
+            current.lightning_target.clone()
+        } else if !current.lud16.trim().is_empty() {
+            current.lud16.clone()
+        } else {
+            current.lud06.clone().unwrap_or_default()
+        };
         let (invoice, payment_hash) = match current.invoice.as_deref().and_then(|inv| {
             check_merchant_invoice(inv, current.amount_sats)
                 .ok()
@@ -413,8 +944,8 @@ async fn process_merchant_payments(
         }) {
             Some(valid) => valid,
             None => {
-                let inv = match lnurl::get_invoice_from_lud16(
-                    &current.lud16,
+                let inv = match fetch_lnurl_invoice(
+                    &ln_target,
                     current.amount_sats,
                     Some(&format!("Order: {}", current.name)),
                 )
@@ -422,194 +953,101 @@ async fn process_merchant_payments(
                 {
                     Ok(inv) => inv,
                     Err(e) => {
-                        payment_error.set(Some(format!("Failed to get invoice from {}: {e}", current.name)));
-                        payment_processing.set(false);
+                        release_lock_if_nothing_paid(&payments_state);
+                        try_set(
+                            payment_error,
+                            Some(format!("Failed to get invoice from {}: {e}", current.name)),
+                        );
+                        try_set(payment_processing, false);
                         return;
                     }
                 };
                 match check_merchant_invoice(&inv, current.amount_sats) {
                     Ok(hash) => (inv, hash),
                     Err(e) => {
-                        payment_error.set(Some(format!("Refusing invalid invoice from {}: {e}", current.name)));
-                        payment_processing.set(false);
+                        release_lock_if_nothing_paid(&payments_state);
+                        try_set(
+                            payment_error,
+                            Some(format!("Refusing invalid invoice from {}: {e}", current.name)),
+                        );
+                        try_set(payment_processing, false);
                         return;
                     }
                 }
             }
         };
 
+        payments_state[idx].invoice = Some(invoice.clone());
+        payments_state[idx].payment_hash = Some(payment_hash.clone());
+        payments_state[idx].payment_reference = Some(invoice.clone());
+        try_set(merchant_payments, payments_state.clone());
+        try_set(lightning_invoice, Some(invoice.clone()));
+
+        match try_pay_bolt11_via_rail(
+            &chosen_rail,
+            current.amount_sats,
+            &invoice,
+            &payment_hash,
+            Some(&current.pubkey),
+        )
+        .await
         {
-            let mut updated = merchant_payments.peek().clone();
-            if idx < updated.len() {
-                updated[idx].invoice = Some(invoice.clone());
-                updated[idx].payment_hash = Some(payment_hash.clone());
-                merchant_payments.set(updated);
+            Bolt11PayResult::Paid { proof } => {
+                payments_state[idx].paid = true;
+                payments_state[idx].preimage = Some(proof);
+                payments_state[idx].payment_medium = Some("lightning".to_string());
+                payments_state[idx].payment_reference = Some(invoice);
+                persist_merchant_receipt_db(&payments_state[idx]).await;
+                try_set(merchant_payments, payments_state.clone());
+                continue;
+            }
+            Bolt11PayResult::Ambiguous { reason } => {
+                let msg = format!(
+                    "Lightning payment status for {} is uncertain ({reason}). Check your wallet before retrying.",
+                    current.name
+                );
+                try_set(ambiguous_payment, Some(msg.clone()));
+                try_set(payment_error, Some(msg));
+                try_set(payment_processing, false);
+                return;
+            }
+            Bolt11PayResult::Failed { reason } => {
+                try_set(
+                    payment_error,
+                    Some(format!(
+                        "Instant Lightning payment declined ({reason}); showing invoice QR."
+                    )),
+                );
+                try_set(paying_organizer_fee, false);
+                try_set(show_invoice_qr, true);
+                try_set(payment_processing, false);
+                return;
+            }
+            Bolt11PayResult::ManualQrRequired => {
+                try_set(paying_organizer_fee, false);
+                try_set(show_invoice_qr, true);
+                try_set(payment_processing, false);
+                return;
             }
         }
-        lightning_invoice.set(Some(invoice.clone()));
-
-        // Spark instant pay
-        #[cfg(feature = "spark")]
-        if chosen_rail == rail_ids::SPARK {
-            let target = PaymentTarget {
-                amount_sats: current.amount_sats,
-                bolt11: Some(invoice.clone()),
-                recipient_pubkey: Some(current.pubkey.clone()),
-                ..Default::default()
-            };
-            match coordinator::pay_via_rail(rail_ids::SPARK, &target, None).await {
-                CoordinatorPayOutcome::Paid { proof, .. } => {
-                    let rec = if proof.len() == 64 && proof.chars().all(|c| c.is_ascii_hexdigit()) {
-                        proof
-                    } else if payment_hash.len() == 64
-                        && payment_hash.chars().all(|c| c.is_ascii_hexdigit())
-                    {
-                        format!("spark_settled:{payment_hash}")
-                    } else {
-                        "manual_payment".to_string()
-                    };
-                    let mut updated = merchant_payments.peek().clone();
-                    if idx < updated.len() {
-                        updated[idx].paid = true;
-                        updated[idx].preimage = Some(rec);
-                        persist_merchant_receipt_db(&updated[idx]).await;
-                        merchant_payments.set(updated);
-                    }
-                    continue;
-                }
-                CoordinatorPayOutcome::Ambiguous { reason, .. } => {
-                    let msg = format!("Spark payment status for {} is uncertain ({reason}). Check your wallet before retrying.", current.name);
-                    ambiguous_payment.set(Some(msg.clone()));
-                    payment_error.set(Some(msg));
-                    payment_processing.set(false);
-                    return;
-                }
-                CoordinatorPayOutcome::Failed { reason, .. } => {
-                    payment_error.set(Some(format!("Spark payment declined ({reason}); showing invoice QR.")));
-                    show_invoice_qr.set(true);
-                    payment_processing.set(false);
-                    return;
-                }
-            }
-        }
-
-        // Cashu Lightning Melt
-        #[cfg(feature = "cashu")]
-        if chosen_rail == rail_ids::CASHU_LIGHTNING {
-            let target = PaymentTarget {
-                amount_sats: current.amount_sats,
-                bolt11: Some(invoice.clone()),
-                recipient_pubkey: Some(current.pubkey.clone()),
-                ..Default::default()
-            };
-            match coordinator::pay_via_rail(rail_ids::CASHU_LIGHTNING, &target, None).await {
-                CoordinatorPayOutcome::Paid { proof, .. } => {
-                    let mut updated = merchant_payments.peek().clone();
-                    if idx < updated.len() {
-                        updated[idx].paid = true;
-                        updated[idx].preimage = Some(proof);
-                        persist_merchant_receipt_db(&updated[idx]).await;
-                        merchant_payments.set(updated);
-                    }
-                    continue;
-                }
-                CoordinatorPayOutcome::Ambiguous { reason, .. } => {
-                    let msg = format!("Cashu melt status for {} is uncertain ({reason}). Verify wallet before retrying.", current.name);
-                    ambiguous_payment.set(Some(msg.clone()));
-                    payment_error.set(Some(msg));
-                    payment_processing.set(false);
-                    return;
-                }
-                CoordinatorPayOutcome::Failed { reason, .. } => {
-                    payment_error.set(Some(format!("Cashu melt failed ({reason}); showing invoice QR.")));
-                    show_invoice_qr.set(true);
-                    payment_processing.set(false);
-                    return;
-                }
-            }
-        }
-
-        if chosen_rail == rail_ids::WEBLN {
-            let target = PaymentTarget {
-                amount_sats: current.amount_sats,
-                bolt11: Some(invoice.clone()),
-                ..Default::default()
-            };
-            match coordinator::pay_via_rail(rail_ids::WEBLN, &target, None).await {
-                CoordinatorPayOutcome::Paid { proof, .. } => {
-                    let mut updated = merchant_payments.peek().clone();
-                    if idx < updated.len() {
-                        updated[idx].paid = true;
-                        updated[idx].preimage = Some(proof);
-                        persist_merchant_receipt_db(&updated[idx]).await;
-                        merchant_payments.set(updated);
-                    }
-                    continue;
-                }
-                CoordinatorPayOutcome::Ambiguous { reason, .. } => {
-                    let msg = format!("WebLN status for {} is uncertain ({reason}). Check wallet before retrying.", current.name);
-                    ambiguous_payment.set(Some(msg.clone()));
-                    payment_error.set(Some(msg));
-                    payment_processing.set(false);
-                    return;
-                }
-                CoordinatorPayOutcome::Failed { reason, .. } => {
-                    payment_error.set(Some(format!("WebLN declined ({reason}); showing invoice QR.")));
-                    show_invoice_qr.set(true);
-                    payment_processing.set(false);
-                    return;
-                }
-            }
-        }
-
-        if chosen_rail == rail_ids::NWC && nwc_store::is_connected() {
-            match nwc_store::pay_invoice_verified(invoice.clone()).await {
-                NwcPayOutcome::Paid { preimage, .. } => {
-                    let rec = preimage
-                        .filter(|p| !p.is_empty())
-                        .unwrap_or_else(|| format!("nwc_settled:{payment_hash}"));
-                    let mut updated = merchant_payments.peek().clone();
-                    if idx < updated.len() {
-                        updated[idx].paid = true;
-                        updated[idx].preimage = Some(rec);
-                        persist_merchant_receipt_db(&updated[idx]).await;
-                        merchant_payments.set(updated);
-                    }
-                    continue;
-                }
-                NwcPayOutcome::Ambiguous(msg) => {
-                    let warn = format!("NWC status for {} is uncertain ({msg}). Verify wallet before retrying.", current.name);
-                    ambiguous_payment.set(Some(warn.clone()));
-                    payment_error.set(Some(warn));
-                    payment_processing.set(false);
-                    return;
-                }
-                NwcPayOutcome::Failed(msg) => {
-                    payment_error.set(Some(format!("NWC declined ({msg}); showing invoice QR.")));
-                    show_invoice_qr.set(true);
-                    payment_processing.set(false);
-                    return;
-                }
-            }
-        }
-
-        // External QR / Copy / Wallet URI handoff via shared LightningInvoicePanel
-        show_invoice_qr.set(true);
-        payment_processing.set(false);
-        return;
     }
 
-    let all_paid = {
-        let guard = merchant_payments.peek();
-        !guard.is_empty() && guard.iter().all(|p| p.paid)
-    };
+    let all_paid = !payments_state.is_empty()
+        && payments_state
+            .iter()
+            .all(|p| p.paid && (p.organizer_fee_sats == 0 || p.organizer_fee_paid));
     if all_paid {
-        submit_paid_shop_order(
+        submit_paid_shop_order_detached(
             asset,
             batch_items,
+            payments_state,
+            shipping_address,
+            fingerprint,
+            Some(claim.order_id),
             merchant_payments,
             lightning_invoice,
             show_invoice_qr,
+            paying_organizer_fee,
             show_scruple_manual_idx,
             show_bch_manual_idx,
             payment_processing,
@@ -620,7 +1058,7 @@ async fn process_merchant_payments(
         )
         .await;
     } else {
-        payment_processing.set(false);
+        try_set(payment_processing, false);
     }
 }
 
@@ -640,12 +1078,14 @@ pub fn PaymentStep(
     let current_merchant_idx = use_signal(|| 0usize);
     let lightning_invoice = use_signal(|| None::<String>);
     let mut show_invoice_qr = use_signal(|| false);
+    let mut paying_organizer_fee = use_signal(|| false);
     let mut show_scruple_manual_idx = use_signal(|| None::<usize>);
     let mut show_bch_manual_idx = use_signal(|| None::<usize>);
     let mut manual_txid = use_signal(String::new);
-    let payment_processing = use_signal(|| false);
+    let mut payment_processing = use_signal(|| false);
     let mut payment_error = use_signal(|| None::<String>);
     let mut ambiguous_payment = use_signal(|| None::<String>);
+    let mut claim_lock_warning = use_signal(|| None::<String>);
     let order_warning = use_signal(|| None::<String>);
     let pending_order_retry = use_signal(|| false);
 
@@ -653,22 +1093,28 @@ pub fn PaymentStep(
     let total_sats: u64 = payments_snap.iter().map(|p| p.amount_sats).sum();
     let total_bch: u64 = payments_snap.iter().map(|p| p.amount_bch_sats).sum();
     let total_grains: u64 = payments_snap.iter().map(|p| p.amount_grains).sum();
+    let total_organizer_fee_sats: u64 = payments_snap.iter().map(|p| p.organizer_fee_sats).sum();
+    let has_active_organizer_fee = total_organizer_fee_sats > 0;
 
-    // Multi-merchant coherent rail evaluation (checking EVERY merchant, never only index 0)
+    // Multi-merchant coherent rail evaluation (checking EVERY merchant, intersecting Cashu
+    // mints AND Scruple federations, supporting `lud06`, blocking Pay-Later bypass on active
+    // organizer fees — `P1-26`, `P1-161`, `P1-166`).
     let eval_target = match effective_asset {
         PaymentAsset::BtcSats => {
             let (shared_mints, shared_p2pk) = btc_checkout_cashu_target(&payments_snap);
-            let all_lud16 =
-                !payments_snap.is_empty() && payments_snap.iter().all(|p| !p.lud16.is_empty());
+            let all_ln = !payments_snap.is_empty()
+                && payments_snap
+                    .iter()
+                    .all(|p| !p.lightning_target.trim().is_empty());
             PaymentTarget {
                 asset: PaymentAsset::BtcSats,
-                amount_sats: total_sats,
-                recipient_lud16: all_lud16
-                    .then(|| payments_snap.first().map(|p| p.lud16.clone()))
+                amount_sats: total_sats.saturating_add(total_organizer_fee_sats),
+                recipient_lud16: all_ln
+                    .then(|| payments_snap.first().map(|p| p.lightning_target.clone()))
                     .flatten(),
                 recipient_cashu_mints: shared_mints,
                 recipient_cashu_p2pk: shared_p2pk,
-                allow_pay_later: true,
+                allow_pay_later: !has_active_organizer_fee,
                 ..Default::default()
             }
         }
@@ -683,41 +1129,39 @@ pub fn PaymentStep(
                 amount_bch_sats: Some(total_bch),
                 recipient_bch_address: first_addr.clone(),
                 recipient_payto: first_addr
-                    .map(|a| vec![PayToTarget { payto_type: "bitcoincash".into(), address: a }])
+                    .map(|a| {
+                        vec![PayToTarget {
+                            payto_type: "bitcoincash".into(),
+                            address: a,
+                        }]
+                    })
                     .unwrap_or_default(),
-                allow_pay_later: true,
+                allow_pay_later: !has_active_organizer_fee,
                 ..Default::default()
             }
         }
         PaymentAsset::ScrupleGrains => {
             let all_l1 = !payments_snap.is_empty()
                 && payments_snap.iter().all(|p| p.scruple_l1_address.is_some());
-            let all_ecash = !payments_snap.is_empty()
-                && payments_snap
-                    .iter()
-                    .all(|p| !p.scruple_federations.is_empty() && p.scruple_lock_pubkey.is_some());
+            let (shared_feds, shared_lock) = scruple_checkout_ecash_target(&payments_snap);
             let first_l1 = all_l1
                 .then(|| payments_snap.first().and_then(|p| p.scruple_l1_address.clone()))
                 .flatten();
             PaymentTarget {
                 asset: PaymentAsset::ScrupleGrains,
                 amount_grains: Some(total_grains),
-                recipient_scruple_federations: if all_ecash {
-                    payments_snap
-                        .first()
-                        .map(|p| p.scruple_federations.clone())
-                        .unwrap_or_default()
-                } else {
-                    Vec::new()
-                },
-                recipient_scruple_lock_pubkey: all_ecash
-                    .then(|| payments_snap.first().and_then(|p| p.scruple_lock_pubkey.clone()))
-                    .flatten(),
+                recipient_scruple_federations: shared_feds,
+                recipient_scruple_lock_pubkey: shared_lock,
                 recipient_scruple_l1_address: first_l1.clone(),
                 recipient_payto: first_l1
-                    .map(|a| vec![PayToTarget { payto_type: "scruple".into(), address: a }])
+                    .map(|a| {
+                        vec![PayToTarget {
+                            payto_type: "scruple".into(),
+                            address: a,
+                        }]
+                    })
                     .unwrap_or_default(),
-                allow_pay_later: true,
+                allow_pay_later: !has_active_organizer_fee,
                 ..Default::default()
             }
         }
@@ -733,6 +1177,7 @@ pub fn PaymentStep(
 
     let cur_idx = *current_merchant_idx.read();
     let active_merchant = payments_snap.get(cur_idx).cloned();
+    let is_processing = *payment_processing.read();
 
     rsx! {
         div { class: "space-y-5",
@@ -800,18 +1245,35 @@ pub fn PaymentStep(
 
             if !all_merchants_have_route && !merchants_without_route.is_empty() {
                 div { class: "rounded-2xl border border-amber-500/35 bg-amber-500/10 p-3.5 text-xs text-amber-800 dark:text-amber-200",
-                    "Instant settlement unavailable for: {merchants_without_route.join(\", \")}. Use Pay Later / Request Invoice to send your order."
+                    if has_active_organizer_fee {
+                        "Instant settlement unavailable for: {merchants_without_route.join(\", \")}. This Event Market requires organizer fee settlement; the seller must publish a Lightning or Cashu payout method before checkout."
+                    } else {
+                        "Instant settlement unavailable for: {merchants_without_route.join(\", \")}. Use Pay Later / Request Invoice to send your order."
+                    }
                 }
             }
 
-            // Per-Merchant Payment Breakdown
+            // Per-Merchant Payment Breakdown (including Event Market Organizer Fees — `P1-161`)
             div { class: "rounded-2xl border border-border/80 bg-card p-4 space-y-3",
                 div { class: "flex items-center justify-between text-xs font-semibold uppercase tracking-wider text-muted-foreground",
                     span { "Payment Breakdown ({payments_snap.len()} merchant(s))" }
                     span { class: "font-mono text-foreground tabular-nums",
                         match effective_asset {
-                            PaymentAsset::BtcSats => format!("{} sats", format_sats_with_separator(total_sats)),
-                            PaymentAsset::BchSats => format_bch_auto(total_bch),
+                            PaymentAsset::BtcSats => format!(
+                                "{} sats",
+                                format_sats_with_separator(total_sats.saturating_add(total_organizer_fee_sats))
+                            ),
+                            PaymentAsset::BchSats => {
+                                if total_organizer_fee_sats > 0 {
+                                    format!(
+                                        "{} + {} sats fee",
+                                        format_bch_auto(total_bch),
+                                        format_sats_with_separator(total_organizer_fee_sats)
+                                    )
+                                } else {
+                                    format_bch_auto(total_bch)
+                                }
+                            }
                             PaymentAsset::ScrupleGrains => format_scruple_auto(total_grains),
                         }
                     }
@@ -819,23 +1281,73 @@ pub fn PaymentStep(
                 for p in payments_snap.iter() {
                     div {
                         key: "mp-{p.pubkey}",
-                        class: "flex items-center justify-between gap-2 text-xs py-1.5 border-t border-border/50",
-                        div { class: "flex items-center gap-2 min-w-0",
-                            if p.paid {
-                                CheckCircleIcon { class: "w-4 h-4 text-emerald-500 shrink-0" }
+                        class: "space-y-1 py-1.5 border-t border-border/50 text-xs",
+                        div { class: "flex items-center justify-between gap-2",
+                            div { class: "flex items-center gap-2 min-w-0",
+                                if p.paid {
+                                    CheckCircleIcon { class: "w-4 h-4 text-emerald-500 shrink-0" }
+                                }
+                                span { class: "font-medium text-foreground truncate", "{p.name}" }
+                                if p.shipping_sats > 0 {
+                                    span { class: "text-[10px] text-muted-foreground",
+                                        match p.asset {
+                                            PaymentAsset::BtcSats => format!("(incl. {} sats shipping)", format_sats_with_separator(p.shipping_sats)),
+                                            PaymentAsset::BchSats => format!("(incl. {} shipping)", format_bch_auto(p.shipping_sats)),
+                                            PaymentAsset::ScrupleGrains => format!("(incl. {} shipping)", format_scruple_auto(p.shipping_sats)),
+                                        }
+                                    }
+                                }
                             }
-                            span { class: "font-medium text-foreground truncate", "{p.name}" }
-                            if p.shipping_sats > 0 {
-                                span { class: "text-[10px] text-muted-foreground",
-                                    "(incl. {p.shipping_sats} sats shipping)"
+                            span { class: "font-mono font-semibold text-foreground tabular-nums shrink-0",
+                                match p.asset {
+                                    PaymentAsset::BtcSats => format!("{} sats", format_sats_with_separator(p.amount_sats)),
+                                    PaymentAsset::BchSats => format_bch_auto(p.amount_bch_sats),
+                                    PaymentAsset::ScrupleGrains => format_scruple_auto(p.amount_grains),
                                 }
                             }
                         }
-                        span { class: "font-mono font-semibold text-foreground tabular-nums shrink-0",
-                            match p.asset {
-                                PaymentAsset::BtcSats => format!("{} sats", format_sats_with_separator(p.amount_sats)),
-                                PaymentAsset::BchSats => format_bch_auto(p.amount_bch_sats),
-                                PaymentAsset::ScrupleGrains => format_scruple_auto(p.amount_grains),
+                        if p.organizer_fee_sats > 0 {
+                            div { class: "flex items-center justify-between gap-2 pl-4 text-[11px] text-muted-foreground",
+                                span { class: "inline-flex items-center gap-1.5",
+                                    if p.organizer_fee_paid {
+                                        CheckCircleIcon { class: "w-3.5 h-3.5 text-emerald-500 shrink-0" }
+                                    }
+                                    "Event Market Organizer Fee"
+                                }
+                                span { class: "font-mono tabular-nums text-foreground",
+                                    "{format_sats_with_separator(p.organizer_fee_sats)} sats"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Durable claim-lock duplicate guard banner (`P1-26`)
+            if let Some(ref claim_warn) = *claim_lock_warning.read() {
+                {
+                    let fp_unlock = checkout_batch_fingerprint(
+                        effective_asset,
+                        &payments_snap,
+                        form.peek().formatted_shipping_address().as_deref(),
+                    );
+                    rsx! {
+                        div { class: "rounded-2xl border border-amber-500/40 bg-amber-500/10 p-4 space-y-2 text-xs text-amber-800 dark:text-amber-200",
+                            div { class: "flex items-center gap-2 font-bold",
+                                AlertTriangleIcon { class: "w-4 h-4 shrink-0" }
+                                span { "Duplicate Payment Guard Active" }
+                            }
+                            p { "{claim_warn}" }
+                            button {
+                                r#type: "button",
+                                disabled: is_processing,
+                                class: "px-3 py-1.5 rounded-lg border border-amber-500/50 font-semibold hover:bg-amber-500/20 disabled:opacity-50 cursor-pointer",
+                                onclick: move |_| {
+                                    clear_claim_lock(&fp_unlock);
+                                    claim_lock_warning.set(None);
+                                    payment_error.set(None);
+                                },
+                                "I Verified My Wallet — Unlock Claim Lock"
                             }
                         }
                     }
@@ -852,7 +1364,8 @@ pub fn PaymentStep(
                     p { "{amb}" }
                     button {
                         r#type: "button",
-                        class: "px-3 py-1.5 rounded-lg border border-amber-500/50 font-semibold hover:bg-amber-500/20 cursor-pointer",
+                        disabled: is_processing,
+                        class: "px-3 py-1.5 rounded-lg border border-amber-500/50 font-semibold hover:bg-amber-500/20 disabled:opacity-50 cursor-pointer",
                         onclick: move |_| {
                             ambiguous_payment.set(None);
                             payment_error.set(None);
@@ -875,17 +1388,37 @@ pub fn PaymentStep(
                             rsx! {
                                 button {
                                     r#type: "button",
-                                    disabled: *payment_processing.read(),
+                                    disabled: is_processing,
                                     class: "w-full py-2.5 rounded-xl font-semibold bg-primary text-primary-foreground hover:bg-primary/90 disabled:opacity-50 cursor-pointer",
                                     onclick: move |_| {
+                                        if *payment_processing.peek() {
+                                            return;
+                                        }
+                                        // Set processing flag synchronously BEFORE spawning (`P1-26`).
+                                        payment_processing.set(true);
                                         let items = retry_items.clone();
-                                        spawn(async move {
-                                            submit_paid_shop_order(
+                                        let payments_now = merchant_payments.peek().clone();
+                                        let shipping_addr = form.peek().formatted_shipping_address();
+                                        let fp = checkout_batch_fingerprint(
+                                            effective_asset,
+                                            &payments_now,
+                                            shipping_addr.as_deref(),
+                                        );
+                                        let claimed_oid = read_claim_lock(&fp)
+                                            .map(|l| l.order_id)
+                                            .or_else(|| Some(deterministic_order_id_for_fingerprint(&fp)));
+                                        spawn_forever_catch_unwind("shop-checkout-order-retry", async move {
+                                            submit_paid_shop_order_detached(
                                                 effective_asset,
                                                 items,
+                                                payments_now,
+                                                shipping_addr,
+                                                fp,
+                                                claimed_oid,
                                                 merchant_payments,
                                                 lightning_invoice,
                                                 show_invoice_qr,
+                                                paying_organizer_fee,
                                                 show_scruple_manual_idx,
                                                 show_bch_manual_idx,
                                                 payment_processing,
@@ -897,7 +1430,7 @@ pub fn PaymentStep(
                                             .await;
                                         });
                                     },
-                                    if *payment_processing.read() { "Retrying..." } else { "Retry Sending Order" }
+                                    if is_processing { "Retrying..." } else { "Retry Sending Order" }
                                 }
                             }
                         }
@@ -905,58 +1438,103 @@ pub fn PaymentStep(
                 }
             }
 
-            // Shared LightningInvoicePanel fallback when QR/external payment is active
+            // Shared LightningInvoicePanel fallback for EITHER Event Market organizer fee OR merchant principal
             if *show_invoice_qr.read()
                 && let Some(ref inv) = *lightning_invoice.read()
                 && let Some(ref merch) = active_merchant
             {
                 {
-                    let expected_sats = merch.amount_sats;
-                    let pay_hash = merch.payment_hash.clone().unwrap_or_default();
+                    let is_org_fee = *paying_organizer_fee.read();
+                    let expected_sats = if is_org_fee {
+                        merch.organizer_fee_sats
+                    } else {
+                        merch.amount_sats
+                    };
+                    let pay_hash = if is_org_fee {
+                        merch.organizer_fee_payment_hash.clone().unwrap_or_default()
+                    } else {
+                        merch.payment_hash.clone().unwrap_or_default()
+                    };
+                    let inv_snap = inv.clone();
                     let next_items = active_items.clone();
-                    let rail_c = active_rail.clone().unwrap_or_else(|| rail_ids::EXTERNAL_QR.to_string());
+                    let rail_c = active_rail
+                        .clone()
+                        .unwrap_or_else(|| rail_ids::EXTERNAL_QR.to_string());
                     rsx! {
                         div { class: "rounded-2xl border border-border bg-card p-4 space-y-3",
                             p { class: "text-xs font-semibold text-foreground",
-                                "Pay {merch.name} ({format_sats_with_separator(expected_sats)} sats)"
+                                if is_org_fee {
+                                    "Pay Event Market Organizer Fee ({format_sats_with_separator(expected_sats)} sats)"
+                                } else {
+                                    "Pay {merch.name} ({format_sats_with_separator(expected_sats)} sats)"
+                                }
                             }
                             LightningInvoicePanel {
                                 invoice: inv.clone(),
                                 expected_sats: Some(expected_sats),
                                 on_paid: move |_| {
+                                    if *payment_processing.peek() {
+                                        return;
+                                    }
+                                    // Set synchronously BEFORE spawning (`P1-26`).
+                                    payment_processing.set(true);
                                     let items_c = next_items.clone();
                                     let rail = rail_c.clone();
                                     let ph = pay_hash.clone();
-                                    spawn(async move {
-                                        let mut updated = merchant_payments.peek().clone();
+                                    let inv_ref = inv_snap.clone();
+                                    let mut updated = merchant_payments.peek().clone();
+                                    let shipping_addr = form.peek().formatted_shipping_address();
+                                    let buyer_note = {
+                                        let n = form.peek().delivery_notes.trim().to_string();
+                                        (!n.is_empty()).then_some(n)
+                                    };
+                                    show_invoice_qr.set(false);
+                                    paying_organizer_fee.set(false);
+
+                                    spawn_forever_catch_unwind("shop-checkout-ln-qr-resume", async move {
+                                        let rec = if ph.len() == 64
+                                            && ph.chars().all(|c| c.is_ascii_hexdigit())
+                                        {
+                                            format!("manual_settled:{ph}")
+                                        } else {
+                                            "manual_payment".to_string()
+                                        };
                                         if cur_idx < updated.len() {
-                                            updated[cur_idx].paid = true;
-                                            let rec = if ph.len() == 64
-                                                && ph.chars().all(|c| c.is_ascii_hexdigit())
-                                            {
-                                                format!("manual_settled:{ph}")
+                                            if is_org_fee {
+                                                updated[cur_idx].organizer_fee_paid = true;
+                                                updated[cur_idx].organizer_fee_proof = Some(rec);
+                                                updated[cur_idx].organizer_fee_invoice = Some(inv_ref);
+                                                persist_organizer_fee_receipt_db(&updated[cur_idx]).await;
                                             } else {
-                                                "manual_payment".to_string()
-                                            };
-                                            updated[cur_idx].preimage = Some(rec);
-                                            persist_merchant_receipt_db(&updated[cur_idx]).await;
-                                            merchant_payments.set(updated);
+                                                updated[cur_idx].paid = true;
+                                                updated[cur_idx].preimage = Some(rec);
+                                                updated[cur_idx].payment_medium = Some("lightning".to_string());
+                                                updated[cur_idx].payment_reference = Some(inv_ref);
+                                                persist_merchant_receipt_db(&updated[cur_idx]).await;
+                                            }
+                                            try_set(merchant_payments, updated.clone());
                                         }
-                                        show_invoice_qr.set(false);
-                                        process_merchant_payments(
-                                            cur_idx + 1,
+                                        let resume_idx = if is_org_fee { cur_idx } else { cur_idx + 1 };
+                                        process_merchant_payments_detached(
+                                            resume_idx,
+                                            true,
                                             effective_asset,
                                             items_c,
+                                            updated,
+                                            shipping_addr,
+                                            buyer_note,
                                             rail,
                                             merchant_payments,
                                             current_merchant_idx,
                                             lightning_invoice,
                                             show_invoice_qr,
+                                            paying_organizer_fee,
                                             show_scruple_manual_idx,
                                             show_bch_manual_idx,
                                             payment_processing,
                                             payment_error,
                                             ambiguous_payment,
+                                            claim_lock_warning,
                                             order_id,
                                             order_warning,
                                             pending_order_retry,
@@ -980,8 +1558,11 @@ pub fn PaymentStep(
                         None,
                     )
                     .unwrap_or_else(|_| bch_addr.clone());
+                    let bch_addr_ref = bch_addr.clone();
                     let next_items = active_items.clone();
-                    let rail_c = active_rail.clone().unwrap_or_else(|| rail_ids::NIP_A3_PAYTO.to_string());
+                    let rail_c = active_rail
+                        .clone()
+                        .unwrap_or_else(|| rail_ids::NIP_A3_PAYTO.to_string());
                     rsx! {
                         div { class: "rounded-2xl border border-emerald-500/40 bg-emerald-500/5 p-4 space-y-3 text-xs",
                             p { class: "font-bold text-foreground",
@@ -1034,8 +1615,13 @@ pub fn PaymentStep(
                             }
                             button {
                                 r#type: "button",
-                                class: "w-full py-2.5 rounded-xl font-semibold bg-emerald-600 text-white hover:bg-emerald-700 transition cursor-pointer",
+                                disabled: is_processing,
+                                class: "w-full py-2.5 rounded-xl font-semibold bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50 transition cursor-pointer",
                                 onclick: move |_| {
+                                    if *payment_processing.peek() {
+                                        return;
+                                    }
+                                    payment_processing.set(true);
                                     let raw = manual_txid.read().trim().to_string();
                                     let proof = if raw.len() == 64 && raw.chars().all(|c| c.is_ascii_hexdigit()) {
                                         raw.to_ascii_lowercase()
@@ -1043,32 +1629,45 @@ pub fn PaymentStep(
                                         "manual_payment".to_string()
                                     };
                                     manual_txid.set(String::new());
+                                    show_bch_manual_idx.set(None);
                                     let items_c = next_items.clone();
                                     let rail = rail_c.clone();
-                                    spawn(async move {
-                                        let mut updated = merchant_payments.peek().clone();
+                                    let addr_ref = bch_addr_ref.clone();
+                                    let mut updated = merchant_payments.peek().clone();
+                                    let shipping_addr = form.peek().formatted_shipping_address();
+                                    let buyer_note = {
+                                        let n = form.peek().delivery_notes.trim().to_string();
+                                        (!n.is_empty()).then_some(n)
+                                    };
+                                    spawn_forever_catch_unwind("shop-checkout-bch-manual-resume", async move {
                                         if bch_idx < updated.len() {
                                             updated[bch_idx].paid = true;
                                             updated[bch_idx].preimage = Some(proof);
                                             updated[bch_idx].payment_medium = Some("bch_onchain".to_string());
+                                            updated[bch_idx].payment_reference = Some(addr_ref);
                                             persist_merchant_receipt_db(&updated[bch_idx]).await;
-                                            merchant_payments.set(updated);
+                                            try_set(merchant_payments, updated.clone());
                                         }
-                                        show_bch_manual_idx.set(None);
-                                        process_merchant_payments(
+                                        process_merchant_payments_detached(
                                             bch_idx + 1,
+                                            true,
                                             effective_asset,
                                             items_c,
+                                            updated,
+                                            shipping_addr,
+                                            buyer_note,
                                             rail,
                                             merchant_payments,
                                             current_merchant_idx,
                                             lightning_invoice,
                                             show_invoice_qr,
+                                            paying_organizer_fee,
                                             show_scruple_manual_idx,
                                             show_bch_manual_idx,
                                             payment_processing,
                                             payment_error,
                                             ambiguous_payment,
+                                            claim_lock_warning,
                                             order_id,
                                             order_warning,
                                             pending_order_retry,
@@ -1077,7 +1676,7 @@ pub fn PaymentStep(
                                         .await;
                                     });
                                 },
-                                "I've Sent Bitcoin Cash Payment"
+                                if is_processing { "Submitting..." } else { "I've Sent Bitcoin Cash Payment" }
                             }
                         }
                     }
@@ -1087,8 +1686,11 @@ pub fn PaymentStep(
                 && let Some(ref l1_addr) = merch.scruple_l1_address
             {
                 {
+                    let l1_addr_ref = l1_addr.clone();
                     let next_items = active_items.clone();
-                    let rail_c = active_rail.clone().unwrap_or_else(|| rail_ids::NIP_A3_PAYTO.to_string());
+                    let rail_c = active_rail
+                        .clone()
+                        .unwrap_or_else(|| rail_ids::NIP_A3_PAYTO.to_string());
                     rsx! {
                         div { class: "rounded-2xl border border-teal-500/40 bg-teal-500/5 p-4 space-y-3 text-xs",
                             p { class: "font-bold text-foreground",
@@ -1125,8 +1727,13 @@ pub fn PaymentStep(
                             }
                             button {
                                 r#type: "button",
-                                class: "w-full py-2.5 rounded-xl font-semibold bg-teal-600 text-white hover:bg-teal-700 transition cursor-pointer",
+                                disabled: is_processing,
+                                class: "w-full py-2.5 rounded-xl font-semibold bg-teal-600 text-white hover:bg-teal-700 disabled:opacity-50 transition cursor-pointer",
                                 onclick: move |_| {
+                                    if *payment_processing.peek() {
+                                        return;
+                                    }
+                                    payment_processing.set(true);
                                     let raw = manual_txid.read().trim().to_string();
                                     let proof = if raw.len() == 64 && raw.chars().all(|c| c.is_ascii_hexdigit()) {
                                         raw.to_ascii_lowercase()
@@ -1134,32 +1741,45 @@ pub fn PaymentStep(
                                         "manual_payment".to_string()
                                     };
                                     manual_txid.set(String::new());
+                                    show_scruple_manual_idx.set(None);
                                     let items_c = next_items.clone();
                                     let rail = rail_c.clone();
-                                    spawn(async move {
-                                        let mut updated = merchant_payments.peek().clone();
+                                    let addr_ref = l1_addr_ref.clone();
+                                    let mut updated = merchant_payments.peek().clone();
+                                    let shipping_addr = form.peek().formatted_shipping_address();
+                                    let buyer_note = {
+                                        let n = form.peek().delivery_notes.trim().to_string();
+                                        (!n.is_empty()).then_some(n)
+                                    };
+                                    spawn_forever_catch_unwind("shop-checkout-scruple-manual-resume", async move {
                                         if xsl_idx < updated.len() {
                                             updated[xsl_idx].paid = true;
                                             updated[xsl_idx].preimage = Some(proof);
                                             updated[xsl_idx].payment_medium = Some("scruple_onchain".to_string());
+                                            updated[xsl_idx].payment_reference = Some(addr_ref);
                                             persist_merchant_receipt_db(&updated[xsl_idx]).await;
-                                            merchant_payments.set(updated);
+                                            try_set(merchant_payments, updated.clone());
                                         }
-                                        show_scruple_manual_idx.set(None);
-                                        process_merchant_payments(
+                                        process_merchant_payments_detached(
                                             xsl_idx + 1,
+                                            true,
                                             effective_asset,
                                             items_c,
+                                            updated,
+                                            shipping_addr,
+                                            buyer_note,
                                             rail,
                                             merchant_payments,
                                             current_merchant_idx,
                                             lightning_invoice,
                                             show_invoice_qr,
+                                            paying_organizer_fee,
                                             show_scruple_manual_idx,
                                             show_bch_manual_idx,
                                             payment_processing,
                                             payment_error,
                                             ambiguous_payment,
+                                            claim_lock_warning,
                                             order_id,
                                             order_warning,
                                             pending_order_retry,
@@ -1168,7 +1788,7 @@ pub fn PaymentStep(
                                         .await;
                                     });
                                 },
-                                "I've Sent Scruple Payment"
+                                if is_processing { "Submitting..." } else { "I've Sent Scruple Payment" }
                             }
                         }
                     }
@@ -1186,15 +1806,17 @@ pub fn PaymentStep(
                     {
                         let chosen = active_rail.clone();
                         let run_items = active_items.clone();
-                        let pay_disabled = *payment_processing.read()
+                        let pay_disabled = is_processing
                             || ambiguous_payment.read().is_some()
+                            || claim_lock_warning.read().is_some()
                             || chosen.is_none()
                             || pricing_error.is_some();
                         rsx! {
                             div { class: "grid grid-cols-3 gap-2.5 pt-2",
                                 button {
                                     r#type: "button",
-                                    class: "py-3 rounded-xl text-xs font-semibold border border-border hover:bg-accent transition cursor-pointer",
+                                    disabled: is_processing,
+                                    class: "py-3 rounded-xl text-xs font-semibold border border-border hover:bg-accent disabled:opacity-50 transition cursor-pointer",
                                     onclick: move |_| {
                                         if has_physical_shipping {
                                             form.step().set(CheckoutStep::Shipping);
@@ -1209,23 +1831,40 @@ pub fn PaymentStep(
                                     disabled: pay_disabled,
                                     class: "col-span-2 py-3 rounded-xl text-sm font-semibold bg-primary text-primary-foreground hover:bg-primary/90 disabled:opacity-50 transition cursor-pointer",
                                     onclick: move |_| {
+                                        if *payment_processing.peek() {
+                                            return;
+                                        }
                                         let Some(rail) = chosen.clone() else { return; };
+                                        // Lock synchronously BEFORE spawning detached payment task (`P1-26`).
+                                        payment_processing.set(true);
                                         let items = run_items.clone();
-                                        spawn(async move {
-                                            process_merchant_payments(
+                                        let payments_now = merchant_payments.peek().clone();
+                                        let shipping_addr = form.peek().formatted_shipping_address();
+                                        let buyer_note = {
+                                            let n = form.peek().delivery_notes.trim().to_string();
+                                            (!n.is_empty()).then_some(n)
+                                        };
+                                        spawn_forever_catch_unwind("shop-checkout-payment", async move {
+                                            process_merchant_payments_detached(
                                                 0,
+                                                false,
                                                 effective_asset,
                                                 items,
+                                                payments_now,
+                                                shipping_addr,
+                                                buyer_note,
                                                 rail,
                                                 merchant_payments,
                                                 current_merchant_idx,
                                                 lightning_invoice,
                                                 show_invoice_qr,
+                                                paying_organizer_fee,
                                                 show_scruple_manual_idx,
                                                 show_bch_manual_idx,
                                                 payment_processing,
                                                 payment_error,
                                                 ambiguous_payment,
+                                                claim_lock_warning,
                                                 order_id,
                                                 order_warning,
                                                 pending_order_retry,
@@ -1234,7 +1873,7 @@ pub fn PaymentStep(
                                             .await;
                                         });
                                     },
-                                    if *payment_processing.read() {
+                                    if is_processing {
                                         "Processing Payment..."
                                     } else if chosen.as_deref() == Some(rail_ids::PAY_LATER) {
                                         "Submit Order (Pay Later)"
@@ -1248,5 +1887,100 @@ pub fn PaymentStep(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_merchant_payment(pk: &str) -> MerchantPayment {
+        MerchantPayment {
+            pubkey: pk.to_string(),
+            name: "Alice".to_string(),
+            asset: PaymentAsset::BtcSats,
+            lud16: "alice@example.com".to_string(),
+            lud06: None,
+            lightning_target: "alice@example.com".to_string(),
+            amount_sats: 12_500,
+            amount_grains: 0,
+            amount_bch_sats: 0,
+            shipping_sats: 2_500,
+            shipping_option: Some(format!("30406:{pk}:Express-US")),
+            shipping_cost_minor: Some(2_500),
+            shipping_currency: Some("SATS".to_string()),
+            policy_quote: None,
+            cashu_mints: Vec::new(),
+            cashu_p2pk: None,
+            scruple_federations: Vec::new(),
+            scruple_lock_pubkey: None,
+            scruple_l1_address: None,
+            bch_address: None,
+            items: Vec::new(),
+            invoice: Some("lnbc125u1pexample".to_string()),
+            payment_hash: Some("a".repeat(64)),
+            paid: true,
+            preimage: Some("b".repeat(64)),
+            payment_medium: Some("lightning".to_string()),
+            payment_reference: Some("lnbc125u1pexample".to_string()),
+            organizer_pubkey: Some("c".repeat(64)),
+            organizer_fee_sats: 300,
+            organizer_fee_lightning_address: Some("org@example.com".to_string()),
+            organizer_fee_paid: true,
+            organizer_fee_proof: Some("d".repeat(64)),
+            organizer_fee_invoice: Some("lnbc3u1porg".to_string()),
+            organizer_fee_payment_hash: Some("e".repeat(64)),
+            event_order_tags: None,
+        }
+    }
+
+    #[test]
+    fn build_merchant_meta_carries_canonical_shipping_real_refs_and_organizer_fee() {
+        let pk_upper = "A".repeat(64);
+        let pk_lower = "a".repeat(64);
+        let payment = sample_merchant_payment(&pk_upper);
+
+        let paid_meta = build_merchant_meta(
+            PaymentAsset::BtcSats,
+            std::slice::from_ref(&payment),
+            Some("ord-123456"),
+            false,
+        );
+        let entry = paid_meta.get(&pk_upper).expect("merchant meta present");
+        assert_eq!(entry.total_minor, Some(12_500));
+        assert_eq!(
+            entry.shipping_option.as_deref(),
+            Some(format!("30406:{pk_lower}:Express-US").as_str())
+        );
+        assert_eq!(entry.shipping_cost_minor, Some(2_500));
+        assert_eq!(entry.shipping_currency.as_deref(), Some("SATS"));
+        assert_eq!(entry.payment_method_override.as_deref(), Some("lightning"));
+        assert_eq!(
+            entry.payment_reference_override.as_deref(),
+            Some("lnbc125u1pexample")
+        );
+        assert_eq!(entry.organizer_fee_sats, Some(300));
+        assert_eq!(entry.organizer_fee_proof.as_deref(), Some("d".repeat(64).as_str()));
+        assert_eq!(entry.order_id_override.as_deref(), Some("ord-123456"));
+
+        let pay_later_meta = build_merchant_meta(
+            PaymentAsset::BtcSats,
+            &[payment],
+            Some("ord-123456"),
+            true,
+        );
+        let pl_entry = pay_later_meta.get(&pk_upper).expect("pay later meta");
+        assert_eq!(pl_entry.shipping_cost_minor, Some(2_500));
+        assert_eq!(pl_entry.payment_method_override, None);
+        assert_eq!(pl_entry.payment_reference_override, None);
+        assert_eq!(pl_entry.order_id_override.as_deref(), Some("ord-123456"));
+    }
+
+    #[test]
+    fn deterministic_order_id_is_stable_and_bounded() {
+        let fp = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+        let id = deterministic_order_id_for_fingerprint(fp);
+        assert_eq!(id, "ord-abcdef0123456789abcdef01");
+        assert_eq!(id, deterministic_order_id_for_fingerprint(fp));
     }
 }

@@ -30,7 +30,10 @@ use crate::utils::nip99::{
     KIND_ORDER_MESSAGE, KIND_PAYMENT_RECEIPT, KIND_PRODUCT, KIND_REVIEW, KIND_SHIPPING,
 };
 use nostrblue_protocol::nip99_commerce::{
-    build_commerce_deletion_tags, build_shipping_policy_tags, CommerceDeletionTarget,
+    build_commerce_deletion_tags, build_shipping_policy_tags, is_valid_currency_code,
+    normalize_coordinate, normalize_currency_identity, parse_dimensions_cm,
+    parse_product_coordinate, sanitize_commerce_http_url, validate_amount_for_currency,
+    weight_to_grams, CommerceDeletionTarget, DeletionCandidate, ProductShippingOptionRef,
     SHIPPING_POLICY_DTAG, WIRE_TAG_SHIPPING_ADJUSTMENTS,
 };
 use serde::{Deserialize, Serialize};
@@ -77,9 +80,42 @@ pub struct ReviewSummaryBucket {
     pub average_score: Option<f64>,
 }
 
+/// Filter invalid/self reviews and deduplicate addressable Kind-31555 reviews per
+/// `(reviewer_pubkey, d_tag)` using strict NIP-01 `(created_at, Reverse(event_id))`
+/// winner ordering (`P1-118`).
+pub fn dedup_and_filter_reviews(reviews: Vec<ProductReview>) -> Vec<ProductReview> {
+    let mut by_key: HashMap<(String, String), ProductReview> = HashMap::new();
+    for r in reviews {
+        if parse_product_coordinate(&r.product_coordinate).is_none() || r.is_self_review() {
+            continue;
+        }
+        let key = (r.reviewer_pubkey.trim().to_ascii_lowercase(), r.d_tag.clone());
+        by_key
+            .entry(key)
+            .and_modify(|prev| {
+                let incoming_ord = (r.created_at, std::cmp::Reverse(r.event_id.to_ascii_lowercase()));
+                let prev_ord = (
+                    prev.created_at,
+                    std::cmp::Reverse(prev.event_id.to_ascii_lowercase()),
+                );
+                if incoming_ord > prev_ord {
+                    *prev = r.clone();
+                }
+            })
+            .or_insert(r);
+    }
+    let mut deduped: Vec<ProductReview> = by_key.into_values().collect();
+    deduped.sort_compact_by(|a, b| {
+        b.created_at
+            .cmp(&a.created_at)
+            .then_with(|| a.event_id.to_ascii_lowercase().cmp(&b.event_id.to_ascii_lowercase()))
+    });
+    deduped
+}
+
 impl ReviewSummaryBucket {
-    pub fn from_reviews(mut reviews: Vec<ProductReview>) -> Self {
-        reviews.sort_compact_by_key(|r| std::cmp::Reverse(r.created_at));
+    pub fn from_reviews(reviews: Vec<ProductReview>) -> Self {
+        let reviews = dedup_and_filter_reviews(reviews);
         let average_score = if reviews.is_empty() {
             None
         } else {
@@ -515,15 +551,137 @@ pub fn cache_event_market_bundle(bundle: EventMarketBundle) {
     }
 }
 
-/// Batch-fetch shipping options by coordinates (e.g., `"30406:pubkey:d-tag"`) in a
-/// single relay round-trip (zero N+1 sequential awaits).
+/// Evict a shipping option by naddr and coordinate from both caches immediately (used on delete).
+pub fn evict_cached_shipping(naddr: &str, coordinate: &str) {
+    let coord_key = normalize_shop_coord(coordinate);
+    let mut cache = SHIPPING_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if !naddr.is_empty() {
+        cache.pop(&naddr.to_string());
+    }
+    cache.pop(&coord_key);
+    drop(cache);
+    if dioxus::core::Runtime::try_current().is_some() {
+        let _ = SHIPPING_STORE.resolve().remove_entry(&coord_key);
+    }
+}
+
+/// Collect `marketplace_urls ∪ extra_urls ∪ client READ relays` as deduplicated `RelayUrl`s.
+pub(crate) async fn collect_commerce_target_urls(
+    client: &Client,
+    extra_urls: &[String],
+) -> Vec<nostr::types::url::RelayUrl> {
+    let mut target_urls: Vec<nostr::types::url::RelayUrl> = Vec::new();
+    let marketplace_urls =
+        crate::stores::relay::specialty::ensure_marketplace_relays_connected(client).await;
+    for url_str in marketplace_urls
+        .into_iter()
+        .chain(extra_urls.iter().cloned())
+    {
+        if let Ok(u) = nostr::types::url::RelayUrl::parse(&url_str)
+            && !target_urls.contains(&u)
+        {
+            target_urls.push(u);
+        }
+    }
+    for (url, relay) in client.relays().all().await {
+        if relay.capabilities().has_read() && !target_urls.contains(&url) {
+            target_urls.push(url);
+        }
+    }
+    target_urls
+}
+
+/// Fetch live events across `target_urls` (`marketplace_urls ∪ hint_relays ∪ READ pool`)
+/// merged with local SDK DB rows (deduped by `EventId`, signature-verified).
+pub(crate) async fn fetch_commerce_filters_live(
+    client: &Client,
+    target_urls: &[nostr::types::url::RelayUrl],
+    filters: Vec<Filter>,
+    timeout: Duration,
+) -> Result<Vec<NostrEvent>> {
+    if filters.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut by_id: HashMap<EventId, NostrEvent> = HashMap::new();
+    if !target_urls.is_empty() {
+        let targets: Vec<_> = target_urls
+            .iter()
+            .cloned()
+            .map(|u| (u, filters.clone()))
+            .collect();
+        let report = nostr_client::fetch_events_per_relay_report(client, targets, timeout).await;
+        for ev in report.all_events_deduped() {
+            if ev.verify().is_ok() {
+                by_id.insert(ev.id, ev);
+            }
+        }
+    } else if let Ok(evs) = nostr_client::fetch_with_client(
+        client,
+        nostr_client::FetchTarget::Auto(filters.clone()),
+        nostr_client::FetchProfile::Ui,
+    )
+    .await
+    {
+        for ev in evs {
+            if ev.verify().is_ok() {
+                by_id.insert(ev.id, ev);
+            }
+        }
+    }
+    for db_filter in filters {
+        if let Ok(db_events) = nostr_client::query_db_with_client(client, db_filter).await {
+            for ev in db_events {
+                if ev.verify().is_ok() {
+                    by_id.entry(ev.id).or_insert(ev);
+                }
+            }
+        }
+    }
+    let events: Vec<NostrEvent> = by_id.into_values().collect();
+    if !events.is_empty() {
+        crate::stores::event_cache::warm_events_from_db(&events);
+    }
+    Ok(events)
+}
+
+fn event_deletion_candidate(event: &NostrEvent) -> DeletionCandidate {
+    let author_pubkey = event.pubkey.to_hex().to_ascii_lowercase();
+    let coordinate = event
+        .tags
+        .identifier()
+        .map(|d| format!("{}:{author_pubkey}:{d}", event.kind.as_u16()));
+    DeletionCandidate {
+        event_id: event.id.to_hex().to_ascii_lowercase(),
+        author_pubkey,
+        coordinate,
+        created_at: event.created_at.as_secs(),
+    }
+}
+
+fn is_newer_nip01(
+    incoming_ts: u64,
+    incoming_id: &str,
+    existing_ts: u64,
+    existing_id: &str,
+) -> bool {
+    (
+        incoming_ts,
+        std::cmp::Reverse(incoming_id.to_ascii_lowercase()),
+    ) > (
+        existing_ts,
+        std::cmp::Reverse(existing_id.to_ascii_lowercase()),
+    )
+}
+
+/// Batch-fetch shipping options by coordinates (e.g., `"30406:pubkey:d-tag"`) live across
+/// marketplace relays + READ pool with Kind-5 deletion reconciliation and no `.limit(1)`.
 pub async fn fetch_shipping_options(coordinates: &[String]) -> Result<Vec<ShippingOption>> {
     if coordinates.is_empty() {
         return Ok(vec![]);
     }
     let client = nostr_client::get_client().ok_or("Client not initialized")?;
     let mut filters = Vec::new();
-    let mut cached_hits = Vec::new();
+    let mut authors = Vec::new();
     let mut seen_coords = HashSet::new();
 
     for coord in coordinates {
@@ -531,90 +689,168 @@ pub async fn fetch_shipping_options(coordinates: &[String]) -> Result<Vec<Shippi
         if !seen_coords.insert(key.clone()) {
             continue;
         }
-        if let Some(hit) = get_cached_shipping(&key) {
-            cached_hits.push(hit);
-        }
-        let parts: Vec<&str> = coord.trim().split(':').collect();
-        if parts.len() >= 3
+        let parts: Vec<&str> = key.splitn(3, ':').collect();
+        if parts.len() == 3
             && parts[0] == "30406"
             && let Ok(pubkey) = PublicKey::from_hex(parts[1])
+            && !parts[2].is_empty()
         {
-            let d_tag = parts[2..].join(":");
+            authors.push(pubkey);
             filters.push(
                 Filter::new()
                     .kind(Kind::Custom(KIND_SHIPPING))
                     .author(pubkey)
-                    .identifier(&d_tag)
-                    .limit(1),
+                    .identifier(parts[2])
+                    .limit(10),
             );
         }
     }
 
     if filters.is_empty() {
-        return Ok(cached_hits);
+        return Ok(Vec::new());
     }
 
-    let now = now_secs();
-    let mut by_coord: HashMap<String, ShippingOption> = cached_hits
-        .into_iter()
-        .map(|o| (normalize_shop_coord(&o.coordinate), o))
-        .collect();
+    let target_urls = collect_commerce_target_urls(&client, &[]).await;
+    let (events_res, deletion_index) = futures::join!(
+        fetch_commerce_filters_live(&client, &target_urls, filters, Duration::from_secs(7)),
+        feeds::fetch_commerce_deletions_for_authors(&client, &target_urls, &authors),
+    );
+    let events = events_res?;
 
-    if let Ok(events) = nostr_client::fetch_with_client(
-        &client,
-        nostr_client::FetchTarget::Auto(filters),
-        nostr_client::FetchProfile::Ui,
-    )
-    .await
-    {
-        for event in events {
-            if !feeds::is_event_live_commerce(&event, now) {
-                continue;
+    let now = now_secs();
+    let mut by_coord: HashMap<String, ShippingOption> = HashMap::new();
+    for event in events {
+        let candidate = event_deletion_candidate(&event);
+        if !feeds::is_event_live_commerce(&event, now) || deletion_index.is_deleted(&candidate) {
+            if let Some(ref coord) = candidate.coordinate {
+                evict_cached_shipping("", coord);
             }
-            if let Ok(shipping) = parse_shipping(&event) {
-                cache_shipping(shipping.clone());
-                let key = normalize_shop_coord(&shipping.coordinate);
-                by_coord
-                    .entry(key)
-                    .and_modify(|prev| {
-                        if shipping.created_at > prev.created_at {
-                            *prev = shipping.clone();
-                        }
-                    })
-                    .or_insert(shipping);
-            }
+            continue;
+        }
+        if let Ok(shipping) = parse_shipping(&event) {
+            let key = normalize_shop_coord(&shipping.coordinate);
+            by_coord
+                .entry(key)
+                .and_modify(|prev| {
+                    if is_newer_nip01(
+                        shipping.created_at,
+                        &shipping.event_id,
+                        prev.created_at,
+                        &prev.event_id,
+                    ) {
+                        *prev = shipping.clone();
+                    }
+                })
+                .or_insert(shipping);
+        }
+    }
+    let out: Vec<ShippingOption> = by_coord.into_values().collect();
+    for opt in &out {
+        cache_shipping(opt.clone());
+    }
+    Ok(out)
+}
+
+/// Batch-fetch `kind 30405` collections by canonical coordinates (used for `P1-117`
+/// collection-inherited `shipping_option` resolution).
+pub async fn fetch_collections_by_coordinates(
+    coordinates: &[String],
+) -> Result<Vec<ProductCollection>> {
+    if coordinates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let client = nostr_client::get_client().ok_or("Client not initialized")?;
+    let mut filters = Vec::new();
+    let mut authors = Vec::new();
+    let mut seen = HashSet::new();
+
+    for coord in coordinates {
+        let key = normalize_shop_coord(coord);
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+        let parts: Vec<&str> = key.splitn(3, ':').collect();
+        if parts.len() == 3
+            && parts[0] == "30405"
+            && let Ok(pk) = PublicKey::from_hex(parts[1])
+            && !parts[2].is_empty()
+        {
+            authors.push(pk);
+            filters.push(
+                Filter::new()
+                    .kind(Kind::Custom(KIND_COLLECTION))
+                    .author(pk)
+                    .identifier(parts[2])
+                    .limit(10),
+            );
+        }
+    }
+    if filters.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let target_urls = collect_commerce_target_urls(&client, &[]).await;
+    let (events_res, deletion_index) = futures::join!(
+        fetch_commerce_filters_live(&client, &target_urls, filters, Duration::from_secs(7)),
+        feeds::fetch_commerce_deletions_for_authors(&client, &target_urls, &authors),
+    );
+    let events = events_res?;
+    let now = now_secs();
+    let mut by_coord: HashMap<String, ProductCollection> = HashMap::new();
+    for ev in events {
+        let candidate = event_deletion_candidate(&ev);
+        if !feeds::is_event_live_commerce(&ev, now) || deletion_index.is_deleted(&candidate) {
+            continue;
+        }
+        if let Ok(col) = parse_collection(&ev) {
+            let key = normalize_shop_coord(&col.coordinate);
+            by_coord
+                .entry(key)
+                .and_modify(|prev| {
+                    if is_newer_nip01(col.created_at, &col.event_id, prev.created_at, &prev.event_id) {
+                        *prev = col.clone();
+                    }
+                })
+                .or_insert(col);
         }
     }
     Ok(by_coord.into_values().collect())
 }
 
-/// Get reviews for a product by coordinate.
+/// Get reviews for a product by coordinate (deduped by `(reviewer_pubkey, d_tag)` and
+/// stripped of self-reviews / malformed targets).
 pub fn get_product_reviews(product_coordinate: &str) -> Vec<ProductReview> {
-    let key = product_coordinate.trim().to_ascii_lowercase();
-    if dioxus::core::Runtime::try_current().is_some()
+    let key = normalize_shop_coord(product_coordinate);
+    let raw = if dioxus::core::Runtime::try_current().is_some()
         && let Some(bucket) = PRODUCT_REVIEWS_STORE.resolve().peek_entry(&key)
     {
-        return bucket.reviews;
-    }
-    REVIEWS_CACHE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&key)
-        .cloned()
-        .unwrap_or_default()
+        bucket.reviews
+    } else {
+        REVIEWS_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned()
+            .unwrap_or_default()
+    };
+    dedup_and_filter_reviews(raw)
 }
 
-/// Cache a review into both `PRODUCT_REVIEWS_STORE` and `REVIEWS_CACHE`.
+/// Cache a verified non-self review into both `PRODUCT_REVIEWS_STORE` and `REVIEWS_CACHE`,
+/// deduplicating by `(reviewer_pubkey, d_tag)` via strict NIP-01 `(created_at, Reverse(event_id))`.
 pub fn cache_review(review: ProductReview) {
-    let key = review.product_coordinate.trim().to_ascii_lowercase();
+    if parse_product_coordinate(&review.product_coordinate).is_none() || review.is_self_review() {
+        return;
+    }
+    ensure_shop_reset_hook_registered();
+    let key = normalize_shop_coord(&review.product_coordinate);
     let updated_list = {
         let mut cache = REVIEWS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        let reviews = cache.entry(key.clone()).or_default();
-        if !reviews.iter().any(|r| r.event_id == review.event_id) {
-            reviews.push(review);
-            reviews.sort_compact_by_key(|b| std::cmp::Reverse(b.created_at));
-        }
-        reviews.clone()
+        let mut list = cache.remove(&key).unwrap_or_default();
+        list.push(review);
+        let deduped = dedup_and_filter_reviews(list);
+        cache.insert(key.clone(), deduped.clone());
+        deduped
     };
     if dioxus::core::Runtime::try_current().is_some() {
         PRODUCT_REVIEWS_STORE
@@ -623,16 +859,38 @@ pub fn cache_review(review: ProductReview) {
     }
 }
 
-/// Parse and cache reviews from events.
+/// Replace the cached live review set for `product_coordinate` (evicting deleted/expired reviews).
+fn replace_cached_product_reviews(product_coordinate: &str, live_reviews: Vec<ProductReview>) {
+    let key = normalize_shop_coord(product_coordinate);
+    let deduped = dedup_and_filter_reviews(live_reviews);
+    REVIEWS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key.clone(), deduped.clone());
+    if dioxus::core::Runtime::try_current().is_some() {
+        PRODUCT_REVIEWS_STORE
+            .resolve()
+            .insert_entry(key, ReviewSummaryBucket::from_reviews(deduped));
+    }
+}
+
+/// Parse and cache live, signature-verified, non-self reviews from events.
 pub fn cache_review_events(events: &[NostrEvent]) {
+    let now = now_secs();
     for event in events {
-        if let Ok(review) = parse_review(event) {
+        if event.verify().is_err() || !feeds::is_event_live_commerce(event, now) {
+            continue;
+        }
+        if let Ok(review) = parse_review(event)
+            && !review.is_self_review()
+        {
             cache_review(review);
         }
     }
 }
 
-/// Calculate average rating (`0.0..=1.0`) for a product.
+/// Calculate average rating (`0.0..=1.0`) for a product (excluding self-reviews and
+/// counting at most one newest revision per `(reviewer_pubkey, d_tag)`).
 pub fn get_product_average_rating(product_coordinate: &str) -> Option<f64> {
     let reviews = get_product_reviews(product_coordinate);
     if reviews.is_empty() {
@@ -714,65 +972,130 @@ pub async fn query_products_db_cache() -> Result<Vec<Product>> {
     Ok(all)
 }
 
-/// Fetch products by merchant (outbox + commerce relays, expiration & tombstone filtered).
+/// Fetch products by merchant (delegating to live marketplace + outbox catalog with
+/// Kind-5 deletion reconciliation and no stale DB short-circuit).
 pub async fn fetch_products_by_merchant(pubkey: &str, limit: usize) -> Result<Vec<Product>> {
-    let pk = PublicKey::from_hex(pubkey)
-        .or_else(|_| PublicKey::from_bech32(pubkey))
-        .map_err(|e| format!("Invalid pubkey: {}", e))?;
-    let filter = products_filter_by_author(pk, limit);
-    let now = now_secs();
-    let events =
-        crate::stores::nostr_client::fetch_events_aggregated_outbox(filter, Duration::from_secs(10))
-            .await?;
-    cache_product_events(&events);
-    let mut by_coord: HashMap<String, Product> = HashMap::new();
-    for ev in &events {
-        if !feeds::is_event_live_commerce(ev, now) {
-            continue;
-        }
-        if let Ok(p) = parse_product(ev) {
-            let key = p.coordinate.to_ascii_lowercase();
-            by_coord
-                .entry(key)
-                .and_modify(|prev| {
-                    if p.created_at > prev.created_at {
-                        *prev = p.clone();
-                    }
-                })
-                .or_insert(p);
-        }
-    }
-    let mut products: Vec<Product> = by_coord.into_values().collect();
-    products.sort_compact_by_key(|p| std::cmp::Reverse(p.created_at));
-    Ok(products)
+    feeds::fetch_merchant_catalog_live(pubkey, limit).await
 }
 
-/// Fetch a specific product by naddr.
+/// Fetch a specific product live by `naddr` across marketplace relays, `naddr` relay hints,
+/// merchant NIP-65 write relays, and the READ pool — never short-circuiting on stale cache
+/// and reconciling live NIP-09 Kind-5 deletions (without `#k` filter).
 pub async fn fetch_product_by_naddr(naddr: &str) -> Result<Option<Product>> {
-    if let Some(cached) = get_cached_product(naddr)
-        && !feeds::is_product_deleted_in_cache(&cached)
-    {
-        return Ok(Some(cached));
-    }
+    let client = nostr_client::get_client().ok_or("Client not initialized")?;
     let nip19 = Nip19Coordinate::from_bech32(naddr).map_err(|e| format!("Invalid naddr: {}", e))?;
     let coordinate = nip19.coordinate;
     let pk = coordinate.public_key;
+    let canonical_hex = pk.to_hex();
     let identifier = coordinate.identifier.clone();
-    let filter = product_filter_by_coordinate(pk, &identifier);
+    let hint_relays: Vec<String> = nip19.relays.into_iter().map(|r| r.to_string()).collect();
+
+    let merchant_write_urls = crate::stores::relay::coverage::resolve_user_relays(
+        &canonical_hex,
+        crate::stores::relay::coverage::RelayPurpose::Write,
+    )
+    .await;
+    let mut extra_urls = hint_relays;
+    for u in merchant_write_urls {
+        if !extra_urls.contains(&u) {
+            extra_urls.push(u);
+        }
+    }
+    let ephemeral_guard =
+        crate::stores::relay::coverage::connect_ephemeral_relays_guarded(&client, &extra_urls)
+            .await;
+    let target_urls = collect_commerce_target_urls(&client, &ephemeral_guard.connected).await;
+
+    let filter = product_filter_by_coordinate(pk, &identifier).limit(10);
+    let authors = [pk];
+    let (events_res, deletion_index) = futures::join!(
+        fetch_commerce_filters_live(&client, &target_urls, vec![filter], Duration::from_secs(8)),
+        feeds::fetch_commerce_deletions_for_authors(&client, &target_urls, &authors),
+    );
+    ephemeral_guard.cleanup().await;
+
+    let events = events_res?;
     let now = now_secs();
-    let events =
-        crate::stores::nostr_client::fetch_events_aggregated_outbox(filter, Duration::from_secs(10))
-            .await?;
-    if let Some(event) = events
-        .iter()
-        .filter(|e| feeds::is_event_live_commerce(e, now))
-        .max_by_key(|e| e.created_at)
-        && let Ok(product) = parse_product(event)
+    let target_coord = format!("{KIND_PRODUCT}:{canonical_hex}:{identifier}");
+
+    let mut winner: Option<NostrEvent> = None;
+    let mut saw_deleted = false;
+    for ev in events {
+        let candidate = event_deletion_candidate(&ev);
+        if deletion_index.is_deleted(&candidate) || !feeds::is_event_live_commerce(&ev, now) {
+            if deletion_index.is_deleted(&candidate) {
+                saw_deleted = true;
+            }
+            continue;
+        }
+        let replace = winner.as_ref().is_none_or(|prev| {
+            (ev.created_at, std::cmp::Reverse(ev.id))
+                > (prev.created_at, std::cmp::Reverse(prev.id))
+        });
+        if replace {
+            winner = Some(ev);
+        }
+    }
+
+    if let Some(event) = winner
+        && let Ok(product) = parse_product(&event)
     {
         cache_product(product.clone());
         return Ok(Some(product));
     }
+
+    if saw_deleted {
+        evict_cached_product(naddr, &target_coord);
+    }
     Ok(None)
+}
+
+/// Extract any `30409:` Event Market `a` tags from the latest cached/local DB event for
+/// `(coordinate, event_id)` so product edits & Mark Sold/Relist preserve them (`P1-150`).
+pub async fn fetch_product_event_market_refs(coordinate: &str, event_id: &str) -> Vec<String> {
+    let Some(client) = nostr_client::get_client() else {
+        return Vec::new();
+    };
+    let mut filter_opt = None;
+    if let Ok(eid) = EventId::from_hex(event_id.trim()) {
+        filter_opt = Some(Filter::new().id(eid).limit(1));
+    } else if let Some((pk_hex, d_tag)) = parse_product_coordinate(coordinate)
+        && let Ok(pk) = PublicKey::from_hex(&pk_hex)
+    {
+        filter_opt = Some(
+            Filter::new()
+                .kind(Kind::Custom(KIND_PRODUCT))
+                .author(pk)
+                .identifier(&d_tag)
+                .limit(5),
+        );
+    }
+    let Some(filter) = filter_opt else {
+        return Vec::new();
+    };
+    let Ok(events) = nostr_client::query_db_with_client(&client, filter).await else {
+        return Vec::new();
+    };
+    let Some(newest) = events
+        .into_iter()
+        .filter(|e| e.kind.as_u16() == KIND_PRODUCT && e.verify().is_ok())
+        .max_by_key(|e| (e.created_at, std::cmp::Reverse(e.id)))
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for tag in newest.tags.iter() {
+        let s = tag.as_slice();
+        if s.first().map(String::as_str) == Some("a")
+            && let Some(raw) = s.get(1)
+            && let Some(norm) = normalize_coordinate(raw)
+            && norm.starts_with("30409:")
+            && !out.contains(&norm)
+        {
+            out.push(norm);
+        }
+    }
+    out
 }
 
 /// Fetch my products (for Seller Studio).
@@ -788,19 +1111,43 @@ pub async fn fetch_my_products() -> Result<Vec<Product>> {
     }
 }
 
-/// Fetch reviews for a product.
+/// Fetch live Kind-31555 reviews for a product across marketplace relays + READ pool,
+/// applying NIP-09 Kind-5 deletions, NIP-40 expiration, target validation, self-review
+/// rejection, and `(reviewer_pubkey, d_tag)` NIP-01 deduplication (`P1-118`, `P1-169`).
 pub async fn fetch_product_reviews(product_coordinate: &str) -> Result<Vec<ProductReview>> {
+    let Some((merchant_pk, prod_d)) = parse_product_coordinate(product_coordinate) else {
+        return Ok(Vec::new());
+    };
+    let canonical_coord = format!("{KIND_PRODUCT}:{merchant_pk}:{prod_d}");
+    let client = nostr_client::get_client().ok_or("Client not initialized")?;
     crate::stores::relay::wait_for_user_relays(
         Duration::from_secs(5),
         "shop::fetch_product_reviews",
     )
     .await;
-    let filter = reviews_filter_for_product(product_coordinate, 50);
+    let target_urls = collect_commerce_target_urls(&client, &[]).await;
+    let filter = reviews_filter_for_product(&canonical_coord, 100);
     let events =
-        crate::stores::nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10))
+        fetch_commerce_filters_live(&client, &target_urls, vec![filter], Duration::from_secs(8))
             .await?;
-    cache_review_events(&events);
-    Ok(get_product_reviews(product_coordinate))
+    let authors: Vec<PublicKey> = events.iter().map(|e| e.pubkey).collect();
+    let deletion_index =
+        feeds::fetch_commerce_deletions_for_authors(&client, &target_urls, &authors).await;
+    let now = now_secs();
+    let mut live_reviews = Vec::new();
+    for ev in &events {
+        let candidate = event_deletion_candidate(ev);
+        if !feeds::is_event_live_commerce(ev, now) || deletion_index.is_deleted(&candidate) {
+            continue;
+        }
+        if let Ok(review) = parse_review(ev)
+            && !review.is_self_review()
+        {
+            live_reviews.push(review);
+        }
+    }
+    replace_cached_product_reviews(&canonical_coord, live_reviews);
+    Ok(get_product_reviews(&canonical_coord))
 }
 
 /// Clear all shop caches (called on logout via `account_reset.rs`).
@@ -860,12 +1207,25 @@ pub struct ProductFormData {
     pub description: String,
     pub price_amount: f64,
     pub price_currency: String,
+    /// Optional subscription frequency preserved on `["price", amount, currency, freq]`.
+    pub price_frequency: Option<String>,
     pub images: Vec<String>,
+    /// Rich image metadata (`dimensions`, `sort_order`, `alt`, `blurhash`, `mime`)
+    /// preserved across edits (`P1-150`).
+    pub image_metas: Vec<crate::utils::nip99::ProductImage>,
     pub categories: Vec<String>,
     pub is_digital: bool,
     pub stock: Option<u32>,
     pub specs: Vec<(String, String)>,
+    /// Dedicated SKU emitted via `["sku", sku]` (never polluted into `spec` tags — `P1-148`).
+    pub sku: Option<String>,
     pub shipping_options: Vec<String>,
+    /// Structured `shipping_option` refs (`30406:` and `30405:`) preserving optional `extra_cost` (`P1-117`, `P1-150`).
+    pub shipping_option_refs: Vec<ProductShippingOptionRef>,
+    /// Preserved `30405:` collection coordinates (`["a", "30405:<pk>:<d>"]`).
+    pub collections: Vec<String>,
+    /// Preserved `30409:` Event Market coordinates (`["a", "30409:<pk>:<d>"]`).
+    pub event_market_refs: Vec<String>,
     pub condition: Option<String>,
     pub published_at: Option<u64>,
     pub status: Option<String>,
@@ -876,9 +1236,9 @@ pub struct ProductFormData {
     pub parent_product: Option<String>,
     /// Product visibility (`on-sale`, `pre-order`, `hidden`).
     pub visibility: ProductVisibility,
-    /// Optional weight `(value, unit)` (e.g. `(500.0, "g")`).
+    /// Optional weight `(value, unit)` (converted to integer `"g"` on wire — `P1-145`).
     pub weight: Option<(f64, String)>,
-    /// Optional dimensions `("LxWxH", unit)` (e.g. `("20x15x5", "cm")`).
+    /// Optional dimensions `("LxWxH", unit)` (converted to integer `"cm"` on wire — `P1-145`).
     pub dimensions: Option<(String, String)>,
     /// Optional per-product packing allowance & handling adjustments (v2 shipping policy).
     pub shipping_adjustments: Option<ProductShippingAdjustments>,
@@ -892,6 +1252,83 @@ pub struct ProductFormData {
     pub content_warning: Option<String>,
 }
 
+/// Validate a canonical `30406:` or `30405:` coordinate suitable for a `shipping_option` tag (`P1-145`).
+pub fn canonicalize_product_shipping_option_coord(raw: &str) -> Option<String> {
+    let norm = normalize_coordinate(raw.trim())?;
+    let kind_prefix = norm.split(':').next()?.parse::<u16>().ok()?;
+    matches!(kind_prefix, KIND_SHIPPING | KIND_COLLECTION).then_some(norm)
+}
+
+/// Validate all product fields (currency precision, shipping adjustments, shipping_option refs,
+/// and URL safety) BEFORE signing/publishing a `kind 30402` event (`P1-145`, `P1-146`, `P1-151`).
+pub fn validate_product_form_data(data: &ProductFormData) -> Result<()> {
+    if data.title.trim().is_empty() {
+        return Err("Title is required".to_string());
+    }
+    if !data.price_amount.is_finite() || data.price_amount <= 0.0 {
+        return Err("Price must be greater than 0".to_string());
+    }
+    validate_amount_for_currency(data.price_amount, &data.price_currency)?;
+
+    if !data.is_digital {
+        if let Some(ref adj) = data.shipping_adjustments
+            && let Some(ref h) = adj.handling
+        {
+            if !is_valid_currency_code(&h.currency)
+                || !is_valid_currency_code(&h.normalized_currency)
+            {
+                return Err(format!(
+                    "Invalid shipping handling currency '{}'",
+                    h.currency
+                ));
+            }
+            if normalize_currency_identity(&h.currency)
+                != normalize_currency_identity(&h.normalized_currency)
+            {
+                return Err(format!(
+                    "Shipping handling currency mismatch ('{}' != '{}')",
+                    h.currency, h.normalized_currency
+                ));
+            }
+            validate_amount_for_currency(h.amount, &h.currency)?;
+        }
+        for r in &data.shipping_option_refs {
+            if r.extra_cost_malformed {
+                return Err(format!(
+                    "Malformed extra_cost on shipping_option '{}'",
+                    r.coordinate
+                ));
+            }
+            if canonicalize_product_shipping_option_coord(&r.coordinate).is_none() {
+                return Err(format!(
+                    "Invalid shipping_option coordinate '{}' (must be 30406: or 30405:)",
+                    r.coordinate
+                ));
+            }
+            if let Some(ec) = r.extra_cost {
+                validate_amount_for_currency(ec, &data.price_currency)?;
+            }
+        }
+    } else if let Some(ref dl) = data.download_url
+        && !dl.trim().is_empty()
+        && sanitize_commerce_http_url(dl).is_none()
+    {
+        return Err("Digital download URL must be a valid http:// or https:// URL".to_string());
+    }
+    Ok(())
+}
+
+/// Format a decimal price/extra_cost value cleanly respecting the currency's fraction digits.
+fn format_wire_decimal(amount: f64, currency: &str) -> String {
+    let digits = nostrblue_protocol::nip99_commerce::currency_fraction_digits(currency);
+    if digits == 0 {
+        format!("{}", amount.round() as u64)
+    } else {
+        let s = format!("{amount:.prec$}", prec = digits as usize);
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
 /// Build the canonical tag set for a `kind 30402` product event.
 fn build_product_tags(data: &ProductFormData, d_tag: &str) -> Vec<Tag> {
     let format = if data.is_digital {
@@ -899,14 +1336,20 @@ fn build_product_tags(data: &ProductFormData, d_tag: &str) -> Vec<Tag> {
     } else {
         ProductFormat::Physical
     };
+    let mut price_vals = vec![
+        format_wire_decimal(data.price_amount, &data.price_currency),
+        data.price_currency.clone(),
+    ];
+    if let Some(ref freq) = data.price_frequency
+        && !freq.trim().is_empty()
+    {
+        price_vals.push(freq.trim().to_string());
+    }
     let mut tags = vec![
         Tag::identifier(d_tag),
         Tag::custom("title", vec![data.title.clone()]),
         Tag::custom("alt", vec![format!("Product listing: {}", data.title)]),
-        Tag::custom(
-            "price",
-            vec![data.price_amount.to_string(), data.price_currency.clone()],
-        ),
+        Tag::custom("price", price_vals),
         Tag::custom(
             "type",
             vec![
@@ -931,18 +1374,77 @@ fn build_product_tags(data: &ProductFormData, d_tag: &str) -> Vec<Tag> {
     if !summary_text.is_empty() {
         tags.push(Tag::custom("summary", vec![summary_text]));
     }
+    let mut emitted_a: HashSet<String> = HashSet::new();
     if data.product_type == ProductType::Variation
         && let Some(parent) = &data.parent_product
-        && !parent.is_empty()
+        && let Some(norm) = normalize_coordinate(parent)
+        && emitted_a.insert(norm.clone())
     {
-        tags.push(Tag::custom("a", vec![parent.clone()]));
+        tags.push(Tag::custom("a", vec![norm]));
     }
-    for (idx, img_url) in data.images.iter().enumerate() {
-        if !img_url.trim().is_empty() {
-            tags.push(Tag::custom(
-                "image",
-                vec![img_url.trim().to_string(), String::new(), idx.to_string()],
-            ));
+    // Preserve `30405:` collections & `30409:` Event Market references across edits (`P1-150`).
+    for col in &data.collections {
+        if let Some(norm) = normalize_coordinate(col)
+            && norm.starts_with("30405:")
+            && emitted_a.insert(norm.clone())
+        {
+            tags.push(Tag::custom("a", vec![norm]));
+        }
+    }
+    for em in &data.event_market_refs {
+        if let Some(norm) = normalize_coordinate(em)
+            && norm.starts_with("30409:")
+            && emitted_a.insert(norm.clone())
+        {
+            tags.push(Tag::custom("a", vec![norm]));
+        }
+    }
+    // Emit `image` + NIP-92 `imeta` preserving dimensions/alt/blurhash/mime (`P1-150`).
+    if !data.image_metas.is_empty() {
+        for (idx, meta) in data.image_metas.iter().enumerate() {
+            let Some(safe_url) = sanitize_commerce_http_url(&meta.url) else {
+                continue;
+            };
+            let dims = meta.dimensions.clone().unwrap_or_default();
+            let order = meta.sort_order.unwrap_or(idx as i32).to_string();
+            tags.push(Tag::custom("image", vec![safe_url.clone(), dims, order]));
+            let has_imeta = meta.alt.as_deref().is_some_and(|s| !s.trim().is_empty())
+                || meta.blurhash.as_deref().is_some_and(|s| !s.trim().is_empty())
+                || meta.mime.as_deref().is_some_and(|s| !s.trim().is_empty())
+                || meta.dimensions.as_deref().is_some_and(|s| !s.trim().is_empty());
+            if has_imeta {
+                let mut imeta_vals = vec![format!("url {safe_url}")];
+                if let Some(ref m) = meta.mime
+                    && !m.trim().is_empty()
+                {
+                    imeta_vals.push(format!("m {}", m.trim()));
+                }
+                if let Some(ref d) = meta.dimensions
+                    && !d.trim().is_empty()
+                {
+                    imeta_vals.push(format!("dim {}", d.trim()));
+                }
+                if let Some(ref bh) = meta.blurhash
+                    && !bh.trim().is_empty()
+                {
+                    imeta_vals.push(format!("blurhash {}", bh.trim()));
+                }
+                if let Some(ref alt) = meta.alt
+                    && !alt.trim().is_empty()
+                {
+                    imeta_vals.push(format!("alt {}", alt.trim()));
+                }
+                tags.push(Tag::custom("imeta", imeta_vals));
+            }
+        }
+    } else {
+        for (idx, img_url) in data.images.iter().enumerate() {
+            if let Some(safe_url) = sanitize_commerce_http_url(img_url) {
+                tags.push(Tag::custom(
+                    "image",
+                    vec![safe_url, String::new(), idx.to_string()],
+                ));
+            }
         }
     }
     for cat in &data.categories {
@@ -954,46 +1456,80 @@ fn build_product_tags(data: &ProductFormData, d_tag: &str) -> Vec<Tag> {
         tags.push(Tag::custom("stock", vec![stock.to_string()]));
     }
     for (key, value) in &data.specs {
-        tags.push(Tag::custom("spec", vec![key.clone(), value.clone()]));
+        if !key.trim().is_empty() && !value.trim().is_empty() {
+            tags.push(Tag::custom("spec", vec![key.clone(), value.clone()]));
+        }
+    }
+    if let Some(ref sku) = data.sku
+        && !sku.trim().is_empty()
+    {
+        tags.push(Tag::custom("sku", vec![sku.trim().to_string()]));
     }
     if !data.is_digital {
-        for opt in &data.shipping_options {
-            if !opt.trim().is_empty() {
-                tags.push(Tag::custom("shipping_option", vec![opt.trim().to_string()]));
+        // Strictly emit validated `30406:` / `30405:` coordinates in `shipping_option`,
+        // preserving optional `extra_cost` and NEVER emitting free-text region strings (`P1-117`, `P1-145`).
+        let mut emitted_ship: HashSet<String> = HashSet::new();
+        for r in &data.shipping_option_refs {
+            if r.extra_cost_malformed {
+                continue;
+            }
+            if let Some(canon) = canonicalize_product_shipping_option_coord(&r.coordinate)
+                && emitted_ship.insert(canon.clone())
+            {
+                let mut vals = vec![canon];
+                if let Some(ec) = r.extra_cost
+                    && ec.is_finite()
+                    && ec >= 0.0
+                {
+                    vals.push(format_wire_decimal(ec, &data.price_currency));
+                }
+                tags.push(Tag::custom("shipping_option", vals));
             }
         }
-        if let Some((val, ref unit)) = data.weight
-            && val.is_finite()
-            && val > 0.0
-            && !unit.trim().is_empty()
-        {
-            tags.push(Tag::custom(
-                "weight",
-                vec![val.to_string(), unit.trim().to_string()],
-            ));
+        for opt in &data.shipping_options {
+            if let Some(canon) = canonicalize_product_shipping_option_coord(opt)
+                && emitted_ship.insert(canon.clone())
+            {
+                tags.push(Tag::custom("shipping_option", vec![canon]));
+            }
         }
-        if let Some((ref dims, ref unit)) = data.dimensions
-            && !dims.trim().is_empty()
-            && !unit.trim().is_empty()
+        // Normalize weight strictly to integer grams (`"g"`) on the wire (`P1-145`).
+        if let Some((val, ref unit)) = data.weight
+            && let Some(grams) = weight_to_grams(val, unit)
         {
+            tags.push(Tag::custom("weight", vec![grams.to_string(), "g".to_string()]));
+        }
+        // Normalize dimensions strictly to integer centimeters (`"cm"`) on the wire (`P1-145`).
+        if let Some((ref dims, ref unit)) = data.dimensions
+            && let Some((l, w, h)) = parse_dimensions_cm(dims, unit)
+        {
+            let li = l.round().max(1.0) as u64;
+            let wi = w.round().max(1.0) as u64;
+            let hi = h.round().max(1.0) as u64;
             tags.push(Tag::custom(
                 "dim",
-                vec![dims.trim().to_string(), unit.trim().to_string()],
+                vec![format!("{li}x{wi}x{hi}"), "cm".to_string()],
             ));
         }
-        if let Some(ref adj) = data.shipping_adjustments
-            && let Ok(json) = serde_json::to_string(adj)
-        {
-            tags.push(Tag::custom(
-                WIRE_TAG_SHIPPING_ADJUSTMENTS,
-                vec!["1".to_string(), json],
-            ));
+        if let Some(ref adj) = data.shipping_adjustments {
+            let mut norm_adj = adj.clone();
+            if let Some(ref mut h) = norm_adj.handling {
+                let norm_cur = normalize_currency_identity(&h.currency);
+                h.currency = norm_cur.clone();
+                h.normalized_currency = norm_cur;
+            }
+            if let Ok(json) = serde_json::to_string(&norm_adj) {
+                tags.push(Tag::custom(
+                    WIRE_TAG_SHIPPING_ADJUSTMENTS,
+                    vec!["1".to_string(), json],
+                ));
+            }
         }
     } else {
         if let Some(ref dl) = data.download_url
-            && !dl.trim().is_empty()
+            && let Some(safe_dl) = sanitize_commerce_http_url(dl)
         {
-            tags.push(Tag::custom("download", vec![dl.trim().to_string()]));
+            tags.push(Tag::custom("download", vec![safe_dl]));
         }
         if let Some(ref lic) = data.license_key
             && !lic.trim().is_empty()
@@ -1048,12 +1584,7 @@ pub async fn publish_product(data: ProductFormData) -> Result<String> {
     if !*nostr_client::HAS_SIGNER.read() {
         return Err("No signer attached".to_string());
     }
-    if data.title.trim().is_empty() {
-        return Err("Title is required".to_string());
-    }
-    if data.price_amount <= 0.0 {
-        return Err("Price must be greater than 0".to_string());
-    }
+    validate_product_form_data(&data)?;
     let d_tag = crate::utils::format::generate_unique_id();
     let tags = build_product_tags(&data, &d_tag);
     let event_builder = EventBuilder::new(Kind::Custom(KIND_PRODUCT), data.description).tags(tags);
@@ -1069,7 +1600,8 @@ pub async fn publish_product(data: ProductFormData) -> Result<String> {
     Ok(d_tag)
 }
 
-/// Publish a product review (`kind 31555`) via commerce relay fanout.
+/// Publish a product review (`kind 31555`) via commerce relay fanout, rejecting
+/// invalid product coordinates and merchant self-reviews (`P1-118`).
 pub async fn publish_review(
     product_coordinate: &str,
     overall_rating: f64,
@@ -1082,29 +1614,46 @@ pub async fn publish_review(
     if !*nostr_client::HAS_SIGNER.read() {
         return Err("No signer attached".to_string());
     }
-    let d_tag = format!("a:{}", product_coordinate);
+    let (merchant_pk, prod_d) = parse_product_coordinate(product_coordinate)
+        .ok_or_else(|| "Invalid product coordinate for review (expected 30402:<64-hex>:<d>)".to_string())?;
+    let canonical_coord = format!("{KIND_PRODUCT}:{merchant_pk}:{prod_d}");
+    if let Ok(my_pk) = nostr_client::get_cached_pubkey()
+        && crate::utils::nip99::is_merchant_self_review(&my_pk.to_hex(), &canonical_coord)
+    {
+        return Err("Merchants cannot review their own product listings.".to_string());
+    }
+    let d_tag = format!("a:{canonical_coord}");
     let mut tags = vec![
         Tag::identifier(&d_tag),
-        Tag::custom("a", vec![product_coordinate.to_string()]),
+        Tag::custom("a", vec![canonical_coord]),
         Tag::custom("alt", vec!["Product review".to_string()]),
         Tag::custom(
             "rating",
-            vec![format!("{:.1}", overall_rating), "thumb".to_string()],
+            vec![format!("{:.1}", overall_rating.clamp(0.0, 1.0)), "thumb".to_string()],
         ),
     ];
     if let Some(v) = value_rating {
-        tags.push(Tag::custom("rating", vec![format!("{:.1}", v), "value".to_string()]));
+        tags.push(Tag::custom(
+            "rating",
+            vec![format!("{:.1}", v.clamp(0.0, 1.0)), "value".to_string()],
+        ));
     }
     if let Some(q) = quality_rating {
-        tags.push(Tag::custom("rating", vec![format!("{:.1}", q), "quality".to_string()]));
+        tags.push(Tag::custom(
+            "rating",
+            vec![format!("{:.1}", q.clamp(0.0, 1.0)), "quality".to_string()],
+        ));
     }
     if let Some(d) = delivery_rating {
-        tags.push(Tag::custom("rating", vec![format!("{:.1}", d), "delivery".to_string()]));
+        tags.push(Tag::custom(
+            "rating",
+            vec![format!("{:.1}", d.clamp(0.0, 1.0)), "delivery".to_string()],
+        ));
     }
     if let Some(c) = communication_rating {
         tags.push(Tag::custom(
             "rating",
-            vec![format!("{:.1}", c), "communication".to_string()],
+            vec![format!("{:.1}", c.clamp(0.0, 1.0)), "communication".to_string()],
         ));
     }
     let signed = publish_commerce_builder(
@@ -1118,32 +1667,47 @@ pub async fn publish_review(
     Ok(d_tag)
 }
 
-/// Fetch a collection by naddr.
+/// Fetch a collection live by `naddr` across marketplace relays, `naddr` hints, and READ pool
+/// with Kind-5 deletion reconciliation and no `.limit(1)` (`P1-169`).
 #[allow(dead_code)]
 pub async fn fetch_collection_by_naddr(naddr: &str) -> Result<Option<ProductCollection>> {
-    if nostr_client::NOSTR_CLIENT.read().is_none() {
-        return Err("Client not initialized".to_string());
-    }
+    let client = nostr_client::get_client().ok_or("Client not initialized")?;
     let coordinate = nostr::nips::nip19::Nip19::from_bech32(naddr)
         .map_err(|e| format!("Invalid naddr: {}", e))?;
-    let (pubkey, d_tag) = match &coordinate {
-        nostr::nips::nip19::Nip19::Coordinate(c) => (c.public_key, c.identifier.clone()),
+    let (pubkey, d_tag, hint_relays) = match coordinate {
+        nostr::nips::nip19::Nip19::Coordinate(c) => (
+            c.public_key,
+            c.identifier.clone(),
+            c.relays.into_iter().map(|r| r.to_string()).collect::<Vec<_>>(),
+        ),
         _ => return Err("Not a valid collection address".to_string()),
     };
+    let ephemeral_guard =
+        crate::stores::relay::coverage::connect_ephemeral_relays_guarded(&client, &hint_relays)
+            .await;
+    let target_urls = collect_commerce_target_urls(&client, &ephemeral_guard.connected).await;
     let filter = Filter::new()
         .kind(Kind::Custom(KIND_COLLECTION))
         .author(pubkey)
         .identifier(&d_tag)
-        .limit(1);
+        .limit(10);
+    let authors = [pubkey];
+    let (events_res, deletion_index) = futures::join!(
+        fetch_commerce_filters_live(&client, &target_urls, vec![filter], Duration::from_secs(8)),
+        feeds::fetch_commerce_deletions_for_authors(&client, &target_urls, &authors),
+    );
+    ephemeral_guard.cleanup().await;
+
+    let events = events_res?;
     let now = now_secs();
-    let events = nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10))
-        .await
-        .map_err(|e| format!("Failed to fetch collection: {}", e))?;
-    if let Some(event) = events
+    let winner = events
         .iter()
-        .filter(|e| feeds::is_event_live_commerce(e, now))
-        .max_by_key(|e| e.created_at)
-    {
+        .filter(|e| {
+            let candidate = event_deletion_candidate(e);
+            feeds::is_event_live_commerce(e, now) && !deletion_index.is_deleted(&candidate)
+        })
+        .max_by_key(|e| (e.created_at, std::cmp::Reverse(e.id)));
+    if let Some(event) = winner {
         match parse_collection(event) {
             Ok(collection) => Ok(Some(collection)),
             Err(e) => {
@@ -1156,66 +1720,70 @@ pub async fn fetch_collection_by_naddr(naddr: &str) -> Result<Option<ProductColl
     }
 }
 
-/// Batch-fetch all products in a collection in ONE relay round-trip (zero N+1 awaits).
+/// Batch-fetch all products in a collection live across marketplace relays + READ pool
+/// with Kind-5 deletion reconciliation and no `.limit(1)` (`P1-169`).
 pub async fn fetch_collection_products(collection: &ProductCollection) -> Result<Vec<Product>> {
     if collection.products.is_empty() {
         return Ok(Vec::new());
     }
     let client = nostr_client::get_client().ok_or("Client not initialized")?;
     let mut filters = Vec::new();
-    let mut cached_by_coord: HashMap<String, Product> = HashMap::new();
+    let mut authors = Vec::new();
 
     for coord in &collection.products {
-        let key = coord.trim().to_ascii_lowercase();
-        if let Some(p) = get_cached_product_by_coord(&key) {
-            cached_by_coord.insert(key, p);
-        }
-        let parts: Vec<&str> = coord.splitn(3, ':').collect();
-        if parts.len() >= 3
-            && let Ok(pk) = PublicKey::parse(parts[1])
+        if let Some((pk_hex, d_tag)) = parse_product_coordinate(coord)
+            && let Ok(pk) = PublicKey::from_hex(&pk_hex)
         {
+            authors.push(pk);
             filters.push(
                 Filter::new()
                     .kind(Kind::Custom(KIND_PRODUCT))
                     .author(pk)
-                    .identifier(parts[2])
-                    .limit(1),
+                    .identifier(&d_tag)
+                    .limit(10),
             );
         }
     }
+    if filters.is_empty() {
+        return Ok(Vec::new());
+    }
 
+    let target_urls = collect_commerce_target_urls(&client, &[]).await;
+    let (events_res, deletion_index) = futures::join!(
+        fetch_commerce_filters_live(&client, &target_urls, filters, Duration::from_secs(8)),
+        feeds::fetch_commerce_deletions_for_authors(&client, &target_urls, &authors),
+    );
+    let events = events_res?;
     let now = now_secs();
-    if !filters.is_empty()
-        && let Ok(events) = nostr_client::fetch_with_client(
-            &client,
-            nostr_client::FetchTarget::Auto(filters),
-            nostr_client::FetchProfile::Ui,
-        )
-        .await
-    {
-        for ev in events {
-            if !feeds::is_event_live_commerce(&ev, now) {
-                continue;
+    let mut live_by_coord: HashMap<String, Product> = HashMap::new();
+    for ev in events {
+        let candidate = event_deletion_candidate(&ev);
+        if !feeds::is_event_live_commerce(&ev, now) || deletion_index.is_deleted(&candidate) {
+            if let Some(ref coord) = candidate.coordinate {
+                evict_cached_product("", coord);
             }
-            if let Ok(p) = parse_product(&ev) {
-                cache_product(p.clone());
-                let key = p.coordinate.to_ascii_lowercase();
-                cached_by_coord
-                    .entry(key)
-                    .and_modify(|prev| {
-                        if p.created_at > prev.created_at {
-                            *prev = p.clone();
-                        }
-                    })
-                    .or_insert(p);
-            }
+            continue;
         }
+        if let Ok(p) = parse_product(&ev) {
+            let key = normalize_shop_coord(&p.coordinate);
+            live_by_coord
+                .entry(key)
+                .and_modify(|prev| {
+                    if is_newer_nip01(p.created_at, &p.event_id, prev.created_at, &prev.event_id) {
+                        *prev = p.clone();
+                    }
+                })
+                .or_insert(p);
+        }
+    }
+    for prod in live_by_coord.values() {
+        cache_product(prod.clone());
     }
 
     // Preserve collection display ordering
     let mut ordered = Vec::new();
     for coord in &collection.products {
-        if let Some(p) = cached_by_coord.get(&coord.trim().to_ascii_lowercase()) {
+        if let Some(p) = live_by_coord.get(&normalize_shop_coord(coord)) {
             ordered.push(p.clone());
         }
     }
@@ -1259,6 +1827,7 @@ pub async fn publish_shipping_option(data: ShippingOptionFormData) -> Result<Str
     if data.title.trim().is_empty() {
         return Err("Title is required".to_string());
     }
+    validate_amount_for_currency(data.base_price, &data.currency)?;
     if data.countries.is_empty() {
         return Err("At least one country is required".to_string());
     }
@@ -1278,7 +1847,10 @@ pub async fn publish_shipping_option(data: ShippingOptionFormData) -> Result<Str
         Tag::custom("alt", vec![format!("Shipping option: {}", data.title)]),
         Tag::custom(
             "price",
-            vec![data.base_price.to_string(), data.currency.clone()],
+            vec![
+                format_wire_decimal(data.base_price, &data.currency),
+                data.currency.clone(),
+            ],
         ),
         Tag::custom("country", data.countries.clone()),
         Tag::custom("service", vec![data.service.clone()]),
@@ -1349,34 +1921,52 @@ pub async fn publish_shipping_policy_table(
     Ok(SHIPPING_POLICY_DTAG.to_string())
 }
 
-/// Fetch all shipping options authored by a specific merchant (`kind 30406`).
+/// Fetch all live shipping options authored by a specific merchant (`kind 30406`)
+/// across marketplace relays + merchant NIP-65 write relays + READ pool with Kind-5
+/// deletion reconciliation (`P1-144`, `P1-169`).
 pub async fn fetch_merchant_shipping_options(merchant_pubkey: &str) -> Result<Vec<ShippingOption>> {
     let client = nostr_client::get_client().ok_or("Client not initialized")?;
     let pk = PublicKey::parse(merchant_pubkey)
         .map_err(|e| format!("Invalid merchant pubkey: {e}"))?;
+    let canonical_hex = pk.to_hex();
+    let merchant_write_urls = crate::stores::relay::coverage::resolve_user_relays(
+        &canonical_hex,
+        crate::stores::relay::coverage::RelayPurpose::Write,
+    )
+    .await;
+    let ephemeral_guard = crate::stores::relay::coverage::connect_ephemeral_relays_guarded(
+        &client,
+        &merchant_write_urls,
+    )
+    .await;
+    let target_urls = collect_commerce_target_urls(&client, &ephemeral_guard.connected).await;
     let filter = Filter::new()
         .kind(Kind::Custom(KIND_SHIPPING))
         .author(pk)
-        .limit(50);
-    let now = now_secs();
-    let events = nostr_client::fetch_with_client(
-        &client,
-        nostr_client::FetchTarget::Auto(vec![filter]),
-        nostr_client::FetchProfile::Std,
-    )
-    .await
-    .map_err(|e| format!("Failed to fetch shipping options: {e}"))?;
+        .limit(100);
+    let authors = [pk];
+    let (events_res, deletion_index) = futures::join!(
+        fetch_commerce_filters_live(&client, &target_urls, vec![filter], Duration::from_secs(8)),
+        feeds::fetch_commerce_deletions_for_authors(&client, &target_urls, &authors),
+    );
+    ephemeral_guard.cleanup().await;
 
+    let events = events_res?;
+    let now = now_secs();
     let mut by_d: HashMap<String, ShippingOption> = HashMap::new();
     for ev in events {
-        if !feeds::is_event_live_commerce(&ev, now) {
+        let candidate = event_deletion_candidate(&ev);
+        if !feeds::is_event_live_commerce(&ev, now) || deletion_index.is_deleted(&candidate) {
+            if let Some(ref coord) = candidate.coordinate {
+                evict_cached_shipping("", coord);
+            }
             continue;
         }
         if let Ok(opt) = parse_shipping(&ev) {
-            cache_shipping(opt.clone());
             by_d.entry(opt.d_tag.clone())
                 .and_modify(|prev| {
-                    if opt.created_at > prev.created_at {
+                    if is_newer_nip01(opt.created_at, &opt.event_id, prev.created_at, &prev.event_id)
+                    {
                         *prev = opt.clone();
                     }
                 })
@@ -1384,6 +1974,9 @@ pub async fn fetch_merchant_shipping_options(merchant_pubkey: &str) -> Result<Ve
         }
     }
     let mut list: Vec<ShippingOption> = by_d.into_values().collect();
+    for opt in &list {
+        cache_shipping(opt.clone());
+    }
     list.sort_compact_by_key(|o| std::cmp::Reverse(o.created_at));
     Ok(list)
 }
@@ -1433,30 +2026,34 @@ pub async fn delete_shipping_option(d_tag: &str) -> Result<()> {
     Ok(())
 }
 
-/// Fetch public collections (`kind 30405`) for the Collections directory.
+/// Fetch public collections (`kind 30405`) live across marketplace relays + READ pool
+/// with Kind-5 deletion reconciliation (`P1-169`).
 pub async fn fetch_all_collections(limit: usize) -> Result<Vec<ProductCollection>> {
     let client = nostr_client::get_client().ok_or("Client not initialized")?;
+    let target_urls = collect_commerce_target_urls(&client, &[]).await;
     let filter = Filter::new()
         .kind(Kind::Custom(KIND_COLLECTION))
         .limit(limit.clamp(20, 200));
+    let events =
+        fetch_commerce_filters_live(&client, &target_urls, vec![filter], Duration::from_secs(8))
+            .await?;
+    let authors: Vec<PublicKey> = events.iter().map(|e| e.pubkey).collect();
+    let deletion_index =
+        feeds::fetch_commerce_deletions_for_authors(&client, &target_urls, &authors).await;
     let now = now_secs();
-    let events = nostr_client::fetch_with_client(
-        &client,
-        nostr_client::FetchTarget::Auto(vec![filter]),
-        nostr_client::FetchProfile::Std,
-    )
-    .await
-    .map_err(|e| format!("Failed to fetch collections: {e}"))?;
     let mut by_coord: HashMap<String, ProductCollection> = HashMap::new();
     for ev in events {
-        if !feeds::is_event_live_commerce(&ev, now) {
+        let candidate = event_deletion_candidate(&ev);
+        if !feeds::is_event_live_commerce(&ev, now) || deletion_index.is_deleted(&candidate) {
             continue;
         }
         if let Ok(col) = parse_collection(&ev) {
+            let key = normalize_shop_coord(&col.coordinate);
             by_coord
-                .entry(col.coordinate.clone())
+                .entry(key)
                 .and_modify(|prev| {
-                    if col.created_at > prev.created_at {
+                    if is_newer_nip01(col.created_at, &col.event_id, prev.created_at, &prev.event_id)
+                    {
                         *prev = col.clone();
                     }
                 })
@@ -1469,32 +2066,48 @@ pub async fn fetch_all_collections(limit: usize) -> Result<Vec<ProductCollection
     Ok(cols)
 }
 
-/// Fetch collections authored by a specific merchant (`kind 30405`).
+/// Fetch collections authored by a specific merchant (`kind 30405`) live across
+/// marketplace relays + merchant NIP-65 write relays + READ pool with Kind-5 deletions (`P1-169`).
 pub async fn fetch_merchant_collections(merchant_pubkey: &str) -> Result<Vec<ProductCollection>> {
     let client = nostr_client::get_client().ok_or("Client not initialized")?;
     let pk = PublicKey::parse(merchant_pubkey)
         .map_err(|e| format!("Invalid merchant pubkey: {e}"))?;
+    let canonical_hex = pk.to_hex();
+    let merchant_write_urls = crate::stores::relay::coverage::resolve_user_relays(
+        &canonical_hex,
+        crate::stores::relay::coverage::RelayPurpose::Write,
+    )
+    .await;
+    let ephemeral_guard = crate::stores::relay::coverage::connect_ephemeral_relays_guarded(
+        &client,
+        &merchant_write_urls,
+    )
+    .await;
+    let target_urls = collect_commerce_target_urls(&client, &ephemeral_guard.connected).await;
     let filter = Filter::new()
         .kind(Kind::Custom(KIND_COLLECTION))
         .author(pk)
-        .limit(50);
+        .limit(100);
+    let authors = [pk];
+    let (events_res, deletion_index) = futures::join!(
+        fetch_commerce_filters_live(&client, &target_urls, vec![filter], Duration::from_secs(8)),
+        feeds::fetch_commerce_deletions_for_authors(&client, &target_urls, &authors),
+    );
+    ephemeral_guard.cleanup().await;
+
+    let events = events_res?;
     let now = now_secs();
-    let events = nostr_client::fetch_with_client(
-        &client,
-        nostr_client::FetchTarget::Auto(vec![filter]),
-        nostr_client::FetchProfile::Std,
-    )
-    .await
-    .map_err(|e| format!("Failed to fetch merchant collections: {e}"))?;
     let mut by_d: HashMap<String, ProductCollection> = HashMap::new();
     for ev in events {
-        if !feeds::is_event_live_commerce(&ev, now) {
+        let candidate = event_deletion_candidate(&ev);
+        if !feeds::is_event_live_commerce(&ev, now) || deletion_index.is_deleted(&candidate) {
             continue;
         }
         if let Ok(col) = parse_collection(&ev) {
             by_d.entry(col.d_tag.clone())
                 .and_modify(|prev| {
-                    if col.created_at > prev.created_at {
+                    if is_newer_nip01(col.created_at, &col.event_id, prev.created_at, &prev.event_id)
+                    {
                         *prev = col.clone();
                     }
                 })
@@ -1506,19 +2119,21 @@ pub async fn fetch_merchant_collections(merchant_pubkey: &str) -> Result<Vec<Pro
     Ok(list)
 }
 
-/// Fetch all Kind-31555 reviews across a merchant's products.
+/// Fetch all Kind-31555 reviews across a merchant's products in chunks of 40 coordinates
+/// (never silently truncating merchants with >40 products — `P1-169`).
 pub async fn fetch_merchant_reviews(products: &[Product]) -> Vec<ProductReview> {
     if products.is_empty() {
         return Vec::new();
     }
     let coords: Vec<String> = products.iter().map(|p| p.coordinate.clone()).collect();
-    let _ = feeds::fetch_reviews_batch(&coords).await;
+    for chunk in coords.chunks(40) {
+        let _ = feeds::fetch_reviews_batch(chunk).await;
+    }
     let mut all = Vec::new();
     for p in products {
         all.extend(get_product_reviews(&p.coordinate));
     }
-    all.sort_compact_by_key(|r| std::cmp::Reverse(r.created_at));
-    all
+    dedup_and_filter_reviews(all)
 }
 
 /// Variation entry for publishing a multi-variation product family cleanly.
@@ -1543,6 +2158,16 @@ pub async fn publish_product_family(
     }
     if !*nostr_client::HAS_SIGNER.read() {
         return Err("No signer attached".to_string());
+    }
+    validate_product_form_data(&parent_data)?;
+    for (idx, row) in variations.iter().enumerate() {
+        let effective_price = if row.price_amount > 0.0 {
+            row.price_amount
+        } else {
+            parent_data.price_amount
+        };
+        validate_amount_for_currency(effective_price, &parent_data.price_currency)
+            .map_err(|e| format!("Variation {} ('{}') invalid price: {e}", idx + 1, row.label))?;
     }
     let pubkey = nostr_client::get_cached_pubkey()
         .map(|pk| pk.to_hex())
@@ -1581,11 +2206,20 @@ pub async fn publish_product_family(
         for (k, v) in row.specs {
             child.specs.push((k, v));
         }
-        if !row.sku.trim().is_empty() {
-            child.specs.push(("sku".to_string(), row.sku.trim().to_string()));
-        }
+        // Emit SKU via dedicated `["sku", ...]` tag, never polluting `spec` axes (`P1-148`).
+        child.sku = (!row.sku.trim().is_empty()).then(|| row.sku.trim().to_string());
         if let Some(img) = row.image_override.filter(|s| !s.trim().is_empty()) {
-            child.images.insert(0, img);
+            child.images.insert(0, img.clone());
+            if !child.image_metas.is_empty() {
+                child.image_metas.insert(
+                    0,
+                    crate::utils::nip99::ProductImage {
+                        url: img,
+                        sort_order: Some(0),
+                        ..Default::default()
+                    },
+                );
+            }
         }
         let child_d = format!("{parent_d_tag}-v{}", idx + 1);
         let child_tags = build_product_tags(&child, &child_d);
@@ -1782,12 +2416,7 @@ pub async fn update_product(d_tag: &str, data: ProductFormData) -> Result<String
     if !*nostr_client::HAS_SIGNER.read() {
         return Err("No signer attached".to_string());
     }
-    if data.title.trim().is_empty() {
-        return Err("Title is required".to_string());
-    }
-    if data.price_amount <= 0.0 {
-        return Err("Price must be greater than 0".to_string());
-    }
+    validate_product_form_data(&data)?;
     let tags = build_product_tags(&data, d_tag);
     let signed = publish_commerce_builder(
         EventBuilder::new(Kind::Custom(KIND_PRODUCT), data.description.clone()).tags(tags),
@@ -1806,8 +2435,9 @@ pub async fn update_product(d_tag: &str, data: ProductFormData) -> Result<String
     Ok(d_tag.to_string())
 }
 
-/// Mark a product as sold (or active again when `sold == false`), preserving all fields
-/// and refreshing caches immediately.
+/// Mark a product as sold (or active again when `sold == false`), setting `stock = Some(0)`
+/// when sold and preserving all listing metadata (`30405:` collections, `30409:` Event Market
+/// refs, `imeta` fields, `price.frequency`, and `shipping_option` `extra_cost` — `P1-150`).
 #[allow(dead_code)]
 pub async fn mark_product_sold(product: Product) -> Result<()> {
     set_product_sold_status(product, true).await
@@ -1819,10 +2449,15 @@ pub async fn set_product_sold_status(product: Product, sold: bool) -> Result<()>
         return Err("No signer attached".to_string());
     }
     let next_stock = if sold {
-        product.stock.map(|s| s.saturating_sub(1))
+        Some(0)
     } else {
-        product.stock.map(|s| s.max(1))
+        match product.stock {
+            Some(0) => Some(1),
+            other => other,
+        }
     };
+    let event_market_refs =
+        fetch_product_event_market_refs(&product.coordinate, &product.event_id).await;
     let data = ProductFormData {
         title: product.title.clone(),
         description: product
@@ -1832,7 +2467,9 @@ pub async fn set_product_sold_status(product: Product, sold: bool) -> Result<()>
             .unwrap_or_default(),
         price_amount: product.price.amount,
         price_currency: product.price.currency.clone(),
+        price_frequency: product.price.frequency.clone(),
         images: product.images.iter().map(|i| i.url.clone()).collect(),
+        image_metas: product.images.clone(),
         categories: product.categories.clone(),
         is_digital: product.format.is_digital(),
         stock: next_stock,
@@ -1841,7 +2478,11 @@ pub async fn set_product_sold_status(product: Product, sold: bool) -> Result<()>
             .iter()
             .map(|s| (s.key.clone(), s.value.clone()))
             .collect(),
+        sku: None,
         shipping_options: product.shipping_options.clone(),
+        shipping_option_refs: product.shipping_option_refs.clone(),
+        collections: product.collections.clone(),
+        event_market_refs,
         condition: product.condition.clone(),
         published_at: product.published_at.or(Some(product.created_at)),
         status: Some(if sold { "sold" } else { "active" }.to_string()),
@@ -1929,25 +2570,76 @@ mod tests {
 
     #[test]
     fn test_build_product_tags_round_trip_physical() {
+        let merch_pk = "a".repeat(64);
+        let ship_coord = format!("30406:{merch_pk}:us-standard");
+        let col_ship_coord = format!("30405:{merch_pk}:summer-ship");
+        let col_coord = format!("30405:{merch_pk}:featured");
+        let em_coord = format!("30409:{merch_pk}:spring-fest");
         let data = ProductFormData {
             title: "Test Widget".to_string(),
             description: "A widget".to_string(),
             price_amount: 50.0,
             price_currency: "USD".to_string(),
+            price_frequency: Some("M".to_string()),
             images: vec!["https://example.com/widget.png".to_string()],
+            image_metas: vec![crate::utils::nip99::ProductImage {
+                url: "https://example.com/widget.png".to_string(),
+                dimensions: Some("800x600".to_string()),
+                sort_order: Some(0),
+                alt: Some("Front view".to_string()),
+                blurhash: Some("LKO2?U%2Tw=w]~RBVZRi".to_string()),
+                mime: Some("image/png".to_string()),
+            }],
             categories: vec!["electronics".to_string(), "gadgets".to_string()],
             is_digital: false,
             stock: Some(7),
             specs: vec![("color".to_string(), "red".to_string())],
-            shipping_options: vec!["30406:merchant:us-standard".to_string()],
+            sku: Some("WDG-RED-01".to_string()),
+            shipping_options: vec!["Worldwide".to_string(), ship_coord.clone()],
+            shipping_option_refs: vec![
+                ProductShippingOptionRef {
+                    coordinate: ship_coord.clone(),
+                    d_tag: Some("us-standard".to_string()),
+                    extra_cost: Some(3.5),
+                    extra_cost_malformed: false,
+                },
+                ProductShippingOptionRef {
+                    coordinate: col_ship_coord.clone(),
+                    d_tag: Some("summer-ship".to_string()),
+                    extra_cost: Some(2.0),
+                    extra_cost_malformed: false,
+                },
+            ],
+            collections: vec![col_coord.clone()],
+            event_market_refs: vec![em_coord.clone()],
             condition: Some("new".to_string()),
             published_at: Some(1_700_000_000),
-            weight: Some((450.0, "g".to_string())),
-            dimensions: Some(("20x10x5".to_string(), "cm".to_string())),
+            weight: Some((1.0, "lb".to_string())),
+            dimensions: Some(("10x5x2".to_string(), "in".to_string())),
             visibility: ProductVisibility::PreOrder,
             ..Default::default()
         };
+        validate_product_form_data(&data).expect("valid form data");
         let tags = build_product_tags(&data, "test-widget");
+        // Free-text "Worldwide" MUST NOT be emitted into shipping_option tags (`P1-145`).
+        assert!(!tags
+            .iter()
+            .any(|t| t.as_slice().first().map(String::as_str) == Some("shipping_option")
+                && t.as_slice().get(1).map(String::as_str) == Some("Worldwide")));
+        // Weight & dimensions normalized to integer "g" and "cm" (`P1-145`).
+        assert!(tags.iter().any(|t| t.as_slice() == ["weight", "454", "g"]));
+        assert!(tags.iter().any(|t| t.as_slice() == ["dim", "25x13x5", "cm"]));
+        // SKU emitted via dedicated `sku` tag, NOT `spec` (`P1-148`).
+        assert!(tags.iter().any(|t| t.as_slice() == ["sku", "WDG-RED-01"]));
+        assert!(!tags
+            .iter()
+            .any(|t| t.as_slice().first().map(String::as_str) == Some("spec")
+                && t.as_slice().get(1).map(String::as_str) == Some("sku")));
+        // 30409 Event Market ref preserved (`P1-150`).
+        assert!(tags
+            .iter()
+            .any(|t| t.as_slice() == ["a", em_coord.as_str()]));
+
         let keys = Keys::generate();
         let event = EventBuilder::new(Kind::Custom(KIND_PRODUCT), data.description.clone())
             .tags(tags)
@@ -1957,12 +2649,115 @@ mod tests {
         assert_eq!(product.title, "Test Widget");
         assert_eq!(product.format, ProductFormat::Physical);
         assert_eq!(product.stock, Some(7));
-        assert_eq!(product.weight_grams(), Some(450));
-        assert_eq!(product.dimensions_cm(), Some((20.0, 10.0, 5.0)));
+        assert_eq!(product.price.frequency.as_deref(), Some("M"));
+        assert_eq!(product.weight_grams(), Some(454));
+        assert_eq!(product.dimensions_cm(), Some((25.0, 13.0, 5.0)));
+        assert_eq!(product.images[0].alt.as_deref(), Some("Front view"));
+        assert_eq!(product.images[0].mime.as_deref(), Some("image/png"));
+        assert_eq!(product.collections, vec![col_coord]);
+        assert_eq!(product.shipping_extra_cost_for(&ship_coord).unwrap(), Some(3.5));
+        assert_eq!(product.shipping_extra_cost_for(&col_ship_coord).unwrap(), Some(2.0));
         assert_eq!(
             product.listing_status(),
             crate::utils::nip99::ListingStatus::PreOrder
         );
+    }
+
+    #[test]
+    fn test_validate_product_form_data_rejects_bad_precision_and_currency() {
+        let bad_sats = ProductFormData {
+            title: "Widget".into(),
+            price_amount: 10.5,
+            price_currency: "SATS".into(),
+            ..Default::default()
+        };
+        assert!(validate_product_form_data(&bad_sats).is_err());
+
+        let bad_btc = ProductFormData {
+            title: "Widget".into(),
+            price_amount: 0.000000001,
+            price_currency: "BTC".into(),
+            ..Default::default()
+        };
+        assert!(validate_product_form_data(&bad_btc).is_err());
+
+        let bad_cur = ProductFormData {
+            title: "Widget".into(),
+            price_amount: 10.0,
+            price_currency: "FAKECUR".into(),
+            ..Default::default()
+        };
+        assert!(validate_product_form_data(&bad_cur).is_err());
+    }
+
+    #[test]
+    fn test_reviews_dedup_by_author_d_tag_and_reject_self_reviews() {
+        let merch = "a".repeat(64);
+        let buyer = "b".repeat(64);
+        let coord = format!("30402:{merch}:widget");
+        let d_tag = format!("a:{coord}");
+
+        let older = ProductReview {
+            d_tag: d_tag.clone(),
+            event_id: "2".repeat(64),
+            reviewer_pubkey: buyer.clone(),
+            created_at: 100,
+            product_coordinate: coord.clone(),
+            thumb_rating: 0.2,
+            content: "initial".into(),
+            value_rating: None,
+            quality_rating: None,
+            delivery_rating: None,
+            communication_rating: None,
+            custom_ratings: vec![],
+        };
+        let newer = ProductReview {
+            d_tag: d_tag.clone(),
+            event_id: "1".repeat(64),
+            reviewer_pubkey: buyer.clone(),
+            created_at: 200,
+            product_coordinate: coord.clone(),
+            thumb_rating: 1.0,
+            content: "updated".into(),
+            value_rating: None,
+            quality_rating: None,
+            delivery_rating: None,
+            communication_rating: None,
+            custom_ratings: vec![],
+        };
+        let self_rev = ProductReview {
+            d_tag: d_tag.clone(),
+            event_id: "3".repeat(64),
+            reviewer_pubkey: merch.clone(),
+            created_at: 300,
+            product_coordinate: coord.clone(),
+            thumb_rating: 1.0,
+            content: "my own item".into(),
+            value_rating: None,
+            quality_rating: None,
+            delivery_rating: None,
+            communication_rating: None,
+            custom_ratings: vec![],
+        };
+        let bad_target = ProductReview {
+            d_tag: "a:30402:nothex:widget".into(),
+            event_id: "4".repeat(64),
+            reviewer_pubkey: "c".repeat(64),
+            created_at: 400,
+            product_coordinate: "30402:nothex:widget".into(),
+            thumb_rating: 1.0,
+            content: "bad".into(),
+            value_rating: None,
+            quality_rating: None,
+            delivery_rating: None,
+            communication_rating: None,
+            custom_ratings: vec![],
+        };
+
+        let bucket = ReviewSummaryBucket::from_reviews(vec![older, newer.clone(), self_rev, bad_target]);
+        assert_eq!(bucket.reviews.len(), 1);
+        assert_eq!(bucket.reviews[0].event_id, newer.event_id);
+        assert_eq!(bucket.average_score, Some(1.0));
     }
 
     #[test]

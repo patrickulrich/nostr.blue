@@ -5,9 +5,9 @@
 //! because `nostr::nips::nip09::EventDeletionRequest` omits `k` tags, ensuring
 //! relays and `#k` deletion queries index commerce tombstones reliably.
 
-use crate::event::{tag_values};
+use crate::event::tag_values;
 use nostr::event::{Event, Tag};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use super::normalize_coordinate;
 
@@ -236,6 +236,45 @@ impl ProductDeletionIndex {
     }
 }
 
+/// Collect ALL verified same-author NIP-09 `kind 5` deletion event IDs targeting
+/// each `e`-tag event ID (optionally filtered to `k == expected_kind` when the
+/// deletion carries `k` tags).
+///
+/// Used by Event Markets v2 `kind 3841` DAG reduction so a `repair` transition
+/// must cite the actual same-author `deletion_event_id` that deleted its target.
+pub fn collect_event_deletion_ids_by_target(
+    events: &[Event],
+    author_pubkey: &str,
+    expected_kind: Option<u16>,
+) -> HashMap<String, HashSet<String>> {
+    let author_norm = author_pubkey.trim().to_ascii_lowercase();
+    let mut by_target: HashMap<String, HashSet<String>> = HashMap::new();
+    for event in events {
+        if event.kind.as_u16() != 5 || event.verify().is_err() {
+            continue;
+        }
+        let Some(evidence) = parse_commerce_deletion(event) else {
+            continue;
+        };
+        if evidence.author_pubkey != author_norm {
+            continue;
+        }
+        if let Some(k) = expected_kind
+            && !evidence.targeted_kinds.is_empty()
+            && !evidence.targeted_kinds.contains(&k)
+        {
+            continue;
+        }
+        for target_id in evidence.targeted_event_ids {
+            by_target
+                .entry(target_id)
+                .or_default()
+                .insert(evidence.deletion_event_id.clone());
+        }
+    }
+    by_target
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -385,5 +424,47 @@ mod tests {
         });
         assert!(res.deleted);
         assert_eq!(res.deletion_event_id.as_deref(), Some("1".repeat(64).as_str()));
+    }
+
+    #[test]
+    fn test_collect_event_deletion_ids_by_target_filters_author_and_kind() {
+        let organizer = Keys::generate();
+        let attacker = Keys::generate();
+        let org_hex = organizer.public_key().to_hex();
+        let target_id = "7".repeat(64);
+
+        let valid_del = EventBuilder::new(Kind::EventDeletion, "")
+            .tags(build_commerce_deletion_tags(&[CommerceDeletionTarget {
+                event_id: Some(target_id.clone()),
+                coordinate: None,
+                kind: 3841,
+            }]))
+            .finalize(&organizer)
+            .unwrap();
+        let attacker_del = EventBuilder::new(Kind::EventDeletion, "")
+            .tags(build_commerce_deletion_tags(&[CommerceDeletionTarget {
+                event_id: Some(target_id.clone()),
+                coordinate: None,
+                kind: 3841,
+            }]))
+            .finalize(&attacker)
+            .unwrap();
+        let wrong_kind_del = EventBuilder::new(Kind::EventDeletion, "")
+            .tags(build_commerce_deletion_tags(&[CommerceDeletionTarget {
+                event_id: Some(target_id.clone()),
+                coordinate: None,
+                kind: KIND_PRODUCT,
+            }]))
+            .finalize(&organizer)
+            .unwrap();
+
+        let map = collect_event_deletion_ids_by_target(
+            &[valid_del.clone(), attacker_del, wrong_kind_del],
+            &org_hex,
+            Some(3841),
+        );
+        let ids = map.get(&target_id).expect("target should be recorded");
+        assert_eq!(ids.len(), 1);
+        assert!(ids.contains(&valid_del.id.to_hex()));
     }
 }
