@@ -44,6 +44,25 @@ pub const KIND_GROUP_RECOVERY_RUMOR: u16 = 1159;
 pub const KIND_INNER_DELETE: u16 = 5;
 pub const KIND_INNER_REACTION: u16 = 7;
 pub const KIND_INNER_CHAT_RUMOR: u16 = 9;
+/// Unified predicate deciding whether an inner decrypted Marmot message counts
+/// toward unread badges and read-cursor advancement (excludes reactions, edits,
+/// deletions, poll votes, reports, system rows, invalidated branch rows, and
+/// expired disappearing messages).
+pub fn is_countable_marmot_unread_message(msg: &DecryptedMarmotMessage, now_secs: u64) -> bool {
+    if msg.invalidated || msg.expires_at.is_some_and(|exp| exp <= now_secs) {
+        return false;
+    }
+    matches!(
+        msg.kind,
+        KIND_INNER_CHAT_RUMOR
+            | 14
+            | 15
+            | KIND_INNER_THREAD_REPLY
+            | KIND_INNER_POLL
+            | 31922
+            | 31923
+    )
+}
 pub const KIND_INNER_EDIT: u16 = 1009;
 pub const KIND_INNER_POLL_RESPONSE: u16 = 1018;
 pub const KIND_INNER_POLL: u16 = 1068;
@@ -80,21 +99,60 @@ pub enum GroupLifecycle {
 pub enum StoragePartitionOp {
     PutAccount {
         bytes_b64: String,
+        #[serde(default)]
+        export_seq: u64,
     },
     PutGroup {
         group_id_hex: String,
         bytes_b64: String,
+        #[serde(default)]
+        export_seq: u64,
     },
     DeleteGroup {
         group_id_hex: String,
+        #[serde(default)]
+        export_seq: u64,
     },
     PutGroupAnchors {
         group_id_hex: String,
         bytes_b64: String,
+        #[serde(default)]
+        export_seq: u64,
     },
     DeleteGroupAnchors {
         group_id_hex: String,
+        #[serde(default)]
+        export_seq: u64,
     },
+}
+
+impl StoragePartitionOp {
+    /// Monotonic export sequence stamped by `MarmotEngineStorage` when draining
+    /// dirty partitions (`0` for legacy or synthetic ops without sequence ordering).
+    pub fn export_seq(&self) -> u64 {
+        match self {
+            Self::PutAccount { export_seq, .. }
+            | Self::PutGroup { export_seq, .. }
+            | Self::DeleteGroup { export_seq, .. }
+            | Self::PutGroupAnchors { export_seq, .. }
+            | Self::DeleteGroupAnchors { export_seq, .. } => *export_seq,
+        }
+    }
+
+    /// Logical partition key shared between Put and Delete variants of the same
+    /// partition so out-of-order async commits can drop superseded writes safely.
+    pub fn partition_key(&self) -> String {
+        match self {
+            Self::PutAccount { .. } => "account".to_string(),
+            Self::PutGroup { group_id_hex, .. } | Self::DeleteGroup { group_id_hex, .. } => {
+                format!("group:{group_id_hex}")
+            }
+            Self::PutGroupAnchors { group_id_hex, .. }
+            | Self::DeleteGroupAnchors { group_id_hex, .. } => {
+                format!("group_anchors:{group_id_hex}")
+            }
+        }
+    }
 }
 
 /// Hydrated encrypted partitions supplied to `MarmotWorkerRequest::Init`.
@@ -166,6 +224,8 @@ pub struct MarmotGroupSummary {
     #[serde(default)]
     pub pending_confirmation: bool,
     #[serde(default)]
+    pub welcomer_pubkey_hex: Option<String>,
+    #[serde(default)]
     pub quarantined_reason: Option<String>,
     #[serde(default)]
     pub has_pending_commit: bool,
@@ -196,9 +256,23 @@ impl std::fmt::Debug for MarmotGroupSummary {
             )
             .field("is_removed", &self.is_removed)
             .field("is_unrecoverable", &self.is_unrecoverable)
+            .field("pending_confirmation", &self.pending_confirmation)
+            .field("welcomer_pubkey_hex", &self.welcomer_pubkey_hex)
             .field("quarantined_reason", &self.quarantined_reason)
             .field("has_pending_commit", &self.has_pending_commit)
             .finish()
+    }
+}
+
+impl MarmotGroupSummary {
+    /// Post-quantum badge truthfulness predicate: only live, active, accepted,
+    /// non-reinitialized `0x0020` groups may display a post-quantum badge.
+    pub fn shows_post_quantum_badge(&self) -> bool {
+        self.is_post_quantum
+            && !self.is_removed
+            && !self.pending_confirmation
+            && self.lifecycle != GroupLifecycle::Disbanded
+            && self.reinit_successor_group_id_hex.is_none()
     }
 }
 
@@ -381,6 +455,48 @@ pub struct DecryptedMarmotMessage {
     /// Source-epoch `MLS-Exporter("marmot", "encrypted-media", 32)` hex captured at decrypt time.
     #[serde(default)]
     pub media_secret_hex: Option<String>,
+}
+
+impl DecryptedMarmotMessage {
+    /// Build a secret-redacted JSON object for diagnostic inspectors and
+    /// copy-to-clipboard UI. Never emits `media_secret_hex`; tombstoned
+    /// messages also mask `content` and `tags`.
+    pub fn to_redacted_inspector_value(&self, is_deleted: bool) -> serde_json::Value {
+        if is_deleted {
+            serde_json::json!({
+                "event_id": self.event_id,
+                "outer_event_id": self.outer_event_id,
+                "mls_group_id_hex": self.mls_group_id_hex,
+                "nostr_group_id_hex": self.nostr_group_id_hex,
+                "sender_pubkey_hex": self.sender_pubkey_hex,
+                "kind": self.kind,
+                "created_at": self.created_at,
+                "epoch": self.epoch,
+                "deleted": true,
+                "content": "[redacted]",
+                "tags": [],
+            })
+        } else {
+            serde_json::json!({
+                "event_id": self.event_id,
+                "outer_event_id": self.outer_event_id,
+                "mls_group_id_hex": self.mls_group_id_hex,
+                "nostr_group_id_hex": self.nostr_group_id_hex,
+                "sender_pubkey_hex": self.sender_pubkey_hex,
+                "kind": self.kind,
+                "tags": self.tags,
+                "content": self.content,
+                "created_at": self.created_at,
+                "epoch": self.epoch,
+                "expires_at": self.expires_at,
+                "retention_seconds": self.retention_seconds,
+                "moderation_grant": self.moderation_grant,
+                "invalidated": self.invalidated,
+                "origin_commit_id": self.origin_commit_id,
+                "has_media_secret": self.media_secret_hex.is_some(),
+            })
+        }
+    }
 }
 
 impl std::fmt::Debug for DecryptedMarmotMessage {
@@ -615,6 +731,79 @@ pub struct MarmotDrainedEffects {
     /// ratchet-tree blob fetch before joining.
     #[serde(default)]
     pub pending_sibling_ratchet_tree_joins: Vec<MarmotPendingSiblingRatchetTreeJoin>,
+    /// True whenever MDK emitted an epoch advance, group state change, rollback,
+    /// membership leaf removal, join, termination, restoration, or quarantine
+    /// event so callers refresh `MARMOT_GROUPS` even when the same ingest also
+    /// released buffered application messages.
+    #[serde(default)]
+    pub epoch_or_state_changed: bool,
+    /// Hex transport event IDs released due to `TransportObjectResourceRefused`
+    /// so the host evicts them from its in-memory `seen_events` set and lets
+    /// history resync re-deliver them.
+    #[serde(default)]
+    pub released_transport_ids: Vec<String>,
+    /// Groups whose local archive standing should be cleared after an explicit
+    /// consented rejoin (`explicitly_confirmed == true`). Ordinary invitation
+    /// acceptance and `ReInitAutoAccepted` preserve explicit archive intent.
+    #[serde(default)]
+    pub unarchive_group_ids: Vec<String>,
+    /// True when pre-compromise `0x8011` peer PQ key pinning detected a change
+    /// in unconfirmed peer PQ key alerts so the host refreshes UI alerts.
+    #[serde(default)]
+    pub peer_pq_key_alerts_changed: bool,
+}
+
+/// Where a peer `0x8011` post-quantum identity key conflict alert was observed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PeerPqKeyAlertSource {
+    KeyPackage,
+    Welcome,
+    Commit,
+}
+
+/// Unconfirmed peer `0x8011` ML-DSA-44 post-quantum identity key conflict or
+/// downgrade alert (mirroring MDK `marmot-app::PeerPqKeyAlert`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarmotPeerPqKeyAlert {
+    pub account_id_hex: String,
+    /// SHA-256 of the observed ML-DSA-44 key (lowercase hex), or `None` when a
+    /// pinned peer appeared without `0x8011`.
+    pub observed_pq_key_hash_hex: Option<String>,
+    /// SHA-256 of a pinned ML-DSA-44 key for this peer (lowercase hex).
+    pub pinned_pq_key_hash_hex: Option<String>,
+    pub group_id_hex: Option<String>,
+    pub leaf_index: Option<u32>,
+    pub source: PeerPqKeyAlertSource,
+    pub first_seen_at: u64,
+}
+
+/// Linked device entry projected from this account's trusted `0x800e` Device
+/// Group roster (`DeviceRosterV1`) for `/marmot/devices`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarmotLinkedDeviceInfo {
+    pub device_group_id_hex: String,
+    pub slot_id_hex: String,
+    pub label: String,
+    pub client: String,
+    pub platform: String,
+    pub linked_at: u64,
+    pub is_self: bool,
+    pub add_to_all_chats: bool,
+    pub bring_history: bool,
+    pub keep_while_inactive: bool,
+    pub status: String,
+    pub has_leaf_in_device_group: bool,
+    pub leaf_signature_key_hex: Option<String>,
+}
+
+/// Per-relay health snapshot projected from `RELAY_HEALTH` for `/marmot/:id/info`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarmotRelayHealthStatus {
+    pub url: String,
+    pub connected: bool,
+    pub consecutive_failures: u32,
+    pub quarantine_count: u32,
 }
 
 /// Serializable representation of a staged kind-30443 KeyPackage event builder.
@@ -1225,11 +1414,27 @@ pub enum MarmotWorkerRequest {
     ConfirmPublished {
         mls_group_id_hex: String,
         pending_ref: u64,
+        #[serde(default)]
+        now_secs: u64,
     },
-    /// Roll back a staged commit (`pending_ref`) that failed relay publication.
+    /// Roll back a staged commit (`pending_ref`) that failed relay publication
+    /// without exposing any wire frame to any relay.
     PublishFailed {
         mls_group_id_hex: String,
         pending_ref: u64,
+        #[serde(default)]
+        now_secs: u64,
+    },
+    /// Record durable `OutboundFanout` exposure when a staged commit hits
+    /// `CompletionUnknown` (transport/timeout/disconnect after bytes may have
+    /// been written). Prevents unsafe rollback until relay reconciliation.
+    RecordCommitUnknown {
+        mls_group_id_hex: String,
+        pending_ref: u64,
+        commit_event: Event,
+        target_relays: Vec<String>,
+        #[serde(default)]
+        now_secs: u64,
     },
     /// Confirm a regenerated standalone queued outbound intent was accepted by relays.
     ConfirmQueuedOutboundIntent {
@@ -1325,6 +1530,8 @@ pub enum MarmotWorkerRequest {
         ratchet_tree_blob_b64: Option<String>,
         #[serde(default)]
         rejoin_unwrapped: Option<MarmotRejoinUnwrapped>,
+        #[serde(default)]
+        now_secs: u64,
     },
     /// Fetch the stored sealed rejoin Welcome gift wrap + branch-binding token
     /// so the main thread can unseal it once with `BlueSigner` before calling
@@ -1339,11 +1546,15 @@ pub enum MarmotWorkerRequest {
     /// Process one incoming `kind 445` group event through MDK `Engine::ingest`.
     ProcessGroupEvent {
         event: Event,
+        #[serde(default)]
+        now_secs: u64,
     },
     /// Advance MDK convergence for a group (or all groups when `None`) and return
     /// any released sends + next cutoff timer delay.
     AdvanceConvergence {
         mls_group_id_hex: Option<String>,
+        #[serde(default)]
+        now_secs: u64,
     },
     /// Query the remaining convergence cutoff delay for a group.
     PrepareConvergenceDelay {
@@ -1391,6 +1602,8 @@ pub enum MarmotWorkerRequest {
     /// Upgrade a group's required capabilities to all currently supported capabilities.
     UpgradeGroupCapabilities {
         mls_group_id_hex: String,
+        #[serde(default)]
+        now_secs: u64,
     },
     /// Start a new-device SAS pairing session (`marmot-pairing`) returning the `PairingRequest` JSON content.
     PairingStartNewDevice {
@@ -1518,6 +1731,72 @@ pub enum MarmotWorkerRequest {
         welcome_id_hex: String,
         rejoin_unwrapped: MarmotRejoinUnwrapped,
     },
+    /// Accept an unsolicited MLS group currently awaiting user confirmation in
+    /// Requests (`pending_confirmation == true`), preserving explicit archive
+    /// standing and recording the local invitation generation decision.
+    AcceptPendingGroupInvitation {
+        mls_group_id_hex: String,
+        #[serde(default)]
+        now_secs: u64,
+    },
+    /// Decline an unsolicited MLS group currently awaiting user confirmation
+    /// (`pending_confirmation == true`): stages MLS `Leave` / `StepDownAndLeave`,
+    /// clears `pending_confirmation` (preserving `via_welcome` replay guard),
+    /// and signals the host to archive the room locally.
+    DeclinePendingGroupInvitation {
+        mls_group_id_hex: String,
+        #[serde(default)]
+        now_secs: u64,
+    },
+    /// List unconfirmed `0x8011` peer post-quantum identity key alerts.
+    ListPeerPqKeyAlerts,
+    /// Confirm an observed peer `0x8011` ML-DSA-44 key (or `None` to clear pin
+    /// and accept missing `0x8011`), resolving conflicts for `account_id_hex`.
+    ConfirmPeerPqKey {
+        account_id_hex: String,
+        #[serde(default)]
+        observed_pq_key_hash_hex: Option<String>,
+        #[serde(default)]
+        now_secs: u64,
+    },
+    /// Dismiss alerts for an observed peer `0x8011` key without modifying pins.
+    DismissPeerPqKeyAlert {
+        account_id_hex: String,
+        #[serde(default)]
+        observed_pq_key_hash_hex: Option<String>,
+        #[serde(default)]
+        now_secs: u64,
+    },
+    /// List devices registered in this account's trusted `0x800e` Device Group.
+    ListLinkedDevices,
+    /// Stage `SendIntent::ReplaceDeviceEntry` to update a linked device's label
+    /// or sync settings in the trusted `0x800e` Device Group.
+    UpdateLinkedDeviceEntry {
+        device_group_id_hex: String,
+        slot_id_hex: String,
+        label: String,
+        add_to_all_chats: bool,
+        bring_history: bool,
+        keep_while_inactive: bool,
+        #[serde(default)]
+        now_secs: u64,
+    },
+    /// Stage `SendIntent::UnlinkDevice` to remove a linked sibling device from
+    /// the trusted `0x800e` Device Group and its roster.
+    UnlinkDevice {
+        device_group_id_hex: String,
+        slot_id_hex: String,
+        #[serde(default)]
+        now_secs: u64,
+    },
+    /// Stage `SendIntent::RemoveOwnAccountDevices` to remove another leaf of
+    /// this account from a chat group.
+    RemoveOwnAccountDevices {
+        chat_group_id_hex: String,
+        leaf_signature_keys_hex: Vec<String>,
+        #[serde(default)]
+        now_secs: u64,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1596,6 +1875,11 @@ pub enum MarmotWorkerResponse {
     ReinitPhase2(Box<MarmotReinitPhase2Result>),
     OutstandingSentWelcomes {
         welcomes: Vec<MarmotOutstandingSentWelcome>,
+        /// Classical (`kind 444`) unsealed owed Welcomes recovered from storage
+        /// as `(mls_group_id_hex, ClassicalRumor)` so the host seals and binds
+        /// them through `BlueSigner` on startup recovery.
+        #[serde(default)]
+        unsealed_classical: Vec<(String, MarmotOutboundWelcome)>,
         #[serde(default)]
         partition_ops: Vec<StoragePartitionOp>,
     },
@@ -1603,6 +1887,12 @@ pub enum MarmotWorkerResponse {
         requires_fetch: bool,
         ratchet_tree_urls: Vec<String>,
         ratchet_tree_sha256_hex: Option<String>,
+    },
+    PeerPqKeyAlerts {
+        alerts: Vec<MarmotPeerPqKeyAlert>,
+    },
+    LinkedDevices {
+        devices: Vec<MarmotLinkedDeviceInfo>,
     },
 }
 
@@ -1625,6 +1915,7 @@ mod tests {
             }],
             partition_ops: vec![StoragePartitionOp::PutAccount {
                 bytes_b64: "TURQMQA=".to_string(),
+                export_seq: 1,
             }],
         };
         let encoded = serde_json::to_string(&resp).expect("serialize KeyPackages");
@@ -1642,5 +1933,37 @@ mod tests {
             }
             other => panic!("unexpected variant: {other:?}"),
         }
+    }
+
+    #[test]
+    fn redacted_inspector_never_leaks_media_secret_hex() {
+        let sentinel = "deadbeefcafebabe0123456789abcdef0123456789abcdef0123456789abcdef";
+        let msg = DecryptedMarmotMessage {
+            event_id: "ev1".into(),
+            outer_event_id: "outer1".into(),
+            mls_group_id_hex: "aa".repeat(32),
+            nostr_group_id_hex: "bb".repeat(32),
+            sender_pubkey_hex: "cc".repeat(32),
+            kind: KIND_INNER_CHAT_RUMOR,
+            tags: vec![vec!["imeta".into(), "url https://example.com/a".into()]],
+            content: "hello".into(),
+            created_at: 1_700_000_000,
+            epoch: 3,
+            expires_at: None,
+            retention_seconds: 0,
+            moderation_grant: None,
+            invalidated: false,
+            origin_commit_id: None,
+            media_secret_hex: Some(sentinel.into()),
+        };
+        let active_json = serde_json::to_string(&msg.to_redacted_inspector_value(false)).unwrap();
+        assert!(!active_json.contains(sentinel));
+        assert!(!active_json.contains("media_secret_hex"));
+        assert!(active_json.contains("\"has_media_secret\":true"));
+
+        let deleted_json = serde_json::to_string(&msg.to_redacted_inspector_value(true)).unwrap();
+        assert!(!deleted_json.contains(sentinel));
+        assert!(!deleted_json.contains("media_secret_hex"));
+        assert!(!deleted_json.contains("imeta"));
     }
 }

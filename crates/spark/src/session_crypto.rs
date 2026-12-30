@@ -1,7 +1,8 @@
-//! ChaCha20-Poly1305 AEAD encrypted [`breez_sdk_spark::SessionStore`] decorator.
+//! XChaCha20-Poly1305 AEAD encrypted [`breez_sdk_spark::SessionStore`] decorator.
 //!
-//! Caches Spark operator & SSP auth tokens encrypted at rest under `NBS1` using
-//! the wallet's BIP-39 master seed, persisted via [`SparkBlobStore`].
+//! Caches Spark operator & SSP auth tokens encrypted at rest under `NBS2`
+//! (backward-compatible with `NBS1`) using the wallet's BIP-39 master seed,
+//! persisted via [`SparkBlobStore`].
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -9,7 +10,7 @@ use std::sync::Arc;
 use breez_sdk_spark::{PublicKey, Session, SessionStore, SessionStoreError};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, RwLock};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::crypto_envelope::{open_json, seal_json};
 use crate::error::SparkResult;
@@ -17,11 +18,13 @@ use crate::storage::SparkBlobStore;
 
 const SESSION_STORE_DOMAIN_TAG: &str = "spark_session_store_v1";
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 struct StoredSession {
     token: String,
+    #[zeroize(skip)]
     expiration: u64,
     refresh_token: Option<String>,
+    #[zeroize(skip)]
     refresh_token_expiration: Option<u64>,
 }
 
@@ -37,11 +40,11 @@ impl From<Session> for StoredSession {
 }
 
 impl From<StoredSession> for Session {
-    fn from(s: StoredSession) -> Self {
+    fn from(mut s: StoredSession) -> Self {
         Self {
-            token: s.token,
+            token: std::mem::take(&mut s.token),
             expiration: s.expiration,
-            refresh_token: s.refresh_token,
+            refresh_token: s.refresh_token.take(),
             refresh_token_expiration: s.refresh_token_expiration,
         }
     }
@@ -52,7 +55,7 @@ pub struct EncryptedSessionStore<P: SparkBlobStore> {
     master_seed: Zeroizing<[u8; 64]>,
     storage_key: String,
     backend: Arc<P>,
-    /// Keyed by compressed service pubkey hex -> `NBS1` sealed `StoredSession`.
+    /// Keyed by compressed service pubkey hex -> `NBS2` sealed `StoredSession`.
     sessions: RwLock<BTreeMap<String, Vec<u8>>>,
     flush_lock: Mutex<()>,
 }
@@ -82,19 +85,6 @@ impl<P: SparkBlobStore> EncryptedSessionStore<P> {
             sessions: RwLock::new(sessions),
             flush_lock: Mutex::new(()),
         })
-    }
-
-    async fn flush(&self) -> Result<(), SessionStoreError> {
-        let _guard = self.flush_lock.lock().await;
-        let sealed_map = {
-            let map = self.sessions.read().await;
-            seal_json(&self.master_seed, SESSION_STORE_DOMAIN_TAG, &*map)
-                .map_err(|e| SessionStoreError::Generic(e.to_string()))?
-        };
-        self.backend
-            .save_blob(&self.storage_key, &sealed_map)
-            .await
-            .map_err(|e| SessionStoreError::Generic(e.to_string()))
     }
 }
 
@@ -135,11 +125,20 @@ impl<P: SparkBlobStore + 'static> SessionStore for EncryptedSessionStore<P> {
         let stored = StoredSession::from(session);
         let sealed = seal_json(&self.master_seed, &entry_domain, &stored)
             .map_err(|e| SessionStoreError::Generic(e.to_string()))?;
-        {
-            let mut map = self.sessions.write().await;
-            map.insert(key_hex, sealed);
-        }
-        self.flush().await
+        drop(stored);
+
+        // Stage against a cloned map and commit only after `save_blob` succeeds.
+        let _guard = self.flush_lock.lock().await;
+        let mut staged = self.sessions.read().await.clone();
+        staged.insert(key_hex, sealed);
+        let sealed_map = seal_json(&self.master_seed, SESSION_STORE_DOMAIN_TAG, &staged)
+            .map_err(|e| SessionStoreError::Generic(e.to_string()))?;
+        self.backend
+            .save_blob(&self.storage_key, &sealed_map)
+            .await
+            .map_err(|e| SessionStoreError::Generic(e.to_string()))?;
+        *self.sessions.write().await = staged;
+        Ok(())
     }
 }
 

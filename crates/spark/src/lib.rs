@@ -1,6 +1,6 @@
 //! Cross-platform Spark Bitcoin L2 + Lightning + Hosted Lightning Address wallet
-//! engine for `nostr.blue`, wrapping `breez-sdk-spark` with unified `NBS1`
-//! ChaCha20-Poly1305 encrypted persistence.
+//! engine for `nostr.blue`, wrapping `breez-sdk-spark` with unified `NBS2`
+//! XChaCha20-Poly1305 encrypted persistence (backward-compatible with `NBS1`).
 //!
 //! When built without the `sdk` feature (main Web WASM bundle), only the tiny
 //! SDK-free models, seed fingerprint helpers, `SparkBlobStore` trait, and
@@ -27,24 +27,38 @@ pub mod session_crypto;
 #[cfg(feature = "sdk")]
 pub mod storage;
 pub mod tokens;
+#[cfg(feature = "sdk")]
+pub mod tree_store;
 
 pub use blob_store::{InMemorySparkBlobStore, SparkBlobStore};
 #[cfg(feature = "sdk")]
 pub use engine::{derive_identity_pubkey_hex, SparkWalletEngine};
 pub use error::{SparkError, SparkResult};
 pub use models::{
-    SparkEventSummary, SparkInitConfig, SparkLightningAddress, SparkNetwork, SparkOnchainSpeed,
-    SparkParsedInput, SparkPayOutcome, SparkPaymentDirection, SparkPaymentKind, SparkPaymentRow,
-    SparkPaymentStatus, SparkProxyConfig, SparkSendPreview, SparkTokenHolding, SparkTransferAuth,
-    SparkUnclaimedDeposit, SparkWalletSnapshot, SparkWithdrawOutcome, SparkWithdrawQuote,
+    SparkCheckRecoverFundsResult, SparkClaimDepositQuote, SparkClaimDepositQuoteOption,
+    SparkCooperativeRecoveryFailure, SparkDepositMaxFee, SparkEventSummary, SparkExitStateExport,
+    SparkExitStateImportResult, SparkExitTxStatus, SparkInitConfig, SparkLightningAddress,
+    SparkNetwork, SparkOnchainSpeed, SparkParsedInput, SparkPayOutcome, SparkPaymentDirection,
+    SparkPaymentKind, SparkPaymentRow, SparkPaymentStatus, SparkPaymentsPage,
+    SparkPaymentsPageQuery, SparkPrepareRecoverFundsResult, SparkProxyConfig,
+    SparkRecoverFundsResult, SparkRecoveryLeaf, SparkRecoveryMethod, SparkRecoverySelection,
+    SparkRecoveryTransaction, SparkRecoveryTxKind, SparkRecoveryVerdict, SparkSendPreview,
+    SparkSkippedLeaf, SparkTokenHolding, SparkTransferAuth, SparkUnclaimedDeposit,
+    SparkWalletSnapshot, SparkWithdrawOutcome, SparkWithdrawQuote,
+    DEFAULT_AUTO_CLAIM_MAX_SAT_PER_VBYTE, DEFAULT_AUTO_CLAIM_PROPORTIONAL_PPM,
+    SPARK_INITIAL_PAYMENTS_PAGE_SIZE, SPARK_MAX_PAYMENTS_PAGE_SIZE,
 };
-pub use rpc::{SparkConnectRpc, SparkWorkerEvent, SparkWorkerRequest, SparkWorkerResponse};
+pub use rpc::{
+    SecretRpcString, SparkConnectRpc, SparkWorkerEvent, SparkWorkerRequest, SparkWorkerResponse,
+};
 pub use seed::{
     derive_seed_64, spark_seed_fingerprint_8hex, DEFAULT_LIGHTNING_PAY_TIMEOUT_SECS,
 };
 #[cfg(feature = "sdk")]
 pub use storage::SparkStoreEngine;
 pub use tokens::{format_token_amount, format_token_with_ticker};
+#[cfg(feature = "sdk")]
+pub use tree_store::{tree_store_blob_key, EncryptedSparkTreeStore};
 pub use zeroize::Zeroizing;
 
 /// Optional build-time Breez API key injected via `BREEZ_API_KEY` at compile time.

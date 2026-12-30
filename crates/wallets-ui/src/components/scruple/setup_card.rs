@@ -3,6 +3,7 @@
 
 use dioxus::prelude::*;
 
+use super::SubSeedImportModal;
 use crate::components::icons::{
     AlertTriangleIcon, KeyIcon, LockIcon, RefreshIcon, ScrupleIcon, ShieldIcon,
 };
@@ -23,6 +24,7 @@ pub fn ScrupleSetupCard(
     let mut standalone_phrase = use_signal(String::new);
     let mut standalone_error = use_signal(|| None::<String>);
     let mut saving_standalone = use_signal(|| false);
+    let mut import_subseed_open = use_signal(|| false);
 
     if !auth.is_authenticated {
         return rsx! {
@@ -160,6 +162,19 @@ pub fn ScrupleSetupCard(
                     }
                 }
 
+                div { class: "pt-2 border-t border-border/60 flex flex-wrap items-center justify-between gap-2 text-xs",
+                    span { class: "text-muted-foreground",
+                        "Have a portable SIP-0003 xslsubA… sub-seed token?"
+                    }
+                    button {
+                        r#type: "button",
+                        class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 hover:bg-amber-500/20 text-amber-800 dark:text-amber-200 text-xs font-semibold transition cursor-pointer",
+                        onclick: move |_| import_subseed_open.set(true),
+                        KeyIcon { class: "w-3.5 h-3.5".to_string() }
+                        "Import SIP-0003 Sub-Seed"
+                    }
+                }
+
                 if *show_standalone.read() {
                     div { class: "rounded-xl border border-border bg-muted/20 p-4 space-y-3",
                         div { class: "flex items-center justify-between gap-2",
@@ -222,6 +237,16 @@ pub fn ScrupleSetupCard(
                         }
                     }
                 }
+                if *import_subseed_open.read() {
+                    SubSeedImportModal {
+                        on_close: move |_| import_subseed_open.set(false),
+                        on_imported: move |_| {
+                            if let Some(cb) = on_activated {
+                                cb.call(());
+                            }
+                        },
+                    }
+                }
             }
         },
         ScrupleWalletStatus::Error(err) => rsx! {
@@ -272,6 +297,23 @@ pub fn ScrupleSetupCard(
                             });
                         },
                         "Open Scruple Wallet"
+                    }
+                    button {
+                        r#type: "button",
+                        class: "inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl border border-border bg-background hover:bg-accent text-foreground text-sm font-semibold transition cursor-pointer",
+                        onclick: move |_| import_subseed_open.set(true),
+                        KeyIcon { class: "w-4 h-4".to_string() }
+                        "Import SIP-0003 Sub-Seed"
+                    }
+                }
+                if *import_subseed_open.read() {
+                    SubSeedImportModal {
+                        on_close: move |_| import_subseed_open.set(false),
+                        on_imported: move |_| {
+                            if let Some(cb) = on_activated {
+                                cb.call(());
+                            }
+                        },
                     }
                 }
             }

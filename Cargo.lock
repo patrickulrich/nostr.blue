@@ -834,8 +834,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "90dbd31c98227229239363921e60fcf5e558e43ec69094d46fc4996f08d1d5bc"
 dependencies = [
  "bitcoin_hashes 0.14.101",
- "rand 0.8.8",
- "rand_core 0.6.4",
+ "rand 0.7.3",
+ "rand_core 0.5.1",
  "serde",
  "unicode-normalization",
  "zeroize",
@@ -1205,9 +1205,9 @@ dependencies = [
 
 [[package]]
 name = "cashu"
-version = "0.18.8"
+version = "0.18.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "198d904456a6d71e5fd44e366a8455b9ca7686d4ea6bb1f2a43a6b730a36b8f1"
+checksum = "43538c4aa4a71ecccc251ca85e4d853053905ec63c99302bbe301ceaa21d0c33"
 dependencies = [
  "bitcoin",
  "cbor-diag",
@@ -1285,9 +1285,9 @@ dependencies = [
 
 [[package]]
 name = "cdk"
-version = "0.18.8"
+version = "0.18.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "972e8d5277dd72d11df59d9a0ad0a10be226b2a5ef0889628312bf194a4b939d"
+checksum = "84742b2dbdf4352faa3956307493da48caef5b786d136a3df542084b8760582e"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -1318,9 +1318,9 @@ dependencies = [
 
 [[package]]
 name = "cdk-common"
-version = "0.18.8"
+version = "0.18.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8ec18ac9ed1895e7e3b099a5a718a1b8e15be9ee0e15537f7e12851271bed055"
+checksum = "89c498f5a9eb179748a3098368067f00a2ef2aa0108cebbfc0622736744e2b6c"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1350,9 +1350,9 @@ dependencies = [
 
 [[package]]
 name = "cdk-http-client"
-version = "0.18.8"
+version = "0.18.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6f4c8d40d162eb7dcf6e3a1773f6b661ac2f9c6c088938b9c3daabeeb6f1b0b0"
+checksum = "8fa539b7191e83155e399081b4fbb309aa8ffd86afdfabb3788756a2df64936e"
 dependencies = [
  "async-trait",
  "bitreq",
@@ -1379,9 +1379,9 @@ dependencies = [
 
 [[package]]
 name = "cdk-redb"
-version = "0.18.8"
+version = "0.18.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8963726a610fcf62d42949f53bd975848be0121a45025e0cb661629ac431d283"
+checksum = "b2896cffd75a2ac65670dc3ce565a35008209664e8aa41d01f5cf915b0a3883d"
 dependencies = [
  "async-trait",
  "cdk-common",
@@ -1395,9 +1395,9 @@ dependencies = [
 
 [[package]]
 name = "cdk-signatory"
-version = "0.18.8"
+version = "0.18.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "256974bfca9b7e86e5bc8f5cca3efba5791b4d4a5046f9ae1d73386d154cccb1"
+checksum = "1fe851bfff2f014866577ea226549f81bd37f515adcb0658ea7cc7a2235938f9"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -3171,7 +3171,7 @@ version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ab8ecd87370524b461f8557c119c405552c396ed91fc0a8eec68679eab26f94a"
 dependencies = [
- "libloading 0.8.9",
+ "libloading 0.7.4",
 ]
 
 [[package]]
@@ -5608,11 +5608,9 @@ checksum = "5a87cc7a48537badeae96744432de36f4be2b4a34a05a5ef32e9dd8a1c169dde"
 dependencies = [
  "base64 0.22.1",
  "js-sys",
- "pem",
  "ring",
  "serde",
  "serde_json",
- "simple_asn1",
 ]
 
 [[package]]
@@ -6835,6 +6833,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "marmot-markdown"
+version = "0.26.0-dev"
+source = "git+https://github.com/marmot-protocol/mdk.git?rev=b07a8abc6077cf53b4e8339fb94c34168491ab85#b07a8abc6077cf53b4e8339fb94c34168491ab85"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "marmot-pairing"
 version = "0.26.0-dev"
 source = "git+https://github.com/marmot-protocol/mdk.git?rev=b07a8abc6077cf53b4e8339fb94c34168491ab85#b07a8abc6077cf53b4e8339fb94c34168491ab85"
@@ -7970,6 +7976,7 @@ dependencies = [
  "dioxus",
  "js-sys",
  "log",
+ "marmot-markdown",
  "nostr",
  "nostrblue-core",
  "nostrblue-icons",
@@ -8313,9 +8320,11 @@ dependencies = [
  "getrandom 0.4.4",
  "hex",
  "log",
+ "platform-utils",
  "rand 0.8.8",
  "serde",
  "serde_json",
+ "spark-wallet",
  "thiserror 2.0.20",
  "tokio",
  "universal-time",
@@ -9110,16 +9119,6 @@ checksum = "112d82ceb8c5bf524d9af484d4e4970c9fd5a0cc15ba14ad93dccd28873b0629"
 dependencies = [
  "digest 0.11.3",
  "hmac 0.13.0",
-]
-
-[[package]]
-name = "pem"
-version = "3.0.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1d30c53c26bc5b31a98cd02d20f25a7c8567146caf63ed593a9d87b2775291be"
-dependencies = [
- "base64 0.22.1",
- "serde_core",
 ]
 
 [[package]]
@@ -10711,7 +10710,7 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 [[package]]
 name = "scruple-cash-core"
 version = "0.1.0"
-source = "git+https://github.com/scruple-money/scruple-mint.git?rev=e5d110f767152b6f9f623cbc5cfd0d077105ac23#e5d110f767152b6f9f623cbc5cfd0d077105ac23"
+source = "git+https://github.com/scruple-money/scruple-mint.git?rev=70854d04cd29fc0b244f8a9178dc338b339ff6f9#70854d04cd29fc0b244f8a9178dc338b339ff6f9"
 dependencies = [
  "base64 0.22.1",
  "bip39",
@@ -10722,6 +10721,7 @@ dependencies = [
  "rand_chacha 0.3.1",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "sqisign-rs",
  "sqisign-verify",
  "thiserror 2.0.20",
@@ -10731,7 +10731,7 @@ dependencies = [
 [[package]]
 name = "scruple-cash-zk"
 version = "0.1.0"
-source = "git+https://github.com/scruple-money/scruple-mint.git?rev=e5d110f767152b6f9f623cbc5cfd0d077105ac23#e5d110f767152b6f9f623cbc5cfd0d077105ac23"
+source = "git+https://github.com/scruple-money/scruple-mint.git?rev=70854d04cd29fc0b244f8a9178dc338b339ff6f9#70854d04cd29fc0b244f8a9178dc338b339ff6f9"
 dependencies = [
  "blake3",
  "rayon",
@@ -11273,18 +11273,6 @@ name = "simdutf8"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
-
-[[package]]
-name = "simple_asn1"
-version = "0.6.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0d585997b0ac10be3c5ee635f1bab02d512760d14b7c468801ac8a01d9ae5f1d"
-dependencies = [
- "num-bigint",
- "num-traits",
- "thiserror 2.0.20",
- "time",
-]
 
 [[package]]
 name = "siphasher"
@@ -11840,7 +11828,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.4",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix 1.1.6",
  "windows-sys 0.61.2",

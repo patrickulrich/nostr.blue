@@ -1,12 +1,14 @@
 //! Cross-platform encrypted blob persistence adapter for `nostrblue-spark`.
 //!
-//! All payloads arriving here are already ChaCha20-Poly1305 AEAD-sealed (`NBS1`):
+//! All payloads arriving here are already XChaCha20-Poly1305 AEAD-sealed (`NBS2`,
+//! backward-compatible with legacy `NBS1`):
 //! - **Web WASM**: `/spark-worker.js` reads/writes directly to IndexedDB
 //!   (`nostrblue_spark_v1`, store `"vault"`), and `purge_account_blobs` removes
 //!   account entries from that exact same database on account removal.
 //! - **Native (Desktop & FOSS Android, `feature = "spark_native"`)**:
-//!   `PlatformSparkBlobStore` writes atomic `.enc.tmp` -> `.enc` + `.bak` files
-//!   inside `platform::storage::data_dir().join("spark")` (`0o600` on Unix).
+//!   `PlatformSparkBlobStore` writes owner-only (`0o600` on Unix from creation)
+//!   `sync_all()`-flushed temporary files before atomically renaming to `.enc` + `.bak`
+//!   inside `platform::storage::data_dir().join("spark")`.
 
 #[cfg(feature = "spark_native")]
 use nostrblue_spark::{SparkBlobStore, SparkResult};
@@ -63,11 +65,15 @@ mod backend {
 
 #[cfg(feature = "spark_native")]
 mod backend {
-    use std::path::PathBuf;
+    use std::io::Write;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     use nostrblue_spark::{SparkError, SparkResult};
 
     use super::sanitize_blob_key;
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
     fn spark_dir() -> PathBuf {
         crate::platform::storage::data_dir().join("spark")
@@ -80,6 +86,48 @@ mod backend {
         let tmp = dir.join(format!("{safe}.enc.tmp"));
         let bak = dir.join(format!("{safe}.enc.bak"));
         (main, tmp, bak)
+    }
+
+    /// Create (or replace) `path` with `contents` atomically using an owner-only (`0o600`
+    /// on Unix at open time) temporary file + `sync_all()` + atomic `rename`.
+    pub(super) fn write_private_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("spark_vault");
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
+
+        let write_res = (|| -> std::io::Result<()> {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts.open(&tmp_path)?;
+            file.write_all(contents)?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&tmp_path, path)?;
+            Ok(())
+        })();
+        if write_res.is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+        write_res
     }
 
     pub async fn load_blob(key: &str) -> SparkResult<Option<Vec<u8>>> {
@@ -116,28 +164,15 @@ mod backend {
         let key = key.to_string();
         let data = data.to_vec();
         tokio::task::spawn_blocking(move || {
-            let (main, tmp, bak) = blob_paths(&key);
-            if let Some(parent) = main.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| SparkError::Storage(format!("create spark dir: {e}")))?;
-            }
-            std::fs::write(&tmp, &data)
-                .map_err(|e| SparkError::Storage(format!("write tmp Spark vault: {e}")))?;
-            #[cfg(unix)]
+            let (main, _legacy_tmp, bak) = blob_paths(&key);
+            if main.exists()
+                && let Ok(prev_bytes) = std::fs::read(&main)
+                && !prev_bytes.is_empty()
             {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+                let _ = write_private_atomic(&bak, &prev_bytes);
             }
-            if main.exists() {
-                let _ = std::fs::copy(&main, &bak);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(&bak, std::fs::Permissions::from_mode(0o600));
-                }
-            }
-            std::fs::rename(&tmp, &main)
-                .map_err(|e| SparkError::Storage(format!("atomic rename Spark vault: {e}")))?;
+            write_private_atomic(&main, &data)
+                .map_err(|e| SparkError::Storage(format!("atomic save Spark vault: {e}")))?;
             Ok(())
         })
         .await
@@ -197,5 +232,39 @@ impl SparkBlobStore for PlatformSparkBlobStore {
 
     async fn delete_blob(&self, key: &str) -> SparkResult<()> {
         backend::delete_blob(&sanitize_blob_key(key)).await
+    }
+}
+
+#[cfg(all(test, feature = "spark_native", unix))]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::backend::write_private_atomic;
+
+    #[test]
+    fn native_atomic_write_enforces_0600_mode_and_cleans_temp_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "nostrblue_spark_storage_test_{}_{}",
+            std::process::id(),
+            crate::platform::timestamp::now_millis()
+        ));
+        let path = dir.join("vault.enc");
+        write_private_atomic(&path, b"NBS2-secret-v1").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"NBS2-secret-v1");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        // Overwrite atomically and confirm no stale temp files remain.
+        write_private_atomic(&path, b"NBS2-secret-v2").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"NBS2-secret-v2");
+        let mode_after = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode_after, 0o600);
+        let remaining: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(remaining, vec!["vault.enc".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

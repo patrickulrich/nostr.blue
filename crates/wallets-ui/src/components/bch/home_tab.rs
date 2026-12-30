@@ -357,10 +357,15 @@ pub fn BchHomeTab(
                         for tx in history.iter().take(6) {
                             {
                                 let txid = tx.txid.clone();
-                                let is_incoming = tx.net_delta_sats >= 0;
+                                let amount_incomplete = tx.amount_incomplete;
+                                let is_incoming = !amount_incomplete && tx.net_delta_sats >= 0;
                                 let abs_sats = tx.net_delta_sats.unsigned_abs();
                                 let has_dsp = dsproofs.iter().any(|d| d.txid == txid);
-                                let fiat = format_bch_fiat(abs_sats);
+                                let fiat = if amount_incomplete {
+                                    None
+                                } else {
+                                    format_bch_fiat(abs_sats)
+                                };
                                 rsx! {
                                     div {
                                         key: "home-tx-{txid}",
@@ -368,7 +373,18 @@ pub fn BchHomeTab(
                                         div { class: "min-w-0 space-y-0.5",
                                             div { class: "flex items-center gap-2 flex-wrap",
                                                 span { class: "font-semibold text-foreground",
-                                                    if is_incoming { "Received" } else { "Sent" }
+                                                    if amount_incomplete {
+                                                        "Transaction"
+                                                    } else if is_incoming {
+                                                        "Received"
+                                                    } else {
+                                                        "Sent"
+                                                    }
+                                                }
+                                                if amount_incomplete {
+                                                    span { class: "text-[10px] px-1.5 py-0.5 rounded bg-muted text-muted-foreground font-medium",
+                                                        "History pending"
+                                                    }
                                                 }
                                                 if has_dsp {
                                                     span { class: "inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-destructive/15 text-destructive text-[10px] font-semibold",
@@ -397,18 +413,26 @@ pub fn BchHomeTab(
                                         }
                                         div { class: "flex items-center gap-2 shrink-0",
                                             div { class: "text-right",
-                                                div {
-                                                    class: if is_incoming {
-                                                        "font-mono font-semibold text-emerald-600 dark:text-emerald-400 tabular-nums"
-                                                    } else {
-                                                        "font-mono font-semibold text-foreground tabular-nums"
-                                                    },
-                                                    if is_incoming { "+" } else { "-" }
-                                                    "{format_bch_unit(abs_sats, unit)}"
-                                                }
-                                                if let Some(ref f) = fiat {
-                                                    div { class: "text-[10px] text-muted-foreground tabular-nums",
-                                                        "≈ {f}"
+                                                if amount_incomplete {
+                                                    div {
+                                                        class: "font-mono font-semibold text-muted-foreground tabular-nums",
+                                                        title: "Parent input history could not be resolved yet; sync to refresh exact net amount",
+                                                        "—"
+                                                    }
+                                                } else {
+                                                    div {
+                                                        class: if is_incoming {
+                                                            "font-mono font-semibold text-emerald-600 dark:text-emerald-400 tabular-nums"
+                                                        } else {
+                                                            "font-mono font-semibold text-foreground tabular-nums"
+                                                        },
+                                                        if is_incoming { "+" } else { "-" }
+                                                        "{format_bch_unit(abs_sats, unit)}"
+                                                    }
+                                                    if let Some(ref f) = fiat {
+                                                        div { class: "text-[10px] text-muted-foreground tabular-nums",
+                                                            "≈ {f}"
+                                                        }
                                                     }
                                                 }
                                             }

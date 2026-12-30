@@ -1,0 +1,571 @@
+use super::*;
+
+/// Encrypt an attachment under Marmot `encrypted-media-v2` bound to the group's
+/// exact [`EpochPin`] and member roster (`only_to_members`), upload ciphertext
+/// via throw-away ephemeral Blossom auth, and send an inner `kind 9` with `imeta`.
+pub async fn send_group_media(
+    mls_group_id_hex: &str,
+    bytes: Vec<u8>,
+    filename: String,
+    mime_type: String,
+    caption: String,
+    reply_to: Option<String>,
+) -> Result<DecryptedMarmotMessage, String> {
+    use nostrblue_protocol::marmot_media::{
+        BLOSSOM_LOCATOR_KIND_V1, MarmotMediaAttachment, encrypt_marmot_media_v1,
+        encrypt_marmot_media_v2, v1_blossom_locator_matches_hash,
+    };
+
+    let session_gen = auth_store::session_generation();
+    ensure_initialized_async().await?;
+    if !auth_store::session_current(session_gen) {
+        return Err("Account session changed".to_string());
+    }
+    let clean_name = if filename.trim().is_empty() {
+        "attachment.bin".to_string()
+    } else {
+        filename.trim().to_string()
+    };
+    let clean_mime = if mime_type.trim().is_empty() {
+        "application/octet-stream".to_string()
+    } else {
+        mime_type.trim().to_string()
+    };
+
+    let cleaned =
+        nostrblue_protocol::media_strip::strip_media_metadata_strict(&bytes, &clean_mime, false)?;
+    let (dim, _blurhash_omitted, thumbhash) =
+        crate::stores::blossom_store::extract_image_placeholder_meta(&cleaned, &clean_mime).await;
+
+    let group_blossom_endpoints: Vec<String> = MARMOT_GROUPS
+        .peek()
+        .iter()
+        .find(|g| g.mls_group_id_hex == mls_group_id_hex)
+        .map(|g| g.blossom_endpoints.clone())
+        .unwrap_or_default();
+
+    // Bounded retry (up to 2 attempts) if a concurrent commit advances or
+    // unsettles the epoch between `GetEpochPin` + Blossom upload and MLS send.
+    const MAX_EPOCH_PIN_ATTEMPTS: usize = 3;
+    let mut last_err = String::new();
+    for attempt in 0..MAX_EPOCH_PIN_ATTEMPTS {
+        if !auth_store::session_current(session_gen) {
+            return Err("Account session changed".to_string());
+        }
+        let pin = match call_marmot_engine(MarmotWorkerRequest::GetEpochPin {
+            mls_group_id_hex: mls_group_id_hex.to_string(),
+        })
+        .await?
+        {
+            MarmotWorkerResponse::EpochPin(p) => p,
+            _ => return Err("Unexpected response from Marmot GetEpochPin".to_string()),
+        };
+
+        let mut media_secret = zeroize::Zeroizing::new([0u8; 32]);
+        let decoded = hex::decode(&pin.media_secret_hex)
+            .map_err(|e| format!("Invalid MLS media secret hex: {e}"))?;
+        if decoded.len() != 32 {
+            return Err("Invalid MLS media secret length".to_string());
+        }
+        media_secret.copy_from_slice(&decoded);
+
+        let encrypted = if pin.encrypted_media_v2 {
+            encrypt_marmot_media_v2(&media_secret, &cleaned, &clean_mime, &clean_name)?
+        } else {
+            encrypt_marmot_media_v1(&media_secret, &cleaned, &clean_mime, &clean_name)?
+        };
+
+        // Try each configured group Blossom endpoint in order before falling
+        // back to the user's configured Blossom servers.
+        let mut uploaded_url: Option<String> = None;
+        let mut upload_err = String::new();
+        let ephemeral_keys = Keys::generate();
+        for ep in &group_blossom_endpoints {
+            match crate::stores::blossom_store::upload_raw_blob_with_signer(
+                encrypted.ciphertext.clone(),
+                "application/octet-stream".to_string(),
+                Some(ep.clone()),
+                &ephemeral_keys,
+            )
+            .await
+            {
+                Ok(url) if nostrblue_protocol::validation::is_public_media_url(&url) => {
+                    uploaded_url = Some(url);
+                    break;
+                }
+                Ok(bad) => upload_err = format!("Non-public Blossom URL returned: {bad}"),
+                Err(e) => upload_err = e,
+            }
+        }
+        let uploaded_url = match uploaded_url {
+            Some(url) => url,
+            None => crate::stores::blossom_store::upload_encrypted_blob_ephemeral(
+                encrypted.ciphertext,
+                group_blossom_endpoints.first().cloned(),
+            )
+            .await
+            .map_err(|e| {
+                format!(
+                    "Encrypted attachment upload failed (not sent unencrypted): {upload_err}; {e}"
+                )
+            })?,
+        };
+
+        if !pin.encrypted_media_v2
+            && !v1_blossom_locator_matches_hash(&uploaded_url, &encrypted.ciphertext_sha256_hex)
+        {
+            return Err(format!(
+                "Blossom upload URL does not carry matching encrypted-media-v1 SHA-256 hash: {uploaded_url}"
+            ));
+        }
+
+        let attachment = MarmotMediaAttachment {
+            version: encrypted.version,
+            locators: vec![(BLOSSOM_LOCATOR_KIND_V1.to_string(), uploaded_url)],
+            ciphertext_sha256: encrypted.ciphertext_sha256_hex,
+            plaintext_sha256: encrypted.plaintext_sha256_hex,
+            nonce_hex: encrypted.nonce_hex,
+            media_type: encrypted.canonical_mime,
+            filename: encrypted.filename,
+            dim: dim.clone(),
+            thumbhash: thumbhash.clone(),
+        };
+
+        let mut tags = vec![attachment.build_imeta_tag()];
+        if let Some(ref reply_id) = reply_to
+            && !reply_id.trim().is_empty()
+        {
+            tags.push(vec!["e".to_string(), reply_id.trim().to_string()]);
+        }
+
+        match send_app_event_pinned(
+            mls_group_id_hex,
+            KIND_INNER_CHAT_RUMOR,
+            caption.trim(),
+            tags,
+            Some(pin.epoch),
+            Some(pin.identity_hex),
+            Some(pin.member_pubkeys),
+        )
+        .await
+        {
+            Ok(msg) => return Ok(msg),
+            Err(err)
+                if attempt + 1 < MAX_EPOCH_PIN_ATTEMPTS
+                    && (err.contains("app_message_epoch_mismatch")
+                        || err.contains("app_message_epoch_unsettled")
+                        || err.contains("MLS epoch changed")) =>
+            {
+                log::info!(
+                    "Marmot media send hit epoch pin mismatch on attempt {}; re-pinning and retrying",
+                    attempt + 1
+                );
+                last_err = err;
+                crate::platform::timer::sleep(Duration::from_millis(250)).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_err)
+}
+
+pub(super) fn is_pubkey_blocked_in_cache(pubkey: &str, fail_closed_when_unloaded: bool) -> bool {
+    if dioxus::core::Runtime::try_current().is_none() {
+        return false;
+    }
+    if let Some(entry) = nostr_client::MUTE_LIST_CACHE.peek().as_ref() {
+        return nostr_client::is_user_blocked_cached(pubkey, &entry.blocked_users)
+            .unwrap_or(false);
+    }
+    if fail_closed_when_unloaded {
+        nostr_client::ensure_mute_list_hydrated();
+        return true;
+    }
+    false
+}
+
+/// Store-level zero-fetch privacy wall shared by both encrypted attachment and
+/// `0x8002` group avatar downloads. Resolves any `ReInit` successor chain with
+/// cycle protection and refuses fetches whenever the group is unknown, pending
+/// invitation confirmation, removed, disbanded, or a 1:1 DM with a blocked peer.
+pub(super) fn group_allows_remote_media_fetch(mls_group_id_hex: &str) -> Result<MarmotGroupSummary, String> {
+    let groups = MARMOT_GROUPS.peek();
+    let mut current_id = mls_group_id_hex.to_ascii_lowercase();
+    let mut visited: HashSet<String> = HashSet::new();
+    let mut resolved: Option<MarmotGroupSummary> = None;
+    while visited.insert(current_id.clone()) {
+        let Some(g) = groups
+            .iter()
+            .find(|g| g.mls_group_id_hex.eq_ignore_ascii_case(&current_id))
+        else {
+            break;
+        };
+        let next = g
+            .reinit_successor_group_id_hex
+            .as_deref()
+            .map(str::to_ascii_lowercase);
+        resolved = Some(g.clone());
+        match next {
+            Some(succ) if !succ.is_empty() => current_id = succ,
+            _ => break,
+        }
+    }
+    let group = resolved.ok_or_else(|| {
+        "Refusing to fetch encrypted media for an unknown MLS group".to_string()
+    })?;
+    if group.pending_confirmation {
+        return Err(
+            "Refusing to fetch remote media before you accept this group invitation".to_string(),
+        );
+    }
+    if group.is_removed || group.lifecycle == GroupLifecycle::Disbanded {
+        return Err(
+            "Refusing to fetch remote media for a removed or disbanded group".to_string(),
+        );
+    }
+    let our_pk = auth_store::get_pubkey().unwrap_or_default();
+    let others: Vec<&str> = group
+        .members
+        .iter()
+        .map(String::as_str)
+        .filter(|pk| our_pk.is_empty() || !pk.eq_ignore_ascii_case(&our_pk))
+        .collect();
+    if others.len() == 1 && is_pubkey_blocked_in_cache(others[0], true) {
+        return Err("Refusing to fetch remote media from a blocked contact".to_string());
+    }
+    Ok(group)
+}
+
+/// Download a Marmot encrypted attachment from its `blossom-v1` locator(s),
+/// verify `ciphertext_sha256`, decrypt via target-message + current + retained
+/// MLS `encrypted-media` exporter secrets, and return the raw decrypted bytes.
+///
+/// Refuses automatic or uninvited media fetches for pending, removed,
+/// disbanded, blocked-peer, or unknown groups, and enforces dial-safe public
+/// HTTPS checks on every locator URL.
+pub async fn fetch_and_decrypt_group_media_bytes(
+    mls_group_id_hex: &str,
+    attachment: &nostrblue_protocol::marmot_media::MarmotMediaAttachment,
+) -> Result<Vec<u8>, String> {
+    ensure_initialized_async().await?;
+    let _allowed_group = group_allows_remote_media_fetch(mls_group_id_hex)?;
+
+    let cache_key = (
+        mls_group_id_hex.to_string(),
+        attachment.ciphertext_sha256.to_ascii_lowercase(),
+    );
+    // 0. Fast path: bounded in-memory decrypted media cache (deduped across rerenders/emoji).
+    if let Ok(mut cache) = decrypted_media_cache_lock().lock()
+        && let Some(hit) = cache.get(&cache_key)
+    {
+        return Ok(hit.clone());
+    }
+
+    // Deduplicate concurrent fetches for the exact same `(group, ciphertext_sha256)`
+    // and bound total concurrent Blossom downloads via a 4-permit semaphore.
+    let key_lock = media_fetch_lock(&cache_key);
+    let _key_guard = key_lock.lock().await;
+    if let Ok(mut cache) = decrypted_media_cache_lock().lock()
+        && let Some(hit) = cache.get(&cache_key)
+    {
+        return Ok(hit.clone());
+    }
+    let _permit = media_download_semaphore()
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| "Media download semaphore closed".to_string())?;
+
+    let mut candidates: Vec<(u64, zeroize::Zeroizing<[u8; 32]>)> = Vec::new();
+    let mut seen_pairs: HashSet<(u64, [u8; 32])> = HashSet::new();
+    let mut push_secret = |ep: u64, secret_hex: &str| {
+        if let Ok(decoded) = hex::decode(secret_hex)
+            && decoded.len() == 32
+        {
+            let mut raw = [0u8; 32];
+            raw.copy_from_slice(&decoded);
+            if seen_pairs.insert((ep, raw)) {
+                candidates.push((ep, zeroize::Zeroizing::new(raw)));
+            }
+        }
+    };
+
+    // 1. Prioritize the target message's own cached `media_secret_hex` FIRST
+    //    (matching by attachment `ciphertext_sha256`) so decryption succeeds in
+    //    one AEAD attempt even after epoch forks or anchor pruning.
+    let cached_msgs = peek_group_messages(mls_group_id_hex);
+    for msg in &cached_msgs {
+        if let Some(ref secret_hex) = msg.media_secret_hex
+            && msg.tags.iter().any(|tag| {
+                tag.first().map(String::as_str) == Some("imeta")
+                    && tag
+                        .iter()
+                        .any(|field| field.contains(&attachment.ciphertext_sha256))
+            })
+        {
+            push_secret(msg.epoch, secret_hex);
+        }
+    }
+
+    // 2. Append live and retained anchor secrets from MDK.
+    if let Ok(MarmotWorkerResponse::CandidateMediaSecrets { secrets }) = call_marmot_engine(
+        MarmotWorkerRequest::CandidateMediaSecrets {
+            mls_group_id_hex: mls_group_id_hex.to_string(),
+        },
+    )
+    .await
+    {
+        for (ep, secret_hex) in secrets {
+            push_secret(ep, &secret_hex);
+        }
+    }
+
+    // 3. Append any remaining distinct per-message secrets (preserving multiple
+    //    different secrets at the same epoch number across forks/ReInit).
+    for msg in &cached_msgs {
+        if let Some(ref secret_hex) = msg.media_secret_hex {
+            push_secret(msg.epoch, secret_hex);
+        }
+    }
+
+    let is_v1 = attachment.version == nostrblue_protocol::marmot_media::ENCRYPTED_MEDIA_VERSION_V1;
+    let urls: Vec<String> = attachment
+        .blossom_urls()
+        .into_iter()
+        .filter(|u| {
+            nostrblue_protocol::validation::is_public_media_url(u)
+                && (!is_v1
+                    || nostrblue_protocol::marmot_media::v1_blossom_locator_matches_hash(
+                        u,
+                        &attachment.ciphertext_sha256,
+                    ))
+        })
+        .collect();
+    if urls.is_empty() {
+        return Err(if is_v1 {
+            "encrypted-media-v1 attachment has no dial-safe public HTTPS blossom-v1 locator URL bound to ciphertext_sha256"
+                .to_string()
+        } else {
+            "Attachment has no dial-safe public HTTPS blossom-v1 locator URL".to_string()
+        });
+    }
+
+    let mut ciphertext = None;
+    let mut last_err = String::from("Failed to download encrypted attachment");
+    for url in urls {
+        match crate::stores::blossom_store::download_public_blob_unauthenticated(
+            &url,
+            Some(&attachment.ciphertext_sha256),
+        )
+        .await
+        {
+            Ok(bytes) => {
+                ciphertext = Some(bytes);
+                break;
+            }
+            Err(e) => last_err = e,
+        }
+    }
+    let ciphertext = ciphertext.ok_or(last_err)?;
+    let decrypted = nostrblue_protocol::marmot_media::decrypt_marmot_media(
+        &candidates,
+        &ciphertext,
+        attachment,
+    )?;
+    if decrypted.len() <= DECRYPTED_MEDIA_CACHE_MAX_ITEM_BYTES
+        && let Ok(mut cache) = decrypted_media_cache_lock().lock()
+    {
+        cache.put(cache_key, decrypted.clone());
+    }
+    Ok(decrypted)
+}
+
+/// Encrypt a group avatar under `0x8002` (`marmot-group-image-v1`), upload
+/// ciphertext to Blossom signed by its ephemeral `image_upload_key`, and commit
+/// the `0x8002` component to the MLS group.
+pub async fn upload_and_set_group_avatar(
+    mls_group_id_hex: &str,
+    plaintext_bytes: Vec<u8>,
+    media_type: String,
+) -> Result<MarmotGroupSummary, String> {
+    ensure_initialized_async().await?;
+    let cleaned = nostrblue_protocol::media_strip::strip_media_metadata_strict(
+        &plaintext_bytes,
+        &media_type,
+        false,
+    )?;
+    let prep = match call_marmot_engine(MarmotWorkerRequest::PrepareGroupAvatar {
+        plaintext_b64: BASE64_STD.encode(&cleaned),
+        media_type,
+    })
+    .await?
+    {
+        MarmotWorkerResponse::PreparedGroupAvatar(p) => p,
+        _ => return Err("Unexpected response from Marmot PrepareGroupAvatar".to_string()),
+    };
+
+    let ciphertext = BASE64_STD
+        .decode(prep.ciphertext_b64.as_bytes())
+        .map_err(|e| format!("Invalid prepared avatar ciphertext: {e}"))?;
+    let upload_secret_bytes = hex::decode(&prep.image_upload_key_hex)
+        .map_err(|e| format!("Invalid prepared avatar upload key: {e}"))?;
+    let sk = SecretKey::from_slice(&upload_secret_bytes)
+        .map_err(|e| format!("Invalid secp256k1 upload key: {e}"))?;
+    let upload_keys = Keys::new(sk);
+
+    let group_endpoints: Vec<String> = MARMOT_GROUPS
+        .peek()
+        .iter()
+        .find(|g| g.mls_group_id_hex == mls_group_id_hex)
+        .map(|g| g.blossom_endpoints.clone())
+        .unwrap_or_default();
+    let mut uploaded = false;
+    for ep in &group_endpoints {
+        if crate::stores::blossom_store::upload_raw_blob_with_signer(
+            ciphertext.clone(),
+            "application/octet-stream".to_string(),
+            Some(ep.clone()),
+            &upload_keys,
+        )
+        .await
+        .is_ok()
+        {
+            uploaded = true;
+            break;
+        }
+    }
+    if !uploaded {
+        crate::stores::blossom_store::upload_encrypted_blob_with_keys(
+            ciphertext,
+            &upload_keys,
+            group_endpoints.first().cloned(),
+        )
+        .await?;
+    }
+
+    update_group_settings(
+        mls_group_id_hex,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(Some(prep)),
+        false,
+    )
+    .await
+}
+
+/// Clear both encrypted (`0x8002`) and URL (`0x8007`) group avatars atomically.
+pub async fn clear_group_avatar(mls_group_id_hex: &str) -> Result<MarmotGroupSummary, String> {
+    update_group_settings(
+        mls_group_id_hex,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(None),
+        None,
+        None,
+        Some(None),
+        false,
+    )
+    .await
+}
+
+/// Download and decrypt a group's `0x8002` encrypted Blossom avatar into raw
+/// verified bytes plus sanitized MIME type.
+pub async fn fetch_and_decrypt_group_avatar_bytes(
+    mls_group_id_hex: &str,
+) -> Result<Option<nostrblue_core::lifecycle::DecryptedGroupAvatar>, String> {
+    ensure_initialized_async().await?;
+    let group = group_allows_remote_media_fetch(mls_group_id_hex)?;
+    let Some(hash_hex) = group.encrypted_avatar_hash_hex else {
+        return Ok(None);
+    };
+
+    let mut servers = group.blossom_endpoints;
+    for fallback in crate::stores::blossom_store::get_servers() {
+        if !servers.contains(&fallback) {
+            servers.push(fallback);
+        }
+    }
+    if servers.is_empty() {
+        servers.push(crate::stores::blossom_store::DEFAULT_SERVER.to_string());
+    }
+
+    let mut ciphertext = None;
+    let mut last_err = "Failed to download encrypted group avatar".to_string();
+    for server in servers {
+        let base = server.trim_end_matches('/');
+        let url = format!("{base}/{hash_hex}");
+        match crate::stores::blossom_store::download_public_blob_unauthenticated(
+            &url,
+            Some(&hash_hex),
+        )
+        .await
+        {
+            Ok(bytes) => {
+                ciphertext = Some(bytes);
+                break;
+            }
+            Err(e) => last_err = e,
+        }
+    }
+    let ciphertext = ciphertext.ok_or(last_err)?;
+
+    let (plaintext_b64, media_type) = match call_marmot_engine(
+        MarmotWorkerRequest::DecryptGroupAvatar {
+            mls_group_id_hex: mls_group_id_hex.to_string(),
+            ciphertext_b64: BASE64_STD.encode(&ciphertext),
+        },
+    )
+    .await?
+    {
+        MarmotWorkerResponse::DecryptedGroupAvatar {
+            plaintext_b64,
+            media_type,
+        } => (plaintext_b64, media_type),
+        _ => return Err("Unexpected response from Marmot DecryptGroupAvatar".to_string()),
+    };
+
+    let safe_mime = sanitize_encrypted_media_mime(&media_type).to_string();
+    let bytes = BASE64_STD
+        .decode(plaintext_b64.as_bytes())
+        .map_err(|e| format!("Invalid decrypted avatar bytes: {e}"))?;
+    Ok(Some(nostrblue_core::lifecycle::DecryptedGroupAvatar {
+        bytes,
+        mime_type: safe_mime,
+    }))
+}
+
+/// Strict allowlist for decrypted encrypted-media MIME types so active content
+/// such as `image/svg+xml` or injected `;`/`,` parameters can never be
+/// rendered inside a `data:` URI.
+pub(crate) fn sanitize_encrypted_media_mime(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "image/png" => "image/png",
+        "image/jpeg" | "image/jpg" => "image/jpeg",
+        "image/gif" => "image/gif",
+        "image/webp" => "image/webp",
+        "image/avif" => "image/avif",
+        "image/bmp" => "image/bmp",
+        "video/mp4" => "video/mp4",
+        "video/webm" => "video/webm",
+        "video/quicktime" => "video/quicktime",
+        "video/ogg" => "video/ogg",
+        "audio/mpeg" | "audio/mp3" => "audio/mpeg",
+        "audio/ogg" => "audio/ogg",
+        "audio/wav" | "audio/x-wav" => "audio/wav",
+        "audio/webm" => "audio/webm",
+        "audio/mp4" | "audio/aac" => "audio/mp4",
+        "audio/flac" => "audio/flac",
+        "application/pdf" => "application/pdf",
+        _ => "application/octet-stream",
+    }
+}
+

@@ -40,10 +40,17 @@ mod imp {
     }
 
     static HOLDER: OnceLock<Mutex<NativeHolder>> = OnceLock::new();
+    /// Serializes async partition commit calls in FIFO order so concurrent callers
+    /// cannot interleave SQLite writes out of export-sequence order.
+    static COMMIT_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
     /// Monotonic generation bumped inside `holder_lock()` whenever the active
     /// native session/store is reset or purged so in-flight `spawn_blocking`
     /// loads/commits cannot install stale account handles after logout.
     static STORE_GEN: AtomicU64 = AtomicU64::new(0);
+
+    fn commit_lock() -> &'static tokio::sync::Mutex<()> {
+        COMMIT_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+    }
 
     fn holder_lock() -> &'static Mutex<NativeHolder> {
         HOLDER.get_or_init(|| {
@@ -114,6 +121,20 @@ mod imp {
             .unwrap_or(false)
     }
 
+    pub fn snapshot_owned_kp_slots_sync(pubkey_hex: &str) -> Vec<String> {
+        holder_lock()
+            .lock()
+            .ok()
+            .and_then(|g| {
+                g.session.as_ref().and_then(|s| {
+                    s.identity_pubkey_hex()
+                        .eq_ignore_ascii_case(pubkey_hex)
+                        .then(|| s.list_owned_key_package_slots())
+                })
+            })
+            .unwrap_or_default()
+    }
+
     pub fn reset_sync() {
         if let Ok(mut guard) = holder_lock().lock() {
             STORE_GEN.fetch_add(1, Ordering::SeqCst);
@@ -126,7 +147,15 @@ mod imp {
 
     pub async fn load_partitions_and_messages(
         pubkey_hex: &str,
-    ) -> Result<(LoadedMarmotPartitions, HashMap<String, Vec<DecryptedMarmotMessage>>), String> {
+        per_group_limit: usize,
+    ) -> Result<
+        (
+            LoadedMarmotPartitions,
+            HashMap<String, Vec<DecryptedMarmotMessage>>,
+            HashMap<String, bool>,
+        ),
+        String,
+    > {
         let pk = pubkey_hex.to_ascii_lowercase();
         let start_store_gen = STORE_GEN.load(Ordering::SeqCst);
         let start_session_gen = crate::stores::auth_store::session_generation();
@@ -135,13 +164,15 @@ mod imp {
             let path = db_file_path(&pk);
             let store = NativeMarmotStore::open(&path, &pk, *dek)?;
             let partitions = store.load_all_partitions()?;
-            let msgs = store.load_all_chat_messages()?;
-            let mut by_group: HashMap<String, Vec<DecryptedMarmotMessage>> = HashMap::new();
-            for m in msgs {
-                by_group
-                    .entry(m.mls_group_id_hex.clone())
-                    .or_default()
-                    .push(m);
+            let recent = store.load_recent_chat_messages(per_group_limit)?;
+            let mut by_group: HashMap<String, Vec<DecryptedMarmotMessage>> =
+                HashMap::with_capacity(recent.len());
+            let mut has_older: HashMap<String, bool> = HashMap::with_capacity(recent.len());
+            for (gid, (msgs, older)) in recent {
+                by_group.insert(gid.clone(), msgs);
+                if older {
+                    has_older.insert(gid, true);
+                }
             }
             let mut guard = holder_lock()
                 .lock()
@@ -156,10 +187,50 @@ mod imp {
                 );
             }
             guard.store = Some((pk, store));
-            Ok((partitions, by_group))
+            Ok((partitions, by_group, has_older))
         })
         .await
         .map_err(|e| format!("Marmot native load task panicked: {e}"))?
+    }
+
+    pub async fn load_older_group_messages(
+        pubkey_hex: &str,
+        group_id_hex: &str,
+        before_created_at: u64,
+        before_event_id: &str,
+        limit: usize,
+    ) -> Result<(Vec<DecryptedMarmotMessage>, bool), String> {
+        let pk = pubkey_hex.to_ascii_lowercase();
+        let gid = group_id_hex.to_string();
+        let eid = before_event_id.to_string();
+        let start_store_gen = STORE_GEN.load(Ordering::SeqCst);
+        let start_session_gen = crate::stores::auth_store::session_generation();
+        tokio::task::spawn_blocking(move || {
+            let mut guard = holder_lock()
+                .lock()
+                .map_err(|_| "Marmot native holder lock poisoned".to_string())?;
+            if STORE_GEN.load(Ordering::SeqCst) != start_store_gen
+                || !crate::stores::auth_store::session_current(start_session_gen)
+            {
+                return Err("Marmot account session changed while loading older history".to_string());
+            }
+            let needs_open = guard
+                .store
+                .as_ref()
+                .is_none_or(|(stored_pk, _)| !stored_pk.eq_ignore_ascii_case(&pk));
+            if needs_open {
+                let dek = load_or_create_db_dek(&pk)?;
+                let path = db_file_path(&pk);
+                let store = NativeMarmotStore::open(&path, &pk, *dek)?;
+                guard.store = Some((pk.clone(), store));
+            }
+            let Some((_, store)) = guard.store.as_ref() else {
+                return Err("Marmot native store unavailable".to_string());
+            };
+            store.load_group_chat_messages_before(&gid, before_created_at, &eid, limit)
+        })
+        .await
+        .map_err(|e| format!("Marmot native history page load panicked: {e}"))?
     }
 
     pub async fn commit_partition_ops(
@@ -169,6 +240,7 @@ mod imp {
         if ops.is_empty() {
             return Ok(());
         }
+        let _commit_guard = commit_lock().lock().await;
         let pk = pubkey_hex.to_ascii_lowercase();
         let ops_owned = ops.to_vec();
         let start_store_gen = STORE_GEN.load(Ordering::SeqCst);
@@ -248,23 +320,36 @@ mod imp {
             return Ok(());
         }
         let pk = pubkey_hex.to_ascii_lowercase();
+        let start_store_gen = STORE_GEN.load(Ordering::SeqCst);
+        let start_session_gen = crate::stores::auth_store::session_generation();
         tokio::task::spawn_blocking(move || {
             let mut guard = holder_lock()
                 .lock()
                 .map_err(|_| "Marmot native holder lock poisoned".to_string())?;
-            let Some((stored_pk, store)) = guard.store.as_mut() else {
+            if STORE_GEN.load(Ordering::SeqCst) != start_store_gen
+                || !crate::stores::auth_store::session_current(start_session_gen)
+            {
+                return Err(
+                    "Marmot account session changed before persisting decrypted chat messages"
+                        .to_string(),
+                );
+            }
+            let needs_open = guard
+                .store
+                .as_ref()
+                .is_none_or(|(stored_pk, _)| !stored_pk.eq_ignore_ascii_case(&pk));
+            if needs_open {
+                let dek = load_or_create_db_dek(&pk)?;
+                let path = db_file_path(&pk);
+                let store = NativeMarmotStore::open(&path, &pk, *dek)?;
+                guard.store = Some((pk.clone(), store));
+            }
+            let Some((_, store)) = guard.store.as_mut() else {
                 return Err(format!(
                     "Marmot native message store is not initialized for account {}",
                     &pk[..pk.len().min(12)]
                 ));
             };
-            if !stored_pk.eq_ignore_ascii_case(&pk) {
-                return Err(format!(
-                    "Marmot native message store account mismatch (loaded {}, requested {})",
-                    &stored_pk[..stored_pk.len().min(12)],
-                    &pk[..pk.len().min(12)]
-                ));
-            }
             if !upserts.is_empty() {
                 store.upsert_chat_messages(&upserts)?;
             }
@@ -283,16 +368,7 @@ mod imp {
         .map_err(|e| format!("Marmot native chat message persist panicked: {e}"))?
     }
 
-    #[cfg(target_arch = "wasm32")]
-pub async fn persist_web_group_messages(
-    pubkey_hex: &str,
-    updated_groups: Vec<(String, Vec<DecryptedMarmotMessage>)>,
-    deleted_groups: Vec<String>,
-) -> Result<(), String> {
-    imp::persist_web_group_messages(pubkey_hex, updated_groups, deleted_groups).await
-}
-
-pub async fn purge_account_storage(pubkey_hex: &str) -> Result<(), String> {
+    pub async fn purge_account_storage(pubkey_hex: &str) -> Result<(), String> {
         let pk = pubkey_hex.to_ascii_lowercase();
         tokio::task::spawn_blocking(move || {
             if let Ok(mut guard) = holder_lock().lock() {
@@ -368,6 +444,22 @@ mod imp {
     const MARMOT_WORKER_SCRIPT_PATH: &str = "/marmot-worker.js";
     const MARMOT_WORKER_TIMEOUT_SECS: u64 = 60;
     const BROADCAST_CHANNEL_NAME: &str = "nostrblue-marmot-v1";
+    /// Maximum newest messages kept in the hot per-group IndexedDB blob before
+    /// rolling older history into immutable archive chunks (`marmot_mls_msgarch_*`).
+    const WEB_HOT_TAIL_CAP: usize = 500;
+    const WEB_ARCHIVE_CHUNK_SIZE: usize = 250;
+
+    static WEB_COMMIT_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =
+        std::sync::OnceLock::new();
+    static WEB_MSG_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+
+    fn web_commit_lock() -> &'static tokio::sync::Mutex<()> {
+        WEB_COMMIT_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+    }
+
+    fn web_msg_lock() -> &'static tokio::sync::Mutex<()> {
+        WEB_MSG_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+    }
 
     struct WorkerState {
         worker: Worker,
@@ -389,6 +481,7 @@ mod imp {
         static TAB_DIRTY_RELOAD: RefCell<bool> = const { RefCell::new(false) };
         static TAB_DIRTY_EPOCH: RefCell<u64> = const { RefCell::new(0) };
         static BROADCAST: RefCell<Option<BroadcastState>> = const { RefCell::new(None) };
+        static LAST_COMMITTED_SEQ: RefCell<HashMap<String, u64>> = RefCell::new(HashMap::new());
     }
 
     fn partition_prefix(pubkey_hex: &str) -> String {
@@ -429,6 +522,22 @@ mod imp {
             group_messages_prefix(pubkey_hex),
             group_id_hex.to_ascii_lowercase()
         )
+    }
+
+    fn group_archive_account_prefix(pubkey_hex: &str) -> String {
+        format!("marmot_mls_msgarch_{}_", pubkey_hex.to_ascii_lowercase())
+    }
+
+    fn group_archive_prefix(pubkey_hex: &str, group_id_hex: &str) -> String {
+        format!(
+            "{}{}_",
+            group_archive_account_prefix(pubkey_hex),
+            group_id_hex.to_ascii_lowercase()
+        )
+    }
+
+    fn group_archive_chunk_key(pubkey_hex: &str, group_id_hex: &str, chunk_seq: u32) -> String {
+        format!("{}{chunk_seq:08}", group_archive_prefix(pubkey_hex, group_id_hex))
     }
 
     fn ensure_broadcast_channel() {
@@ -512,6 +621,8 @@ mod imp {
         LOADED_WORKER_PUBKEY.with(|c| *c.borrow_mut() = None);
         WORKER_READY.with(|r| *r.borrow_mut() = false);
         TAB_DIRTY_RELOAD.with(|d| *d.borrow_mut() = false);
+        LAST_COMMITTED_SEQ.with(|m| m.borrow_mut().clear());
+        crate::stores::social::marmot_store::mark_engine_unloaded();
         let drained: Vec<oneshot::Sender<Result<String, String>>> = WORKER.with(|c| {
             let mut slot = c.borrow_mut();
             let txs = slot
@@ -601,6 +712,12 @@ mod imp {
             })
     }
 
+    pub fn snapshot_owned_kp_slots_sync(_pubkey_hex: &str) -> Vec<String> {
+        // Web Worker is async-only; cached slots are read from `marmot_kp_slots_{pk}`
+        // in `marmot_store` before worker teardown.
+        Vec::new()
+    }
+
     pub fn reset_sync() {
         terminate_and_reset_worker("Marmot MLS session reset");
     }
@@ -637,12 +754,34 @@ mod imp {
 
     pub async fn load_partitions_and_messages(
         pubkey_hex: &str,
-    ) -> Result<(LoadedMarmotPartitions, HashMap<String, Vec<DecryptedMarmotMessage>>), String> {
+        per_group_limit: usize,
+    ) -> Result<
+        (
+            LoadedMarmotPartitions,
+            HashMap<String, Vec<DecryptedMarmotMessage>>,
+            HashMap<String, bool>,
+        ),
+        String,
+    > {
+        LAST_COMMITTED_SEQ.with(|m| m.borrow_mut().clear());
         let loaded = load_partitions_only(pubkey_hex).await?;
         let msg_prefix = group_messages_prefix(pubkey_hex);
         let per_group_keys = secure_storage::list_blob_keys_with_prefix(&msg_prefix)
             .await
             .unwrap_or_default();
+        let arch_prefix = group_archive_account_prefix(pubkey_hex);
+        let archive_keys = secure_storage::list_blob_keys_with_prefix(&arch_prefix)
+            .await
+            .unwrap_or_default();
+        let mut has_older: HashMap<String, bool> = HashMap::new();
+        for key in archive_keys {
+            if let Some(rest) = key.strip_prefix(&arch_prefix)
+                && let Some((gid, _chunk_seq)) = rest.rsplit_once('_')
+                && !gid.is_empty()
+            {
+                has_older.insert(gid.to_string(), true);
+            }
+        }
         let mut msgs: HashMap<String, Vec<DecryptedMarmotMessage>> = HashMap::new();
         if !per_group_keys.is_empty() {
             for key in per_group_keys {
@@ -651,12 +790,17 @@ mod imp {
                 };
                 match secure_storage::lookup_blob(&key).await {
                     secure_storage::BlobLookup::Found(json) if !json.is_empty() => {
-                        let list: Vec<DecryptedMarmotMessage> =
+                        let mut list: Vec<DecryptedMarmotMessage> =
                             serde_json::from_str(&json).map_err(|e| {
                                 format!(
                                     "Corrupt persisted Marmot message log for `{gid}` (refusing to overwrite): {e}"
                                 )
                             })?;
+                        if list.len() > per_group_limit {
+                            let excess = list.len() - per_group_limit;
+                            list.drain(0..excess);
+                            has_older.insert(gid.to_string(), true);
+                        }
                         msgs.insert(gid.to_string(), list);
                     }
                     secure_storage::BlobLookup::Found(_) | secure_storage::BlobLookup::NotFound => {
@@ -702,7 +846,81 @@ mod imp {
                 }
             }
         }
-        Ok((loaded, msgs))
+        Ok((loaded, msgs, has_older))
+    }
+
+    pub async fn load_older_group_messages(
+        pubkey_hex: &str,
+        group_id_hex: &str,
+        before_created_at: u64,
+        before_event_id: &str,
+        limit: usize,
+    ) -> Result<(Vec<DecryptedMarmotMessage>, bool), String> {
+        let _guard = web_msg_lock().lock().await;
+        let limit = limit.max(1);
+        let mut candidates: Vec<DecryptedMarmotMessage> = Vec::new();
+        let mut any_more = false;
+
+        // First scan the hot tail blob in case startup truncated a >500 legacy blob.
+        let hot_key = group_messages_blob_key(pubkey_hex, group_id_hex);
+        if let secure_storage::BlobLookup::Found(json) = secure_storage::lookup_blob(&hot_key).await
+            && !json.is_empty()
+            && let Ok(list) = serde_json::from_str::<Vec<DecryptedMarmotMessage>>(&json)
+        {
+            for msg in list {
+                if msg.created_at < before_created_at
+                    || (msg.created_at == before_created_at
+                        && msg.event_id.as_str() < before_event_id)
+                {
+                    candidates.push(msg);
+                }
+            }
+        }
+
+        // Then walk archive chunks newest-first until we have enough messages.
+        let arch_prefix = group_archive_prefix(pubkey_hex, group_id_hex);
+        let mut chunk_keys = secure_storage::list_blob_keys_with_prefix(&arch_prefix)
+            .await
+            .unwrap_or_default();
+        chunk_keys.sort();
+        chunk_keys.reverse();
+        for (idx, chunk_key) in chunk_keys.iter().enumerate() {
+            if candidates.len() > limit {
+                any_more = true;
+                break;
+            }
+            if let secure_storage::BlobLookup::Found(json) =
+                secure_storage::lookup_blob(chunk_key).await
+                && !json.is_empty()
+                && let Ok(list) = serde_json::from_str::<Vec<DecryptedMarmotMessage>>(&json)
+            {
+                for msg in list {
+                    if msg.created_at < before_created_at
+                        || (msg.created_at == before_created_at
+                            && msg.event_id.as_str() < before_event_id)
+                    {
+                        candidates.push(msg);
+                    }
+                }
+                if candidates.len() > limit && idx + 1 < chunk_keys.len() {
+                    any_more = true;
+                    break;
+                }
+            }
+        }
+
+        candidates.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.event_id.cmp(&b.event_id))
+        });
+        candidates.dedup_by(|a, b| a.event_id == b.event_id);
+        if candidates.len() > limit {
+            any_more = true;
+            let drop_count = candidates.len() - limit;
+            candidates.drain(0..drop_count);
+        }
+        Ok((candidates, any_more))
     }
 
     pub async fn commit_partition_ops(
@@ -712,38 +930,59 @@ mod imp {
         if ops.is_empty() {
             return Ok(());
         }
+        let _commit_guard = web_commit_lock().lock().await;
         let mut owned_puts: Vec<(String, String)> = Vec::new();
         let mut owned_deletes: Vec<String> = Vec::new();
+        let mut seq_advances: Vec<(String, u64)> = Vec::new();
         for op in ops {
+            let pkey = op.partition_key();
+            let seq = op.export_seq();
+            let stale = seq > 0
+                && LAST_COMMITTED_SEQ.with(|m| {
+                    m.borrow()
+                        .get(&pkey)
+                        .is_some_and(|&prev| seq <= prev)
+                });
+            if stale {
+                continue;
+            }
             match op {
-                StoragePartitionOp::PutAccount { bytes_b64 } => {
+                StoragePartitionOp::PutAccount { bytes_b64, .. } => {
                     owned_puts.push((account_partition_key(pubkey_hex), bytes_b64.clone()));
                 }
                 StoragePartitionOp::PutGroup {
                     group_id_hex,
                     bytes_b64,
+                    ..
                 } => {
                     owned_puts.push((
                         group_partition_key(pubkey_hex, group_id_hex),
                         bytes_b64.clone(),
                     ));
                 }
-                StoragePartitionOp::DeleteGroup { group_id_hex } => {
+                StoragePartitionOp::DeleteGroup { group_id_hex, .. } => {
                     owned_deletes.push(group_partition_key(pubkey_hex, group_id_hex));
                 }
                 StoragePartitionOp::PutGroupAnchors {
                     group_id_hex,
                     bytes_b64,
+                    ..
                 } => {
                     owned_puts.push((
                         group_anchors_partition_key(pubkey_hex, group_id_hex),
                         bytes_b64.clone(),
                     ));
                 }
-                StoragePartitionOp::DeleteGroupAnchors { group_id_hex } => {
+                StoragePartitionOp::DeleteGroupAnchors { group_id_hex, .. } => {
                     owned_deletes.push(group_anchors_partition_key(pubkey_hex, group_id_hex));
                 }
             }
+            if seq > 0 {
+                seq_advances.push((pkey, seq));
+            }
+        }
+        if owned_puts.is_empty() && owned_deletes.is_empty() {
+            return Ok(());
         }
         let put_refs: Vec<(&str, &str)> = owned_puts
             .iter()
@@ -763,32 +1002,203 @@ mod imp {
             }
             return Err(err);
         }
+        LAST_COMMITTED_SEQ.with(|m| {
+            let mut map = m.borrow_mut();
+            for (pkey, seq) in seq_advances {
+                let entry = map.entry(pkey).or_insert(0);
+                if seq > *entry {
+                    *entry = seq;
+                }
+            }
+        });
         broadcast_dirty(pubkey_hex);
         Ok(())
     }
 
-    pub async fn persist_web_group_messages(
+    /// Lossless delta-based Web IndexedDB message persistence: merges upserts into
+    /// each group's hot tail blob and rolls overflow off into immutable archive
+    /// chunks (`marmot_mls_msgarch_<pk>_<gid>_<seq>`) so history past 500 messages
+    /// is never truncated or overwritten.
+    pub async fn persist_chat_messages_delta(
         pubkey_hex: &str,
-        updated_groups: Vec<(String, Vec<DecryptedMarmotMessage>)>,
-        deleted_groups: Vec<String>,
+        upserts: Vec<DecryptedMarmotMessage>,
+        delete_message: Option<(String, String)>,
+        delete_group: Option<String>,
+        prune_before_secs: Option<u64>,
     ) -> Result<(), String> {
-        if updated_groups.is_empty() && deleted_groups.is_empty() {
+        if upserts.is_empty()
+            && delete_message.is_none()
+            && delete_group.is_none()
+            && prune_before_secs.is_none()
+        {
             return Ok(());
         }
-        let mut owned_puts: Vec<(String, String)> = Vec::with_capacity(updated_groups.len());
-        let mut owned_deletes: Vec<String> = Vec::with_capacity(deleted_groups.len());
-        for (gid, msgs) in updated_groups {
-            if msgs.is_empty() {
-                owned_deletes.push(group_messages_blob_key(pubkey_hex, &gid));
-            } else if let Ok(json) = serde_json::to_string(&msgs) {
-                owned_puts.push((group_messages_blob_key(pubkey_hex, &gid), json));
+        let _guard = web_msg_lock().lock().await;
+        let mut owned_puts: Vec<(String, String)> = Vec::new();
+        let mut owned_deletes: Vec<String> = Vec::new();
+
+        if let Some(ref gid) = delete_group {
+            owned_deletes.push(group_messages_blob_key(pubkey_hex, gid));
+            let arch_prefix = group_archive_prefix(pubkey_hex, gid);
+            if let Ok(keys) = secure_storage::list_blob_keys_with_prefix(&arch_prefix).await {
+                owned_deletes.extend(keys);
             }
         }
-        for gid in deleted_groups {
-            let k = group_messages_blob_key(pubkey_hex, &gid);
-            if !owned_deletes.contains(&k) {
-                owned_deletes.push(k);
+
+        // Group upserts by group_id (skipping any group being deleted).
+        let mut by_group: HashMap<String, Vec<DecryptedMarmotMessage>> = HashMap::new();
+        for msg in upserts {
+            if delete_group
+                .as_deref()
+                .is_some_and(|dg| dg.eq_ignore_ascii_case(&msg.mls_group_id_hex))
+            {
+                continue;
             }
+            by_group
+                .entry(msg.mls_group_id_hex.clone())
+                .or_default()
+                .push(msg);
+        }
+
+        for (gid, incoming) in by_group {
+            let hot_key = group_messages_blob_key(pubkey_hex, &gid);
+            let mut list: Vec<DecryptedMarmotMessage> =
+                match secure_storage::lookup_blob(&hot_key).await {
+                    secure_storage::BlobLookup::Found(json) if !json.is_empty() => {
+                        serde_json::from_str(&json).unwrap_or_default()
+                    }
+                    _ => Vec::new(),
+                };
+            for msg in incoming {
+                if let Some(existing) = list.iter_mut().find(|m| m.event_id == msg.event_id) {
+                    *existing = msg;
+                } else {
+                    list.push(msg);
+                }
+            }
+            list.sort_by(|a, b| {
+                a.created_at
+                    .cmp(&b.created_at)
+                    .then_with(|| a.event_id.cmp(&b.event_id))
+            });
+            if list.len() > WEB_HOT_TAIL_CAP + WEB_ARCHIVE_CHUNK_SIZE {
+                let arch_prefix = group_archive_prefix(pubkey_hex, &gid);
+                let mut existing_chunks =
+                    secure_storage::list_blob_keys_with_prefix(&arch_prefix)
+                        .await
+                        .unwrap_or_default();
+                existing_chunks.sort();
+                let mut next_seq: u32 = existing_chunks
+                    .last()
+                    .and_then(|k| k.strip_prefix(&arch_prefix))
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .map(|n| n.saturating_add(1))
+                    .unwrap_or(1);
+                while list.len() > WEB_HOT_TAIL_CAP + WEB_ARCHIVE_CHUNK_SIZE {
+                    let chunk: Vec<DecryptedMarmotMessage> =
+                        list.drain(0..WEB_ARCHIVE_CHUNK_SIZE).collect();
+                    if let Ok(chunk_json) = serde_json::to_string(&chunk) {
+                        owned_puts.push((
+                            group_archive_chunk_key(pubkey_hex, &gid, next_seq),
+                            chunk_json,
+                        ));
+                        next_seq = next_seq.saturating_add(1);
+                    }
+                }
+            }
+            if let Ok(hot_json) = serde_json::to_string(&list) {
+                owned_puts.push((hot_key, hot_json));
+            }
+        }
+
+        if let Some((gid, eid)) = delete_message
+            && delete_group
+                .as_deref()
+                .is_none_or(|dg| !dg.eq_ignore_ascii_case(&gid))
+        {
+            let hot_key = group_messages_blob_key(pubkey_hex, &gid);
+            let mut found_in_hot = false;
+            if let secure_storage::BlobLookup::Found(json) =
+                secure_storage::lookup_blob(&hot_key).await
+                && !json.is_empty()
+                && let Ok(mut list) = serde_json::from_str::<Vec<DecryptedMarmotMessage>>(&json)
+            {
+                let before = list.len();
+                list.retain(|m| m.event_id != eid);
+                if list.len() != before {
+                    found_in_hot = true;
+                    if list.is_empty() {
+                        owned_deletes.push(hot_key);
+                    } else if let Ok(updated) = serde_json::to_string(&list) {
+                        owned_puts.push((hot_key, updated));
+                    }
+                }
+            }
+            if !found_in_hot {
+                let arch_prefix = group_archive_prefix(pubkey_hex, &gid);
+                if let Ok(keys) = secure_storage::list_blob_keys_with_prefix(&arch_prefix).await {
+                    for chunk_key in keys {
+                        if let secure_storage::BlobLookup::Found(json) =
+                            secure_storage::lookup_blob(&chunk_key).await
+                            && !json.is_empty()
+                            && let Ok(mut list) =
+                                serde_json::from_str::<Vec<DecryptedMarmotMessage>>(&json)
+                        {
+                            let before = list.len();
+                            list.retain(|m| m.event_id != eid);
+                            if list.len() != before {
+                                if list.is_empty() {
+                                    owned_deletes.push(chunk_key);
+                                } else if let Ok(updated) = serde_json::to_string(&list) {
+                                    owned_puts.push((chunk_key, updated));
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(now) = prune_before_secs {
+            let mut scan_keys = secure_storage::list_blob_keys_with_prefix(&group_messages_prefix(
+                pubkey_hex,
+            ))
+            .await
+            .unwrap_or_default();
+            if let Ok(arch_keys) =
+                secure_storage::list_blob_keys_with_prefix(&group_archive_account_prefix(
+                    pubkey_hex,
+                ))
+                .await
+            {
+                scan_keys.extend(arch_keys);
+            }
+            for key in scan_keys {
+                if owned_deletes.contains(&key) {
+                    continue;
+                }
+                if let secure_storage::BlobLookup::Found(json) =
+                    secure_storage::lookup_blob(&key).await
+                    && !json.is_empty()
+                    && let Ok(mut list) =
+                        serde_json::from_str::<Vec<DecryptedMarmotMessage>>(&json)
+                {
+                    let before = list.len();
+                    list.retain(|m| !m.expires_at.is_some_and(|exp| exp <= now));
+                    if list.len() != before {
+                        if list.is_empty() {
+                            owned_deletes.push(key);
+                        } else if let Ok(updated) = serde_json::to_string(&list) {
+                            owned_puts.push((key, updated));
+                        }
+                    }
+                }
+            }
+        }
+
+        if owned_puts.is_empty() && owned_deletes.is_empty() {
+            return Ok(());
         }
         let put_refs: Vec<(&str, &str)> = owned_puts
             .iter()
@@ -796,18 +1206,6 @@ mod imp {
             .collect();
         let del_refs: Vec<&str> = owned_deletes.iter().map(String::as_str).collect();
         secure_storage::set_blobs_batch(&put_refs, &del_refs).await
-    }
-
-    pub async fn persist_chat_messages_delta(
-        _pubkey_hex: &str,
-        _upserts: Vec<DecryptedMarmotMessage>,
-        _delete_message: Option<(String, String)>,
-        _delete_group: Option<String>,
-        _prune_before_secs: Option<u64>,
-    ) -> Result<(), String> {
-        // Web persists per-group `MARMOT_MESSAGES` blobs under `messages_write_mutex`
-        // in `marmot_store` via `persist_web_group_messages`.
-        Ok(())
     }
 
     pub async fn purge_account_storage(pubkey_hex: &str) -> Result<(), String> {
@@ -822,13 +1220,18 @@ mod imp {
         }
         let prefix = partition_prefix(&pk);
         let msg_prefix = group_messages_prefix(&pk);
+        let arch_prefix = group_archive_account_prefix(&pk);
         let mut keys_to_delete = secure_storage::list_blob_keys_with_prefix(&prefix)
             .await
             .unwrap_or_default();
-        if let Ok(msg_keys) = secure_storage::list_blob_keys_with_prefix(&msg_prefix).await {
-            for k in msg_keys {
-                if !keys_to_delete.contains(&k) {
-                    keys_to_delete.push(k);
+        for extra_prefix in [&msg_prefix, &arch_prefix] {
+            if let Ok(extra_keys) =
+                secure_storage::list_blob_keys_with_prefix(extra_prefix).await
+            {
+                for k in extra_keys {
+                    if !keys_to_delete.contains(&k) {
+                        keys_to_delete.push(k);
+                    }
                 }
             }
         }
@@ -910,6 +1313,20 @@ mod imp {
             return Ok(MarmotWorkerResponse::Ok);
         }
 
+        // Transparently re-hydrate MDK state if the Web Worker crashed or timed
+        // out mid-session before dispatching any stateful request.
+        let is_stateless_or_bootstrap = matches!(
+            req,
+            MarmotWorkerRequest::Init { .. }
+                | MarmotWorkerRequest::SupplySignedProofs { .. }
+                | MarmotWorkerRequest::InspectPeerKeyPackages { .. }
+                | MarmotWorkerRequest::PrepareGroupAvatar { .. }
+                | MarmotWorkerRequest::AcknowledgePendingApplicationEvents { .. }
+        );
+        if !is_stateless_or_bootstrap && !WORKER_READY.with(|r| *r.borrow()) {
+            Box::pin(crate::stores::social::marmot_store::ensure_initialized_async()).await?;
+        }
+
         // Cross-tab dirty-partition sync: if another tab wrote to IndexedDB,
         // reload partitions into the worker before mutating, EXCEPT when the
         // current request continues an in-flight staged MLS, pairing, or
@@ -925,6 +1342,7 @@ mod imp {
                 | MarmotWorkerRequest::AttachRatchetTreeLocatorsAndFinalizeInvite { .. }
                 | MarmotWorkerRequest::ConfirmPublished { .. }
                 | MarmotWorkerRequest::PublishFailed { .. }
+                | MarmotWorkerRequest::RecordCommitUnknown { .. }
                 | MarmotWorkerRequest::PairingStartNewDevice { .. }
                 | MarmotWorkerRequest::PairingHandleMessage { .. }
                 | MarmotWorkerRequest::PairingAnswerExistingDevice { .. }
@@ -993,14 +1411,43 @@ pub fn is_engine_loaded_for(pubkey_hex: &str) -> bool {
     imp::is_loaded_for(pubkey_hex)
 }
 
+pub fn snapshot_owned_kp_slots_sync(pubkey_hex: &str) -> Vec<String> {
+    imp::snapshot_owned_kp_slots_sync(pubkey_hex)
+}
+
 pub fn reset_engine_sync() {
     imp::reset_sync();
 }
 
 pub async fn load_account_partitions_and_messages(
     pubkey_hex: &str,
-) -> Result<(LoadedMarmotPartitions, HashMap<String, Vec<DecryptedMarmotMessage>>), String> {
-    imp::load_partitions_and_messages(pubkey_hex).await
+    per_group_limit: usize,
+) -> Result<
+    (
+        LoadedMarmotPartitions,
+        HashMap<String, Vec<DecryptedMarmotMessage>>,
+        HashMap<String, bool>,
+    ),
+    String,
+> {
+    imp::load_partitions_and_messages(pubkey_hex, per_group_limit).await
+}
+
+pub async fn load_older_group_messages(
+    pubkey_hex: &str,
+    group_id_hex: &str,
+    before_created_at: u64,
+    before_event_id: &str,
+    limit: usize,
+) -> Result<(Vec<DecryptedMarmotMessage>, bool), String> {
+    imp::load_older_group_messages(
+        pubkey_hex,
+        group_id_hex,
+        before_created_at,
+        before_event_id,
+        limit,
+    )
+    .await
 }
 
 pub async fn commit_partition_ops(
@@ -1025,15 +1472,6 @@ pub async fn persist_chat_messages_delta(
         prune_before_secs,
     )
     .await
-}
-
-#[cfg(target_arch = "wasm32")]
-pub async fn persist_web_group_messages(
-    pubkey_hex: &str,
-    updated_groups: Vec<(String, Vec<DecryptedMarmotMessage>)>,
-    deleted_groups: Vec<String>,
-) -> Result<(), String> {
-    imp::persist_web_group_messages(pubkey_hex, updated_groups, deleted_groups).await
 }
 
 pub async fn purge_account_storage(pubkey_hex: &str) -> Result<(), String> {

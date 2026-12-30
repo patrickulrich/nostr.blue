@@ -1,6 +1,6 @@
 //! BFT guardian failover/fanout transport, quorum info/checkstate, roots, subtrees, and sync (`P3-2`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::Ordering;
 
 use scruple_cash_core::{
@@ -207,17 +207,65 @@ where
         Ok(futures::future::join_all(futs).await)
     }
 
-    /// Fetch `GET /v1/info` across all `urls`, requiring `>= M` matching
-    /// `federation_info_quorum_digest` responses in federated mode (`N > 1`).
+    /// Extract and validate canonical advertised guardian URLs from `FederationInfo`.
+    /// Rejects duplicate or invalid guardian URLs in federated mode (`N > 1`, M-7).
+    fn canonical_advertised_guardian_urls(
+        info: &FederationInfo,
+        allow_onion: bool,
+        allow_loopback: bool,
+    ) -> ScrupleResult<BTreeSet<String>> {
+        let mut advertised = BTreeSet::new();
+        for g in &info.custody.guardians {
+            if g.url.trim().is_empty() {
+                continue;
+            }
+            let Some(norm) = normalize_guardian_url_for(&g.url, allow_onion, allow_loopback) else {
+                return Err(ScrupleError::InvalidFederation(format!(
+                    "guardian {} advertised invalid URL '{}'",
+                    g.guardian_id, g.url
+                )));
+            };
+            if !advertised.insert(norm.clone()) && info.custody.guardians_total > 1 {
+                return Err(ScrupleError::InvalidFederation(format!(
+                    "duplicate canonical guardian URL '{norm}' in /v1/info"
+                )));
+            }
+        }
+        Ok(advertised)
+    }
+
+    /// Fetch `GET /v1/info` across all `urls`, requiring `>= M` distinct advertised guardians
+    /// agreeing on `federation_info_quorum_digest` in federated mode (`N > 1`, M-7).
+    ///
+    /// Rolling-upgrade capabilities (`supported_lock_tags` and `htlc_preimage_disclosure`) are
+    /// evaluated post-quorum via `>= M` distinct-voter threshold voting so rolling upgrades never
+    /// split `/v1/info` quorum while preventing `< M` Byzantine guardians from spoofing support.
     pub(crate) async fn fetch_quorum_federation_info(
         &self,
         urls: &[String],
         cors_proxy: Option<&str>,
         expected_fed_id: Option<&Hash32>,
     ) -> ScrupleResult<FederationInfo> {
-        if urls.len() <= 1 {
-            let info: FederationInfo = self
-                .get_json_failover(urls, cors_proxy, "/v1/info", false)
+        let allow_loopback = self.state.network != Network::Mainnet || cfg!(test);
+        let allow_onion = self.allow_onion_http || cfg!(test);
+        let mut deduped_urls: Vec<String> = Vec::with_capacity(urls.len());
+        let mut seen_input_urls: BTreeSet<String> = BTreeSet::new();
+        for raw in urls {
+            if let Some(norm) = normalize_guardian_url_for(raw, allow_onion, allow_loopback)
+                && seen_input_urls.insert(norm.clone())
+            {
+                deduped_urls.push(norm);
+            }
+        }
+        if deduped_urls.is_empty() {
+            return Err(ScrupleError::InvalidArgument(
+                "at least one valid guardian URL is required".into(),
+            ));
+        }
+
+        if deduped_urls.len() <= 1 {
+            let mut info: FederationInfo = self
+                .get_json_failover(&deduped_urls, cors_proxy, "/v1/info", false)
                 .await?;
             if info.network != self.state.network {
                 return Err(ScrupleError::NetworkMismatch {
@@ -233,17 +281,38 @@ where
                 ));
             }
             verify_federation_info(&info)?;
+            if info.custody.guardians_total > 1 {
+                return Err(ScrupleError::InvalidAttestation(format!(
+                    "cannot verify {}-guardian federation /v1/info from a single guardian URL",
+                    info.custody.guardians_total
+                )));
+            }
+            let _ = Self::canonical_advertised_guardian_urls(&info, allow_onion, allow_loopback)?;
+            info.supported_lock_tags = info.effective_supported_lock_tags();
             return Ok(info);
         }
 
+        type SourcedVote = (String, FederationInfo, BTreeSet<String>);
+
         let results = self
-            .get_json_fanout::<FederationInfo>(urls, cors_proxy, "/v1/info", false)
+            .get_json_fanout::<FederationInfo>(&deduped_urls, cors_proxy, "/v1/info", false)
             .await;
-        let mut valid_infos: Vec<FederationInfo> = Vec::new();
-        let mut by_digest: BTreeMap<Hash32, (usize, FederationInfo)> = BTreeMap::new();
+        let mut sourced_votes: Vec<SourcedVote> = Vec::new();
+        let mut seen_sources: BTreeSet<String> = BTreeSet::new();
         let mut last_err: Option<ScrupleError> = None;
 
-        for (_url, res) in results {
+        for (raw_source, res) in results {
+            let Some(canonical_source) =
+                normalize_guardian_url_for(&raw_source, allow_onion, allow_loopback)
+            else {
+                last_err = Some(ScrupleError::InvalidArgument(format!(
+                    "invalid guardian source URL '{raw_source}'"
+                )));
+                continue;
+            };
+            if !seen_sources.insert(canonical_source.clone()) {
+                continue;
+            }
             match res {
                 Ok(info) => {
                     if info.network != self.state.network {
@@ -265,91 +334,180 @@ where
                         last_err = Some(e);
                         continue;
                     }
-                    let digest = federation_info_quorum_digest_with_trees(&info, true);
-                    by_digest
-                        .entry(digest)
-                        .and_modify(|(count, existing)| {
-                            *count += 1;
-                            if info.epoch_id > existing.epoch_id {
-                                *existing = info.clone();
-                            }
-                        })
-                        .or_insert((1, info.clone()));
-                    valid_infos.push(info);
+                    let advertised = match Self::canonical_advertised_guardian_urls(
+                        &info,
+                        allow_onion,
+                        allow_loopback,
+                    ) {
+                        Ok(set) => set,
+                        Err(e) => {
+                            last_err = Some(e);
+                            continue;
+                        }
+                    };
+                    if !advertised.is_empty() && !advertised.contains(&canonical_source) {
+                        last_err = Some(ScrupleError::InvalidAttestation(format!(
+                            "/v1/info source '{canonical_source}' is not in federation's advertised guardian URLs"
+                        )));
+                        continue;
+                    }
+                    sourced_votes.push((canonical_source, info, advertised));
                 }
                 Err(e) => last_err = Some(e),
             }
         }
 
-        if let Some((_, (count, info))) = by_digest.into_iter().max_by_key(|(_, (c, _))| *c) {
-            let required = if info.custody.guardians_total > 1 {
-                info.custody.threshold as usize
+        if sourced_votes.is_empty() {
+            return Err(last_err.unwrap_or_else(|| {
+                ScrupleError::Transport(
+                    "no advertised guardian returned a valid /v1/info response".into(),
+                )
+            }));
+        }
+
+        let eligible_vote_count = |group: &[&SourcedVote]| -> usize {
+            let Some(first) = group.first() else {
+                return 0;
+            };
+            let max_votes = first.1.custody.guardians.len().max(1);
+            let mut distinct_voters: BTreeSet<&str> = BTreeSet::new();
+            for (src, _, advertised) in group {
+                if advertised.is_empty() || advertised.contains(src.as_str()) {
+                    distinct_voters.insert(src.as_str());
+                }
+            }
+            distinct_voters.len().min(max_votes)
+        };
+
+        let apply_quorum_capabilities =
+            |chosen: &mut FederationInfo, group: &[&SourcedVote], required: usize| {
+                let mut candidate_tags: BTreeSet<u8> = BTreeSet::new();
+                for (_, info, _) in group {
+                    for tag in info.effective_supported_lock_tags() {
+                        candidate_tags.insert(tag);
+                    }
+                }
+                let mut agreed_tags: Vec<u8> = Vec::new();
+                for tag in candidate_tags {
+                    let voters: Vec<&SourcedVote> = group
+                        .iter()
+                        .copied()
+                        .filter(|(_, info, _)| info.supports_lock_tag(tag))
+                        .collect();
+                    if eligible_vote_count(&voters) >= required {
+                        agreed_tags.push(tag);
+                    }
+                }
+                let disclosure_voters: Vec<&SourcedVote> = group
+                    .iter()
+                    .copied()
+                    .filter(|(_, info, _)| info.htlc_preimage_disclosure)
+                    .collect();
+                chosen.supported_lock_tags = agreed_tags;
+                chosen.htlc_preimage_disclosure =
+                    eligible_vote_count(&disclosure_voters) >= required;
+            };
+
+        // 1. Exact full-quorum agreement on all security-critical fields including trees.
+        let mut by_digest: BTreeMap<Hash32, Vec<&SourcedVote>> = BTreeMap::new();
+        for vote in &sourced_votes {
+            let digest = federation_info_quorum_digest_with_trees(&vote.1, true);
+            by_digest.entry(digest).or_default().push(vote);
+        }
+
+        let mut best_count = 0usize;
+        let mut best_required = 1usize;
+        if let Some((count, group)) = by_digest
+            .into_values()
+            .map(|g| (eligible_vote_count(&g), g))
+            .max_by_key(|(c, _)| *c)
+        {
+            let required = if group[0].1.custody.guardians_total > 1 {
+                usize::from(group[0].1.custody.threshold).max(1)
             } else {
                 1
             };
+            best_count = count;
+            best_required = required;
             if count >= required {
-                return Ok(info);
+                let mut chosen = group
+                    .iter()
+                    .max_by_key(|(_, info, _)| info.epoch_id)
+                    .map(|(_, info, _)| info.clone())
+                    .unwrap_or_else(|| group[0].1.clone());
+                apply_quorum_capabilities(&mut chosen, &group, required);
+                return Ok(chosen);
             }
-            // Mid-tree-rotation fallback: require `>= M` distinct guardians agreeing on all
-            // non-tree custody/vault/fee/limit policy fields, then within that policy quorum
-            // require `>= f + 1` (`N - M + 1`) distinct guardians agreeing on the exact
-            // `(active_tree_id, retired_trees)` state (breaking ties by highest
-            // `(active_tree_id, epoch_id)`) so up to `f` Byzantine guardians cannot hijack
-            // tree rotation with an arbitrarily high `active_tree_id`.
-            let mut by_policy: BTreeMap<Hash32, Vec<FederationInfo>> = BTreeMap::new();
-            for candidate in valid_infos {
-                let pd = federation_info_quorum_digest_with_trees(&candidate, false);
-                by_policy.entry(pd).or_default().push(candidate);
-            }
-            if let Some(group) = by_policy.into_values().max_by_key(|g| g.len())
-                && group.len() >= required
-            {
-                let min_tree_support = if group[0].custody.guardians_total > 1 {
+        }
+
+        // 2. Mid-tree-rotation fallback: require `>= M` distinct advertised guardians agreeing
+        //    on all non-tree custody/vault/fee/limit policy fields, then within that policy
+        //    quorum require `>= f + 1` (`N - M + 1`) distinct advertised guardians agreeing on
+        //    the exact `(active_tree_id, retired_trees)` state (breaking ties by highest
+        //    `(active_tree_id, epoch_id)`) so up to `f` Byzantine guardians cannot hijack tree
+        //    rotation with an arbitrarily high `active_tree_id`.
+        let mut by_policy: BTreeMap<Hash32, Vec<&SourcedVote>> = BTreeMap::new();
+        for vote in &sourced_votes {
+            let pd = federation_info_quorum_digest_with_trees(&vote.1, false);
+            by_policy.entry(pd).or_default().push(vote);
+        }
+        if let Some((policy_count, policy_group)) = by_policy
+            .into_values()
+            .map(|g| (eligible_vote_count(&g), g))
+            .max_by_key(|(c, _)| *c)
+        {
+            let required = if policy_group[0].1.custody.guardians_total > 1 {
+                usize::from(policy_group[0].1.custody.threshold).max(1)
+            } else {
+                1
+            };
+            if policy_count >= required {
+                let min_tree_support = if policy_group[0].1.custody.guardians_total > 1 {
                     usize::from(
-                        group[0]
+                        policy_group[0]
+                            .1
                             .custody
                             .guardians_total
-                            .saturating_sub(group[0].custody.threshold)
+                            .saturating_sub(policy_group[0].1.custody.threshold)
                             .saturating_add(1),
                     )
                     .max(1)
                 } else {
                     1
                 };
-                let mut tree_state_counts: BTreeMap<Hash32, (usize, u32, u64, FederationInfo)> =
-                    BTreeMap::new();
-                for cand in group {
-                    let td = federation_info_quorum_digest_with_trees(&cand, true);
-                    tree_state_counts
-                        .entry(td)
-                        .and_modify(|e| {
-                            e.0 += 1;
-                            if cand.epoch_id > e.2 {
-                                e.2 = cand.epoch_id;
-                                e.3 = cand.clone();
-                            }
-                        })
-                        .or_insert((1, cand.trees.active_tree_id, cand.epoch_id, cand));
+                let mut by_tree_state: BTreeMap<Hash32, Vec<&SourcedVote>> = BTreeMap::new();
+                for &vote in &policy_group {
+                    let td = federation_info_quorum_digest_with_trees(&vote.1, true);
+                    by_tree_state.entry(td).or_default().push(vote);
                 }
-                if let Some((tcount, _, _, tinfo)) = tree_state_counts
+                if let Some((tcount, _, _, tgroup)) = by_tree_state
                     .into_values()
-                    .max_by_key(|(c, active_tid, epoch_id, _)| (*c, *active_tid, *epoch_id))
+                    .map(|tg| {
+                        let tc = eligible_vote_count(&tg);
+                        let active_tid = tg[0].1.trees.active_tree_id;
+                        let max_ep = tg.iter().map(|(_, i, _)| i.epoch_id).max().unwrap_or(0);
+                        (tc, active_tid, max_ep, tg)
+                    })
+                    .max_by_key(|(tc, active_tid, max_ep, _)| (*tc, *active_tid, *max_ep))
                     && tcount >= min_tree_support
                 {
-                    return Ok(tinfo);
+                    let mut chosen = tgroup
+                        .iter()
+                        .max_by_key(|(_, info, _)| info.epoch_id)
+                        .map(|(_, info, _)| info.clone())
+                        .unwrap_or_else(|| tgroup[0].1.clone());
+                    apply_quorum_capabilities(&mut chosen, &policy_group, required);
+                    return Ok(chosen);
                 }
                 return Err(ScrupleError::InvalidAttestation(format!(
                     "/v1/info mid-rotation tree disagreement: no tree state reached required support >= {min_tree_support}"
                 )));
             }
-            return Err(ScrupleError::InvalidAttestation(format!(
-                "/v1/info quorum disagreement: highest matching count {count} < threshold {required}"
-            )));
         }
 
-        Err(last_err.unwrap_or_else(|| {
-            ScrupleError::Transport("no guardian returned a valid /v1/info response".into())
-        }))
+        Err(ScrupleError::InvalidAttestation(format!(
+            "/v1/info quorum disagreement: highest matching count {best_count} < threshold {best_required}"
+        )))
     }
 
     /// Fetch `/v1/merkle/root/{tree_id}` with BFT quorum fanout (`>= N - M + 1` verified responses
@@ -595,7 +753,15 @@ where
             )
             .await?
         } else {
-            bootstrap_info
+            if bootstrap_info.custody.guardians_total > 1 {
+                return Err(ScrupleError::InvalidAttestation(format!(
+                    "cannot join {}-guardian federation from a single guardian URL",
+                    bootstrap_info.custody.guardians_total
+                )));
+            }
+            let mut single = bootstrap_info;
+            single.supported_lock_tags = single.effective_supported_lock_tags();
+            single
         };
         if let Some(exp) = expected_fed_id
             && info.federation_id != *exp
@@ -670,8 +836,9 @@ where
             .await?;
 
         // Refresh canonical guardian URLs when quorum-agreed guardian descriptors update.
-        let updated_urls = resolve_guardian_urls(&info, &rec.guardian_urls, allow_onion, allow_loopback)
-            .unwrap_or_else(|_| rec.guardian_urls.clone());
+        // Fail closed (M-7) if the synced descriptor set contains duplicate/aliased or insufficient URLs.
+        let updated_urls =
+            resolve_guardian_urls(&info, &rec.guardian_urls, allow_onion, allow_loopback)?;
 
         let root_resp = self
             .fetch_verified_root(
@@ -693,7 +860,9 @@ where
             || rec.info.trees.active_tree_id != info.trees.active_tree_id
             || rec.info.trees.retired_trees.len() != info.trees.retired_trees.len()
             || rec.info.status != info.status
-            || rec.info.fees.swap_fee_grains != info.fees.swap_fee_grains;
+            || rec.info.fees.swap_fee_grains != info.fees.swap_fee_grains
+            || rec.info.effective_supported_lock_tags() != info.effective_supported_lock_tags()
+            || rec.info.htlc_preimage_disclosure != info.htlc_preimage_disclosure;
 
         let target = self.federation_rec_mut(fed_id)?;
         target.info = info.clone();
@@ -745,8 +914,7 @@ where
                 )
                 .await?;
             let updated_urls =
-                resolve_guardian_urls(&info, &rec.guardian_urls, allow_onion, allow_loopback)
-                    .unwrap_or_else(|_| rec.guardian_urls.clone());
+                resolve_guardian_urls(&info, &rec.guardian_urls, allow_onion, allow_loopback)?;
             let root_resp = self
                 .fetch_verified_root(
                     &info,
@@ -797,7 +965,9 @@ where
             || rec.info.trees.active_tree_id != info.trees.active_tree_id
             || rec.info.trees.retired_trees.len() != info.trees.retired_trees.len()
             || rec.info.status != info.status
-            || rec.info.fees.swap_fee_grains != info.fees.swap_fee_grains;
+            || rec.info.fees.swap_fee_grains != info.fees.swap_fee_grains
+            || rec.info.effective_supported_lock_tags() != info.effective_supported_lock_tags()
+            || rec.info.htlc_preimage_disclosure != info.htlc_preimage_disclosure;
 
         let target = self.federation_rec_mut(fed_id)?;
         target.info = info.clone();

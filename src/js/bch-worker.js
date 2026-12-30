@@ -3,7 +3,9 @@
 // keeping `nostrblue-bch` out of the main nostr.blue WASM bundle and off the UI thread.
 
 const DB_NAME = 'nostrblue_bch_v1';
+const DB_VERSION = 2;
 const STORE_NAME = 'vault';
+const HEADERS_STORE_NAME = 'headers';
 
 let dbPromise = null;
 let wasmModulePromise = null;
@@ -11,11 +13,14 @@ let wasmModulePromise = null;
 function openBchDb() {
   if (!dbPromise) {
     dbPromise = new Promise((resolve, reject) => {
-      const req = self.indexedDB.open(DB_NAME, 1);
+      const req = self.indexedDB.open(DB_NAME, DB_VERSION);
       req.onupgradeneeded = () => {
         const db = req.result;
         if (!db.objectStoreNames.contains(STORE_NAME)) {
           db.createObjectStore(STORE_NAME);
+        }
+        if (!db.objectStoreNames.contains(HEADERS_STORE_NAME)) {
+          db.createObjectStore(HEADERS_STORE_NAME);
         }
       };
       req.onsuccess = () => {
@@ -130,6 +135,103 @@ async function idbDeletePrefix(basePrefix) {
   });
 }
 
+async function idbHeadersLoad(key) {
+  const db = await openBchDb();
+  return new Promise((resolve, reject) => {
+    let tx;
+    try {
+      tx = db.transaction(HEADERS_STORE_NAME, 'readonly');
+    } catch (err) {
+      dbPromise = null;
+      reject(err);
+      return;
+    }
+    const req = tx.objectStore(HEADERS_STORE_NAME).get(key);
+    let result = null;
+    req.onsuccess = () => {
+      const val = req.result;
+      if (val instanceof Uint8Array) {
+        result = val;
+      } else if (val instanceof ArrayBuffer) {
+        result = new Uint8Array(val);
+      } else {
+        result = null;
+      }
+    };
+    req.onerror = () => reject(req.error || new Error('BCH IDB headers read failed'));
+    tx.oncomplete = () => resolve(result);
+    tx.onerror = () => reject(tx.error || new Error('BCH IDB headers read failed'));
+    tx.onabort = () => reject(tx.error || new Error('BCH IDB headers read aborted'));
+  });
+}
+
+async function idbHeadersSave(key, bytes) {
+  const db = await openBchDb();
+  // Clone out of WASM linear memory view before committing to IndexedDB.
+  const copy = bytes instanceof Uint8Array ? new Uint8Array(bytes) : new Uint8Array(bytes || 0);
+  return new Promise((resolve, reject) => {
+    let tx;
+    try {
+      tx = db.transaction(HEADERS_STORE_NAME, 'readwrite');
+    } catch (err) {
+      dbPromise = null;
+      reject(err);
+      return;
+    }
+    tx.objectStore(HEADERS_STORE_NAME).put(copy, key);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error || new Error('BCH IDB headers write failed'));
+    tx.onabort = () => reject(tx.error || new Error('BCH IDB headers write aborted'));
+  });
+}
+
+async function idbHeadersDelete(key) {
+  const db = await openBchDb();
+  return new Promise((resolve, reject) => {
+    let tx;
+    try {
+      tx = db.transaction(HEADERS_STORE_NAME, 'readwrite');
+    } catch (err) {
+      dbPromise = null;
+      reject(err);
+      return;
+    }
+    tx.objectStore(HEADERS_STORE_NAME).delete(key);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error || new Error('BCH IDB headers delete failed'));
+    tx.onabort = () => reject(tx.error || new Error('BCH IDB headers delete aborted'));
+  });
+}
+
+async function idbHeadersClearPrefix(prefix) {
+  const db = await openBchDb();
+  const pfx = typeof prefix === 'string' ? prefix : '';
+  await new Promise((resolve, reject) => {
+    let tx;
+    try {
+      tx = db.transaction(HEADERS_STORE_NAME, 'readwrite');
+    } catch (err) {
+      dbPromise = null;
+      reject(err);
+      return;
+    }
+    const store = tx.objectStore(HEADERS_STORE_NAME);
+    const req = store.getAllKeys();
+    req.onsuccess = () => {
+      const keys = Array.isArray(req.result) ? req.result : [];
+      for (const k of keys) {
+        if (typeof k === 'string' && (pfx.length === 0 || k.startsWith(pfx))) {
+          store.delete(k);
+        }
+      }
+    };
+    req.onerror = () => reject(req.error || new Error('BCH IDB headers getAllKeys failed'));
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error || new Error('BCH IDB headers purge failed'));
+    tx.onabort = () => reject(tx.error || new Error('BCH IDB headers purge aborted'));
+  });
+}
+
 function emitEvent(eventJson) {
   self.postMessage({ type: 'event', eventJson });
 }
@@ -163,7 +265,17 @@ async function ensureBchWasmLoaded() {
         );
       }
       await mod.default(`/bch-sdk/nostrblue_bch_wasm_bg.wasm${verSuffix}`);
-      mod.bch_wasm_init(emitEvent, idbLoad, idbSave, idbDelete, idbDeletePrefix);
+      mod.bch_wasm_init(
+        emitEvent,
+        idbLoad,
+        idbSave,
+        idbDelete,
+        idbDeletePrefix,
+        idbHeadersLoad,
+        idbHeadersSave,
+        idbHeadersDelete,
+        idbHeadersClearPrefix
+      );
       return mod;
     })().catch((err) => {
       wasmModulePromise = null;

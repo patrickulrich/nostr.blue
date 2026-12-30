@@ -20,8 +20,43 @@ pub const KIND_BCH_TIP: u16 = 9323;
 /// Number of satoshis in `1 BCH` (`10^8`).
 pub const BCH_SATS_PER_BCH: u64 = 100_000_000;
 
-/// Standard Bitcoin Cash P2PKH dust floor (`546 sats`).
+/// Standard Bitcoin Cash P2PKH (`script_len = 25`) dust floor (`546 sats`).
 pub const BCH_DUST_FLOOR_SATS: u64 = 546;
+
+/// Standard Bitcoin Cash P2SH20 (`script_len = 23`) dust floor (`540 sats`).
+pub const BCH_P2SH20_DUST_FLOOR_SATS: u64 = 540;
+
+/// Standard Bitcoin Cash P2SH32 (`script_len = 35`, CHIP-2022-05) dust floor (`576 sats`).
+pub const BCH_P2SH32_DUST_FLOOR_SATS: u64 = 576;
+
+const fn compact_size_len_const(n: usize) -> usize {
+    let n = n as u64;
+    if n <= 0xfc {
+        1
+    } else if n <= 0xffff {
+        3
+    } else if n <= 0xffff_ffff {
+        5
+    } else {
+        9
+    }
+}
+
+/// Compute BCHN `GetDustThreshold` minimum non-dust satoshis for an output with a
+/// `script_len`-byte `scriptPubKey` at `dustRelayFee = 3000 sat/kB` (`3 sat/byte`):
+/// `3 * ((8 + CompactSize(script_len) + script_len) + 148)`.
+///
+/// - P2PKH (`25` bytes) -> `546 sats`
+/// - P2SH20 (`23` bytes) -> `540 sats`
+/// - P2SH32 (`35` bytes, CHIP-2022-05) -> `576 sats`
+///
+/// Provably unspendable `OP_RETURN` outputs are exempt (`0 sats`).
+pub const fn bch_dust_floor_for_script_len(script_len: usize) -> u64 {
+    let output_bytes = 8usize
+        .saturating_add(compact_size_len_const(script_len))
+        .saturating_add(script_len);
+    3u64.saturating_mul((output_bytes as u64).saturating_add(148))
+}
 
 /// Default public Bitcoin Cash mainnet block explorer URL.
 pub const DEFAULT_BCH_EXPLORER_URL: &str = "https://bchexplorer.cash";
@@ -190,6 +225,16 @@ impl DecodedCashAddr {
     /// Electrum Cash `scripthash`: `hex(reverse(SHA256(scriptPubKey)))`.
     pub fn electrum_scripthash(&self) -> String {
         electrum_scripthash_from_script(&self.script_pubkey())
+    }
+
+    /// Minimum non-dust output satoshis for this CashAddr script type:
+    /// `546` (P2PKH), `540` (P2SH20), `576` (P2SH32 / CHIP-2022-05).
+    pub const fn dust_floor_sats(&self) -> u64 {
+        match self.addr_type {
+            CashAddrType::P2pkh => bch_dust_floor_for_script_len(25),
+            CashAddrType::P2sh20 => bch_dust_floor_for_script_len(23),
+            CashAddrType::P2sh32 => bch_dust_floor_for_script_len(35),
+        }
     }
 }
 
@@ -547,12 +592,15 @@ pub fn format_bch_auto(sats: u64) -> String {
 /// Parse a user-entered decimal BCH string (up to 8 fractional digits) into exact satoshis
 /// without floating-point precision loss.
 pub fn parse_bch_to_sats(input: &str) -> Result<u64, String> {
-    let cleaned = input
-        .trim()
-        .trim_end_matches("BCH")
-        .trim_end_matches("bch")
-        .trim()
-        .replace(',', "");
+    let mut trimmed = input.trim();
+    // Strip at most ONE case-insensitive trailing "bch" unit suffix (with optional whitespace).
+    if trimmed.len() >= 3
+        && let Some(tail) = trimmed.get(trimmed.len() - 3..)
+        && tail.eq_ignore_ascii_case("bch")
+    {
+        trimmed = trimmed[..trimmed.len() - 3].trim_end();
+    }
+    let cleaned = trimmed.replace(',', "");
     if cleaned.is_empty() {
         return Err("Empty BCH amount".to_string());
     }
@@ -560,13 +608,16 @@ pub fn parse_bch_to_sats(input: &str) -> Result<u64, String> {
         return Err("BCH amount cannot be negative".to_string());
     }
     let cleaned = cleaned.strip_prefix('+').unwrap_or(&cleaned);
+    if cleaned.is_empty() {
+        return Err("Invalid BCH amount".to_string());
+    }
     let mut parts = cleaned.split('.');
     let whole_str = parts.next().unwrap_or("");
     let frac_str = parts.next();
     if parts.next().is_some() {
         return Err("Invalid decimal BCH amount".to_string());
     }
-    if whole_str.is_empty() && frac_str.is_none() {
+    if whole_str.is_empty() && frac_str.is_none_or(str::is_empty) {
         return Err("Invalid BCH amount".to_string());
     }
     let whole: u64 = if whole_str.is_empty() {
@@ -847,11 +898,13 @@ pub fn build_bch_tip_tags(params: &BchTipReceiptParams<'_>) -> Result<Vec<Tag>, 
     if !is_64_lower_hex(&recipient) {
         return Err("Recipient pubkey must be 64 lowercase hex characters".to_string());
     }
-    let addr = normalize_cashaddr(params.recipient_address)
+    let decoded = parse_cashaddr_mainnet(params.recipient_address)
         .map_err(|e| format!("Invalid recipient CashAddr: {e}"))?;
-    if params.amount_sats < BCH_DUST_FLOOR_SATS {
+    let dust_floor = decoded.dust_floor_sats();
+    let addr = decoded.encode();
+    if params.amount_sats < dust_floor {
         return Err(format!(
-            "BCH tip amount must be at least {BCH_DUST_FLOOR_SATS} sats"
+            "BCH tip amount must be at least {dust_floor} sats"
         ));
     }
 
@@ -916,9 +969,12 @@ pub fn build_legacy_bch_tip_event_parts(
     if !is_64_lower_hex(&recipient) {
         return Err("Recipient pubkey must be 64 lowercase hex characters".to_string());
     }
-    if params.amount_sats < BCH_DUST_FLOOR_SATS {
+    let dust_floor = parse_cashaddr_mainnet(params.recipient_address)
+        .map(|d| d.dust_floor_sats())
+        .unwrap_or(BCH_DUST_FLOOR_SATS);
+    if params.amount_sats < dust_floor {
         return Err(format!(
-            "BCH tip amount must be at least {BCH_DUST_FLOOR_SATS} sats"
+            "BCH tip amount must be at least {dust_floor} sats"
         ));
     }
 
@@ -1140,10 +1196,82 @@ mod tests {
         assert_eq!(parse_bch_to_sats("1").unwrap(), 100_000_000);
         assert_eq!(parse_bch_to_sats("0.00000546").unwrap(), 546);
         assert_eq!(parse_bch_to_sats("1.25 BCH").unwrap(), 125_000_000);
+        assert_eq!(parse_bch_to_sats("1.5 Bch").unwrap(), 150_000_000);
         assert_eq!(parse_bch_to_sats(".5").unwrap(), 50_000_000);
         assert!(parse_bch_to_sats("-1").is_err());
         assert!(parse_bch_to_sats("0.000000001").is_err());
         assert!(parse_bch_to_sats("").is_err());
+        assert!(parse_bch_to_sats(".").is_err());
+        assert!(parse_bch_to_sats("+.").is_err());
+        assert!(parse_bch_to_sats("-.").is_err());
+        assert!(parse_bch_to_sats("+").is_err());
+        assert!(parse_bch_to_sats("1.5BCHbch").is_err());
+        assert!(parse_bch_to_sats("1.5 BCH BCH").is_err());
+        assert!(parse_bch_to_sats("BCH").is_err());
+    }
+
+    #[test]
+    fn dust_floor_for_script_len_and_cashaddr_types() {
+        assert_eq!(bch_dust_floor_for_script_len(25), BCH_DUST_FLOOR_SATS);
+        assert_eq!(bch_dust_floor_for_script_len(25), 546);
+        assert_eq!(bch_dust_floor_for_script_len(23), BCH_P2SH20_DUST_FLOOR_SATS);
+        assert_eq!(bch_dust_floor_for_script_len(23), 540);
+        assert_eq!(bch_dust_floor_for_script_len(35), BCH_P2SH32_DUST_FLOOR_SATS);
+        assert_eq!(bch_dust_floor_for_script_len(35), 576);
+
+        let p2pkh = parse_cashaddr_mainnet(&encode_cashaddr_p2pkh(
+            CashAddrNetwork::Mainnet,
+            &[0u8; 20],
+        ))
+        .unwrap();
+        assert_eq!(p2pkh.dust_floor_sats(), 546);
+
+        let p2sh20 = parse_cashaddr_mainnet(
+            &encode_cashaddr_raw(CashAddrNetwork::Mainnet, CashAddrType::P2sh20, false, &[0x11u8; 20])
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(p2sh20.dust_floor_sats(), 540);
+
+        let p2sh32 = parse_cashaddr_mainnet(
+            &encode_cashaddr_raw(CashAddrNetwork::Mainnet, CashAddrType::P2sh32, false, &[0x22u8; 32])
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(p2sh32.dust_floor_sats(), 576);
+
+        // Tip receipt builders must enforce P2SH32's 576-sat dust floor (rejecting 575, accepting 576)
+        // and allow P2SH20's 540-sat dust floor.
+        let p2sh32_addr = p2sh32.encode();
+        let p2sh20_addr = p2sh20.encode();
+        let txid = "aa".repeat(32);
+        let recipient = "bb".repeat(32);
+        let base = BchTipReceiptParams {
+            txid: &txid,
+            vout: 0,
+            amount_sats: 575,
+            amount_usd: None,
+            recipient_pubkey: &recipient,
+            recipient_address: &p2sh32_addr,
+            target_event_id: None,
+            target_relay_hint: None,
+            target_coordinate: None,
+            target_kind: None,
+            is_superchat: false,
+        };
+        assert!(build_bch_tip_tags(&base).is_err());
+        assert!(build_legacy_bch_tip_event_parts(&base).is_err());
+
+        let mut ok_p2sh32 = base.clone();
+        ok_p2sh32.amount_sats = 576;
+        assert!(build_bch_tip_tags(&ok_p2sh32).is_ok());
+        assert!(build_legacy_bch_tip_event_parts(&ok_p2sh32).is_ok());
+
+        let mut ok_p2sh20 = base;
+        ok_p2sh20.recipient_address = &p2sh20_addr;
+        ok_p2sh20.amount_sats = 540;
+        assert!(build_bch_tip_tags(&ok_p2sh20).is_ok());
+        assert!(build_legacy_bch_tip_event_parts(&ok_p2sh20).is_ok());
     }
 
     #[test]

@@ -2,11 +2,14 @@
 
 use dioxus::prelude::*;
 use nostrblue_protocol::bch_types::{BchDerivationScheme, BchFeeEstimate};
-use nostrblue_protocol::bch_tips::{format_bch_number_plain, normalize_cashaddr, BCH_DUST_FLOOR_SATS};
+use nostrblue_protocol::bch_tips::{
+    format_bch_number_plain, normalize_cashaddr, parse_cashaddr_mainnet, BCH_DUST_FLOOR_SATS,
+};
 use nostrblue_protocol::bch_uri::{
     explorer_tx_url, format_bch_payment_uri, parse_bch_input, ParsedBchInput,
 };
 use nostrblue_ui::{Modal, ModalBody, ModalFooter, ModalSize};
+use zeroize::{Zeroize, Zeroizing};
 
 use super::{
     format_bch_fiat, format_bch_unit, group_cashaddr_4, parse_bch_input_to_sats, truncate_mid,
@@ -89,20 +92,20 @@ pub fn BchTransferTab(
     let mut rotating_addr = use_signal(|| false);
 
     // ── Sweep Form State (Zeroized on Drop) ──
-    let mut wif_input = use_signal(String::new);
+    let mut wif_input = use_signal(|| Zeroizing::new(String::new()));
     let mut wif_from_stamp = use_signal(|| false);
     let mut sweeping_wif = use_signal(|| false);
-    let mut ext_seed_input = use_signal(String::new);
+    let mut ext_seed_input = use_signal(|| Zeroizing::new(String::new()));
     let mut ext_scheme_legacy = use_signal(|| false);
     let mut sweeping_seed = use_signal(|| false);
     let mut sweep_result = use_signal(|| Option::<Result<(String, u64), String>>::None);
 
     use_drop(move || {
         if let Ok(mut w) = wif_input.try_write() {
-            w.clear();
+            w.zeroize();
         }
         if let Ok(mut s) = ext_seed_input.try_write() {
-            s.clear();
+            s.zeroize();
         }
     });
 
@@ -140,7 +143,7 @@ pub fn BchTransferTab(
                 }
                 BchPrefillAction::SweepWif { wif, from_stamp_qr } => {
                     sub_tab.set(TransferSubTab::Sweep);
-                    wif_input.set(wif);
+                    wif_input.set(Zeroizing::new(wif));
                     wif_from_stamp.set(from_stamp_qr);
                     sweep_result.set(None);
                 }
@@ -163,6 +166,13 @@ pub fn BchTransferTab(
     } else {
         Some(normalize_cashaddr(&raw_recip).map_err(|e| e.to_string()))
     };
+
+    let recipient_dust_floor: u64 = validated_recipient
+        .as_ref()
+        .and_then(|r| r.as_ref().ok())
+        .and_then(|addr| parse_cashaddr_mainnet(addr).ok())
+        .map(|d| d.dust_floor_sats())
+        .unwrap_or(BCH_DUST_FLOOR_SATS);
 
     let parsed_send_sats: Option<u64> = if *send_max_mode.read() {
         fee_estimate.read().as_ref().map(|e| e.sendable_amount_sats)
@@ -408,9 +418,9 @@ pub fn BchTransferTab(
                                         "≈ {fiat}"
                                     }
                                 }
-                                if sats < BCH_DUST_FLOOR_SATS {
+                                if sats < recipient_dust_floor {
                                     span { class: "text-destructive",
-                                        "Minimum output is {BCH_DUST_FLOOR_SATS} sats (BCH dust limit)"
+                                        "Minimum output is {recipient_dust_floor} sats (BCH dust limit)"
                                     }
                                 }
                             }
@@ -458,7 +468,7 @@ pub fn BchTransferTab(
                         let review_est = fee_estimate.read().clone();
                         let can_review = review_dest.is_some()
                             && review_est.is_some()
-                            && parsed_send_sats.is_some_and(|s| s >= BCH_DUST_FLOOR_SATS);
+                            && parsed_send_sats.is_some_and(|s| s >= recipient_dust_floor);
                         rsx! {
                             button {
                                 r#type: "button",
@@ -662,11 +672,11 @@ pub fn BchTransferTab(
                             autocomplete: "off",
                             class: "w-full px-3 py-2.5 rounded-xl border border-border bg-background text-xs font-mono text-foreground focus:outline-hidden focus:ring-2 focus:ring-emerald-500/40",
                             placeholder: "Paste WIF key (5 / K / L…) or CashStamp QR URL…",
-                            value: "{wif_input.read()}",
+                            value: "{wif_input.read().as_str()}",
                             oninput: move |evt| {
-                                let v = evt.value();
+                                let v = Zeroizing::new(evt.value());
                                 if let Ok(ParsedBchInput::WifPrivateKey { wif, from_stamp_qr, .. }) = parse_bch_input(&v) {
-                                    wif_input.set(wif);
+                                    wif_input.set(Zeroizing::new(wif));
                                     wif_from_stamp.set(from_stamp_qr);
                                 } else {
                                     wif_input.set(v);
@@ -680,18 +690,19 @@ pub fn BchTransferTab(
                             disabled: wif_input.read().trim().is_empty() || *sweeping_wif.read(),
                             class: "px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold transition cursor-pointer disabled:opacity-50",
                             onclick: move |_| {
-                                let key = wif_input.peek().trim().to_string();
+                                let key = Zeroizing::new(wif_input.peek().trim().to_string());
                                 sweeping_wif.set(true);
                                 sweep_result.set(None);
                                 spawn(async move {
                                     match bch::sweep_wif(&key).await {
                                         Ok(res) => {
-                                            wif_input.set(String::new());
+                                            wif_input.set(Zeroizing::new(String::new()));
                                             wif_from_stamp.set(false);
                                             sweep_result.set(Some(Ok((res.txid, res.amount_sats))));
                                         }
                                         Err(e) => sweep_result.set(Some(Err(e))),
                                     }
+                                    drop(key);
                                     sweeping_wif.set(false);
                                 });
                             },
@@ -710,9 +721,9 @@ pub fn BchTransferTab(
                         textarea {
                             class: "w-full min-h-[76px] p-2.5 rounded-xl border border-border bg-background text-xs font-mono text-foreground focus:outline-hidden focus:ring-2 focus:ring-emerald-500/40",
                             placeholder: "Enter 12 or 24 BIP-39 words separated by spaces…",
-                            value: "{ext_seed_input.read()}",
+                            value: "{ext_seed_input.read().as_str()}",
                             oninput: move |evt| {
-                                ext_seed_input.set(evt.value());
+                                ext_seed_input.set(Zeroizing::new(evt.value()));
                                 sweep_result.set(None);
                             },
                         }
@@ -731,7 +742,7 @@ pub fn BchTransferTab(
                                 disabled: ext_seed_input.read().trim().is_empty() || *sweeping_seed.read(),
                                 class: "px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold transition cursor-pointer disabled:opacity-50",
                                 onclick: move |_| {
-                                    let words = ext_seed_input.peek().clone();
+                                    let words = Zeroizing::new(ext_seed_input.peek().as_str().to_string());
                                     let scheme = if *ext_scheme_legacy.peek() {
                                         BchDerivationScheme::LegacyBtcCoin0
                                     } else {
@@ -742,11 +753,12 @@ pub fn BchTransferTab(
                                     spawn(async move {
                                         match bch::sweep_external_mnemonic(&words, scheme).await {
                                             Ok(res) => {
-                                                ext_seed_input.set(String::new());
+                                                ext_seed_input.set(Zeroizing::new(String::new()));
                                                 sweep_result.set(Some(Ok((res.txid, res.amount_sats))));
                                             }
                                             Err(e) => sweep_result.set(Some(Err(e))),
                                         }
+                                        drop(words);
                                         sweeping_seed.set(false);
                                     });
                                 },

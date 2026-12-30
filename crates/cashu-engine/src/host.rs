@@ -1,4 +1,4 @@
-//! Stateful CDK 0.18.8 wallet engine host and typed RPC dispatcher.
+//! Stateful CDK 0.18.9 wallet engine host and typed RPC dispatcher.
 //!
 //! Runs identically inside:
 //! - Native Desktop / FOSS Android (`nostrblue-wallets-ui::stores::cashu::engine_client`)
@@ -11,10 +11,10 @@ use std::sync::Arc;
 use cdk::amount::{Amount, SplitTarget};
 use cdk::mint_url::MintUrl;
 use cdk::nuts::{
-    CheckStateRequest, Conditions, CurrencyUnit, Id, KeySetInfo, MeltOptions, MeltQuoteState,
-    MintInfo, MintQuoteState, P2PKWitness, PaymentMethod, Proof, ProofDleq, ProofState,
-    PublicKey as CdkPublicKey, SecretKey as CdkSecretKey, SigFlag, SpendingConditions, State,
-    Token, Witness,
+    nut12, BlindSignature, BlindedMessage, CheckStateRequest, Conditions, CurrencyUnit, Id,
+    KeySetInfo, MeltOptions, MeltQuoteState, MintInfo, MintQuoteState, P2PKWitness, PaymentMethod,
+    PreMintSecrets, Proof, ProofDleq, ProofState, PublicKey as CdkPublicKey,
+    SecretKey as CdkSecretKey, SigFlag, SpendingConditions, State, SwapRequest, Token, Witness,
 };
 use cdk::secret::Secret;
 use cdk::types::ProofInfo;
@@ -25,21 +25,23 @@ use cdk::wallet::{
 use cdk_common::database::WalletDatabase;
 use cdk_common::nut00::KnownMethod;
 use cdk_common::wallet::{
-    KeysetLoadPolicy, OperationData, SendSagaState, Transaction, TransactionDirection,
-    TransactionStatus, Wallet as CdkWalletTrait, WalletSagaState,
+    KeysetLoadPolicy, OperationData, ReceiveOperationData, ReceiveSagaState, SendSagaState,
+    Transaction, TransactionDirection, TransactionStatus, Wallet as CdkWalletTrait, WalletSaga,
+    WalletSagaState,
 };
 use nostrblue_protocol::cashu_types::{
-    strip_cashu_uri_prefix, CashuDleqData, CashuEngineError, CashuErrorKind, CashuFinalizeMeltsDto,
-    CashuHealthStoreSnapshotDto, CashuKeysetInfoDto, CashuMeltFeePreviewDto, CashuMeltOutcomeDto,
-    CashuMeltQuoteDto, CashuMeltQuoteState, CashuMintInfoDto, CashuMintQuoteDto,
-    CashuMintQuoteState, CashuMintRestoreDto, CashuMintedQuotesDto, CashuMppLegInput,
-    CashuMppLegResult, CashuNativePendingTxDto, CashuNonSpentPartitionDto, CashuOnchainFeeOptionDto,
-    CashuP2pkLockDto, CashuPendingSendSagaDto, CashuProofDto, CashuProofInfoDto, CashuProofState,
+    cashu_unit_sort_key, is_auth_unit, normalize_cashu_unit, strip_cashu_uri_prefix, CashuDleqData,
+    CashuEngineError, CashuErrorKind, CashuFinalizeMeltsDto, CashuHealthStoreSnapshotDto,
+    CashuKeysetInfoDto, CashuMeltFeePreviewDto, CashuMeltOutcomeDto, CashuMeltQuoteDto,
+    CashuMeltQuoteState, CashuMintInfoDto, CashuMintQuoteDto, CashuMintQuoteState,
+    CashuMintRestoreDto, CashuMintedQuotesDto, CashuMppLegInput, CashuMppLegResult,
+    CashuNativePendingTxDto, CashuNonSpentPartitionDto, CashuOnchainFeeOptionDto, CashuP2pkLockDto,
+    CashuPendingSendSagaDto, CashuProofDto, CashuProofInfoDto, CashuProofState,
     CashuProofStateEntry, CashuReceiveResultDto, CashuSagaRecoveryDto, CashuSendResultDto,
     CashuSpendingConditionsSpec, CashuTokenPreviewDto, CashuWorkerOutcome, CashuWorkerRequest,
     CashuWorkerResponse,
 };
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::localstore::EngineLocalstore;
 
@@ -62,6 +64,7 @@ pub struct CashuEngineHost {
     localstore: Option<EngineLocalstore>,
     localstore_identity: Option<LocalstoreIdentity>,
     proxy_url: Option<String>,
+    seed: Option<Zeroizing<[u8; 64]>>,
 }
 
 impl CashuEngineHost {
@@ -88,6 +91,7 @@ impl CashuEngineHost {
         }
         self.localstore_identity = None;
         self.proxy_url = None;
+        self.seed = None;
     }
 
     #[cfg(feature = "native")]
@@ -145,8 +149,8 @@ impl CashuEngineHost {
                     value: repo.has_mint(&parsed).await,
                 })
             }
-            CashuWorkerRequest::AddMint { mint_url } => {
-                self.ensure_mint_added(&mint_url).await?;
+            CashuWorkerRequest::AddMint { mint_url, units } => {
+                self.handle_add_mint(&mint_url, &units).await?;
                 Ok(CashuWorkerResponse::Unit)
             }
             CashuWorkerRequest::RemoveMint { mint_url } => self.handle_remove_mint(&mint_url).await,
@@ -178,6 +182,35 @@ impl CashuEngineHost {
                 Ok(CashuWorkerResponse::Balances {
                     balances: sat_balances,
                 })
+            }
+            CashuWorkerRequest::GetBalancesByUnit => {
+                let repo = self.require_repo()?;
+                let balances = repo
+                    .get_balances()
+                    .await
+                    .map_err(|e| cdk_err_to_engine("Failed to get balances by unit", e))?;
+                let mut grouped: HashMap<(String, String), u64> = HashMap::new();
+                for (k, amt) in balances {
+                    if k.unit == CurrencyUnit::Auth {
+                        continue;
+                    }
+                    let mint_norm = normalize_mint_url(&k.mint_url.to_string());
+                    let unit_norm = normalize_cashu_unit(&k.unit.to_string());
+                    if is_auth_unit(&unit_norm) {
+                        continue;
+                    }
+                    let entry = grouped.entry((mint_norm, unit_norm)).or_insert(0);
+                    *entry = entry.saturating_add(u64::from(amt));
+                }
+                let mut out: Vec<(String, String, u64)> = grouped
+                    .into_iter()
+                    .map(|((m, u), a)| (m, u, a))
+                    .collect();
+                out.sort_by(|a, b| {
+                    a.0.cmp(&b.0)
+                        .then_with(|| cashu_unit_sort_key(&a.1).cmp(&cashu_unit_sort_key(&b.1)))
+                });
+                Ok(CashuWorkerResponse::UnitBalances { balances: out })
             }
             CashuWorkerRequest::ListAllNonSpentProofs => {
                 let ls = self.require_localstore()?;
@@ -360,10 +393,12 @@ impl CashuEngineHost {
             }
             CashuWorkerRequest::EstimateSendFee {
                 mint_url,
+                unit,
                 amount,
                 proofs,
+                include_fee,
             } => {
-                self.handle_estimate_send_fee(&mint_url, amount, &proofs)
+                self.handle_estimate_send_fee(&mint_url, &unit, amount, &proofs, include_fee)
                     .await
             }
             CashuWorkerRequest::SendTokens {
@@ -541,10 +576,17 @@ impl CashuEngineHost {
             }
             CashuWorkerRequest::CreateMintQuote {
                 mint_url,
+                unit,
                 amount,
                 description,
             } => {
-                let wallet = self.get_or_add_wallet_sat(&mint_url).await?;
+                let norm_unit = normalize_cashu_unit(&unit);
+                if is_auth_unit(&norm_unit) {
+                    return Err(CashuEngineError::generic(
+                        "Cannot create monetary mint quote for auth unit",
+                    ));
+                }
+                let wallet = self.get_or_create_wallet(&mint_url, &norm_unit).await?;
                 let quote = wallet
                     .mint_quote(
                         PaymentMethod::BOLT11,
@@ -562,16 +604,25 @@ impl CashuEngineHost {
                 mint_url,
                 quote_id,
                 key_search_method,
+                unit,
             } => {
                 self.handle_check_mint_quote_status(
                     &mint_url,
                     &quote_id,
                     key_search_method.as_deref(),
+                    unit.as_deref(),
                 )
                 .await
             }
-            CashuWorkerRequest::MintFromQuote { mint_url, quote_id } => {
-                let wallet = self.get_or_add_wallet_sat(&mint_url).await?;
+            CashuWorkerRequest::MintFromQuote {
+                mint_url,
+                quote_id,
+                unit,
+            } => {
+                let resolved_unit = self
+                    .resolve_mint_quote_unit(&quote_id, unit.as_deref())
+                    .await;
+                let wallet = self.get_or_create_wallet(&mint_url, &resolved_unit).await?;
                 let proofs = wallet
                     .mint(&quote_id, SplitTarget::default(), None)
                     .await
@@ -582,12 +633,19 @@ impl CashuEngineHost {
             }
             CashuWorkerRequest::CreateMeltQuote {
                 mint_url,
+                unit,
                 invoice,
                 is_bolt12,
                 amountless_msat,
                 mpp_amount_msat,
             } => {
-                let wallet = self.get_or_add_wallet_sat(&mint_url).await?;
+                let norm_unit = normalize_cashu_unit(&unit);
+                if is_auth_unit(&norm_unit) {
+                    return Err(CashuEngineError::generic(
+                        "Cannot create monetary melt quote for auth unit",
+                    ));
+                }
+                let wallet = self.get_or_create_wallet(&mint_url, &norm_unit).await?;
                 let method = if is_bolt12 {
                     PaymentMethod::BOLT12
                 } else {
@@ -606,8 +664,15 @@ impl CashuEngineHost {
                     quote: melt_quote_to_dto(&quote, &mint_url),
                 })
             }
-            CashuWorkerRequest::CheckMeltQuoteStatus { mint_url, quote_id } => {
-                let wallet = self.get_or_add_wallet_sat(&mint_url).await?;
+            CashuWorkerRequest::CheckMeltQuoteStatus {
+                mint_url,
+                quote_id,
+                unit,
+            } => {
+                let resolved_unit = self
+                    .resolve_melt_quote_unit(&quote_id, unit.as_deref())
+                    .await;
+                let wallet = self.get_or_create_wallet(&mint_url, &resolved_unit).await?;
                 let quote = wallet
                     .check_melt_quote_status(&quote_id)
                     .await
@@ -628,10 +693,24 @@ impl CashuEngineHost {
                 mint_url,
                 quote_id,
                 proofs,
-            } => self.handle_execute_melt(&mint_url, &quote_id, &proofs).await,
+                unit,
+            } => {
+                self.handle_execute_melt(&mint_url, &quote_id, &proofs, unit.as_deref())
+                    .await
+            }
             CashuWorkerRequest::ExecuteMppMelt { legs } => self.handle_execute_mpp_melt(legs).await,
-            CashuWorkerRequest::CreateOnchainDepositQuote { mint_url, amount } => {
-                let wallet = self.get_or_add_wallet_sat(&mint_url).await?;
+            CashuWorkerRequest::CreateOnchainDepositQuote {
+                mint_url,
+                unit,
+                amount,
+            } => {
+                let norm_unit = normalize_cashu_unit(&unit);
+                if is_auth_unit(&norm_unit) {
+                    return Err(CashuEngineError::generic(
+                        "Cannot create on-chain deposit quote for auth unit",
+                    ));
+                }
+                let wallet = self.get_or_create_wallet(&mint_url, &norm_unit).await?;
                 let quote = wallet
                     .mint_quote(
                         PaymentMethod::Known(KnownMethod::Onchain),
@@ -645,8 +724,15 @@ impl CashuEngineHost {
                     quote: mint_quote_to_dto(&quote, &mint_url),
                 })
             }
-            CashuWorkerRequest::CheckOnchainDeposit { mint_url, quote_id } => {
-                let wallet = self.get_or_add_wallet_sat(&mint_url).await?;
+            CashuWorkerRequest::CheckOnchainDeposit {
+                mint_url,
+                quote_id,
+                unit,
+            } => {
+                let resolved_unit = self
+                    .resolve_mint_quote_unit(&quote_id, unit.as_deref())
+                    .await;
+                let wallet = self.get_or_create_wallet(&mint_url, &resolved_unit).await?;
                 let quote = wallet
                     .check_mint_quote_status(&quote_id)
                     .await
@@ -655,8 +741,15 @@ impl CashuEngineHost {
                     quote: mint_quote_to_dto(&quote, &mint_url),
                 })
             }
-            CashuWorkerRequest::MintOnchainDeposit { mint_url, quote_id } => {
-                let wallet = self.get_or_add_wallet_sat(&mint_url).await?;
+            CashuWorkerRequest::MintOnchainDeposit {
+                mint_url,
+                quote_id,
+                unit,
+            } => {
+                let resolved_unit = self
+                    .resolve_mint_quote_unit(&quote_id, unit.as_deref())
+                    .await;
+                let wallet = self.get_or_create_wallet(&mint_url, &resolved_unit).await?;
                 let proofs = wallet
                     .mint(&quote_id, SplitTarget::default(), None)
                     .await
@@ -667,10 +760,17 @@ impl CashuEngineHost {
             }
             CashuWorkerRequest::GetOnchainMeltFeeOptions {
                 mint_url,
+                unit,
                 address,
                 amount_sats,
             } => {
-                let wallet = self.get_or_add_wallet_sat(&mint_url).await?;
+                let norm_unit = normalize_cashu_unit(&unit);
+                if is_auth_unit(&norm_unit) {
+                    return Err(CashuEngineError::generic(
+                        "Cannot fetch on-chain melt options for auth unit",
+                    ));
+                }
+                let wallet = self.get_or_create_wallet(&mint_url, &norm_unit).await?;
                 let quotes = wallet
                     .quote_onchain_melt_options(&address, Amount::from(amount_sats), None)
                     .await
@@ -688,12 +788,19 @@ impl CashuEngineHost {
             }
             CashuWorkerRequest::SelectOnchainMeltQuote {
                 mint_url,
+                unit,
                 address,
                 amount_sats,
                 fee_option,
             } => {
-                self.handle_select_onchain_melt_quote(&mint_url, &address, amount_sats, &fee_option)
-                    .await
+                self.handle_select_onchain_melt_quote(
+                    &mint_url,
+                    &unit,
+                    &address,
+                    amount_sats,
+                    &fee_option,
+                )
+                .await
             }
             CashuWorkerRequest::CheckProofsSpent {
                 mint_url,
@@ -713,23 +820,39 @@ impl CashuEngineHost {
             }
             CashuWorkerRequest::CheckAllPendingProofs { mint_url } => {
                 let wallets = self.get_wallets_for_mint_or_sat(&mint_url).await?;
-                let mut total_pending = 0u64;
+                let mut total_sats = 0u64;
+                let mut by_unit_map: HashMap<String, u64> = HashMap::new();
                 for wallet in wallets {
+                    if wallet.unit == CurrencyUnit::Auth {
+                        continue;
+                    }
                     let still_pending = wallet
                         .check_all_pending_proofs()
                         .await
                         .map_err(|e| cdk_err_to_engine("Failed to check pending proofs", e))?;
-                    total_pending = total_pending.saturating_add(u64::from(still_pending));
+                    let amt = u64::from(still_pending);
+                    let unit_norm = normalize_cashu_unit(&wallet.unit.to_string());
+                    if unit_norm == "sat" {
+                        total_sats = total_sats.saturating_add(amt);
+                    }
+                    if amt > 0 {
+                        let entry = by_unit_map.entry(unit_norm).or_insert(0);
+                        *entry = entry.saturating_add(amt);
+                    }
                 }
-                Ok(CashuWorkerResponse::U64 {
-                    value: total_pending,
+                let mut by_unit: Vec<(String, u64)> = by_unit_map.into_iter().collect();
+                by_unit.sort_by_key(|(u, _)| cashu_unit_sort_key(u));
+                Ok(CashuWorkerResponse::PendingProofsChecked {
+                    total_sats,
+                    by_unit,
                 })
             }
             CashuWorkerRequest::RecoverIncompleteSagas { mint_urls } => {
                 self.handle_recover_incomplete_sagas(&mint_urls).await
             }
-            CashuWorkerRequest::ReleaseOrphanedMintQuoteReservations => {
-                self.release_orphaned_mint_quote_reservations().await;
+            CashuWorkerRequest::ReleaseOrphanedMintQuoteReservations { mint_url } => {
+                self.release_orphaned_mint_quote_reservations(mint_url.as_deref())
+                    .await;
                 Ok(CashuWorkerResponse::Unit)
             }
             CashuWorkerRequest::MintAllPendingQuotesForMint { mint_url } => {
@@ -740,28 +863,45 @@ impl CashuEngineHost {
                 let wallets = self.get_wallets_for_mint_or_sat(&mint_url).await?;
                 let mut quotes_finalized = 0usize;
                 let mut change_proofs = Vec::new();
+                let mut change_by_unit: Vec<(String, Vec<CashuProofDto>)> = Vec::new();
                 for wallet in wallets {
+                    if wallet.unit == CurrencyUnit::Auth {
+                        continue;
+                    }
                     let finalized = wallet
                         .finalize_pending_melts()
                         .await
                         .map_err(|e| cdk_err_to_engine("Failed to finalize pending melts", e))?;
                     quotes_finalized += finalized.len();
                     if let Ok(unspent) = wallet.get_unspent_proofs().await {
-                        change_proofs.extend(unspent.iter().map(cdk_proof_to_dto));
+                        let dtos: Vec<CashuProofDto> =
+                            unspent.iter().map(cdk_proof_to_dto).collect();
+                        if !dtos.is_empty() {
+                            let unit_norm = normalize_cashu_unit(&wallet.unit.to_string());
+                            if unit_norm == "sat" {
+                                change_proofs.extend(dtos.iter().cloned());
+                            }
+                            change_by_unit.push((unit_norm, dtos));
+                        }
                     }
                 }
                 Ok(CashuWorkerResponse::FinalizeMelts {
                     result: CashuFinalizeMeltsDto {
                         quotes_finalized,
                         change_proofs,
+                        change_by_unit,
                     },
                 })
             }
             CashuWorkerRequest::RestoreWalletProofs { mint_url } => {
                 self.handle_restore_wallet_proofs(&mint_url).await
             }
-            CashuWorkerRequest::GetUnspentProofs { mint_url } => {
-                let wallet = self.get_wallet_sat(&mint_url).await?;
+            CashuWorkerRequest::GetUnspentProofs { mint_url, unit } => {
+                let norm_unit = unit
+                    .as_deref()
+                    .map(normalize_cashu_unit)
+                    .unwrap_or_else(|| "sat".to_string());
+                let wallet = self.get_wallet(&mint_url, &norm_unit).await?;
                 let proofs = wallet
                     .get_unspent_proofs()
                     .await
@@ -778,8 +918,14 @@ impl CashuEngineHost {
                 };
                 let mut out = Vec::new();
                 for w in repo.get_wallets().await {
+                    if w.unit == CurrencyUnit::Auth {
+                        continue;
+                    }
                     let mint_norm = normalize_mint_url(&w.mint_url.to_string());
-                    let unit = w.unit.to_string();
+                    let unit = normalize_cashu_unit(&w.unit.to_string());
+                    if is_auth_unit(&unit) {
+                        continue;
+                    }
                     if let Ok(proofs) = w.get_unspent_proofs().await {
                         out.push((
                             mint_norm,
@@ -858,9 +1004,10 @@ impl CashuEngineHost {
             data_dir: norm_data_dir.clone(),
         };
 
-        // Always drop the previous repository before rebuilding so a failed
-        // re-init can never leave a stale repository behind.
+        // Always drop the previous repository and seed before rebuilding so a failed
+        // re-init can never leave stale state behind.
         self.repo = None;
+        self.seed = None;
 
         // Close and reopen localstore whenever the account, seed tag, or data_dir changes
         // (e.g. account switch or 12->24 Funding Key rotation without an intermediate Close).
@@ -893,6 +1040,7 @@ impl CashuEngineHost {
         };
 
         let localstore = self.require_localstore()?;
+        let retained_seed = Zeroizing::new(seed);
         let mut builder = WalletRepositoryBuilder::new()
             .localstore(localstore.erased())
             .seed(seed);
@@ -935,21 +1083,96 @@ impl CashuEngineHost {
         let repo_arc = Arc::new(repo);
         self.repo = Some(repo_arc);
         self.proxy_url = proxy_url;
+        self.seed = Some(retained_seed);
 
-        for mint_url in initial_mints {
-            let norm = normalize_mint_url(&mint_url);
-            if let Ok(parsed) = parse_mint_url(&norm) {
-                let repo = self.require_repo()?;
-                if !repo.has_mint(&parsed).await {
-                    let cfg = wallet_config_for_mint(&parsed);
-                    // Offline-capable wallet registration: avoid network-blocking
-                    // `add_wallet_with_config` so unreachable mints never stall cold boot.
-                    if let Err(e) = repo
-                        .get_or_create_wallet(parsed, CurrencyUnit::Sat, Some(cfg))
-                        .await
-                    {
-                        log::warn!("Failed to register initial mint {norm}: {e}");
+        // Supplement WalletRepository hydration strictly from localstore (zero network I/O):
+        // discovers receive-only, deprecated, or non-sat units held in proofs, quotes, sagas,
+        // or cached mint metadata/keysets so multi-unit balances and recovery are immediately
+        // available on cold boot without blocking on unreachable mints.
+        let mut discovered_units: HashMap<String, HashSet<CurrencyUnit>> = HashMap::new();
+        {
+            let db = self.require_localstore()?.erased();
+            let record = |map: &mut HashMap<String, HashSet<CurrencyUnit>>,
+                          mint: &str,
+                          unit: CurrencyUnit| {
+                if unit == CurrencyUnit::Auth || is_auth_unit(&unit.to_string()) {
+                    return;
+                }
+                map.entry(normalize_mint_url(mint))
+                    .or_default()
+                    .insert(unit);
+            };
+            if let Ok(proofs) = db
+                .get_proofs(
+                    None,
+                    None,
+                    Some(vec![
+                        State::Unspent,
+                        State::Reserved,
+                        State::Pending,
+                        State::PendingSpent,
+                    ]),
+                    None,
+                )
+                .await
+            {
+                for info in proofs {
+                    record(&mut discovered_units, &info.mint_url.to_string(), info.unit);
+                }
+            }
+            if let Ok(quotes) = db.get_mint_quotes().await {
+                for q in quotes {
+                    record(&mut discovered_units, &q.mint_url.to_string(), q.unit);
+                }
+            }
+            if let Ok(quotes) = db.get_melt_quotes().await {
+                for q in quotes {
+                    if let Some(m) = q.mint_url {
+                        record(&mut discovered_units, &m.to_string(), q.unit);
                     }
+                }
+            }
+            if let Ok(sagas) = db.get_incomplete_sagas().await {
+                for s in sagas {
+                    record(&mut discovered_units, &s.mint_url.to_string(), s.unit);
+                }
+            }
+            for mint_url in &initial_mints {
+                let norm = normalize_mint_url(mint_url);
+                discovered_units.entry(norm.clone()).or_default();
+                if let Ok(parsed) = parse_mint_url(&norm) {
+                    if let Ok(Some(info)) = db.get_mint(parsed.clone()).await {
+                        for u in info.supported_units() {
+                            record(&mut discovered_units, &norm, u.clone());
+                        }
+                    }
+                    if let Ok(Some(keysets)) = db.get_mint_keysets(parsed).await {
+                        for ks in keysets {
+                            record(&mut discovered_units, &norm, ks.unit);
+                        }
+                    }
+                }
+            }
+        }
+
+        let repo = self.require_repo()?;
+        for (norm, mut units) in discovered_units {
+            let Ok(parsed) = parse_mint_url(&norm) else {
+                continue;
+            };
+            if units.is_empty() && !repo.has_mint(&parsed).await {
+                units.insert(CurrencyUnit::Sat);
+            }
+            for unit in units {
+                if repo.get_wallet(&parsed, &unit).await.is_ok() {
+                    continue;
+                }
+                let cfg = wallet_config_for_mint(&parsed);
+                if let Err(e) = repo
+                    .get_or_create_wallet(parsed.clone(), unit.clone(), Some(cfg))
+                    .await
+                {
+                    log::warn!("Failed to register wallet ({norm}, {unit}) during init: {e}");
                 }
             }
         }
@@ -1000,8 +1223,7 @@ impl CashuEngineHost {
         let parsed = parse_mint_url(&norm)?;
         let proxy = proxy_override.or(self.proxy_url.as_deref());
         let info_opt: Option<MintInfo> = if !read_only
-            && let Some(repo) = &self.repo
-            && let Ok(wallet) = repo.get_wallet(&parsed, &CurrencyUnit::Sat).await
+            && let Ok(wallet) = self.get_any_existing_wallet_for_mint(&norm).await
         {
             wallet
                 .fetch_mint_info()
@@ -1039,7 +1261,7 @@ impl CashuEngineHost {
         let proxy = proxy_override.or(self.proxy_url.as_deref());
         let keysets: Vec<CashuKeysetInfoDto> = if let Some(repo) = &self.repo
             && (!read_only || repo.has_mint(&parsed).await)
-            && let Ok(wallet) = repo.get_wallet(&parsed, &CurrencyUnit::Sat).await
+            && let Ok(wallet) = self.get_any_existing_wallet_for_mint(&norm).await
         {
             let policy = if cache_only {
                 KeysetLoadPolicy::CacheOnly
@@ -1087,10 +1309,11 @@ impl CashuEngineHost {
     async fn handle_check_keyset_collisions(
         &self,
         new_mint_url: &str,
-        mut known_keyset_to_mint: HashMap<String, String>,
+        known_keyset_to_mint: HashMap<String, String>,
         proxy_override: Option<&str>,
     ) -> Result<CashuWorkerResponse, CashuEngineError> {
         let norm_new = normalize_mint_url(new_mint_url);
+        let mut known_entries: Vec<(String, String)> = known_keyset_to_mint.into_iter().collect();
         if let Some(repo) = &self.repo {
             let wallets = repo.get_wallets().await;
             let futs: Vec<_> = wallets
@@ -1109,11 +1332,11 @@ impl CashuEngineHost {
                 .collect();
             for (mint_url, keysets) in futures::future::join_all(futs).await.into_iter().flatten() {
                 for ks in keysets {
-                    known_keyset_to_mint.insert(ks.id.to_string(), mint_url.clone());
+                    known_entries.push((ks.id.to_string(), mint_url.clone()));
                 }
             }
         }
-        if known_keyset_to_mint.is_empty() {
+        if known_entries.is_empty() {
             return Ok(CashuWorkerResponse::KeysetCollisions {
                 collisions: Vec::new(),
             });
@@ -1122,7 +1345,7 @@ impl CashuEngineHost {
         let proxy = proxy_override.or(self.proxy_url.as_deref());
         let new_ids: Vec<String> = if let Some(repo) = &self.repo
             && repo.has_mint(&parsed).await
-            && let Ok(wallet) = repo.get_wallet(&parsed, &CurrencyUnit::Sat).await
+            && let Ok(wallet) = self.get_any_existing_wallet_for_mint(&norm_new).await
         {
             wallet
                 .keysets(KeysetLoadPolicy::CacheThenNetwork)
@@ -1142,14 +1365,7 @@ impl CashuEngineHost {
                 .map(|k| k.id.to_string())
                 .collect()
         };
-        let mut collisions = Vec::new();
-        for keyset_id in new_ids {
-            if let Some(existing_mint) = known_keyset_to_mint.get(&keyset_id)
-                && !mint_matches(existing_mint, &norm_new)
-            {
-                collisions.push((keyset_id, existing_mint.clone()));
-            }
-        }
+        let collisions = find_keyset_collisions(&norm_new, &known_entries, &new_ids);
         Ok(CashuWorkerResponse::KeysetCollisions { collisions })
     }
 
@@ -1221,13 +1437,17 @@ impl CashuEngineHost {
     async fn handle_estimate_send_fee(
         &self,
         mint_url: &str,
+        unit: &str,
         amount: u64,
         proofs: &[CashuProofDto],
+        include_fee: bool,
     ) -> Result<CashuWorkerResponse, CashuEngineError> {
         if proofs.is_empty() {
             return Err(CashuEngineError::generic("No tokens found for this mint"));
         }
         let all_proofs = dtos_to_cdk_proofs(proofs)?;
+        let explicit_unit = (!unit.trim().is_empty()).then(|| normalize_cashu_unit(unit));
+        let display_unit = explicit_unit.as_deref().unwrap_or("sat");
         let total_available: u64 = all_proofs
             .iter()
             .map(|p| u64::from(p.amount))
@@ -1236,7 +1456,7 @@ impl CashuEngineHost {
         if total_available < amount {
             return Err(CashuEngineError::new(
                 CashuErrorKind::InsufficientFunds,
-                format!("Insufficient funds. Available: {total_available} sats"),
+                format!("Insufficient funds. Available: {total_available} {display_unit}"),
             ));
         }
         if amount == 0 {
@@ -1246,47 +1466,57 @@ impl CashuEngineHost {
             let mut inferred_unit: Option<String> = None;
             if let (Ok(db), Ok(parsed_url), Some(first_proof)) = (
                 self.require_localstore().map(|ls| ls.erased()),
-                MintUrl::from_str(mint_url),
+                MintUrl::from_str(&normalize_mint_url(mint_url)),
                 all_proofs.first(),
             ) && let Ok(Some(keysets)) = db.get_mint_keysets(parsed_url).await
                 && let Some(ks) = keysets.iter().find(|k| k.id == first_proof.keyset_id)
             {
-                inferred_unit = Some(ks.unit.to_string());
+                inferred_unit = Some(normalize_cashu_unit(&ks.unit.to_string()));
             }
-            match inferred_unit {
-                Some(unit) => self.get_or_create_wallet(mint_url, &unit).await?,
-                None => self.get_any_wallet_for_mint_or_sat(mint_url).await?,
+            match inferred_unit.or(explicit_unit) {
+                Some(u) if !is_auth_unit(&u) => self.get_or_create_wallet(mint_url, &u).await?,
+                _ => self.get_any_wallet_for_mint_or_sat(mint_url).await?,
             }
         };
+        let now = crate::now_secs();
         let keysets = wallet
             .keysets(KeysetLoadPolicy::CacheThenNetwork)
             .await
             .map_err(|e| cdk_err_to_engine("Failed to load mint keysets", e))?;
-        let active_keyset_ids: Vec<Id> = keysets
+        let unexpired_active: Vec<_> = keysets
             .iter()
-            .filter(|k| k.active == Some(true))
-            .map(|k| k.id)
+            .filter(|k| {
+                k.active == Some(true)
+                    && !k.final_expiry.is_some_and(|exp| exp > 0 && exp <= now)
+            })
             .collect();
+        let active_keyset_ids: Vec<Id> = unexpired_active.iter().map(|k| k.id).collect();
         let fees_and_amounts = wallet
             .get_keyset_fees_and_amounts()
             .await
             .map_err(|e| cdk_err_to_engine("Failed to load keyset fees", e))?;
-        let active_id = wallet
-            .active_keyset()
-            .await
+        let active_id = unexpired_active
+            .iter()
+            .min_by_key(|k| k.input_fee_ppk)
             .map(|k| k.id)
-            .map_err(|e| cdk_err_to_engine("Mint has no active keysets", e))?;
+            .ok_or_else(|| CashuEngineError::generic("Mint has no active unexpired keysets"))?;
         let active_fee_and_amounts = fees_and_amounts
             .get(&active_id)
             .ok_or_else(|| CashuEngineError::generic("Missing fee schedule for active keyset"))?;
 
-        let send_split = Amount::from(amount)
-            .split_with_fee(active_fee_and_amounts)
-            .map_err(|e| CashuEngineError::generic(format!("Failed to estimate send split: {e}")))?;
-        let send_fee = wallet
-            .get_keyset_count_fee(&active_id, send_split.len() as u64)
-            .await
-            .map_err(|e| cdk_err_to_engine("Failed to estimate send fee", e))?;
+        let send_fee = if include_fee {
+            let send_split = Amount::from(amount)
+                .split_with_fee(active_fee_and_amounts)
+                .map_err(|e| {
+                    CashuEngineError::generic(format!("Failed to estimate send split: {e}"))
+                })?;
+            wallet
+                .get_keyset_count_fee(&active_id, send_split.len() as u64)
+                .await
+                .map_err(|e| cdk_err_to_engine("Failed to estimate send fee", e))?
+        } else {
+            Amount::ZERO
+        };
         let target_with_send_fee = Amount::from(amount)
             .checked_add(send_fee)
             .ok_or_else(|| CashuEngineError::generic("Send amount + fee overflow"))?;
@@ -1296,7 +1526,7 @@ impl CashuEngineHost {
             all_proofs,
             &active_keyset_ids,
             &fees_and_amounts,
-            true,
+            include_fee,
         )
         .map_err(|e| cdk_err_to_engine("Failed to estimate fee", e))?;
         let selected_total: u64 = selected
@@ -1313,7 +1543,11 @@ impl CashuEngineHost {
         let target_u64 = u64::from(target_with_send_fee);
         let fee = if selected_total >= target_u64 && selected_total <= target_u64.saturating_add(1)
         {
-            u64::from(selected_input_fee)
+            if include_fee {
+                u64::from(selected_input_fee)
+            } else {
+                0
+            }
         } else {
             u64::from(selected_input_fee).saturating_add(u64::from(send_fee))
         };
@@ -1336,12 +1570,17 @@ impl CashuEngineHost {
         rebind_saga_operation: bool,
     ) -> Result<CashuWorkerResponse, CashuEngineError> {
         let norm_mint = normalize_mint_url(mint_url);
-        let unit_str = if unit.is_empty() { "sat" } else { unit };
+        let unit_norm = normalize_cashu_unit(unit);
+        if is_auth_unit(&unit_norm) {
+            return Err(CashuEngineError::generic(
+                "Cannot send monetary tokens for auth unit",
+            ));
+        }
         if !proofs.is_empty() {
-            self.inject_proofs_inner(&norm_mint, unit_str, proofs, true)
+            self.inject_proofs_inner(&norm_mint, &unit_norm, proofs, true)
                 .await?;
         }
-        let wallet = self.get_or_create_wallet(&norm_mint, unit_str).await?;
+        let wallet = self.get_or_create_wallet(&norm_mint, &unit_norm).await?;
         let spending_conditions = conditions_spec
             .map(spec_to_spending_conditions)
             .transpose()?;
@@ -1358,6 +1597,8 @@ impl CashuEngineHost {
             .await
             .map_err(|e| cdk_err_to_engine("Failed to prepare send", e))?;
         let operation_id = prepared.operation_id();
+        let swap_fee_sats = u64::from(prepared.swap_fee());
+        let send_fee_sats = u64::from(prepared.send_fee());
         let fee_sats = u64::from(prepared.fee());
         let token = prepared
             .confirm(memo.as_deref().map(SendMemo::for_token))
@@ -1396,7 +1637,7 @@ impl CashuEngineHost {
             .collect::<Result<Vec<_>, _>>()?;
         let sent_proofs_dto: Vec<CashuProofDto> =
             sent_proofs.iter().map(cdk_proof_to_dto).collect();
-        let mut partition = self.non_spent_partition(&norm_mint, unit_str).await?;
+        let mut partition = self.non_spent_partition(&norm_mint, &unit_norm).await?;
         partition
             .protected_secrets
             .retain(|s| !sent_secrets.contains(s));
@@ -1409,7 +1650,10 @@ impl CashuEngineHost {
                 sent_proofs: sent_proofs_dto,
                 sent_proofs_json,
                 fee_sats,
+                swap_fee_sats,
+                send_fee_sats,
                 non_spent: partition,
+                unit: unit_norm,
             },
         })
     }
@@ -1452,14 +1696,15 @@ impl CashuEngineHost {
                 "P2PK/locked sends cannot be revoked automatically; check claim status instead.",
             ));
         }
-        let saga_unit = saga.unit.to_string();
+        let saga_unit = normalize_cashu_unit(&saga.unit.to_string());
         let wallet = self.get_or_create_wallet(mint_url, &saga_unit).await?;
         let reclaimed = wallet
             .revoke_send(op_id)
             .await
             .map_err(|e| cdk_err_to_engine("Failed to reclaim unclaimed send", e))?;
-        Ok(CashuWorkerResponse::U64 {
-            value: u64::from(reclaimed),
+        Ok(CashuWorkerResponse::RevokedSend {
+            reclaimed_amount: u64::from(reclaimed),
+            unit: saga_unit,
         })
     }
 
@@ -1476,14 +1721,19 @@ impl CashuEngineHost {
         split_target_none: bool,
     ) -> Result<CashuWorkerResponse, CashuEngineError> {
         let norm_mint = normalize_mint_url(mint_url);
-        let unit_str = if unit.is_empty() { "sat" } else { unit };
+        let unit_norm = normalize_cashu_unit(unit);
+        if is_auth_unit(&unit_norm) {
+            return Err(CashuEngineError::generic(
+                "Cannot send monetary tokens for auth unit",
+            ));
+        }
         if !proofs.is_empty() {
-            self.inject_proofs_inner(&norm_mint, unit_str, proofs, true)
+            self.inject_proofs_inner(&norm_mint, &unit_norm, proofs, true)
                 .await?;
         }
-        let wallet = self.get_or_create_wallet(&norm_mint, unit_str).await?;
+        let wallet = self.get_or_create_wallet(&norm_mint, &unit_norm).await?;
         let cdk_proofs = if proofs.is_empty() {
-            let part = self.non_spent_partition(&norm_mint, unit_str).await?;
+            let part = self.non_spent_partition(&norm_mint, &unit_norm).await?;
             dtos_to_cdk_proofs(&part.unspent)?
         } else {
             dtos_to_cdk_proofs(proofs)?
@@ -1580,7 +1830,7 @@ impl CashuEngineHost {
                 }
             }
         }
-        let partition = self.non_spent_partition(&norm_mint, unit_str).await?;
+        let partition = self.non_spent_partition(&norm_mint, &unit_norm).await?;
         Ok(CashuWorkerResponse::NonSpentPartition { partition })
     }
 
@@ -1901,10 +2151,18 @@ impl CashuEngineHost {
     /// Workaround for pinned CDK 0.18.8 `ReceiveSaga::prepare` rejecting
     /// expired NUT-14 HTLC proofs when no preimage is provided.
     ///
-    /// Signs and verifies every input locally (including expired HTLC refund
-    /// paths and any mixed P2PK / preimage HTLC proofs), then redeems them via
-    /// `Wallet::swap(None, ...)` while preserving pre-existing localstore proof
-    /// rows on definitive failure.
+    /// Executes a `ReceiveSaga`-compatible 2-step WAL (`ProofsPending` ->
+    /// `SwapRequested`) directly against `wallet.mint_connector().post_swap`:
+    /// - Rejects incoming proofs already present in localstore in `Spent`,
+    ///   `Unspent`, `Reserved`, or `Pending` states (allowing only absent or
+    ///   explicit sender self-reclaim from `PendingSpent`).
+    /// - Pre-signs and locally verifies inputs, stripping `p2pk_e` (NUT-28
+    ///   privacy) and `dleq` before staging as `State::Pending`.
+    /// - Derives deterministic NUT-13 outputs via `PreMintSecrets::from_seed`
+    ///   preserving exact positional order for `ReceiveSaga` replay recovery.
+    /// - Never stages foreign proofs as `State::Unspent`: on ambiguous failure
+    ///   `recover_incomplete_sagas()` either recovers outputs or removes the
+    ///   pending inputs via `RemovePendingProofs`.
     #[allow(clippy::too_many_arguments)]
     async fn receive_expired_htlc_refund_via_swap(
         &self,
@@ -1916,6 +2174,11 @@ impl CashuEngineHost {
         preimages: &[String],
         memo: Option<String>,
     ) -> Result<CashuWorkerResponse, CashuEngineError> {
+        let seed = self
+            .seed
+            .as_deref()
+            .ok_or_else(|| CashuEngineError::generic("Cashu engine seed not initialized"))?;
+
         let input_ys: Vec<CdkPublicKey> = proofs
             .iter()
             .map(|p| p.y())
@@ -1925,7 +2188,55 @@ impl CashuEngineHost {
             return Err(CashuEngineError::generic("Duplicate proofs in token"));
         }
 
-        // Verify DLEQ if present on any input proof (matches ReceiveSaga::prepare).
+        // Step 1: Fail closed if any incoming Y already exists in localstore in
+        // a non-reclaimable state (only absent or sender self-reclaim from
+        // `PendingSpent` is permitted).
+        let existing_infos = wallet
+            .localstore
+            .get_proofs_by_ys(input_ys.clone())
+            .await
+            .map_err(|e| {
+                CashuEngineError::new(
+                    CashuErrorKind::Database,
+                    format!("Failed checking localstore for HTLC refund proofs: {e}"),
+                )
+            })?;
+        for info in &existing_infos {
+            match info.state {
+                State::Spent => {
+                    return Err(CashuEngineError::new(
+                        CashuErrorKind::TokenAlreadySpent,
+                        "Token already spent",
+                    ));
+                }
+                State::Unspent => {
+                    return Err(CashuEngineError::generic(
+                        "Token proofs are already unspent in this wallet",
+                    ));
+                }
+                State::Reserved | State::Pending => {
+                    return Err(CashuEngineError::generic(
+                        "Token proofs are already involved in an active wallet operation",
+                    ));
+                }
+                State::PendingSpent => {
+                    // Explicit sender self-reclaim of an expired outgoing HTLC token;
+                    // preserved in `existing_by_y` for definitive-error restoration.
+                }
+            }
+        }
+        let existing_by_y: HashMap<CdkPublicKey, ProofInfo> = existing_infos
+            .into_iter()
+            .map(|info| (info.y, info))
+            .collect();
+        let newly_inserted_ys: Vec<CdkPublicKey> = input_ys
+            .iter()
+            .copied()
+            .filter(|y| !existing_by_y.contains_key(y))
+            .collect();
+
+        // Step 2: Verify DLEQ if present on any input proof, gather wallet-derived
+        // P2PK keys, pre-sign and locally verify inputs, then strip `p2pk_e` and `dleq`.
         for proof in &proofs {
             if proof.dleq.is_some() {
                 let keys = wallet
@@ -1942,7 +2253,6 @@ impl CashuEngineHost {
             }
         }
 
-        // Gather wallet-derived P2PK signing keys in addition to caller-provided keys.
         let mut combined_keys: Vec<CdkSecretKey> = signing_keys.to_vec();
         let mut queried_pks = HashSet::new();
         for proof in &proofs {
@@ -1963,53 +2273,74 @@ impl CashuEngineHost {
             crate::now_secs(),
         )?;
 
-        let pre_receive_secrets: HashSet<String> = wallet
-            .get_unspent_proofs()
-            .await
-            .map(|ps| ps.into_iter().map(|p| p.secret.to_string()).collect())
-            .unwrap_or_default();
-        let input_secrets: HashSet<String> =
-            proofs.iter().map(|p| p.secret.to_string()).collect();
-        let fee_total = wallet
+        for proof in &mut proofs {
+            proof.p2pk_e = None;
+            proof.dleq = None;
+        }
+
+        // Step 3: Compute fees, output amount, active keyset, and split count.
+        let proofs_amount_u64 = proofs
+            .iter()
+            .map(|p| u64::from(p.amount))
+            .try_fold(0u64, u64::checked_add)
+            .ok_or_else(|| CashuEngineError::generic("Input proof amount overflow"))?;
+        let proofs_amount = Amount::from(proofs_amount_u64);
+        let fee_breakdown = wallet
             .get_proofs_fee(&proofs)
             .await
-            .map(|f| f.total)
-            .unwrap_or(Amount::ZERO);
-
-        let existing_infos = wallet
-            .localstore
-            .get_proofs_by_ys(input_ys.clone())
-            .await
-            .map_err(|e| {
+            .map_err(|e| cdk_err_to_engine("Failed calculating input proof fees", e))?;
+        let output_amount = proofs_amount
+            .checked_sub(fee_breakdown.total)
+            .filter(|amt| *amt > Amount::ZERO)
+            .ok_or_else(|| {
                 CashuEngineError::new(
-                    CashuErrorKind::Database,
-                    format!("Failed checking localstore for HTLC refund proofs: {e}"),
+                    CashuErrorKind::InsufficientFunds,
+                    "HTLC refund amount does not cover mint input fees",
                 )
             })?;
-        if existing_infos.iter().any(|info| info.state == State::Spent) {
-            return Err(CashuEngineError::new(
-                CashuErrorKind::TokenAlreadySpent,
-                "Token already spent",
+        let active_keyset = wallet
+            .active_keyset()
+            .await
+            .map_err(|e| cdk_err_to_engine("Failed loading active keyset", e))?;
+        let active_keyset_id = active_keyset.id;
+        let active_keys = active_keyset.keys;
+        let fee_and_amounts = wallet
+            .get_keyset_fees_and_amounts_by_id(active_keyset_id)
+            .await
+            .map_err(|e| cdk_err_to_engine("Failed loading keyset fee schedule", e))?;
+        let split = output_amount
+            .split_targeted(&SplitTarget::None, &fee_and_amounts)
+            .map_err(|e| {
+                CashuEngineError::generic(format!("Failed splitting HTLC refund output: {e}"))
+            })?;
+        let count = u32::try_from(split.len())
+            .map_err(|_| CashuEngineError::generic("HTLC refund output count overflow"))?;
+        if count == 0 {
+            return Err(CashuEngineError::generic(
+                "HTLC refund produced zero outputs",
             ));
         }
-        let existing_by_y: HashMap<CdkPublicKey, ProofInfo> = existing_infos
-            .into_iter()
-            .map(|info| (info.y, info))
-            .collect();
-        let newly_inserted_ys: Vec<CdkPublicKey> = input_ys
-            .iter()
-            .copied()
-            .filter(|y| !existing_by_y.contains_key(y))
-            .collect();
 
+        // Step 4: Stage signed inputs as `State::Pending` bound to `operation_id`
+        // and persist `WalletSaga` in `ReceiveSagaState::ProofsPending`.
+        let operation_id = uuid::Uuid::new_v4();
         let staged_infos: Vec<ProofInfo> = proofs
             .iter()
             .cloned()
             .map(|p| {
-                ProofInfo::new(p, wallet.mint_url.clone(), State::Unspent, wallet.unit.clone())
+                ProofInfo::new_with_operations(
+                    p,
+                    wallet.mint_url.clone(),
+                    State::Pending,
+                    wallet.unit.clone(),
+                    Some(operation_id),
+                    None,
+                )
             })
             .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| CashuEngineError::generic(format!("Failed staging HTLC refund proofs: {e}")))?;
+            .map_err(|e| {
+                CashuEngineError::generic(format!("Failed staging HTLC refund proofs: {e}"))
+            })?;
         wallet
             .localstore
             .update_proofs(staged_infos, vec![])
@@ -2021,56 +2352,269 @@ impl CashuEngineHost {
                 )
             })?;
 
-        if let Err(err) = wallet
-            .swap(None, SplitTarget::None, proofs, None, false, false)
-            .await
-        {
-            if err.is_definitive_failure() {
-                let restored: Vec<ProofInfo> = existing_by_y.into_values().collect();
-                let _ = wallet
-                    .localstore
-                    .update_proofs(restored, newly_inserted_ys)
-                    .await;
-            }
-            return Err(cdk_err_to_engine("Failed to reclaim expired HTLC token", err));
+        let mut saga = WalletSaga::new(
+            operation_id,
+            WalletSagaState::Receive(ReceiveSagaState::ProofsPending),
+            Amount::ZERO,
+            wallet.mint_url.clone(),
+            wallet.unit.clone(),
+            OperationData::Receive(ReceiveOperationData {
+                token: None,
+                counter_start: None,
+                counter_end: None,
+                amount: Some(proofs_amount),
+                blinded_messages: None,
+            }),
+        );
+        if let Err(e) = wallet.localstore.add_saga(saga.clone()).await {
+            rollback_staged_htlc_refund(wallet, existing_by_y, newly_inserted_ys, None).await;
+            return Err(CashuEngineError::new(
+                CashuErrorKind::Database,
+                format!("Failed persisting HTLC receive saga: {e}"),
+            ));
         }
 
-        let all_unspent = wallet
-            .get_unspent_proofs()
-            .await
-            .map_err(|e| cdk_err_to_engine("Failed reading reclaimed HTLC proofs", e))?;
-        let new_proofs: Vec<CashuProofDto> = all_unspent
-            .iter()
-            .filter(|p| {
-                let s = p.secret.to_string();
-                !pre_receive_secrets.contains(&s) && !input_secrets.contains(&s)
-            })
-            .map(cdk_proof_to_dto)
-            .collect();
-        let amount_received: u64 = new_proofs
-            .iter()
-            .map(|p| p.amount)
-            .fold(0u64, u64::saturating_add);
-        let _ = wallet
+        // Step 5: Atomically reserve NUT-13 counter range.
+        let counter_end = match wallet
             .localstore
-            .add_transaction(Transaction {
-                mint_url: wallet.mint_url.clone(),
-                direction: TransactionDirection::Incoming,
-                amount: Amount::from(amount_received),
-                fee: fee_total,
-                unit: wallet.unit.clone(),
-                ys: input_ys,
-                timestamp: crate::now_secs(),
-                memo,
-                metadata: HashMap::new(),
-                quote_id: None,
-                payment_request: None,
-                payment_proof: None,
-                payment_method: None,
-                saga_id: None,
-                status: TransactionStatus::Completed,
-            })
+            .increment_keyset_counter(&active_keyset_id, count)
+            .await
+        {
+            Ok(end) => end,
+            Err(e) => {
+                rollback_staged_htlc_refund(
+                    wallet,
+                    existing_by_y,
+                    newly_inserted_ys,
+                    Some(&operation_id),
+                )
+                .await;
+                return Err(CashuEngineError::new(
+                    CashuErrorKind::Database,
+                    format!("Failed reserving keyset counter for HTLC refund: {e}"),
+                ));
+            }
+        };
+        let Some(counter_start) = counter_end.checked_sub(count) else {
+            rollback_staged_htlc_refund(
+                wallet,
+                existing_by_y,
+                newly_inserted_ys,
+                Some(&operation_id),
+            )
             .await;
+            return Err(CashuEngineError::new(
+                CashuErrorKind::Database,
+                "Keyset counter underflow while reserving HTLC refund outputs",
+            ));
+        };
+
+        // Step 6: Build deterministic outputs via `PreMintSecrets::from_seed`.
+        // CRITICAL: Never reorder `premint.secrets` (keep exact 1:1 positional
+        // counter order for CDK `ReceiveSaga` replay recovery via `restore_batch`).
+        let premint = match PreMintSecrets::from_seed(
+            active_keyset_id,
+            counter_start,
+            seed,
+            output_amount,
+            &SplitTarget::None,
+            &fee_and_amounts,
+        ) {
+            Ok(pm) if pm.len() == count as usize => pm,
+            Ok(_) => {
+                rollback_staged_htlc_refund(
+                    wallet,
+                    existing_by_y,
+                    newly_inserted_ys,
+                    Some(&operation_id),
+                )
+                .await;
+                return Err(CashuEngineError::generic(
+                    "Derived output count did not match reserved counter range",
+                ));
+            }
+            Err(e) => {
+                rollback_staged_htlc_refund(
+                    wallet,
+                    existing_by_y,
+                    newly_inserted_ys,
+                    Some(&operation_id),
+                )
+                .await;
+                return Err(CashuEngineError::generic(format!(
+                    "Failed deriving deterministic outputs for HTLC refund: {e}"
+                )));
+            }
+        };
+        let blinded_messages = premint.blinded_messages();
+
+        // Step 7: Advance saga to `SwapRequested` and persist pending transaction
+        // BEFORE submitting `post_swap` (WAL).
+        saga.update_state(WalletSagaState::Receive(ReceiveSagaState::SwapRequested));
+        if let OperationData::Receive(ref mut data) = saga.data {
+            data.counter_start = Some(counter_start);
+            data.counter_end = Some(counter_end);
+            data.blinded_messages = Some(blinded_messages.clone());
+        }
+        match wallet.localstore.update_saga(saga).await {
+            Ok(true) => {}
+            Ok(false) => {
+                rollback_staged_htlc_refund(
+                    wallet,
+                    existing_by_y,
+                    newly_inserted_ys,
+                    Some(&operation_id),
+                )
+                .await;
+                return Err(CashuEngineError::generic(
+                    "Concurrent update while preparing HTLC receive saga",
+                ));
+            }
+            Err(e) => {
+                rollback_staged_htlc_refund(
+                    wallet,
+                    existing_by_y,
+                    newly_inserted_ys,
+                    Some(&operation_id),
+                )
+                .await;
+                return Err(CashuEngineError::new(
+                    CashuErrorKind::Database,
+                    format!("Failed updating HTLC receive saga state: {e}"),
+                ));
+            }
+        }
+
+        let pending_tx = Transaction {
+            mint_url: wallet.mint_url.clone(),
+            direction: TransactionDirection::Incoming,
+            amount: output_amount,
+            fee: fee_breakdown.total,
+            unit: wallet.unit.clone(),
+            ys: input_ys.clone(),
+            timestamp: crate::now_secs(),
+            memo,
+            metadata: HashMap::new(),
+            quote_id: None,
+            payment_request: None,
+            payment_proof: None,
+            payment_method: None,
+            saga_id: Some(operation_id),
+            status: TransactionStatus::Pending,
+        };
+        if let Err(e) = wallet.localstore.add_transaction(pending_tx.clone()).await {
+            rollback_staged_htlc_refund(
+                wallet,
+                existing_by_y,
+                newly_inserted_ys,
+                Some(&operation_id),
+            )
+            .await;
+            return Err(CashuEngineError::new(
+                CashuErrorKind::Database,
+                format!("Failed recording pending HTLC receive transaction: {e}"),
+            ));
+        }
+
+        // Step 8: Submit swap directly to the mint connector.
+        let swap_request = SwapRequest::new(proofs, blinded_messages);
+        let swap_response = match wallet.mint_connector().post_swap(swap_request).await {
+            Ok(resp) => resp,
+            Err(err) => {
+                if err.is_definitive_failure() {
+                    let mut failed_tx = pending_tx;
+                    failed_tx.status = TransactionStatus::Failed;
+                    let _ = wallet.localstore.add_transaction(failed_tx).await;
+                    rollback_staged_htlc_refund(
+                        wallet,
+                        existing_by_y,
+                        newly_inserted_ys,
+                        Some(&operation_id),
+                    )
+                    .await;
+                }
+                // On ambiguous failure, preserve the `SwapRequested` saga,
+                // `State::Pending` inputs, and `Pending` tx so
+                // `recover_incomplete_sagas()` cleanly resolves or deletes them.
+                return Err(cdk_err_to_engine(
+                    "Failed to reclaim expired HTLC token",
+                    err,
+                ));
+            }
+        };
+
+        // Step 9: Validate response signatures BEFORE unblinding or deleting saga.
+        // On invalid response, leave saga intact because the mint may have already
+        // spent the inputs.
+        validate_swap_response_signatures(
+            wallet,
+            &swap_response.signatures,
+            &premint.blinded_messages(),
+        )
+        .await
+        .map_err(|e| cdk_err_to_engine("Mint response signature validation failed", e))?;
+
+        let recv_proofs = cdk::dhke::construct_proofs(
+            swap_response.signatures,
+            premint.rs(),
+            premint.secrets(),
+            &active_keys,
+        )
+        .map_err(|e| {
+            CashuEngineError::generic(format!("Failed constructing reclaimed HTLC proofs: {e}"))
+        })?;
+
+        let new_proofs: Vec<CashuProofDto> = recv_proofs.iter().map(cdk_proof_to_dto).collect();
+        let amount_received: u64 = recv_proofs
+            .iter()
+            .map(|p| u64::from(p.amount))
+            .fold(0u64, u64::saturating_add);
+        let actual_fee = proofs_amount
+            .checked_sub(Amount::from(amount_received))
+            .unwrap_or(fee_breakdown.total);
+
+        let recv_proof_infos: Vec<ProofInfo> = recv_proofs
+            .into_iter()
+            .zip(&premint.secrets)
+            .map(|(proof, pm)| {
+                ProofInfo::new(
+                    proof,
+                    wallet.mint_url.clone(),
+                    State::Unspent,
+                    wallet.unit.clone(),
+                )
+                .map(|info| match pm.derivation_index {
+                    Some(idx) => info.with_derivation_index(idx),
+                    None => info,
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| {
+                CashuEngineError::generic(format!("Failed wrapping reclaimed HTLC proofs: {e}"))
+            })?;
+
+        wallet
+            .localstore
+            .update_proofs(recv_proof_infos, input_ys)
+            .await
+            .map_err(|e| {
+                CashuEngineError::new(
+                    CashuErrorKind::Database,
+                    format!("Failed saving reclaimed HTLC proofs to localstore: {e}"),
+                )
+            })?;
+
+        let mut completed_tx = pending_tx;
+        completed_tx.amount = Amount::from(amount_received);
+        completed_tx.fee = actual_fee;
+        completed_tx.status = TransactionStatus::Completed;
+        let _ = wallet.localstore.add_transaction(completed_tx).await;
+
+        if let Err(e) = wallet.localstore.delete_saga(&operation_id).await {
+            log::warn!(
+                "Failed deleting completed HTLC receive saga {operation_id}: {e} (will clean up on recovery)"
+            );
+        }
 
         Ok(CashuWorkerResponse::ReceiveResult {
             result: CashuReceiveResultDto {
@@ -2082,49 +2626,81 @@ impl CashuEngineHost {
         })
     }
 
+    async fn recover_mint_quote_with_key_search(
+        wallet: &Wallet,
+        quote_id: &str,
+        method: PaymentMethod,
+    ) -> Result<MintQuote, CashuEngineError> {
+        let current_counter = wallet
+            .localstore
+            .increment_derivation_counter(NUT20_QUOTE_COUNTER_NAMESPACE, 0)
+            .await
+            .unwrap_or(0);
+        let requires_signing_key = !method.is_bolt11()
+            || wallet
+                .load_mint_info()
+                .await
+                .map(|info| info.nuts.nut20.supported)
+                .unwrap_or(true);
+        let search_limits = nut20_key_search_limits(current_counter);
+        let mut recovered = None;
+        for limit in search_limits {
+            let quote = wallet
+                .fetch_mint_quote_with_key_search(quote_id, Some(method.clone()), limit)
+                .await
+                .map_err(|e| cdk_err_to_engine("Failed to check quote state", e))?;
+            let has_key = quote.secret_key.is_some();
+            recovered = Some(quote);
+            if has_key || !requires_signing_key {
+                break;
+            }
+        }
+        recovered.ok_or_else(|| {
+            CashuEngineError::new(
+                CashuErrorKind::UnknownQuote,
+                "Failed to recover mint quote",
+            )
+        })
+    }
+
     async fn handle_check_mint_quote_status(
         &mut self,
         mint_url: &str,
         quote_id: &str,
         key_search_method: Option<&str>,
+        unit_hint: Option<&str>,
     ) -> Result<CashuWorkerResponse, CashuEngineError> {
-        let wallet = self.get_or_add_wallet_sat(mint_url).await?;
+        let resolved_unit = self.resolve_mint_quote_unit(quote_id, unit_hint).await;
+        let wallet = self.get_or_create_wallet(mint_url, &resolved_unit).await?;
         match wallet.check_mint_quote_status(quote_id).await {
-            Ok(quote) => Ok(CashuWorkerResponse::MintQuote {
-                quote: mint_quote_to_dto(&quote, mint_url),
-            }),
-            Err(cdk::Error::UnknownQuote) if key_search_method.is_some() => {
-                let method = parse_mint_quote_payment_method(key_search_method.unwrap_or("bolt11"));
-                let current_counter = wallet
-                    .localstore
-                    .increment_derivation_counter(NUT20_QUOTE_COUNTER_NAMESPACE, 0)
-                    .await
-                    .unwrap_or(0);
-                let requires_signing_key = !method.is_bolt11()
-                    || wallet
-                        .load_mint_info()
-                        .await
-                        .map(|info| info.nuts.nut20.supported)
-                        .unwrap_or(true);
-                let search_limits = nut20_key_search_limits(current_counter);
-                let mut recovered = None;
-                for limit in search_limits {
-                    let quote = wallet
-                        .fetch_mint_quote_with_key_search(quote_id, Some(method.clone()), limit)
-                        .await
-                        .map_err(|e| cdk_err_to_engine("Failed to check quote state", e))?;
-                    let has_key = quote.secret_key.is_some();
-                    recovered = Some(quote);
-                    if has_key || !requires_signing_key {
-                        break;
+            Ok(quote) => {
+                if quote.secret_key.is_none() && key_search_method.is_some() {
+                    let requires_signing_key = !quote.payment_method.is_bolt11()
+                        || wallet
+                            .load_mint_info()
+                            .await
+                            .map(|info| info.nuts.nut20.supported)
+                            .unwrap_or(true);
+                    if requires_signing_key {
+                        let recovered = Self::recover_mint_quote_with_key_search(
+                            &wallet,
+                            quote_id,
+                            quote.payment_method.clone(),
+                        )
+                        .await?;
+                        return Ok(CashuWorkerResponse::MintQuote {
+                            quote: mint_quote_to_dto(&recovered, mint_url),
+                        });
                     }
                 }
-                let recovered = recovered.ok_or_else(|| {
-                    CashuEngineError::new(
-                        CashuErrorKind::UnknownQuote,
-                        "Failed to recover mint quote",
-                    )
-                })?;
+                Ok(CashuWorkerResponse::MintQuote {
+                    quote: mint_quote_to_dto(&quote, mint_url),
+                })
+            }
+            Err(cdk::Error::UnknownQuote) if key_search_method.is_some() => {
+                let method = parse_mint_quote_payment_method(key_search_method.unwrap_or("bolt11"));
+                let recovered =
+                    Self::recover_mint_quote_with_key_search(&wallet, quote_id, method).await?;
                 Ok(CashuWorkerResponse::MintQuote {
                     quote: mint_quote_to_dto(&recovered, mint_url),
                 })
@@ -2164,24 +2740,28 @@ impl CashuEngineHost {
             .checked_add(fee_reserve)
             .ok_or_else(|| CashuEngineError::generic("Melt amount + fee reserve overflow"))?;
 
+        let now = crate::now_secs();
         let keysets = wallet
             .keysets(KeysetLoadPolicy::CacheThenNetwork)
             .await
             .map_err(|e| cdk_err_to_engine("Failed to load mint keysets", e))?;
-        let active_keyset_ids: Vec<Id> = keysets
+        let unexpired_active: Vec<_> = keysets
             .iter()
-            .filter(|k| k.active == Some(true))
-            .map(|k| k.id)
+            .filter(|k| {
+                k.active == Some(true)
+                    && !k.final_expiry.is_some_and(|exp| exp > 0 && exp <= now)
+            })
             .collect();
+        let active_keyset_ids: Vec<Id> = unexpired_active.iter().map(|k| k.id).collect();
         let fees_and_amounts = wallet
             .get_keyset_fees_and_amounts()
             .await
             .map_err(|e| cdk_err_to_engine("Failed to load keyset fees", e))?;
-        let active_id = wallet
-            .active_keyset()
-            .await
+        let active_id = unexpired_active
+            .iter()
+            .min_by_key(|k| k.input_fee_ppk)
             .map(|k| k.id)
-            .map_err(|e| cdk_err_to_engine("Mint has no active keysets", e))?;
+            .ok_or_else(|| CashuEngineError::generic("Mint has no active unexpired keysets"))?;
         let active_fee_and_amounts = fees_and_amounts
             .get(&active_id)
             .ok_or_else(|| CashuEngineError::generic("Missing fee schedule for active keyset"))?;
@@ -2256,6 +2836,7 @@ impl CashuEngineHost {
                 total_fee,
                 total_max_fee,
                 total_deducted,
+                unit: normalize_cashu_unit(&quote_unit),
             },
         })
     }
@@ -2265,13 +2846,20 @@ impl CashuEngineHost {
         mint_url: &str,
         quote_id: &str,
         proofs: &[CashuProofDto],
+        unit_hint: Option<&str>,
     ) -> Result<CashuWorkerResponse, CashuEngineError> {
         let norm_mint = normalize_mint_url(mint_url);
+        let resolved_unit = self.resolve_melt_quote_unit(quote_id, unit_hint).await;
+        if is_auth_unit(&resolved_unit) {
+            return Err(CashuEngineError::generic(
+                "Cannot execute monetary melt for auth unit",
+            ));
+        }
         if !proofs.is_empty() {
-            self.inject_proofs_inner(&norm_mint, "sat", proofs, true)
+            self.inject_proofs_inner(&norm_mint, &resolved_unit, proofs, true)
                 .await?;
         }
-        let wallet = self.get_or_add_wallet_sat(&norm_mint).await?;
+        let wallet = self.get_or_create_wallet(&norm_mint, &resolved_unit).await?;
         let prepared = wallet
             .prepare_melt(quote_id, HashMap::new())
             .await
@@ -2282,7 +2870,7 @@ impl CashuEngineHost {
             .map_err(|e| cdk_err_to_engine("Failed to confirm melt", e))?;
         let state = cdk_melt_state_to_dto(finalized.state());
         let non_spent = if state == CashuMeltQuoteState::Paid {
-            self.non_spent_partition(&norm_mint, "sat").await?
+            self.non_spent_partition(&norm_mint, &resolved_unit).await?
         } else {
             CashuNonSpentPartitionDto::default()
         };
@@ -2293,6 +2881,7 @@ impl CashuEngineHost {
                 fee_paid: u64::from(finalized.fee_paid()),
                 preimage: finalized.payment_proof().map(str::to_string),
                 non_spent,
+                unit: resolved_unit,
             },
         })
     }
@@ -2301,16 +2890,27 @@ impl CashuEngineHost {
         &self,
         legs: Vec<CashuMppLegInput>,
     ) -> Result<CashuWorkerResponse, CashuEngineError> {
-        let repo = self.require_repo()?;
         let mut wallets = Vec::with_capacity(legs.len());
         for leg in legs {
             let norm = normalize_mint_url(&leg.mint_url);
-            let parsed = parse_mint_url(&norm)?;
-            let wallet = repo
-                .get_wallet(&parsed, &CurrencyUnit::Sat)
+            let leg_unit = self
+                .resolve_melt_quote_unit(&leg.quote_id, Some(&leg.unit))
+                .await;
+            if is_auth_unit(&leg_unit) {
+                return Err(CashuEngineError::generic(
+                    "Cannot execute MPP melt for auth unit",
+                ));
+            }
+            let wallet = self
+                .get_or_create_wallet(&norm, &leg_unit)
                 .await
-                .map_err(|e| cdk_err_to_engine(&format!("MPP: wallet not found for {norm}"), e))?;
-            wallets.push((norm, leg.quote_id, wallet));
+                .map_err(|e| {
+                    CashuEngineError::new(
+                        e.kind,
+                        format!("MPP: wallet not found for {norm} ({leg_unit}): {}", e.message),
+                    )
+                })?;
+            wallets.push((norm, leg.quote_id, leg_unit, wallet));
         }
 
         // Prepare all legs first; roll back any already-prepared leg on error so
@@ -2318,18 +2918,25 @@ impl CashuEngineHost {
         let mut prepared_melts: Vec<(
             String,
             String,
+            String,
             Vec<CashuProofDto>,
             cdk::wallet::PreparedMelt<'_>,
         )> = Vec::with_capacity(wallets.len());
-        for (norm, quote_id, wallet) in &wallets {
+        for (norm, quote_id, leg_unit, wallet) in &wallets {
             match wallet.prepare_melt(quote_id, HashMap::new()).await {
                 Ok(prepared) => {
                     let proofs_used: Vec<CashuProofDto> =
                         prepared.proofs().iter().map(cdk_proof_to_dto).collect();
-                    prepared_melts.push((norm.clone(), quote_id.clone(), proofs_used, prepared));
+                    prepared_melts.push((
+                        norm.clone(),
+                        quote_id.clone(),
+                        leg_unit.clone(),
+                        proofs_used,
+                        prepared,
+                    ));
                 }
                 Err(e) => {
-                    for (prev_mint, _, _, prev) in prepared_melts {
+                    for (prev_mint, _, _, _, prev) in prepared_melts {
                         if let Err(cancel_err) = prev.cancel().await {
                             log::warn!(
                                 "MPP rollback: failed to cancel prepared melt for {prev_mint}: {cancel_err}"
@@ -2346,9 +2953,8 @@ impl CashuEngineHost {
 
         // Confirm all legs simultaneously with `join_all` so Mint 1 never
         // deadlocks waiting for Mint 2's partial HTLC.
-        let confirm_futures = prepared_melts
-            .into_iter()
-            .map(|(norm, quote_id, proofs_used, prepared)| async move {
+        let confirm_futures = prepared_melts.into_iter().map(
+            |(norm, quote_id, leg_unit, proofs_used, prepared)| async move {
                 match prepared.confirm().await {
                     Ok(finalized) => CashuMppLegResult {
                         mint_url: norm,
@@ -2359,6 +2965,7 @@ impl CashuEngineHost {
                         preimage: finalized.payment_proof().map(str::to_string),
                         error: None,
                         proofs_used,
+                        unit: leg_unit,
                     },
                     Err(e) => CashuMppLegResult {
                         mint_url: norm.clone(),
@@ -2369,9 +2976,11 @@ impl CashuEngineHost {
                         preimage: None,
                         error: Some(format!("MPP confirm failed for {norm}: {e}")),
                         proofs_used,
+                        unit: leg_unit,
                     },
                 }
-            });
+            },
+        );
         let results = futures::future::join_all(confirm_futures).await;
         Ok(CashuWorkerResponse::MppMeltResults { legs: results })
     }
@@ -2379,11 +2988,18 @@ impl CashuEngineHost {
     async fn handle_select_onchain_melt_quote(
         &mut self,
         mint_url: &str,
+        unit: &str,
         address: &str,
         amount_sats: u64,
         fee_option: &CashuOnchainFeeOptionDto,
     ) -> Result<CashuWorkerResponse, CashuEngineError> {
-        let wallet = self.get_or_add_wallet_sat(mint_url).await?;
+        let norm_unit = normalize_cashu_unit(unit);
+        if is_auth_unit(&norm_unit) {
+            return Err(CashuEngineError::generic(
+                "Cannot select on-chain melt quote for auth unit",
+            ));
+        }
+        let wallet = self.get_or_create_wallet(mint_url, &norm_unit).await?;
         let quotes = wallet
             .quote_onchain_melt_options(address, Amount::from(amount_sats), None)
             .await
@@ -2592,11 +3208,16 @@ impl CashuEngineHost {
     }
 
     /// CDK 0.18.8 PR #2968 workaround: release any `MintQuote` whose
-    /// `used_by_operation` references a saga ID no longer in `get_incomplete_sagas()`.
-    async fn release_orphaned_mint_quote_reservations(&self) {
+    /// `used_by_operation` references a saga ID no longer in `get_incomplete_sagas()`,
+    /// optionally scoped strictly to `mint_url` (normalized).
+    async fn release_orphaned_mint_quote_reservations(&self, mint_url: Option<&str>) {
         let Some(ls) = &self.localstore else {
             return;
         };
+        let mint_filter = mint_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(normalize_mint_url);
         let db = ls.erased();
         let active_sagas: HashSet<uuid::Uuid> = match db.get_incomplete_sagas().await {
             Ok(sagas) => sagas.into_iter().map(|s| s.id).collect(),
@@ -2614,6 +3235,11 @@ impl CashuEngineHost {
         };
         let mut released_ops: HashSet<uuid::Uuid> = HashSet::new();
         for quote in quotes {
+            if let Some(ref target_mint) = mint_filter
+                && !mint_matches(&quote.mint_url.to_string(), target_mint)
+            {
+                continue;
+            }
             if let Some(ref op_str) = quote.used_by_operation
                 && let Ok(op_id) = uuid::Uuid::parse_str(op_str)
                 && !active_sagas.contains(&op_id)
@@ -2642,78 +3268,60 @@ impl CashuEngineHost {
             .filter(|w| mint_matches(&w.mint_url.to_string(), &norm))
             .collect();
         let mut out = CashuMintedQuotesDto::default();
+        let mut minted_by_unit_map: HashMap<String, u64> = HashMap::new();
         let db = self.require_localstore()?.erased();
         for wallet in wallets {
+            if wallet.unit == CurrencyUnit::Auth {
+                continue;
+            }
+            let unit_norm = normalize_cashu_unit(&wallet.unit.to_string());
+            if is_auth_unit(&unit_norm) {
+                continue;
+            }
             let pre_secrets: HashSet<String> = wallet
                 .get_unspent_proofs()
                 .await
                 .map(|ps| ps.into_iter().map(|p| p.secret.to_string()).collect())
                 .unwrap_or_default();
-            let mut wallet_minted_sats = 0u64;
+            let mut wallet_minted = 0u64;
             match wallet.mint_unissued_quotes().await {
                 Ok(amount) => {
-                    wallet_minted_sats = wallet_minted_sats.saturating_add(u64::from(amount));
+                    wallet_minted = wallet_minted.saturating_add(u64::from(amount));
                 }
                 Err(e) => {
-                    log::warn!("Mint pending quotes failed for {}: {e}", wallet.mint_url);
+                    log::warn!(
+                        "Mint pending quotes failed for {} ({unit_norm}): {e}",
+                        wallet.mint_url
+                    );
                 }
             }
-            // CDK 0.18.8 PR #2814 workaround strictly for native `cdk-redb`:
-            // Web's `IndexedDbDatabase::get_unissued_mint_quotes` already covers
-            // partially-issued and non-BOLT11 quotes, so running this on Web would
-            // double-poll every historical non-BOLT11 quote. On native `cdk-redb`,
-            // `get_unissued_mint_quotes` covers `amount_issued == 0 || BOLT12`, so
-            // only supplement quotes it skipped (`amount_issued > 0`, non-BOLT12,
-            // and either partially issued or unexpired reusable non-BOLT11).
-            #[cfg(feature = "native")]
-            if let Ok(all_quotes) = db.get_mint_quotes().await {
-                let now = crate::now_secs();
-                for quote in all_quotes {
-                    if quote.mint_url != wallet.mint_url || quote.unit != wallet.unit {
-                        continue;
-                    }
-                    let covered_by_redb = quote.amount_issued == Amount::ZERO
-                        || quote.payment_method == PaymentMethod::BOLT12;
-                    if covered_by_redb {
-                        continue;
-                    }
-                    let has_unminted_balance = quote.amount_paid > quote.amount_issued;
-                    let unexpired_reusable = !quote.payment_method.is_bolt11()
-                        && (quote.expiry == 0 || quote.expiry > now);
-                    if !has_unminted_balance && !unexpired_reusable {
-                        continue;
-                    }
-                    if let Ok(status) = wallet.check_mint_quote_status(&quote.id).await
-                        && (status.state == MintQuoteState::Paid
-                            || status.amount_paid > status.amount_issued)
-                        && let Ok(proofs) = wallet.mint(&quote.id, SplitTarget::default(), None).await
-                    {
-                        let sats: u64 = proofs
-                            .iter()
-                            .map(|p| u64::from(p.amount))
-                            .fold(0u64, u64::saturating_add);
-                        wallet_minted_sats = wallet_minted_sats.saturating_add(sats);
-                    }
-                }
-            }
+            // Both Web `IndexedDbDatabase` and native `PreservingRedbDatabase`
+            // implement CDK PR #2814 in `get_unissued_mint_quotes`, so
+            // `wallet.mint_unissued_quotes()` above already covers unpaid,
+            // partially-issued (`amount_paid > amount_issued`), BOLT12, and
+            // NUT-30 on-chain quotes without double-polling.
             // Populate `completed_quote_ids` from authoritative POST-mint quote
-            // state in localstore (not pre-mint status) so quotes minted via
-            // `wallet.mint_unissued_quotes()` or the native supplement are pruned.
+            // state in localstore (not pre-mint status), preserving unexpired
+            // reusable BOLT12 and NUT-30 on-chain mint quotes.
             if let Ok(post_quotes) = db.get_mint_quotes().await {
+                let now = crate::now_secs();
                 for q in post_quotes {
                     if q.mint_url != wallet.mint_url || q.unit != wallet.unit {
                         continue;
                     }
-                    if q.state == MintQuoteState::Issued
-                        && q.amount_paid <= q.amount_issued
+                    if is_mint_quote_completed_for_pruning(&q, now)
                         && !out.completed_quote_ids.contains(&q.id)
                     {
                         out.completed_quote_ids.push(q.id);
                     }
                 }
             }
-            if wallet_minted_sats > 0 {
-                out.total_sats = out.total_sats.saturating_add(wallet_minted_sats);
+            if wallet_minted > 0 {
+                if unit_norm == "sat" {
+                    out.total_sats = out.total_sats.saturating_add(wallet_minted);
+                }
+                let entry = minted_by_unit_map.entry(unit_norm.clone()).or_insert(0);
+                *entry = entry.saturating_add(wallet_minted);
                 if let Ok(post_proofs) = wallet.get_unspent_proofs().await {
                     let newly_minted: Vec<CashuProofDto> = post_proofs
                         .iter()
@@ -2721,16 +3329,18 @@ impl CashuEngineHost {
                         .map(cdk_proof_to_dto)
                         .collect();
                     if !newly_minted.is_empty() {
-                        out.minted_proofs
-                            .push((wallet.unit.to_string(), newly_minted));
+                        out.minted_proofs.push((unit_norm, newly_minted));
                     }
                 }
             }
         }
+        out.minted_by_unit = minted_by_unit_map.into_iter().collect();
+        out.minted_by_unit
+            .sort_by_key(|(u, _)| cashu_unit_sort_key(u));
         Ok(CashuWorkerResponse::MintedQuotes { result: out })
     }
 
-    /// NUT-09 deterministic proof restore across all unit wallets of `mint_url`
+    /// NUT-09 deterministic proof restore across all non-`auth` unit wallets of `mint_url`
     /// with CDK 0.18.8 commit `fdae41d22` safeguard (preserves non-unspent proof
     /// states & `used_by_operation` across `restore_with_opts()`).
     async fn handle_restore_wallet_proofs(
@@ -2738,20 +3348,94 @@ impl CashuEngineHost {
         mint_url: &str,
     ) -> Result<CashuWorkerResponse, CashuEngineError> {
         let norm = normalize_mint_url(mint_url);
+        let parsed = parse_mint_url(&norm)?;
         let repo = self.require_repo()?;
-        let mut wallets: Vec<Wallet> = repo
-            .get_wallets()
-            .await
-            .into_iter()
-            .filter(|w| mint_matches(&w.mint_url.to_string(), &norm))
-            .collect();
+        let db = self.require_localstore()?.erased();
+
+        // Discover all non-`auth` units advertised by this mint (already-loaded wallets,
+        // localstore mint info / keysets, and live mint info / keysets) so fresh-device
+        // NUT-09 seed restore recovers `usd`/`eur`/`msat` proofs alongside `sat`.
+        let mut units_to_restore: HashSet<String> = HashSet::new();
+        for w in repo.get_wallets().await {
+            if mint_matches(&w.mint_url.to_string(), &norm) && w.unit != CurrencyUnit::Auth {
+                let u = normalize_cashu_unit(&w.unit.to_string());
+                if !is_auth_unit(&u) {
+                    units_to_restore.insert(u);
+                }
+            }
+        }
+        if let Ok(Some(info)) = db.get_mint(parsed.clone()).await {
+            for u in info.supported_units() {
+                if *u != CurrencyUnit::Auth {
+                    let norm_u = normalize_cashu_unit(&u.to_string());
+                    if !is_auth_unit(&norm_u) {
+                        units_to_restore.insert(norm_u);
+                    }
+                }
+            }
+        }
+        if let Ok(Some(keysets)) = db.get_mint_keysets(parsed.clone()).await {
+            for ks in keysets {
+                if ks.unit != CurrencyUnit::Auth {
+                    let norm_u = normalize_cashu_unit(&ks.unit.to_string());
+                    if !is_auth_unit(&norm_u) {
+                        units_to_restore.insert(norm_u);
+                    }
+                }
+            }
+        }
+        if let Ok(info) = repo.fetch_mint_info(&parsed).await {
+            for u in info.supported_units() {
+                if *u != CurrencyUnit::Auth {
+                    let norm_u = normalize_cashu_unit(&u.to_string());
+                    if !is_auth_unit(&norm_u) {
+                        units_to_restore.insert(norm_u);
+                    }
+                }
+            }
+        }
+        if let Ok(client) = read_only_mint_http_client(&parsed, self.proxy_url.as_deref())
+            && let Ok(ks_resp) = client.get_mint_keysets().await
+        {
+            for ks in ks_resp.keysets {
+                if ks.unit != CurrencyUnit::Auth {
+                    let norm_u = normalize_cashu_unit(&ks.unit.to_string());
+                    if !is_auth_unit(&norm_u) {
+                        units_to_restore.insert(norm_u);
+                    }
+                }
+            }
+        }
+        if units_to_restore.is_empty() {
+            units_to_restore.insert("sat".to_string());
+        }
+        let mut sorted_units: Vec<String> = units_to_restore.into_iter().collect();
+        sorted_units.sort_by_key(|u| cashu_unit_sort_key(u));
+
+        let mut wallets: Vec<Wallet> = Vec::with_capacity(sorted_units.len());
+        for u in &sorted_units {
+            match self.get_or_create_wallet(&norm, u).await {
+                Ok(w) => wallets.push(w),
+                Err(e) => {
+                    log::warn!("Failed instantiating wallet ({norm}, {u}) for restore: {e}");
+                }
+            }
+        }
         if wallets.is_empty() {
             wallets.push(self.get_or_add_wallet_sat(&norm).await?);
         }
-        let db = self.require_localstore()?.erased();
+
         let mut out = CashuMintRestoreDto::default();
+        let mut unspent_by_unit_map: HashMap<String, u64> = HashMap::new();
 
         for wallet in wallets {
+            if wallet.unit == CurrencyUnit::Auth {
+                continue;
+            }
+            let unit_norm = normalize_cashu_unit(&wallet.unit.to_string());
+            if is_auth_unit(&unit_norm) {
+                continue;
+            }
             let preserved_non_unspent: HashMap<
                 CdkPublicKey,
                 (State, Option<uuid::Uuid>, String),
@@ -2786,7 +3470,7 @@ impl CashuEngineHost {
             let recovered = match wallet.restore_with_opts(NUT13Options::default()).await {
                 Ok(r) => r,
                 Err(e) => {
-                    out.errors.push(format!("{norm} ({}): {e}", wallet.unit));
+                    out.errors.push(format!("{norm} ({unit_norm}): {e}"));
                     continue;
                 }
             };
@@ -2819,7 +3503,7 @@ impl CashuEngineHost {
                 .values()
                 .map(|(_, _, sec)| sec.as_str())
                 .collect();
-            let mut restored_unspent_sats = 0u64;
+            let mut restored_unspent = 0u64;
             if let Ok(post_proofs) = wallet.get_unspent_proofs().await {
                 let newly_restored: Vec<CashuProofDto> = post_proofs
                     .iter()
@@ -2829,25 +3513,32 @@ impl CashuEngineHost {
                     })
                     .map(cdk_proof_to_dto)
                     .collect();
-                restored_unspent_sats = newly_restored
+                restored_unspent = newly_restored
                     .iter()
                     .map(|p| p.amount)
                     .fold(0u64, u64::saturating_add);
                 if !newly_restored.is_empty() {
                     out.restored_by_unit
-                        .push((wallet.unit.to_string(), newly_restored));
+                        .push((unit_norm.clone(), newly_restored));
                 }
             }
-            let amount = if restored_unspent_sats > 0 {
-                restored_unspent_sats
-            } else if preserved_non_unspent.is_empty() {
-                u64::from(recovered.unspent)
-            } else {
-                0
-            };
-            out.total_unspent_sats = out.total_unspent_sats.saturating_add(amount);
+            if restored_unspent > 0 {
+                let entry = unspent_by_unit_map.entry(unit_norm.clone()).or_insert(0);
+                *entry = entry.saturating_add(restored_unspent);
+            }
+            if unit_norm == "sat" {
+                out.total_unspent_sats = out
+                    .total_unspent_sats
+                    .saturating_add(restored_unspent);
+                out.total_scanned_unspent_sats = out
+                    .total_scanned_unspent_sats
+                    .saturating_add(u64::from(recovered.unspent));
+            }
         }
 
+        out.unspent_by_unit = unspent_by_unit_map.into_iter().collect();
+        out.unspent_by_unit
+            .sort_by_key(|(u, _)| cashu_unit_sort_key(u));
         Ok(CashuWorkerResponse::MintRestore { result: out })
     }
 
@@ -2883,6 +3574,7 @@ impl CashuEngineHost {
                     memo,
                     created_at: saga.created_at,
                     is_bearer,
+                    unit: normalize_cashu_unit(&saga.unit.to_string()),
                 });
             }
         }
@@ -2916,15 +3608,19 @@ impl CashuEngineHost {
         };
         let mut txs = Vec::new();
         for wallet in repo.get_wallets().await {
+            if wallet.unit == CurrencyUnit::Auth {
+                continue;
+            }
             if let Ok(list) = wallet.list_transactions(None).await {
                 for tx in list {
                     if tx.status != TransactionStatus::Pending {
                         continue;
                     }
                     txs.push(CashuNativePendingTxDto {
-                        mint_url: wallet.mint_url.to_string(),
+                        mint_url: normalize_mint_url(&wallet.mint_url.to_string()),
                         quote_id: tx.quote_id,
                         direction_incoming: tx.direction == TransactionDirection::Incoming,
+                        unit: normalize_cashu_unit(&tx.unit.to_string()),
                     });
                 }
             }
@@ -3077,18 +3773,96 @@ impl CashuEngineHost {
         })
     }
 
-    async fn ensure_mint_added(&self, mint_url: &str) -> Result<(), CashuEngineError> {
+    async fn handle_add_mint(
+        &self,
+        mint_url: &str,
+        explicit_units: &[String],
+    ) -> Result<(), CashuEngineError> {
         let repo = self.require_repo()?;
-        let parsed = parse_mint_url(&normalize_mint_url(mint_url))?;
-        if !repo.has_mint(&parsed).await {
+        let norm = normalize_mint_url(mint_url);
+        let parsed = parse_mint_url(&norm)?;
+        let mut units: HashSet<CurrencyUnit> = HashSet::new();
+        for raw in explicit_units {
+            let norm_u = normalize_cashu_unit(raw);
+            if !is_auth_unit(&norm_u) {
+                let parsed_u = parse_currency_unit(&norm_u);
+                if parsed_u != CurrencyUnit::Auth {
+                    units.insert(parsed_u);
+                }
+            }
+        }
+        if units.is_empty() {
+            let cached_info = if let Ok(ls) = self.require_localstore() {
+                ls.erased().get_mint(parsed.clone()).await.ok().flatten()
+            } else {
+                None
+            };
+            let info_opt = match cached_info {
+                Some(info) => Some(info),
+                None => repo.fetch_mint_info(&parsed).await.ok(),
+            };
+            if let Some(info) = info_opt {
+                for u in info.supported_units() {
+                    if *u != CurrencyUnit::Auth && !is_auth_unit(&u.to_string()) {
+                        units.insert(u.clone());
+                    }
+                }
+            }
+            if let Ok(ls) = self.require_localstore()
+                && let Ok(Some(keysets)) = ls.erased().get_mint_keysets(parsed.clone()).await
+            {
+                for ks in keysets {
+                    if ks.unit != CurrencyUnit::Auth && !is_auth_unit(&ks.unit.to_string()) {
+                        units.insert(ks.unit);
+                    }
+                }
+            }
+        }
+        if units.is_empty() {
+            units.insert(CurrencyUnit::Sat);
+        }
+        for unit in units {
+            if repo.get_wallet(&parsed, &unit).await.is_ok() {
+                continue;
+            }
             let cfg = wallet_config_for_mint(&parsed);
             // Offline-capable wallet registration so offline balance/proof reads
             // and unreachable mints never block or fail with UnknownWallet.
-            repo.get_or_create_wallet(parsed, CurrencyUnit::Sat, Some(cfg))
+            repo.get_or_create_wallet(parsed.clone(), unit, Some(cfg))
                 .await
                 .map_err(|e| cdk_err_to_engine("Failed to add mint", e))?;
         }
         Ok(())
+    }
+
+    async fn resolve_mint_quote_unit(&self, quote_id: &str, hint: Option<&str>) -> String {
+        if let Ok(ls) = self.require_localstore()
+            && let Ok(Some(q)) = ls.erased().get_mint_quote(quote_id).await
+            && q.unit != CurrencyUnit::Auth
+        {
+            let norm = normalize_cashu_unit(&q.unit.to_string());
+            if !is_auth_unit(&norm) {
+                return norm;
+            }
+        }
+        hint.map(normalize_cashu_unit)
+            .filter(|u| !is_auth_unit(u))
+            .unwrap_or_else(|| "sat".to_string())
+    }
+
+    async fn resolve_melt_quote_unit(&self, quote_id: &str, hint: Option<&str>) -> String {
+        if let Ok(ls) = self.require_localstore()
+            && let Ok(Some(q)) = ls.erased().get_melt_quote(quote_id).await
+            && q.unit != CurrencyUnit::Auth
+        {
+            let norm = normalize_cashu_unit(&q.unit.to_string());
+            if !is_auth_unit(&norm) {
+                return norm;
+            }
+        }
+        hint.map(normalize_cashu_unit)
+            .filter(|u| !is_auth_unit(u))
+            .unwrap_or_else(|| "sat".to_string())
     }
 
     async fn get_wallet(&self, mint_url: &str, unit: &str) -> Result<Wallet, CashuEngineError> {
@@ -3156,10 +3930,6 @@ impl CashuEngineHost {
             return Ok(w);
         }
         self.get_or_create_wallet(mint_url, "sat").await
-    }
-
-    async fn get_wallet_sat(&self, mint_url: &str) -> Result<Wallet, CashuEngineError> {
-        self.get_wallet(mint_url, "sat").await
     }
 
     async fn get_or_add_wallet_sat(&self, mint_url: &str) -> Result<Wallet, CashuEngineError> {
@@ -3571,6 +4341,7 @@ fn spec_to_spending_conditions(
     let pubkeys = spec
         .pubkeys_hex
         .as_ref()
+        .filter(|list| !list.is_empty())
         .map(|list| {
             list.iter()
                 .map(|h| {
@@ -3583,6 +4354,7 @@ fn spec_to_spending_conditions(
     let refund_keys = spec
         .refund_keys_hex
         .as_ref()
+        .filter(|list| !list.is_empty())
         .map(|list| {
             list.iter()
                 .map(|h| {
@@ -3677,6 +4449,23 @@ fn mint_info_to_dto(mint_info: MintInfo) -> CashuMintInfoDto {
         .methods
         .iter()
         .any(|m| m.method == PaymentMethod::BOLT12);
+    let mint_methods: Vec<(String, String)> = if mint_info.nuts.nut04.disabled {
+        Vec::new()
+    } else {
+        mint_info
+            .nuts
+            .nut04
+            .methods
+            .iter()
+            .filter(|m| m.unit != CurrencyUnit::Auth && !is_auth_unit(&m.unit.to_string()))
+            .map(|m| {
+                (
+                    m.method.to_string().to_ascii_lowercase(),
+                    normalize_cashu_unit(&m.unit.to_string()),
+                )
+            })
+            .collect()
+    };
     let melt_methods: Vec<(String, String)> = if mint_info.nuts.nut05.disabled {
         Vec::new()
     } else {
@@ -3685,14 +4474,48 @@ fn mint_info_to_dto(mint_info: MintInfo) -> CashuMintInfoDto {
             .nut05
             .methods
             .iter()
+            .filter(|m| m.unit != CurrencyUnit::Auth && !is_auth_unit(&m.unit.to_string()))
             .map(|m| {
                 (
                     m.method.to_string().to_ascii_lowercase(),
-                    m.unit.to_string().to_ascii_lowercase(),
+                    normalize_cashu_unit(&m.unit.to_string()),
                 )
             })
             .collect()
     };
+    let mpp_methods: Vec<(String, String)> = mint_info
+        .nuts
+        .nut15
+        .methods
+        .iter()
+        .filter(|m| m.unit != CurrencyUnit::Auth && !is_auth_unit(&m.unit.to_string()))
+        .map(|m| {
+            (
+                m.method.to_string().to_ascii_lowercase(),
+                normalize_cashu_unit(&m.unit.to_string()),
+            )
+        })
+        .collect();
+    let mut unit_set: HashSet<String> = HashSet::new();
+    for (_, u) in mint_methods
+        .iter()
+        .chain(melt_methods.iter())
+        .chain(mpp_methods.iter())
+    {
+        if !is_auth_unit(u) {
+            unit_set.insert(u.clone());
+        }
+    }
+    for u in mint_info.supported_units() {
+        if *u != CurrencyUnit::Auth {
+            let norm = normalize_cashu_unit(&u.to_string());
+            if !is_auth_unit(&norm) {
+                unit_set.insert(norm);
+            }
+        }
+    }
+    let mut supported_units: Vec<String> = unit_set.into_iter().collect();
+    supported_units.sort_by_key(|u| cashu_unit_sort_key(u));
     let contact = mint_info
         .contact
         .unwrap_or_default()
@@ -3712,7 +4535,26 @@ fn mint_info_to_dto(mint_info: MintInfo) -> CashuMintInfoDto {
         supports_onchain_mint,
         supports_onchain_melt,
         supports_bolt12_melt,
+        mint_methods,
         melt_methods,
+        mpp_methods,
+        supported_units,
+    }
+}
+
+/// Returns `true` when a mint quote is safe to mark completed / prune after minting:
+/// - Single-use BOLT11 quotes are completed once `Issued` with no unminted balance.
+/// - Reusable non-BOLT11 quotes (BOLT12 offers, NUT-30 on-chain deposit addresses)
+///   remain active until expired (`expiry > 0 && expiry <= now_secs`) with no
+///   unminted balance (`amount_paid <= amount_issued`).
+fn is_mint_quote_completed_for_pruning(quote: &MintQuote, now_secs: u64) -> bool {
+    if quote.amount_paid > quote.amount_issued {
+        return false;
+    }
+    if quote.payment_method.is_bolt11() {
+        quote.state == MintQuoteState::Issued
+    } else {
+        quote.expiry > 0 && quote.expiry <= now_secs
     }
 }
 
@@ -3727,6 +4569,8 @@ fn mint_quote_to_dto(quote: &MintQuote, mint_url: &str) -> CashuMintQuoteDto {
         amount_issued: u64::from(quote.amount_issued),
         mint_url: normalize_mint_url(mint_url),
         has_secret_key: quote.secret_key.is_some(),
+        payment_method: quote.payment_method.to_string().to_ascii_lowercase(),
+        unit: normalize_cashu_unit(&quote.unit.to_string()),
     }
 }
 
@@ -3740,6 +4584,7 @@ fn melt_quote_to_dto(quote: &MeltQuote, mint_url: &str) -> CashuMeltQuoteDto {
         state: cdk_melt_state_to_dto(quote.state),
         payment_proof: quote.payment_proof.clone(),
         mint_url: normalize_mint_url(mint_url),
+        unit: normalize_cashu_unit(&quote.unit.to_string()),
     }
 }
 
@@ -3778,47 +4623,127 @@ fn extract_p2pk_lock_preview(
     our_pubkeys_hex: &[String],
     signing_keys_hex: &[String],
 ) -> Option<CashuP2pkLockDto> {
-    let our_set: HashSet<String> = our_pubkeys_hex
-        .iter()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .collect();
-    let (mut p2pk_locked, ephemeral_key) = entries.iter().find_map(|(secret, p2pk_e)| {
-        let conditions: Option<SpendingConditions> = (*secret).try_into().ok();
-        let has_p2bk = p2pk_e.is_some();
-        conditions.and_then(|c| {
-            c.pubkeys().and_then(|pks| pks.first().cloned()).map(|pk| {
-                let pk_hex = pk.to_hex();
-                let is_ours = our_set.contains(&pk_hex.to_ascii_lowercase());
-                (
-                    CashuP2pkLockDto {
-                        lock_pubkey_hex: pk_hex,
-                        is_ours,
-                        is_p2bk: has_p2bk,
-                    },
-                    *p2pk_e,
-                )
-            })
-        })
-    })?;
-
-    if !p2pk_locked.is_ours && p2pk_locked.is_p2bk {
-        let signing_keys = parse_signing_keys(signing_keys_hex);
-        let blinded_pubkey = CdkPublicKey::from_hex(&p2pk_locked.lock_pubkey_hex).ok();
-        let is_p2bk_ours = match (blinded_pubkey, ephemeral_key) {
-            (Some(bp), Some(ek)) => signing_keys.iter().any(|sk| {
-                cdk::nuts::nut28::ecdh_kdf(sk, &ek, 0)
-                    .ok()
-                    .and_then(|r| cdk::nuts::nut28::blind_public_key(&sk.public_key(), &r).ok())
-                    .is_some_and(|computed| computed.to_hex() == bp.to_hex())
-            }),
-            _ => false,
-        };
-        if is_p2bk_ours {
-            p2pk_locked.is_ours = true;
+    let signing_keys = parse_signing_keys(signing_keys_hex);
+    let mut our_xonly: HashSet<cdk::secp256k1::XOnlyPublicKey> = HashSet::new();
+    for raw in our_pubkeys_hex {
+        let trimmed = raw.trim();
+        if let Ok(pk) = CdkPublicKey::from_hex(trimmed) {
+            our_xonly.insert(pk.x_only_public_key());
+        } else if let Ok(xonly) = cdk::secp256k1::XOnlyPublicKey::from_str(trimmed) {
+            our_xonly.insert(xonly);
         }
     }
+    for sk in &signing_keys {
+        our_xonly.insert(sk.public_key().x_only_public_key());
+    }
 
-    Some(p2pk_locked)
+    entries.iter().find_map(|(secret, p2pk_e)| {
+        let nut10 = cdk::nuts::nut10::Secret::try_from((*secret).clone()).ok()?;
+        let conditions =
+            Conditions::try_from(nut10.secret_data().tags().cloned().unwrap_or_default()).ok();
+
+        let mut slot_pubkeys: Vec<(u8, CdkPublicKey)> = Vec::new();
+        let mut next_slot: usize = match nut10.kind() {
+            cdk::nuts::nut10::Kind::P2PK => {
+                let data_pk = CdkPublicKey::from_str(nut10.secret_data().data()).ok()?;
+                slot_pubkeys.push((0, data_pk));
+                1
+            }
+            cdk::nuts::nut10::Kind::HTLC => 1,
+        };
+        if let Some(cond) = conditions {
+            if let Some(pks) = cond.pubkeys {
+                for pk in pks {
+                    if next_slot >= cdk::nuts::nut10::MAX_LOCKING_SLOTS {
+                        break;
+                    }
+                    slot_pubkeys.push((next_slot as u8, pk));
+                    next_slot += 1;
+                }
+            }
+            if let Some(rpks) = cond.refund_keys {
+                for pk in rpks {
+                    if next_slot >= cdk::nuts::nut10::MAX_LOCKING_SLOTS {
+                        break;
+                    }
+                    slot_pubkeys.push((next_slot as u8, pk));
+                    next_slot += 1;
+                }
+            }
+        }
+        let (_, first_pk) = slot_pubkeys.first()?;
+        let is_ours = match *p2pk_e {
+            Some(ek) => slot_pubkeys.iter().any(|(slot, pk)| {
+                signing_keys.iter().any(|sk| {
+                    cdk::nuts::nut28::ecdh_kdf(sk, &ek, *slot)
+                        .ok()
+                        .and_then(|r| cdk::nuts::nut28::derive_signing_key_bip340(sk, &r, pk).ok())
+                        .is_some()
+                })
+            }),
+            None => slot_pubkeys
+                .iter()
+                .any(|(_, pk)| our_xonly.contains(&pk.x_only_public_key())),
+        };
+        Some(CashuP2pkLockDto {
+            lock_pubkey_hex: first_pk.to_hex(),
+            is_ours,
+            is_p2bk: p2pk_e.is_some(),
+        })
+    })
+}
+
+async fn rollback_staged_htlc_refund(
+    wallet: &Wallet,
+    existing_by_y: HashMap<CdkPublicKey, ProofInfo>,
+    newly_inserted_ys: Vec<CdkPublicKey>,
+    operation_id: Option<&uuid::Uuid>,
+) {
+    let restored: Vec<ProofInfo> = existing_by_y.into_values().collect();
+    let _ = wallet
+        .localstore
+        .update_proofs(restored, newly_inserted_ys)
+        .await;
+    if let Some(op_id) = operation_id {
+        let _ = wallet.localstore.delete_saga(op_id).await;
+    }
+}
+
+/// Validate mint-returned blind signatures against the requested blinded messages
+/// (count, exact amount, keyset ID, and DLEQ when present).
+async fn validate_swap_response_signatures(
+    wallet: &Wallet,
+    signatures: &[BlindSignature],
+    blinded_messages: &[BlindedMessage],
+) -> Result<(), cdk::Error> {
+    if signatures.len() != blinded_messages.len() {
+        return Err(cdk::Error::InvalidMintResponse(format!(
+            "mint signatures ({}) does not match secrets sent ({})",
+            signatures.len(),
+            blinded_messages.len()
+        )));
+    }
+    for (sig, bm) in signatures.iter().zip(blinded_messages) {
+        if sig.amount != bm.amount {
+            return Err(cdk::Error::InvalidMintResponse(format!(
+                "mint signature amount ({}) does not match requested amount ({})",
+                sig.amount, bm.amount
+            )));
+        }
+        if sig.keyset_id != bm.keyset_id {
+            return Err(cdk::Error::InvalidMintResponse(format!(
+                "mint signature keyset ({}) does not match requested keyset ({})",
+                sig.keyset_id, bm.keyset_id
+            )));
+        }
+        let keys = wallet.keyset(sig.keyset_id).await?.keys;
+        let key = keys.amount_key(sig.amount).ok_or(cdk::Error::AmountKey)?;
+        match sig.verify_dleq(key, bm.blinded_secret) {
+            Ok(_) | Err(nut12::Error::MissingDleqProof) => {}
+            Err(_) => return Err(cdk::Error::CouldNotVerifyDleq),
+        }
+    }
+    Ok(())
 }
 
 fn auto_pad_token_base64(token_string: &str) -> String {
@@ -3923,6 +4848,25 @@ fn collect_nut10_all_pubkeys(proof: &Proof) -> Vec<CdkPublicKey> {
 /// NUT-14 HTLC refund proof (without a preimage). Mirrors upstream CDK's
 /// `ReceiveSaga::prepare` fix (`e5cabc022`) while deduplicating signatures per
 /// x-only pubkey.
+fn p2bk_slot(kind: cdk::nuts::nut10::Kind, index: usize) -> Result<u8, CashuEngineError> {
+    let slot = match kind {
+        cdk::nuts::nut10::Kind::P2PK => index,
+        cdk::nuts::nut10::Kind::HTLC => index.saturating_add(1),
+    };
+    let invalid_slot = || {
+        cdk_err_to_engine(
+            "P2BK proof exceeds maximum locking slots",
+            cdk::Error::NUT11(cdk::nuts::nut11::Error::TooManyPubkeys {
+                slots: slot.saturating_add(1),
+            }),
+        )
+    };
+    if slot >= cdk::nuts::nut10::MAX_LOCKING_SLOTS {
+        return Err(invalid_slot());
+    }
+    u8::try_from(slot).map_err(|_| invalid_slot())
+}
+
 fn presign_and_verify_expired_htlc_proofs(
     proofs: &mut [Proof],
     signing_keys: &[CdkSecretKey],
@@ -3985,6 +4929,12 @@ fn presign_and_verify_expired_htlc_proofs(
             pubkeys.append(&mut refund_pks);
         }
 
+        if proof.p2pk_e.is_some()
+            && let Some(last_index) = pubkeys.len().checked_sub(1)
+        {
+            p2bk_slot(nut10.kind(), last_index)?;
+        }
+
         // Track x-only pubkeys already validly signed to avoid DuplicateSignature.
         let msg = proof.secret.as_bytes().to_vec();
         let mut already_signed = HashSet::new();
@@ -4006,10 +4956,7 @@ fn presign_and_verify_expired_htlc_proofs(
                 continue;
             }
             if let Some(ephemeral_key) = proof.p2pk_e {
-                let slot = match nut10.kind() {
-                    cdk::nuts::nut10::Kind::P2PK => i as u8,
-                    cdk::nuts::nut10::Kind::HTLC => (i + 1) as u8,
-                };
+                let slot = p2bk_slot(nut10.kind(), i)?;
                 for (_, sk) in &unique_keys {
                     if let Ok(r) = cdk::nuts::nut28::ecdh_kdf(sk, &ephemeral_key, slot)
                         && let Ok(derived) =
@@ -4245,9 +5192,11 @@ fn attach_dedup_external_sigs(proofs: &mut [Proof], external_sigs: &[(String, St
 /// on Mostro 2-of-3 escrows where `seller_pk` is required in both `pubkeys` and
 /// `refund_keys`).
 ///
-/// Returns `Ok(true)` when all P2PK proofs are `SigInputs` and pre-signed (caller
-/// must pass `&[]` for `p2pk_signing_keys` to `ReceiveOptions`), or `Ok(false)`
-/// when any proof requires `SigFlag::SigAll` (caller falls back to CDK signing).
+/// Returns `Ok(true)` strictly when NO proof in the batch uses P2BK (`p2pk_e.is_some()`),
+/// `Kind::HTLC`, or `SigFlag::SigAll`, AND at least one `Kind::P2PK` proof actually has
+/// overlapping x-only keys across `{data} ∪ pubkeys ∪ refund_keys` (caller must then pass
+/// `&[]` for `p2pk_signing_keys` to `ReceiveOptions`). Returns `Ok(false)` otherwise so
+/// standard P2PK, P2BK, HTLC, and `SigAll` tokens pass through CDK with full signing keys.
 fn presign_p2pk_proofs_dedup(
     proofs: &mut [Proof],
     signing_keys: &[CdkSecretKey],
@@ -4255,20 +5204,49 @@ fn presign_p2pk_proofs_dedup(
     if signing_keys.is_empty() {
         return Ok(false);
     }
-    // Check up front whether any proof uses SigAll before mutating witnesses.
+    // Upfront scan before mutating any proof witnesses: defer to CDK whenever any
+    // proof uses P2BK, HTLC, or SigAll, or when no P2PK proof has overlapping keys.
+    let mut has_overlapping_p2pk = false;
     for proof in proofs.iter() {
+        if proof.p2pk_e.is_some() {
+            return Ok(false);
+        }
         let Ok(nut10) = cdk::nuts::nut10::Secret::try_from(proof.secret.clone()) else {
             continue;
         };
-        if nut10.kind() != cdk::nuts::nut10::Kind::P2PK {
-            continue;
+        match nut10.kind() {
+            cdk::nuts::nut10::Kind::HTLC => return Ok(false),
+            cdk::nuts::nut10::Kind::P2PK => {}
         }
-        if let Ok(cond) =
+        let Ok(cond) =
             Conditions::try_from(nut10.secret_data().tags().cloned().unwrap_or_default())
-            && cond.sig_flag == SigFlag::SigAll
-        {
+        else {
+            return Ok(false);
+        };
+        if cond.sig_flag == SigFlag::SigAll {
             return Ok(false);
         }
+        let mut seen = HashSet::new();
+        if let Ok(data_pk) = CdkPublicKey::from_str(nut10.secret_data().data()) {
+            seen.insert(data_pk.x_only_public_key());
+        }
+        if let Some(pks) = cond.pubkeys {
+            for pk in pks {
+                if !seen.insert(pk.x_only_public_key()) {
+                    has_overlapping_p2pk = true;
+                }
+            }
+        }
+        if let Some(rpks) = cond.refund_keys {
+            for pk in rpks {
+                if !seen.insert(pk.x_only_public_key()) {
+                    has_overlapping_p2pk = true;
+                }
+            }
+        }
+    }
+    if !has_overlapping_p2pk {
+        return Ok(false);
     }
 
     // Deduplicate caller signing keys by x-only public key (matching NUT-11 verification).
@@ -4316,6 +5294,59 @@ fn presign_p2pk_proofs_dedup(
     }
 
     Ok(true)
+}
+
+/// Detect both exact keyset ID collisions and NUT-13 truncated 31-bit
+/// (`u32::from(Id)`) keyset ID collisions between candidate `new_ids` on
+/// `new_mint_url` and `known_entries` (`(keyset_id, mint_url)`) from any
+/// distinct mint.
+fn find_keyset_collisions(
+    new_mint_url: &str,
+    known_entries: &[(String, String)],
+    new_ids: &[String],
+) -> Vec<(String, String)> {
+    let norm_new = normalize_mint_url(new_mint_url);
+    let mut other_exact: HashMap<String, String> = HashMap::new();
+    let mut other_by_u32: HashMap<u32, (String, String)> = HashMap::new();
+    for (known_id_str, known_mint) in known_entries {
+        if mint_matches(known_mint, &norm_new) {
+            continue;
+        }
+        let norm_known_id = known_id_str.trim().to_ascii_lowercase();
+        other_exact
+            .entry(norm_known_id.clone())
+            .or_insert_with(|| known_mint.clone());
+        if let Ok(parsed_id) = Id::from_str(&norm_known_id) {
+            other_by_u32
+                .entry(u32::from(parsed_id))
+                .or_insert_with(|| (parsed_id.to_string(), known_mint.clone()));
+        }
+    }
+
+    let mut collisions = Vec::new();
+    let mut seen_new_ids: HashSet<String> = HashSet::new();
+    for keyset_id in new_ids {
+        let norm_new_id = keyset_id.trim().to_ascii_lowercase();
+        if !seen_new_ids.insert(norm_new_id.clone()) {
+            continue;
+        }
+        if let Some(existing_mint) = other_exact.get(&norm_new_id) {
+            collisions.push((keyset_id.clone(), existing_mint.clone()));
+            continue;
+        }
+        if let Ok(parsed_new) = Id::from_str(&norm_new_id) {
+            let short_id = u32::from(parsed_new);
+            if let Some((existing_id, existing_mint)) = other_by_u32.get(&short_id) {
+                collisions.push((
+                    format!(
+                        "{keyset_id} (NUT-13 u32={short_id} collides with {existing_id})"
+                    ),
+                    existing_mint.clone(),
+                ));
+            }
+        }
+    }
+    collisions
 }
 
 #[cfg(test)]
@@ -4448,7 +5479,7 @@ mod tests {
         let buyer_sig = buyer_sk.sign(coop.secret.as_bytes()).unwrap().to_string();
         let mut proofs = vec![coop.clone()];
         attach_dedup_external_sigs(&mut proofs, &[(coop.secret.to_string(), buyer_sig)]);
-        assert!(presign_p2pk_proofs_dedup(&mut proofs, &[seller_sk.clone()]).unwrap());
+        assert!(presign_p2pk_proofs_dedup(&mut proofs, std::slice::from_ref(&seller_sk)).unwrap());
         assert_eq!(proofs[0].witness.as_ref().unwrap().signatures().unwrap().len(), 2);
         proofs[0]
             .verify_p2pk()
@@ -4459,7 +5490,7 @@ mod tests {
         let daemon_sig = daemon_sk.sign(dispute.secret.as_bytes()).unwrap().to_string();
         let mut proofs = vec![dispute.clone()];
         attach_dedup_external_sigs(&mut proofs, &[(dispute.secret.to_string(), daemon_sig)]);
-        assert!(presign_p2pk_proofs_dedup(&mut proofs, &[seller_sk.clone()]).unwrap());
+        assert!(presign_p2pk_proofs_dedup(&mut proofs, std::slice::from_ref(&seller_sk)).unwrap());
         assert_eq!(proofs[0].witness.as_ref().unwrap().signatures().unwrap().len(), 2);
         proofs[0]
             .verify_p2pk()
@@ -4468,7 +5499,7 @@ mod tests {
         // 3. Post-locktime seller refund (seller alone — key is in BOTH pubkeys AND refund_keys!)
         let refund = make_escrow_proof(past_locktime);
         let mut proofs = vec![refund];
-        assert!(presign_p2pk_proofs_dedup(&mut proofs, &[seller_sk.clone()]).unwrap());
+        assert!(presign_p2pk_proofs_dedup(&mut proofs, std::slice::from_ref(&seller_sk)).unwrap());
         assert_eq!(
             proofs[0].witness.as_ref().unwrap().signatures().unwrap().len(),
             1,
@@ -4506,7 +5537,7 @@ mod tests {
             ],
         );
         let _ = seller_sig;
-        assert!(presign_p2pk_proofs_dedup(&mut proofs, &[seller_sk.clone()]).unwrap());
+        assert!(presign_p2pk_proofs_dedup(&mut proofs, std::slice::from_ref(&seller_sk)).unwrap());
         assert_eq!(
             proofs[0].witness.as_ref().unwrap().signatures().unwrap().len(),
             1,
@@ -4600,7 +5631,7 @@ mod tests {
         // 1. Expired HTLC with refund key & NO preimage succeeds and verifies locally.
         let mut expired = vec![make_htlc(past, Some(vec![refund_sk.public_key()]))];
         assert!(has_expired_htlc_without_preimage(&expired, &[], now));
-        presign_and_verify_expired_htlc_proofs(&mut expired, &[refund_sk.clone()], &[], now)
+        presign_and_verify_expired_htlc_proofs(&mut expired, std::slice::from_ref(&refund_sk), &[], now)
             .expect("expired HTLC refund without preimage must verify");
         expired[0].verify_htlc().expect("verify_htlc passes");
 
@@ -4675,7 +5706,7 @@ mod tests {
             } if result.failed == 0
         ));
         let rel = host
-            .dispatch(CashuWorkerRequest::ReleaseOrphanedMintQuoteReservations)
+            .dispatch(CashuWorkerRequest::ReleaseOrphanedMintQuoteReservations { mint_url: None })
             .await;
         assert!(matches!(rel, CashuWorkerOutcome::Ok { .. }));
 
@@ -4930,6 +5961,1866 @@ mod tests {
                 );
             }
             other => panic!("expected mint network Err on closed port, got {other:?}"),
+        }
+
+        host.close_sync();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn presign_p2pk_defers_for_p2bk_htlc_sigall_and_mixed_batches() {
+        let buyer_sk = CdkSecretKey::generate();
+        let seller_sk = CdkSecretKey::generate();
+        let daemon_sk = CdkSecretKey::generate();
+        let eph_sk = CdkSecretKey::generate();
+        let ks = Id::from_str("009a1f293253e41e").unwrap();
+        let preimage = "ab".repeat(32);
+
+        let make_overlapping_escrow = |sig_flag: SigFlag| -> Proof {
+            let cond = SpendingConditions::new_p2pk(
+                buyer_sk.public_key(),
+                Some(Conditions {
+                    locktime: Some(4_102_444_800),
+                    pubkeys: Some(vec![seller_sk.public_key(), daemon_sk.public_key()]),
+                    refund_keys: Some(vec![seller_sk.public_key()]),
+                    num_sigs: Some(2),
+                    sig_flag,
+                    num_sigs_refund: Some(1),
+                }),
+            );
+            Proof::new(
+                Amount::from(100),
+                ks,
+                Secret::try_from(cond).unwrap(),
+                CdkSecretKey::generate().public_key(),
+            )
+        };
+
+        // 1. P2BK proof (even if pubkeys overlap) must return Ok(false) and leave witness None.
+        let mut p2bk_proof = make_overlapping_escrow(SigFlag::SigInputs);
+        p2bk_proof.p2pk_e = Some(eph_sk.public_key());
+        let mut batch = vec![p2bk_proof.clone()];
+        assert!(!presign_p2pk_proofs_dedup(&mut batch, std::slice::from_ref(&seller_sk)).unwrap());
+        assert!(batch[0].witness.is_none());
+
+        // 2. Kind::HTLC (SigInputs with receiver pubkey) must return Ok(false).
+        let htlc_sig_inputs = Proof::new(
+            Amount::from(100),
+            ks,
+            Secret::try_from(
+                SpendingConditions::new_htlc(
+                    preimage.clone(),
+                    Some(Conditions {
+                        locktime: Some(4_102_444_800),
+                        pubkeys: Some(vec![seller_sk.public_key()]),
+                        refund_keys: Some(vec![seller_sk.public_key()]),
+                        num_sigs: Some(1),
+                        sig_flag: SigFlag::SigInputs,
+                        num_sigs_refund: Some(1),
+                    }),
+                )
+                .unwrap(),
+            )
+            .unwrap(),
+            CdkSecretKey::generate().public_key(),
+        );
+        let mut batch = vec![htlc_sig_inputs.clone()];
+        assert!(!presign_p2pk_proofs_dedup(&mut batch, std::slice::from_ref(&seller_sk)).unwrap());
+        assert!(batch[0].witness.is_none());
+
+        // 3. Kind::HTLC (SigAll) must return Ok(false).
+        let htlc_sig_all = Proof::new(
+            Amount::from(100),
+            ks,
+            Secret::try_from(
+                SpendingConditions::new_htlc(
+                    preimage,
+                    Some(Conditions {
+                        locktime: None,
+                        pubkeys: Some(vec![seller_sk.public_key()]),
+                        refund_keys: None,
+                        num_sigs: Some(1),
+                        sig_flag: SigFlag::SigAll,
+                        num_sigs_refund: None,
+                    }),
+                )
+                .unwrap(),
+            )
+            .unwrap(),
+            CdkSecretKey::generate().public_key(),
+        );
+        let mut batch = vec![htlc_sig_all];
+        assert!(!presign_p2pk_proofs_dedup(&mut batch, std::slice::from_ref(&seller_sk)).unwrap());
+        assert!(batch[0].witness.is_none());
+
+        // 4. Kind::P2PK with SigFlag::SigAll (even overlapping) must return Ok(false).
+        let mut batch = vec![make_overlapping_escrow(SigFlag::SigAll)];
+        assert!(!presign_p2pk_proofs_dedup(&mut batch, std::slice::from_ref(&seller_sk)).unwrap());
+        assert!(batch[0].witness.is_none());
+
+        // 5. Plain non-overlapping P2PK SigInputs must return Ok(false) (defers cleanly to CDK).
+        let plain_p2pk = Proof::new(
+            Amount::from(100),
+            ks,
+            Secret::try_from(SpendingConditions::new_p2pk(seller_sk.public_key(), None)).unwrap(),
+            CdkSecretKey::generate().public_key(),
+        );
+        let mut batch = vec![plain_p2pk];
+        assert!(!presign_p2pk_proofs_dedup(&mut batch, std::slice::from_ref(&seller_sk)).unwrap());
+        assert!(batch[0].witness.is_none());
+
+        // 6. Mixed batch (overlapping P2PK + P2BK) must return Ok(false) without mutating any witness.
+        let mut mixed_p2bk = vec![make_overlapping_escrow(SigFlag::SigInputs), p2bk_proof];
+        assert!(!presign_p2pk_proofs_dedup(&mut mixed_p2bk, std::slice::from_ref(&seller_sk)).unwrap());
+        assert!(mixed_p2bk[0].witness.is_none());
+        assert!(mixed_p2bk[1].witness.is_none());
+
+        // 7. Mixed batch (overlapping P2PK + HTLC) must return Ok(false) without mutating any witness.
+        let mut mixed_htlc = vec![make_overlapping_escrow(SigFlag::SigInputs), htlc_sig_inputs];
+        assert!(!presign_p2pk_proofs_dedup(&mut mixed_htlc, std::slice::from_ref(&seller_sk)).unwrap());
+        assert!(mixed_htlc[0].witness.is_none());
+        assert!(mixed_htlc[1].witness.is_none());
+
+        // 8. Pure overlapping 2-of-3 escrow P2PK SigInputs returns Ok(true) and verifies.
+        let mut escrow = vec![make_overlapping_escrow(SigFlag::SigInputs)];
+        assert!(presign_p2pk_proofs_dedup(&mut escrow, &[buyer_sk, seller_sk]).unwrap());
+        assert_eq!(escrow[0].witness.as_ref().unwrap().signatures().unwrap().len(), 2);
+        escrow[0]
+            .verify_p2pk()
+            .expect("overlapping 2-of-3 escrow must verify");
+    }
+
+    #[test]
+    fn extract_p2pk_lock_preview_supports_p2bk_parity_multisig_and_htlc_slots() {
+        let find_key_with_parity = |want_even: bool| -> CdkSecretKey {
+            for b in 1u8..=255 {
+                let mut raw = [0u8; 32];
+                raw[31] = b;
+                raw[0] = 0x42;
+                let sk = CdkSecretKey::from_slice(&raw).unwrap();
+                let is_even = sk.public_key().to_bytes()[0] == 0x02;
+                if is_even == want_even {
+                    return sk;
+                }
+            }
+            panic!("failed to find secp256k1 key with parity even={want_even}");
+        };
+        let even_target_pk = |sk: &CdkSecretKey| -> CdkPublicKey {
+            let xonly = sk.public_key().x_only_public_key();
+            CdkPublicKey::from_hex(format!("02{}", hex::encode(xonly.serialize()))).unwrap()
+        };
+
+        let sk_even = find_key_with_parity(true);
+        let sk_odd = find_key_with_parity(false);
+        let other_sk = CdkSecretKey::generate();
+        let wrong_sk = CdkSecretKey::generate();
+        let eph_sk = CdkSecretKey::generate();
+
+        // 1. Even-parity sk locked to 02<x> via P2BK slot 0
+        let target_even = even_target_pk(&sk_even);
+        let r0_even = cdk::nuts::nut28::ecdh_kdf(&eph_sk, &target_even, 0).unwrap();
+        let blinded_even = cdk::nuts::nut28::blind_public_key(&target_even, &r0_even).unwrap();
+        let sec_even = Secret::try_from(SpendingConditions::new_p2pk(blinded_even, None)).unwrap();
+        let preview = extract_p2pk_lock_preview(
+            &[(&sec_even, Some(eph_sk.public_key()))],
+            &[],
+            &[sk_even.to_secret_hex()],
+        )
+        .expect("even P2BK preview");
+        assert!(preview.is_p2bk);
+        assert!(preview.is_ours);
+        let preview_wrong = extract_p2pk_lock_preview(
+            &[(&sec_even, Some(eph_sk.public_key()))],
+            &[],
+            &[wrong_sk.to_secret_hex()],
+        )
+        .expect("wrong key preview");
+        assert!(!preview_wrong.is_ours);
+
+        // 2. Odd-parity sk locked to 02<x> via P2BK slot 0 (Nostr/NIP-61 x-only parity case)
+        let target_odd = even_target_pk(&sk_odd);
+        assert_ne!(sk_odd.public_key(), target_odd);
+        let r0_odd = cdk::nuts::nut28::ecdh_kdf(&eph_sk, &target_odd, 0).unwrap();
+        let blinded_odd = cdk::nuts::nut28::blind_public_key(&target_odd, &r0_odd).unwrap();
+        let sec_odd = Secret::try_from(SpendingConditions::new_p2pk(blinded_odd, None)).unwrap();
+        let preview_odd = extract_p2pk_lock_preview(
+            &[(&sec_odd, Some(eph_sk.public_key()))],
+            &[],
+            &[sk_odd.to_secret_hex()],
+        )
+        .expect("odd P2BK preview");
+        assert!(preview_odd.is_p2bk);
+        assert!(
+            preview_odd.is_ours,
+            "odd-parity secret key locked to 02<x> must be recognized via derive_signing_key_bip340"
+        );
+
+        // 3. P2BK 2-of-2 multisig where our key is in slot 1 (conditions.pubkeys)
+        let r0_other = cdk::nuts::nut28::ecdh_kdf(&eph_sk, &other_sk.public_key(), 0).unwrap();
+        let blinded_slot0 =
+            cdk::nuts::nut28::blind_public_key(&other_sk.public_key(), &r0_other).unwrap();
+        let r1_odd = cdk::nuts::nut28::ecdh_kdf(&eph_sk, &target_odd, 1).unwrap();
+        let blinded_slot1 = cdk::nuts::nut28::blind_public_key(&target_odd, &r1_odd).unwrap();
+        let sec_multisig = Secret::try_from(SpendingConditions::new_p2pk(
+            blinded_slot0,
+            Some(Conditions {
+                locktime: None,
+                pubkeys: Some(vec![blinded_slot1]),
+                refund_keys: None,
+                num_sigs: Some(2),
+                sig_flag: SigFlag::SigInputs,
+                num_sigs_refund: None,
+            }),
+        ))
+        .unwrap();
+        let preview_ms = extract_p2pk_lock_preview(
+            &[(&sec_multisig, Some(eph_sk.public_key()))],
+            &[],
+            &[sk_odd.to_secret_hex()],
+        )
+        .expect("multisig slot 1 P2BK preview");
+        assert!(preview_ms.is_p2bk);
+        assert!(preview_ms.is_ours);
+
+        // 4. HTLC + P2BK where our key is in slot 1 (HTLC skips slot 0 hash)
+        let preimage = "55".repeat(32);
+        let sec_htlc = Secret::try_from(
+            SpendingConditions::new_htlc(
+                preimage,
+                Some(Conditions {
+                    locktime: Some(1_700_000_000),
+                    pubkeys: Some(vec![blinded_slot1]),
+                    refund_keys: None,
+                    num_sigs: Some(1),
+                    sig_flag: SigFlag::SigInputs,
+                    num_sigs_refund: None,
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let preview_htlc = extract_p2pk_lock_preview(
+            &[(&sec_htlc, Some(eph_sk.public_key()))],
+            &[],
+            &[sk_odd.to_secret_hex()],
+        )
+        .expect("HTLC+P2BK slot 1 preview");
+        assert!(preview_htlc.is_p2bk);
+        assert!(preview_htlc.is_ours);
+        let preview_htlc_wrong = extract_p2pk_lock_preview(
+            &[(&sec_htlc, Some(eph_sk.public_key()))],
+            &[],
+            &[wrong_sk.to_secret_hex()],
+        )
+        .expect("HTLC+P2BK wrong key preview");
+        assert!(!preview_htlc_wrong.is_ours);
+    }
+
+    #[cfg(feature = "native")]
+    #[tokio::test]
+    async fn expired_htlc_refund_wal_stages_pending_and_never_strands_unspent() {
+        use cdk_common::wallet::TransactionId;
+
+        let dir = std::env::temp_dir().join(format!(
+            "nostrblue-host-c3-wal-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let dir_str = dir.to_string_lossy().into_owned();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let closed_port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let mint_url_str = format!("http://127.0.0.1:{closed_port}");
+        let mint_url: MintUrl = mint_url_str.parse().unwrap();
+
+        let mut host = CashuEngineHost::new();
+        let init = host
+            .dispatch(CashuWorkerRequest::Init {
+                seed_hex: "33".repeat(64),
+                account_pubkey_hex: Some("dd".repeat(32)),
+                seed_tag: Some("htlc0001".into()),
+                initial_mints: Vec::new(),
+                proxy_url: None,
+                data_dir: Some(dir_str),
+                legacy_claimed_on_host: false,
+                legacy_per_account_claimed_on_host: false,
+            })
+            .await;
+        assert!(matches!(init, CashuWorkerOutcome::Ok { .. }), "{init:?}");
+
+        let mint_sk = CdkSecretKey::generate();
+        let mut key_map = std::collections::BTreeMap::new();
+        key_map.insert(Amount::from(1), mint_sk.public_key());
+        key_map.insert(Amount::from(2), CdkSecretKey::generate().public_key());
+        key_map.insert(Amount::from(4), CdkSecretKey::generate().public_key());
+        let keys = cdk::nuts::Keys::new(key_map);
+        let ks_id = Id::v1_from_keys(&keys);
+        let keyset = cdk::nuts::KeySet {
+            id: ks_id,
+            unit: CurrencyUnit::Sat,
+            active: Some(true),
+            keys,
+            input_fee_ppk: 0,
+            final_expiry: None,
+        };
+        let ks_info = KeySetInfo {
+            id: ks_id,
+            unit: CurrencyUnit::Sat,
+            active: true,
+            input_fee_ppk: 0,
+            final_expiry: None,
+        };
+        let db = host.require_localstore().expect("localstore").erased();
+        db.add_mint(mint_url.clone(), Some(MintInfo::default()))
+            .await
+            .expect("add mint");
+        db.add_mint_keysets(mint_url.clone(), vec![ks_info])
+            .await
+            .expect("add keysets");
+        db.add_keys(keyset).await.expect("add keys");
+
+        // Build an expired HTLC proof with P2BK-blinded refund key at slot 1.
+        let refund_sk = CdkSecretKey::generate();
+        let eph_sk = CdkSecretKey::generate();
+        let r1 = cdk::nuts::nut28::ecdh_kdf(&eph_sk, &refund_sk.public_key(), 1).unwrap();
+        let blinded_refund =
+            cdk::nuts::nut28::blind_public_key(&refund_sk.public_key(), &r1).unwrap();
+        let past = crate::now_secs().saturating_sub(3600);
+        let htlc_cond = SpendingConditions::new_htlc(
+            "77".repeat(32),
+            Some(Conditions {
+                locktime: Some(past),
+                pubkeys: None,
+                refund_keys: Some(vec![blinded_refund]),
+                num_sigs: None,
+                sig_flag: SigFlag::SigInputs,
+                num_sigs_refund: Some(1),
+            }),
+        )
+        .unwrap();
+        let mut htlc_proof = Proof::new(
+            Amount::from(4),
+            ks_id,
+            Secret::try_from(htlc_cond).unwrap(),
+            CdkSecretKey::generate().public_key(),
+        );
+        htlc_proof.p2pk_e = Some(eph_sk.public_key());
+        let input_y = htlc_proof.y().unwrap();
+        let token = Token::new(
+            mint_url.clone(),
+            vec![htlc_proof],
+            Some("expired htlc".into()),
+            CurrencyUnit::Sat,
+        );
+
+        let out = host
+            .dispatch(CashuWorkerRequest::ReceiveToken {
+                token_str: token.to_string(),
+                signing_keys_hex: vec![refund_sk.to_secret_hex()],
+                preimages: Vec::new(),
+                verify_dleq: false,
+            })
+            .await;
+        assert!(
+            matches!(out, CashuWorkerOutcome::Err { .. }),
+            "closed port swap must fail: {out:?}"
+        );
+
+        // Foreign HTLC proof MUST NEVER be staged as State::Unspent.
+        let unspent = db
+            .get_proofs(None, None, Some(vec![State::Unspent]), None)
+            .await
+            .unwrap();
+        assert!(unspent.is_empty(), "foreign proof must never be State::Unspent");
+
+        let stored = db.get_proofs_by_ys(vec![input_y]).await.unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].state, State::Pending);
+        assert!(stored[0].used_by_operation.is_some());
+        assert!(
+            stored[0].proof.p2pk_e.is_none(),
+            "p2pk_e must be stripped before staging/swapping"
+        );
+        assert!(stored[0].proof.dleq.is_none());
+
+        let sagas = db.get_incomplete_sagas().await.unwrap();
+        assert_eq!(sagas.len(), 1);
+        assert_eq!(
+            sagas[0].state,
+            WalletSagaState::Receive(ReceiveSagaState::SwapRequested)
+        );
+        match &sagas[0].data {
+            OperationData::Receive(data) => {
+                assert_eq!(data.counter_start, Some(0));
+                assert_eq!(data.counter_end, Some(1));
+                assert_eq!(data.blinded_messages.as_ref().map(Vec::len), Some(1));
+            }
+            other => panic!("expected Receive operation data, got {other:?}"),
+        }
+        let tx = db
+            .get_transaction(TransactionId::from_saga_id(sagas[0].id))
+            .await
+            .unwrap()
+            .expect("pending receive transaction");
+        assert_eq!(tx.status, TransactionStatus::Pending);
+
+        // Re-submitting a proof already in State::Pending must fail closed before mutating localstore.
+        let dup_out = host
+            .dispatch(CashuWorkerRequest::ReceiveToken {
+                token_str: token.to_string(),
+                signing_keys_hex: vec![refund_sk.to_secret_hex()],
+                preimages: Vec::new(),
+                verify_dleq: false,
+            })
+            .await;
+        assert!(matches!(dup_out, CashuWorkerOutcome::Err { .. }));
+        assert_eq!(db.get_incomplete_sagas().await.unwrap().len(), 1);
+
+        // Re-submitting a proof already in State::Reserved must also fail closed.
+        let reserved_htlc = Proof::new(
+            Amount::from(2),
+            ks_id,
+            Secret::try_from(
+                SpendingConditions::new_htlc(
+                    "88".repeat(32),
+                    Some(Conditions {
+                        locktime: Some(past),
+                        pubkeys: None,
+                        refund_keys: None,
+                        num_sigs: None,
+                        sig_flag: SigFlag::SigInputs,
+                        num_sigs_refund: None,
+                    }),
+                )
+                .unwrap(),
+            )
+            .unwrap(),
+            CdkSecretKey::generate().public_key(),
+        );
+        let reserved_y = reserved_htlc.y().unwrap();
+        let reserved_info = ProofInfo::new(
+            reserved_htlc.clone(),
+            mint_url.clone(),
+            State::Reserved,
+            CurrencyUnit::Sat,
+        )
+        .unwrap();
+        db.update_proofs(vec![reserved_info], vec![]).await.unwrap();
+        let reserved_token = Token::new(mint_url, vec![reserved_htlc], None, CurrencyUnit::Sat);
+        let res_out = host
+            .dispatch(CashuWorkerRequest::ReceiveToken {
+                token_str: reserved_token.to_string(),
+                signing_keys_hex: Vec::new(),
+                preimages: Vec::new(),
+                verify_dleq: false,
+            })
+            .await;
+        assert!(matches!(res_out, CashuWorkerOutcome::Err { .. }));
+        let still_reserved = db.get_proofs_by_ys(vec![reserved_y]).await.unwrap();
+        assert_eq!(still_reserved.len(), 1);
+        assert_eq!(still_reserved[0].state, State::Reserved);
+
+        host.close_sync();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "native")]
+    #[tokio::test]
+    async fn expired_htlc_refund_ambiguous_error_then_saga_recovery_deletes_foreign_proof() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!(
+            "nostrblue-host-c3-recover-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let dir_str = dir.to_string_lossy().into_owned();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock mint");
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).expect("set nonblocking");
+        let mint_url_str = format!("http://127.0.0.1:{port}");
+        let mint_url: MintUrl = mint_url_str.parse().unwrap();
+
+        let mint_sk = CdkSecretKey::generate();
+        let mut key_map = std::collections::BTreeMap::new();
+        key_map.insert(Amount::from(4), mint_sk.public_key());
+        let keys = cdk::nuts::Keys::new(key_map);
+        let ks_id = Id::v1_from_keys(&keys);
+        let keyset = cdk::nuts::KeySet {
+            id: ks_id,
+            unit: CurrencyUnit::Sat,
+            active: Some(true),
+            keys,
+            input_fee_ppk: 0,
+            final_expiry: None,
+        };
+        let ks_info = KeySetInfo {
+            id: ks_id,
+            unit: CurrencyUnit::Sat,
+            active: true,
+            input_fee_ppk: 0,
+            final_expiry: None,
+        };
+
+        let refund_sk = CdkSecretKey::generate();
+        let past = crate::now_secs().saturating_sub(3600);
+        let htlc_cond = SpendingConditions::new_htlc(
+            "99".repeat(32),
+            Some(Conditions {
+                locktime: Some(past),
+                pubkeys: None,
+                refund_keys: Some(vec![refund_sk.public_key()]),
+                num_sigs: None,
+                sig_flag: SigFlag::SigInputs,
+                num_sigs_refund: Some(1),
+            }),
+        )
+        .unwrap();
+        let htlc_proof = Proof::new(
+            Amount::from(4),
+            ks_id,
+            Secret::try_from(htlc_cond).unwrap(),
+            CdkSecretKey::generate().public_key(),
+        );
+        let input_y = htlc_proof.y().unwrap();
+        let checkstate_body = serde_json::to_string(&cdk::nuts::CheckStateResponse {
+            states: vec![ProofState {
+                y: input_y,
+                state: State::Unspent,
+                witness: None,
+            }],
+        })
+        .unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let server = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = Vec::new();
+                        let mut chunk = [0u8; 1024];
+                        let mut header_end = None;
+                        while header_end.is_none() {
+                            match stream.read(&mut chunk) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    buf.extend_from_slice(&chunk[..n]);
+                                    header_end = buf.windows(4).position(|w| w == b"\r\n\r\n");
+                                }
+                            }
+                        }
+                        let req_head = String::from_utf8_lossy(&buf);
+                        let is_checkstate = req_head
+                            .lines()
+                            .next()
+                            .is_some_and(|line| line.contains("/v1/checkstate"));
+                        let resp = if is_checkstate {
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                checkstate_body.len(),
+                                checkstate_body
+                            )
+                        } else {
+                            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                .to_string()
+                        };
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let mut host = CashuEngineHost::new();
+        let init = host
+            .dispatch(CashuWorkerRequest::Init {
+                seed_hex: "44".repeat(64),
+                account_pubkey_hex: Some("ee".repeat(32)),
+                seed_tag: Some("htlc0002".into()),
+                initial_mints: Vec::new(),
+                proxy_url: None,
+                data_dir: Some(dir_str),
+                legacy_claimed_on_host: false,
+                legacy_per_account_claimed_on_host: false,
+            })
+            .await;
+        assert!(matches!(init, CashuWorkerOutcome::Ok { .. }), "{init:?}");
+
+        let db = host.require_localstore().expect("localstore").erased();
+        db.add_mint(mint_url.clone(), Some(MintInfo::default()))
+            .await
+            .unwrap();
+        db.add_mint_keysets(mint_url.clone(), vec![ks_info])
+            .await
+            .unwrap();
+        db.add_keys(keyset).await.unwrap();
+
+        let token = Token::new(mint_url, vec![htlc_proof], None, CurrencyUnit::Sat);
+        let out = host
+            .dispatch(CashuWorkerRequest::ReceiveToken {
+                token_str: token.to_string(),
+                signing_keys_hex: vec![refund_sk.to_secret_hex()],
+                preimages: Vec::new(),
+                verify_dleq: false,
+            })
+            .await;
+        assert!(matches!(out, CashuWorkerOutcome::Err { .. }), "{out:?}");
+
+        // Recovery must compensate via ReceiveSaga::RemovePendingProofs (deleting the
+        // foreign pending proof rather than releasing it as State::Unspent).
+        let rec = host
+            .dispatch(CashuWorkerRequest::RecoverIncompleteSagas {
+                mint_urls: vec![mint_url_str],
+            })
+            .await;
+        match rec {
+            CashuWorkerOutcome::Ok {
+                response: CashuWorkerResponse::SagaRecovery { result },
+            } => {
+                assert_eq!(result.compensated, 1);
+                assert_eq!(result.failed, 0);
+            }
+            other => panic!("expected SagaRecovery with compensated=1, got {other:?}"),
+        }
+
+        let remaining = db.get_proofs(None, None, None, None).await.unwrap();
+        assert!(
+            remaining.is_empty(),
+            "foreign HTLC proof must be deleted by recovery, never left State::Unspent"
+        );
+        assert!(db.get_incomplete_sagas().await.unwrap().is_empty());
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = server.join();
+        host.close_sync();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "native")]
+    #[tokio::test]
+    async fn validate_swap_response_signatures_checks_count_amount_keyset_and_dleq() {
+        let dir = std::env::temp_dir().join(format!(
+            "nostrblue-host-c3-sigs-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let dir_str = dir.to_string_lossy().into_owned();
+        let mint_url_str = "https://sig-check-mint.invalid".to_string();
+        let mint_url: MintUrl = mint_url_str.parse().unwrap();
+
+        let mut host = CashuEngineHost::new();
+        let init = host
+            .dispatch(CashuWorkerRequest::Init {
+                seed_hex: "55".repeat(64),
+                account_pubkey_hex: Some("ff".repeat(32)),
+                seed_tag: Some("sigc0001".into()),
+                initial_mints: Vec::new(),
+                proxy_url: None,
+                data_dir: Some(dir_str),
+                legacy_claimed_on_host: false,
+                legacy_per_account_claimed_on_host: false,
+            })
+            .await;
+        assert!(matches!(init, CashuWorkerOutcome::Ok { .. }), "{init:?}");
+
+        let mint_sk = CdkSecretKey::generate();
+        let mut key_map = std::collections::BTreeMap::new();
+        key_map.insert(Amount::from(2), mint_sk.public_key());
+        let keys = cdk::nuts::Keys::new(key_map);
+        let ks_id = Id::v1_from_keys(&keys);
+        let keyset = cdk::nuts::KeySet {
+            id: ks_id,
+            unit: CurrencyUnit::Sat,
+            active: Some(true),
+            keys,
+            input_fee_ppk: 0,
+            final_expiry: None,
+        };
+        let ks_info = KeySetInfo {
+            id: ks_id,
+            unit: CurrencyUnit::Sat,
+            active: true,
+            input_fee_ppk: 0,
+            final_expiry: None,
+        };
+        let db = host.require_localstore().expect("localstore").erased();
+        db.add_mint(mint_url.clone(), Some(MintInfo::default()))
+            .await
+            .unwrap();
+        db.add_mint_keysets(mint_url, vec![ks_info])
+            .await
+            .unwrap();
+        db.add_keys(keyset).await.unwrap();
+
+        let wallet = host
+            .get_or_create_wallet(&mint_url_str, "sat")
+            .await
+            .unwrap();
+        let (blinded_point, _r) = cdk::dhke::blind_message(b"test-secret", None).unwrap();
+        let bm = BlindedMessage::new(Amount::from(2), ks_id, blinded_point);
+        let c_ = cdk::dhke::sign_message(&mint_sk, &blinded_point).unwrap();
+        let valid_sig = BlindSignature::new(Amount::from(2), c_, ks_id, &blinded_point, &mint_sk)
+            .unwrap();
+
+        // 1. Valid signature with DLEQ passes.
+        assert!(
+            validate_swap_response_signatures(&wallet, std::slice::from_ref(&valid_sig), std::slice::from_ref(&bm))
+                .await
+                .is_ok()
+        );
+
+        // 2. Valid signature without DLEQ passes (MissingDleqProof compatibility).
+        let mut no_dleq = valid_sig.clone();
+        no_dleq.dleq = None;
+        assert!(
+            validate_swap_response_signatures(&wallet, &[no_dleq], std::slice::from_ref(&bm))
+                .await
+                .is_ok()
+        );
+
+        // 3. Signature count mismatch fails.
+        assert!(matches!(
+            validate_swap_response_signatures(&wallet, &[], std::slice::from_ref(&bm)).await,
+            Err(cdk::Error::InvalidMintResponse(_))
+        ));
+
+        // 4. Amount mismatch fails.
+        let mut bad_amount = valid_sig.clone();
+        bad_amount.amount = Amount::from(1);
+        bad_amount.dleq = None;
+        assert!(matches!(
+            validate_swap_response_signatures(&wallet, &[bad_amount], std::slice::from_ref(&bm))
+                .await,
+            Err(cdk::Error::InvalidMintResponse(_))
+        ));
+
+        // 5. Keyset mismatch fails.
+        let mut bad_ks = valid_sig.clone();
+        bad_ks.keyset_id = Id::from_str("009a1f293253e41e").unwrap();
+        bad_ks.dleq = None;
+        assert!(matches!(
+            validate_swap_response_signatures(&wallet, &[bad_ks], std::slice::from_ref(&bm)).await,
+            Err(cdk::Error::InvalidMintResponse(_))
+        ));
+
+        // 6. Invalid DLEQ fails with CouldNotVerifyDleq.
+        let mut bad_dleq = valid_sig;
+        bad_dleq.dleq.as_mut().unwrap().e = CdkSecretKey::generate();
+        assert!(matches!(
+            validate_swap_response_signatures(&wallet, &[bad_dleq], &[bm]).await,
+            Err(cdk::Error::CouldNotVerifyDleq)
+        ));
+
+        host.close_sync();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn find_keyset_collisions_detects_exact_and_nut13_u32_collisions() {
+        const MOD: u64 = (1u64 << 31) - 1;
+        let base_id = Id::from_str("009a1f293253e41e").unwrap();
+        let base_bytes = base_id.to_bytes();
+        let base_int = u64::from_be_bytes(base_bytes[..8].try_into().unwrap());
+        let colliding_int = if base_int >= MOD {
+            base_int - MOD
+        } else {
+            base_int + MOD
+        };
+        let u32_colliding_id = Id::from_bytes(&colliding_int.to_be_bytes()).unwrap();
+        assert_ne!(base_id, u32_colliding_id);
+        assert_eq!(u32::from(base_id), u32::from(u32_colliding_id));
+
+        let unrelated_id = Id::from_str("00ad268c4d1f5826").unwrap();
+        assert_ne!(u32::from(base_id), u32::from(unrelated_id));
+
+        let known = vec![
+            (base_id.to_string(), "https://mint-existing.example".to_string()),
+            // Same-mint entry must NOT mask a collision against `mint-existing`
+            // nor trigger a self-collision on its own unrelated keyset.
+            (
+                unrelated_id.to_string(),
+                "https://MINT-NEW.example/".to_string(),
+            ),
+        ];
+
+        // 1. Exact ID collision (even with uppercase hex) across distinct mints.
+        let exact = find_keyset_collisions(
+            "https://mint-new.example",
+            &known,
+            &[base_id.to_string().to_ascii_uppercase()],
+        );
+        assert_eq!(exact.len(), 1);
+        assert_eq!(exact[0].1, "https://mint-existing.example");
+
+        // 2. Distinct keyset ID colliding on NUT-13 truncated u32 across distinct mints.
+        let truncated = find_keyset_collisions(
+            "https://mint-new.example",
+            &known,
+            &[u32_colliding_id.to_string()],
+        );
+        assert_eq!(truncated.len(), 1);
+        assert!(truncated[0].0.contains(&u32_colliding_id.to_string()));
+        assert!(truncated[0].0.contains(&base_id.to_string()));
+        assert_eq!(truncated[0].1, "https://mint-existing.example");
+
+        // 3. Same mint's own keyset does not collide with itself.
+        let same_mint = find_keyset_collisions(
+            "https://mint-new.example",
+            &known,
+            &[unrelated_id.to_string()],
+        );
+        assert!(same_mint.is_empty());
+    }
+
+    #[test]
+    fn mint_quote_pruning_keeps_unexpired_reusable_bolt12_and_onchain_quotes() {
+        let now = 1_750_000_000u64;
+        let mint_url: MintUrl = "https://mint.example".parse().unwrap();
+        let make_quote = |method: PaymentMethod,
+                          state: MintQuoteState,
+                          expiry: u64,
+                          paid: u64,
+                          issued: u64| {
+            let mut q = MintQuote::new(
+                "q-test".to_string(),
+                mint_url.clone(),
+                method,
+                Some(Amount::from(100)),
+                CurrencyUnit::Sat,
+                "req".to_string(),
+                expiry,
+                None,
+            );
+            q.state = state;
+            q.amount_paid = Amount::from(paid);
+            q.amount_issued = Amount::from(issued);
+            q
+        };
+
+        // BOLT11: issued with no unminted balance -> prune; paid/unpaid -> keep
+        assert!(is_mint_quote_completed_for_pruning(
+            &make_quote(PaymentMethod::BOLT11, MintQuoteState::Issued, now + 600, 100, 100),
+            now
+        ));
+        assert!(!is_mint_quote_completed_for_pruning(
+            &make_quote(PaymentMethod::BOLT11, MintQuoteState::Paid, now + 600, 100, 0),
+            now
+        ));
+
+        // BOLT12 & On-chain: unexpired (future expiry or 0 = no expiry) -> MUST KEEP even after first mint
+        for method in [PaymentMethod::BOLT12, PaymentMethod::Known(KnownMethod::Onchain)] {
+            assert!(!is_mint_quote_completed_for_pruning(
+                &make_quote(method.clone(), MintQuoteState::Issued, now + 3600, 100, 100),
+                now
+            ));
+            assert!(!is_mint_quote_completed_for_pruning(
+                &make_quote(method.clone(), MintQuoteState::Issued, 0, 100, 100),
+                now
+            ));
+            // Expired BUT still has unminted balance -> MUST KEEP so remaining sats can be minted
+            assert!(!is_mint_quote_completed_for_pruning(
+                &make_quote(method.clone(), MintQuoteState::Paid, now - 10, 200, 100),
+                now
+            ));
+            // Expired AND fully issued -> safe to prune
+            assert!(is_mint_quote_completed_for_pruning(
+                &make_quote(method, MintQuoteState::Issued, now - 10, 100, 100),
+                now
+            ));
+        }
+    }
+
+    #[test]
+    fn spec_to_spending_conditions_normalizes_empty_key_vecs_to_none() {
+        let pk = CdkSecretKey::generate().public_key();
+        let future = crate::now_secs().saturating_add(3600);
+
+        // 1. Standalone empty Some(vec![]) produces bare P2PK with no Conditions
+        let bare_spec = CashuSpendingConditionsSpec {
+            data_pubkey_hex: pk.to_hex(),
+            locktime: None,
+            pubkeys_hex: Some(Vec::new()),
+            refund_keys_hex: Some(Vec::new()),
+            num_sigs: None,
+            sig_all: false,
+            num_sigs_refund: None,
+        };
+        let bare_cond = spec_to_spending_conditions(&bare_spec).expect("empty vecs normalize");
+        let bare_secret = cdk::nuts::nut10::Secret::try_from(
+            Secret::try_from(bare_cond).expect("nut10 secret"),
+        )
+        .expect("parse nut10");
+        assert!(
+            bare_secret
+                .secret_data()
+                .tags()
+                .is_none_or(|tags| tags.is_empty()),
+            "empty pubkeys/refund vecs must not emit empty NUT-10 tags"
+        );
+
+        // 2. With locktime + empty Some(vec![]), Conditions succeeds without empty tags
+        let locked_spec = CashuSpendingConditionsSpec {
+            data_pubkey_hex: pk.to_hex(),
+            locktime: Some(future),
+            pubkeys_hex: Some(Vec::new()),
+            refund_keys_hex: Some(Vec::new()),
+            num_sigs: None,
+            sig_all: false,
+            num_sigs_refund: None,
+        };
+        let locked_cond =
+            spec_to_spending_conditions(&locked_spec).expect("locked empty vecs normalize");
+        let locked_secret = cdk::nuts::nut10::Secret::try_from(
+            Secret::try_from(locked_cond).expect("nut10 secret"),
+        )
+        .expect("parse nut10");
+        let tags = locked_secret
+            .secret_data()
+            .tags()
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            !tags.iter().any(|t| t.first().map(String::as_str) == Some("pubkeys")),
+            "empty pubkeys tag must not be emitted: {tags:?}"
+        );
+        assert!(
+            !tags.iter().any(|t| t.first().map(String::as_str) == Some("refund")),
+            "empty refund tag must not be emitted: {tags:?}"
+        );
+    }
+
+    #[cfg(feature = "native")]
+    #[tokio::test]
+    async fn release_orphaned_mint_quote_reservations_scopes_by_mint_and_preserves_active_sagas() {
+        use cdk_common::wallet::{IssueSagaState, MintOperationData};
+
+        let dir = std::env::temp_dir().join(format!(
+            "nostrblue-host-h4-scope-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let dir_str = dir.to_string_lossy().into_owned();
+        let mint_a: MintUrl = "https://mint-a.invalid".parse().unwrap();
+        let mint_b: MintUrl = "https://mint-b.invalid".parse().unwrap();
+
+        let mut host = CashuEngineHost::new();
+        let init = host
+            .dispatch(CashuWorkerRequest::Init {
+                seed_hex: "66".repeat(64),
+                account_pubkey_hex: Some("12".repeat(32)),
+                seed_tag: Some("h4sc0001".into()),
+                initial_mints: Vec::new(),
+                proxy_url: None,
+                data_dir: Some(dir_str),
+                legacy_claimed_on_host: false,
+                legacy_per_account_claimed_on_host: false,
+            })
+            .await;
+        assert!(matches!(init, CashuWorkerOutcome::Ok { .. }), "{init:?}");
+
+        let db = host.require_localstore().expect("localstore").erased();
+        let op_a_orphan = uuid::Uuid::new_v4();
+        let op_a_active = uuid::Uuid::new_v4();
+        let op_b_orphan = uuid::Uuid::new_v4();
+
+        let mut qa_orphan = MintQuote::new(
+            "qa-orphan".into(),
+            mint_a.clone(),
+            PaymentMethod::BOLT11,
+            Some(Amount::from(50)),
+            CurrencyUnit::Sat,
+            "lnbc50".into(),
+            0,
+            None,
+        );
+        qa_orphan.used_by_operation = Some(op_a_orphan.to_string());
+
+        let mut qa_active = MintQuote::new(
+            "qa-active".into(),
+            mint_a.clone(),
+            PaymentMethod::BOLT11,
+            Some(Amount::from(60)),
+            CurrencyUnit::Sat,
+            "lnbc60".into(),
+            0,
+            None,
+        );
+        qa_active.used_by_operation = Some(op_a_active.to_string());
+
+        let mut qb_orphan = MintQuote::new(
+            "qb-orphan".into(),
+            mint_b.clone(),
+            PaymentMethod::BOLT11,
+            Some(Amount::from(70)),
+            CurrencyUnit::Sat,
+            "lnbc70".into(),
+            0,
+            None,
+        );
+        qb_orphan.used_by_operation = Some(op_b_orphan.to_string());
+
+        db.add_mint_quote(qa_orphan).await.unwrap();
+        db.add_mint_quote(qa_active).await.unwrap();
+        db.add_mint_quote(qb_orphan).await.unwrap();
+
+        let active_saga = WalletSaga::new(
+            op_a_active,
+            WalletSagaState::Issue(IssueSagaState::SecretsPrepared),
+            Amount::from(60),
+            mint_a.clone(),
+            CurrencyUnit::Sat,
+            OperationData::Mint(MintOperationData::new_single(
+                "qa-active".into(),
+                Amount::from(60),
+                None,
+                None,
+                None,
+            )),
+        );
+        db.add_saga(active_saga).await.unwrap();
+
+        // Release scoped strictly to mint_a (with trailing slash + uppercase to test normalization)
+        let res = host
+            .dispatch(CashuWorkerRequest::ReleaseOrphanedMintQuoteReservations {
+                mint_url: Some("https://MINT-A.invalid/".into()),
+            })
+            .await;
+        assert!(matches!(res, CashuWorkerOutcome::Ok { .. }), "{res:?}");
+
+        assert_eq!(
+            db.get_mint_quote("qa-orphan").await.unwrap().unwrap().used_by_operation,
+            None,
+            "orphaned reservation on targeted mint_a must be released"
+        );
+        assert_eq!(
+            db.get_mint_quote("qa-active").await.unwrap().unwrap().used_by_operation,
+            Some(op_a_active.to_string()),
+            "active saga reservation on mint_a must remain protected"
+        );
+        assert_eq!(
+            db.get_mint_quote("qb-orphan").await.unwrap().unwrap().used_by_operation,
+            Some(op_b_orphan.to_string()),
+            "reservation on unrelated mint_b must not be touched by mint_a-scoped release"
+        );
+
+        // Unscoped release clears mint_b's orphan while still preserving mint_a's active saga
+        let res_all = host
+            .dispatch(CashuWorkerRequest::ReleaseOrphanedMintQuoteReservations { mint_url: None })
+            .await;
+        assert!(matches!(res_all, CashuWorkerOutcome::Ok { .. }));
+        assert_eq!(
+            db.get_mint_quote("qb-orphan").await.unwrap().unwrap().used_by_operation,
+            None
+        );
+        assert_eq!(
+            db.get_mint_quote("qa-active").await.unwrap().unwrap().used_by_operation,
+            Some(op_a_active.to_string())
+        );
+
+        host.close_sync();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "native")]
+    #[tokio::test]
+    async fn check_mint_quote_status_triggers_nut20_key_search_for_keyless_local_quote() {
+        use core::time::Duration;
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = std::env::temp_dir().join(format!(
+            "nostrblue-host-m2-nut20-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let dir_str = dir.to_string_lossy().into_owned();
+
+        let seed_bytes = [0x77u8; 64];
+        let seed_hex = hex::encode(seed_bytes);
+        let derived_sk = cdk::nuts::nut20::derive_quote_locking_keys(&seed_bytes, 0..1)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        let derived_pk = derived_sk.public_key();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock mint");
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).expect("set nonblocking");
+        let mint_url_str = format!("http://127.0.0.1:{port}");
+        let mint_url: MintUrl = mint_url_str.parse().unwrap();
+
+        let mut mint_info = MintInfo::default();
+        mint_info.nuts.nut20.supported = true;
+        let info_body = serde_json::to_string(&mint_info).unwrap();
+        let quote_resp = cdk::nuts::MintQuoteBolt11Response {
+            quote: "q-keyless-local".to_string(),
+            request: "lnbc100n1ptest".to_string(),
+            amount: Some(Amount::from(100)),
+            unit: Some(CurrencyUnit::Sat),
+            method: PaymentMethod::BOLT11,
+            amount_paid: Amount::from(100),
+            amount_issued: Amount::ZERO,
+            updated_at: crate::now_secs(),
+            state: MintQuoteState::Paid,
+            expiry: Some(crate::now_secs().saturating_add(3600)),
+            pubkey: Some(derived_pk),
+        };
+        let quote_body = serde_json::to_string(&quote_resp).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let server = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = Vec::new();
+                        let mut chunk = [0u8; 1024];
+                        let mut header_end = None;
+                        while header_end.is_none() {
+                            match stream.read(&mut chunk) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    buf.extend_from_slice(&chunk[..n]);
+                                    header_end = buf.windows(4).position(|w| w == b"\r\n\r\n");
+                                }
+                            }
+                        }
+                        let req_line = String::from_utf8_lossy(&buf)
+                            .lines()
+                            .next()
+                            .unwrap_or("")
+                            .to_string();
+                        let body = if req_line.contains("/v1/info") {
+                            info_body.as_str()
+                        } else if req_line.contains("/v1/mint/quote/bolt11/q-keyless-local") {
+                            quote_body.as_str()
+                        } else {
+                            "{}"
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let mut host = CashuEngineHost::new();
+        let init = host
+            .dispatch(CashuWorkerRequest::Init {
+                seed_hex,
+                account_pubkey_hex: Some("34".repeat(32)),
+                seed_tag: Some("m2nut201".into()),
+                initial_mints: Vec::new(),
+                proxy_url: None,
+                data_dir: Some(dir_str),
+                legacy_claimed_on_host: false,
+                legacy_per_account_claimed_on_host: false,
+            })
+            .await;
+        assert!(matches!(init, CashuWorkerOutcome::Ok { .. }), "{init:?}");
+
+        // Seed a local quote with secret_key: None and a NUT-20-capable MintInfo.
+        let db = host.require_localstore().expect("localstore").erased();
+        db.add_mint(mint_url.clone(), Some(mint_info)).await.unwrap();
+        let local_quote = MintQuote::new(
+            "q-keyless-local".into(),
+            mint_url,
+            PaymentMethod::BOLT11,
+            Some(Amount::from(100)),
+            CurrencyUnit::Sat,
+            "lnbc100n1ptest".into(),
+            crate::now_secs().saturating_add(3600),
+            None,
+        );
+        db.add_mint_quote(local_quote).await.unwrap();
+
+        let out = host
+            .dispatch(CashuWorkerRequest::CheckMintQuoteStatus {
+                mint_url: mint_url_str,
+                quote_id: "q-keyless-local".into(),
+                key_search_method: Some("bolt11".into()),
+                unit: None,
+            })
+            .await;
+        match out {
+            CashuWorkerOutcome::Ok {
+                response: CashuWorkerResponse::MintQuote { quote },
+            } => {
+                assert!(
+                    quote.has_secret_key,
+                    "NUT-20 key search must re-attach signing key to keyless local quote"
+                );
+                assert_eq!(quote.payment_method, "bolt11");
+            }
+            other => panic!("expected MintQuote with recovered secret key, got {other:?}"),
+        }
+        assert!(
+            db.get_mint_quote("q-keyless-local")
+                .await
+                .unwrap()
+                .unwrap()
+                .secret_key
+                .is_some(),
+            "persisted local quote must retain recovered NUT-20 secret key"
+        );
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = server.join();
+        host.close_sync();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "native")]
+    #[tokio::test]
+    async fn restore_wallet_proofs_reports_strictly_newly_discovered_unspent_sats() {
+        use core::time::Duration;
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = std::env::temp_dir().join(format!(
+            "nostrblue-host-m3-restore-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let dir_str = dir.to_string_lossy().into_owned();
+
+        let seed_bytes = [0x88u8; 64];
+        let seed_hex = hex::encode(seed_bytes);
+        let mint_sk = CdkSecretKey::generate();
+        let mut key_map = std::collections::BTreeMap::new();
+        key_map.insert(Amount::from(8), mint_sk.public_key());
+        let keys = cdk::nuts::Keys::new(key_map);
+        let ks_id = Id::v1_from_keys(&keys);
+        let keyset = cdk::nuts::KeySet {
+            id: ks_id,
+            unit: CurrencyUnit::Sat,
+            active: Some(true),
+            keys: keys.clone(),
+            input_fee_ppk: 0,
+            final_expiry: None,
+        };
+        let ks_info = KeySetInfo {
+            id: ks_id,
+            unit: CurrencyUnit::Sat,
+            active: true,
+            input_fee_ppk: 0,
+            final_expiry: None,
+        };
+
+        // Precompute NUT-13 counter 0 blinded message, mint signature, and unblinded proof.
+        let pm0 = PreMintSecrets::restore_batch(ks_id, &seed_bytes, 0, 1).unwrap();
+        let bm0 = pm0.blinded_messages()[0].clone();
+        let c0_ = cdk::dhke::sign_message(&mint_sk, &bm0.blinded_secret).unwrap();
+        let sig0 =
+            BlindSignature::new(Amount::from(8), c0_, ks_id, &bm0.blinded_secret, &mint_sk)
+                .unwrap();
+        let proof0 = cdk::dhke::construct_proofs(
+            vec![sig0.clone()],
+            pm0.rs(),
+            pm0.secrets(),
+            &keys,
+        )
+        .unwrap()
+        .remove(0);
+        let proof0_y = proof0.y().unwrap();
+        let bm0_b_hex = bm0.blinded_secret.to_hex();
+
+        let keysets_body = serde_json::to_string(&cdk::nuts::KeysetResponse {
+            keysets: vec![ks_info.clone()],
+        })
+        .unwrap();
+        let keys_body = serde_json::to_string(&cdk::nuts::KeysResponse {
+            keysets: vec![keyset.clone()],
+        })
+        .unwrap();
+        let restore_hit_body = serde_json::to_string(&cdk::nuts::RestoreResponse {
+            outputs: vec![bm0],
+            signatures: vec![sig0],
+        })
+        .unwrap();
+        let restore_empty_body = serde_json::to_string(&cdk::nuts::RestoreResponse {
+            outputs: Vec::new(),
+            signatures: Vec::new(),
+        })
+        .unwrap();
+        let checkstate_body = serde_json::to_string(&cdk::nuts::CheckStateResponse {
+            states: vec![ProofState {
+                y: proof0_y,
+                state: State::Unspent,
+                witness: None,
+            }],
+        })
+        .unwrap();
+        let info_body = serde_json::to_string(&MintInfo::default()).unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock mint");
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).expect("set nonblocking");
+        let mint_url_str = format!("http://127.0.0.1:{port}");
+        let mint_url: MintUrl = mint_url_str.parse().unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let server = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = Vec::new();
+                        let mut chunk = [0u8; 4096];
+                        let mut header_end = None;
+                        while header_end.is_none() {
+                            match stream.read(&mut chunk) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    buf.extend_from_slice(&chunk[..n]);
+                                    header_end = buf.windows(4).position(|w| w == b"\r\n\r\n");
+                                }
+                            }
+                        }
+                        if let Some(h_end) = header_end {
+                            let header_str = String::from_utf8_lossy(&buf[..h_end]);
+                            let content_len: usize = header_str
+                                .lines()
+                                .find_map(|line| {
+                                    let (k, v) = line.split_once(':')?;
+                                    k.trim()
+                                        .eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse::<usize>().ok())?
+                                })
+                                .unwrap_or(0);
+                            let total_needed = h_end + 4 + content_len;
+                            while buf.len() < total_needed {
+                                match stream.read(&mut chunk) {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                                }
+                            }
+                        }
+                        let full = String::from_utf8_lossy(&buf);
+                        let req_line = full.lines().next().unwrap_or("");
+                        let body = if req_line.contains("/v1/restore") {
+                            if full.contains(&bm0_b_hex) {
+                                restore_hit_body.as_str()
+                            } else {
+                                restore_empty_body.as_str()
+                            }
+                        } else if req_line.contains("/v1/checkstate") {
+                            checkstate_body.as_str()
+                        } else if req_line.contains("/v1/keysets") {
+                            keysets_body.as_str()
+                        } else if req_line.contains("/v1/keys") {
+                            keys_body.as_str()
+                        } else {
+                            info_body.as_str()
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let mut host = CashuEngineHost::new();
+        let init = host
+            .dispatch(CashuWorkerRequest::Init {
+                seed_hex,
+                account_pubkey_hex: Some("56".repeat(32)),
+                seed_tag: Some("m3rest01".into()),
+                initial_mints: Vec::new(),
+                proxy_url: None,
+                data_dir: Some(dir_str),
+                legacy_claimed_on_host: false,
+                legacy_per_account_claimed_on_host: false,
+            })
+            .await;
+        assert!(matches!(init, CashuWorkerOutcome::Ok { .. }), "{init:?}");
+
+        let db = host.require_localstore().expect("localstore").erased();
+        db.add_mint(mint_url.clone(), Some(MintInfo::default()))
+            .await
+            .unwrap();
+        db.add_mint_keysets(mint_url.clone(), vec![ks_info])
+            .await
+            .unwrap();
+        db.add_keys(keyset).await.unwrap();
+
+        // 1. Pre-seed proof0 as already Unspent locally -> Restore must report 0 newly restored sats.
+        let pre_info =
+            ProofInfo::new(proof0, mint_url.clone(), State::Unspent, CurrencyUnit::Sat).unwrap();
+        db.update_proofs(vec![pre_info], vec![]).await.unwrap();
+
+        let res_existing = host
+            .dispatch(CashuWorkerRequest::RestoreWalletProofs {
+                mint_url: mint_url_str.clone(),
+            })
+            .await;
+        match res_existing {
+            CashuWorkerOutcome::Ok {
+                response: CashuWorkerResponse::MintRestore { result },
+            } => {
+                assert_eq!(
+                    result.total_unspent_sats, 0,
+                    "pre-existing proofs must not be misreported as newly restored"
+                );
+                assert!(result.restored_by_unit.is_empty());
+                assert_eq!(result.total_scanned_unspent_sats, 8);
+            }
+            other => panic!("expected MintRestore with 0 newly restored sats, got {other:?}"),
+        }
+
+        // 2. Remove proof0 from localstore -> Restore now discovers it as newly restored (8 sats).
+        db.update_proofs(vec![], vec![proof0_y]).await.unwrap();
+        let res_new = host
+            .dispatch(CashuWorkerRequest::RestoreWalletProofs {
+                mint_url: mint_url_str,
+            })
+            .await;
+        match res_new {
+            CashuWorkerOutcome::Ok {
+                response: CashuWorkerResponse::MintRestore { result },
+            } => {
+                assert_eq!(result.total_unspent_sats, 8);
+                assert_eq!(result.restored_by_unit.len(), 1);
+                assert_eq!(result.total_scanned_unspent_sats, 8);
+            }
+            other => panic!("expected MintRestore with 8 newly restored sats, got {other:?}"),
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = server.join();
+        host.close_sync();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "native")]
+    #[tokio::test]
+    async fn estimate_send_fee_respects_include_fee_and_excludes_expired_keysets() {
+        let dir = std::env::temp_dir().join(format!(
+            "nostrblue-host-m6-fee-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let dir_str = dir.to_string_lossy().into_owned();
+        let mint_url_str = "https://fee-estimate-mint.invalid".to_string();
+        let mint_url: MintUrl = mint_url_str.parse().unwrap();
+
+        let mut host = CashuEngineHost::new();
+        let init = host
+            .dispatch(CashuWorkerRequest::Init {
+                seed_hex: "99".repeat(64),
+                account_pubkey_hex: Some("78".repeat(32)),
+                seed_tag: Some("m6fee001".into()),
+                initial_mints: Vec::new(),
+                proxy_url: None,
+                data_dir: Some(dir_str),
+                legacy_claimed_on_host: false,
+                legacy_per_account_claimed_on_host: false,
+            })
+            .await;
+        assert!(matches!(init, CashuWorkerOutcome::Ok { .. }), "{init:?}");
+
+        let now = crate::now_secs();
+        let build_ks = |fee_ppk: u64, final_expiry: Option<u64>| {
+            let mut key_map = std::collections::BTreeMap::new();
+            for pow in [1u64, 2, 4, 8, 16] {
+                key_map.insert(Amount::from(pow), CdkSecretKey::generate().public_key());
+            }
+            let keys = cdk::nuts::Keys::new(key_map);
+            let id = Id::v1_from_keys(&keys);
+            let ks = cdk::nuts::KeySet {
+                id,
+                unit: CurrencyUnit::Sat,
+                active: Some(true),
+                keys,
+                input_fee_ppk: fee_ppk,
+                final_expiry,
+            };
+            let info = KeySetInfo {
+                id,
+                unit: CurrencyUnit::Sat,
+                active: true,
+                input_fee_ppk: fee_ppk,
+                final_expiry,
+            };
+            (id, ks, info)
+        };
+
+        // Expired keyset has 0 fee (would be preferred if not filtered), active unexpired has 1000 ppk (1 sat/proof).
+        let (_expired_id, expired_ks, expired_info) = build_ks(0, Some(now.saturating_sub(60)));
+        let (live_id, live_ks, live_info) = build_ks(1000, Some(now.saturating_add(86_400)));
+
+        let db = host.require_localstore().expect("localstore").erased();
+        db.add_mint(mint_url.clone(), Some(MintInfo::default()))
+            .await
+            .unwrap();
+        db.add_mint_keysets(mint_url, vec![expired_info, live_info])
+            .await
+            .unwrap();
+        db.add_keys(expired_ks).await.unwrap();
+        db.add_keys(live_ks).await.unwrap();
+
+        let mk_dto = |amt: u64, sec: &str| CashuProofDto {
+            id: live_id.to_string(),
+            amount: amt,
+            secret: sec.to_string(),
+            c: CdkSecretKey::generate().public_key().to_hex(),
+            witness: None,
+            dleq: None,
+            p2pk_e: None,
+            state: CashuProofState::Unspent,
+        };
+        // Exact 8-sat proof + 16-sat proof on the 1000-ppk (1 sat/proof) active keyset.
+        let proofs = vec![mk_dto(8, "s-8"), mk_dto(16, "s-16")];
+
+        // 1. include_fee = false, exact 8-sat proof available -> no swap, 0 fee.
+        let est_no_fee = host
+            .dispatch(CashuWorkerRequest::EstimateSendFee {
+                mint_url: mint_url_str.clone(),
+                unit: "sat".into(),
+                amount: 8,
+                proofs: proofs.clone(),
+                include_fee: false,
+            })
+            .await;
+        assert!(
+            matches!(
+                est_no_fee,
+                CashuWorkerOutcome::Ok {
+                    response: CashuWorkerResponse::U64 { value: 0 }
+                }
+            ),
+            "exact send with include_fee=false must estimate 0 fee, got {est_no_fee:?}"
+        );
+
+        // 2. include_fee = true, amount = 8 -> needs send_fee (>0 from live 1000-ppk keyset,
+        //    proving expired 0-fee keyset was excluded) AND requires a swap.
+        let est_with_fee = host
+            .dispatch(CashuWorkerRequest::EstimateSendFee {
+                mint_url: mint_url_str,
+                unit: "sat".into(),
+                amount: 8,
+                proofs,
+                include_fee: true,
+            })
+            .await;
+        match est_with_fee {
+            CashuWorkerOutcome::Ok {
+                response: CashuWorkerResponse::U64 { value },
+            } => {
+                assert!(
+                    value >= 2,
+                    "include_fee=true on live 1000-ppk keyset must include send_fee (proving expired 0-fee keyset was excluded), got {value}"
+                );
+            }
+            other => panic!("expected non-zero fee estimate, got {other:?}"),
+        }
+
+        host.close_sync();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p2bk_slot_enforces_max_locking_slots_and_u8_bounds() {
+        use cdk::nuts::nut10::Kind;
+
+        assert_eq!(p2bk_slot(Kind::P2PK, 0).unwrap(), 0);
+        assert_eq!(p2bk_slot(Kind::P2PK, 10).unwrap(), 10);
+        assert_eq!(p2bk_slot(Kind::HTLC, 0).unwrap(), 1);
+        assert_eq!(p2bk_slot(Kind::HTLC, 9).unwrap(), 10);
+
+        for bad_idx in [11, 255, 256, usize::MAX] {
+            assert!(
+                p2bk_slot(Kind::P2PK, bad_idx).is_err(),
+                "P2PK index {bad_idx} must fail MAX_LOCKING_SLOTS / u8 bounds"
+            );
+        }
+        for bad_idx in [10, 254, 255, 256, usize::MAX] {
+            assert!(
+                p2bk_slot(Kind::HTLC, bad_idx).is_err(),
+                "HTLC index {bad_idx} must fail MAX_LOCKING_SLOTS / u8 bounds"
+            );
+        }
+    }
+
+    #[test]
+    fn expired_htlc_presign_rejects_p2bk_exceeding_max_locking_slots() {
+        let now = crate::now_secs();
+        let past = now.saturating_sub(3600);
+        let ks = Id::from_str("009a1f293253e41e").unwrap();
+        let refund_sk = CdkSecretKey::generate();
+        let ephemeral_pk = CdkSecretKey::generate().public_key();
+
+        // HTLC occupies slot 0 with the hash; 10 receiver pubkeys + 1 refund key = 12 slots (> MAX_LOCKING_SLOTS = 11).
+        let mut pubkeys_tag = vec!["pubkeys".to_string()];
+        for _ in 0..10 {
+            pubkeys_tag.push(CdkSecretKey::generate().public_key().to_string());
+        }
+        let secret_json = serde_json::json!([
+            "HTLC",
+            {
+                "nonce": "deadbeef",
+                "data": "11".repeat(32),
+                "tags": [
+                    pubkeys_tag,
+                    ["locktime", past.to_string()],
+                    ["refund", refund_sk.public_key().to_string()],
+                    ["n_sigs_refund", "1"],
+                ]
+            }
+        ]);
+        let secret = Secret::new(secret_json.to_string());
+        let mut proof = Proof::new(
+            Amount::from(64),
+            ks,
+            secret,
+            CdkSecretKey::generate().public_key(),
+        );
+        proof.p2pk_e = Some(ephemeral_pk);
+
+        let err = presign_and_verify_expired_htlc_proofs(
+            &mut [proof],
+            &[refund_sk],
+            &[],
+            now,
+        )
+        .unwrap_err();
+        assert!(
+            err.message.contains("maximum locking slots"),
+            "expected MAX_LOCKING_SLOTS rejection, got: {}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn mint_info_to_dto_populates_methods_and_excludes_auth_unit() {
+        let mut info = MintInfo::default();
+        info.nuts.nut04.disabled = false;
+        info.nuts.nut04.methods = vec![
+            cdk::nuts::nut04::MintMethodSettings {
+                method: PaymentMethod::BOLT11,
+                unit: CurrencyUnit::Usd,
+                method_name: None,
+                min_amount: None,
+                max_amount: None,
+                options: None,
+            },
+            cdk::nuts::nut04::MintMethodSettings {
+                method: PaymentMethod::BOLT11,
+                unit: CurrencyUnit::Sat,
+                method_name: None,
+                min_amount: None,
+                max_amount: None,
+                options: None,
+            },
+            cdk::nuts::nut04::MintMethodSettings {
+                method: PaymentMethod::BOLT11,
+                unit: CurrencyUnit::Auth,
+                method_name: None,
+                min_amount: None,
+                max_amount: None,
+                options: None,
+            },
+        ];
+        info.nuts.nut05.disabled = false;
+        info.nuts.nut05.methods = vec![cdk::nuts::nut05::MeltMethodSettings {
+            method: PaymentMethod::BOLT11,
+            unit: CurrencyUnit::Eur,
+            method_name: None,
+            min_amount: None,
+            max_amount: None,
+            options: None,
+        }];
+        info.nuts.nut15.methods = vec![cdk::nuts::nut15::MppMethodSettings {
+            method: PaymentMethod::BOLT11,
+            unit: CurrencyUnit::Usd,
+        }];
+
+        let dto = mint_info_to_dto(info);
+        assert_eq!(dto.supported_units, vec!["sat", "usd", "eur"]);
+        assert!(dto.mint_methods.contains(&("bolt11".into(), "sat".into())));
+        assert!(dto.mint_methods.contains(&("bolt11".into(), "usd".into())));
+        assert!(!dto.mint_methods.iter().any(|(_, u)| u == "auth"));
+        assert_eq!(dto.melt_methods, vec![("bolt11".into(), "eur".into())]);
+        assert_eq!(dto.mpp_methods, vec![("bolt11".into(), "usd".into())]);
+    }
+
+    #[cfg(feature = "native")]
+    #[tokio::test]
+    async fn init_hydrates_non_sat_units_offline_and_resolves_quote_units() {
+        let dir = std::env::temp_dir().join(format!(
+            "nostrblue-host-multiunit-init-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let dir_str = dir.to_string_lossy().to_string();
+        let seed_hex = "77".repeat(64);
+        let mint_url_str = "https://offline-multiunit.mint.invalid".to_string();
+        let mint_url = MintUrl::from_str(&mint_url_str).unwrap();
+        let sat_ks = Id::from_str("009a1f293253e41e").unwrap();
+        let usd_ks = Id::from_str("00ad268c4d1f5826").unwrap();
+        let auth_ks = Id::from_str("0011223344556677").unwrap();
+
+        // First boot: seed sat, usd, and auth proofs + USD mint quote + EUR melt quote in localstore.
+        {
+            let mut host = CashuEngineHost::new();
+            let init = host
+                .dispatch(CashuWorkerRequest::Init {
+                    seed_hex: seed_hex.clone(),
+                    account_pubkey_hex: Some("88".repeat(32)),
+                    seed_tag: Some("multiunit01".into()),
+                    initial_mints: vec![mint_url_str.clone()],
+                    proxy_url: None,
+                    data_dir: Some(dir_str.clone()),
+                    legacy_claimed_on_host: false,
+                    legacy_per_account_claimed_on_host: false,
+                })
+                .await;
+            assert!(matches!(init, CashuWorkerOutcome::Ok { .. }), "{init:?}");
+
+            let db = host.require_localstore().unwrap().erased();
+            let mk_proof = |ks: Id, amt: u64, sec: &str, unit: CurrencyUnit| {
+                let p = Proof::new(
+                    Amount::from(amt),
+                    ks,
+                    Secret::new(sec.to_string()),
+                    CdkSecretKey::generate().public_key(),
+                );
+                ProofInfo::new(p, mint_url.clone(), State::Unspent, unit).unwrap()
+            };
+            db.update_proofs(
+                vec![
+                    mk_proof(sat_ks, 250, "sat-proof-1", CurrencyUnit::Sat),
+                    mk_proof(usd_ks, 1_250, "usd-proof-1", CurrencyUnit::Usd),
+                    mk_proof(auth_ks, 1, "auth-proof-1", CurrencyUnit::Auth),
+                ],
+                vec![],
+            )
+            .await
+            .unwrap();
+
+            let usd_mint_quote = MintQuote::new(
+                "q-usd-mint-1".into(),
+                mint_url.clone(),
+                PaymentMethod::BOLT11,
+                Some(Amount::from(500)),
+                CurrencyUnit::Usd,
+                "lnbc500n1p...".into(),
+                crate::now_secs().saturating_add(3600),
+                None,
+            );
+            db.add_mint_quote(usd_mint_quote).await.unwrap();
+
+            let eur_melt_quote = MeltQuote {
+                id: "q-eur-melt-1".into(),
+                mint_url: Some(mint_url.clone()),
+                unit: CurrencyUnit::Eur,
+                amount: Amount::from(300),
+                request: "lnbc300n1p...".into(),
+                fee_reserve: Amount::from(10),
+                state: MeltQuoteState::Unpaid,
+                expiry: crate::now_secs().saturating_add(3600),
+                payment_proof: None,
+                payment_method: PaymentMethod::BOLT11,
+                used_by_operation: None,
+                version: 0,
+                fee_index: None,
+                estimated_blocks: None,
+            };
+            db.add_melt_quote(eur_melt_quote).await.unwrap();
+            host.close_sync();
+        }
+
+        // Second boot (offline, empty initial_mints): localstore hydration must restore sat + usd + eur
+        // wallets without network I/O and exclude CurrencyUnit::Auth from monetary balances.
+        let mut host = CashuEngineHost::new();
+        let init2 = host
+            .dispatch(CashuWorkerRequest::Init {
+                seed_hex,
+                account_pubkey_hex: Some("88".repeat(32)),
+                seed_tag: Some("multiunit01".into()),
+                initial_mints: Vec::new(),
+                proxy_url: None,
+                data_dir: Some(dir_str),
+                legacy_claimed_on_host: false,
+                legacy_per_account_claimed_on_host: false,
+            })
+            .await;
+        assert!(matches!(init2, CashuWorkerOutcome::Ok { .. }), "{init2:?}");
+
+        // GetBalances must remain strictly sat-only (250 sats, never 250 + 1250 = 1500!).
+        match host.dispatch(CashuWorkerRequest::GetBalances).await {
+            CashuWorkerOutcome::Ok {
+                response: CashuWorkerResponse::Balances { balances },
+            } => {
+                assert_eq!(balances.len(), 1);
+                assert_eq!(balances[0].1, 250);
+            }
+            other => panic!("expected sat-only Balances, got {other:?}"),
+        }
+
+        // GetBalancesByUnit must return both sat (250) and usd (1250), excluding auth.
+        match host.dispatch(CashuWorkerRequest::GetBalancesByUnit).await {
+            CashuWorkerOutcome::Ok {
+                response: CashuWorkerResponse::UnitBalances { balances },
+            } => {
+                assert!(balances.iter().any(|(_, u, a)| u == "sat" && *a == 250));
+                assert!(balances.iter().any(|(_, u, a)| u == "usd" && *a == 1_250));
+                assert!(!balances.iter().any(|(_, u, _)| u == "auth"));
+            }
+            other => panic!("expected UnitBalances, got {other:?}"),
+        }
+
+        // Authoritative localstore quote unit resolution overrides missing or stale hints.
+        assert_eq!(host.resolve_mint_quote_unit("q-usd-mint-1", None).await, "usd");
+        assert_eq!(
+            host.resolve_mint_quote_unit("q-usd-mint-1", Some("sat")).await,
+            "usd"
+        );
+        assert_eq!(host.resolve_melt_quote_unit("q-eur-melt-1", None).await, "eur");
+        assert_eq!(
+            host.resolve_melt_quote_unit("q-eur-melt-1", Some("sat")).await,
+            "eur"
+        );
+
+        // GetAllWalletsUnspentProofs excludes auth proofs.
+        match host
+            .dispatch(CashuWorkerRequest::GetAllWalletsUnspentProofs)
+            .await
+        {
+            CashuWorkerOutcome::Ok {
+                response: CashuWorkerResponse::AllWalletsProofs { wallets },
+            } => {
+                assert!(!wallets.iter().any(|(_, u, _)| u == "auth"));
+                assert!(wallets
+                    .iter()
+                    .any(|(_, u, ps)| u == "usd" && ps.iter().map(|p| p.amount).sum::<u64>() == 1_250));
+            }
+            other => panic!("expected AllWalletsProofs, got {other:?}"),
         }
 
         host.close_sync();

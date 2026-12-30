@@ -1,4 +1,13 @@
 //! Cashu ecash payment rails: Direct / P2PK (`cashu_direct`) and Cashu → Lightning melt (`cashu_lightning`).
+//!
+//! **Multi-unit policy**: `PaymentCoordinator` targets `PaymentAsset::BtcSats`
+//! (Nostr zaps, marketplace orders, BUD-07 payments). Both Cashu coordinator rails
+//! intentionally inspect and spend **strictly `"sat"`** balances via
+//! [`crate::stores::cashu::get_mint_spendable_balance`], `send_tokens*_with_fee`,
+//! and `create_melt_quote` — never silently converting or melting USD/EUR ecash
+//! balances for BTC-denominated payments. Users who wish to pay a Lightning invoice
+//! from USD/EUR ecash can do so explicitly via the Cashu Send Lightning modal where
+//! the mint's FX quote is displayed upfront.
 
 use crate::services::payments::asset::AssetAmount;
 use crate::services::payments::coordinator::{
@@ -10,25 +19,26 @@ use nostrblue_protocol::wallet_keys::{rail_ids, PaymentRailSpec};
 
 pub use nostrblue_core::services::payments::coordinator::CashuMeltPreview;
 
-/// Pick the best Cashu mint with spendable balance >= `amount_sats`,
-/// strictly restricted to `recipient_mints` (normalized).
-/// Returns `None` if `recipient_mints` is empty or the user has no shared mint.
-pub fn pick_shared_cashu_mint(amount_sats: u64, recipient_mints: &[String]) -> Option<(String, u64)> {
-    if recipient_mints.is_empty() {
+use crate::stores::cashu::{mint_matches, normalize_mint_url};
+
+fn select_shared_mint_from(
+    amount_sats: u64,
+    recipient_mints: &[String],
+    user_mints_with_balances: &[(String, u64)],
+) -> Option<(String, u64)> {
+    if recipient_mints.is_empty() || user_mints_with_balances.is_empty() {
         return None;
     }
-    let user_mints = crate::stores::cashu::get_mints();
-    if user_mints.is_empty() {
-        return None;
-    }
-    let normalize = |u: &str| u.trim().trim_end_matches('/').to_ascii_lowercase();
-    let preferred_norm: Vec<String> = recipient_mints.iter().map(|m| normalize(m)).collect();
+    let preferred_norm: Vec<String> = recipient_mints
+        .iter()
+        .map(|m| normalize_mint_url(m))
+        .collect();
 
     let mut best_funded: Option<(String, u64)> = None;
     let mut best_any_shared: Option<(String, u64)> = None;
-    for m in &user_mints {
-        if preferred_norm.contains(&normalize(m)) {
-            let bal = crate::stores::cashu::get_mint_spendable_balance(m);
+    for (m, bal) in user_mints_with_balances {
+        let bal = *bal;
+        if preferred_norm.contains(&normalize_mint_url(m)) {
             if bal >= amount_sats && best_funded.as_ref().is_none_or(|(_, b)| bal > *b) {
                 best_funded = Some((m.clone(), bal));
             }
@@ -38,6 +48,35 @@ pub fn pick_shared_cashu_mint(amount_sats: u64, recipient_mints: &[String]) -> O
         }
     }
     best_funded.or(best_any_shared)
+}
+
+fn is_mint_accepted(selected: &str, accepted_mints: &[String]) -> bool {
+    accepted_mints.iter().any(|m| mint_matches(m, selected))
+}
+
+fn sum_balances_saturating(balances: impl IntoIterator<Item = u64>) -> u64 {
+    balances.into_iter().fold(0u64, u64::saturating_add)
+}
+
+/// Pick the best Cashu mint with spendable balance >= `amount_sats`,
+/// strictly restricted to `recipient_mints` (normalized via `normalize_mint_url`).
+/// Returns `None` if `recipient_mints` is empty or the user has no shared mint.
+pub fn pick_shared_cashu_mint(amount_sats: u64, recipient_mints: &[String]) -> Option<(String, u64)> {
+    if recipient_mints.is_empty() {
+        return None;
+    }
+    let user_mints = crate::stores::cashu::get_mints();
+    if user_mints.is_empty() {
+        return None;
+    }
+    let user_with_balances: Vec<(String, u64)> = user_mints
+        .into_iter()
+        .map(|m| {
+            let bal = crate::stores::cashu::get_mint_spendable_balance(&m);
+            (m, bal)
+        })
+        .collect();
+    select_shared_mint_from(amount_sats, recipient_mints, &user_with_balances)
 }
 
 /// Pick the best Cashu mint for paying `amount_sats` (preferring shared mints
@@ -64,10 +103,11 @@ pub fn pick_cashu_mint(amount_sats: u64, preferred_mints: &[String]) -> Option<(
 
 /// Total spendable Cashu balance across all configured mints.
 pub fn total_cashu_balance_sats() -> u64 {
-    crate::stores::cashu::get_mints()
-        .iter()
-        .map(|m| crate::stores::cashu::get_mint_spendable_balance(m))
-        .sum()
+    sum_balances_saturating(
+        crate::stores::cashu::get_mints()
+            .iter()
+            .map(|m| crate::stores::cashu::get_mint_spendable_balance(m)),
+    )
 }
 
 /// Preview exact Cashu melt fee reserve before paying a BOLT11 invoice.
@@ -211,27 +251,20 @@ pub async fn pay_direct(
                 .to_string(),
         };
     }
-    let normalize = |u: &str| u.trim().trim_end_matches('/').to_ascii_lowercase();
-    let accepted_norm: Vec<String> = target
-        .recipient_cashu_mints
-        .iter()
-        .map(|m| normalize(m))
-        .collect();
-
     let mint = match selected_mint {
         Some(m) => {
-            if !accepted_norm.contains(&normalize(m)) {
+            if !is_mint_accepted(m, &target.recipient_cashu_mints) {
                 return CoordinatorPayOutcome::Failed {
                     rail_id: rail_id.to_string(),
                     before_publish: true,
                     reason: "Selected Cashu mint is not accepted by the recipient.".to_string(),
                 };
             }
-            Some(m.to_string())
+            Some(normalize_mint_url(m))
         }
         None => pick_shared_cashu_mint(target.amount_sats, &target.recipient_cashu_mints)
             .filter(|(_, bal)| *bal >= target.amount_sats)
-            .map(|(m, _)| m),
+            .map(|(m, _)| normalize_mint_url(&m)),
     };
     let Some(mint_url) = mint else {
         return CoordinatorPayOutcome::Failed {
@@ -259,7 +292,7 @@ pub async fn pay_direct(
     }
     let token_res = match lock_pk {
         Some(pk) => {
-            crate::stores::cashu::send_tokens_p2pk(
+            crate::stores::cashu::send::send_tokens_p2pk_with_fee(
                 mint_url.clone(),
                 target.amount_sats,
                 pk.to_string(),
@@ -268,15 +301,21 @@ pub async fn pay_direct(
             )
             .await
         }
-        None => crate::stores::cashu::send_tokens(mint_url.clone(), target.amount_sats).await,
+        None => {
+            crate::stores::cashu::send::send_tokens_with_fee(
+                mint_url.clone(),
+                target.amount_sats,
+            )
+            .await
+        }
     };
     match token_res {
-        Ok(token) => CoordinatorPayOutcome::Paid {
+        Ok((token, fee_sats)) => CoordinatorPayOutcome::Paid {
             rail_id: rail_id.to_string(),
             proof_medium: "cashu".to_string(),
             proof: token,
             reference: Some(mint_url),
-            fee: Some(AssetAmount::sats(0)),
+            fee: Some(AssetAmount::sats(fee_sats)),
         },
         Err(reason) => CoordinatorPayOutcome::Failed {
             rail_id: rail_id.to_string(),
@@ -316,7 +355,7 @@ async fn execute_validated_melt_quote(
             ),
         };
     }
-    // CDK 0.18.8 places no ceiling on mint-quoted `fee_reserve`; enforce a bounded
+    // CDK 0.18.9 places no ceiling on mint-quoted `fee_reserve`; enforce a bounded
     // reserve cap (5% with a 50-sat floor for micro-payments and 10,000-sat hard cap)
     // so a malicious mint cannot drain funds via an exorbitant fee reserve.
     let max_fee_reserve = (target.amount_sats / 20).clamp(50, 10_000);
@@ -450,4 +489,53 @@ pub async fn pay_lightning_melt(
         target,
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_mint_selection_uses_canonical_mint_url_normalization() {
+        let user_mints = vec![
+            ("https://mint-a.example.com".to_string(), 200),
+            ("https://mint-b.example.com/".to_string(), 1_500),
+        ];
+        // Recipient lists bare host without scheme and uppercase host with default :443 port.
+        let recipient_mints = vec![
+            "mint-a.example.com".to_string(),
+            "https://MINT-B.EXAMPLE.COM:443/".to_string(),
+        ];
+
+        let picked = select_shared_mint_from(1_000, &recipient_mints, &user_mints)
+            .expect("canonical normalization must match shared funded mint");
+        assert_eq!(picked.0, "https://mint-b.example.com/");
+        assert_eq!(picked.1, 1_500);
+
+        assert!(is_mint_accepted("mint-b.example.com", &recipient_mints));
+        assert!(is_mint_accepted("https://mint-a.example.com:443/", &recipient_mints));
+        assert!(!is_mint_accepted("https://untrusted.example.com", &recipient_mints));
+    }
+
+    #[test]
+    fn sum_balances_saturating_prevents_overflow() {
+        assert_eq!(sum_balances_saturating([100, 250, 50]), 400);
+        assert_eq!(sum_balances_saturating([u64::MAX - 10, 50]), u64::MAX);
+    }
+
+    #[test]
+    fn coordinator_cashu_rails_never_spend_non_sat_units_for_btc_sats() {
+        // A wallet with 0 sats (e.g. holding $50.00 USD ecash on the same mint)
+        // must evaluate as 0 spendable sats for BTC coordinator payments.
+        let user_sat_balances = vec![("https://mint.example.com".to_string(), 0u64)];
+        let recipient_mints = vec!["https://mint.example.com".to_string()];
+
+        let picked = select_shared_mint_from(1_000, &recipient_mints, &user_sat_balances);
+        assert_eq!(
+            picked,
+            Some(("https://mint.example.com".to_string(), 0)),
+            "0-sat mint must not appear funded for a 1,000 sat BTC payment"
+        );
+        assert!(picked.unwrap().1 < 1_000);
+    }
 }

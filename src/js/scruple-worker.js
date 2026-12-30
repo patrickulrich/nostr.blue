@@ -11,6 +11,30 @@ const BROADCAST_CHANNEL_NAME = 'nostrblue_scruple_vault_sync_v1';
 let dbPromise = null;
 let wasmModulePromise = null;
 const tabKnownRevs = new Map();
+const activeVaultKeys = { ecash: null, onchain: null };
+
+function isLiveVaultKeyForOwner(key, suffix, ownerPk) {
+  if (typeof key !== 'string' || !ownerPk) return false;
+  const stagePrefix = sanitizeKey(`scruple_${suffix}_restore_stage_`);
+  if (key.startsWith(stagePrefix)) return false;
+  const base = sanitizeKey(`scruple_${suffix}_${ownerPk}`);
+  return key === base || key.startsWith(`${base}_`);
+}
+
+function recordActiveVaultKey(key) {
+  if (typeof key !== 'string') return;
+  if (
+    key.startsWith('scruple_ecash_') &&
+    !key.startsWith('scruple_ecash_restore_stage_')
+  ) {
+    activeVaultKeys.ecash = key;
+  } else if (
+    key.startsWith('scruple_onchain_') &&
+    !key.startsWith('scruple_onchain_restore_stage_')
+  ) {
+    activeVaultKeys.onchain = key;
+  }
+}
 
 function bakKey(key) {
   return `${key}__bak`;
@@ -126,7 +150,10 @@ async function idbLoad(key) {
     if (Number.isFinite(parsed) && parsed >= 0) {
       tabKnownRevs.set(key, parsed);
     }
+  } else if (!tabKnownRevs.has(key)) {
+    tabKnownRevs.set(key, 0);
   }
+  recordActiveVaultKey(key);
   return payload;
 }
 
@@ -353,7 +380,10 @@ async function idbHasExternalRevBump(ownerPk) {
   try {
     const db = await openScrupleDb();
     for (const suffix of ['ecash', 'onchain']) {
-      const key = sanitizeKey(`scruple_${suffix}_${ownerPk}`);
+      const tracked = activeVaultKeys[suffix];
+      const key = isLiveVaultKeyForOwner(tracked, suffix, ownerPk)
+        ? tracked
+        : sanitizeKey(`scruple_${suffix}_${ownerPk}`);
       const storedStr = await idbGetRaw(db, revKey(key)).catch(() => null);
       const storedRev = storedStr ? Number.parseInt(storedStr, 10) || 0 : 0;
       const localRev = tabKnownRevs.get(key) || 0;
@@ -512,7 +542,39 @@ self.onmessage = async (event) => {
       });
       return;
     }
-    const result = await mod.scruple_wasm_call(payloadJson);
+    let reqOp = null;
+    try {
+      const parsedReq = JSON.parse(payloadJson);
+      reqOp = parsedReq && typeof parsedReq.op === 'string' ? parsedReq.op : null;
+    } catch {
+      reqOp = null;
+    }
+    const prevActiveKeys = { ...activeVaultKeys };
+    let result;
+    try {
+      result = await mod.scruple_wasm_call(payloadJson);
+    } catch (callErr) {
+      if (reqOp === 'init') {
+        activeVaultKeys.ecash = prevActiveKeys.ecash;
+        activeVaultKeys.onchain = prevActiveKeys.onchain;
+      }
+      throw callErr;
+    }
+    if (reqOp === 'shutdown') {
+      activeVaultKeys.ecash = null;
+      activeVaultKeys.onchain = null;
+    } else if (reqOp === 'init') {
+      try {
+        const outcome = JSON.parse(result);
+        if (!outcome || outcome.status !== 'ok') {
+          activeVaultKeys.ecash = prevActiveKeys.ecash;
+          activeVaultKeys.onchain = prevActiveKeys.onchain;
+        }
+      } catch {
+        activeVaultKeys.ecash = prevActiveKeys.ecash;
+        activeVaultKeys.onchain = prevActiveKeys.onchain;
+      }
+    }
     self.postMessage({ type: 'response', id, ok: true, result });
   } catch (err) {
     const msg =

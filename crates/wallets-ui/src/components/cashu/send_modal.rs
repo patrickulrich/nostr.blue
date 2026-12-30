@@ -9,15 +9,20 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
 use crate::hooks::use_stale_guard::use_stale_guard;
+use crate::components::cashu::unit_input::{CashuUnitAmountInput, CashuUnitPills};
 use crate::components::icons::{AlertTriangleIcon, CheckCircleIcon};
 use crate::components::modal::{DialogTitle, ModalSize};
 use crate::components::Modal;
+use nostrblue_protocol::cashu_types::{
+    format_cashu_amount, format_cashu_amount_short, normalize_cashu_unit, parse_cashu_amount_input,
+};
 #[component]
 pub fn CashuSendModal(on_close: EventHandler<()>) -> Element {
     let open = use_signal(|| true);
     let mut amount = use_signal(String::new);
     let mints = use_memo(cashu::get_mints);
     let mut selected_mint = use_signal(|| mints.read().first().cloned().unwrap_or_default());
+    let mut selected_unit = use_signal(|| "sat".to_string());
     let mut is_sending = use_signal(|| false);
     let mut error_message = use_signal(|| Option::<String>::None);
     let mut token_result = use_signal(|| Option::<String>::None);
@@ -51,10 +56,62 @@ pub fn CashuSendModal(on_close: EventHandler<()>) -> Element {
             }
         }
     });
+    let mint_unit_balances = use_memo(move || {
+        let mint = selected_mint.read().clone();
+        if mint.is_empty() {
+            Vec::new()
+        } else {
+            cashu::get_mint_balances_by_unit(&mint)
+        }
+    });
+    let available_units = use_memo(move || {
+        let funded: Vec<String> = mint_unit_balances
+            .read()
+            .iter()
+            .map(|(u, _)| u.clone())
+            .collect();
+        if !funded.is_empty() {
+            funded
+        } else {
+            let mint = selected_mint.read().clone();
+            if mint.is_empty() {
+                vec!["sat".to_string()]
+            } else {
+                cashu::get_mint_available_units(&mint)
+            }
+        }
+    });
+    let selected_unit_balance = use_memo(move || {
+        let mint = selected_mint.read().clone();
+        let unit = selected_unit.read().clone();
+        if mint.is_empty() {
+            0
+        } else {
+            cashu::get_mint_unit_spendable_balance(&mint, &unit)
+        }
+    });
+    use_effect(move || {
+        let units = available_units.read().clone();
+        let current = normalize_cashu_unit(&selected_unit.peek());
+        if !units.iter().any(|u| normalize_cashu_unit(u) == current) {
+            let next = if units.iter().any(|u| u == "sat") {
+                "sat".to_string()
+            } else {
+                units
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "sat".to_string())
+            };
+            selected_unit.set(next);
+            amount.set(String::new());
+            estimated_fee.set(None);
+        }
+    });
     use_effect(move || {
         let amount_str = amount.read().clone();
         let mint = selected_mint.read().clone();
-        let amount_sats = match amount_str.parse::<u64>() {
+        let unit = selected_unit.read().clone();
+        let amount_minor = match parse_cashu_amount_input(&amount_str, &unit) {
             Ok(a) if a > 0 => a,
             _ => {
                 // Invalidate in-flight requests and clear loading state
@@ -74,7 +131,7 @@ pub fn CashuSendModal(on_close: EventHandler<()>) -> Element {
         let current_id = fee_request_id.bump();
         is_estimating_fee.set(true);
         spawn(async move {
-            match cashu::estimate_send_fee(mint, amount_sats).await {
+            match cashu::estimate_send_fee_unit(mint, &unit, amount_minor).await {
                 Ok(fee) => {
                     if fee_request_id.current() == current_id {
                         estimated_fee.set(Some(fee));
@@ -99,15 +156,20 @@ pub fn CashuSendModal(on_close: EventHandler<()>) -> Element {
             }
             let amount_str = amount.read().clone();
             let mint = selected_mint.read().clone();
+            let unit = selected_unit.read().clone();
             let is_p2pk = *p2pk_enabled.read();
             let is_p2bk = *p2bk_enabled.read();
             let recipient = recipient_pubkey.read().clone();
             let lock_days = *lock_duration.read();
             let is_mounted_for_watch = is_mounted.clone();
-            let amount_sats = match amount_str.parse::<u64>() {
+            let amount_minor = match parse_cashu_amount_input(&amount_str, &unit) {
                 Ok(a) if a > 0 => a,
-                _ => {
+                Ok(_) => {
                     error_message.set(Some("Please enter a valid amount".to_string()));
+                    return;
+                }
+                Err(err) => {
+                    error_message.set(Some(err));
                     return;
                 }
             };
@@ -138,9 +200,17 @@ pub fn CashuSendModal(on_close: EventHandler<()>) -> Element {
                 let mint_for_watch = mint.clone();
                 let result = if is_p2pk {
                     let days = if lock_days == 0 { None } else { Some(lock_days) };
-                    cashu::send_tokens_p2pk(mint, amount_sats, recipient, days, is_p2bk).await
+                    cashu::send_tokens_p2pk_unit(
+                        mint,
+                        &unit,
+                        amount_minor,
+                        recipient,
+                        days,
+                        is_p2bk,
+                    )
+                    .await
                 } else {
-                    cashu::send_tokens(mint, amount_sats).await
+                    cashu::send_tokens_unit(mint, &unit, amount_minor).await
                 };
                 if !crate::stores::auth_store::session_current(session_gen) {
                     return;
@@ -162,7 +232,10 @@ pub fn CashuSendModal(on_close: EventHandler<()>) -> Element {
                         }
                         if !mounted {
                             toast_api.info(
-                                format!("Created {amount_sats} sat Cashu token — check Wallet Health to reclaim if unshared."),
+                                format!(
+                                    "Created {} Cashu token — check Wallet Health to reclaim if unshared.",
+                                    format_cashu_amount(amount_minor, &unit)
+                                ),
                                 ToastOptions::new().duration(Duration::from_secs(6)),
                             );
                             return;
@@ -236,17 +309,6 @@ pub fn CashuSendModal(on_close: EventHandler<()>) -> Element {
                 }
             }
             div { class: "p-6 space-y-4",
-                div {
-                    label { class: "block text-sm font-semibold mb-2", "Amount (sats)" }
-                    input {
-                        class: "w-full px-4 py-3 bg-background border border-border rounded-lg text-lg",
-                        r#type: "number",
-                        placeholder: "0",
-                        min: "1",
-                        value: amount.read().clone(),
-                        oninput: move |evt| amount.set(evt.value()),
-                    }
-                }
                 if !mints.read().is_empty() {
                     div {
                         label { class: "block text-sm font-semibold mb-2", "Select Mint" }
@@ -255,9 +317,38 @@ pub fn CashuSendModal(on_close: EventHandler<()>) -> Element {
                             value: selected_mint.read().clone(),
                             onchange: move |evt| selected_mint.set(evt.value()),
                             for mint_url in mints.read().iter() {
-                                option { value: mint_url.clone(), "{shorten_url(mint_url, 35)}" }
+                                {
+                                    let bal_summary = format_mint_unit_balances_inline(mint_url);
+                                    rsx! {
+                                        option { value: mint_url.clone(),
+                                            "{shorten_url(mint_url, 32)} ({bal_summary})"
+                                        }
+                                    }
+                                }
                             }
                         }
+                    }
+                }
+                CashuUnitPills {
+                    units: available_units.read().clone(),
+                    selected: selected_unit,
+                    balances: mint_unit_balances.read().clone(),
+                    label: Some("Currency Unit".to_string()),
+                    disabled: *is_sending.read(),
+                    on_change: move |_| {
+                        amount.set(String::new());
+                        estimated_fee.set(None);
+                    },
+                }
+                div { class: "space-y-1",
+                    CashuUnitAmountInput {
+                        unit: selected_unit,
+                        amount: amount,
+                        available_balance: Some(*selected_unit_balance.read()),
+                        disabled: *is_sending.read(),
+                    }
+                    p { class: "text-xs text-muted-foreground font-mono tabular-nums",
+                        "Available: {format_cashu_amount(*selected_unit_balance.read(), &selected_unit.read())}"
                     }
                 }
                 div { class: "flex items-center justify-between py-2",
@@ -421,77 +512,89 @@ onclick: move |_| {
                         }
                     }
                 }
-                div { class: "bg-accent/50 rounded-lg p-4",
-                    h4 { class: "text-sm font-semibold mb-2", "Preview" }
-                    div { class: "space-y-2 text-sm",
-                        div { class: "flex justify-between",
-                            span { class: "text-muted-foreground", "Amount:" }
-                            span { class: "font-mono", "{amount.read()} sats" }
-                        }
-                        div { class: "flex justify-between",
-                            span { class: "text-muted-foreground", "Mint fee:" }
-                            if *is_estimating_fee.read() {
-                                span { class: "text-muted-foreground italic", "calculating..." }
-                            } else if let Some(fee) = *estimated_fee.read() {
-                                if fee > 0 {
-                                    span { class: "font-mono text-amber-500", "{fee} sats" }
-                                } else {
-                                    span { class: "font-mono text-green-500", "0 sats (free)" }
-                                }
-                            } else {
-                                span { class: "text-muted-foreground", "—" }
-                            }
-                        }
-                        if let Some(fee) = *estimated_fee.read() {
-                            if fee > 0 {
-                                if let Ok(amt) = amount.read().parse::<u64>() {
-                                    div { class: "flex justify-between pt-1 border-t border-border/50",
-                                        span { class: "text-muted-foreground font-semibold",
-                                            "Total:"
-                                        }
-                                        if let Some(total) = amt.checked_add(fee) {
-                                            span { class: "font-mono font-semibold",
-                                                "{total} sats"
-                                            }
+                {
+                    let unit_now = selected_unit.read().clone();
+                    let parsed_amount = parse_cashu_amount_input(&amount.read(), &unit_now).ok();
+                    rsx! {
+                        div { class: "bg-accent/50 rounded-lg p-4",
+                            h4 { class: "text-sm font-semibold mb-2", "Preview" }
+                            div { class: "space-y-2 text-sm",
+                                div { class: "flex justify-between",
+                                    span { class: "text-muted-foreground", "Amount:" }
+                                    span { class: "font-mono tabular-nums",
+                                        if let Some(amt) = parsed_amount {
+                                            "{format_cashu_amount(amt, &unit_now)}"
                                         } else {
-                                            span { class: "font-mono font-semibold text-destructive",
-                                                "Amount too large"
+                                            "—"
+                                        }
+                                    }
+                                }
+                                div { class: "flex justify-between",
+                                    span { class: "text-muted-foreground", "Mint fee:" }
+                                    if *is_estimating_fee.read() {
+                                        span { class: "text-muted-foreground italic", "calculating..." }
+                                    } else if let Some(fee) = *estimated_fee.read() {
+                                        if fee > 0 {
+                                            span { class: "font-mono text-amber-500 tabular-nums", "{format_cashu_amount(fee, &unit_now)}" }
+                                        } else {
+                                            span { class: "font-mono text-green-500 tabular-nums", "{format_cashu_amount(0, &unit_now)} (free)" }
+                                        }
+                                    } else {
+                                        span { class: "text-muted-foreground", "—" }
+                                    }
+                                }
+                                if let Some(fee) = *estimated_fee.read() {
+                                    if fee > 0 {
+                                        if let Some(amt) = parsed_amount {
+                                            div { class: "flex justify-between pt-1 border-t border-border/50",
+                                                span { class: "text-muted-foreground font-semibold",
+                                                    "Total:"
+                                                }
+                                                if let Some(total) = amt.checked_add(fee) {
+                                                    span { class: "font-mono font-semibold tabular-nums",
+                                                        "{format_cashu_amount(total, &unit_now)}"
+                                                    }
+                                                } else {
+                                                    span { class: "font-mono font-semibold text-destructive",
+                                                        "Amount too large"
+                                                    }
+                                                }
                                             }
                                         }
                                     }
                                 }
-                            }
-                        }
-                        div { class: "flex justify-between",
-                            span { class: "text-muted-foreground", "Mint:" }
-                            span { class: "font-mono text-xs truncate max-w-[200px]",
-                                "{selected_mint.read()}"
-                            }
-                        }
-                        div { class: "flex justify-between",
-                            span { class: "text-muted-foreground", "Type:" }
-                            if *p2pk_enabled.read() && *p2bk_enabled.read() {
-                                span { class: "text-purple-500 font-semibold", "P2PK + Privacy (P2BK)" }
-                            } else if *p2pk_enabled.read() {
-                                span { class: "text-blue-500 font-semibold", "P2PK (Locked)" }
-                            } else {
-                                span { "Bearer token" }
-                            }
-                        }
-                        if *p2pk_enabled.read() && !recipient_pubkey.read().is_empty() {
-                            div { class: "flex justify-between",
-                                span { class: "text-muted-foreground", "Recipient:" }
-                                span { class: "font-mono text-xs truncate max-w-[180px]",
-                                    {truncate_pubkey(&recipient_pubkey.read())}
+                                div { class: "flex justify-between",
+                                    span { class: "text-muted-foreground", "Mint:" }
+                                    span { class: "font-mono text-xs truncate max-w-[200px]",
+                                        "{selected_mint.read()}"
+                                    }
                                 }
-                            }
-                            div { class: "flex justify-between",
-                                span { class: "text-muted-foreground", "Lock:" }
-                                span {
-                                    if *lock_duration.read() == 0 {
-                                        "Forever"
+                                div { class: "flex justify-between",
+                                    span { class: "text-muted-foreground", "Type:" }
+                                    if *p2pk_enabled.read() && *p2bk_enabled.read() {
+                                        span { class: "text-purple-500 font-semibold", "P2PK + Privacy (P2BK)" }
+                                    } else if *p2pk_enabled.read() {
+                                        span { class: "text-blue-500 font-semibold", "P2PK (Locked)" }
                                     } else {
-                                        "{lock_duration} day(s)"
+                                        span { "Bearer token" }
+                                    }
+                                }
+                                if *p2pk_enabled.read() && !recipient_pubkey.read().is_empty() {
+                                    div { class: "flex justify-between",
+                                        span { class: "text-muted-foreground", "Recipient:" }
+                                        span { class: "font-mono text-xs truncate max-w-[180px]",
+                                            {truncate_pubkey(&recipient_pubkey.read())}
+                                        }
+                                    }
+                                    div { class: "flex justify-between",
+                                        span { class: "text-muted-foreground", "Lock:" }
+                                        span {
+                                            if *lock_duration.read() == 0 {
+                                                "Forever"
+                                            } else {
+                                                "{lock_duration} day(s)"
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -507,7 +610,7 @@ onclick: move |_| {
                 }
                 {
                     let is_disabled = *is_sending.read()
-                        || amount.read().parse::<u64>().map_or(true, |a| a == 0)
+                        || parse_cashu_amount_input(&amount.read(), &selected_unit.read()).is_err()
                         || selected_mint.read().is_empty()  // Mirrors on_send validation
                         || (*p2pk_enabled.read() && recipient_pubkey.read().is_empty());
                     rsx! {
@@ -530,4 +633,16 @@ onclick: move |_| {
             }
         }
     }
+}
+
+fn format_mint_unit_balances_inline(mint_url: &str) -> String {
+    let balances = cashu::get_mint_balances_by_unit(mint_url);
+    if balances.is_empty() {
+        return "0 sats".to_string();
+    }
+    balances
+        .iter()
+        .map(|(u, amt)| format_cashu_amount_short(*amt, u))
+        .collect::<Vec<_>>()
+        .join(" · ")
 }

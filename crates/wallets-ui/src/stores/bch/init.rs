@@ -8,11 +8,13 @@ use nostrblue_protocol::bch_tips::{
     LEGACY_BCH_WALLET_D_TAG, LEGACY_WALLET_DELETED_SENTINEL,
 };
 use nostrblue_protocol::bch_types::{
-    BchDerivationScheme, BchError, BchFeeEstimate, BchOutputRecipient, BchPaymentVerification,
-    BchProjectedSnapshot, BchSendResult, BchWorkerRequest, BchWorkerResponse, StrandedTipReceipt,
+    BchDerivationScheme, BchError, BchFeeEstimate, BchHeaderSyncStatus, BchOutputRecipient,
+    BchPaymentVerification, BchProjectedSnapshot, BchSendResult, BchSigScheme, BchSweepRemainder,
+    BchWorkerRequest, BchWorkerResponse, StrandedTipReceipt,
 };
 use nostrblue_protocol::bch_uri::validate_mainnet_wif;
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 use super::engine_client::{call_bch_engine, shutdown_sync};
 use super::monitors::{ensure_background_monitors_started, stop_background_monitors};
@@ -169,6 +171,16 @@ fn custom_server_pref() -> Option<String> {
         .clone()
 }
 
+fn sig_scheme_pref() -> BchSigScheme {
+    if dioxus::core::Runtime::try_current().is_some()
+        && BCH_WALLET.resolve().prefs().peek().use_schnorr_signatures
+    {
+        BchSigScheme::Schnorr2019
+    } else {
+        BchSigScheme::Ecdsa
+    }
+}
+
 /// Initialize the opt-in Bitcoin Cash wallet for the active account.
 pub async fn init_wallet() -> Result<(), String> {
     let session_gen = auth_store::session_generation();
@@ -243,8 +255,11 @@ pub async fn init_wallet() -> Result<(), String> {
         super::verifier::drain_tip_events_for_resolved_address(&pk, &own_addrs);
     }
 
-    // Connect lazily to Fulcrum WSS and perform an atomic initial sync (transient outages
-    // keep hydrated NBB1 balances intact and surface a non-fatal error notice).
+    // Connect lazily to Fulcrum WSS and perform an atomic initial sync.
+    // `BchWalletEngine::sync` iteratively expands BIP-44 gap addresses (up to 20 rounds / 400
+    // addresses) in a single pass with zero redundant RPCs, so both fresh restores (`last_sync_secs
+    // == 0`) and returning sessions discover full gap chains automatically; transient outages keep
+    // hydrated NBB1 balances intact and surface a non-fatal error notice.
     match call_bch_engine(BchWorkerRequest::Sync {
         custom_server: custom_server_pref(),
     })
@@ -436,6 +451,47 @@ pub async fn set_custom_server_url(server_url: Option<String>) -> Result<(), Str
     Ok(())
 }
 
+/// Run a forward ASERT SPV header-chain sync step now and schedule background catch-up
+/// if additional batches remain.
+pub async fn sync_headers_now() -> Result<BchHeaderSyncStatus, String> {
+    match call_bch_engine(BchWorkerRequest::SyncHeaders {
+        custom_server: custom_server_pref(),
+        max_batches: Some(8),
+    })
+    .await?
+    {
+        BchWorkerResponse::HeaderSyncStatus { status } => {
+            super::monitors::update_header_sync_signals(
+                status.verified_height,
+                status.target_height,
+                status.synced,
+            );
+            if status.reorg_fork_height.is_some() {
+                super::monitors::trigger_debounced_sync();
+            }
+            if !status.synced {
+                super::monitors::trigger_header_sync_catchup();
+            }
+            Ok(status)
+        }
+        _ => Err("Unexpected response from BCH SyncHeaders".to_string()),
+    }
+}
+
+/// Clear the local unencrypted SPV header cache so the next sync re-verifies from the anchor.
+pub async fn reset_header_cache() -> Result<(), String> {
+    match call_bch_engine(BchWorkerRequest::ResetHeaders).await? {
+        BchWorkerResponse::Ok => {
+            super::monitors::update_header_sync_signals(0, 0, false);
+            if is_wallet_ready() {
+                super::monitors::trigger_header_sync_catchup();
+            }
+            Ok(())
+        }
+        _ => Err("Unexpected response from BCH ResetHeaders".to_string()),
+    }
+}
+
 /// Estimate exact multi-input fee against the wallet's actual spendable UTXOs.
 pub async fn estimate_send_fee(
     recipient_cashaddr: &str,
@@ -448,6 +504,7 @@ pub async fn estimate_send_fee(
         amount_sats,
         op_return_data: op_return_data.map(|b| b.to_vec()),
         fee_rate_override,
+        sig_scheme: sig_scheme_pref(),
     })
     .await?
     {
@@ -464,6 +521,7 @@ pub async fn estimate_send_max_fee(
     match call_bch_engine(BchWorkerRequest::EstimateSendMaxFee {
         recipient_cashaddr: recipient_cashaddr.to_string(),
         fee_rate_override,
+        sig_scheme: sig_scheme_pref(),
     })
     .await?
     {
@@ -489,6 +547,7 @@ pub async fn send_bch(
         op_return_data: op_return_data.map(|b| b.to_vec()),
         local_memo,
         fee_rate_override,
+        sig_scheme: sig_scheme_pref(),
     })
     .await
     {
@@ -518,6 +577,7 @@ pub async fn send_bch_many(
         op_return_data: op_return_data.map(|b| b.to_vec()),
         local_memo,
         fee_rate_override,
+        sig_scheme: sig_scheme_pref(),
     })
     .await
     {
@@ -580,6 +640,7 @@ pub async fn send_bch_max(
         recipient_cashaddr: recipient_cashaddr.to_string(),
         local_memo,
         fee_rate_override,
+        sig_scheme: sig_scheme_pref(),
     })
     .await
     {
@@ -601,6 +662,7 @@ pub async fn consolidate_utxos() -> Result<BchSendResult, String> {
     let _op = acquire_operation("Consolidating small BCH UTXOs…").await;
     match call_bch_engine(BchWorkerRequest::ConsolidateUtxos {
         custom_server: custom_server_pref(),
+        sig_scheme: sig_scheme_pref(),
     })
     .await?
     {
@@ -621,6 +683,7 @@ pub async fn sweep_wif(wif: &str) -> Result<BchSendResult, String> {
     match call_bch_engine(BchWorkerRequest::SweepWif {
         custom_server: custom_server_pref(),
         wif: wif.to_string(),
+        sig_scheme: sig_scheme_pref(),
     })
     .await?
     {
@@ -644,6 +707,7 @@ pub async fn sweep_external_mnemonic(
         custom_server: custom_server_pref(),
         external_mnemonic: external_mnemonic.to_string(),
         scheme,
+        sig_scheme: sig_scheme_pref(),
     })
     .await?
     {
@@ -655,6 +719,32 @@ pub async fn sweep_external_mnemonic(
         }
         _ => Err("Unexpected response from BCH SweepExternalMnemonic".to_string()),
     }
+}
+
+fn format_sweep_remainder_notice(context: &str, rem: &BchSweepRemainder) -> String {
+    let mut parts = Vec::new();
+    if rem.remaining_clean_utxos > 0 {
+        parts.push(format!(
+            "{} clean UTXO(s) still remain — run another sweep pass to finish recovering them",
+            rem.remaining_clean_utxos
+        ));
+    }
+    if rem.skipped_cashtokens_utxos > 0 {
+        parts.push(format!(
+            "{} CashTokens UTXO(s) were skipped to prevent token burn",
+            rem.skipped_cashtokens_utxos
+        ));
+    }
+    if rem.skipped_immature_coinbase_utxos > 0 {
+        parts.push(format!(
+            "{} immature coinbase UTXO(s) awaiting 100 confirmations were skipped",
+            rem.skipped_immature_coinbase_utxos
+        ));
+    }
+    format!(
+        "Partial sweep ({context}): {}. Backup was NOT tombstoned or dismissed.",
+        parts.join("; ")
+    )
 }
 
 /// Sweep any BCH left on prior Funding Keys archived during a 12-word -> 24-word upgrade.
@@ -681,6 +771,38 @@ pub async fn sweep_archived_legacy_bch_mnemonics() -> Result<Vec<BchSendResult>,
             Ok(Vec::new())
         }
     } else {
+        let mut agg = BchSweepRemainder::default();
+        for r in &results {
+            if let Some(ref rem) = r.sweep_remainder {
+                agg.remaining_clean_utxos = agg
+                    .remaining_clean_utxos
+                    .saturating_add(rem.remaining_clean_utxos);
+                agg.skipped_cashtokens_utxos = agg
+                    .skipped_cashtokens_utxos
+                    .saturating_add(rem.skipped_cashtokens_utxos);
+                agg.skipped_immature_coinbase_utxos = agg
+                    .skipped_immature_coinbase_utxos
+                    .saturating_add(rem.skipped_immature_coinbase_utxos);
+                agg.skipped_uneconomical_utxos = agg
+                    .skipped_uneconomical_utxos
+                    .saturating_add(rem.skipped_uneconomical_utxos);
+            }
+        }
+        if agg.has_unrecovered_funds() {
+            let mut notice = format_sweep_remainder_notice("archived Funding Key(s)", &agg);
+            if let Some(err) = fatal_err {
+                notice.push_str(&format!(" Additional sweep error: {err}"));
+            }
+            if dioxus::core::Runtime::try_current().is_some() {
+                BCH_WALLET.resolve().last_error().set(Some(notice));
+            }
+        } else if let Some(err) = fatal_err
+            && dioxus::core::Runtime::try_current().is_some()
+        {
+            BCH_WALLET.resolve().last_error().set(Some(format!(
+                "Some archived Funding Key(s) could not be fully swept: {err}"
+            )));
+        }
         Ok(results)
     }
 }
@@ -699,11 +821,20 @@ async fn probe_legacy_tip_wallet_exists(pubkey_hex: &str) -> Result<bool, String
         .author(pk)
         .kind(Kind::ApplicationSpecificData)
         .identifier(LEGACY_BCH_WALLET_D_TAG)
-        .limit(1);
+        .limit(5);
     let events = nostr_client::fetch(FetchTarget::Auto(vec![filter]), FetchProfile::Discovery)
         .await
         .map_err(|e| e.to_string())?;
-    let Some(newest) = events.into_iter().max_by_key(|e| e.created_at) else {
+    let Some(newest) = events
+        .into_iter()
+        .filter(|e| {
+            e.kind == Kind::ApplicationSpecificData
+                && e.pubkey == pk
+                && e.tags.identifier().as_deref() == Some(LEGACY_BCH_WALLET_D_TAG)
+                && e.verify().is_ok()
+        })
+        .max_by_key(|e| (e.created_at, std::cmp::Reverse(e.id)))
+    else {
         return Ok(false);
     };
     if newest.content.trim().is_empty() {
@@ -733,61 +864,102 @@ async fn probe_legacy_tip_wallet_exists(pubkey_hex: &str) -> Result<bool, String
 pub async fn sweep_legacy_nostr_tip_wallet(
     tombstone_after_sweep: bool,
 ) -> Result<BchSendResult, String> {
-    let pk_hex = active_pubkey_hex().ok_or("Not authenticated")?;
-    let pk = PublicKey::parse(&pk_hex).map_err(|e| e.to_string())?;
+    if !*nostr_client::HAS_SIGNER.peek() {
+        return Err(
+            "Sign in with an active signer to decrypt and sweep a legacy BCH tip-wallet backup."
+                .to_string(),
+        );
+    }
+    let signer = crate::stores::signer::get_signer()
+        .ok_or("No active signer available to decrypt legacy wallet backup.")?;
+    let pk = signer
+        .as_nostr_signer()
+        .get_public_key()
+        .await
+        .map_err(|e| format!("Failed to resolve active signer public key: {e}"))?;
+
     let filter = Filter::new()
         .author(pk)
         .kind(Kind::ApplicationSpecificData)
         .identifier(LEGACY_BCH_WALLET_D_TAG)
-        .limit(1);
+        .limit(5);
     let events = nostr_client::fetch(FetchTarget::Auto(vec![filter]), FetchProfile::Discovery)
         .await
         .map_err(|e| format!("Failed to fetch legacy tip-wallet backup: {e}"))?;
     let newest = events
         .into_iter()
-        .max_by_key(|e| e.created_at)
-        .ok_or("No legacy encrypted BCH tip-wallet backup found on relays.")?;
+        .filter(|e| {
+            e.kind == Kind::ApplicationSpecificData
+                && e.pubkey == pk
+                && e.tags.identifier().as_deref() == Some(LEGACY_BCH_WALLET_D_TAG)
+                && e.verify().is_ok()
+        })
+        .max_by_key(|e| (e.created_at, std::cmp::Reverse(e.id)))
+        .ok_or("No verified legacy encrypted BCH tip-wallet backup found on relays.")?;
     let newest_id = newest.id.to_hex();
 
-    let signer = crate::stores::signer::get_signer()
-        .ok_or("No active signer available to decrypt legacy wallet backup.")?;
-    let decrypted = signer
-        .as_nostr_signer()
-        .nip44_decrypt(&pk, newest.content.trim())
-        .await
-        .map_err(|e| format!("Failed to decrypt legacy BCH tip-wallet backup: {e}"))?;
-    let trimmed = decrypted.trim();
-    if trimmed.is_empty() || trimmed == LEGACY_WALLET_DELETED_SENTINEL {
-        update_bch_prefs(|p| p.dismissed_legacy_wallet_event_id = Some(newest_id));
+    let decrypted = Zeroizing::new(
+        signer
+            .as_nostr_signer()
+            .nip44_decrypt(&pk, newest.content.trim())
+            .await
+            .map_err(|e| format!("Failed to decrypt legacy BCH tip-wallet backup: {e}"))?,
+    );
+    let wif = {
+        let trimmed = decrypted.trim();
+        if trimmed.is_empty() || trimmed == LEGACY_WALLET_DELETED_SENTINEL {
+            update_bch_prefs(|p| p.dismissed_legacy_wallet_event_id = Some(newest_id));
+            if dioxus::core::Runtime::try_current().is_some() {
+                BCH_WALLET
+                    .resolve()
+                    .has_legacy_tip_wallet_backup()
+                    .set(false);
+            }
+            return Err(
+                "Legacy BCH tip-wallet backup was already deleted (tombstoned).".to_string(),
+            );
+        }
+
+        let extracted = if validate_mainnet_wif(trimmed).is_ok() {
+            trimmed.to_string()
+        } else if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            ["wif", "privateKey", "private_key", "key"]
+                .iter()
+                .find_map(|k| val.get(*k).and_then(|v| v.as_str()))
+                .map(str::trim)
+                .filter(|s| validate_mainnet_wif(s).is_ok())
+                .map(str::to_string)
+                .ok_or(
+                    "Decrypted legacy tip-wallet backup does not contain a valid mainnet WIF key.",
+                )?
+        } else {
+            return Err(
+                "Decrypted legacy tip-wallet backup does not contain a valid mainnet WIF key."
+                    .to_string(),
+            );
+        };
+        Zeroizing::new(extracted)
+    };
+    drop(decrypted);
+
+    let result = sweep_wif(&wif).await?;
+    drop(wif);
+
+    // Hard-block BOTH kind:30078 tombstoning AND banner dismissal whenever clean UTXOs (#101+),
+    // CashTokens UTXOs, or immature coinbase UTXOs still remain unrecovered on the swept key!
+    if let Some(ref rem) = result.sweep_remainder
+        && rem.has_unrecovered_funds()
+    {
+        let notice = format_sweep_remainder_notice(&format!("tx {}", result.txid), rem);
         if dioxus::core::Runtime::try_current().is_some() {
+            BCH_WALLET.resolve().last_error().set(Some(notice));
             BCH_WALLET
                 .resolve()
                 .has_legacy_tip_wallet_backup()
-                .set(false);
+                .set(true);
         }
-        return Err("Legacy BCH tip-wallet backup was already deleted (tombstoned).".to_string());
+        return Ok(result);
     }
-
-    let wif = if validate_mainnet_wif(trimmed).is_ok() {
-        trimmed.to_string()
-    } else if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
-        ["wif", "privateKey", "private_key", "key"]
-            .iter()
-            .find_map(|k| val.get(*k).and_then(|v| v.as_str()))
-            .map(str::trim)
-            .filter(|s| validate_mainnet_wif(s).is_ok())
-            .map(str::to_string)
-            .ok_or(
-                "Decrypted legacy tip-wallet backup does not contain a valid mainnet WIF key.",
-            )?
-    } else {
-        return Err(
-            "Decrypted legacy tip-wallet backup does not contain a valid mainnet WIF key."
-                .to_string(),
-        );
-    };
-
-    let result = sweep_wif(&wif).await?;
 
     if tombstone_after_sweep {
         let encrypted_tombstone = signer
@@ -802,7 +974,7 @@ pub async fn sweep_legacy_nostr_tip_wallet(
             })?;
         let builder =
             EventBuilder::new(Kind::ApplicationSpecificData, encrypted_tombstone).tags(vec![
-                nostr::event::Tag::custom("d", vec![LEGACY_BCH_WALLET_D_TAG.to_string()]),
+                nostr::event::Tag::identifier(LEGACY_BCH_WALLET_D_TAG),
                 nostr::event::Tag::custom("status", vec!["tombstoned".to_string()]),
             ]);
         if let Ok(tomb_ev) = publish_queue::enqueue_builder(builder, QueueEventType::Bch).await {
@@ -859,10 +1031,32 @@ pub async fn verify_bch_payment(
     min_timestamp: Option<u64>,
     require_spv_if_confirmed: bool,
 ) -> Result<BchPaymentVerification, String> {
+    verify_bch_payment_with_vout(
+        txid,
+        expected_addresses,
+        None,
+        min_sats,
+        min_timestamp,
+        require_spv_if_confirmed,
+    )
+    .await
+}
+
+/// Verify an on-chain BCH transaction paying any of `expected_addresses` (`>= min_sats`),
+/// optionally pinned to a specific output index `expected_vout`.
+pub async fn verify_bch_payment_with_vout(
+    txid: &str,
+    expected_addresses: &[String],
+    expected_vout: Option<u32>,
+    min_sats: u64,
+    min_timestamp: Option<u64>,
+    require_spv_if_confirmed: bool,
+) -> Result<BchPaymentVerification, String> {
     let verification = match call_bch_engine(BchWorkerRequest::VerifyPayment {
         custom_server: custom_server_pref(),
         txid: txid.to_string(),
         expected_addresses: expected_addresses.to_vec(),
+        expected_vout,
         min_sats,
         require_spv_if_confirmed,
     })

@@ -33,8 +33,40 @@ pub const MAX_CONSOLIDATION_INPUTS: usize = 100;
 /// Conservative P2PKH input byte size (compressed pubkey, worst-case 72-byte DER sig + 0x41).
 pub const P2PKH_COMPRESSED_INPUT_BYTES: usize = 149;
 
+/// Exact P2PKH input byte size for BCH 2019-05-15 65-byte Schnorr signatures (compressed pubkey).
+/// Breakdown: `32 prevout + 4 vout + 1 scriptLen + (1 + 65 sig + 1 + 33 pk) + 4 seq = 141 B`.
+pub const P2PKH_COMPRESSED_SCHNORR_INPUT_BYTES: usize = 141;
+
 /// Conservative P2PKH input byte size (uncompressed 65-byte pubkey for legacy WIF sweeps).
 pub const P2PKH_UNCOMPRESSED_INPUT_BYTES: usize = 181;
+
+/// Exact P2PKH input byte size for BCH 2019-05-15 65-byte Schnorr signatures (uncompressed 65B pubkey).
+/// Breakdown: `32 prevout + 4 vout + 1 scriptLen + (1 + 65 sig + 1 + 65 pk) + 4 seq = 173 B`.
+pub const P2PKH_UNCOMPRESSED_SCHNORR_INPUT_BYTES: usize = 173;
+
+/// Bitcoin Cash P2PKH transaction signature scheme selector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BchSigScheme {
+    /// Legacy RFC 6979 Low-S DER ECDSA + `0x41` hashtype (`<= 73` bytes).
+    #[default]
+    Ecdsa,
+    /// Bitcoin Cash May 15, 2019 64-byte Schnorr + `0x41` hashtype (`65` bytes exact).
+    #[serde(alias = "schnorr")]
+    Schnorr2019,
+}
+
+impl BchSigScheme {
+    /// Exact (Schnorr) or conservative worst-case (ECDSA) serialized P2PKH input byte size.
+    pub const fn p2pkh_input_bytes(self, uncompressed_pubkey: bool) -> usize {
+        match (self, uncompressed_pubkey) {
+            (Self::Ecdsa, false) => P2PKH_COMPRESSED_INPUT_BYTES,
+            (Self::Ecdsa, true) => P2PKH_UNCOMPRESSED_INPUT_BYTES,
+            (Self::Schnorr2019, false) => P2PKH_COMPRESSED_SCHNORR_INPUT_BYTES,
+            (Self::Schnorr2019, true) => P2PKH_UNCOMPRESSED_SCHNORR_INPUT_BYTES,
+        }
+    }
+}
 
 /// P2PKH output byte size (`8 value + 1 len + 25 script`).
 pub const P2PKH_OUTPUT_BYTES: usize = 34;
@@ -306,20 +338,17 @@ impl SpendableUtxo {
     }
 }
 
-/// Compute exact conservative serialized transaction size in bytes.
-pub fn estimate_tx_bytes(
+/// Compute exact (Schnorr) or conservative (ECDSA) serialized transaction size in bytes.
+pub fn estimate_tx_bytes_with_scheme(
     input_count: usize,
     uncompressed_inputs: bool,
+    sig_scheme: BchSigScheme,
     output_script_lens: &[usize],
     has_p2pkh_change: bool,
 ) -> usize {
     let out_count = output_script_lens.len() + usize::from(has_p2pkh_change);
     let overhead = 4 + compact_size_len(input_count) + compact_size_len(out_count) + 4;
-    let per_input = if uncompressed_inputs {
-        P2PKH_UNCOMPRESSED_INPUT_BYTES
-    } else {
-        P2PKH_COMPRESSED_INPUT_BYTES
-    };
+    let per_input = sig_scheme.p2pkh_input_bytes(uncompressed_inputs);
     let inputs_bytes = input_count.saturating_mul(per_input);
     let mut outputs_bytes = 0usize;
     for &slen in output_script_lens {
@@ -329,6 +358,22 @@ pub fn estimate_tx_bytes(
         outputs_bytes = outputs_bytes.saturating_add(P2PKH_OUTPUT_BYTES);
     }
     overhead + inputs_bytes + outputs_bytes
+}
+
+/// Compute exact conservative serialized transaction size in bytes (ECDSA default).
+pub fn estimate_tx_bytes(
+    input_count: usize,
+    uncompressed_inputs: bool,
+    output_script_lens: &[usize],
+    has_p2pkh_change: bool,
+) -> usize {
+    estimate_tx_bytes_with_scheme(
+        input_count,
+        uncompressed_inputs,
+        BchSigScheme::Ecdsa,
+        output_script_lens,
+        has_p2pkh_change,
+    )
 }
 
 fn compact_size_len(n: usize) -> usize {
@@ -377,6 +422,25 @@ pub struct BchFeeEstimate {
     pub sendable_amount_sats: u64,
 }
 
+/// Unrecovered UTXOs remaining on a swept source key or recovery phrase after one sweep pass.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BchSweepRemainder {
+    pub remaining_clean_utxos: usize,
+    pub skipped_cashtokens_utxos: usize,
+    pub skipped_immature_coinbase_utxos: usize,
+    pub skipped_uneconomical_utxos: usize,
+}
+
+impl BchSweepRemainder {
+    /// Returns `true` when clean UTXOs, CashTokens UTXOs, or immature coinbase UTXOs remain
+    /// unrecovered on the swept source key/phrase, meaning backups must NOT be tombstoned or dismissed.
+    pub fn has_unrecovered_funds(&self) -> bool {
+        self.remaining_clean_utxos > 0
+            || self.skipped_cashtokens_utxos > 0
+            || self.skipped_immature_coinbase_utxos > 0
+    }
+}
+
 /// Result of broadcasting a BCH transaction.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BchSendResult {
@@ -388,6 +452,8 @@ pub struct BchSendResult {
     pub change_vout: Option<u32>,
     pub raw_tx_hex: String,
     pub size_bytes: usize,
+    #[serde(default)]
+    pub sweep_remainder: Option<BchSweepRemainder>,
 }
 
 /// Deduplicated wallet transaction history entry (newest-first).
@@ -401,6 +467,10 @@ pub struct BchHistoryEntry {
     pub confirmed: bool,
     /// Strictly local encrypted memo (NEVER broadcast on Nostr).
     pub memo: Option<String>,
+    /// True when the raw transaction or one of this wallet's spent input parent
+    /// transactions could not be resolved during sync, making `net_delta_sats` indeterminate.
+    #[serde(default)]
+    pub amount_incomplete: bool,
 }
 
 /// Broadcast lifecycle status for write-ahead tracked outgoing BCH transactions.
@@ -438,6 +508,10 @@ pub struct PendingBroadcastBchTx {
     pub status: PendingTxStatus,
     #[serde(default)]
     pub raw_tx_hex: Option<String>,
+    /// True when this WAL entry tracks an incoming WIF / external-mnemonic sweep rather than
+    /// a wallet-funded outgoing spend (external inputs never lock wallet UTXOs).
+    #[serde(default)]
+    pub is_sweep: bool,
 }
 
 /// Broadcast BCH tip whose Nostr receipt event failed to publish (retryable without re-spending).
@@ -499,11 +573,27 @@ pub struct BchProjectedSnapshot {
     pub stranded_receipts: Vec<StrandedTipReceipt>,
 }
 
+/// Forward compact SPV header-chain verification progress & tip status.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BchHeaderSyncStatus {
+    pub checkpoint_height: u64,
+    pub verified_height: u64,
+    pub target_height: u64,
+    pub synced: bool,
+    #[serde(default)]
+    pub reorg_fork_height: Option<u64>,
+}
+
 /// Push notifications emitted from `/bch-worker.js` to the main thread.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum BchWorkerPushEvent {
     NewTipHeight { height: u64 },
+    HeaderSyncProgress {
+        verified_height: u64,
+        target_height: u64,
+        synced: bool,
+    },
     ScripthashChanged { scripthash: String },
     DsProofAlert,
     Disconnected,
@@ -511,7 +601,10 @@ pub enum BchWorkerPushEvent {
 }
 
 /// RPC requests handled by `crates/bch-wasm` inside `/bch-worker.js`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// Implements a custom redacted [`std::fmt::Debug`] so plaintext `mnemonic`, `wif`, and
+/// `external_mnemonic` fields are never leaked into logs or panic messages.
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum BchWorkerRequest {
     Init {
@@ -524,6 +617,12 @@ pub enum BchWorkerRequest {
     Sync {
         custom_server: Option<String>,
     },
+    SyncHeaders {
+        custom_server: Option<String>,
+        #[serde(default)]
+        max_batches: Option<u32>,
+    },
+    ResetHeaders,
     FullRescan {
         custom_server: Option<String>,
     },
@@ -547,10 +646,14 @@ pub enum BchWorkerRequest {
         amount_sats: u64,
         op_return_data: Option<Vec<u8>>,
         fee_rate_override: Option<u64>,
+        #[serde(default)]
+        sig_scheme: BchSigScheme,
     },
     EstimateSendMaxFee {
         recipient_cashaddr: String,
         fee_rate_override: Option<u64>,
+        #[serde(default)]
+        sig_scheme: BchSigScheme,
     },
     Send {
         custom_server: Option<String>,
@@ -559,6 +662,8 @@ pub enum BchWorkerRequest {
         op_return_data: Option<Vec<u8>>,
         local_memo: Option<String>,
         fee_rate_override: Option<u64>,
+        #[serde(default)]
+        sig_scheme: BchSigScheme,
     },
     SendMany {
         custom_server: Option<String>,
@@ -566,6 +671,8 @@ pub enum BchWorkerRequest {
         op_return_data: Option<Vec<u8>>,
         local_memo: Option<String>,
         fee_rate_override: Option<u64>,
+        #[serde(default)]
+        sig_scheme: BchSigScheme,
     },
     RebroadcastPendingTx {
         custom_server: Option<String>,
@@ -580,18 +687,26 @@ pub enum BchWorkerRequest {
         recipient_cashaddr: String,
         local_memo: Option<String>,
         fee_rate_override: Option<u64>,
+        #[serde(default)]
+        sig_scheme: BchSigScheme,
     },
     ConsolidateUtxos {
         custom_server: Option<String>,
+        #[serde(default)]
+        sig_scheme: BchSigScheme,
     },
     SweepWif {
         custom_server: Option<String>,
         wif: String,
+        #[serde(default)]
+        sig_scheme: BchSigScheme,
     },
     SweepExternalMnemonic {
         custom_server: Option<String>,
         external_mnemonic: String,
         scheme: BchDerivationScheme,
+        #[serde(default)]
+        sig_scheme: BchSigScheme,
     },
     RecordStrandedReceipt {
         receipt: StrandedTipReceipt,
@@ -603,6 +718,8 @@ pub enum BchWorkerRequest {
         custom_server: Option<String>,
         txid: String,
         expected_addresses: Vec<String>,
+        #[serde(default)]
+        expected_vout: Option<u32>,
         min_sats: u64,
         require_spv_if_confirmed: bool,
     },
@@ -612,6 +729,209 @@ pub enum BchWorkerRequest {
     Shutdown,
 }
 
+impl std::fmt::Debug for BchWorkerRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Init {
+                owner_pubkey,
+                seed_fingerprint,
+                mnemonic: _,
+                storage_key,
+                legacy_storage_key,
+            } => f
+                .debug_struct("Init")
+                .field("owner_pubkey", owner_pubkey)
+                .field("seed_fingerprint", seed_fingerprint)
+                .field("mnemonic", &"[REDACTED]")
+                .field("storage_key", storage_key)
+                .field("legacy_storage_key", legacy_storage_key)
+                .finish(),
+            Self::Sync { custom_server } => f
+                .debug_struct("Sync")
+                .field("custom_server", custom_server)
+                .finish(),
+            Self::SyncHeaders {
+                custom_server,
+                max_batches,
+            } => f
+                .debug_struct("SyncHeaders")
+                .field("custom_server", custom_server)
+                .field("max_batches", max_batches)
+                .finish(),
+            Self::ResetHeaders => f.write_str("ResetHeaders"),
+            Self::FullRescan { custom_server } => f
+                .debug_struct("FullRescan")
+                .field("custom_server", custom_server)
+                .finish(),
+            Self::AllocateReceiveAddress => f.write_str("AllocateReceiveAddress"),
+            Self::RotatePublishedTipAddress => f.write_str("RotatePublishedTipAddress"),
+            Self::SetUtxoFrozen { outpoint, frozen } => f
+                .debug_struct("SetUtxoFrozen")
+                .field("outpoint", outpoint)
+                .field("frozen", frozen)
+                .finish(),
+            Self::SetUtxoLabel { outpoint, label } => f
+                .debug_struct("SetUtxoLabel")
+                .field("outpoint", outpoint)
+                .field("label", label)
+                .finish(),
+            Self::SetTxMemo { txid, memo } => f
+                .debug_struct("SetTxMemo")
+                .field("txid", txid)
+                .field("memo", memo)
+                .finish(),
+            Self::DisconnectFulcrum => f.write_str("DisconnectFulcrum"),
+            Self::EstimateSendFee {
+                recipient_cashaddr,
+                amount_sats,
+                op_return_data,
+                fee_rate_override,
+                sig_scheme,
+            } => f
+                .debug_struct("EstimateSendFee")
+                .field("recipient_cashaddr", recipient_cashaddr)
+                .field("amount_sats", amount_sats)
+                .field("op_return_len", &op_return_data.as_ref().map(Vec::len))
+                .field("fee_rate_override", fee_rate_override)
+                .field("sig_scheme", sig_scheme)
+                .finish(),
+            Self::EstimateSendMaxFee {
+                recipient_cashaddr,
+                fee_rate_override,
+                sig_scheme,
+            } => f
+                .debug_struct("EstimateSendMaxFee")
+                .field("recipient_cashaddr", recipient_cashaddr)
+                .field("fee_rate_override", fee_rate_override)
+                .field("sig_scheme", sig_scheme)
+                .finish(),
+            Self::Send {
+                custom_server,
+                recipient_cashaddr,
+                amount_sats,
+                op_return_data,
+                local_memo,
+                fee_rate_override,
+                sig_scheme,
+            } => f
+                .debug_struct("Send")
+                .field("custom_server", custom_server)
+                .field("recipient_cashaddr", recipient_cashaddr)
+                .field("amount_sats", amount_sats)
+                .field("op_return_len", &op_return_data.as_ref().map(Vec::len))
+                .field("local_memo_present", &local_memo.is_some())
+                .field("fee_rate_override", fee_rate_override)
+                .field("sig_scheme", sig_scheme)
+                .finish(),
+            Self::SendMany {
+                custom_server,
+                recipients,
+                op_return_data,
+                local_memo,
+                fee_rate_override,
+                sig_scheme,
+            } => f
+                .debug_struct("SendMany")
+                .field("custom_server", custom_server)
+                .field("recipient_count", &recipients.len())
+                .field("op_return_len", &op_return_data.as_ref().map(Vec::len))
+                .field("local_memo_present", &local_memo.is_some())
+                .field("fee_rate_override", fee_rate_override)
+                .field("sig_scheme", sig_scheme)
+                .finish(),
+            Self::RebroadcastPendingTx {
+                custom_server,
+                txid,
+            } => f
+                .debug_struct("RebroadcastPendingTx")
+                .field("custom_server", custom_server)
+                .field("txid", txid)
+                .finish(),
+            Self::ReleaseAmbiguousTx {
+                custom_server,
+                txid,
+            } => f
+                .debug_struct("ReleaseAmbiguousTx")
+                .field("custom_server", custom_server)
+                .field("txid", txid)
+                .finish(),
+            Self::SendMax {
+                custom_server,
+                recipient_cashaddr,
+                local_memo,
+                fee_rate_override,
+                sig_scheme,
+            } => f
+                .debug_struct("SendMax")
+                .field("custom_server", custom_server)
+                .field("recipient_cashaddr", recipient_cashaddr)
+                .field("local_memo_present", &local_memo.is_some())
+                .field("fee_rate_override", fee_rate_override)
+                .field("sig_scheme", sig_scheme)
+                .finish(),
+            Self::ConsolidateUtxos {
+                custom_server,
+                sig_scheme,
+            } => f
+                .debug_struct("ConsolidateUtxos")
+                .field("custom_server", custom_server)
+                .field("sig_scheme", sig_scheme)
+                .finish(),
+            Self::SweepWif {
+                custom_server,
+                wif: _,
+                sig_scheme,
+            } => f
+                .debug_struct("SweepWif")
+                .field("custom_server", custom_server)
+                .field("wif", &"[REDACTED]")
+                .field("sig_scheme", sig_scheme)
+                .finish(),
+            Self::SweepExternalMnemonic {
+                custom_server,
+                external_mnemonic: _,
+                scheme,
+                sig_scheme,
+            } => f
+                .debug_struct("SweepExternalMnemonic")
+                .field("custom_server", custom_server)
+                .field("external_mnemonic", &"[REDACTED]")
+                .field("scheme", scheme)
+                .field("sig_scheme", sig_scheme)
+                .finish(),
+            Self::RecordStrandedReceipt { receipt } => f
+                .debug_struct("RecordStrandedReceipt")
+                .field("receipt", receipt)
+                .finish(),
+            Self::ClearStrandedReceipt { txid } => f
+                .debug_struct("ClearStrandedReceipt")
+                .field("txid", txid)
+                .finish(),
+            Self::VerifyPayment {
+                custom_server,
+                txid,
+                expected_addresses,
+                expected_vout,
+                min_sats,
+                require_spv_if_confirmed,
+            } => f
+                .debug_struct("VerifyPayment")
+                .field("custom_server", custom_server)
+                .field("txid", txid)
+                .field("expected_addresses", expected_addresses)
+                .field("expected_vout", expected_vout)
+                .field("min_sats", min_sats)
+                .field("require_spv_if_confirmed", require_spv_if_confirmed)
+                .finish(),
+            Self::PurgeAccountBlobs { base_prefix } => f
+                .debug_struct("PurgeAccountBlobs")
+                .field("base_prefix", base_prefix)
+                .finish(),
+            Self::Shutdown => f.write_str("Shutdown"),
+        }
+    }
+}
+
 /// RPC responses returned by `crates/bch-wasm`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -619,6 +939,9 @@ pub enum BchWorkerResponse {
     Ok,
     Snapshot {
         snapshot: BchProjectedSnapshot,
+    },
+    HeaderSyncStatus {
+        status: BchHeaderSyncStatus,
     },
     AddressWithSnapshot {
         cashaddr: String,
@@ -642,4 +965,70 @@ pub enum BchWorkerResponse {
     Verification {
         verification: BchPaymentVerification,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_request_debug_redacts_all_secret_fields() {
+        let init_req = BchWorkerRequest::Init {
+            owner_pubkey: "aa".repeat(32),
+            seed_fingerprint: "deadbeef".into(),
+            mnemonic: "abandon abandon abandon secret mnemonic words".into(),
+            storage_key: "k1".into(),
+            legacy_storage_key: "k0".into(),
+        };
+        let init_dbg = format!("{init_req:?}");
+        assert!(init_dbg.contains("[REDACTED]"));
+        assert!(!init_dbg.contains("abandon"));
+        assert!(!init_dbg.contains("secret mnemonic"));
+
+        let wif_req = BchWorkerRequest::SweepWif {
+            custom_server: None,
+            wif: "L5oLkpV3aqBjhki6LmvChTCV6odsp4SXM6FfU2Gppt5kFLaHLuZ9".into(),
+            sig_scheme: BchSigScheme::Ecdsa,
+        };
+        let wif_dbg = format!("{wif_req:?}");
+        assert!(wif_dbg.contains("[REDACTED]"));
+        assert!(!wif_dbg.contains("L5oLkpV3"));
+
+        let seed_req = BchWorkerRequest::SweepExternalMnemonic {
+            custom_server: None,
+            external_mnemonic: "zoo zoo zoo external seed words".into(),
+            scheme: BchDerivationScheme::StandardBip44Coin145,
+            sig_scheme: BchSigScheme::Schnorr2019,
+        };
+        let seed_dbg = format!("{seed_req:?}");
+        assert!(seed_dbg.contains("[REDACTED]"));
+        assert!(!seed_dbg.contains("zoo zoo"));
+        assert!(!seed_dbg.contains("external seed"));
+    }
+
+    #[test]
+    fn schnorr_tx_byte_estimates_save_exactly_8_bytes_per_input() {
+        assert_eq!(P2PKH_COMPRESSED_SCHNORR_INPUT_BYTES, 141);
+        assert_eq!(P2PKH_UNCOMPRESSED_SCHNORR_INPUT_BYTES, 173);
+        assert_eq!(
+            estimate_tx_bytes_with_scheme(1, false, BchSigScheme::Schnorr2019, &[25], false),
+            185
+        );
+        assert_eq!(
+            estimate_tx_bytes_with_scheme(1, false, BchSigScheme::Schnorr2019, &[25], true),
+            219
+        );
+        assert_eq!(
+            estimate_tx_bytes_with_scheme(1, false, BchSigScheme::Ecdsa, &[25], true),
+            227
+        );
+        assert_eq!(
+            estimate_tx_bytes_with_scheme(100, false, BchSigScheme::Schnorr2019, &[25], false),
+            14_144
+        );
+        assert_eq!(
+            estimate_tx_bytes_with_scheme(1, true, BchSigScheme::Schnorr2019, &[25], false),
+            217
+        );
+    }
 }

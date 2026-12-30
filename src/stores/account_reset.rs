@@ -676,6 +676,7 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("crates/wallets-ui/src/stores/cashu/signals.rs", "IN_FLIGHT_MELT_REQUESTS", "crates/wallets-ui/src/stores/cashu/signals.rs"),
     ("crates/wallets-ui/src/stores/cashu/signals.rs", "IN_FLIGHT_SEND_REQUESTS", "crates/wallets-ui/src/stores/cashu/signals.rs"),
     ("crates/wallets-ui/src/stores/cashu/signals.rs", "MELT_PROGRESS", "crates/wallets-ui/src/stores/cashu/signals.rs"),
+    ("crates/wallets-ui/src/stores/cashu/signals.rs", "MINT_CAPABILITIES", "crates/wallets-ui/src/stores/cashu/signals.rs"),
     ("crates/wallets-ui/src/stores/cashu/signals.rs", "MINT_OPERATION_LOCK", "crates/wallets-ui/src/stores/cashu/signals.rs"),
     ("crates/wallets-ui/src/stores/cashu/signals.rs", "PAYMENT_REQUEST_PROGRESS", "crates/wallets-ui/src/stores/cashu/signals.rs"),
     ("crates/wallets-ui/src/stores/cashu/signals.rs", "PENDING_MELT_QUOTES", "crates/wallets-ui/src/stores/cashu/signals.rs"),
@@ -899,15 +900,17 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("crates/social-spaces/src/stores/group_store/mod.rs", "GROUP_VIEW_MODE", "crates/social-spaces/src/stores/group_store/mod.rs"),
     ("crates/social-spaces/src/stores/group_store/mod.rs", "MUTED_GROUPS", "crates/social-spaces/src/stores/group_store/mod.rs"),
     ("crates/social-spaces/src/stores/group_store/mod.rs", "USER_GROUP_RELAYS", "crates/social-spaces/src/stores/group_store/mod.rs"),
-    ("crates/core/src/lifecycle.rs", "ACTIVE_MLS_GROUP", "stores/social/marmot_store.rs"),
-    ("crates/core/src/lifecycle.rs", "MARMOT_GROUP_ALERTS", "stores/social/marmot_store.rs"),
-    ("crates/core/src/lifecycle.rs", "MARMOT_GROUPS", "stores/social/marmot_store.rs"),
-    ("crates/core/src/lifecycle.rs", "MARMOT_KEY_PACKAGE_REF", "stores/social/marmot_store.rs"),
-    ("crates/core/src/lifecycle.rs", "MARMOT_MESSAGES", "stores/social/marmot_store.rs"),
-    ("crates/core/src/lifecycle.rs", "MARMOT_MESSAGES_REVISION", "stores/social/marmot_store.rs"),
-    ("crates/core/src/lifecycle.rs", "MARMOT_PAIRING_STATUS", "stores/social/marmot_store.rs"),
-    ("crates/core/src/lifecycle.rs", "MARMOT_PENDING_SENDS", "stores/social/marmot_store.rs"),
-    ("crates/core/src/lifecycle.rs", "MARMOT_PENDING_WELCOMES", "stores/social/marmot_store.rs"),
+    ("crates/core/src/lifecycle.rs", "ACTIVE_MLS_GROUP", "stores/social/marmot_store/mod.rs"),
+    ("crates/core/src/lifecycle.rs", "MARMOT_GROUP_ALERTS", "stores/social/marmot_store/mod.rs"),
+    ("crates/core/src/lifecycle.rs", "MARMOT_GROUP_HAS_OLDER", "stores/social/marmot_store/mod.rs"),
+    ("crates/core/src/lifecycle.rs", "MARMOT_GROUPS", "stores/social/marmot_store/mod.rs"),
+    ("crates/core/src/lifecycle.rs", "MARMOT_KEY_PACKAGE_REF", "stores/social/marmot_store/mod.rs"),
+    ("crates/core/src/lifecycle.rs", "MARMOT_MESSAGES", "stores/social/marmot_store/mod.rs"),
+    ("crates/core/src/lifecycle.rs", "MARMOT_MESSAGES_REVISION", "stores/social/marmot_store/mod.rs"),
+    ("crates/core/src/lifecycle.rs", "MARMOT_PAIRING_STATUS", "stores/social/marmot_store/mod.rs"),
+    ("crates/core/src/lifecycle.rs", "MARMOT_PEER_PQ_ALERTS", "stores/social/marmot_store/mod.rs"),
+    ("crates/core/src/lifecycle.rs", "MARMOT_PENDING_SENDS", "stores/social/marmot_store/mod.rs"),
+    ("crates/core/src/lifecycle.rs", "MARMOT_PENDING_WELCOMES", "stores/social/marmot_store/mod.rs"),
     ("crates/core/src/lifecycle.rs", "UNIFIED_CHAT_INDEX", "stores/social/unified_messages.rs"),
     ("crates/core/src/lifecycle.rs", "UNIFIED_CHAT_ROWS", "stores/social/unified_messages.rs"),
     ("stores/social/spaces_inbox_bridge.rs", "SPACES_INBOX_CHANNELS", "stores/social/spaces_inbox_bridge.rs"),
@@ -1607,7 +1610,7 @@ mod tests {
             content_caches_cleared,
         ),
         (
-            "marmot_store::MARMOT_MESSAGES",
+            "marmot_store + unified_messages (all 13 Marmot & Unified Chat signals)",
             seed_marmot_messages,
             marmot_messages_cleared,
         ),
@@ -2172,10 +2175,21 @@ mod tests {
 
     #[cfg(feature = "cashu")]
     fn seed_cashu() {
+        use crate::stores::entity_store::EntityStoreExt;
         *cashu::WALLET_STATUS.write() = cashu::WalletStatus::Loading;
         *cashu::SEED_RECOVERY_IN_PROGRESS.write() = true;
         *cashu::SEED_RECOVERY_STATUS.write() = Some("seed".to_string());
         *cashu::TERMS_ACCEPTED.write() = Some(true);
+        cashu::signals::MINT_CAPABILITIES.resolve().insert_entry(
+            "https://mint.example".to_string(),
+            cashu::signals::MintCapabilities {
+                supported_units: vec!["sat".to_string(), "usd".to_string()],
+                mint_methods: vec![("bolt11".to_string(), "usd".to_string())],
+                melt_methods: vec![("bolt11".to_string(), "usd".to_string())],
+                mpp_methods: Vec::new(),
+                fetched_at: 1,
+            },
+        );
         cashu::MINT_OPERATION_LOCK.with_mut(|locks| {
             locks.insert("https://mint.example".to_string());
         });
@@ -2213,6 +2227,7 @@ mod tests {
             amount: 1,
             expiry: None,
             mint_url: "https://mint.example".to_string(),
+            unit: "sat".to_string(),
         }];
         *cashu::PENDING_MELT_QUOTES.resolve().data().write() = vec![cashu::MeltQuoteInfo {
             quote_id: "melt-quote".to_string(),
@@ -2221,6 +2236,7 @@ mod tests {
             fee_reserve: 1,
             mint_url: "https://mint.example".to_string(),
             expiry: None,
+            unit: "sat".to_string(),
         }];
         cashu::offline_receive::PENDING_OFFLINE_TOKENS.write().push(
             cashu::offline_receive::PendingOfflineToken {
@@ -2229,6 +2245,7 @@ mod tests {
                 mint_url: "https://mint.example".to_string(),
                 value: 1,
                 stored_at: 1,
+                unit: "sat".to_string(),
             },
         );
         let wait_keys = Keys::generate();
@@ -2250,12 +2267,17 @@ mod tests {
     }
     #[cfg(feature = "cashu")]
     fn cashu_cleared() -> bool {
+        use crate::stores::entity_store::EntityStoreExt;
         matches!(
             *cashu::WALLET_STATUS.peek(),
             cashu::WalletStatus::Uninitialized
         ) && !*cashu::SEED_RECOVERY_IN_PROGRESS.peek()
             && cashu::SEED_RECOVERY_STATUS.peek().is_none()
             && cashu::TERMS_ACCEPTED.peek().is_none()
+            && cashu::signals::MINT_CAPABILITIES
+                .resolve()
+                .peek_entry("https://mint.example")
+                .is_none()
             && cashu::MINT_OPERATION_LOCK.peek().is_empty()
             && cashu::PROOF_EVENT_MAP
                 .read()
@@ -2640,14 +2662,135 @@ mod tests {
 
     fn seed_marmot_messages() {
         use crate::stores::entity_store::EntityStoreExt;
+        use nostrblue_core::lifecycle::{
+            MARMOT_GROUP_ALERTS, MARMOT_GROUP_HAS_OLDER, MARMOT_MESSAGES_REVISION,
+            MARMOT_PAIRING_STATUS, MARMOT_PEER_PQ_ALERTS, MARMOT_PENDING_SENDS, MarmotPendingSend,
+            MarmotPendingSendState, UNIFIED_CHAT_INDEX, UNIFIED_CHAT_ROWS, UnifiedChatIndexEntry,
+            UnifiedChatRow,
+        };
+        use nostrblue_protocol::marmot_types::{
+            GroupLifecycle, MarmotGroupAlert, MarmotGroupSummary, MarmotPairingStatus,
+            MarmotPeerPqKeyAlert, MarmotPendingWelcomeInfo, PeerPqKeyAlertSource,
+        };
+        use nostrblue_protocol::messaging_types::{
+            ChatFeedType, ChatNotificationMode, UnifiedChatAvatar, UnifiedChatBucket,
+            UnifiedChatId,
+        };
+
+        let gid = "seed-mls-group".to_string();
+        *crate::stores::social::marmot_store::ACTIVE_MLS_GROUP.write() = Some(gid.clone());
+        *crate::stores::social::marmot_store::MARMOT_KEY_PACKAGE_REF.write() =
+            Some("seed-kp-ref".to_string());
+        *MARMOT_MESSAGES_REVISION.write() = 9;
+        crate::stores::social::marmot_store::MARMOT_GROUPS
+            .write()
+            .push(MarmotGroupSummary {
+                mls_group_id_hex: gid.clone(),
+                nostr_group_id_hex: "bb".repeat(32),
+                past_nostr_group_ids: Vec::new(),
+                name: "Seed Group".to_string(),
+                description: String::new(),
+                admin_pubkeys: Vec::new(),
+                relays: Vec::new(),
+                epoch: 1,
+                members: Vec::new(),
+                lifecycle: GroupLifecycle::Active,
+                encrypted_media_v2: true,
+                ciphersuite: 0x0020,
+                is_post_quantum: true,
+                retention_secs: 0,
+                avatar_url: None,
+                avatar_dim: None,
+                avatar_thumbhash: None,
+                encrypted_avatar_hash_hex: None,
+                encrypted_avatar_media_type: None,
+                encrypted_avatar_nonce_hex: None,
+                blossom_endpoints: Vec::new(),
+                can_disband: false,
+                can_reinit_to_pq: false,
+                is_device_group: false,
+                is_removed: false,
+                is_unrecoverable: false,
+                pending_confirmation: false,
+                welcomer_pubkey_hex: None,
+                quarantined_reason: None,
+                has_pending_commit: false,
+                reinit_successor_group_id_hex: None,
+                member_device_counts: Vec::new(),
+            });
+        crate::stores::social::marmot_store::MARMOT_PENDING_WELCOMES
+            .write()
+            .push(crate::stores::social::marmot_store::PendingMarmotWelcome::from(
+                MarmotPendingWelcomeInfo {
+                    welcome_id_hex: "seed-wrap".to_string(),
+                    mls_group_id_hex: gid.clone(),
+                    group_name: "Seed Invite".to_string(),
+                    group_description: String::new(),
+                    welcomer_pubkey_hex: Some("aa".repeat(32)),
+                    relays: Vec::new(),
+                    ciphersuite: 0x0020,
+                    is_post_quantum: true,
+                    requires_ratchet_tree_fetch: false,
+                    ratchet_tree_urls: Vec::new(),
+                    ratchet_tree_sha256_hex: None,
+                    ratchet_tree_size: None,
+                    is_rejoin: false,
+                    created_at: 1,
+                },
+            ));
+        *MARMOT_PAIRING_STATUS.write() = Some(MarmotPairingStatus {
+            role: "new_device".to_string(),
+            session_id_hex: "cc".repeat(16),
+            phase: "awaiting_sas".to_string(),
+            sas_emojis: Vec::new(),
+            peer_key_package_event_id_hex: None,
+            peer_key_package_ref_hex: None,
+            peer_slot_hex: None,
+            device_group_id_hex: None,
+            competing_requests: false,
+            ready_to_link_group: false,
+        });
+        MARMOT_PEER_PQ_ALERTS.write().push(MarmotPeerPqKeyAlert {
+            account_id_hex: "aa".repeat(32),
+            observed_pq_key_hash_hex: Some("dd".repeat(32)),
+            pinned_pq_key_hash_hex: Some("ee".repeat(32)),
+            group_id_hex: Some(gid.clone()),
+            leaf_index: Some(1),
+            source: PeerPqKeyAlertSource::Welcome,
+            first_seen_at: 1,
+        });
+        MARMOT_GROUP_HAS_OLDER.resolve().insert_entry(gid.clone(), true);
+        MARMOT_GROUP_ALERTS.resolve().insert_entry(
+            gid.clone(),
+            vec![MarmotGroupAlert {
+                mls_group_id_hex: gid.clone(),
+                kind: "quarantined".to_string(),
+                detail: "seed".to_string(),
+                reference_id_hex: None,
+                created_at: 1,
+            }],
+        );
+        MARMOT_PENDING_SENDS.resolve().insert_entry(
+            gid.clone(),
+            vec![MarmotPendingSend {
+                id: "seed-send".to_string(),
+                mls_group_id_hex: gid.clone(),
+                kind: 9,
+                preview: "seed".to_string(),
+                state: MarmotPendingSendState::AcceptedPending,
+                error: None,
+                queued_intent_id_hex: Some("seed-intent".to_string()),
+                created_at: 1,
+            }],
+        );
         crate::stores::social::marmot_store::MARMOT_MESSAGES
             .resolve()
             .insert_entry(
-                "seed-mls-group".to_string(),
+                gid.clone(),
                 vec![nostrblue_protocol::marmot_types::DecryptedMarmotMessage {
                     event_id: "seed-event".to_string(),
                     outer_event_id: "seed-outer".to_string(),
-                    mls_group_id_hex: "seed-mls-group".to_string(),
+                    mls_group_id_hex: gid.clone(),
                     nostr_group_id_hex: "seed-nostr-group".to_string(),
                     sender_pubkey_hex: "seed-sender".to_string(),
                     kind: 9,
@@ -2663,9 +2806,68 @@ mod tests {
                     media_secret_hex: None,
                 }],
             );
+        let chat_id = UnifiedChatId::Marmot(gid.clone());
+        UNIFIED_CHAT_INDEX.write().push(UnifiedChatIndexEntry {
+            id: chat_id.clone(),
+            protocol: ChatFeedType::Marmot,
+            bucket: UnifiedChatBucket::Known,
+            is_pinned: false,
+            last_activity_ts: 1,
+        });
+        UNIFIED_CHAT_ROWS.resolve().insert_entry(
+            chat_id.clone(),
+            UnifiedChatRow {
+                id: chat_id,
+                room_key: format!("mls:{gid}"),
+                protocol: ChatFeedType::Marmot,
+                bucket: UnifiedChatBucket::Known,
+                title: "Seed Group".to_string(),
+                preview: "seed".to_string(),
+                preview_sender_pubkey: None,
+                avatar: UnifiedChatAvatar::SingleUser("aa".repeat(32)),
+                last_activity_ts: 1,
+                unread_count: 1,
+                unread_mention_count: 0,
+                notification_mode: ChatNotificationMode::All,
+                is_pinned: false,
+                is_archived: false,
+                is_pending_invite: false,
+                is_post_quantum: true,
+                has_draft: false,
+                has_pending_sends: true,
+                target_route: nostrblue_core::route_paths::RoutePath::new("/marmot/seed-mls-group"),
+            },
+        );
     }
     fn marmot_messages_cleared() -> bool {
+        use crate::stores::entity_store::EntityStoreExt;
+        use nostrblue_core::lifecycle::{
+            MARMOT_GROUP_ALERTS, MARMOT_GROUP_HAS_OLDER, MARMOT_MESSAGES_REVISION,
+            MARMOT_PAIRING_STATUS, MARMOT_PEER_PQ_ALERTS, MARMOT_PENDING_SENDS,
+            UNIFIED_CHAT_INDEX, UNIFIED_CHAT_ROWS,
+        };
         crate::stores::social::marmot_store::peek_group_messages("seed-mls-group").is_empty()
+            && crate::stores::social::marmot_store::MARMOT_GROUPS.peek().is_empty()
+            && crate::stores::social::marmot_store::MARMOT_PENDING_WELCOMES
+                .peek()
+                .is_empty()
+            && crate::stores::social::marmot_store::MARMOT_KEY_PACKAGE_REF
+                .peek()
+                .is_none()
+            && crate::stores::social::marmot_store::ACTIVE_MLS_GROUP
+                .peek()
+                .is_none()
+            && *MARMOT_MESSAGES_REVISION.peek() == 0
+            && MARMOT_PAIRING_STATUS.peek().is_none()
+            && MARMOT_PEER_PQ_ALERTS.peek().is_empty()
+            && MARMOT_GROUP_HAS_OLDER
+                .resolve()
+                .snapshot_entries()
+                .is_empty()
+            && MARMOT_GROUP_ALERTS.resolve().snapshot_entries().is_empty()
+            && MARMOT_PENDING_SENDS.resolve().snapshot_entries().is_empty()
+            && UNIFIED_CHAT_INDEX.peek().is_empty()
+            && UNIFIED_CHAT_ROWS.resolve().snapshot_entries().is_empty()
     }
 
     #[cfg(feature = "nests")]

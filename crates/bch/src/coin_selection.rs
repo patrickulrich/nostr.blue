@@ -3,17 +3,19 @@
 
 use std::collections::BTreeSet;
 
-use nostrblue_protocol::bch_tips::BCH_DUST_FLOOR_SATS;
+use nostrblue_protocol::bch_tips::{bch_dust_floor_for_script_len, BCH_DUST_FLOOR_SATS};
 pub use nostrblue_protocol::bch_types::{
-    estimate_tx_bytes, outpoint_key, SpendableUtxo, DEFAULT_MIN_FEE_PER_BYTE,
-    MAINNET_COINBASE_MATURITY, MAX_CONSOLIDATION_INPUTS, MAX_SAFE_FEE_PER_BYTE,
-    P2PKH_COMPRESSED_INPUT_BYTES, P2PKH_OUTPUT_BYTES, P2PKH_UNCOMPRESSED_INPUT_BYTES,
+    estimate_tx_bytes, estimate_tx_bytes_with_scheme, outpoint_key, BchSigScheme, SpendableUtxo,
+    DEFAULT_MIN_FEE_PER_BYTE, MAINNET_COINBASE_MATURITY, MAX_CONSOLIDATION_INPUTS,
+    MAX_SAFE_FEE_PER_BYTE, P2PKH_COMPRESSED_INPUT_BYTES, P2PKH_COMPRESSED_SCHNORR_INPUT_BYTES,
+    P2PKH_OUTPUT_BYTES, P2PKH_UNCOMPRESSED_INPUT_BYTES, P2PKH_UNCOMPRESSED_SCHNORR_INPUT_BYTES,
     UTXO_CONSOLIDATION_HINT_THRESHOLD,
 };
 
 use crate::error::{BchError, BchResult};
 #[cfg(test)]
 use crate::hd::BchChain;
+use crate::tx::MAX_STANDARD_BCH_TX_BYTES;
 
 /// Output of coin selection ready for transaction construction & signing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,8 +72,14 @@ fn checked_sum_utxos(utxos: &[SpendableUtxo]) -> BchResult<u64> {
     })
 }
 
-/// Deterministic coin selection for an exact target send amount (`>= 546 sats`).
-pub fn select_coins(
+/// Deterministic coin selection for an exact target send amount, enforcing both the
+/// recipient output script's BCH dust floor (`546` P2PKH, `540` P2SH20, `576` P2SH32) and
+/// the `100,000`-byte standard relay transaction size cap ([`MAX_STANDARD_BCH_TX_BYTES`]).
+///
+/// Always pass the exact same [`BchSigScheme`] to coin selection and transaction signing so
+/// fee estimates and serialized transaction sizes match identically.
+#[allow(clippy::too_many_arguments)]
+pub fn select_coins_with_scheme(
     utxos: &[SpendableUtxo],
     frozen_outpoints: &BTreeSet<String>,
     pending_spent_outpoints: &BTreeSet<String>,
@@ -79,12 +87,25 @@ pub fn select_coins(
     target_amount_sats: u64,
     output_script_lens: &[usize],
     fee_rate_sat_per_byte: u64,
+    sig_scheme: BchSigScheme,
 ) -> BchResult<CoinSelectionResult> {
-    if target_amount_sats < BCH_DUST_FLOOR_SATS {
+    let recipient_dust_floor = output_script_lens
+        .first()
+        .copied()
+        .map(bch_dust_floor_for_script_len)
+        .unwrap_or(BCH_DUST_FLOOR_SATS);
+    if target_amount_sats < recipient_dust_floor {
         return Err(BchError::DustOutput {
             amount: target_amount_sats,
-            dust_floor: BCH_DUST_FLOOR_SATS,
+            dust_floor: recipient_dust_floor,
         });
+    }
+    let min_possible_bytes =
+        estimate_tx_bytes_with_scheme(1, false, sig_scheme, output_script_lens, false);
+    if min_possible_bytes > MAX_STANDARD_BCH_TX_BYTES {
+        return Err(BchError::InvalidTx(format!(
+            "transaction outputs require {min_possible_bytes} bytes, exceeding the {MAX_STANDARD_BCH_TX_BYTES}-byte BCH standard relay limit; send in smaller batches"
+        )));
     }
     let rate = fee_rate_sat_per_byte.clamp(DEFAULT_MIN_FEE_PER_BYTE, MAX_SAFE_FEE_PER_BYTE);
     let eligible = filter_spendable_utxos(utxos, frozen_outpoints, pending_spent_outpoints, chain_tip);
@@ -99,13 +120,33 @@ pub fn select_coins(
             .checked_add(utxo.value_sats)
             .ok_or_else(|| BchError::InvalidTx("selected UTXO value sum overflow".into()))?;
 
-        let bytes_with_change = estimate_tx_bytes(selected.len(), false, output_script_lens, true);
+        let bytes_no_change = estimate_tx_bytes_with_scheme(
+            selected.len(),
+            false,
+            sig_scheme,
+            output_script_lens,
+            false,
+        );
+        if bytes_no_change > MAX_STANDARD_BCH_TX_BYTES {
+            return Err(BchError::InvalidTx(format!(
+                "transaction would exceed {MAX_STANDARD_BCH_TX_BYTES}-byte BCH standard relay limit ({bytes_no_change} bytes across {} inputs); run Consolidate UTXOs first or send a smaller amount",
+                selected.len()
+            )));
+        }
+
+        let bytes_with_change = estimate_tx_bytes_with_scheme(
+            selected.len(),
+            false,
+            sig_scheme,
+            output_script_lens,
+            true,
+        );
         let fee_with_change = (bytes_with_change as u64).saturating_mul(rate);
         let needed_with_change = target_amount_sats
             .saturating_add(fee_with_change)
             .saturating_add(BCH_DUST_FLOOR_SATS);
 
-        if total_in >= needed_with_change {
+        if bytes_with_change <= MAX_STANDARD_BCH_TX_BYTES && total_in >= needed_with_change {
             let change = total_in - target_amount_sats - fee_with_change;
             validate_fee_ceiling(fee_with_change, bytes_with_change)?;
             return Ok(CoinSelectionResult {
@@ -118,8 +159,8 @@ pub fn select_coins(
             });
         }
 
-        // Sub-dust remainder: omit change output and absorb remainder into fee if safe.
-        let bytes_no_change = estimate_tx_bytes(selected.len(), false, output_script_lens, false);
+        // Sub-dust remainder (or tight 100 KB boundary): omit change output and absorb remainder
+        // into fee if within safe fee ceiling.
         let min_fee_no_change = (bytes_no_change as u64).saturating_mul(rate);
         if total_in >= target_amount_sats.saturating_add(min_fee_no_change) {
             let absorbed_fee = total_in - target_amount_sats;
@@ -136,7 +177,13 @@ pub fn select_coins(
         }
     }
 
-    let min_bytes = estimate_tx_bytes(selected.len().max(1), false, output_script_lens, false);
+    let min_bytes = estimate_tx_bytes_with_scheme(
+        selected.len().max(1),
+        false,
+        sig_scheme,
+        output_script_lens,
+        false,
+    );
     let required = target_amount_sats.saturating_add((min_bytes as u64).saturating_mul(rate));
     Err(BchError::InsufficientFunds {
         available,
@@ -144,17 +191,117 @@ pub fn select_coins(
     })
 }
 
-/// Select all spendable non-token UTXOs for an exact multi-input `Send Max` sweep.
-pub fn select_coins_send_max(
+/// Deterministic coin selection for an exact target send amount using default ECDSA sizing.
+pub fn select_coins(
+    utxos: &[SpendableUtxo],
+    frozen_outpoints: &BTreeSet<String>,
+    pending_spent_outpoints: &BTreeSet<String>,
+    chain_tip: u64,
+    target_amount_sats: u64,
+    output_script_lens: &[usize],
+    fee_rate_sat_per_byte: u64,
+) -> BchResult<CoinSelectionResult> {
+    select_coins_with_scheme(
+        utxos,
+        frozen_outpoints,
+        pending_spent_outpoints,
+        chain_tip,
+        target_amount_sats,
+        output_script_lens,
+        fee_rate_sat_per_byte,
+        BchSigScheme::Ecdsa,
+    )
+}
+
+/// Deterministic coin selection for multi-output transactions with explicit [`BchSigScheme`].
+#[allow(clippy::too_many_arguments)]
+pub fn select_coins_many_with_scheme(
+    utxos: &[SpendableUtxo],
+    frozen_outpoints: &BTreeSet<String>,
+    pending_spent_outpoints: &BTreeSet<String>,
+    chain_tip: u64,
+    recipient_outputs: &[(u64, usize)],
+    op_return_script_len: Option<usize>,
+    fee_rate_sat_per_byte: u64,
+    sig_scheme: BchSigScheme,
+) -> BchResult<CoinSelectionResult> {
+    if recipient_outputs.is_empty() {
+        return Err(BchError::InvalidArgument(
+            "send_many requires at least one recipient".into(),
+        ));
+    }
+    let mut out_lens = Vec::with_capacity(
+        recipient_outputs.len() + usize::from(op_return_script_len.is_some()),
+    );
+    let mut total_target: u64 = 0;
+    for &(amount_sats, script_len) in recipient_outputs {
+        let dust_floor = bch_dust_floor_for_script_len(script_len);
+        if amount_sats < dust_floor {
+            return Err(BchError::DustOutput {
+                amount: amount_sats,
+                dust_floor,
+            });
+        }
+        out_lens.push(script_len);
+        total_target = total_target
+            .checked_add(amount_sats)
+            .ok_or_else(|| BchError::InvalidArgument("recipient sum overflow".into()))?;
+    }
+    if let Some(op_len) = op_return_script_len {
+        out_lens.push(op_len);
+    }
+    select_coins_with_scheme(
+        utxos,
+        frozen_outpoints,
+        pending_spent_outpoints,
+        chain_tip,
+        total_target,
+        &out_lens,
+        fee_rate_sat_per_byte,
+        sig_scheme,
+    )
+}
+
+/// Deterministic coin selection for multi-output transactions using default ECDSA sizing.
+pub fn select_coins_many(
+    utxos: &[SpendableUtxo],
+    frozen_outpoints: &BTreeSet<String>,
+    pending_spent_outpoints: &BTreeSet<String>,
+    chain_tip: u64,
+    recipient_outputs: &[(u64, usize)],
+    op_return_script_len: Option<usize>,
+    fee_rate_sat_per_byte: u64,
+) -> BchResult<CoinSelectionResult> {
+    select_coins_many_with_scheme(
+        utxos,
+        frozen_outpoints,
+        pending_spent_outpoints,
+        chain_tip,
+        recipient_outputs,
+        op_return_script_len,
+        fee_rate_sat_per_byte,
+        BchSigScheme::Ecdsa,
+    )
+}
+
+/// Select all spendable non-token UTXOs for an exact multi-input `Send Max` sweep with explicit
+/// [`BchSigScheme`], enforcing both recipient dust floor and [`MAX_STANDARD_BCH_TX_BYTES`].
+pub fn select_coins_send_max_with_scheme(
     utxos: &[SpendableUtxo],
     frozen_outpoints: &BTreeSet<String>,
     pending_spent_outpoints: &BTreeSet<String>,
     chain_tip: u64,
     output_script_lens: &[usize],
     fee_rate_sat_per_byte: u64,
+    sig_scheme: BchSigScheme,
 ) -> BchResult<CoinSelectionResult> {
+    let recipient_dust_floor = output_script_lens
+        .first()
+        .copied()
+        .map(bch_dust_floor_for_script_len)
+        .unwrap_or(BCH_DUST_FLOOR_SATS);
     let rate = fee_rate_sat_per_byte.clamp(DEFAULT_MIN_FEE_PER_BYTE, MAX_SAFE_FEE_PER_BYTE);
-    let per_input_fee = (P2PKH_COMPRESSED_INPUT_BYTES as u64).saturating_mul(rate);
+    let per_input_fee = (sig_scheme.p2pkh_input_bytes(false) as u64).saturating_mul(rate);
     let eligible: Vec<SpendableUtxo> =
         filter_spendable_utxos(utxos, frozen_outpoints, pending_spent_outpoints, chain_tip)
             .into_iter()
@@ -163,18 +310,30 @@ pub fn select_coins_send_max(
     if eligible.is_empty() {
         return Err(BchError::InsufficientFunds {
             available: 0,
-            required: BCH_DUST_FLOOR_SATS,
+            required: recipient_dust_floor,
         });
     }
     let total_in = checked_sum_utxos(&eligible)?;
-    let est_bytes = estimate_tx_bytes(eligible.len(), false, output_script_lens, false);
+    let est_bytes = estimate_tx_bytes_with_scheme(
+        eligible.len(),
+        false,
+        sig_scheme,
+        output_script_lens,
+        false,
+    );
+    if est_bytes > MAX_STANDARD_BCH_TX_BYTES {
+        return Err(BchError::InvalidTx(format!(
+            "Send Max transaction would be {est_bytes} bytes ({} inputs), exceeding the {MAX_STANDARD_BCH_TX_BYTES}-byte BCH standard relay limit; run Consolidate UTXOs first to merge UTXOs in batches of {MAX_CONSOLIDATION_INPUTS}",
+            eligible.len()
+        )));
+    }
     let fee = (est_bytes as u64).saturating_mul(rate);
     validate_fee_ceiling(fee, est_bytes)?;
     let send_amount = total_in.saturating_sub(fee);
-    if send_amount < BCH_DUST_FLOOR_SATS {
+    if send_amount < recipient_dust_floor {
         return Err(BchError::DustOutput {
             amount: send_amount,
-            dust_floor: BCH_DUST_FLOOR_SATS,
+            dust_floor: recipient_dust_floor,
         });
     }
     Ok(CoinSelectionResult {
@@ -187,17 +346,38 @@ pub fn select_coins_send_max(
     })
 }
 
-/// Select up to [`MAX_CONSOLIDATION_INPUTS`] (100) smallest spendable UTXOs to merge into
-/// one clean HD change output (reducing future tip fees after collecting many micro-tips).
-pub fn select_coins_for_consolidation(
+/// Select all spendable non-token UTXOs for an exact multi-input `Send Max` sweep (ECDSA default).
+pub fn select_coins_send_max(
+    utxos: &[SpendableUtxo],
+    frozen_outpoints: &BTreeSet<String>,
+    pending_spent_outpoints: &BTreeSet<String>,
+    chain_tip: u64,
+    output_script_lens: &[usize],
+    fee_rate_sat_per_byte: u64,
+) -> BchResult<CoinSelectionResult> {
+    select_coins_send_max_with_scheme(
+        utxos,
+        frozen_outpoints,
+        pending_spent_outpoints,
+        chain_tip,
+        output_script_lens,
+        fee_rate_sat_per_byte,
+        BchSigScheme::Ecdsa,
+    )
+}
+
+/// Select up to [`MAX_CONSOLIDATION_INPUTS`] (100) smallest spendable UTXOs with explicit
+/// [`BchSigScheme`] to merge into one clean HD change output.
+pub fn select_coins_for_consolidation_with_scheme(
     utxos: &[SpendableUtxo],
     frozen_outpoints: &BTreeSet<String>,
     pending_spent_outpoints: &BTreeSet<String>,
     chain_tip: u64,
     fee_rate_sat_per_byte: u64,
+    sig_scheme: BchSigScheme,
 ) -> BchResult<CoinSelectionResult> {
     let rate = fee_rate_sat_per_byte.clamp(DEFAULT_MIN_FEE_PER_BYTE, MAX_SAFE_FEE_PER_BYTE);
-    let per_input_fee = (P2PKH_COMPRESSED_INPUT_BYTES as u64).saturating_mul(rate);
+    let per_input_fee = (sig_scheme.p2pkh_input_bytes(false) as u64).saturating_mul(rate);
     let mut eligible: Vec<SpendableUtxo> =
         filter_spendable_utxos(utxos, frozen_outpoints, pending_spent_outpoints, chain_tip)
             .into_iter()
@@ -218,7 +398,12 @@ pub fn select_coins_for_consolidation(
     eligible.truncate(MAX_CONSOLIDATION_INPUTS);
 
     let total_in = checked_sum_utxos(&eligible)?;
-    let est_bytes = estimate_tx_bytes(eligible.len(), false, &[25], false);
+    let est_bytes = estimate_tx_bytes_with_scheme(eligible.len(), false, sig_scheme, &[25], false);
+    if est_bytes > MAX_STANDARD_BCH_TX_BYTES {
+        return Err(BchError::InvalidTx(format!(
+            "consolidation transaction ({est_bytes} bytes) exceeds {MAX_STANDARD_BCH_TX_BYTES}-byte standard relay limit"
+        )));
+    }
     let fee = (est_bytes as u64).saturating_mul(rate);
     validate_fee_ceiling(fee, est_bytes)?;
     let output_sats = total_in.saturating_sub(fee);
@@ -236,6 +421,24 @@ pub fn select_coins_for_consolidation(
         change_sats: 0,
         estimated_bytes: est_bytes,
     })
+}
+
+/// Select up to [`MAX_CONSOLIDATION_INPUTS`] (100) smallest spendable UTXOs (ECDSA default).
+pub fn select_coins_for_consolidation(
+    utxos: &[SpendableUtxo],
+    frozen_outpoints: &BTreeSet<String>,
+    pending_spent_outpoints: &BTreeSet<String>,
+    chain_tip: u64,
+    fee_rate_sat_per_byte: u64,
+) -> BchResult<CoinSelectionResult> {
+    select_coins_for_consolidation_with_scheme(
+        utxos,
+        frozen_outpoints,
+        pending_spent_outpoints,
+        chain_tip,
+        fee_rate_sat_per_byte,
+        BchSigScheme::Ecdsa,
+    )
 }
 
 /// Assert post-signing fee stays within safe bounds (`fee <= tx_bytes * MAX_SAFE_FEE_PER_BYTE`).
@@ -341,6 +544,103 @@ mod tests {
         assert!(matches!(
             select_coins_for_consolidation(&utxos, &empty, &empty, 880_010, 1),
             Err(BchError::InvalidTx(_))
+        ));
+    }
+
+    #[test]
+    fn enforces_per_script_dust_floor_for_p2pkh_p2sh20_and_p2sh32() {
+        let utxos = vec![mk_utxo(1, 10_000, 880_000, false)];
+        let empty = BTreeSet::new();
+
+        // P2SH32 (`35` bytes) requires >= 576 sats (575 rejected, 576 accepted).
+        assert!(matches!(
+            select_coins(&utxos, &empty, &empty, 880_010, 575, &[35], 1),
+            Err(BchError::DustOutput {
+                amount: 575,
+                dust_floor: 576
+            })
+        ));
+        assert!(select_coins(&utxos, &empty, &empty, 880_010, 576, &[35], 1).is_ok());
+
+        // P2SH20 (`23` bytes) allows 540 sats and rejects 539 sats.
+        assert!(matches!(
+            select_coins(&utxos, &empty, &empty, 880_010, 539, &[23], 1),
+            Err(BchError::DustOutput {
+                amount: 539,
+                dust_floor: 540
+            })
+        ));
+        assert!(select_coins(&utxos, &empty, &empty, 880_010, 540, &[23], 1).is_ok());
+
+        // Send Max to P2SH32 (`35` bytes) rejects when net sendable is 575 sats.
+        // 1-in 1-out P2SH32 size = 4 + 1 + 1 + 4 + 149 + (8 + 1 + 35) = 203 bytes -> 203 sat fee.
+        let tight_p2sh32 = vec![mk_utxo(1, 203 + 575, 880_000, false)];
+        assert!(matches!(
+            select_coins_send_max(&tight_p2sh32, &empty, &empty, 880_010, &[35], 1),
+            Err(BchError::DustOutput {
+                amount: 575,
+                dust_floor: 576
+            })
+        ));
+        let ok_p2sh32 = vec![mk_utxo(1, 203 + 576, 880_000, false)];
+        assert_eq!(
+            select_coins_send_max(&ok_p2sh32, &empty, &empty, 880_010, &[35], 1)
+                .unwrap()
+                .send_amount_sats,
+            576
+        );
+
+        // Multi-output `select_coins_many` checks every recipient output's own script dust floor.
+        assert!(matches!(
+            select_coins_many(&utxos, &empty, &empty, 880_010, &[(1_000, 25), (575, 35)], None, 1),
+            Err(BchError::DustOutput {
+                amount: 575,
+                dust_floor: 576
+            })
+        ));
+        let many_ok = select_coins_many(
+            &utxos,
+            &empty,
+            &empty,
+            880_010,
+            &[(540, 23), (576, 35)],
+            None,
+            1,
+        )
+        .unwrap();
+        assert_eq!(many_ok.send_amount_sats, 1_116);
+    }
+
+    #[test]
+    fn enforces_max_standard_tx_bytes_in_select_coins_send_max_and_many() {
+        // 700 UTXOs * 149 B > 100,000-byte standard relay limit.
+        let utxos: Vec<SpendableUtxo> = (0..700)
+            .map(|i| mk_utxo(i, 1_000, 880_000, false))
+            .collect();
+        let empty = BTreeSet::new();
+
+        let err_max = select_coins_send_max(&utxos, &empty, &empty, 880_010, &[25], 1)
+            .expect_err("700-UTXO send_max must reject >100KB tx");
+        assert!(matches!(
+            err_max,
+            BchError::InvalidTx(ref msg) if msg.contains("Consolidate UTXOs")
+        ));
+
+        let err_sel = select_coins(&utxos, &empty, &empty, 880_010, 580_000, &[25], 1)
+            .expect_err("select_coins requiring ~690 inputs must reject >100KB tx");
+        assert!(matches!(
+            err_sel,
+            BchError::InvalidTx(ref msg) if msg.contains("Consolidate UTXOs")
+        ));
+
+        // Excessive recipient count in `select_coins_many` (> 100 KB of outputs alone).
+        let big_utxo = vec![mk_utxo(1, 50_000_000, 880_000, false)];
+        let many_recipients: Vec<(u64, usize)> = vec![(1_000, 25); 3_000];
+        let err_many = select_coins_many(&big_utxo, &empty, &empty, 880_010, &many_recipients, None, 1)
+            .expect_err("3000-output send_many must reject >100KB tx");
+        assert!(matches!(
+            err_many,
+            BchError::InvalidTx(ref msg) if msg.contains("standard relay limit")
         ));
     }
 }

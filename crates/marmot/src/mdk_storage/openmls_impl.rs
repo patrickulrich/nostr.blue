@@ -237,6 +237,26 @@ impl PartitionedOpenMlsStorage {
         }
     }
 
+    fn is_read_only(&self) -> bool {
+        match &self.backing {
+            StorageBacking::Shared(inner) => inner
+                .lock()
+                .map(|state| state.read_only_depth > 0)
+                .unwrap_or(true),
+            StorageBacking::Isolated(_) => false,
+        }
+    }
+
+    fn recover_corrupt_proposal_queue(
+        &self,
+        raw_gid: &[u8],
+    ) -> Result<(), PartitionedOpenMlsError> {
+        if self.is_read_only() {
+            return Ok(());
+        }
+        self.delete_group_labels(raw_gid, &[QUEUED_PROPOSAL_LABEL, PROPOSAL_QUEUE_REFS_LABEL])
+    }
+
     fn write_account_raw(
         &self,
         label: &[u8],
@@ -926,10 +946,7 @@ impl OpenMlsStorageProvider<CURRENT_VERSION> for PartitionedOpenMlsStorage {
         {
             Ok(refs) => refs,
             Err(PartitionedOpenMlsError::Serialization(_)) => {
-                let _ = self.delete_group_labels(
-                    &raw_gid,
-                    &[QUEUED_PROPOSAL_LABEL, PROPOSAL_QUEUE_REFS_LABEL],
-                );
+                self.recover_corrupt_proposal_queue(&raw_gid)?;
                 return Ok(Vec::new());
             }
             Err(err) => return Err(err),
@@ -941,18 +958,12 @@ impl OpenMlsStorageProvider<CURRENT_VERSION> for PartitionedOpenMlsStorage {
                 Some(raw) => match serde_json::from_slice::<QueuedProposal>(&raw) {
                     Ok(proposal) => proposals.push((proposal_ref, proposal)),
                     Err(_) => {
-                        let _ = self.delete_group_labels(
-                            &raw_gid,
-                            &[QUEUED_PROPOSAL_LABEL, PROPOSAL_QUEUE_REFS_LABEL],
-                        );
+                        self.recover_corrupt_proposal_queue(&raw_gid)?;
                         return Ok(Vec::new());
                     }
                 },
                 None => {
-                    let _ = self.delete_group_labels(
-                        &raw_gid,
-                        &[QUEUED_PROPOSAL_LABEL, PROPOSAL_QUEUE_REFS_LABEL],
-                    );
+                    self.recover_corrupt_proposal_queue(&raw_gid)?;
                     return Ok(Vec::new());
                 }
             }

@@ -6,16 +6,17 @@
 //! - Multi-member stacked avatar discs for named/unnamed groups
 
 use dioxus::prelude::*;
-use nostrblue_core::hooks::use_stale_guard;
+use nostrblue_core::hooks::{use_mute_block_cache, use_stale_guard};
 use nostrblue_core::lifecycle::marmot_ui_port;
-use nostrblue_core::stores::profiles;
+use nostrblue_core::stores::{auth_store, media::blossom_store, profiles};
 use nostrblue_icons::LockIcon;
 use nostrblue_platform::download::{create_object_url, revoke_object_url};
 use nostrblue_protocol::format::truncate_pubkey;
 use nostrblue_protocol::marmot_types::MarmotGroupSummary;
 use nostrblue_shared_ui::components::UserAvatar;
 
-use super::message_index::is_safe_group_avatar_url;
+use super::media_attachment::is_url_on_trusted_blossom_origin;
+use super::message_index::{is_safe_group_avatar_url, withholds_remote_fetches};
 
 #[component]
 pub fn MarmotGroupAvatar(
@@ -25,6 +26,23 @@ pub fn MarmotGroupAvatar(
 ) -> Element {
     let mut decrypted_src: Signal<Option<(String, bool)>> = use_signal(|| None);
     let stale = use_stale_guard();
+    let (_, blocked_users_sig, _) = use_mute_block_cache();
+    let is_auth = auth_store::AUTH_STATE.read().is_authenticated;
+    let blocked_users = blocked_users_sig.read().clone();
+    let withheld = withholds_remote_fetches(
+        &group,
+        &our_pubkey_hex,
+        None,
+        blocked_users.as_deref(),
+        is_auth,
+    );
+    let trusted_servers = blossom_store::get_servers();
+    let enc_avatar_origin_trusted = group.blossom_endpoints.is_empty()
+        || group
+            .blossom_endpoints
+            .iter()
+            .all(|ep| is_url_on_trusted_blossom_origin(ep, &trusted_servers));
+    let allow_enc_avatar_fetch = !withheld && enc_avatar_origin_trusted;
 
     let gid = group.mls_group_id_hex.clone();
     let enc_hash = group.encrypted_avatar_hash_hex.clone();
@@ -37,42 +55,47 @@ pub fn MarmotGroupAvatar(
         }
     });
 
-    use_effect(use_reactive((&gid, &enc_hash), move |(group_id, hash_opt)| {
-        if hash_opt.as_deref().is_none_or(|h| h.trim().is_empty()) {
-            if let Some((prev, is_obj)) = decrypted_src.write().take()
-                && is_obj
-            {
-                revoke_object_url(Some(&prev));
-            }
-            return;
-        }
-        let stamp = stale.bump();
-        spawn(async move {
-            let Some(port) = marmot_ui_port() else {
-                return;
-            };
-            if let Ok(Some(avatar)) = port.fetch_and_decrypt_group_avatar(group_id).await {
-                if stale.is_stale(stamp) {
-                    return;
-                }
-                let next = if let Some(url) = create_object_url(&avatar.bytes, &avatar.mime_type) {
-                    (url, true)
-                } else {
-                    use base64::Engine as _;
-                    let b64 = base64::engine::general_purpose::STANDARD.encode(&avatar.bytes);
-                    (format!("data:{};base64,{b64}", avatar.mime_type), false)
-                };
-                if let Some((prev, is_obj)) = decrypted_src.write().replace(next)
+    use_effect(use_reactive(
+        (&gid, &enc_hash, &allow_enc_avatar_fetch),
+        move |(group_id, hash_opt, allowed)| {
+            if !allowed || hash_opt.as_deref().is_none_or(|h| h.trim().is_empty()) {
+                if let Some((prev, is_obj)) = decrypted_src.write().take()
                     && is_obj
                 {
                     revoke_object_url(Some(&prev));
                 }
+                return;
             }
-        });
-    }));
+            let stamp = stale.bump();
+            spawn(async move {
+                let Some(port) = marmot_ui_port() else {
+                    return;
+                };
+                if let Ok(Some(avatar)) = port.fetch_and_decrypt_group_avatar(group_id).await {
+                    if stale.is_stale(stamp) {
+                        return;
+                    }
+                    let next = if let Some(url) = create_object_url(&avatar.bytes, &avatar.mime_type) {
+                        (url, true)
+                    } else {
+                        use base64::Engine as _;
+                        let b64 = base64::engine::general_purpose::STANDARD.encode(&avatar.bytes);
+                        (format!("data:{};base64,{b64}", avatar.mime_type), false)
+                    };
+                    if let Some((prev, is_obj)) = decrypted_src.write().replace(next)
+                        && is_obj
+                    {
+                        revoke_object_url(Some(&prev));
+                    }
+                }
+            });
+        },
+    ));
 
-    // 1. Decrypted 0x8002 encrypted Blossom avatar
-    if let Some((blob_url, _)) = decrypted_src.read().clone() {
+    // 1. Decrypted 0x8002 encrypted Blossom avatar (only when allowed by privacy wall)
+    if !withheld
+        && let Some((blob_url, _)) = decrypted_src.read().clone()
+    {
         return rsx! {
             img {
                 src: "{blob_url}",
@@ -82,9 +105,11 @@ pub fn MarmotGroupAvatar(
         };
     }
 
-    // 2. Safe 0x8007 HTTPS URL avatar
-    if let Some(ref url) = group.avatar_url
+    // 2. Safe 0x8007 HTTPS URL avatar (strictly gated on trusted Blossom origin & privacy wall)
+    if !withheld
+        && let Some(ref url) = group.avatar_url
         && is_safe_group_avatar_url(url)
+        && is_url_on_trusted_blossom_origin(url, &trusted_servers)
     {
         return rsx! {
             UserAvatar {
@@ -96,7 +121,7 @@ pub fn MarmotGroupAvatar(
         };
     }
 
-    // 3. 1:1 peer avatar when 2-member group (especially unnamed 1:1)
+    // 3. 1:1 peer avatar ONLY for *unnamed* 2-member groups when privacy wall allows
     let others: Vec<String> = group
         .members
         .iter()
@@ -104,7 +129,7 @@ pub fn MarmotGroupAvatar(
         .cloned()
         .collect();
 
-    if others.len() == 1 {
+    if !withheld && others.len() == 1 && group.name.trim().is_empty() {
         let peer = &others[0];
         let profile = profiles::get_cached_profile_tracked(peer);
         let name = profile

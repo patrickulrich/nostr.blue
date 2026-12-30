@@ -9,6 +9,7 @@ use scruple_cash_core::{
     Network, RecoveryHintEnvelope,
 };
 use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::error::ScrupleResult;
 
@@ -319,24 +320,44 @@ pub enum OutgoingTokenStatus {
 
 /// Persisted outgoing bearer token so users can check claim status, re-copy/QR,
 /// or 1-click cancel & reclaim unclaimed funds back to their Spending balance.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Zeroizes the secret bearer `token` string on drop.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct OutgoingTokenRecord {
+    #[zeroize(skip)]
     pub id: String,
     #[serde(with = "hex32")]
+    #[zeroize(skip)]
     pub fed_id: Hash32,
+    #[zeroize(skip)]
     pub amount_grains: u64,
+    #[zeroize(skip)]
     pub fee_grains: u64,
     #[serde(default)]
+    #[zeroize(skip)]
     pub memo: String,
-    /// Raw bearer `scashA...` token string (redacted in `Debug` output).
+    /// Raw bearer `scashA...` token string (zeroized on drop and redacted in `Debug` output).
     pub token: String,
+    #[zeroize(skip)]
     pub tree_id: u32,
     #[serde(default)]
+    #[zeroize(skip)]
     pub leaf_indices: Vec<u32>,
     #[serde(default)]
+    #[zeroize(skip)]
     pub nullifiers_hex: Vec<String>,
+    #[zeroize(skip)]
     pub created_at: u64,
+    #[zeroize(skip)]
     pub status: OutgoingTokenStatus,
+    /// Deterministic `scruple-ecash-send-secret-v1` counter used when creating this token (if any).
+    #[serde(default)]
+    #[zeroize(skip)]
+    pub send_counter: Option<u32>,
+    /// True if the outgoing note carries a conditional lock descriptor (P2PK / HTLC).
+    #[serde(default)]
+    #[zeroize(skip)]
+    pub has_lock_descriptor: bool,
 }
 
 impl std::fmt::Debug for OutgoingTokenRecord {
@@ -353,33 +374,46 @@ impl std::fmt::Debug for OutgoingTokenRecord {
 
 /// Encrypted B12 recovery snapshot for a minted P2PK tip whose `kind:9322` Nostr event
 /// failed to sign or publish (`P1-7`). Persisted strictly inside the encrypted eCash vault
-/// blob (never in plaintext `platform::storage`).
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// blob (never in plaintext `platform::storage`). Zeroizes `token` and `salt_hex` on drop.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct StoredUnsentTipRecord {
+    #[zeroize(skip)]
     pub id: String,
+    #[zeroize(skip)]
     pub recipient_pubkey: String,
+    #[zeroize(skip)]
     pub fed_id: String,
+    #[zeroize(skip)]
     pub amount_grains: u64,
     #[serde(default)]
+    #[zeroize(skip)]
     pub comment: String,
-    /// Raw `scashA...` token string (redacted in `Debug` output).
+    /// Raw `scashA...` token string (zeroized on drop and redacted in `Debug` output).
     pub token: String,
     #[serde(default)]
     pub salt_hex: Option<String>,
     #[serde(default)]
+    #[zeroize(skip)]
     pub gateway_url: Option<String>,
     #[serde(default)]
+    #[zeroize(skip)]
     pub locktime: u64,
     #[serde(default)]
+    #[zeroize(skip)]
     pub anonymous: bool,
+    #[zeroize(skip)]
     pub created_at: u64,
     #[serde(default)]
+    #[zeroize(skip)]
     pub last_error: String,
     #[serde(default)]
+    #[zeroize(skip)]
     pub target_event_id: Option<String>,
     #[serde(default)]
+    #[zeroize(skip)]
     pub target_coordinate: Option<String>,
     #[serde(default)]
+    #[zeroize(skip)]
     pub target_kind: Option<u16>,
 }
 
@@ -404,6 +438,10 @@ pub struct HtlcSecretRecord {
     pub fed_id_hex: Option<String>,
     pub amount_grains: u64,
     #[serde(default)]
+    pub hash_alg: nostrblue_protocol::scruple_types::HtlcHashAlgorithm,
+    #[serde(default)]
+    pub memo: String,
+    #[serde(default)]
     pub locktime: u64,
     pub created_at: u64,
 }
@@ -421,6 +459,7 @@ impl std::fmt::Debug for HtlcSecretRecord {
             .field("htlc_digest_hex", &self.htlc_digest_hex)
             .field("fed_id_hex", &self.fed_id_hex)
             .field("amount_grains", &self.amount_grains)
+            .field("hash_alg", &self.hash_alg)
             .field("locktime", &self.locktime)
             .field("preimage_hex", &"<redacted>")
             .finish()

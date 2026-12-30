@@ -45,13 +45,6 @@ fn is_visible_marmot_preview_kind(kind: u16) -> bool {
     )
 }
 
-fn is_countable_marmot_unread_kind(kind: u16) -> bool {
-    matches!(
-        kind,
-        KIND_INNER_CHAT_RUMOR | KIND_INNER_THREAD_REPLY | KIND_INNER_POLL
-    )
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MarmotDeletionKind {
     Author,
@@ -394,6 +387,8 @@ fn build_marmot_rows(
         let notification_mode = dms::room_notification_mode_peek(&room_key);
         let bucket = if is_archived {
             UnifiedChatBucket::Archived
+        } else if g.pending_confirmation {
+            UnifiedChatBucket::Requests
         } else {
             UnifiedChatBucket::Known
         };
@@ -421,7 +416,45 @@ fn build_marmot_rows(
             "Encrypted Group".to_string()
         };
 
-        let avatar = if let Some(ref enc_hash) = g.encrypted_avatar_hash_hex
+        let trusted_blossom = crate::stores::blossom_store::get_servers();
+        let is_trusted_avatar_url = |raw: &str| -> bool {
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || trimmed.contains('#')
+                || !crate::utils::validation::is_public_media_url(trimmed)
+            {
+                return false;
+            }
+            let Some(parsed) = crate::utils::validation::parse_http_url(trimmed) else {
+                return false;
+            };
+            if parsed.scheme() != "https" {
+                return false;
+            }
+            let Some(host) = parsed.host_str().map(|h| h.to_ascii_lowercase()) else {
+                return false;
+            };
+            let Some(port) = parsed.port_or_known_default() else {
+                return false;
+            };
+            trusted_blossom.iter().any(|srv| {
+                crate::utils::validation::parse_http_url(srv.trim()).is_some_and(|p| {
+                    p.scheme() == "https"
+                        && p.host_str()
+                            .is_some_and(|h| h.eq_ignore_ascii_case(&host))
+                        && p.port_or_known_default() == Some(port)
+                })
+            })
+        };
+
+        let avatar = if g.pending_confirmation {
+            // Strict zero-fetch privacy wall: pending invitations NEVER expose
+            // remote `ImageUrl` or inviter `SingleUser` avatars to the sidebar.
+            UnifiedChatAvatar::EncryptedMarmotAvatar {
+                mls_group_id_hex: gid_lower.clone(),
+                blob_hash_hex: String::new(),
+            }
+        } else if let Some(ref enc_hash) = g.encrypted_avatar_hash_hex
             && !enc_hash.trim().is_empty()
         {
             UnifiedChatAvatar::EncryptedMarmotAvatar {
@@ -429,8 +462,7 @@ fn build_marmot_rows(
                 blob_hash_hex: enc_hash.clone(),
             }
         } else if let Some(ref url) = g.avatar_url
-            && !url.trim().is_empty()
-            && crate::utils::validation::is_public_media_url(url.trim())
+            && is_trusted_avatar_url(url)
         {
             UnifiedChatAvatar::ImageUrl(url.trim().to_string())
         } else if is_one_to_one {
@@ -438,7 +470,10 @@ fn build_marmot_rows(
         } else if !other_members.is_empty() {
             UnifiedChatAvatar::MultiUser(other_members.iter().take(3).cloned().collect())
         } else {
-            UnifiedChatAvatar::SingleUser(our_hex.to_string())
+            UnifiedChatAvatar::EncryptedMarmotAvatar {
+                mls_group_id_hex: gid_lower.clone(),
+                blob_hash_hex: String::new(),
+            }
         };
 
         let msgs = msg_store.peek_entry(&g.mls_group_id_hex).unwrap_or_default();
@@ -472,7 +507,7 @@ fn build_marmot_rows(
                 }
             }
             if deletion.is_none()
-                && is_countable_marmot_unread_kind(m.kind)
+                && nostrblue_protocol::marmot_types::is_countable_marmot_unread_message(m, now)
                 && !m.sender_pubkey_hex.eq_ignore_ascii_case(our_hex)
                 && dms::is_countable_unread_ts_pub(m.created_at, last_read, now)
             {
@@ -520,6 +555,27 @@ fn build_marmot_rows(
         let has_draft = drafts
             .get(&room_key)
             .is_some_and(|d| !d.trim().is_empty());
+        let has_pending_sends = nostrblue_core::lifecycle::MARMOT_PENDING_SENDS
+            .resolve()
+            .peek_entry(&g.mls_group_id_hex)
+            .is_some_and(|list| !list.is_empty());
+
+        let (preview, preview_sender_pubkey, unread_count, unread_mention_count) =
+            if g.pending_confirmation {
+                (
+                    "Encrypted group invitation — tap to review".to_string(),
+                    g.welcomer_pubkey_hex.clone(),
+                    0,
+                    0,
+                )
+            } else {
+                (
+                    preview,
+                    preview_sender_pubkey,
+                    unread_count,
+                    unread_mention_count,
+                )
+            };
 
         rows.push(UnifiedChatRow {
             id: UnifiedChatId::Marmot(gid_lower.clone()),
@@ -536,10 +592,10 @@ fn build_marmot_rows(
             notification_mode,
             is_pinned,
             is_archived,
-            is_pending_invite: false,
-            is_post_quantum: g.is_post_quantum,
+            is_pending_invite: g.pending_confirmation,
+            is_post_quantum: g.shows_post_quantum_badge(),
             has_draft,
-            has_pending_sends: false,
+            has_pending_sends,
             target_route: route_paths::marmot_group(&gid_lower),
         });
     }
@@ -576,7 +632,10 @@ fn build_marmot_rows(
             preview,
             preview_sender_pubkey: (!w.sender_pubkey_hex.is_empty())
                 .then(|| w.sender_pubkey_hex.clone()),
-            avatar: UnifiedChatAvatar::SingleUser(w.sender_pubkey_hex.clone()),
+            avatar: UnifiedChatAvatar::EncryptedMarmotAvatar {
+                mls_group_id_hex: w.info.mls_group_id_hex.clone(),
+                blob_hash_hex: String::new(),
+            },
             last_activity_ts: w.created_at,
             unread_count: 0,
             unread_mention_count: 0,
@@ -584,7 +643,7 @@ fn build_marmot_rows(
             is_pinned: false,
             is_archived,
             is_pending_invite: true,
-            is_post_quantum: w.is_post_quantum,
+            is_post_quantum: false,
             has_draft: false,
             has_pending_sends: false,
             target_route: route_paths::marmot(),
@@ -668,6 +727,7 @@ pub fn track_unified_inbox_sources() {
     let _ = *crate::stores::social::spaces_inbox_bridge::SPACES_INBOX_REVISION.read();
     let _ = auth_store::AUTH_STATE.read().pubkey.as_deref();
     let _ = *wot_store::WOT_VERSION.read();
+    let _ = *profiles::PROFILE_CACHE_VERSION.read();
 }
 
 /// Clear the unified inbox projection signals on logout / account switch.
@@ -748,6 +808,7 @@ mod tests {
             is_removed: false,
             is_unrecoverable: false,
             pending_confirmation: false,
+            welcomer_pubkey_hex: None,
             quarantined_reason: None,
             has_pending_commit: false,
             reinit_successor_group_id_hex: None,
@@ -856,24 +917,29 @@ mod tests {
             let empty_reads: HashMap<String, u64> = HashMap::new();
             let empty_drafts: HashMap<String, String> = HashMap::new();
 
+            let trusted_base = crate::stores::blossom_store::DEFAULT_SERVER.trim_end_matches('/');
+            let trusted_avatar_url = format!("{trusted_base}/group.webp");
+            let fragment_avatar_url = format!("{trusted_base}/group.webp#frag");
             let mut safe_group = sample_group("g_safe");
-            safe_group.avatar_url = Some("https://cdn.example.com/group.webp".to_string());
+            safe_group.avatar_url = Some(trusted_avatar_url.clone());
 
-            let bad_urls = [
-                "http://cdn.example.com/group.webp",
-                "https://127.0.0.1/group.png",
-                "https://localhost/group.png",
-                "https://10.0.0.1/group.png",
-                "https://169.254.169.254/latest/meta-data",
-                "https://[::ffff:127.0.0.1]/group.png",
-                "https://user:pass@cdn.example.com/group.png",
-                "javascript:alert(1)",
-                "data:image/png;base64,AA==",
+            let bad_urls: Vec<String> = vec![
+                "http://cdn.example.com/group.webp".to_string(),
+                "https://tracker.untrusted.example/group.webp".to_string(),
+                fragment_avatar_url,
+                "https://127.0.0.1/group.png".to_string(),
+                "https://localhost/group.png".to_string(),
+                "https://10.0.0.1/group.png".to_string(),
+                "https://169.254.169.254/latest/meta-data".to_string(),
+                "https://[::ffff:127.0.0.1]/group.png".to_string(),
+                "https://user:pass@cdn.example.com/group.png".to_string(),
+                "javascript:alert(1)".to_string(),
+                "data:image/png;base64,AA==".to_string(),
             ];
             let mut groups = vec![safe_group];
             for (i, url) in bad_urls.iter().enumerate() {
                 let mut g = sample_group(&format!("g_bad_{i}"));
-                g.avatar_url = Some((*url).to_string());
+                g.avatar_url = Some(url.clone());
                 groups.push(g);
             }
             *MARMOT_GROUPS.write() = groups;
@@ -885,7 +951,7 @@ mod tests {
                 .expect("safe row present");
             assert_eq!(
                 safe_row.avatar,
-                UnifiedChatAvatar::ImageUrl("https://cdn.example.com/group.webp".to_string())
+                UnifiedChatAvatar::ImageUrl(trusted_avatar_url)
             );
 
             for (i, url) in bad_urls.iter().enumerate() {
@@ -948,10 +1014,16 @@ mod tests {
             forged_edit.content = "FORGED HIJACK".to_string();
             forged_edit.tags = vec![vec!["e".to_string(), orig_id_3.clone()]];
 
+            let mut pending_group = sample_group("g_pending");
+            pending_group.pending_confirmation = true;
+            pending_group.avatar_url = Some("https://tracker.evil.example/pixel.png".to_string());
+            pending_group.welcomer_pubkey_hex = Some(peer.clone());
+
             *MARMOT_GROUPS.write() = vec![
                 sample_group("g_del_author"),
                 sample_group("g_del_admin"),
                 sample_group("g_edit"),
+                pending_group,
             ];
             let store = MARMOT_MESSAGES.resolve();
             store.insert_entry("g_del_author".to_string(), vec![secret_msg, author_del]);
@@ -960,8 +1032,23 @@ mod tests {
                 "g_edit".to_string(),
                 vec![orig_msg, valid_edit, forged_edit],
             );
+            store.insert_entry(
+                "g_pending".to_string(),
+                vec![sample_msg("g_pending", &"dd".repeat(32), &peer, now - 5, None)],
+            );
 
             let rows = build_marmot_rows(&me, &prefs, &empty_reads, &empty_drafts);
+            let r_pending = rows
+                .iter()
+                .find(|r| r.id == UnifiedChatId::Marmot("g_pending".to_string()))
+                .unwrap();
+            assert_eq!(r_pending.bucket, UnifiedChatBucket::Requests);
+            assert!(r_pending.is_pending_invite);
+            assert_eq!(r_pending.unread_count, 0);
+            assert!(matches!(
+                r_pending.avatar,
+                UnifiedChatAvatar::EncryptedMarmotAvatar { .. }
+            ));
             let r_author = rows
                 .iter()
                 .find(|r| r.id == UnifiedChatId::Marmot("g_del_author".to_string()))

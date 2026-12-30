@@ -9,6 +9,7 @@ use crate::stores::{auth_store, nostr_client};
 use dioxus::prelude::*;
 use nostr::nips::nip60::TransactionDirection;
 use nostr_sdk::prelude::{Filter, Kind, PublicKey, Timestamp};
+use nostrblue_protocol::cashu_types::normalize_cashu_unit;
 
 use std::collections::HashSet;
 /// Fetch transaction history from relays (NIP-60 kind 7376) with incremental sync
@@ -29,20 +30,20 @@ pub async fn fetch_history() -> Result<(), String> {
                 *SYNC_STATE.write() = Some(state.clone());
                 Some(state)
             }
-            Ok(None) => SYNC_STATE.read().clone(),
+            Ok(None) => SYNC_STATE.peek().clone(),
             Err(e) => {
                 log::warn!("Failed to load sync state from localstore: {}", e);
-                SYNC_STATE.read().clone()
+                SYNC_STATE.peek().clone()
             }
         }
     } else {
-        SYNC_STATE.read().clone()
+        SYNC_STATE.peek().clone()
     };
     let last_sync_ts = sync_state
         .as_ref()
         .map(|s| s.last_history_sync)
         .unwrap_or(0);
-    let history_is_empty = WALLET_HISTORY.resolve().data().read().is_empty();
+    let history_is_empty = WALLET_HISTORY.resolve().data().peek().is_empty();
     let is_incremental = last_sync_ts > 0 && !history_is_empty;
     if is_incremental {
         log::info!(
@@ -56,10 +57,12 @@ pub async fn fetch_history() -> Result<(), String> {
     let filter = if is_incremental {
         Filter::new()
             .author(pubkey)
-            .kind(Kind::from(7376))
+            .kind(Kind::CashuWalletSpendingHistory)
             .since(Timestamp::from(last_sync_ts))
     } else {
-        Filter::new().author(pubkey).kind(Kind::from(7376))
+        Filter::new()
+            .author(pubkey)
+            .kind(Kind::CashuWalletSpendingHistory)
     };
     match crate::stores::nostr_client::fetch_with_client(
         &client,
@@ -118,7 +121,7 @@ pub async fn fetch_history() -> Result<(), String> {
                                     if let Some(val) = pair.get(1)
                                         && !val.trim().is_empty()
                                     {
-                                        unit = val.trim().to_string();
+                                        unit = normalize_cashu_unit(val);
                                     }
                                 }
                                 "amount" => {
@@ -189,7 +192,7 @@ pub async fn fetch_history() -> Result<(), String> {
             }
             if is_incremental {
                 let new_history_count = history.len();
-                let existing_history = WALLET_HISTORY.resolve().data().read().clone();
+                let existing_history = WALLET_HISTORY.resolve().data().peek().clone();
                 let existing_event_ids: HashSet<String> = existing_history
                     .iter()
                     .map(|h| h.event_id.clone())
@@ -215,7 +218,7 @@ pub async fn fetch_history() -> Result<(), String> {
             // Subtract a 60s clock-skew overlap window (same pattern as `fetch_tokens`)
             // and merge into the latest `SYNC_STATE` so concurrent token syncs are not clobbered.
             let new_sync_ts = crate::platform::timestamp::now_secs().saturating_sub(60);
-            let latest_sync = SYNC_STATE.read().clone().or(sync_state);
+            let latest_sync = SYNC_STATE.peek().clone().or(sync_state);
             let new_sync_state = SyncState {
                 last_token_sync: latest_sync.as_ref().map(|s| s.last_token_sync).unwrap_or(0),
                 last_history_sync: new_sync_ts,

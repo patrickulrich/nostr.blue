@@ -15,8 +15,17 @@ use crate::stores::cashu_cdk_bridge;
 use dioxus::prelude::*;
 use nostrblue_protocol::cashu_types::{
     decode_cashu_token_offline, derive_cashu_compressed_pubkey_hex, derive_nutzap_p2pk_pubkey_hex,
-    CashuCurrencyUnit, CashuWorkerRequest, CashuWorkerResponse,
+    format_cashu_amount, is_auth_unit, normalize_cashu_unit, CashuCurrencyUnit, CashuWorkerRequest,
+    CashuWorkerResponse,
 };
+
+/// Result summary for a received Cashu token (preserving its exact currency unit).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReceiveTokenSummary {
+    pub amount: u64,
+    pub unit: String,
+    pub mint_url: String,
+}
 
 /// P2PK lock info extracted from token preview
 #[derive(Clone, Debug, Default)]
@@ -57,7 +66,7 @@ pub fn parse_token_summary_offline(
     let decoded = decode_cashu_token_offline(&sanitized)
         .map_err(|e| format!("Invalid Cashu token format: {}", e))?;
     let mint_url = normalize_mint_url(&decoded.mint_url);
-    let unit = decoded.unit.as_str().to_string();
+    let unit = normalize_cashu_unit(decoded.unit.as_str());
     let is_new_mint = !super::mint_mgmt::get_mints()
         .iter()
         .any(|m| super::utils::mint_matches(m, &mint_url));
@@ -77,7 +86,7 @@ pub async fn preview_token(token_string: String) -> Result<TokenPreview, String>
         our_pubkeys_hex.push(pk);
     }
     if let Some(wallet_privkey) = super::signals::WALLET_STATE
-        .read()
+        .peek()
         .as_ref()
         .and_then(|w| w.privkey.clone())
     {
@@ -119,7 +128,7 @@ pub async fn preview_token(token_string: String) -> Result<TokenPreview, String>
     Ok(TokenPreview {
         mint_url: preview.mint_url,
         value: preview.value,
-        unit: preview.unit,
+        unit: normalize_cashu_unit(&preview.unit),
         memo,
         redeem_fee: preview.redeem_fee,
         proof_count: preview.proof_count,
@@ -132,9 +141,27 @@ pub async fn preview_token(token_string: String) -> Result<TokenPreview, String>
     })
 }
 
-/// Receive ecash from a token string (default options - no DLEQ verification).
+/// Build the Cashu engine RPC for receiving a token, forwarding `options.require_dleq`
+/// into `verify_dleq`.
+fn build_receive_token_request(
+    token_str: String,
+    signing_keys_hex: Vec<String>,
+    options: &ReceiveTokensOptions,
+) -> CashuWorkerRequest {
+    CashuWorkerRequest::ReceiveToken {
+        token_str,
+        signing_keys_hex,
+        preimages: options.preimages.clone(),
+        verify_dleq: options.require_dleq,
+    }
+}
+
+/// Receive ecash from a token string with default options (verifies DLEQ proofs
+/// whenever present; does not reject tokens lacking DLEQ unless `require_dleq` is set).
 pub async fn receive_tokens(token_string: String) -> Result<u64, String> {
-    receive_tokens_with_options(token_string, ReceiveTokensOptions::default()).await
+    receive_tokens_with_details(token_string, ReceiveTokensOptions::default())
+        .await
+        .map(|summary| summary.amount)
 }
 
 /// Receive ecash from a token string with options.
@@ -142,6 +169,17 @@ pub async fn receive_tokens_with_options(
     token_string: String,
     options: ReceiveTokensOptions,
 ) -> Result<u64, String> {
+    receive_tokens_with_details(token_string, options)
+        .await
+        .map(|summary| summary.amount)
+}
+
+/// Receive ecash from a token string with options and return its exact
+/// `(amount, unit, mint_url)` summary.
+pub async fn receive_tokens_with_details(
+    token_string: String,
+    options: ReceiveTokensOptions,
+) -> Result<ReceiveTokenSummary, String> {
     log::info!("Receiving token...");
     let token_string = sanitize_and_validate_token(&token_string)?;
     log::info!(
@@ -185,8 +223,12 @@ pub async fn receive_tokens_with_options(
         }
         format!("Invalid token format: {}", e)
     })?;
+    let decoded_unit = normalize_cashu_unit(decoded.unit.as_str());
+    if is_auth_unit(&decoded_unit) {
+        return Err("NUT-22 auth tokens cannot be redeemed into the spendable wallet".to_string());
+    }
     let mint_url = normalize_mint_url(&decoded.mint_url);
-    log::info!("Token from mint: {}", mint_url);
+    log::info!("Token from mint: {} (unit: {})", mint_url, decoded_unit);
     let was_new_mint = !super::mint_mgmt::get_mints()
         .iter()
         .any(|m| super::utils::mint_matches(m, &mint_url));
@@ -206,12 +248,11 @@ pub async fn receive_tokens_with_options(
             options.preimages.len()
         );
     }
-    let receive_result = match engine_client::call_cashu_engine(CashuWorkerRequest::ReceiveToken {
-        token_str: token_to_parse,
+    let receive_result = match engine_client::call_cashu_engine(build_receive_token_request(
+        token_to_parse,
         signing_keys_hex,
-        preimages: options.preimages.clone(),
-        verify_dleq: false,
-    })
+        &options,
+    ))
     .await
     {
         Ok(CashuWorkerResponse::ReceiveResult { result }) => result,
@@ -269,7 +310,11 @@ pub async fn receive_tokens_with_options(
         }
     };
     let amount = receive_result.amount;
-    log::info!("Received {} sats", amount);
+    let unit = normalize_cashu_unit(&receive_result.unit);
+    if is_auth_unit(&unit) {
+        return Err("NUT-22 auth tokens cannot be added to the spendable wallet".to_string());
+    }
+    log::info!("Received {}", format_cashu_amount(amount, &unit));
     if was_new_mint
         && let Err(e) = super::mint_mgmt::register_received_mint_in_wallet_state(&mint_url).await
     {
@@ -279,11 +324,6 @@ pub async fn receive_tokens_with_options(
             e
         );
     }
-    let unit = if receive_result.unit.trim().is_empty() {
-        "sat".to_string()
-    } else {
-        receive_result.unit.trim().to_ascii_lowercase()
-    };
     let proof_data: Vec<ProofData> = receive_result
         .new_proofs
         .iter()
@@ -304,9 +344,8 @@ pub async fn receive_tokens_with_options(
         }
         Err(e) => {
             log::warn!(
-                "Received {} {} at {} but NIP-60 token publish failed ({}); recording local pending placeholder for orphan sync",
-                amount,
-                unit,
+                "Received {} at {} but NIP-60 token publish failed ({}); recording local pending placeholder for orphan sync",
+                format_cashu_amount(amount, &unit),
                 mint_url,
                 e
             );
@@ -324,10 +363,11 @@ pub async fn receive_tokens_with_options(
             proofs: proof_data.clone(),
             created_at: crate::platform::timestamp::now_secs(),
         });
-        register_proofs_in_event_map(&event_id, &proof_data);
-        super::signals::update_wallet_balances();
-        log::info!("Updated balance after receive");
     }
+    // Drop WALLET_TOKENS write lock before updating derived balance signals.
+    register_proofs_in_event_map(&event_id, &proof_data);
+    super::signals::update_wallet_balances();
+    log::info!("Updated balance after receive");
     if !event_id.starts_with("pending_")
         && let Err(e) = super::events::create_history_event_with_unit(
             "in",
@@ -343,7 +383,11 @@ pub async fn receive_tokens_with_options(
     if let Err(e) = cashu_cdk_bridge::sync_wallet_state_for_mint(&mint_url).await {
         log::warn!("Failed to sync WalletRepository state after receive: {}", e);
     }
-    Ok(amount)
+    Ok(ReceiveTokenSummary {
+        amount,
+        unit,
+        mint_url,
+    })
 }
 
 /// Sweep a 2-of-3 Cashu escrow token using counterparty/daemon witness signatures
@@ -383,11 +427,7 @@ pub async fn sweep_escrow_token(
         other => return Err(format!("Unexpected response sweeping escrow token: {other:?}")),
     };
     let amount = res.amount;
-    let unit = if res.unit.trim().is_empty() {
-        "sat".to_string()
-    } else {
-        res.unit.trim().to_ascii_lowercase()
-    };
+    let unit = normalize_cashu_unit(&res.unit);
     let new_proofs: Vec<ProofData> = res.new_proofs.iter().map(dto_to_proof_data).collect();
     if was_new_mint
         && let Err(e) = super::mint_mgmt::register_received_mint_in_wallet_state(&mint_url).await
@@ -425,9 +465,9 @@ pub async fn sweep_escrow_token(
                 proofs: new_proofs.clone(),
                 created_at: crate::platform::timestamp::now_secs(),
             });
-            register_proofs_in_event_map(&event_id, &new_proofs);
-            super::signals::update_wallet_balances();
         }
+        register_proofs_in_event_map(&event_id, &new_proofs);
+        super::signals::update_wallet_balances();
         if !event_id.starts_with("pending_") {
             let _ = super::events::create_history_event_with_unit(
                 "in",
@@ -545,5 +585,44 @@ mod seller_token_tests {
             err.contains("no trusted Cashu mints"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn receive_options_defaults_and_wires_require_dleq() {
+        let default_opts = ReceiveTokensOptions::default();
+        assert!(!default_opts.require_dleq);
+        assert!(default_opts.preimages.is_empty());
+
+        match build_receive_token_request("cashuAtok".to_string(), vec![], &default_opts) {
+            CashuWorkerRequest::ReceiveToken {
+                verify_dleq,
+                preimages,
+                ..
+            } => {
+                assert!(!verify_dleq);
+                assert!(preimages.is_empty());
+            }
+            other => panic!("unexpected request variant: {other:?}"),
+        }
+
+        let strict_opts = ReceiveTokensOptions {
+            preimages: vec!["aa".repeat(32)],
+            require_dleq: true,
+        };
+        match build_receive_token_request(
+            "cashuAtok".to_string(),
+            vec!["11".repeat(32)],
+            &strict_opts,
+        ) {
+            CashuWorkerRequest::ReceiveToken {
+                verify_dleq,
+                preimages,
+                ..
+            } => {
+                assert!(verify_dleq);
+                assert_eq!(preimages, vec!["aa".repeat(32)]);
+            }
+            other => panic!("unexpected request variant: {other:?}"),
+        }
     }
 }

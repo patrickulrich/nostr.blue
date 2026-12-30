@@ -29,10 +29,13 @@ mod imp {
     use std::sync::Arc;
 
     use nostrblue_spark::{
-        derive_identity_pubkey_hex, InMemorySparkBlobStore, SparkInitConfig,
-        SparkLightningAddress, SparkNetwork, SparkOnchainSpeed, SparkParsedInput, SparkPayOutcome,
-        SparkPaymentRow, SparkResult, SparkSendPreview, SparkTransferAuth, SparkWalletEngine,
-        SparkWalletSnapshot, SparkWithdrawOutcome, SparkWithdrawQuote,
+        derive_identity_pubkey_hex, InMemorySparkBlobStore, SparkCheckRecoverFundsResult,
+        SparkClaimDepositQuote, SparkDepositMaxFee, SparkExitStateExport,
+        SparkExitStateImportResult, SparkInitConfig, SparkLightningAddress, SparkNetwork,
+        SparkOnchainSpeed, SparkParsedInput, SparkPayOutcome, SparkPaymentRow, SparkPaymentsPage,
+        SparkPaymentsPageQuery, SparkPrepareRecoverFundsResult, SparkRecoverFundsResult,
+        SparkRecoverySelection, SparkResult, SparkSendPreview, SparkTransferAuth,
+        SparkWalletEngine, SparkWalletSnapshot, SparkWithdrawOutcome, SparkWithdrawQuote,
     };
 
     use super::SparkEventCallback;
@@ -93,6 +96,13 @@ mod imp {
             self.engine.snapshot(ensure_synced).await
         }
 
+        pub async fn list_payments_page(
+            &self,
+            query: SparkPaymentsPageQuery,
+        ) -> SparkResult<SparkPaymentsPage> {
+            self.engine.list_payments_page(query).await
+        }
+
         pub async fn pay_bolt11_verified(
             &self,
             bolt11: &str,
@@ -121,6 +131,7 @@ mod imp {
                 .await
         }
 
+        #[allow(clippy::too_many_arguments)]
         pub async fn execute_send(
             &self,
             input: &str,
@@ -128,10 +139,24 @@ mod imp {
             comment: Option<String>,
             speed: SparkOnchainSpeed,
             fees_included: bool,
+            quote_id: Option<String>,
+            idempotency_key: Option<String>,
         ) -> SparkResult<SparkPaymentRow> {
             self.engine
-                .execute_send(input, amount_sats, comment, speed, fees_included)
+                .execute_send(
+                    input,
+                    amount_sats,
+                    comment,
+                    speed,
+                    fees_included,
+                    quote_id,
+                    idempotency_key,
+                )
                 .await
+        }
+
+        pub async fn get_payment(&self, payment_id: &str) -> SparkResult<Option<SparkPaymentRow>> {
+            self.engine.get_payment(payment_id).await
         }
 
         pub async fn claim_lnurl_withdraw(
@@ -211,15 +236,21 @@ mod imp {
             self.engine.get_bitcoin_deposit_address(new_address).await
         }
 
+        pub async fn fetch_claim_deposit_quote(
+            &self,
+            txid: &str,
+            vout: u32,
+        ) -> SparkResult<SparkClaimDepositQuote> {
+            self.engine.fetch_claim_deposit_quote(txid, vout).await
+        }
+
         pub async fn claim_deposit(
             &self,
             txid: &str,
             vout: u32,
-            leeway_sat_per_vbyte: u64,
+            max_fee: SparkDepositMaxFee,
         ) -> SparkResult<String> {
-            self.engine
-                .claim_deposit(txid, vout, leeway_sat_per_vbyte)
-                .await
+            self.engine.claim_deposit(txid, vout, max_fee).await
         }
 
         pub async fn refund_deposit(
@@ -259,8 +290,43 @@ mod imp {
             self.engine.set_private_mode(enabled).await
         }
 
-        pub async fn export_unilateral_exit_state(&self) -> SparkResult<String> {
+        pub async fn export_unilateral_exit_state(&self) -> SparkResult<SparkExitStateExport> {
             self.engine.export_unilateral_exit_state().await
+        }
+
+        pub async fn import_unilateral_exit_state(
+            &self,
+            exit_state: &str,
+        ) -> SparkResult<SparkExitStateImportResult> {
+            self.engine.import_unilateral_exit_state(exit_state).await
+        }
+
+        pub async fn prepare_recover_funds(
+            &self,
+            destination: &str,
+            fee_rate_sat_per_vbyte: u64,
+            selection: SparkRecoverySelection,
+        ) -> SparkResult<SparkPrepareRecoverFundsResult> {
+            self.engine
+                .prepare_recover_funds(destination, fee_rate_sat_per_vbyte, selection)
+                .await
+        }
+
+        pub async fn recover_funds(
+            &self,
+            prepared_json: &str,
+            cooperative_only: bool,
+        ) -> SparkResult<SparkRecoverFundsResult> {
+            self.engine
+                .recover_funds(prepared_json, cooperative_only)
+                .await
+        }
+
+        pub async fn check_recover_funds(
+            &self,
+            recovery_json: &str,
+        ) -> SparkResult<SparkCheckRecoverFundsResult> {
+            self.engine.check_recover_funds(recovery_json).await
         }
     }
 }
@@ -274,10 +340,14 @@ mod imp {
     use futures::channel::oneshot;
     use js_sys::{Object, Reflect};
     use nostrblue_spark::{
-        SparkConnectRpc, SparkError, SparkInitConfig, SparkLightningAddress, SparkNetwork,
-        SparkOnchainSpeed, SparkParsedInput, SparkPayOutcome, SparkPaymentRow, SparkResult,
-        SparkSendPreview, SparkTransferAuth, SparkWalletSnapshot, SparkWithdrawOutcome,
-        SparkWithdrawQuote, SparkWorkerEvent, SparkWorkerRequest, SparkWorkerResponse,
+        SecretRpcString, SparkCheckRecoverFundsResult, SparkClaimDepositQuote, SparkConnectRpc,
+        SparkDepositMaxFee, SparkError, SparkExitStateExport, SparkExitStateImportResult,
+        SparkInitConfig, SparkLightningAddress, SparkNetwork, SparkOnchainSpeed, SparkParsedInput,
+        SparkPayOutcome, SparkPaymentRow, SparkPaymentsPage, SparkPaymentsPageQuery,
+        SparkPrepareRecoverFundsResult, SparkRecoverFundsResult, SparkRecoverySelection,
+        SparkResult, SparkSendPreview, SparkTransferAuth, SparkWalletSnapshot,
+        SparkWithdrawOutcome, SparkWithdrawQuote, SparkWorkerEvent, SparkWorkerRequest,
+        SparkWorkerResponse, Zeroizing,
     };
     use wasm_bindgen::closure::Closure;
     use wasm_bindgen::{JsCast, JsValue};
@@ -459,6 +529,7 @@ mod imp {
     }
 
     const SPARK_WORKER_RPC_TIMEOUT_MS: u32 = 60_000;
+    const SPARK_WORKER_RECOVERY_TIMEOUT_MS: u32 = 120_000;
 
     fn rpc_timeout_ms_for(req: &SparkWorkerRequest) -> u32 {
         match req {
@@ -469,6 +540,9 @@ mod imp {
                 .saturating_add(15)
                 .saturating_mul(1_000)
                 .max(SPARK_WORKER_RPC_TIMEOUT_MS),
+            SparkWorkerRequest::PrepareRecoverFunds { .. }
+            | SparkWorkerRequest::RecoverFunds { .. }
+            | SparkWorkerRequest::CheckRecoverFunds { .. } => SPARK_WORKER_RECOVERY_TIMEOUT_MS,
             _ => SPARK_WORKER_RPC_TIMEOUT_MS,
         }
     }
@@ -494,8 +568,10 @@ mod imp {
             }
             None => ensure_worker()?,
         };
-        let payload_json = serde_json::to_string(&req)
-            .map_err(|e| SparkError::Sdk(format!("serialize Spark worker request: {e}")))?;
+        let payload_json = Zeroizing::new(
+            serde_json::to_string(&req)
+                .map_err(|e| SparkError::Sdk(format!("serialize Spark worker request: {e}")))?,
+        );
 
         let (tx, rx) = oneshot::channel();
         let req_id: u64 = SPARK_WORKER.with(|cell| -> SparkResult<u64> {
@@ -513,7 +589,7 @@ mod imp {
             let _ = Reflect::set(
                 &msg,
                 &JsValue::from_str(SPARK_WORKER_FIELD_PAYLOAD),
-                &JsValue::from_str(&payload_json),
+                &JsValue::from_str(payload_json.as_str()),
             );
             st.worker.post_message(&msg).map_err(|e| {
                 st.pending.remove(&id);
@@ -521,6 +597,7 @@ mod imp {
             })?;
             Ok(id)
         })?;
+        drop(payload_json);
 
         let raw_res = {
             use futures::future::{select, Either};
@@ -555,8 +632,12 @@ mod imp {
             }
         };
 
-        serde_json::from_str::<SparkWorkerResponse>(&raw_res)
-            .map_err(|e| SparkError::Sdk(format!("parse Spark worker response: {e}")))
+        match serde_json::from_str::<SparkWorkerResponse>(&raw_res)
+            .map_err(|e| SparkError::Sdk(format!("parse Spark worker response: {e}")))?
+        {
+            SparkWorkerResponse::Error(err) => Err(err),
+            other => Ok(other),
+        }
     }
 
     #[derive(Clone)]
@@ -577,7 +658,7 @@ mod imp {
             match call_worker(
                 None,
                 SparkWorkerRequest::DeriveIdentityPubkey {
-                    mnemonic: mnemonic.to_string(),
+                    mnemonic: SecretRpcString::from(mnemonic.to_string()),
                     network,
                 },
             )
@@ -613,6 +694,8 @@ mod imp {
                 network: init.network,
                 lnurl_domain: init.lnurl_domain,
                 private_enabled_default: init.private_enabled_default,
+                max_deposit_claim_fee: init.max_deposit_claim_fee,
+                real_time_sync_enabled: init.real_time_sync_enabled,
                 storage_key,
                 in_memory_storage,
             };
@@ -697,6 +780,24 @@ mod imp {
             }
         }
 
+        pub async fn list_payments_page(
+            &self,
+            query: SparkPaymentsPageQuery,
+        ) -> SparkResult<SparkPaymentsPage> {
+            match call_worker(
+                Some(self.worker_gen),
+                SparkWorkerRequest::ListPaymentsPage {
+                    handle_id: self.handle_id,
+                    query,
+                },
+            )
+            .await?
+            {
+                SparkWorkerResponse::PaymentsPage(page) => Ok(page),
+                other => Err(SparkError::Sdk(format!("unexpected worker response: {other:?}"))),
+            }
+        }
+
         pub async fn pay_bolt11_verified(
             &self,
             bolt11: &str,
@@ -767,6 +868,7 @@ mod imp {
             }
         }
 
+        #[allow(clippy::too_many_arguments)]
         pub async fn execute_send(
             &self,
             input: &str,
@@ -774,6 +876,8 @@ mod imp {
             comment: Option<String>,
             speed: SparkOnchainSpeed,
             fees_included: bool,
+            quote_id: Option<String>,
+            idempotency_key: Option<String>,
         ) -> SparkResult<SparkPaymentRow> {
             match call_worker(
                 Some(self.worker_gen),
@@ -784,11 +888,28 @@ mod imp {
                     comment,
                     speed,
                     fees_included,
+                    quote_id,
+                    idempotency_key,
                 },
             )
             .await?
             {
                 SparkWorkerResponse::PaymentRow(row) => Ok(*row),
+                other => Err(SparkError::Sdk(format!("unexpected worker response: {other:?}"))),
+            }
+        }
+
+        pub async fn get_payment(&self, payment_id: &str) -> SparkResult<Option<SparkPaymentRow>> {
+            match call_worker(
+                Some(self.worker_gen),
+                SparkWorkerRequest::GetPayment {
+                    handle_id: self.handle_id,
+                    payment_id: payment_id.to_string(),
+                },
+            )
+            .await?
+            {
+                SparkWorkerResponse::OptPaymentRow(opt) => Ok(opt.map(|b| *b)),
                 other => Err(SparkError::Sdk(format!("unexpected worker response: {other:?}"))),
             }
         }
@@ -970,11 +1091,31 @@ mod imp {
             }
         }
 
+        pub async fn fetch_claim_deposit_quote(
+            &self,
+            txid: &str,
+            vout: u32,
+        ) -> SparkResult<SparkClaimDepositQuote> {
+            match call_worker(
+                Some(self.worker_gen),
+                SparkWorkerRequest::FetchClaimDepositQuote {
+                    handle_id: self.handle_id,
+                    txid: txid.to_string(),
+                    vout,
+                },
+            )
+            .await?
+            {
+                SparkWorkerResponse::ClaimDepositQuote(q) => Ok(q),
+                other => Err(SparkError::Sdk(format!("unexpected worker response: {other:?}"))),
+            }
+        }
+
         pub async fn claim_deposit(
             &self,
             txid: &str,
             vout: u32,
-            leeway_sat_per_vbyte: u64,
+            max_fee: SparkDepositMaxFee,
         ) -> SparkResult<String> {
             match call_worker(
                 Some(self.worker_gen),
@@ -982,7 +1123,7 @@ mod imp {
                     handle_id: self.handle_id,
                     txid: txid.to_string(),
                     vout,
-                    leeway_sat_per_vbyte,
+                    max_fee,
                 },
             )
             .await?
@@ -1080,7 +1221,7 @@ mod imp {
             Ok(())
         }
 
-        pub async fn export_unilateral_exit_state(&self) -> SparkResult<String> {
+        pub async fn export_unilateral_exit_state(&self) -> SparkResult<SparkExitStateExport> {
             match call_worker(
                 Some(self.worker_gen),
                 SparkWorkerRequest::ExportUnilateralExitState {
@@ -1089,7 +1230,85 @@ mod imp {
             )
             .await?
             {
-                SparkWorkerResponse::String(s) => Ok(s),
+                SparkWorkerResponse::ExitStateExport(exp) => Ok(exp),
+                other => Err(SparkError::Sdk(format!("unexpected worker response: {other:?}"))),
+            }
+        }
+
+        pub async fn import_unilateral_exit_state(
+            &self,
+            exit_state: &str,
+        ) -> SparkResult<SparkExitStateImportResult> {
+            match call_worker(
+                Some(self.worker_gen),
+                SparkWorkerRequest::ImportUnilateralExitState {
+                    handle_id: self.handle_id,
+                    exit_state: exit_state.to_string(),
+                },
+            )
+            .await?
+            {
+                SparkWorkerResponse::ExitStateImport(res) => Ok(res),
+                other => Err(SparkError::Sdk(format!("unexpected worker response: {other:?}"))),
+            }
+        }
+
+        pub async fn prepare_recover_funds(
+            &self,
+            destination: &str,
+            fee_rate_sat_per_vbyte: u64,
+            selection: SparkRecoverySelection,
+        ) -> SparkResult<SparkPrepareRecoverFundsResult> {
+            match call_worker(
+                Some(self.worker_gen),
+                SparkWorkerRequest::PrepareRecoverFunds {
+                    handle_id: self.handle_id,
+                    destination: destination.to_string(),
+                    fee_rate_sat_per_vbyte,
+                    selection,
+                },
+            )
+            .await?
+            {
+                SparkWorkerResponse::PrepareRecoverFunds(res) => Ok(*res),
+                other => Err(SparkError::Sdk(format!("unexpected worker response: {other:?}"))),
+            }
+        }
+
+        pub async fn recover_funds(
+            &self,
+            prepared_json: &str,
+            cooperative_only: bool,
+        ) -> SparkResult<SparkRecoverFundsResult> {
+            match call_worker(
+                Some(self.worker_gen),
+                SparkWorkerRequest::RecoverFunds {
+                    handle_id: self.handle_id,
+                    prepared_json: prepared_json.to_string(),
+                    cooperative_only,
+                },
+            )
+            .await?
+            {
+                SparkWorkerResponse::RecoverFunds(res) => Ok(*res),
+                other => Err(SparkError::Sdk(format!("unexpected worker response: {other:?}"))),
+            }
+        }
+
+        pub async fn check_recover_funds(
+            &self,
+            recovery_json: &str,
+        ) -> SparkResult<SparkCheckRecoverFundsResult> {
+            match call_worker(
+                Some(self.worker_gen),
+                SparkWorkerRequest::CheckRecoverFunds {
+                    handle_id: self.handle_id,
+                    recovery_json: recovery_json.to_string(),
+                },
+            )
+            .await?
+            {
+                SparkWorkerResponse::CheckRecoverFunds(res) => Ok(*res),
                 other => Err(SparkError::Sdk(format!("unexpected worker response: {other:?}"))),
             }
         }
@@ -1099,8 +1318,11 @@ mod imp {
 #[cfg(all(not(feature = "spark_native"), not(target_arch = "wasm32")))]
 mod imp {
     use nostrblue_spark::{
-        SparkError, SparkInitConfig, SparkLightningAddress, SparkNetwork, SparkOnchainSpeed,
-        SparkParsedInput, SparkPayOutcome, SparkPaymentRow, SparkResult, SparkSendPreview,
+        SparkCheckRecoverFundsResult, SparkClaimDepositQuote, SparkDepositMaxFee, SparkError,
+        SparkExitStateExport, SparkExitStateImportResult, SparkInitConfig, SparkLightningAddress,
+        SparkNetwork, SparkOnchainSpeed, SparkParsedInput, SparkPayOutcome, SparkPaymentRow,
+        SparkPaymentsPage, SparkPaymentsPageQuery, SparkPrepareRecoverFundsResult,
+        SparkRecoverFundsResult, SparkRecoverySelection, SparkResult, SparkSendPreview,
         SparkTransferAuth, SparkWalletSnapshot, SparkWithdrawOutcome, SparkWithdrawQuote,
     };
 
@@ -1146,6 +1368,13 @@ mod imp {
             Err(unsupported())
         }
 
+        pub async fn list_payments_page(
+            &self,
+            _query: SparkPaymentsPageQuery,
+        ) -> SparkResult<SparkPaymentsPage> {
+            Err(unsupported())
+        }
+
         pub async fn pay_bolt11_verified(
             &self,
             _bolt11: &str,
@@ -1173,6 +1402,7 @@ mod imp {
             Err(unsupported())
         }
 
+        #[allow(clippy::too_many_arguments)]
         pub async fn execute_send(
             &self,
             _input: &str,
@@ -1180,7 +1410,13 @@ mod imp {
             _comment: Option<String>,
             _speed: SparkOnchainSpeed,
             _fees_included: bool,
+            _quote_id: Option<String>,
+            _idempotency_key: Option<String>,
         ) -> SparkResult<SparkPaymentRow> {
+            Err(unsupported())
+        }
+
+        pub async fn get_payment(&self, _payment_id: &str) -> SparkResult<Option<SparkPaymentRow>> {
             Err(unsupported())
         }
 
@@ -1249,11 +1485,19 @@ mod imp {
             Err(unsupported())
         }
 
+        pub async fn fetch_claim_deposit_quote(
+            &self,
+            _txid: &str,
+            _vout: u32,
+        ) -> SparkResult<SparkClaimDepositQuote> {
+            Err(unsupported())
+        }
+
         pub async fn claim_deposit(
             &self,
             _txid: &str,
             _vout: u32,
-            _leeway_sat_per_vbyte: u64,
+            _max_fee: SparkDepositMaxFee,
         ) -> SparkResult<String> {
             Err(unsupported())
         }
@@ -1291,7 +1535,38 @@ mod imp {
             Err(unsupported())
         }
 
-        pub async fn export_unilateral_exit_state(&self) -> SparkResult<String> {
+        pub async fn export_unilateral_exit_state(&self) -> SparkResult<SparkExitStateExport> {
+            Err(unsupported())
+        }
+
+        pub async fn import_unilateral_exit_state(
+            &self,
+            _exit_state: &str,
+        ) -> SparkResult<SparkExitStateImportResult> {
+            Err(unsupported())
+        }
+
+        pub async fn prepare_recover_funds(
+            &self,
+            _destination: &str,
+            _fee_rate_sat_per_vbyte: u64,
+            _selection: SparkRecoverySelection,
+        ) -> SparkResult<SparkPrepareRecoverFundsResult> {
+            Err(unsupported())
+        }
+
+        pub async fn recover_funds(
+            &self,
+            _prepared_json: &str,
+            _cooperative_only: bool,
+        ) -> SparkResult<SparkRecoverFundsResult> {
+            Err(unsupported())
+        }
+
+        pub async fn check_recover_funds(
+            &self,
+            _recovery_json: &str,
+        ) -> SparkResult<SparkCheckRecoverFundsResult> {
             Err(unsupported())
         }
     }

@@ -209,6 +209,124 @@ pub async fn sync_filter_with_relays_deduped(
     Ok(report)
 }
 
+/// Per-relay provenance for a NIP-77 negentropy reconciliation pass.
+///
+/// Preserves exact per-relay `received_ids`, completion status, and typed
+/// NIP-77 unsupported classification (via `ErrorKind::Unsupported` /
+/// `MachineReadablePrefix::Unsupported`) so callers advance per-relay sync
+/// watermarks strictly from events actually received from that relay.
+#[derive(Debug, Clone, Default)]
+pub struct RelaySyncProvenance {
+    pub received_ids: std::collections::HashSet<EventId>,
+    pub completed: bool,
+    pub unsupported: bool,
+    pub error: Option<String>,
+}
+
+/// Reconcile a single `filter` against multiple target relays while querying
+/// `database().negentropy_items(filter)` **once**, returning exact per-relay
+/// [`RelaySyncProvenance`] via `Relay::sync().with_outcomes()`.
+pub async fn sync_filter_with_relays_provenance(
+    client: &Client,
+    filter: Filter,
+    targets: Vec<RelayUrl>,
+    sync_opts: nostr_sdk::relay::SyncOptions,
+    max_concurrency: usize,
+) -> std::result::Result<Vec<(RelayUrl, RelaySyncProvenance)>, String> {
+    use futures::stream::{self, StreamExt};
+    use std::collections::HashSet;
+
+    if targets.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut seen_targets: HashSet<RelayUrl> = HashSet::with_capacity(targets.len());
+    let deduped_targets: Vec<RelayUrl> = targets
+        .into_iter()
+        .filter(|u| seen_targets.insert(u.clone()))
+        .collect();
+
+    let items = client
+        .database()
+        .negentropy_items(filter.clone())
+        .await
+        .map_err(|e| format!("negentropy_items failed: {e}"))?;
+
+    let mut pool_relays = client.relays().all().await;
+    let mut resolved = Vec::with_capacity(deduped_targets.len());
+    let mut out: Vec<(RelayUrl, RelaySyncProvenance)> = Vec::with_capacity(deduped_targets.len());
+
+    for url in deduped_targets {
+        if let Some(relay) = pool_relays.remove(&url) {
+            if !relay.capabilities().can_read() {
+                out.push((
+                    url,
+                    RelaySyncProvenance {
+                        error: Some("relay does not have READ capability".to_string()),
+                        ..Default::default()
+                    },
+                ));
+                continue;
+            }
+            resolved.push((url, relay));
+        } else {
+            out.push((
+                url,
+                RelaySyncProvenance {
+                    error: Some("relay not found in pool".to_string()),
+                    ..Default::default()
+                },
+            ));
+        }
+    }
+
+    let concurrency = max_concurrency.max(1);
+    let results = stream::iter(resolved)
+        .map(|(url, relay)| {
+            let filter = filter.clone();
+            let items = items.clone();
+            let opts = sync_opts.clone();
+            async move {
+                let res = relay.sync(filter).items(items).opts(opts).await;
+                let prov = match res {
+                    Ok(summary) => RelaySyncProvenance {
+                        received_ids: summary.received,
+                        completed: true,
+                        unsupported: false,
+                        error: None,
+                    },
+                    Err(err) => {
+                        let msg = err.to_string();
+                        let is_unsupported =
+                            err.kind() == nostr_sdk::error::ErrorKind::Unsupported
+                                || (err.kind() == nostr_sdk::error::ErrorKind::Rejected
+                                    && matches!(
+                                        nostr::message::relay::MachineReadablePrefix::parse(&msg),
+                                        Some(
+                                            nostr::message::relay::MachineReadablePrefix::Unsupported
+                                        )
+                                    ))
+                                || (err.kind() == nostr_sdk::error::ErrorKind::Protocol
+                                    && msg.to_ascii_lowercase().contains("unsupported"));
+                        RelaySyncProvenance {
+                            received_ids: HashSet::new(),
+                            completed: false,
+                            unsupported: is_unsupported,
+                            error: Some(msg),
+                        }
+                    }
+                };
+                (url, prov)
+            }
+        })
+        .buffer_unordered(concurrency)
+        .collect::<Vec<_>>()
+        .await;
+
+    out.extend(results);
+    Ok(out)
+}
+
 /// Fetch events using aggregated pattern: database first, then relays
 ///
 /// This function:

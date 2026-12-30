@@ -70,14 +70,15 @@ pub fn merge_pending_operations(
         kind: PendingOpKind,
         source: PendingSources,
     ) {
+        let norm_mint = super::utils::normalize_mint_url(mint_url);
         if let Some(op) = merged
             .iter_mut()
-            .find(|op| op.mint_url == mint_url && op.quote_id.as_deref() == Some(quote_id))
+            .find(|op| op.mint_url == norm_mint && op.quote_id.as_deref() == Some(quote_id))
         {
             op.sources = op.sources.union(source);
         } else {
             merged.push(PendingOperation {
-                mint_url: mint_url.to_string(),
+                mint_url: norm_mint,
                 quote_id: Some(quote_id.to_string()),
                 kind,
                 sources: source,
@@ -113,7 +114,7 @@ pub fn merge_pending_operations(
                 PendingSources::ACTIVE_TX,
             ),
             None => merged.push(PendingOperation {
-                mint_url: tx.mint_url.clone(),
+                mint_url: super::utils::normalize_mint_url(&tx.mint_url),
                 quote_id: None,
                 kind: tx.kind,
                 sources: PendingSources::ACTIVE_TX,
@@ -135,7 +136,7 @@ pub fn merge_pending_operations(
                 PendingSources::NATIVE,
             ),
             None => merged.push(PendingOperation {
-                mint_url: tx.mint_url.clone(),
+                mint_url: super::utils::normalize_mint_url(&tx.mint_url),
                 quote_id: None,
                 kind,
                 sources: PendingSources::NATIVE,
@@ -362,5 +363,32 @@ mod tests {
         assert!(matches!(merged[0].kind, PendingOpKind::Melt));
         assert_eq!(merged[0].sources, PendingSources::SIGNALS);
         assert!(native_only_quote_ops(&merged).is_empty());
+    }
+
+    #[test]
+    fn mint_url_normalization_deduplicates_trailing_slash_case_and_default_port() {
+        let merged = merge_pending_operations(
+            &[sig("https://mint.example/", "q-norm")],
+            &[],
+            &[active("https://mint.example:443/", Some("q-norm"), PendingOpKind::Mint)],
+            &[native("https://MINT.EXAMPLE", Some("q-norm"), true)],
+        );
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].mint_url, "https://mint.example");
+        assert!(merged[0].sources.contains(PendingSources::SIGNALS));
+        assert!(merged[0].sources.contains(PendingSources::ACTIVE_TX));
+        assert!(merged[0].sources.contains(PendingSources::NATIVE));
+        assert!(native_only_quote_ops(&merged).is_empty());
+
+        // Quote-less rows also store normalized mint URLs
+        let quoteless = merge_pending_operations(
+            &[],
+            &[],
+            &[active("https://MINT.EXAMPLE/", None, PendingOpKind::Send)],
+            &[native("https://MINT.EXAMPLE:443/", None, false)],
+        );
+        assert_eq!(quoteless.len(), 2);
+        assert_eq!(quoteless[0].mint_url, "https://mint.example");
+        assert_eq!(quoteless[1].mint_url, "https://mint.example");
     }
 }

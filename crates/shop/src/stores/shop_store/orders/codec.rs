@@ -3141,8 +3141,17 @@ pub(super) async fn verify_incoming_seller_payment(
                 )
                 .await
             {
+                Ok(v) if v.confirmed && !v.spv_merkle_verified => {
+                    log::warn!(
+                        "Rejected seller BCH L1 tx {} for order {}: confirmed without verified SPV Merkle proof",
+                        trimmed,
+                        order.order_id
+                    );
+                    return false;
+                }
                 Ok(v)
                     if v.confirmed
+                        && v.spv_merkle_verified
                         && !v.double_spend_detected
                         && v.paid_sats >= expected_bch_sats =>
                 {
@@ -3151,11 +3160,12 @@ pub(super) async fn verify_incoming_seller_payment(
                 }
                 Ok(v) => {
                     log::info!(
-                        "Seller BCH L1 tx {} for order {} not auto-confirmed (paid={}, conf={}, dsproof={})",
+                        "Seller BCH L1 tx {} for order {} not auto-confirmed (paid={}, conf={}, spv={}, dsproof={})",
                         trimmed,
                         order.order_id,
                         v.paid_sats,
                         v.confirmations,
+                        v.spv_merkle_verified,
                         v.double_spend_detected
                     );
                     return false;

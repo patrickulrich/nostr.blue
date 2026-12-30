@@ -15,6 +15,7 @@ use crate::stores::{auth_store, nostr_client};
 use dioxus::prelude::*;
 use nostr::nips::nip60::{SpendingHistory, TransactionDirection};
 use nostr::prelude::{EventId, Filter, Kind, PublicKey, Timestamp};
+use nostrblue_protocol::cashu_types::{is_auth_unit, normalize_cashu_unit};
 /// Sign `builder` with the reader's signer and queue it for the publish
 /// queue, tagged with the pending token it belongs to and its mint — what
 /// the queue's retry reads back. A builder that cannot be signed is not
@@ -181,9 +182,31 @@ pub async fn sign_event_builder_with_signer(
 ) -> Result<nostr::event::Event, String> {
     crate::stores::publish_queue::signing::sign_event_builder_with_signer(builder, signer).await
 }
+pub(crate) fn build_quote_event_tags(
+    mint_url: &str,
+    unit: &str,
+    expiration_ts: Timestamp,
+) -> Vec<nostr::event::Tag> {
+    let norm_unit = normalize_cashu_unit(unit);
+    vec![
+        nostr::event::Tag::custom("mint", [mint_url]),
+        nostr::event::Tag::custom("unit", [norm_unit.as_str()]),
+        nostr::event::Tag::expiration(expiration_ts),
+    ]
+}
+
 pub async fn publish_quote_event(
     quote_id: &str,
     mint_url: &str,
+    expiration_days: u64,
+) -> Result<String, String> {
+    publish_quote_event_with_unit(quote_id, mint_url, "sat", expiration_days).await
+}
+
+pub async fn publish_quote_event_with_unit(
+    quote_id: &str,
+    mint_url: &str,
+    unit: &str,
     expiration_days: u64,
 ) -> Result<String, String> {
     let (signer, pubkey) = wallet_signer().await?;
@@ -195,10 +218,8 @@ pub async fn publish_quote_event(
         crate::platform::timestamp::now_secs()
             .saturating_add(expiration_days.saturating_mul(24 * 60 * 60)),
     );
-    let builder = nostr::event::EventBuilder::new(Kind::CashuWalletQuote, encrypted).tags(vec![
-        nostr::event::Tag::custom("mint", [mint_url]),
-        nostr::event::Tag::expiration(expiration_ts),
-    ]);
+    let builder = nostr::event::EventBuilder::new(Kind::CashuWalletQuote, encrypted)
+        .tags(build_quote_event_tags(mint_url, unit, expiration_ts));
     let event = crate::stores::publish_queue::signing::sign_event_builder(builder).await?;
     let event_id = event.id.to_hex();
     crate::stores::publish_queue::enqueue(
@@ -208,9 +229,26 @@ pub async fn publish_quote_event(
         std::collections::HashMap::new(),
     )
     .await;
-    log::info!("Queued quote event for quote {}: {}", quote_id, event_id);
+    log::info!(
+        "Queued quote event for quote {} ({}): {}",
+        quote_id,
+        normalize_cashu_unit(unit),
+        event_id
+    );
     Ok(event_id)
 }
+fn is_verified_deletion_event(event: &nostr::event::Event, expected_pubkey: &PublicKey) -> bool {
+    event.kind == Kind::EventDeletion
+        && event.pubkey == *expected_pubkey
+        && event.verify().is_ok()
+}
+
+fn is_verified_token_event(event: &nostr::event::Event, expected_pubkey: &PublicKey) -> bool {
+    event.kind == Kind::CashuWalletUnspentProof
+        && event.pubkey == *expected_pubkey
+        && event.verify().is_ok()
+}
+
 /// Fetch token events (kind 7375) with incremental sync support
 ///
 /// Uses the `since` filter when sync state exists to avoid fetching all events.
@@ -231,14 +269,14 @@ pub async fn fetch_tokens() -> Result<(), String> {
                 *SYNC_STATE.write() = Some(state.clone());
                 Some(state)
             }
-            Ok(None) => SYNC_STATE.read().clone(),
+            Ok(None) => SYNC_STATE.peek().clone(),
             Err(e) => {
                 log::warn!("Failed to load sync state from localstore: {}", e);
-                SYNC_STATE.read().clone()
+                SYNC_STATE.peek().clone()
             }
         }
     } else {
-        SYNC_STATE.read().clone()
+        SYNC_STATE.peek().clone()
     };
     let last_sync_ts = sync_state.as_ref().map(|s| s.last_token_sync).unwrap_or(0);
     // Cold-start safety: if in-memory WALLET_TOKENS is empty (or has no real
@@ -247,7 +285,7 @@ pub async fn fetch_tokens() -> Result<(), String> {
     let has_synced_nip60_tokens = WALLET_TOKENS
         .resolve()
         .data()
-        .read()
+        .peek()
         .iter()
         .any(|t| !t.event_id.is_empty());
     let is_incremental = last_sync_ts > 0 && has_synced_nip60_tokens;
@@ -260,10 +298,10 @@ pub async fn fetch_tokens() -> Result<(), String> {
     let deletion_filter = if is_incremental {
         Filter::new()
             .author(pubkey)
-            .kind(Kind::from(5))
+            .kind(Kind::EventDeletion)
             .since(Timestamp::from(last_sync_ts))
     } else {
-        Filter::new().author(pubkey).kind(Kind::from(5))
+        Filter::new().author(pubkey).kind(Kind::EventDeletion)
     };
     let mut deleted_event_ids = HashSet::new();
     if let Ok(deletion_events) = crate::stores::nostr_client::fetch_with_client(
@@ -274,6 +312,13 @@ pub async fn fetch_tokens() -> Result<(), String> {
     .await
     {
         for del_event in deletion_events {
+            if !is_verified_deletion_event(&del_event, &pubkey) {
+                log::warn!(
+                    "Ignoring unverified or mismatched kind-5 deletion event {}",
+                    del_event.id
+                );
+                continue;
+            }
             for tag in del_event.tags.iter() {
                 if let Ok(nostr::nips::nip10::Nip10Tag::Event { id, .. }) =
                     nostr::nips::nip10::Nip10Tag::try_from(tag)
@@ -292,10 +337,12 @@ pub async fn fetch_tokens() -> Result<(), String> {
     let filter = if is_incremental {
         Filter::new()
             .author(pubkey)
-            .kind(Kind::from(7375))
+            .kind(Kind::CashuWalletUnspentProof)
             .since(Timestamp::from(last_sync_ts))
     } else {
-        Filter::new().author(pubkey).kind(Kind::from(7375))
+        Filter::new()
+            .author(pubkey)
+            .kind(Kind::CashuWalletUnspentProof)
     };
     match crate::stores::nostr_client::fetch_with_client(
         &client,
@@ -308,7 +355,19 @@ pub async fn fetch_tokens() -> Result<(), String> {
             let signer = crate::stores::signer::get_signer()
                 .ok_or("No signer available")?
                 .as_nostr_signer();
-            let events: Vec<_> = events.into_iter().collect();
+            let events: Vec<_> = events
+                .into_iter()
+                .filter(|event| {
+                    let valid = is_verified_token_event(event, &pubkey);
+                    if !valid {
+                        log::warn!(
+                            "Ignoring unverified or mismatched kind-7375 token event {}",
+                            event.id
+                        );
+                    }
+                    valid
+                })
+                .collect();
             let mut decrypted_map: std::collections::HashMap<nostr::event::EventId, String> =
                 std::collections::HashMap::new();
             let mut deleted_via_del_field = HashSet::new();
@@ -353,7 +412,6 @@ pub async fn fetch_tokens() -> Result<(), String> {
             events_sorted.sort_compact_by_key(|a| std::cmp::Reverse(a.created_at));
             let mut seen_proof_secrets: HashSet<String> = HashSet::new();
             let mut tokens = Vec::new();
-            let mut total_balance = 0u64;
             for event in events_sorted {
                 let event_id_hex = event.id.to_hex();
                 if all_deleted_events.contains(&event_id_hex) {
@@ -366,6 +424,14 @@ pub async fn fetch_tokens() -> Result<(), String> {
                 };
                 match serde_json::from_str::<TokenEventData>(decrypted) {
                     Ok(token_event) => {
+                        let norm_unit = normalize_cashu_unit(&token_event.unit);
+                        if is_auth_unit(&norm_unit) {
+                            log::debug!(
+                                "Skipping NUT-22 auth token event {} from spendable wallet",
+                                event_id_hex
+                            );
+                            continue;
+                        }
                         let proofs: Vec<ProofData> = token_event
                             .proofs
                             .iter()
@@ -388,7 +454,7 @@ pub async fn fetch_tokens() -> Result<(), String> {
                             })
                             .collect();
                         if !proofs.is_empty() {
-                            let token_balance: u64 = proofs
+                            proofs
                                 .iter()
                                 .map(|p| p.amount)
                                 .try_fold(0u64, |acc, amount| acc.checked_add(amount))
@@ -398,17 +464,10 @@ pub async fn fetch_tokens() -> Result<(), String> {
                                         event_id_hex,
                                     )
                                 })?;
-                            total_balance =
-                                total_balance.checked_add(token_balance).ok_or_else(|| {
-                                    format!(
-                                        "Balance overflow when adding token event {}",
-                                        event_id_hex,
-                                    )
-                                })?;
                             tokens.push(TokenData {
                                 event_id: event_id_hex,
                                 mint: normalize_mint_url(&token_event.mint),
-                                unit: token_event.unit.clone(),
+                                unit: norm_unit,
                                 proofs,
                                 created_at: event.created_at.as_secs(),
                             });
@@ -454,7 +513,7 @@ pub async fn fetch_tokens() -> Result<(), String> {
                     }
                 }
             }
-            let existing_tokens = WALLET_TOKENS.resolve().data().read().clone();
+            let existing_tokens = WALLET_TOKENS.resolve().data().peek().clone();
             // Mints currently holding an operation lock must not be overwritten by a
             // concurrent relay sync.
             let locked_mints: HashSet<String> = existing_tokens
@@ -502,8 +561,9 @@ pub async fn fetch_tokens() -> Result<(), String> {
                         }
                     }
                 }
-                total_balance = merged_tokens
+                let sat_balance = merged_tokens
                     .iter()
+                    .filter(|t| normalize_cashu_unit(&t.unit) == "sat")
                     .flat_map(|t| &t.proofs)
                     .map(|p| p.amount)
                     .try_fold(0u64, |acc, amount| acc.checked_add(amount))
@@ -511,7 +571,7 @@ pub async fn fetch_tokens() -> Result<(), String> {
                 log::info!(
                     "Incremental sync: {} total tokens, {} sats (fetched {} new events)",
                     merged_tokens.len(),
-                    total_balance,
+                    sat_balance,
                     new_token_count
                 );
                 *WALLET_TOKENS.resolve().data().write() = merged_tokens;
@@ -560,8 +620,9 @@ pub async fn fetch_tokens() -> Result<(), String> {
                         });
                     }
                 }
-                total_balance = final_tokens
+                let sat_balance = final_tokens
                     .iter()
+                    .filter(|t| normalize_cashu_unit(&t.unit) == "sat")
                     .flat_map(|t| &t.proofs)
                     .map(|p| p.amount)
                     .try_fold(0u64, |acc, amount| acc.checked_add(amount))
@@ -569,7 +630,7 @@ pub async fn fetch_tokens() -> Result<(), String> {
                 log::info!(
                     "Full sync: {} token events with {} sats",
                     final_tokens.len(),
-                    total_balance
+                    sat_balance
                 );
                 *WALLET_TOKENS.resolve().data().write() = final_tokens;
             }
@@ -579,7 +640,7 @@ pub async fn fetch_tokens() -> Result<(), String> {
             let known_ids: HashSet<String> = WALLET_TOKENS
                 .resolve()
                 .data()
-                .read()
+                .peek()
                 .iter()
                 .map(|t| t.event_id.clone())
                 .collect();
@@ -759,11 +820,7 @@ pub async fn create_history_event_for_redemption(
             log::warn!("Skipping invalid redeemed token ID: {}", token_id);
         }
     }
-    let normalized_unit = if unit.trim().is_empty() {
-        "sat".to_string()
-    } else {
-        unit.trim().to_ascii_lowercase()
-    };
+    let normalized_unit = normalize_cashu_unit(unit);
     let mut content_data: Vec<Vec<String>> = vec![
         vec![
             "direction".to_string(),
@@ -915,13 +972,14 @@ pub async fn publish_orphaned_proofs_event(
     if proofs.is_empty() {
         return Err("No proofs to publish".to_string());
     }
-    let event = sign_token_event(mint_url, unit, proofs, vec![]).await?;
+    let norm_unit = normalize_cashu_unit(unit);
+    let event = sign_token_event(mint_url, &norm_unit, proofs, vec![]).await?;
     let event_id = event.id.to_hex();
     let normalized_mint = normalize_mint_url(mint_url);
     let token_data = TokenData {
         event_id: event_id.clone(),
         mint: normalized_mint.clone(),
-        unit: unit.to_string(),
+        unit: norm_unit,
         proofs: proofs.to_vec(),
         created_at: crate::platform::timestamp::now_secs(),
     };
@@ -1067,5 +1125,59 @@ mod tests {
         // Without a sender pubkey (regular history event), no `p` tag is emitted.
         let plain_tags = build_history_event_tags(&[], None);
         assert!(plain_tags.is_empty());
+    }
+
+    #[test]
+    fn fetch_token_event_filters_enforce_kind_author_and_signature() {
+        use nostr::event::{EventBuilder, FinalizeEvent};
+        use nostr::key::Keys;
+
+        let owner = Keys::generate();
+        let other = Keys::generate();
+        let owner_pk = owner.public_key();
+        let target_id = EventId::from_hex(&"44".repeat(32)).unwrap();
+
+        let valid_del = build_token_deletion_event_builder(&[target_id], "cleanup")
+            .finalize(&owner)
+            .unwrap();
+        assert!(is_verified_deletion_event(&valid_del, &owner_pk));
+        assert!(!is_verified_deletion_event(&valid_del, &other.public_key()));
+        assert!(!is_verified_token_event(&valid_del, &owner_pk));
+
+        let mut tampered_del = valid_del;
+        tampered_del.content = "tampered".to_string();
+        assert!(!is_verified_deletion_event(&tampered_del, &owner_pk));
+
+        let valid_token = EventBuilder::new(Kind::CashuWalletUnspentProof, "ciphertext")
+            .finalize(&owner)
+            .unwrap();
+        assert!(is_verified_token_event(&valid_token, &owner_pk));
+        assert!(!is_verified_token_event(&valid_token, &other.public_key()));
+        assert!(!is_verified_deletion_event(&valid_token, &owner_pk));
+
+        let mut tampered_token = valid_token;
+        tampered_token.content = "tampered".to_string();
+        assert!(!is_verified_token_event(&tampered_token, &owner_pk));
+    }
+
+    #[test]
+    fn quote_event_tags_include_normalized_unit() {
+        let tags = build_quote_event_tags("https://mint.example", " USD ", Timestamp::from(1_800_000_000));
+        let tag_vecs: Vec<Vec<String>> = tags.iter().map(|t| t.as_slice().to_vec()).collect();
+        assert!(tag_vecs
+            .iter()
+            .any(|t| t.len() == 2 && t[0] == "mint" && t[1] == "https://mint.example"));
+        assert!(tag_vecs
+            .iter()
+            .any(|t| t.len() == 2 && t[0] == "unit" && t[1] == "usd"));
+        assert!(tag_vecs
+            .iter()
+            .any(|t| t.len() == 2 && t[0] == "expiration" && t[1] == "1800000000"));
+
+        let default_tags = build_quote_event_tags("https://mint.example", "", Timestamp::from(1_800_000_000));
+        let default_vecs: Vec<Vec<String>> = default_tags.iter().map(|t| t.as_slice().to_vec()).collect();
+        assert!(default_vecs
+            .iter()
+            .any(|t| t.len() == 2 && t[0] == "unit" && t[1] == "sat"));
     }
 }

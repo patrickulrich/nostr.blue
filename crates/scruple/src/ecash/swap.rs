@@ -3,12 +3,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use scruple_cash_core::{
-    compute_commitment, compute_htlc_digest, compute_note_id, compute_nullifier, compute_spend_digest,
-    compute_swap_bind_digest, derive_note_secret, encrypt_recovery_hint, sign_message, CompactNote,
-    FederationInfo, Hash32, HtlcWitness, LockAuthorization, LockDescriptor, LockWitness, MeltState,
-    MerkleRootResponse, MintQuoteState, NullifierState, P2pkLock, P2pkWitness, SwapRequest,
-    SwapResponse, TokenV1, BEARER_LOCK_HASH, MAX_SWAP_INPUTS, PK_LEN, SUITE_PQ_STARK_BLAKE3,
-    TOKEN_VERSION_V1,
+    compute_commitment, compute_htlc_digest, compute_htlc_sha256_digest, compute_note_id,
+    compute_nullifier, compute_spend_digest, compute_swap_bind_digest, derive_note_secret,
+    encrypt_recovery_hint, sign_message, CompactNote, FederationInfo, Hash32, HtlcWitness,
+    LockAuthorization, LockDescriptor, LockWitness, MeltState, MerkleRootResponse, MintQuoteState,
+    NullifierState, P2pkLock, P2pkWitness, SwapRequest, SwapResponse, TokenV1, BEARER_LOCK_HASH,
+    MAX_MEMO_LEN, MAX_SWAP_INPUTS, MAX_URL_LEN, PK_LEN, SUITE_PQ_STARK_BLAKE3, TOKEN_VERSION_V1,
 };
 use zeroize::Zeroizing;
 
@@ -24,6 +24,11 @@ use crate::traits::{
     ScrupleClock, ScrupleStorage, ScrupleTransport, StarkOutputWitnessDto, StarkProveRequest,
     StarkProverBackend,
 };
+
+/// Truncate `s` to at most `max_bytes` UTF-8 bytes without splitting a multi-byte character.
+pub(crate) fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    nostrblue_protocol::scruple_types::truncate_utf8_bytes(s, max_bytes)
+}
 
 impl<T, S, P, C> ScrupleEcashEngine<T, S, P, C>
 where
@@ -94,8 +99,26 @@ where
                 "send amount must be >= 1 grain".into(),
             ));
         }
+        if memo.len() > MAX_MEMO_LEN {
+            return Err(ScrupleError::InvalidArgument(format!(
+                "memo length {} bytes exceeds SIP-0002 maximum of {MAX_MEMO_LEN} UTF-8 bytes",
+                memo.len()
+            )));
+        }
         let _ = self.sync_note_states(fed_id).await;
         let (info, root_resp) = self.sync_federation(fed_id).await?;
+        let pre_gateway_url = self
+            .federation_rec(fed_id)?
+            .guardian_urls
+            .first()
+            .cloned()
+            .unwrap_or_default();
+        if pre_gateway_url.len() > MAX_URL_LEN {
+            return Err(ScrupleError::InvalidArgument(format!(
+                "gateway_url length {} bytes exceeds SIP-0002 maximum of {MAX_URL_LEN} bytes",
+                pre_gateway_url.len()
+            )));
+        }
         let swap_fee = info.fees.swap_fee_grains;
         if swap_fee > MAX_REASONABLE_SWAP_FEE_GRAINS {
             return Err(ScrupleError::InvalidResponse(format!(
@@ -125,6 +148,19 @@ where
         let out_tree_id = info.trees.active_tree_id;
         let total_in: u64 = selected.iter().map(|n| n.amount).sum();
         let change_grains = total_in - needed;
+
+        let gateway_url = self
+            .federation_rec(fed_id)?
+            .guardian_urls
+            .first()
+            .cloned()
+            .unwrap_or_default();
+        if gateway_url.len() > MAX_URL_LEN {
+            return Err(ScrupleError::InvalidArgument(format!(
+                "gateway_url length {} bytes exceeds SIP-0002 maximum of {MAX_URL_LEN} bytes",
+                gateway_url.len()
+            )));
+        }
 
         let mut input_nullifiers = Vec::with_capacity(selected.len());
         let mut input_note_ids = Vec::with_capacity(selected.len());
@@ -180,12 +216,6 @@ where
 
         let request_id = random_request_id("swap_send");
         let bind_digest = compute_swap_bind_digest(&request_id, &recovery_hints);
-        let gateway_url = self
-            .federation_rec(fed_id)?
-            .guardian_urls
-            .first()
-            .cloned()
-            .unwrap_or_default();
 
         // Write-ahead persist BEFORE STARK proving or calling `POST /v1/swap`.
         let pending = PendingSendRecord {
@@ -515,6 +545,54 @@ where
             None
         };
 
+        // Encode `TokenV1` and precompute any outgoing bearer nullifier BEFORE mutating
+        // `self.state` (`Spent` / change / `pending_sends.remove`), defensively truncating any
+        // legacy pre-existing WAL record exceeding `MAX_MEMO_LEN` / `MAX_URL_LEN` strictly as
+        // crash-recovery defense so pre-existing records never loop or corrupt state.
+        let (token, outgoing_entry_prep) = if let Some(recip_leaf) = recip_leaf_opt {
+            let safe_gateway_url = if rec.gateway_url.len() <= MAX_URL_LEN {
+                rec.gateway_url.clone()
+            } else {
+                String::new()
+            };
+            let safe_memo = truncate_utf8_bytes(&rec.memo, MAX_MEMO_LEN);
+            let encoded = TokenV1 {
+                version: TOKEN_VERSION_V1,
+                suite_id: rec.suite_id,
+                fed_id,
+                gateway_url: safe_gateway_url,
+                memo: safe_memo,
+                notes: vec![CompactNote {
+                    tree_id: rec.out_tree_id,
+                    leaf_index: recip_leaf,
+                    amount: rec.recipient_amount,
+                    secret: rec.recipient_secret,
+                    lock_desc: rec.recipient_lock_desc.clone(),
+                }],
+            }
+            .encode_string()?;
+
+            let outgoing_prep = if rec.recipient_lock_desc.is_none()
+                && effective_tx_kind == EcashTxKind::SendBearer
+            {
+                let recip_cm = compute_commitment(
+                    &fed_id,
+                    rec.out_tree_id,
+                    rec.recipient_amount,
+                    &BEARER_LOCK_HASH,
+                    &recip_note_id,
+                )?;
+                let recip_nf =
+                    compute_nullifier(&fed_id, rec.out_tree_id, &recip_cm, &rec.recipient_secret);
+                Some((recip_leaf, hex::encode(recip_nf)))
+            } else {
+                None
+            };
+            (encoded, outgoing_prep)
+        } else {
+            (String::new(), None)
+        };
+
         self.set_notes_state(&rec.input_note_ids, EcashNoteState::Spent);
         if let Some((cc, change_secret, change_leaf, change_path, change_root)) = verified_change {
             let _ = self.insert_unspent_note_if_absent(
@@ -537,58 +615,32 @@ where
             rec.recipient_amount
         };
         let now_secs = self.clock.now_secs();
-        let token = if let Some(recip_leaf) = recip_leaf_opt {
-            let encoded = TokenV1 {
-                version: TOKEN_VERSION_V1,
-                suite_id: rec.suite_id,
-                fed_id,
-                gateway_url: rec.gateway_url,
-                memo: rec.memo.clone(),
-                notes: vec![CompactNote {
-                    tree_id: rec.out_tree_id,
-                    leaf_index: recip_leaf,
-                    amount: rec.recipient_amount,
-                    secret: rec.recipient_secret,
-                    lock_desc: rec.recipient_lock_desc.clone(),
-                }],
-            }
-            .encode_string()?;
-
+        let mut outgoing_id = None;
+        if let Some((recip_leaf, recip_nf_hex)) = outgoing_entry_prep {
             // Track outgoing bearer tokens so the user can check claim status,
             // re-copy QR, or 1-click Cancel & Reclaim back to Spending balance.
-            if rec.recipient_lock_desc.is_none() && effective_tx_kind == EcashTxKind::SendBearer {
-                let recip_cm = compute_commitment(
-                    &fed_id,
-                    rec.out_tree_id,
-                    rec.recipient_amount,
-                    &BEARER_LOCK_HASH,
-                    &recip_note_id,
-                )?;
-                let recip_nf =
-                    compute_nullifier(&fed_id, rec.out_tree_id, &recip_cm, &rec.recipient_secret);
-                let out_id = self.state.allocate_local_id("out");
-                self.state.outgoing_tokens.insert(
-                    0,
-                    OutgoingTokenRecord {
-                        id: out_id,
-                        fed_id,
-                        amount_grains: rec.recipient_amount,
-                        fee_grains: rec.fee_grains,
-                        memo: rec.memo.clone(),
-                        token: encoded.clone(),
-                        tree_id: rec.out_tree_id,
-                        leaf_indices: vec![recip_leaf],
-                        nullifiers_hex: vec![hex::encode(recip_nf)],
-                        created_at: now_secs,
-                        status: OutgoingTokenStatus::Unclaimed,
-                    },
-                );
-                self.state.prune_outgoing_tokens();
-            }
-            encoded
-        } else {
-            String::new()
-        };
+            let out_id = self.state.allocate_local_id("out");
+            outgoing_id = Some(out_id.clone());
+            self.state.outgoing_tokens.insert(
+                0,
+                OutgoingTokenRecord {
+                    id: out_id,
+                    fed_id,
+                    amount_grains: rec.recipient_amount,
+                    fee_grains: rec.fee_grains,
+                    memo: rec.memo.clone(),
+                    token: token.clone(),
+                    tree_id: rec.out_tree_id,
+                    leaf_indices: vec![recip_leaf],
+                    nullifiers_hex: vec![recip_nf_hex],
+                    created_at: now_secs,
+                    status: OutgoingTokenStatus::Unclaimed,
+                    send_counter: rec.send_counter,
+                    has_lock_descriptor: rec.recipient_lock_desc.is_some(),
+                },
+            );
+            self.state.prune_outgoing_tokens();
+        }
 
         self.state.push_tx_history_dedup(EcashTxRecord {
             id: format!("send:{}", rec.request_id),
@@ -609,6 +661,7 @@ where
             fee_grains: rec.fee_grains,
             change_grains: rec.change_amount,
             fed_id_hex: hex::encode(fed_id),
+            outgoing_id,
             swap: swap_resp,
         })
     }
@@ -860,25 +913,80 @@ where
             Err(err) => {
                 if matches!(
                     &err,
-                    ScrupleError::Api { status: 409, .. } | ScrupleError::Api { code: 4002, .. }
-                ) {
-                    if let Some(entry) = self
-                        .state
-                        .outgoing_tokens
-                        .iter_mut()
-                        .find(|t| t.id == outgoing_id)
-                    {
-                        entry.status = OutgoingTokenStatus::Claimed;
+                    ScrupleError::Api {
+                        status: 409 | 410,
+                        ..
+                    } | ScrupleError::Api {
+                        code: 4002 | 4010,
+                        ..
                     }
-                    self.state.prune_outgoing_tokens();
-                    let _ = self.save().await;
-                    return Err(ScrupleError::InvalidArgument(
-                        "this token was already claimed by its recipient".into(),
-                    ));
+                ) {
+                    // M-2: Require >= M guardian quorum `/v1/checkstate` confirming Spent/Pruned
+                    // before marking an outgoing token `Claimed`, preventing a single rogue
+                    // guardian returning HTTP 409/410 or error 4002/4010 from hiding an unspent
+                    // outgoing token.
+                    let mut nfs: Vec<Hash32> = Vec::with_capacity(rec.nullifiers_hex.len());
+                    for nf_hex in &rec.nullifiers_hex {
+                        if let Ok(bytes) = hex::decode(nf_hex)
+                            && let Ok(nf) = <[u8; 32]>::try_from(bytes)
+                        {
+                            nfs.push(nf);
+                        }
+                    }
+                    let quorum_spent = !nfs.is_empty()
+                        && nfs.len() == rec.nullifiers_hex.len()
+                        && matches!(
+                            self.checkstate_quorum_agreed(&rec.fed_id, rec.tree_id, &nfs, None)
+                                .await,
+                            Ok(states)
+                                if states.len() == nfs.len()
+                                    && states.iter().all(|st| matches!(
+                                        st,
+                                        Some(NullifierState::Spent | NullifierState::Pruned)
+                                    ))
+                        );
+                    if quorum_spent {
+                        if let Some(entry) = self
+                            .state
+                            .outgoing_tokens
+                            .iter_mut()
+                            .find(|t| t.id == outgoing_id)
+                        {
+                            entry.status = OutgoingTokenStatus::Claimed;
+                        }
+                        self.state.prune_outgoing_tokens();
+                        let _ = self.save().await;
+                        return Err(ScrupleError::InvalidArgument(
+                            "this token was already claimed by its recipient".into(),
+                        ));
+                    }
                 }
                 Err(err)
             }
         }
+    }
+
+    /// Safely remove a settled (`Claimed` or `Reclaimed`) outgoing token record from Outbox
+    /// history. Strictly refuses to dismiss `Unclaimed` records so senders cannot accidentally
+    /// destroy the last local copy of an unredeemed bearer token (`M-4`).
+    pub async fn dismiss_outgoing(&mut self, outgoing_id: &str) -> ScrupleResult<bool> {
+        let Some(pos) = self
+            .state
+            .outgoing_tokens
+            .iter()
+            .position(|t| t.id == outgoing_id)
+        else {
+            return Ok(false);
+        };
+        if self.state.outgoing_tokens[pos].status == OutgoingTokenStatus::Unclaimed {
+            return Err(ScrupleError::InvalidArgument(
+                "cannot dismiss an unclaimed outgoing token; reclaim it first or wait until it is claimed"
+                    .into(),
+            ));
+        }
+        self.state.outgoing_tokens.remove(pos);
+        self.save().await?;
+        Ok(true)
     }
 
     /// Reclaim an expired P2PK-locked token (e.g., an unclaimed or failed tip) using
@@ -984,8 +1092,15 @@ where
         enum LockSpendKind {
             P2pkReceiver,
             P2pkRefund { locktime: u64 },
-            HtlcClaim { preimage: Hash32, locktime: u64 },
-            HtlcRefund { locktime: u64 },
+            HtlcClaim {
+                preimage: Hash32,
+                locktime: u64,
+                is_sha256: bool,
+            },
+            HtlcRefund {
+                locktime: u64,
+                is_sha256: bool,
+            },
         }
         struct ParsedLockInput {
             input_index: usize,
@@ -1085,6 +1200,50 @@ where
                                 kind: LockSpendKind::HtlcClaim {
                                     preimage,
                                     locktime: h.locktime,
+                                    is_sha256: false,
+                                },
+                            });
+                        }
+                        (LockDescriptor::HtlcSha256(h), ReceiveLockMode::HtlcClaim(preimage)) => {
+                            // C8 Gate 2 (SHA-256 HTLC 0x03): domain-separated SHA-256 digest match +
+                            // stored HtlcSecretRecord amount & fed_id match!
+                            if compute_htlc_sha256_digest(&preimage) != h.htlc_digest {
+                                return Err(ScrupleError::Htlc(
+                                    "refusing to reveal HTLC preimage: supplied preimage does not match SHA-256 HTLC digest"
+                                        .into(),
+                                ));
+                            }
+                            let digest_hex = hex::encode(h.htlc_digest);
+                            if let Some(secret_rec) = self.state.htlc_secrets.get(&digest_hex) {
+                                if cn.amount < secret_rec.amount_grains {
+                                    return Err(ScrupleError::Htlc(format!(
+                                        "refusing to reveal HTLC preimage: note amount {} < expected invoice amount {}",
+                                        cn.amount, secret_rec.amount_grains
+                                    )));
+                                }
+                                if let Some(ref exp_fed) = secret_rec.fed_id_hex
+                                    && !exp_fed.eq_ignore_ascii_case(&fed_key)
+                                {
+                                    return Err(ScrupleError::Htlc(format!(
+                                        "refusing to reveal HTLC preimage: token federation {fed_key} does not match invoice federation {exp_fed}"
+                                    )));
+                                }
+                            }
+                            // C8 Gate 3: receiver_pk MUST match one of this wallet's owned SQIsign lock keys!
+                            let sk = self.find_user_lock_sk(&h.receiver_pk).ok_or_else(|| {
+                                ScrupleError::Htlc(
+                                    "refusing to reveal HTLC preimage: HTLC receiver_pk does not match this wallet's SQIsign key"
+                                        .into(),
+                                )
+                            })?;
+                            parsed_locks.push(ParsedLockInput {
+                                input_index: idx,
+                                descriptor: desc.clone(),
+                                sk,
+                                kind: LockSpendKind::HtlcClaim {
+                                    preimage,
+                                    locktime: h.locktime,
+                                    is_sha256: true,
                                 },
                             });
                         }
@@ -1106,10 +1265,33 @@ where
                                 sk,
                                 kind: LockSpendKind::HtlcRefund {
                                     locktime: h.locktime,
+                                    is_sha256: false,
                                 },
                             });
                         }
-                        (LockDescriptor::Htlc(_), _) => {
+                        (LockDescriptor::HtlcSha256(h), ReceiveLockMode::HtlcRefund) => {
+                            let sk = self.find_user_lock_sk(&h.refund_pk).ok_or_else(|| {
+                                ScrupleError::Htlc(
+                                    "HTLC refund_pk does not match this wallet's SQIsign key"
+                                        .into(),
+                                )
+                            })?;
+                            if h.locktime == 0 {
+                                return Err(ScrupleError::Htlc(
+                                    "HTLC note has no refund locktime (locktime == 0)".into(),
+                                ));
+                            }
+                            parsed_locks.push(ParsedLockInput {
+                                input_index: idx,
+                                descriptor: desc.clone(),
+                                sk,
+                                kind: LockSpendKind::HtlcRefund {
+                                    locktime: h.locktime,
+                                    is_sha256: true,
+                                },
+                            });
+                        }
+                        (LockDescriptor::Htlc(_) | LockDescriptor::HtlcSha256(_), _) => {
                             return Err(ScrupleError::Htlc(
                                 "HTLC-locked eCash cannot be claimed via plain receive(); use htlc_claim() or htlc_refund()"
                                     .into(),
@@ -1236,7 +1418,7 @@ where
                         ));
                     }
                 }
-                LockSpendKind::HtlcRefund { locktime } => {
+                LockSpendKind::HtlcRefund { locktime, .. } => {
                     if synced_root.epoch_timestamp < *locktime {
                         return Err(ScrupleError::Htlc(format!(
                             "HTLC locktime {locktime} not yet reached at attested epoch_timestamp {}",
@@ -1404,11 +1586,23 @@ where
                     LockSpendKind::P2pkRefund { .. } => {
                         LockWitness::P2pk(P2pkWitness::Refund { sig })
                     }
-                    LockSpendKind::HtlcClaim { preimage, .. } => {
-                        LockWitness::Htlc(HtlcWitness::Claim { preimage, sig })
+                    LockSpendKind::HtlcClaim {
+                        preimage,
+                        is_sha256,
+                        ..
+                    } => {
+                        if is_sha256 {
+                            LockWitness::HtlcSha256(HtlcWitness::Claim { preimage, sig })
+                        } else {
+                            LockWitness::Htlc(HtlcWitness::Claim { preimage, sig })
+                        }
                     }
-                    LockSpendKind::HtlcRefund { .. } => {
-                        LockWitness::Htlc(HtlcWitness::Refund { sig })
+                    LockSpendKind::HtlcRefund { is_sha256, .. } => {
+                        if is_sha256 {
+                            LockWitness::HtlcSha256(HtlcWitness::Refund { sig })
+                        } else {
+                            LockWitness::Htlc(HtlcWitness::Refund { sig })
+                        }
                     }
                 };
                 lock_witnesses.push(LockAuthorization {
@@ -1796,6 +1990,7 @@ where
                                     .reconcile_outgoing_send_via_restore(
                                         &rec.fed_id,
                                         rec.out_tree_id,
+                                        rec.send_counter,
                                         rec.recipient_amount,
                                         rec.fee_grains,
                                         &rec.recipient_secret,

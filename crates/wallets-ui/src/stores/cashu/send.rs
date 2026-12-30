@@ -18,17 +18,53 @@ use dioxus::prelude::*;
 use nostr::prelude::EventId;
 use nostrblue_protocol::cashu_types::{
     cashu_secret_to_y_hex, decode_cashu_token_offline, derive_cashu_compressed_pubkey_hex,
-    CashuProofDto, CashuProofInfoDto, CashuSpendingConditionsSpec, CashuWorkerRequest,
-    CashuWorkerResponse,
+    format_cashu_amount, is_auth_unit, normalize_cashu_unit, CashuProofDto, CashuProofInfoDto,
+    CashuSpendingConditionsSpec, CashuWorkerRequest, CashuWorkerResponse,
 };
 use std::collections::HashSet;
 
-/// Estimate the fee for sending a given amount from a mint (strictly read-only).
+/// Estimate the fee for sending a given amount in sats from a mint (strictly read-only,
+/// assuming `include_fee = true` to match `send_tokens` / `send_tokens_p2pk`).
 pub async fn estimate_send_fee(mint_url: String, amount: u64) -> Result<u64, String> {
+    estimate_send_fee_with_options_unit(mint_url, "sat", amount, true).await
+}
+
+/// Estimate the fee for sending a given amount in `unit` from a mint (strictly read-only,
+/// assuming `include_fee = true`).
+pub async fn estimate_send_fee_unit(
+    mint_url: String,
+    unit: &str,
+    amount: u64,
+) -> Result<u64, String> {
+    estimate_send_fee_with_options_unit(mint_url, unit, amount, true).await
+}
+
+/// Estimate the fee for sending a given amount in sats from a mint (strictly read-only),
+/// parameterized by whether the sender covers the recipient's redemption fee (`include_fee`).
+pub async fn estimate_send_fee_with_options(
+    mint_url: String,
+    amount: u64,
+    include_fee: bool,
+) -> Result<u64, String> {
+    estimate_send_fee_with_options_unit(mint_url, "sat", amount, include_fee).await
+}
+
+/// Estimate the fee for sending a given amount in `unit` from a mint (strictly read-only),
+/// parameterized by whether the sender covers the recipient's redemption fee (`include_fee`).
+pub async fn estimate_send_fee_with_options_unit(
+    mint_url: String,
+    unit: &str,
+    amount: u64,
+    include_fee: bool,
+) -> Result<u64, String> {
     let mint_url = normalize_mint_url(&mint_url);
-    let all_proofs = get_proofs_for_mint(&mint_url)?;
+    let norm_unit = normalize_cashu_unit(unit);
+    if is_auth_unit(&norm_unit) {
+        return Err("NUT-22 auth proofs cannot be sent as spendable ecash".to_string());
+    }
+    let all_proofs = get_proofs_for_mint_unit(&mint_url, &norm_unit)?;
     if all_proofs.is_empty() {
-        return Err("No tokens found for this mint".to_string());
+        return Err(format!("No {} tokens found for this mint", norm_unit));
     }
     let total_available: u64 = all_proofs
         .iter()
@@ -37,8 +73,8 @@ pub async fn estimate_send_fee(mint_url: String, amount: u64) -> Result<u64, Str
         .ok_or("Balance overflow")?;
     if total_available < amount {
         return Err(format!(
-            "Insufficient funds. Available: {} sats",
-            total_available
+            "Insufficient funds. Available: {}",
+            format_cashu_amount(total_available, &norm_unit)
         ));
     }
     if amount == 0 {
@@ -47,8 +83,10 @@ pub async fn estimate_send_fee(mint_url: String, amount: u64) -> Result<u64, Str
     let proof_dtos: Vec<CashuProofDto> = all_proofs.iter().map(proof_data_to_dto).collect();
     let fee = match engine_client::call_cashu_engine_str(CashuWorkerRequest::EstimateSendFee {
         mint_url: mint_url.clone(),
+        unit: norm_unit.clone(),
         amount,
         proofs: proof_dtos,
+        include_fee,
     })
     .await?
     {
@@ -56,25 +94,61 @@ pub async fn estimate_send_fee(mint_url: String, amount: u64) -> Result<u64, Str
         other => return Err(format!("Unexpected response estimating send fee: {other:?}")),
     };
     log::debug!(
-        "Estimated read-only send fee for {} sats from {}: {} sats",
-        amount,
+        "Estimated read-only send fee for {} from {} (include_fee={}): {}",
+        format_cashu_amount(amount, &norm_unit),
         mint_url,
-        fee
+        include_fee,
+        format_cashu_amount(fee, &norm_unit)
     );
     Ok(fee)
 }
 
-/// Send ecash tokens
+/// Send ecash tokens (default `"sat"` unit).
 pub async fn send_tokens(mint_url: String, amount: u64) -> Result<String, String> {
+    send_tokens_with_fee_unit(mint_url, "sat", amount)
+        .await
+        .map(|(token, _)| token)
+}
+
+/// Send ecash tokens in an explicit currency unit.
+pub async fn send_tokens_unit(
+    mint_url: String,
+    unit: &str,
+    amount: u64,
+) -> Result<String, String> {
+    send_tokens_with_fee_unit(mint_url, unit, amount)
+        .await
+        .map(|(token, _)| token)
+}
+
+/// Send ecash tokens in sats and return `(encoded_token, nut02_fee_sats)`.
+pub async fn send_tokens_with_fee(mint_url: String, amount: u64) -> Result<(String, u64), String> {
+    send_tokens_with_fee_unit(mint_url, "sat", amount).await
+}
+
+/// Send ecash tokens in `unit` and return `(encoded_token, nut02_fee_minor_units)`.
+pub async fn send_tokens_with_fee_unit(
+    mint_url: String,
+    unit: &str,
+    amount: u64,
+) -> Result<(String, u64), String> {
     let mint_url = normalize_mint_url(&mint_url);
-    log::info!("Sending {} sats from {}", amount, mint_url);
+    let norm_unit = normalize_cashu_unit(unit);
+    if is_auth_unit(&norm_unit) {
+        return Err("NUT-22 auth proofs cannot be sent as spendable ecash".to_string());
+    }
+    log::info!(
+        "Sending {} from {}",
+        format_cashu_amount(amount, &norm_unit),
+        mint_url
+    );
     let _lock_guard = try_acquire_mint_lock(&mint_url)
         .ok_or_else(|| format!("Another operation is in progress for mint: {}", mint_url))?;
-    let all_proofs = get_proofs_for_mint(&mint_url)?;
+    let all_proofs = get_proofs_for_mint_unit(&mint_url, &norm_unit)?;
     if all_proofs.is_empty() {
-        return Err("No tokens found for this mint".to_string());
+        return Err(format!("No {} tokens found for this mint", norm_unit));
     }
-    let all_proofs = validate_proofs_with_mint(&mint_url, all_proofs).await?;
+    let all_proofs = validate_proofs_with_mint(&mint_url, &norm_unit, all_proofs).await?;
     let total_available: u64 = all_proofs
         .iter()
         .map(|p| p.amount)
@@ -82,8 +156,9 @@ pub async fn send_tokens(mint_url: String, amount: u64) -> Result<String, String
         .ok_or("Balance overflow")?;
     if total_available < amount {
         return Err(format!(
-            "Insufficient funds. Available: {} sats, Required: {} sats",
-            total_available, amount,
+            "Insufficient funds. Available: {}, Required: {}",
+            format_cashu_amount(total_available, &norm_unit),
+            format_cashu_amount(amount, &norm_unit),
         ));
     }
     let tx_id = format!("send_{}", uuid::Uuid::new_v4());
@@ -93,6 +168,7 @@ pub async fn send_tokens(mint_url: String, amount: u64) -> Result<String, String
         mint_url: mint_url.clone(),
         proof_secrets,
         amount,
+        unit: norm_unit.clone(),
         operation_type: super::types::OperationType::Send,
         created_at: now_secs(),
     };
@@ -100,20 +176,29 @@ pub async fn send_tokens(mint_url: String, amount: u64) -> Result<String, String
     let result = super::internal::try_operation_or_recover(
         &mint_url,
         all_proofs.clone(),
-        execute_send_with_retry(&mint_url, amount, all_proofs, None, false, true),
+        execute_send_with_retry(&mint_url, &norm_unit, amount, all_proofs, None, false, true),
     )
     .await;
-    let (token_string, keep_proofs, non_unspent_proofs, protected_secrets) = match result {
+    let outcome = match result {
         Ok(r) => r,
         Err(e) => {
             super::signals::remove_in_flight_send_request(&tx_id);
             return Err(e);
         }
     };
-    let event_secrets = snapshot_mint_event_secrets(&mint_url, "sat");
+    let SendExecutionOutcome {
+        token_string,
+        keep_proofs,
+        non_unspent_proofs,
+        protected_secrets,
+        total_outflow,
+        nut02_fee,
+    } = outcome;
+    let event_secrets = snapshot_mint_event_secrets(&mint_url, &norm_unit);
     let pending_event_id = format!("pending_{}", uuid::Uuid::new_v4());
     if let Err(e) = update_local_state_after_send(
         &mint_url,
+        &norm_unit,
         &keep_proofs,
         &non_unspent_proofs,
         &event_secrets,
@@ -126,6 +211,7 @@ pub async fn send_tokens(mint_url: String, amount: u64) -> Result<String, String
     super::signals::remove_in_flight_send_request(&tx_id);
     let (new_event_id, deleted_event_ids) = match publish_send_events(
         &mint_url,
+        &norm_unit,
         &keep_proofs,
         &event_secrets,
         &protected_secrets,
@@ -163,18 +249,24 @@ pub async fn send_tokens(mint_url: String, amount: u64) -> Result<String, String
         .cloned()
         .collect();
     if (!valid_created.is_empty() || !valid_destroyed.is_empty())
-        && let Err(e) =
-            super::events::create_history_event("out", amount, valid_created, valid_destroyed).await
+        && let Err(e) = super::events::create_history_event_with_unit(
+            "out",
+            total_outflow,
+            &norm_unit,
+            valid_created,
+            valid_destroyed,
+        )
+        .await
     {
         log::error!("Failed to create history event: {}", e);
     }
     if let Err(e) = cashu_cdk_bridge::sync_wallet_state_for_mint(&mint_url).await {
         log::warn!("Failed to sync WalletRepository state after send: {}", e);
     }
-    Ok(token_string)
+    Ok((token_string, nut02_fee))
 }
 
-/// Send ecash tokens locked to a recipient's public key (P2PK / NUT-11).
+/// Send ecash tokens locked to a recipient's public key (P2PK / NUT-11, `"sat"` unit).
 pub async fn send_tokens_p2pk(
     mint_url: String,
     amount: u64,
@@ -182,10 +274,77 @@ pub async fn send_tokens_p2pk(
     lock_duration_days: Option<u64>,
     use_p2bk: bool,
 ) -> Result<String, String> {
-    let mint_url = normalize_mint_url(&mint_url);
-    log::info!(
-        "Sending {} sats P2PK to {} from {} (lock: {:?} days, p2bk: {})",
+    send_tokens_p2pk_with_fee_unit(
+        mint_url,
+        "sat",
         amount,
+        recipient_pubkey,
+        lock_duration_days,
+        use_p2bk,
+    )
+    .await
+    .map(|(token, _)| token)
+}
+
+/// Send ecash tokens in `unit` locked to a recipient's public key (P2PK / NUT-11).
+pub async fn send_tokens_p2pk_unit(
+    mint_url: String,
+    unit: &str,
+    amount: u64,
+    recipient_pubkey: String,
+    lock_duration_days: Option<u64>,
+    use_p2bk: bool,
+) -> Result<String, String> {
+    send_tokens_p2pk_with_fee_unit(
+        mint_url,
+        unit,
+        amount,
+        recipient_pubkey,
+        lock_duration_days,
+        use_p2bk,
+    )
+    .await
+    .map(|(token, _)| token)
+}
+
+/// Send ecash tokens in sats locked to a recipient's public key (P2PK / NUT-11) and
+/// return `(encoded_token, nut02_fee_sats)`.
+pub async fn send_tokens_p2pk_with_fee(
+    mint_url: String,
+    amount: u64,
+    recipient_pubkey: String,
+    lock_duration_days: Option<u64>,
+    use_p2bk: bool,
+) -> Result<(String, u64), String> {
+    send_tokens_p2pk_with_fee_unit(
+        mint_url,
+        "sat",
+        amount,
+        recipient_pubkey,
+        lock_duration_days,
+        use_p2bk,
+    )
+    .await
+}
+
+/// Send ecash tokens in `unit` locked to a recipient's public key (P2PK / NUT-11) and
+/// return `(encoded_token, nut02_fee_minor_units)`.
+pub async fn send_tokens_p2pk_with_fee_unit(
+    mint_url: String,
+    unit: &str,
+    amount: u64,
+    recipient_pubkey: String,
+    lock_duration_days: Option<u64>,
+    use_p2bk: bool,
+) -> Result<(String, u64), String> {
+    let mint_url = normalize_mint_url(&mint_url);
+    let norm_unit = normalize_cashu_unit(unit);
+    if is_auth_unit(&norm_unit) {
+        return Err("NUT-22 auth proofs cannot be sent as spendable ecash".to_string());
+    }
+    log::info!(
+        "Sending {} P2PK to {} from {} (lock: {:?} days, p2bk: {})",
+        format_cashu_amount(amount, &norm_unit),
         recipient_pubkey,
         mint_url,
         lock_duration_days,
@@ -229,18 +388,41 @@ pub async fn send_tokens_p2pk(
         sig_all: false,
         num_sigs_refund: None,
     };
-    send_tokens_with_conditions(mint_url, amount, spending_conditions, use_p2bk).await
+    send_tokens_with_conditions_inner(
+        mint_url,
+        &norm_unit,
+        amount,
+        spending_conditions,
+        use_p2bk,
+        true,
+    )
+    .await
 }
 
-/// Send ecash tokens locked under custom NUT-10/11 spending conditions
-/// (e.g. P2PK nutzaps where the recipient's swap fee is included in the token).
+/// Send ecash tokens locked under custom NUT-10/11 spending conditions (`"sat"` unit).
 pub async fn send_tokens_with_conditions(
     mint_url: String,
     amount: u64,
     spending_conditions: CashuSpendingConditionsSpec,
     use_p2bk: bool,
 ) -> Result<String, String> {
-    send_tokens_with_conditions_inner(mint_url, amount, spending_conditions, use_p2bk, true).await
+    send_tokens_with_conditions_inner(mint_url, "sat", amount, spending_conditions, use_p2bk, true)
+        .await
+        .map(|(token, _)| token)
+}
+
+/// Send ecash tokens in `unit` locked under custom NUT-10/11 spending conditions
+/// (e.g. multi-unit P2PK nutzaps where the recipient's swap fee is included in the token).
+pub async fn send_tokens_with_conditions_unit(
+    mint_url: String,
+    unit: &str,
+    amount: u64,
+    spending_conditions: CashuSpendingConditionsSpec,
+    use_p2bk: bool,
+) -> Result<String, String> {
+    send_tokens_with_conditions_inner(mint_url, unit, amount, spending_conditions, use_p2bk, true)
+        .await
+        .map(|(token, _)| token)
 }
 
 /// Send ecash tokens locked under custom NUT-10/11 spending conditions with
@@ -256,24 +438,38 @@ pub async fn send_exact_escrow_tokens_with_conditions(
     spending_conditions: CashuSpendingConditionsSpec,
     use_p2bk: bool,
 ) -> Result<String, String> {
-    send_tokens_with_conditions_inner(mint_url, amount, spending_conditions, use_p2bk, false).await
+    send_tokens_with_conditions_inner(
+        mint_url,
+        "sat",
+        amount,
+        spending_conditions,
+        use_p2bk,
+        false,
+    )
+    .await
+    .map(|(token, _)| token)
 }
 
 async fn send_tokens_with_conditions_inner(
     mint_url: String,
+    unit: &str,
     amount: u64,
     spending_conditions: CashuSpendingConditionsSpec,
     use_p2bk: bool,
     include_fee: bool,
-) -> Result<String, String> {
+) -> Result<(String, u64), String> {
     let mint_url = normalize_mint_url(&mint_url);
+    let norm_unit = normalize_cashu_unit(unit);
+    if is_auth_unit(&norm_unit) {
+        return Err("NUT-22 auth proofs cannot be sent as spendable ecash".to_string());
+    }
     let _lock_guard = try_acquire_mint_lock(&mint_url)
         .ok_or_else(|| format!("Another operation is in progress for mint: {}", mint_url))?;
-    let all_proofs = get_proofs_for_mint(&mint_url)?;
+    let all_proofs = get_proofs_for_mint_unit(&mint_url, &norm_unit)?;
     if all_proofs.is_empty() {
-        return Err("No tokens found for this mint".to_string());
+        return Err(format!("No {} tokens found for this mint", norm_unit));
     }
-    let all_proofs = validate_proofs_with_mint(&mint_url, all_proofs).await?;
+    let all_proofs = validate_proofs_with_mint(&mint_url, &norm_unit, all_proofs).await?;
     let total_available: u64 = all_proofs
         .iter()
         .map(|p| p.amount)
@@ -281,8 +477,9 @@ async fn send_tokens_with_conditions_inner(
         .ok_or("Balance overflow")?;
     if total_available < amount {
         return Err(format!(
-            "Insufficient funds. Available: {} sats, Required: {} sats",
-            total_available, amount,
+            "Insufficient funds. Available: {}, Required: {}",
+            format_cashu_amount(total_available, &norm_unit),
+            format_cashu_amount(amount, &norm_unit),
         ));
     }
     let tx_id = format!("send_p2pk_{}", uuid::Uuid::new_v4());
@@ -292,6 +489,7 @@ async fn send_tokens_with_conditions_inner(
         mint_url: mint_url.clone(),
         proof_secrets,
         amount,
+        unit: norm_unit.clone(),
         operation_type: super::types::OperationType::SendP2pk,
         created_at: now_secs(),
     };
@@ -301,6 +499,7 @@ async fn send_tokens_with_conditions_inner(
         all_proofs.clone(),
         execute_send_with_retry(
             &mint_url,
+            &norm_unit,
             amount,
             all_proofs,
             Some(spending_conditions),
@@ -309,17 +508,26 @@ async fn send_tokens_with_conditions_inner(
         ),
     )
     .await;
-    let (token_string, keep_proofs, non_unspent_proofs, protected_secrets) = match result {
+    let outcome = match result {
         Ok(r) => r,
         Err(e) => {
             super::signals::remove_in_flight_send_request(&tx_id);
             return Err(e);
         }
     };
-    let event_secrets = snapshot_mint_event_secrets(&mint_url, "sat");
+    let SendExecutionOutcome {
+        token_string,
+        keep_proofs,
+        non_unspent_proofs,
+        protected_secrets,
+        total_outflow,
+        nut02_fee,
+    } = outcome;
+    let event_secrets = snapshot_mint_event_secrets(&mint_url, &norm_unit);
     let pending_event_id = format!("pending_{}", uuid::Uuid::new_v4());
     if let Err(e) = update_local_state_after_send(
         &mint_url,
+        &norm_unit,
         &keep_proofs,
         &non_unspent_proofs,
         &event_secrets,
@@ -332,6 +540,7 @@ async fn send_tokens_with_conditions_inner(
     super::signals::remove_in_flight_send_request(&tx_id);
     let (new_event_id, deleted_event_ids) = match publish_send_events(
         &mint_url,
+        &norm_unit,
         &keep_proofs,
         &event_secrets,
         &protected_secrets,
@@ -369,8 +578,14 @@ async fn send_tokens_with_conditions_inner(
         .cloned()
         .collect();
     if (!valid_created.is_empty() || !valid_destroyed.is_empty())
-        && let Err(e) =
-            super::events::create_history_event("out", amount, valid_created, valid_destroyed).await
+        && let Err(e) = super::events::create_history_event_with_unit(
+            "out",
+            total_outflow,
+            &norm_unit,
+            valid_created,
+            valid_destroyed,
+        )
+        .await
     {
         log::error!("Failed to create history event: {}", e);
     }
@@ -381,11 +596,12 @@ async fn send_tokens_with_conditions_inner(
         );
     }
     log::info!(
-        "Conditional P2PK send complete: {} sats on {}",
-        amount,
-        mint_url
+        "Conditional P2PK send complete: {} on {} (NUT-02 fee: {})",
+        format_cashu_amount(amount, &norm_unit),
+        mint_url,
+        format_cashu_amount(nut02_fee, &norm_unit)
     );
-    Ok(token_string)
+    Ok((token_string, nut02_fee))
 }
 
 /// Get the wallet's P2PK public key for receiving locked tokens.
@@ -393,15 +609,16 @@ pub fn get_wallet_pubkey() -> Result<String, String> {
     super::nutzap::get_nutzap_p2pk_pubkey()
 }
 
-/// Get spendable satoshi proofs for a specific mint.
-fn get_proofs_for_mint(mint_url: &str) -> Result<Vec<ProofData>, String> {
+/// Get spendable proofs for a specific `(mint_url, unit)` pair.
+fn get_proofs_for_mint_unit(mint_url: &str, unit: &str) -> Result<Vec<ProofData>, String> {
+    let norm_unit = normalize_cashu_unit(unit);
     let store = WALLET_TOKENS.resolve();
     let data = store.data();
-    let tokens = data.read();
+    let tokens = data.peek();
     let mut all_proofs = Vec::new();
     for token in tokens
         .iter()
-        .filter(|t| mint_matches(&t.mint, mint_url) && t.unit == "sat")
+        .filter(|t| mint_matches(&t.mint, mint_url) && normalize_cashu_unit(&t.unit) == norm_unit)
     {
         for proof in &token.proofs {
             if proof.state == super::types::ProofState::Unspent {
@@ -412,22 +629,74 @@ fn get_proofs_for_mint(mint_url: &str) -> Result<Vec<ProofData>, String> {
     Ok(all_proofs)
 }
 
-type SendExecutionResult = (
-    String,
-    Vec<ProofData>,
-    Vec<CashuProofInfoDto>,
-    HashSet<String>,
-);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SendAccounting {
+    actual_sent_sats: u64,
+    swap_fee_sats: u64,
+    nut02_fee_sats: u64,
+    total_outflow_sats: u64,
+    expected_change_sats: u64,
+}
 
+/// Reconcile exact satoshi outflow and expected change for a Cashu send.
+///
+/// Conservation law:
+/// - `actual_sent_sats = sum(sent_proofs)` already includes any `OnlineTolerance`
+///   overpay and any recipient redemption fee embedded when `include_fee == true`.
+/// - `swap_fee_sats` is the mint swap input fee burned during send preparation
+///   (0 when no swap occurred).
+/// - `nut02_fee_sats` is the total NUT-02 fee paid by the sender (`swap_fee + send_fee`).
+/// - `total_outflow_sats = actual_sent_sats + swap_fee_sats` equals the exact
+///   wallet balance reduction (`initial_total - expected_change_sats`).
+fn compute_send_accounting(
+    initial_total: u64,
+    sent_proofs: &[CashuProofDto],
+    swap_fee_sats: u64,
+    send_fee_sats: u64,
+    fee_sats: u64,
+) -> SendAccounting {
+    let actual_sent_sats: u64 = sent_proofs
+        .iter()
+        .map(|p| p.amount)
+        .fold(0u64, u64::saturating_add);
+    let effective_swap_fee = if swap_fee_sats > 0 || send_fee_sats > 0 {
+        swap_fee_sats
+    } else {
+        fee_sats
+    };
+    let nut02_fee_sats = fee_sats.max(swap_fee_sats.saturating_add(send_fee_sats));
+    let total_outflow_sats = actual_sent_sats.saturating_add(effective_swap_fee);
+    let expected_change_sats = initial_total.saturating_sub(total_outflow_sats);
+    SendAccounting {
+        actual_sent_sats,
+        swap_fee_sats: effective_swap_fee,
+        nut02_fee_sats,
+        total_outflow_sats,
+        expected_change_sats,
+    }
+}
+
+struct SendExecutionOutcome {
+    token_string: String,
+    keep_proofs: Vec<ProofData>,
+    non_unspent_proofs: Vec<CashuProofInfoDto>,
+    protected_secrets: HashSet<String>,
+    total_outflow: u64,
+    nut02_fee: u64,
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn call_send_once(
     mint_url: &str,
+    unit: &str,
     amount: u64,
     proofs: &[ProofData],
     spending_conditions: Option<CashuSpendingConditionsSpec>,
     use_p2bk: bool,
     include_fee: bool,
     signing_keys_hex: Vec<String>,
-) -> Result<SendExecutionResult, String> {
+) -> Result<SendExecutionOutcome, String> {
+    let norm_unit = normalize_cashu_unit(unit);
     let exact_amount = spending_conditions.is_some();
     let proof_dtos: Vec<CashuProofDto> = proofs.iter().map(proof_data_to_dto).collect();
     let initial_total: u64 = proofs
@@ -436,7 +705,7 @@ async fn call_send_once(
         .fold(0u64, |acc, amt| acc.saturating_add(amt));
     let send_res = match engine_client::call_cashu_engine_str(CashuWorkerRequest::SendTokens {
         mint_url: normalize_mint_url(mint_url),
-        unit: "sat".to_string(),
+        unit: norm_unit.clone(),
         amount,
         proofs: proof_dtos,
         conditions: spending_conditions,
@@ -452,7 +721,20 @@ async fn call_send_once(
         CashuWorkerResponse::SendResult { result } => result,
         other => return Err(format!("Unexpected response sending tokens: {other:?}")),
     };
-    log::info!("Send fee: {} sats", send_res.fee_sats);
+    let accounting = compute_send_accounting(
+        initial_total,
+        &send_res.sent_proofs,
+        send_res.swap_fee_sats,
+        send_res.send_fee_sats,
+        send_res.fee_sats,
+    );
+    log::info!(
+        "Send complete: requested={}, token_value={}, swap_fee={}, total_outflow={}",
+        format_cashu_amount(amount, &norm_unit),
+        format_cashu_amount(accounting.actual_sent_sats, &norm_unit),
+        format_cashu_amount(accounting.swap_fee_sats, &norm_unit),
+        format_cashu_amount(accounting.total_outflow_sats, &norm_unit)
+    );
     let sent_secrets: HashSet<String> = send_res
         .sent_proofs
         .iter()
@@ -474,20 +756,31 @@ async fn call_send_once(
         .iter()
         .map(|p| p.amount)
         .fold(0u64, |acc, amt| acc.saturating_add(amt));
-    let expected_change = initial_total
-        .saturating_sub(amount)
-        .saturating_sub(send_res.fee_sats);
-    if actual_change != expected_change {
+    if actual_change != accounting.expected_change_sats {
         log::warn!(
-            "Change amount mismatch: expected {} sats, got {} sats (initial: {}, sent: {}, fee: {})",
-            expected_change,
+            "Change amount mismatch ({}): expected {}, got {} (initial: {}, requested: {}, sent: {}, swap_fee: {})",
+            norm_unit,
+            accounting.expected_change_sats,
             actual_change,
             initial_total,
             amount,
-            send_res.fee_sats
+            accounting.actual_sent_sats,
+            accounting.swap_fee_sats
         );
     }
-    Ok((send_res.token_string, keep_proofs, non_unspent, protected_secrets))
+    let total_outflow = if accounting.total_outflow_sats > 0 {
+        accounting.total_outflow_sats
+    } else {
+        amount
+    };
+    Ok(SendExecutionOutcome {
+        token_string: send_res.token_string,
+        keep_proofs,
+        non_unspent_proofs: non_unspent,
+        protected_secrets,
+        total_outflow,
+        nut02_fee: accounting.nut02_fee_sats,
+    })
 }
 
 /// Execute send (bearer or P2PK/conditional) via the Cashu engine with automatic
@@ -495,15 +788,18 @@ async fn call_send_once(
 /// re-binding safeguard.
 async fn execute_send_with_retry(
     mint_url: &str,
+    unit: &str,
     amount: u64,
     all_proofs: Vec<ProofData>,
     spending_conditions: Option<CashuSpendingConditionsSpec>,
     use_p2bk: bool,
     include_fee: bool,
-) -> Result<SendExecutionResult, String> {
+) -> Result<SendExecutionOutcome, String> {
+    let norm_unit = normalize_cashu_unit(unit);
     let signing_keys_hex = collect_p2pk_signing_keys_hex();
     match call_send_once(
         mint_url,
+        &norm_unit,
         amount,
         &all_proofs,
         spending_conditions.clone(),
@@ -517,14 +813,15 @@ async fn execute_send_with_retry(
         Err(e) => {
             if is_token_spent_error_string(&e) || is_insufficient_funds_error_string(&e) {
                 log::warn!("Send failed ({}), cleaning up and retrying...", e);
-                let (cleaned_count, cleaned_amount) =
+                let (cleaned_count, cleaned_sats) =
                     cleanup_spent_proofs_internal(mint_url).await?;
                 log::info!(
-                    "Cleaned up {} spent proofs worth {} sats, retrying send",
+                    "Cleaned up {} spent proofs ({} sats), retrying {} send",
                     cleaned_count,
-                    cleaned_amount
+                    cleaned_sats,
+                    norm_unit
                 );
-                let fresh_proofs = get_proofs_for_mint(mint_url)?;
+                let fresh_proofs = get_proofs_for_mint_unit(mint_url, &norm_unit)?;
                 let fresh_total: u64 = fresh_proofs
                     .iter()
                     .map(|p| p.amount)
@@ -532,12 +829,14 @@ async fn execute_send_with_retry(
                     .ok_or("Balance overflow")?;
                 if fresh_total < amount {
                     return Err(format!(
-                        "Insufficient funds after cleanup. Available: {} sats, Required: {} sats",
-                        fresh_total, amount,
+                        "Insufficient funds after cleanup. Available: {}, Required: {}",
+                        format_cashu_amount(fresh_total, &norm_unit),
+                        format_cashu_amount(amount, &norm_unit),
                     ));
                 }
                 let retry_res = call_send_once(
                     mint_url,
+                    &norm_unit,
                     amount,
                     &fresh_proofs,
                     spending_conditions,
@@ -560,25 +859,33 @@ async fn execute_send_with_retry(
 /// Returns `(new_token_event_id, nip09_deleted_event_ids)`.
 async fn publish_send_events(
     mint_url: &str,
+    unit: &str,
     keep_proofs: &[ProofData],
     event_secrets: &[(String, Vec<String>)],
     protected_secrets: &HashSet<String>,
     pending_event_id: &str,
 ) -> Result<(Option<String>, Vec<String>), String> {
+    let norm_unit = normalize_cashu_unit(unit);
     let _client = nostr_client::NOSTR_CLIENT
         .read()
         .as_ref()
         .ok_or("Client not initialized")?
         .clone();
-    let all_event_ids: Vec<String> = event_secrets.iter().map(|(id, _)| id.clone()).collect();
+    let retained_secrets: HashSet<String> = keep_proofs.iter().map(|p| p.secret.clone()).collect();
+    let del_ids = safe_nip09_deletion_event_ids(
+        event_secrets,
+        &retained_secrets,
+        protected_secrets,
+        true,
+    );
     let mut new_event_id: Option<String> = None;
     let mut replacement_published = keep_proofs.is_empty();
     if !keep_proofs.is_empty() {
         let event_id_hex = super::events::publish_token_event(
             mint_url,
-            "sat",
+            &norm_unit,
             keep_proofs,
-            all_event_ids,
+            del_ids,
             Some(pending_event_id.to_string()),
         )
         .await?;
@@ -587,7 +894,6 @@ async fn publish_send_events(
         replacement_published = !event_id_hex.starts_with("pending_");
         new_event_id = Some(event_id_hex);
     }
-    let retained_secrets: HashSet<String> = keep_proofs.iter().map(|p| p.secret.clone()).collect();
     let nip09_ids = safe_nip09_deletion_event_ids(
         event_secrets,
         &retained_secrets,
@@ -615,12 +921,14 @@ async fn publish_send_events(
 /// Update local state after a successful send using atomic token replacement.
 fn update_local_state_after_send(
     mint_url: &str,
+    unit: &str,
     keep_proofs: &[ProofData],
     non_unspent_proofs: &[CashuProofInfoDto],
     event_secrets: &[(String, Vec<String>)],
     protected_secrets: &HashSet<String>,
     new_event_id: &Option<String>,
 ) -> Result<(), String> {
+    let norm_unit = normalize_cashu_unit(unit);
     let mut tokens_to_add = Vec::new();
     if let Some(event_id) = new_event_id
         && !keep_proofs.is_empty()
@@ -628,24 +936,26 @@ fn update_local_state_after_send(
         tokens_to_add.push(TokenData {
             event_id: event_id.clone(),
             mint: mint_url.to_string(),
-            unit: "sat".to_string(),
+            unit: norm_unit.clone(),
             proofs: keep_proofs.to_vec(),
             created_at: now_secs(),
         });
     }
     tokens_to_add.extend(build_preserved_non_unspent_tokens(
         mint_url,
-        "sat",
+        &norm_unit,
         event_secrets,
         non_unspent_proofs,
         protected_secrets,
     ));
     let all_event_ids: Vec<String> = event_secrets.iter().map(|(id, _)| id.clone()).collect();
-    let new_balance = super::signals::atomic_token_replace(tokens_to_add, &all_event_ids)?;
+    let new_sat_balance =
+        super::internal::replace_mint_tokens_atomically(tokens_to_add, &all_event_ids)?;
     super::proofs::rebuild_proof_event_map();
     log::info!(
-        "Local state updated. Balance after send: {} sats",
-        new_balance
+        "Local state updated after {} send. Sat balance: {} sats",
+        norm_unit,
+        new_sat_balance
     );
     Ok(())
 }
@@ -757,5 +1067,57 @@ mod tests {
         assert!(nip61_pk.starts_with("02"));
         let parsed = parse_cashu_p2pk_pubkey(&nip61_pk).expect("NIP-61 02-prefixed pubkey parses");
         assert_eq!(parsed, nip61_pk);
+    }
+
+    #[test]
+    fn compute_send_accounting_reconciles_online_tolerance_and_include_fee_without_double_counting()
+    {
+        use nostrblue_protocol::cashu_types::CashuProofState;
+
+        let mk_dto = |amount: u64, sec: &str| CashuProofDto {
+            id: "009a1f293253e41e".into(),
+            amount,
+            secret: sec.into(),
+            c: format!("02{}", "11".repeat(32)),
+            witness: None,
+            dleq: None,
+            p2pk_e: None,
+            state: CashuProofState::Unspent,
+        };
+
+        // 1. OnlineTolerance(1) no-swap overpay with include_fee=true:
+        //    requested=10, send_fee=1, sent=[8,4]=12, swap_fee=0, initial=100 -> outflow=12, change=88
+        let tol = compute_send_accounting(100, &[mk_dto(8, "a"), mk_dto(4, "b")], 0, 1, 1);
+        assert_eq!(tol.actual_sent_sats, 12);
+        assert_eq!(tol.swap_fee_sats, 0);
+        assert_eq!(tol.nut02_fee_sats, 1);
+        assert_eq!(tol.total_outflow_sats, 12);
+        assert_eq!(tol.expected_change_sats, 88);
+
+        // 2. Swap with include_fee=true:
+        //    requested=10, send_fee=1 (inside sent=11), swap_fee=1 (burned), fee_sats=2, initial=100
+        //    -> outflow = 11 + 1 = 12 (NOT 11 + 2 = 13!), expected_change = 88
+        let swapped_inc = compute_send_accounting(100, &[mk_dto(8, "a"), mk_dto(2, "b"), mk_dto(1, "c")], 1, 1, 2);
+        assert_eq!(swapped_inc.actual_sent_sats, 11);
+        assert_eq!(swapped_inc.swap_fee_sats, 1);
+        assert_eq!(swapped_inc.nut02_fee_sats, 2);
+        assert_eq!(swapped_inc.total_outflow_sats, 12);
+        assert_eq!(swapped_inc.expected_change_sats, 88);
+
+        // 3. Exact escrow swap with include_fee=false:
+        //    requested=10, send_fee=0, sent=10, swap_fee=1, fee_sats=1, initial=100
+        //    -> outflow = 11, expected_change = 89
+        let exact_swap = compute_send_accounting(100, &[mk_dto(8, "a"), mk_dto(2, "b")], 1, 0, 1);
+        assert_eq!(exact_swap.actual_sent_sats, 10);
+        assert_eq!(exact_swap.swap_fee_sats, 1);
+        assert_eq!(exact_swap.nut02_fee_sats, 1);
+        assert_eq!(exact_swap.total_outflow_sats, 11);
+        assert_eq!(exact_swap.expected_change_sats, 89);
+
+        // 4. Exact match with include_fee=false, no swap:
+        let exact_no_swap = compute_send_accounting(100, &[mk_dto(8, "a"), mk_dto(2, "b")], 0, 0, 0);
+        assert_eq!(exact_no_swap.nut02_fee_sats, 0);
+        assert_eq!(exact_no_swap.total_outflow_sats, 10);
+        assert_eq!(exact_no_swap.expected_change_sats, 90);
     }
 }

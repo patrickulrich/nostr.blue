@@ -22,7 +22,7 @@ use partitions::{
     StoredSiblingKeyPackage, StoredStashedSiblingWelcome, decode_partition, encode_partition,
 };
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -59,6 +59,10 @@ pub(crate) struct InnerState {
     /// Cached immutable `Arc` of `account.openmls_account_values` for O(1)
     /// read-only anchor/checkpoint overlays; invalidated on account OpenMLS writes.
     cached_account_openmls: Option<Arc<BTreeMap<Vec<u8>, Vec<u8>>>>,
+    /// Monotonic sequence stamped onto drained `StoragePartitionOp` batches so
+    /// concurrent async host commits can never overwrite newer partition images
+    /// with stale ones.
+    export_seq: u64,
 }
 
 impl Default for InnerState {
@@ -80,6 +84,7 @@ impl Default for InnerState {
             group_write_gens: BTreeMap::new(),
             past_peel_gen: 1,
             cached_account_openmls: None,
+            export_seq: 0,
         }
     }
 }
@@ -349,6 +354,25 @@ impl MarmotEngineStorage {
             }
             state.groups.insert(gid, partition);
         }
+        // Ensure the account-wide monotonic message insert-order counter is
+        // strictly above every existing group message order (upgrading legacy
+        // per-group counters seamlessly without order reuse).
+        let mut min_next_order = state.account.next_message_insert_order.max(1);
+        for partition in state.groups.values() {
+            min_next_order = min_next_order.max(partition.next_message_insert_order);
+            if let Some(&max_seen) = partition.message_insert_orders.values().max() {
+                min_next_order = min_next_order.max(max_seen.saturating_add(1));
+            }
+            if let Some(max_pending) = partition
+                .pending_application_events
+                .iter()
+                .map(|ev| ev.message_insert_order)
+                .max()
+            {
+                min_next_order = min_next_order.max(max_pending.saturating_add(1));
+            }
+        }
+        state.account.next_message_insert_order = min_next_order;
         let inner = Arc::new(Mutex::new(state));
         let mls = PartitionedOpenMlsStorage::new_shared(inner.clone());
         Ok(Self { inner, mls })
@@ -537,6 +561,95 @@ impl MarmotEngineStorage {
             state.mark_account_dirty();
         }
         Ok(())
+    }
+
+    /// Read durable `marmot-app` pending-confirmation projection state for `gid`.
+    pub fn get_group_confirmation(&self, gid: &GroupId) -> partitions::StoredGroupConfirmation {
+        let Ok(state) = self.lock() else {
+            return partitions::StoredGroupConfirmation::default();
+        };
+        state
+            .groups
+            .get(gid.as_slice())
+            .map(|gp| gp.confirmation.clone())
+            .unwrap_or_default()
+    }
+
+    /// Apply a [`partitions::GroupConfirmationProjection`] transition onto `gid`'s
+    /// partition. Returns `true` iff the host should clear local archive standing
+    /// (consented rejoin).
+    pub fn apply_group_confirmation(
+        &self,
+        gid: &GroupId,
+        projection: partitions::GroupConfirmationProjection,
+    ) -> StorageResult<bool> {
+        let mut state = self.lock()?;
+        state.ensure_writable()?;
+        let key = gid.as_slice().to_vec();
+        state.save_group_for_tx(&key);
+        let gp = state.groups.entry(key.clone()).or_default();
+        let before = gp.confirmation.clone();
+        let should_unarchive = gp.confirmation.apply_confirmation_state(projection);
+        if gp.confirmation != before {
+            state.mark_group_dirty(&key);
+        }
+        Ok(should_unarchive)
+    }
+
+    /// Persist a local invitation acceptance (`true`) or decline (`false`)
+    /// decision keyed by `InvitationAdmission::generation`.
+    pub fn set_invitation_generation_decision(
+        &self,
+        generation: [u8; 32],
+        accepted: bool,
+    ) -> StorageResult<()> {
+        let mut state = self.lock()?;
+        state.ensure_writable()?;
+        if state
+            .account
+            .confirmed_invitation_generations
+            .get(&generation)
+            != Some(&accepted)
+        {
+            state.save_account_for_tx();
+            state
+                .account
+                .confirmed_invitation_generations
+                .insert(generation, accepted);
+            state.mark_account_dirty();
+        }
+        Ok(())
+    }
+
+    /// Look up a previously recorded local invitation decision for `generation`.
+    pub fn get_invitation_generation_decision(&self, generation: &[u8; 32]) -> Option<bool> {
+        let state = self.lock().ok()?;
+        state
+            .account
+            .confirmed_invitation_generations
+            .get(generation)
+            .copied()
+    }
+
+    /// Returns `true` iff `successor_gid` has a recorded `ReInit` lineage edge
+    /// whose predecessor group exists locally and is already accepted
+    /// (`!pending_confirmation`).
+    pub fn is_predecessor_accepted_for_reinit(&self, successor_gid: &GroupId) -> bool {
+        let Ok(state) = self.lock() else {
+            return false;
+        };
+        let Some(edge) = state
+            .account
+            .reinit_lineage
+            .iter()
+            .find(|edge| &edge.successor_group_id == successor_gid)
+        else {
+            return false;
+        };
+        state
+            .groups
+            .get(edge.predecessor_group_id.as_slice())
+            .is_some_and(|pred| pred.group.is_some() && !pred.confirmation.pending_confirmation)
     }
 
     pub fn store_received_sibling_key_packages(
@@ -729,6 +842,476 @@ impl MarmotEngineStorage {
         Ok(true)
     }
 
+    // -----------------------------------------------------------------------
+    // Durable staged external ratchet-tree (`0xF2E1`) invite welcomes
+    // -----------------------------------------------------------------------
+
+    pub fn put_staged_external_invite_welcomes(
+        &self,
+        pending_ref: u64,
+        welcomes: Vec<cgka_traits::engine::OutboundWelcome>,
+    ) -> StorageResult<()> {
+        let mut state = self.lock()?;
+        state.ensure_writable()?;
+        state.save_account_for_tx();
+        state
+            .account
+            .staged_external_invite_welcomes
+            .insert(pending_ref, welcomes);
+        state.mark_account_dirty();
+        Ok(())
+    }
+
+    pub fn take_staged_external_invite_welcomes(
+        &self,
+        pending_ref: u64,
+    ) -> StorageResult<Option<Vec<cgka_traits::engine::OutboundWelcome>>> {
+        let mut state = self.lock()?;
+        state.ensure_writable()?;
+        let Some(welcomes) = state
+            .account
+            .staged_external_invite_welcomes
+            .remove(&pending_ref)
+        else {
+            return Ok(None);
+        };
+        state.save_account_for_tx();
+        state.mark_account_dirty();
+        Ok(Some(welcomes))
+    }
+
+    pub fn remove_staged_external_invite_welcomes(&self, pending_ref: u64) -> StorageResult<()> {
+        let _ = self.take_staged_external_invite_welcomes(pending_ref)?;
+        Ok(())
+    }
+
+    pub fn has_staged_external_invite_welcomes(&self) -> bool {
+        self.lock()
+            .map(|s| !s.account.staged_external_invite_welcomes.is_empty())
+            .unwrap_or(false)
+    }
+
+    // -----------------------------------------------------------------------
+    // Pre-compromise `0x8011` peer post-quantum identity key pinning & alerts
+    // -----------------------------------------------------------------------
+
+    /// Record a scan of `group_id_hex`'s non-self leaves, pinning first-contact
+    /// peers and updating conflict/downgrade alerts. Returns `true` when the
+    /// user-visible (non-dismissed) alert set changed.
+    pub fn record_group_pq_keys(
+        &self,
+        group_id_hex: &str,
+        leaves: &[partitions::StoredGroupLeafPqKey],
+        is_join: bool,
+        now_secs: u64,
+    ) -> StorageResult<bool> {
+        use nostrblue_protocol::marmot_types::PeerPqKeyAlertSource;
+        const PEER_PQ_KEY_ALERT_CAP: usize = 1024;
+
+        let group = group_id_hex.trim().to_ascii_lowercase();
+        let mut state = self.lock()?;
+        state.ensure_writable()?;
+        state.save_account_for_tx();
+
+        let was_scanned = state.account.group_pq_key_scanned.contains(&group);
+        let first_scan = !is_join && !was_scanned;
+        state.account.group_pq_key_scanned.insert(group.clone());
+
+        let old_baselines: HashMap<u32, partitions::StoredGroupLeafPqKey> = state
+            .account
+            .group_leaf_pq_keys
+            .get(&group)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|l| (l.leaf_index, l))
+            .collect();
+
+        // Pin first contact across all leaves in this scan before checking conflicts
+        // so leaf ordering never causes a false mismatch on multi-device peers.
+        let mut newly_seen_accounts: BTreeMap<String, BTreeSet<[u8; 32]>> = BTreeMap::new();
+        for leaf in leaves {
+            let acc = leaf.account_id_hex.trim().to_ascii_lowercase();
+            let entry = newly_seen_accounts.entry(acc).or_default();
+            if let Some(h) = leaf.pq_key_hash {
+                entry.insert(h);
+            }
+        }
+        for (acc, hashes) in &newly_seen_accounts {
+            if !hashes.is_empty()
+                && state
+                    .account
+                    .peer_pq_key_pins
+                    .get(acc)
+                    .is_none_or(|pins| pins.is_empty())
+            {
+                let pin_list = state.account.peer_pq_key_pins.entry(acc.clone()).or_default();
+                for h in hashes {
+                    pin_list.push(partitions::StoredPeerPqPin {
+                        pq_key_hash: *h,
+                        pinned_at: now_secs,
+                        superseded: false,
+                    });
+                }
+            }
+        }
+
+        let source = if is_join {
+            PeerPqKeyAlertSource::Welcome
+        } else {
+            PeerPqKeyAlertSource::Commit
+        };
+
+        let mut next_baselines: BTreeMap<u32, partitions::StoredGroupLeafPqKey> = old_baselines
+            .iter()
+            .map(|(idx, b)| {
+                let mut unheld = b.clone();
+                unheld.held = false;
+                (*idx, unheld)
+            })
+            .collect();
+        let mut conflicts: BTreeMap<(String, Option<[u8; 32]>), u32> = BTreeMap::new();
+        let mut superseded_moves: Vec<(String, [u8; 32], [u8; 32])> = Vec::new();
+
+        for leaf in leaves {
+            let acc = leaf.account_id_hex.trim().to_ascii_lowercase();
+            let pins: BTreeSet<[u8; 32]> = state
+                .account
+                .peer_pq_key_pins
+                .get(&acc)
+                .map(|v| v.iter().map(|p| p.pq_key_hash).collect())
+                .unwrap_or_default();
+            let baseline = old_baselines.get(&leaf.leaf_index);
+            let continues = baseline.is_some_and(|was| {
+                was.account_id_hex == acc
+                    && if was.held {
+                        was.incarnation_epoch == leaf.incarnation_epoch
+                    } else {
+                        was.incarnation_epoch == leaf.incarnation_epoch
+                            && was.signature_key_hash == leaf.signature_key_hash
+                    }
+            });
+            let downgraded = match leaf.pq_key_hash {
+                None if !first_scan && !pins.is_empty() => {
+                    if !is_join && continues {
+                        baseline.is_some_and(|was| was.pq_key_hash.is_some() || was.downgraded)
+                    } else {
+                        true
+                    }
+                }
+                _ => false,
+            };
+            let mismatch = leaf
+                .pq_key_hash
+                .is_some_and(|seen| !pins.is_empty() && !pins.contains(&seen));
+
+            if continues
+                && let (Some(was), Some(seen)) =
+                    (baseline.and_then(|b| b.pq_key_hash), leaf.pq_key_hash)
+                && was != seen
+                && pins.contains(&seen)
+                && pins.contains(&was)
+            {
+                superseded_moves.push((acc.clone(), was, seen));
+            }
+            if mismatch || downgraded {
+                conflicts
+                    .entry((acc.clone(), leaf.pq_key_hash))
+                    .or_insert(leaf.leaf_index);
+            }
+            if downgraded && baseline.is_some() && !continues {
+                continue;
+            }
+            next_baselines.insert(
+                leaf.leaf_index,
+                partitions::StoredGroupLeafPqKey {
+                    leaf_index: leaf.leaf_index,
+                    account_id_hex: acc,
+                    pq_key_hash: leaf.pq_key_hash,
+                    downgraded,
+                    incarnation_epoch: leaf.incarnation_epoch,
+                    held: true,
+                    signature_key_hash: leaf.signature_key_hash,
+                },
+            );
+        }
+
+        state
+            .account
+            .group_leaf_pq_keys
+            .insert(group.clone(), next_baselines.into_values().collect());
+
+        for (acc, was, seen) in superseded_moves {
+            if let Some(pins) = state.account.peer_pq_key_pins.get_mut(&acc) {
+                for p in pins.iter_mut() {
+                    if p.pq_key_hash == was {
+                        p.superseded = true;
+                    } else if p.pq_key_hash == seen {
+                        p.superseded = false;
+                    }
+                }
+            }
+        }
+        Self::retire_superseded_pq_pins(&mut state.account);
+
+        let mut visible_changed = false;
+        let existing_keys: HashMap<(String, Option<[u8; 32]>), bool> = state
+            .account
+            .peer_pq_key_alerts
+            .iter()
+            .filter(|a| a.group_id_hex.as_deref() == Some(group.as_str()))
+            .map(|a| ((a.account_id_hex.clone(), a.observed_pq_key_hash), a.dismissed))
+            .collect();
+
+        state.account.peer_pq_key_alerts.retain(|a| {
+            if a.group_id_hex.as_deref() != Some(group.as_str()) {
+                return true;
+            }
+            let keep = conflicts.contains_key(&(a.account_id_hex.clone(), a.observed_pq_key_hash));
+            if !keep && !a.dismissed {
+                visible_changed = true;
+            }
+            keep
+        });
+
+        for ((acc, observed), leaf_index) in conflicts {
+            if existing_keys.contains_key(&(acc.clone(), observed)) {
+                continue;
+            }
+            let pinned_latest = state
+                .account
+                .peer_pq_key_pins
+                .get(&acc)
+                .and_then(|v| v.last())
+                .map(|p| p.pq_key_hash);
+            state.account.peer_pq_key_alerts.push(partitions::StoredPeerPqKeyAlert {
+                account_id_hex: acc,
+                observed_pq_key_hash: observed,
+                pinned_pq_key_hash: pinned_latest,
+                group_id_hex: Some(group.clone()),
+                leaf_index: Some(leaf_index),
+                source,
+                first_seen_at: now_secs,
+                dismissed: false,
+            });
+            visible_changed = true;
+        }
+
+        if state.account.peer_pq_key_alerts.len() > PEER_PQ_KEY_ALERT_CAP {
+            // Trim dismissed alerts first, then oldest.
+            state.account.peer_pq_key_alerts.sort_by_key(|a| (!a.dismissed, a.first_seen_at));
+            let excess = state.account.peer_pq_key_alerts.len() - PEER_PQ_KEY_ALERT_CAP;
+            state.account.peer_pq_key_alerts.drain(0..excess);
+        }
+
+        state.mark_account_dirty();
+        Ok(visible_changed)
+    }
+
+    fn retire_superseded_pq_pins(account: &mut partitions::AccountPartition) {
+        let mut live_hashes_by_acc: HashMap<String, BTreeSet<[u8; 32]>> = HashMap::new();
+        for leaves in account.group_leaf_pq_keys.values() {
+            for leaf in leaves {
+                if leaf.held
+                    && let Some(h) = leaf.pq_key_hash
+                {
+                    live_hashes_by_acc
+                        .entry(leaf.account_id_hex.clone())
+                        .or_default()
+                        .insert(h);
+                }
+            }
+        }
+        for (acc, pins) in account.peer_pq_key_pins.iter_mut() {
+            let live = live_hashes_by_acc.get(acc);
+            pins.retain(|p| {
+                !p.superseded || live.is_some_and(|set| set.contains(&p.pq_key_hash))
+            });
+        }
+        account.peer_pq_key_pins.retain(|_, pins| !pins.is_empty());
+    }
+
+    /// Read-only conflict check against pinned peer `0x8011` keys, used to
+    /// refuse accepting a pending invitation while any peer leaf conflicts.
+    #[allow(clippy::type_complexity)]
+    pub fn pq_key_conflicts_for_leaves(
+        &self,
+        leaves: &[partitions::StoredGroupLeafPqKey],
+    ) -> StorageResult<Vec<(String, Option<[u8; 32]>, u32)>> {
+        let state = self.lock()?;
+        let mut out = Vec::new();
+        for leaf in leaves {
+            let acc = leaf.account_id_hex.trim().to_ascii_lowercase();
+            let Some(pins) = state.account.peer_pq_key_pins.get(&acc) else {
+                continue;
+            };
+            if pins.is_empty() {
+                continue;
+            }
+            let conflict = match leaf.pq_key_hash {
+                Some(h) => !pins.iter().any(|p| p.pq_key_hash == h),
+                None => true,
+            };
+            if conflict {
+                out.push((acc, leaf.pq_key_hash, leaf.leaf_index));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Drop scanned leaves and alerts for a group that became terminal
+    /// (left, removed, disbanded, or replaced by ReInit).
+    pub fn forget_group_pq_keys(&self, group_id_hex: &str) -> StorageResult<bool> {
+        let group = group_id_hex.trim().to_ascii_lowercase();
+        let mut state = self.lock()?;
+        state.ensure_writable()?;
+        let had_leaves = state.account.group_leaf_pq_keys.contains_key(&group);
+        let had_scan = state.account.group_pq_key_scanned.contains(&group);
+        let had_alerts = state
+            .account
+            .peer_pq_key_alerts
+            .iter()
+            .any(|a| a.group_id_hex.as_deref() == Some(group.as_str()));
+        if !had_leaves && !had_scan && !had_alerts {
+            return Ok(false);
+        }
+        state.save_account_for_tx();
+        state.account.group_leaf_pq_keys.remove(&group);
+        state.account.group_pq_key_scanned.remove(&group);
+        let mut visible_changed = false;
+        state.account.peer_pq_key_alerts.retain(|a| {
+            let matches = a.group_id_hex.as_deref() == Some(group.as_str());
+            if matches && !a.dismissed {
+                visible_changed = true;
+            }
+            !matches
+        });
+        Self::retire_superseded_pq_pins(&mut state.account);
+        state.mark_account_dirty();
+        Ok(visible_changed)
+    }
+
+    /// Return all non-dismissed peer `0x8011` PQ key alerts ordered oldest-first.
+    pub fn list_peer_pq_key_alerts(
+        &self,
+    ) -> StorageResult<Vec<nostrblue_protocol::marmot_types::MarmotPeerPqKeyAlert>> {
+        let state = self.lock()?;
+        let mut out: Vec<nostrblue_protocol::marmot_types::MarmotPeerPqKeyAlert> = state
+            .account
+            .peer_pq_key_alerts
+            .iter()
+            .filter(|a| !a.dismissed)
+            .map(|a| {
+                let latest_pin = state
+                    .account
+                    .peer_pq_key_pins
+                    .get(&a.account_id_hex)
+                    .and_then(|v| v.last())
+                    .map(|p| hex::encode(p.pq_key_hash))
+                    .or_else(|| a.pinned_pq_key_hash.map(hex::encode));
+                nostrblue_protocol::marmot_types::MarmotPeerPqKeyAlert {
+                    account_id_hex: a.account_id_hex.clone(),
+                    observed_pq_key_hash_hex: a.observed_pq_key_hash.map(hex::encode),
+                    pinned_pq_key_hash_hex: latest_pin,
+                    group_id_hex: a.group_id_hex.clone(),
+                    leaf_index: a.leaf_index,
+                    source: a.source,
+                    first_seen_at: a.first_seen_at,
+                }
+            })
+            .collect();
+        out.sort_by_key(|a| a.first_seen_at);
+        Ok(out)
+    }
+
+    /// Confirm an observed peer `0x8011` key hash (adding it to the account's
+    /// pinned set, or clearing pins when `observed_hash` is `None`) and clear
+    /// matching alerts.
+    pub fn confirm_peer_pq_key(
+        &self,
+        account_id_hex: &str,
+        observed_hash: Option<[u8; 32]>,
+        now_secs: u64,
+    ) -> StorageResult<bool> {
+        let acc = account_id_hex.trim().to_ascii_lowercase();
+        let mut state = self.lock()?;
+        state.ensure_writable()?;
+        state.save_account_for_tx();
+        match observed_hash {
+            Some(hash) => {
+                let pins = state.account.peer_pq_key_pins.entry(acc.clone()).or_default();
+                for existing in pins.iter_mut() {
+                    if existing.pq_key_hash != hash {
+                        existing.superseded = true;
+                    }
+                }
+                if let Some(existing) = pins.iter_mut().find(|p| p.pq_key_hash == hash) {
+                    existing.superseded = false;
+                } else {
+                    pins.push(partitions::StoredPeerPqPin {
+                        pq_key_hash: hash,
+                        pinned_at: now_secs,
+                        superseded: false,
+                    });
+                }
+                Self::retire_superseded_pq_pins(&mut state.account);
+            }
+            None => {
+                state.account.peer_pq_key_pins.remove(&acc);
+            }
+        }
+        let before = state.account.peer_pq_key_alerts.len();
+        state.account.peer_pq_key_alerts.retain(|a| {
+            !(a.account_id_hex == acc
+                && (observed_hash.is_none() || a.observed_pq_key_hash == observed_hash))
+        });
+        state.mark_account_dirty();
+        Ok(state.account.peer_pq_key_alerts.len() != before || observed_hash.is_some())
+    }
+
+    /// Hide alerts for `observed_hash` on `account_id_hex` while keeping pins intact.
+    pub fn dismiss_peer_pq_key_alert(
+        &self,
+        account_id_hex: &str,
+        observed_hash: Option<[u8; 32]>,
+    ) -> StorageResult<bool> {
+        let acc = account_id_hex.trim().to_ascii_lowercase();
+        let mut state = self.lock()?;
+        state.ensure_writable()?;
+        let mut changed = false;
+        for alert in &mut state.account.peer_pq_key_alerts {
+            if alert.account_id_hex == acc
+                && alert.observed_pq_key_hash == observed_hash
+                && !alert.dismissed
+            {
+                changed = true;
+            }
+        }
+        if !changed {
+            return Ok(false);
+        }
+        state.save_account_for_tx();
+        for alert in &mut state.account.peer_pq_key_alerts {
+            if alert.account_id_hex == acc && alert.observed_pq_key_hash == observed_hash {
+                alert.dismissed = true;
+            }
+        }
+        state.mark_account_dirty();
+        Ok(true)
+    }
+
+    /// Return pinned `0x8011` key hashes for `account_id_hex` (useful in tests/UI).
+    pub fn peer_pq_key_pins(&self, account_id_hex: &str) -> StorageResult<Vec<[u8; 32]>> {
+        let acc = account_id_hex.trim().to_ascii_lowercase();
+        let state = self.lock()?;
+        Ok(state
+            .account
+            .peer_pq_key_pins
+            .get(&acc)
+            .map(|pins| pins.iter().map(|p| p.pq_key_hash).collect())
+            .unwrap_or_default())
+    }
+
     /// Drain dirty partition ops ready for encrypted commit to SQLite (Native)
     /// or IndexedDB `STORE_BLOBS` (Web WASM).
     ///
@@ -741,11 +1324,21 @@ impl MarmotEngineStorage {
         if !state.tx_stack.is_empty() {
             return Ok(Vec::new());
         }
+        if !state.dirty_account
+            && state.dirty_groups.is_empty()
+            && state.deleted_groups.is_empty()
+            && state.dirty_group_anchors.is_empty()
+            && state.deleted_group_anchors.is_empty()
+        {
+            return Ok(Vec::new());
+        }
+        let next_seq = state.export_seq.wrapping_add(1).max(1);
         let mut ops = Vec::new();
         if state.dirty_account {
             let bytes = encode_partition(&state.account)?;
             ops.push(StoragePartitionOp::PutAccount {
                 bytes_b64: BASE64_STANDARD.encode(&bytes),
+                export_seq: next_seq,
             });
         }
         for gid in &state.dirty_groups {
@@ -754,6 +1347,7 @@ impl MarmotEngineStorage {
                 ops.push(StoragePartitionOp::PutGroup {
                     group_id_hex: hex::encode(gid),
                     bytes_b64: BASE64_STANDARD.encode(&bytes),
+                    export_seq: next_seq,
                 });
             }
         }
@@ -761,6 +1355,7 @@ impl MarmotEngineStorage {
             if !state.groups.contains_key(gid) {
                 ops.push(StoragePartitionOp::DeleteGroup {
                     group_id_hex: hex::encode(gid),
+                    export_seq: next_seq,
                 });
             }
         }
@@ -770,6 +1365,7 @@ impl MarmotEngineStorage {
                 ops.push(StoragePartitionOp::PutGroupAnchors {
                     group_id_hex: hex::encode(gid),
                     bytes_b64: BASE64_STANDARD.encode(&bytes),
+                    export_seq: next_seq,
                 });
             }
         }
@@ -777,8 +1373,12 @@ impl MarmotEngineStorage {
             if !state.group_anchors.contains_key(gid) {
                 ops.push(StoragePartitionOp::DeleteGroupAnchors {
                     group_id_hex: hex::encode(gid),
+                    export_seq: next_seq,
                 });
             }
+        }
+        if !ops.is_empty() {
+            state.export_seq = next_seq;
         }
         state.dirty_account = false;
         state.dirty_groups.clear();
@@ -807,7 +1407,7 @@ impl MarmotEngineStorage {
                         state.mark_group_dirty(&gid);
                     }
                 }
-                StoragePartitionOp::DeleteGroup { group_id_hex } => {
+                StoragePartitionOp::DeleteGroup { group_id_hex, .. } => {
                     if let Ok(gid) = hex::decode(group_id_hex)
                         && !state.groups.contains_key(&gid)
                     {
@@ -821,7 +1421,7 @@ impl MarmotEngineStorage {
                         state.mark_group_anchors_dirty(&gid);
                     }
                 }
-                StoragePartitionOp::DeleteGroupAnchors { group_id_hex } => {
+                StoragePartitionOp::DeleteGroupAnchors { group_id_hex, .. } => {
                     if let Ok(gid) = hex::decode(group_id_hex)
                         && !state.group_anchors.contains_key(&gid)
                     {
@@ -835,17 +1435,20 @@ impl MarmotEngineStorage {
 
     /// Export all currently stored partitions (used when bootstrapping persistence).
     pub fn export_all_partition_ops(&self) -> StorageResult<Vec<StoragePartitionOp>> {
-        let state = self.lock()?;
+        let mut state = self.lock()?;
+        let next_seq = state.export_seq.wrapping_add(1).max(1);
         let mut ops = Vec::with_capacity(1 + state.groups.len() + state.group_anchors.len());
         let acct_bytes = encode_partition(&state.account)?;
         ops.push(StoragePartitionOp::PutAccount {
             bytes_b64: BASE64_STANDARD.encode(&acct_bytes),
+            export_seq: next_seq,
         });
         for (gid, partition) in &state.groups {
             let grp_bytes = encode_partition(partition)?;
             ops.push(StoragePartitionOp::PutGroup {
                 group_id_hex: hex::encode(gid),
                 bytes_b64: BASE64_STANDARD.encode(&grp_bytes),
+                export_seq: next_seq,
             });
         }
         for (gid, anchors) in &state.group_anchors {
@@ -854,9 +1457,11 @@ impl MarmotEngineStorage {
                 ops.push(StoragePartitionOp::PutGroupAnchors {
                     group_id_hex: hex::encode(gid),
                     bytes_b64: BASE64_STANDARD.encode(&bytes),
+                    export_seq: next_seq,
                 });
             }
         }
+        state.export_seq = next_seq;
         Ok(ops)
     }
 

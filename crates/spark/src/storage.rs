@@ -1,5 +1,6 @@
 //! Unified pure-Rust encrypted `breez_sdk_spark::Storage` implementation
-//! backed by a single `SparkBlobStore` abstraction (`NBS1` ChaCha20-Poly1305 AEAD).
+//! backed by a single `SparkBlobStore` abstraction (`NBS2` XChaCha20-Poly1305 AEAD,
+//! backward-compatible with legacy `NBS1`).
 //!
 //! Implementing all 34 `breez_sdk_spark::Storage` methods once here eliminates
 //! the `rusqlite 0.32` vs `rusqlite 0.38` conflict and guarantees identical
@@ -221,17 +222,135 @@ impl<P: SparkBlobStore> SparkStoreEngine<P> {
         })
     }
 
-    async fn flush(&self) -> Result<(), StorageError> {
+    /// Stage a state mutation against a cloned snapshot under `flush_lock`,
+    /// AEAD-seal and persist it via `backend.save_blob`, and commit to `self.db`
+    /// ONLY after `save_blob` succeeds so memory and persisted storage never diverge.
+    async fn commit_mutation<R, F>(&self, mutate: F) -> Result<R, StorageError>
+    where
+        F: FnOnce(&mut PersistedSparkDb) -> (bool, R),
+    {
         let _guard = self.flush_lock.lock().await;
-        let snapshot = {
-            let db = self.db.read().await;
-            seal_json(&self.master_seed, STORAGE_DOMAIN_TAG, &*db)
-                .map_err(|e| StorageError::Serialization(e.to_string()))?
-        };
+        let mut staged = self.db.read().await.clone();
+        let (changed, result) = mutate(&mut staged);
+        if !changed {
+            return Ok(result);
+        }
+        let snapshot = seal_json(&self.master_seed, STORAGE_DOMAIN_TAG, &staged)
+            .map_err(|e| StorageError::Serialization(e.to_string()))?;
         self.backend
             .save_blob(&self.storage_key, &snapshot)
             .await
-            .map_err(|e| StorageError::Implementation(e.to_string()))
+            .map_err(|e| StorageError::Implementation(e.to_string()))?;
+        *self.db.write().await = staged;
+        Ok(result)
+    }
+
+    /// `COALESCE`-style merge matching `breez-sdk-spark`'s SQLite storage upsert rules:
+    /// a later update with `details: None` or partial optional fields (`preimage: None`,
+    /// `invoice_details: None`, `htlc_details: None`, etc.) never wipes previously
+    /// persisted payment details or preimages.
+    fn merge_payment_details(existing: &Payment, incoming: &mut Payment) {
+        if incoming.conversion_details.is_none() {
+            incoming.conversion_details = existing.conversion_details.clone();
+        }
+        match (&existing.details, &mut incoming.details) {
+            (Some(prev), dst @ None) => {
+                *dst = Some(prev.clone());
+            }
+            (
+                Some(PaymentDetails::Spark {
+                    invoice_details: prev_inv,
+                    htlc_details: prev_htlc,
+                    conversion_info: prev_conv,
+                }),
+                Some(PaymentDetails::Spark {
+                    invoice_details: next_inv,
+                    htlc_details: next_htlc,
+                    conversion_info: next_conv,
+                }),
+            ) => {
+                if next_inv.is_none() {
+                    *next_inv = prev_inv.clone();
+                }
+                match (prev_htlc, next_htlc) {
+                    (Some(p), dst @ None) => *dst = Some(p.clone()),
+                    (Some(p), Some(n)) => {
+                        if n.preimage.is_none() {
+                            n.preimage = p.preimage.clone();
+                        }
+                        if n.expiry_time == 0 && p.expiry_time > 0 {
+                            n.expiry_time = p.expiry_time;
+                        }
+                    }
+                    _ => {}
+                }
+                if next_conv.is_none() {
+                    *next_conv = prev_conv.clone();
+                }
+            }
+            (
+                Some(PaymentDetails::Token {
+                    invoice_details: prev_inv,
+                    conversion_info: prev_conv,
+                    ..
+                }),
+                Some(PaymentDetails::Token {
+                    invoice_details: next_inv,
+                    conversion_info: next_conv,
+                    ..
+                }),
+            ) => {
+                if next_inv.is_none() {
+                    *next_inv = prev_inv.clone();
+                }
+                if next_conv.is_none() {
+                    *next_conv = prev_conv.clone();
+                }
+            }
+            (
+                Some(PaymentDetails::Lightning {
+                    description: prev_desc,
+                    htlc_details: prev_htlc,
+                    lnurl_pay_info: prev_pay,
+                    lnurl_withdraw_info: prev_wd,
+                    lnurl_receive_metadata: prev_recv,
+                    conversion_info: prev_conv,
+                    ..
+                }),
+                Some(PaymentDetails::Lightning {
+                    description: next_desc,
+                    htlc_details: next_htlc,
+                    lnurl_pay_info: next_pay,
+                    lnurl_withdraw_info: next_wd,
+                    lnurl_receive_metadata: next_recv,
+                    conversion_info: next_conv,
+                    ..
+                }),
+            ) => {
+                if next_desc.is_none() {
+                    *next_desc = prev_desc.clone();
+                }
+                if next_htlc.preimage.is_none() {
+                    next_htlc.preimage = prev_htlc.preimage.clone();
+                }
+                if next_htlc.expiry_time == 0 && prev_htlc.expiry_time > 0 {
+                    next_htlc.expiry_time = prev_htlc.expiry_time;
+                }
+                if next_pay.is_none() {
+                    *next_pay = prev_pay.clone();
+                }
+                if next_wd.is_none() {
+                    *next_wd = prev_wd.clone();
+                }
+                if next_recv.is_none() {
+                    *next_recv = prev_recv.clone();
+                }
+                if next_conv.is_none() {
+                    *next_conv = prev_conv.clone();
+                }
+            }
+            _ => {}
+        }
     }
 
     fn hydrate_payment(db: &PersistedSparkDb, stored: &Payment) -> Payment {
@@ -518,11 +637,8 @@ impl<P: SparkBlobStore> SparkStoreEngine<P> {
 )]
 impl<P: SparkBlobStore + 'static> Storage for SparkStoreEngine<P> {
     async fn delete_cached_item(&self, key: String) -> Result<(), StorageError> {
-        {
-            let mut db = self.db.write().await;
-            db.cache.remove(&key);
-        }
-        self.flush().await
+        self.commit_mutation(|db| (db.cache.remove(&key).is_some(), ()))
+            .await
     }
 
     async fn get_cached_item(&self, key: String) -> Result<Option<String>, StorageError> {
@@ -531,11 +647,14 @@ impl<P: SparkBlobStore + 'static> Storage for SparkStoreEngine<P> {
     }
 
     async fn set_cached_item(&self, key: String, value: String) -> Result<(), StorageError> {
-        {
-            let mut db = self.db.write().await;
+        self.commit_mutation(|db| {
+            if db.cache.get(&key).map(String::as_str) == Some(value.as_str()) {
+                return (false, ());
+            }
             db.cache.insert(key, value);
-        }
-        self.flush().await
+            (true, ())
+        })
+        .await
     }
 
     async fn list_payments(
@@ -629,26 +748,29 @@ impl<P: SparkBlobStore + 'static> Storage for SparkStoreEngine<P> {
         Ok(result)
     }
 
-    async fn apply_payment_update(&self, payment: Payment) -> Result<bool, StorageError> {
-        let (should_write, should_emit) = {
-            let mut db = self.db.write().await;
-            let stored_status = db.payments.get(&payment.id).map(|p| p.status);
+    async fn apply_payment_update(&self, mut payment: Payment) -> Result<bool, StorageError> {
+        self.commit_mutation(|db| {
+            let existing = db.payments.get(&payment.id);
+            let stored_status = existing.map(|p| p.status);
             match stored_status {
                 Some(s) if s == payment.status => {
+                    if let Some(prev) = existing {
+                        Self::merge_payment_details(prev, &mut payment);
+                    }
                     db.payments.insert(payment.id.clone(), payment);
                     (true, false)
                 }
                 Some(s) if s.is_final() => (false, false),
                 None | Some(_) => {
+                    if let Some(prev) = existing {
+                        Self::merge_payment_details(prev, &mut payment);
+                    }
                     db.payments.insert(payment.id.clone(), payment);
                     (true, true)
                 }
             }
-        };
-        if should_write {
-            self.flush().await?;
-        }
-        Ok(should_emit)
+        })
+        .await
     }
 
     async fn insert_payment_metadata(
@@ -656,8 +778,7 @@ impl<P: SparkBlobStore + 'static> Storage for SparkStoreEngine<P> {
         payment_id: String,
         metadata: PaymentMetadata,
     ) -> Result<(), StorageError> {
-        {
-            let mut db = self.db.write().await;
+        self.commit_mutation(|db| {
             let entry = db.payment_metadata.entry(payment_id).or_default();
             if metadata.parent_payment_id.is_some() {
                 entry.parent_payment_id = metadata.parent_payment_id;
@@ -677,8 +798,9 @@ impl<P: SparkBlobStore + 'static> Storage for SparkStoreEngine<P> {
             if metadata.conversion_status.is_some() {
                 entry.conversion_status = metadata.conversion_status;
             }
-        }
-        self.flush().await
+            (true, ())
+        })
+        .await
     }
 
     async fn get_payment_by_id(&self, id: String) -> Result<Payment, StorageError> {
@@ -731,11 +853,13 @@ impl<P: SparkBlobStore + 'static> Storage for SparkStoreEngine<P> {
         amount_sats: u64,
         is_mature: bool,
     ) -> Result<(), StorageError> {
-        {
-            let mut db = self.db.write().await;
+        self.commit_mutation(|db| {
             let key = deposit_key(&txid, vout);
             match db.deposits.get_mut(&key) {
                 Some(existing) => {
+                    if existing.amount_sats == amount_sats && existing.is_mature == is_mature {
+                        return (false, ());
+                    }
                     existing.amount_sats = amount_sats;
                     existing.is_mature = is_mature;
                 }
@@ -757,16 +881,14 @@ impl<P: SparkBlobStore + 'static> Storage for SparkStoreEngine<P> {
                     );
                 }
             }
-        }
-        self.flush().await
+            (true, ())
+        })
+        .await
     }
 
     async fn delete_deposit(&self, txid: String, vout: u32) -> Result<(), StorageError> {
-        {
-            let mut db = self.db.write().await;
-            db.deposits.remove(&deposit_key(&txid, vout));
-        }
-        self.flush().await
+        self.commit_mutation(|db| (db.deposits.remove(&deposit_key(&txid, vout)).is_some(), ()))
+            .await
     }
 
     async fn list_deposits(&self) -> Result<Vec<DepositInfo>, StorageError> {
@@ -780,9 +902,8 @@ impl<P: SparkBlobStore + 'static> Storage for SparkStoreEngine<P> {
         vout: u32,
         payload: UpdateDepositPayload,
     ) -> Result<(), StorageError> {
-        let mut changed = false;
-        {
-            let mut db = self.db.write().await;
+        self.commit_mutation(|db| {
+            let mut changed = false;
             if let Some(dep) = db.deposits.get_mut(&deposit_key(&txid, vout)) {
                 match payload {
                     UpdateDepositPayload::ClaimError { error } => {
@@ -816,11 +937,9 @@ impl<P: SparkBlobStore + 'static> Storage for SparkStoreEngine<P> {
                     }
                 }
             }
-        }
-        if changed {
-            self.flush().await?;
-        }
-        Ok(())
+            (changed, ())
+        })
+        .await
     }
 
     async fn list_watched_deposit_addresses(
@@ -845,9 +964,8 @@ impl<P: SparkBlobStore + 'static> Storage for SparkStoreEngine<P> {
         address: String,
         payload: UpdateWatchedAddressPayload,
     ) -> Result<(), StorageError> {
-        let mut changed = false;
-        {
-            let mut db = self.db.write().await;
+        self.commit_mutation(|db| {
+            let mut changed = false;
             match payload {
                 UpdateWatchedAddressPayload::Watch { issued_at } => {
                     db.watched_deposit_addresses.insert(
@@ -877,11 +995,9 @@ impl<P: SparkBlobStore + 'static> Storage for SparkStoreEngine<P> {
                     }
                 }
             }
-        }
-        if changed {
-            self.flush().await?;
-        }
-        Ok(())
+            (changed, ())
+        })
+        .await
     }
 
     async fn list_leaf_recoveries(&self) -> Result<Vec<LeafRecovery>, StorageError> {
@@ -894,8 +1010,7 @@ impl<P: SparkBlobStore + 'static> Storage for SparkStoreEngine<P> {
     }
 
     async fn update_leaf_recovery(&self, update: UpdateLeafRecovery) -> Result<(), StorageError> {
-        {
-            let mut db = self.db.write().await;
+        self.commit_mutation(|db| {
             if let Some(ref output) = update.watchtower_exit_output {
                 db.tx_block_heights
                     .insert(output.txid.clone(), output.block_height);
@@ -965,8 +1080,9 @@ impl<P: SparkBlobStore + 'static> Storage for SparkStoreEngine<P> {
                     block_height: sweep.block_height,
                 });
             }
-        }
-        self.flush().await
+            (true, ())
+        })
+        .await
     }
 
     async fn set_lnurl_metadata(
@@ -976,8 +1092,7 @@ impl<P: SparkBlobStore + 'static> Storage for SparkStoreEngine<P> {
         if metadata.is_empty() {
             return Ok(());
         }
-        {
-            let mut db = self.db.write().await;
+        self.commit_mutation(|db| {
             for item in metadata {
                 db.lnurl_metadata.insert(
                     item.payment_hash,
@@ -989,8 +1104,9 @@ impl<P: SparkBlobStore + 'static> Storage for SparkStoreEngine<P> {
                     },
                 );
             }
-        }
-        self.flush().await
+            (true, ())
+        })
+        .await
     }
 
     async fn list_contacts(
@@ -1018,32 +1134,29 @@ impl<P: SparkBlobStore + 'static> Storage for SparkStoreEngine<P> {
     }
 
     async fn insert_contact(&self, contact: Contact) -> Result<(), StorageError> {
-        {
-            let mut db = self.db.write().await;
+        self.commit_mutation(|db| {
             let mut next = contact;
             if let Some(existing) = db.contacts.get(&next.id) {
                 next.created_at = existing.created_at;
             }
             db.contacts.insert(next.id.clone(), next);
-        }
-        self.flush().await
+            (true, ())
+        })
+        .await
     }
 
     async fn delete_contact(&self, id: String) -> Result<(), StorageError> {
-        {
-            let mut db = self.db.write().await;
-            db.contacts.remove(&id);
-        }
-        self.flush().await
+        self.commit_mutation(|db| (db.contacts.remove(&id).is_some(), ()))
+            .await
     }
 
     async fn set_cross_chain_swap(&self, swap: StoredCrossChainSwap) -> Result<(), StorageError> {
-        {
-            let mut db = self.db.write().await;
+        self.commit_mutation(|db| {
             db.cross_chain_swaps
                 .insert(swap_key(&swap.provider, &swap.id), swap);
-        }
-        self.flush().await
+            (true, ())
+        })
+        .await
     }
 
     async fn get_cross_chain_swap(
@@ -1074,8 +1187,7 @@ impl<P: SparkBlobStore + 'static> Storage for SparkStoreEngine<P> {
         &self,
         record: UnversionedRecordChange,
     ) -> Result<u64, StorageError> {
-        let local_rev = {
-            let mut db = self.db.write().await;
+        self.commit_mutation(|db| {
             db.sync_next_outgoing_id = db.sync_next_outgoing_id.saturating_add(1);
             let rev = db.sync_next_outgoing_id;
             db.sync_outgoing.insert(
@@ -1087,10 +1199,9 @@ impl<P: SparkBlobStore + 'static> Storage for SparkStoreEngine<P> {
                     local_revision: rev,
                 },
             );
-            rev
-        };
-        self.flush().await?;
-        Ok(local_rev)
+            (true, rev)
+        })
+        .await
     }
 
     async fn complete_outgoing_sync(
@@ -1098,15 +1209,15 @@ impl<P: SparkBlobStore + 'static> Storage for SparkStoreEngine<P> {
         record: Record,
         local_revision: u64,
     ) -> Result<(), StorageError> {
-        {
-            let mut db = self.db.write().await;
+        self.commit_mutation(|db| {
             db.sync_outgoing.remove(&local_revision);
             let rev = record.revision;
             let key = record_state_key(&record.id);
             db.sync_state.insert(key, StoredRecord::from(record));
             db.sync_last_revision = db.sync_last_revision.max(rev);
-        }
-        self.flush().await
+            (true, ())
+        })
+        .await
     }
 
     async fn get_pending_outgoing_changes(
@@ -1137,8 +1248,7 @@ impl<P: SparkBlobStore + 'static> Storage for SparkStoreEngine<P> {
         if records.is_empty() {
             return Ok(());
         }
-        {
-            let mut db = self.db.write().await;
+        self.commit_mutation(|db| {
             for rec in records {
                 let stored = StoredRecord::from(rec);
                 if let Some(existing) = db.sync_incoming.iter_mut().find(|r| {
@@ -1157,20 +1267,22 @@ impl<P: SparkBlobStore + 'static> Storage for SparkStoreEngine<P> {
                     .then_with(|| a.id.r#type.cmp(&b.id.r#type))
                     .then_with(|| a.id.data_id.cmp(&b.id.data_id))
             });
-        }
-        self.flush().await
+            (true, ())
+        })
+        .await
     }
 
     async fn delete_incoming_record(&self, record: Record) -> Result<(), StorageError> {
-        {
-            let mut db = self.db.write().await;
+        self.commit_mutation(|db| {
+            let before = db.sync_incoming.len();
             db.sync_incoming.retain(|r| {
                 !(r.id.r#type == record.id.r#type
                     && r.id.data_id == record.id.data_id
                     && r.revision == record.revision)
             });
-        }
-        self.flush().await
+            (db.sync_incoming.len() != before, ())
+        })
+        .await
     }
 
     async fn get_incoming_records(&self, limit: u32) -> Result<Vec<IncomingChange>, StorageError> {
@@ -1201,14 +1313,14 @@ impl<P: SparkBlobStore + 'static> Storage for SparkStoreEngine<P> {
     }
 
     async fn update_record_from_incoming(&self, record: Record) -> Result<(), StorageError> {
-        {
-            let mut db = self.db.write().await;
+        self.commit_mutation(|db| {
             let rev = record.revision;
             let key = record_state_key(&record.id);
             db.sync_state.insert(key, StoredRecord::from(record));
             db.sync_last_revision = db.sync_last_revision.max(rev);
-        }
-        self.flush().await
+            (true, ())
+        })
+        .await
     }
 }
 
@@ -1266,7 +1378,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn persists_and_reloads_encrypted_nbs1_blob_and_rejects_wrong_seed() {
+    async fn persists_and_reloads_encrypted_nbs2_blob_and_rejects_wrong_seed() {
         let backend = Arc::new(InMemorySparkBlobStore::new());
         let seed_a = Zeroizing::new([0x11u8; 64]);
         let seed_b = Zeroizing::new([0x22u8; 64]);
@@ -1282,7 +1394,7 @@ mod tests {
         }
 
         let raw = backend.raw_blob("acct_a").expect("blob written");
-        assert_eq!(&raw[..4], b"NBS1");
+        assert_eq!(&raw[..4], b"NBS2");
         assert!(
             !String::from_utf8_lossy(&raw).contains("alice@breez.tips"),
             "plaintext must never appear in persisted blob"
@@ -1305,5 +1417,340 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    struct ToggleFailBlobStore {
+        inner: InMemorySparkBlobStore,
+        fail_saves: std::sync::atomic::AtomicBool,
+    }
+
+    impl ToggleFailBlobStore {
+        fn new() -> Self {
+            Self {
+                inner: InMemorySparkBlobStore::new(),
+                fail_saves: std::sync::atomic::AtomicBool::new(false),
+            }
+        }
+
+        fn set_fail_saves(&self, fail: bool) {
+            self.fail_saves
+                .store(fail, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl SparkBlobStore for ToggleFailBlobStore {
+        async fn load_blob(&self, key: &str) -> SparkResult<Option<Vec<u8>>> {
+            self.inner.load_blob(key).await
+        }
+
+        async fn save_blob(&self, key: &str, data: &[u8]) -> SparkResult<()> {
+            if self.fail_saves.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(crate::error::SparkError::Storage(
+                    "simulated disk full / IDB quota failure".into(),
+                ));
+            }
+            self.inner.save_blob(key, data).await
+        }
+
+        async fn delete_blob(&self, key: &str) -> SparkResult<()> {
+            self.inner.delete_blob(key).await
+        }
+    }
+
+    #[tokio::test]
+    async fn rolls_back_in_memory_state_when_save_blob_fails() {
+        let backend = Arc::new(ToggleFailBlobStore::new());
+        let seed = Zeroizing::new([0x77u8; 64]);
+        let engine = SparkStoreEngine::open(seed.clone(), "rollback_test".into(), backend.clone())
+            .await
+            .unwrap();
+
+        engine
+            .set_cached_item("k".into(), "initial".into())
+            .await
+            .unwrap();
+        engine
+            .add_deposit("tx1".into(), 0, 50_000, false)
+            .await
+            .unwrap();
+
+        // Simulate persistence failure: every mutation MUST fail and leave in-memory state unchanged.
+        backend.set_fail_saves(true);
+        assert!(
+            engine
+                .set_cached_item("k".into(), "mutated".into())
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            engine.get_cached_item("k".into()).await.unwrap().as_deref(),
+            Some("initial")
+        );
+
+        assert!(
+            engine
+                .add_deposit("tx2".into(), 1, 99_000, true)
+                .await
+                .is_err()
+        );
+        assert_eq!(engine.list_deposits().await.unwrap().len(), 1);
+
+        let failed_payment = Payment {
+            id: "pay_rollback".into(),
+            payment_type: breez_sdk_spark::PaymentType::Send,
+            status: breez_sdk_spark::PaymentStatus::Pending,
+            amount: 1_000,
+            fees: 5,
+            timestamp: 1_750_000_000,
+            method: PaymentMethod::Lightning,
+            details: None,
+            conversion_details: None,
+        };
+        assert!(engine.apply_payment_update(failed_payment).await.is_err());
+        assert!(engine
+            .get_payment_by_id("pay_rollback".into())
+            .await
+            .is_err());
+
+        // Re-opening from backend matches in-memory state identically.
+        let reopened = SparkStoreEngine::open(seed, "rollback_test".into(), backend)
+            .await
+            .unwrap();
+        assert_eq!(
+            reopened
+                .get_cached_item("k".into())
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("initial")
+        );
+        assert_eq!(reopened.list_deposits().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn coalesce_payment_update_preserves_preimage_and_details() {
+        use breez_sdk_spark::{
+            PaymentStatus, PaymentTokenMetadata, PaymentType, SparkHtlcDetails,
+            SparkInvoicePaymentDetails, TokenTransactionType,
+        };
+
+        let storage = fresh_storage().await;
+
+        // 1. Lightning payment: later update with `preimage: None` / `description: None` or `details: None`
+        //    must NEVER wipe stored preimage, description, or details.
+        let ln_initial = Payment {
+            id: "ln_coalesce".into(),
+            payment_type: PaymentType::Send,
+            status: PaymentStatus::Pending,
+            amount: 10_000,
+            fees: 15,
+            timestamp: 1_750_000_000,
+            method: PaymentMethod::Lightning,
+            details: Some(PaymentDetails::Lightning {
+                description: Some("espresso".into()),
+                invoice: "lnbc100u1test".into(),
+                destination_pubkey: "02abcd".into(),
+                htlc_details: SparkHtlcDetails {
+                    payment_hash: "aa".repeat(32),
+                    preimage: Some("bb".repeat(32)),
+                    expiry_time: 1_750_003_600,
+                    status: SparkHtlcStatus::PreimageShared,
+                },
+                lnurl_pay_info: None,
+                lnurl_withdraw_info: None,
+                lnurl_receive_metadata: None,
+                conversion_info: None,
+            }),
+            conversion_details: None,
+        };
+        storage.apply_payment_update(ln_initial).await.unwrap();
+
+        let ln_partial = Payment {
+            id: "ln_coalesce".into(),
+            payment_type: PaymentType::Send,
+            status: PaymentStatus::Completed,
+            amount: 10_000,
+            fees: 15,
+            timestamp: 1_750_000_001,
+            method: PaymentMethod::Lightning,
+            details: Some(PaymentDetails::Lightning {
+                description: None,
+                invoice: "lnbc100u1test".into(),
+                destination_pubkey: "02abcd".into(),
+                htlc_details: SparkHtlcDetails {
+                    payment_hash: "aa".repeat(32),
+                    preimage: None,
+                    expiry_time: 0,
+                    status: SparkHtlcStatus::PreimageShared,
+                },
+                lnurl_pay_info: None,
+                lnurl_withdraw_info: None,
+                lnurl_receive_metadata: None,
+                conversion_info: None,
+            }),
+            conversion_details: None,
+        };
+        storage.apply_payment_update(ln_partial).await.unwrap();
+
+        // Another same-status update with `details: None` must still keep full Lightning details.
+        let ln_no_details = Payment {
+            id: "ln_coalesce".into(),
+            payment_type: PaymentType::Send,
+            status: PaymentStatus::Completed,
+            amount: 10_000,
+            fees: 15,
+            timestamp: 1_750_000_002,
+            method: PaymentMethod::Lightning,
+            details: None,
+            conversion_details: None,
+        };
+        storage.apply_payment_update(ln_no_details).await.unwrap();
+
+        let loaded = storage.get_payment_by_id("ln_coalesce".into()).await.unwrap();
+        match loaded.details {
+            Some(PaymentDetails::Lightning {
+                description,
+                htlc_details,
+                ..
+            }) => {
+                assert_eq!(description.as_deref(), Some("espresso"));
+                assert_eq!(htlc_details.preimage.as_deref(), Some("bb".repeat(32).as_str()));
+                assert_eq!(htlc_details.expiry_time, 1_750_003_600);
+            }
+            other => panic!("expected preserved Lightning details, got {other:?}"),
+        }
+
+        // 2. Spark payment: `invoice_details` and `htlc_details` preserved on None update.
+        let spark_initial = Payment {
+            id: "spark_coalesce".into(),
+            payment_type: PaymentType::Receive,
+            status: PaymentStatus::Completed,
+            amount: 25_000,
+            fees: 0,
+            timestamp: 1_750_000_010,
+            method: PaymentMethod::Spark,
+            details: Some(PaymentDetails::Spark {
+                invoice_details: Some(SparkInvoicePaymentDetails {
+                    description: Some("rent".into()),
+                    invoice: "spark1test".into(),
+                }),
+                htlc_details: Some(SparkHtlcDetails {
+                    payment_hash: "cc".repeat(32),
+                    preimage: Some("dd".repeat(32)),
+                    expiry_time: 1_750_005_000,
+                    status: SparkHtlcStatus::PreimageShared,
+                }),
+                conversion_info: None,
+            }),
+            conversion_details: None,
+        };
+        storage.apply_payment_update(spark_initial).await.unwrap();
+
+        let spark_partial = Payment {
+            id: "spark_coalesce".into(),
+            payment_type: PaymentType::Receive,
+            status: PaymentStatus::Completed,
+            amount: 25_000,
+            fees: 0,
+            timestamp: 1_750_000_011,
+            method: PaymentMethod::Spark,
+            details: Some(PaymentDetails::Spark {
+                invoice_details: None,
+                htlc_details: None,
+                conversion_info: None,
+            }),
+            conversion_details: None,
+        };
+        storage.apply_payment_update(spark_partial).await.unwrap();
+
+        let loaded_spark = storage
+            .get_payment_by_id("spark_coalesce".into())
+            .await
+            .unwrap();
+        match loaded_spark.details {
+            Some(PaymentDetails::Spark {
+                invoice_details,
+                htlc_details,
+                ..
+            }) => {
+                assert_eq!(
+                    invoice_details.as_ref().and_then(|i| i.description.as_deref()),
+                    Some("rent")
+                );
+                assert_eq!(
+                    htlc_details.as_ref().and_then(|h| h.preimage.as_deref()),
+                    Some("dd".repeat(32).as_str())
+                );
+            }
+            other => panic!("expected preserved Spark details, got {other:?}"),
+        }
+
+        // 3. Token payment: `invoice_details` preserved on None update.
+        let tok_meta = PaymentTokenMetadata {
+            identifier: "btkn1test".into(),
+            issuer_public_key: "02ee".into(),
+            name: "USD".into(),
+            ticker: "USDB".into(),
+            decimals: 6,
+            max_supply: 1_000_000,
+            is_freezable: false,
+        };
+        let tok_initial = Payment {
+            id: "tok_coalesce".into(),
+            payment_type: PaymentType::Receive,
+            status: PaymentStatus::Completed,
+            amount: 5_000_000,
+            fees: 0,
+            timestamp: 1_750_000_020,
+            method: PaymentMethod::Token,
+            details: Some(PaymentDetails::Token {
+                metadata: tok_meta.clone(),
+                tx_hash: "tokhash".into(),
+                tx_type: TokenTransactionType::Transfer,
+                invoice_details: Some(SparkInvoicePaymentDetails {
+                    description: Some("tok-memo".into()),
+                    invoice: "spark1tok".into(),
+                }),
+                conversion_info: None,
+            }),
+            conversion_details: None,
+        };
+        storage.apply_payment_update(tok_initial).await.unwrap();
+
+        let tok_partial = Payment {
+            id: "tok_coalesce".into(),
+            payment_type: PaymentType::Receive,
+            status: PaymentStatus::Completed,
+            amount: 5_000_000,
+            fees: 0,
+            timestamp: 1_750_000_021,
+            method: PaymentMethod::Token,
+            details: Some(PaymentDetails::Token {
+                metadata: tok_meta,
+                tx_hash: "tokhash".into(),
+                tx_type: TokenTransactionType::Transfer,
+                invoice_details: None,
+                conversion_info: None,
+            }),
+            conversion_details: None,
+        };
+        storage.apply_payment_update(tok_partial).await.unwrap();
+
+        let loaded_tok = storage
+            .get_payment_by_id("tok_coalesce".into())
+            .await
+            .unwrap();
+        match loaded_tok.details {
+            Some(PaymentDetails::Token {
+                invoice_details, ..
+            }) => {
+                assert_eq!(
+                    invoice_details.as_ref().and_then(|i| i.description.as_deref()),
+                    Some("tok-memo")
+                );
+            }
+            other => panic!("expected preserved Token invoice_details, got {other:?}"),
+        }
     }
 }

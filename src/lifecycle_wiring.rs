@@ -62,6 +62,9 @@ pub fn register_all() {
         lifecycle::register_gift_wrap_outcome_hook(
             crate::stores::dms::record_wrap_delivery_outcome,
         );
+        lifecycle::register_marmot_group_send_outcome_hook(
+            crate::stores::social::marmot_store::handle_group_send_outcome,
+        );
 
         nostrblue_core::services::payments::coordinator::register_payment_coordinator_backend(
             Arc::new(crate::services::payments::coordinator::RootPaymentCoordinatorBackend),
@@ -1209,6 +1212,12 @@ impl lifecycle::MarmotGroupPort for RootMarmotGroupPort {
         crate::stores::social::marmot_store::MARMOT_GROUPS
             .read()
             .iter()
+            .filter(|g| {
+                !g.is_device_group
+                    && !g.is_removed
+                    && !g.pending_confirmation
+                    && g.lifecycle != nostrblue_protocol::marmot_types::GroupLifecycle::Disbanded
+            })
             .map(|g| lifecycle::MarmotGroupSummary {
                 mls_group_id_hex: g.mls_group_id_hex.clone(),
                 name: g.name.clone(),
@@ -1221,8 +1230,10 @@ impl lifecycle::MarmotGroupPort for RootMarmotGroupPort {
         &self,
         mls_group_id_hex: &str,
     ) -> Vec<lifecycle::MarmotAppEventSummary> {
+        let now = crate::platform::timestamp::now_secs();
         crate::stores::social::marmot_store::get_group_messages_tracked(mls_group_id_hex)
             .into_iter()
+            .filter(|m| !m.invalidated && !m.expires_at.is_some_and(|exp| exp <= now))
             .map(|m| lifecycle::MarmotAppEventSummary {
                 event_id: m.event_id,
                 sender_pubkey_hex: m.sender_pubkey_hex,
@@ -1239,7 +1250,7 @@ impl lifecycle::MarmotGroupPort for RootMarmotGroupPort {
         mls_group_id_hex: String,
         body: String,
     ) -> lifecycle::LocalBoxFuture<'static, Result<String, String>> {
-        Box::pin(async move {
+        run_unmount_safe("marmot_port_send_text", async move {
             let msg =
                 crate::stores::social::marmot_store::send_message(&mls_group_id_hex, &body).await?;
             Ok(msg.event_id)
@@ -1253,7 +1264,7 @@ impl lifecycle::MarmotGroupPort for RootMarmotGroupPort {
         content: String,
         tags: Vec<Vec<String>>,
     ) -> lifecycle::LocalBoxFuture<'static, Result<String, String>> {
-        Box::pin(async move {
+        run_unmount_safe("marmot_port_send_app", async move {
             let msg = crate::stores::social::marmot_store::send_app_event(
                 &mls_group_id_hex,
                 kind,
@@ -1367,6 +1378,27 @@ impl lifecycle::MarmotUiPort for RootMarmotUiPort {
         Box::pin(async move {
             crate::stores::social::marmot_store::dismiss_welcome(&wrap_event_id);
             Ok(())
+        })
+    }
+
+    fn accept_pending_group_invitation(
+        &self,
+        group_id: String,
+    ) -> lifecycle::LocalBoxFuture<
+        'static,
+        Result<nostrblue_protocol::marmot_types::MarmotGroupSummary, String>,
+    > {
+        run_unmount_safe("marmot_ui_accept_pending_group", async move {
+            crate::stores::social::marmot_store::accept_pending_group_invitation(&group_id).await
+        })
+    }
+
+    fn decline_pending_group_invitation(
+        &self,
+        group_id: String,
+    ) -> lifecycle::LocalBoxFuture<'static, Result<(), String>> {
+        run_unmount_safe("marmot_ui_decline_pending_group", async move {
+            crate::stores::social::marmot_store::decline_pending_group_invitation(&group_id).await
         })
     }
 
@@ -1719,6 +1751,15 @@ impl lifecycle::MarmotUiPort for RootMarmotUiPort {
         })
     }
 
+    fn load_older_group_messages(
+        &self,
+        group_id: String,
+    ) -> lifecycle::LocalBoxFuture<'static, Result<usize, String>> {
+        run_unmount_safe("marmot_ui_load_older", async move {
+            crate::stores::social::marmot_store::load_older_group_messages(&group_id).await
+        })
+    }
+
     fn send_group_media(
         &self,
         group_id: String,
@@ -1770,6 +1811,18 @@ impl lifecycle::MarmotUiPort for RootMarmotUiPort {
         })
     }
 
+    fn clear_group_avatar(
+        &self,
+        group_id: String,
+    ) -> lifecycle::LocalBoxFuture<
+        'static,
+        Result<nostrblue_protocol::marmot_types::MarmotGroupSummary, String>,
+    > {
+        run_unmount_safe("marmot_ui_clear_avatar", async move {
+            crate::stores::social::marmot_store::clear_group_avatar(&group_id).await
+        })
+    }
+
     fn fetch_and_decrypt_group_avatar(
         &self,
         group_id: String,
@@ -1790,6 +1843,145 @@ impl lifecycle::MarmotUiPort for RootMarmotUiPort {
         Box::pin(async move {
             crate::stores::social::marmot_store::get_group_diagnostics(&group_id).await
         })
+    }
+
+    fn check_own_key_package_health(
+        &self,
+    ) -> lifecycle::LocalBoxFuture<
+        'static,
+        Result<nostrblue_protocol::marmot_types::MarmotOwnedKeyPackageHealth, String>,
+    > {
+        Box::pin(async {
+            crate::stores::social::marmot_store::check_own_key_package_health().await
+        })
+    }
+
+    fn list_linked_devices(
+        &self,
+    ) -> lifecycle::LocalBoxFuture<
+        'static,
+        Result<Vec<nostrblue_protocol::marmot_types::MarmotLinkedDeviceInfo>, String>,
+    > {
+        Box::pin(async {
+            crate::stores::social::marmot_store::list_linked_devices().await
+        })
+    }
+
+    fn update_linked_device_entry(
+        &self,
+        device_group_id: String,
+        slot_id: String,
+        label: String,
+        add_to_all_chats: bool,
+        bring_history: bool,
+        keep_while_inactive: bool,
+    ) -> lifecycle::LocalBoxFuture<'static, Result<(), String>> {
+        run_unmount_safe("marmot_ui_update_device", async move {
+            crate::stores::social::marmot_store::update_linked_device_entry(
+                &device_group_id,
+                &slot_id,
+                label,
+                add_to_all_chats,
+                bring_history,
+                keep_while_inactive,
+            )
+            .await
+        })
+    }
+
+    fn unlink_device(
+        &self,
+        device_group_id: String,
+        slot_id: String,
+    ) -> lifecycle::LocalBoxFuture<'static, Result<(), String>> {
+        run_unmount_safe("marmot_ui_unlink_device", async move {
+            crate::stores::social::marmot_store::unlink_device(&device_group_id, &slot_id).await
+        })
+    }
+
+    fn list_peer_pq_key_alerts(
+        &self,
+    ) -> lifecycle::LocalBoxFuture<
+        'static,
+        Result<Vec<nostrblue_protocol::marmot_types::MarmotPeerPqKeyAlert>, String>,
+    > {
+        Box::pin(async {
+            crate::stores::social::marmot_store::list_peer_pq_key_alerts().await
+        })
+    }
+
+    fn confirm_peer_pq_key(
+        &self,
+        account_id_hex: String,
+        observed_pq_key_hash_hex: Option<String>,
+    ) -> lifecycle::LocalBoxFuture<'static, Result<(), String>> {
+        run_unmount_safe("marmot_ui_confirm_pq_key", async move {
+            crate::stores::social::marmot_store::confirm_peer_pq_key(
+                &account_id_hex,
+                observed_pq_key_hash_hex,
+            )
+            .await
+        })
+    }
+
+    fn dismiss_peer_pq_key_alert(
+        &self,
+        account_id_hex: String,
+        observed_pq_key_hash_hex: Option<String>,
+    ) -> lifecycle::LocalBoxFuture<'static, Result<(), String>> {
+        run_unmount_safe("marmot_ui_dismiss_pq_alert", async move {
+            crate::stores::social::marmot_store::dismiss_peer_pq_key_alert(
+                &account_id_hex,
+                observed_pq_key_hash_hex,
+            )
+            .await
+        })
+    }
+
+    fn group_relay_health(
+        &self,
+        relays: &[String],
+    ) -> Vec<nostrblue_protocol::marmot_types::MarmotRelayHealthStatus> {
+        let health = crate::stores::relay::health::RELAY_HEALTH.read();
+        relays
+            .iter()
+            .map(|raw_url| {
+                let normalized = raw_url.trim().trim_end_matches('/');
+                let entry = health
+                    .relays
+                    .get(raw_url)
+                    .or_else(|| health.relays.get(normalized))
+                    .or_else(|| health.relays.get(&format!("{normalized}/")))
+                    .or_else(|| {
+                        let canonical = crate::stores::nostr_client::resolve_effective_relay_urls(
+                            std::slice::from_ref(raw_url),
+                        );
+                        canonical.first().and_then(|c| {
+                            let c_str = c.as_str();
+                            let c_trim = c_str.trim_end_matches('/');
+                            health
+                                .relays
+                                .get(c_str)
+                                .or_else(|| health.relays.get(c_trim))
+                                .or_else(|| health.relays.get(&format!("{c_trim}/")))
+                        })
+                    });
+                match entry {
+                    Some(e) => nostrblue_protocol::marmot_types::MarmotRelayHealthStatus {
+                        url: raw_url.clone(),
+                        connected: e.connected,
+                        consecutive_failures: e.consecutive_failures,
+                        quarantine_count: e.quarantine_count,
+                    },
+                    None => nostrblue_protocol::marmot_types::MarmotRelayHealthStatus {
+                        url: raw_url.clone(),
+                        connected: false,
+                        consecutive_failures: 0,
+                        quarantine_count: 0,
+                    },
+                }
+            })
+            .collect()
     }
 
     fn pairing_start_new_device(
@@ -1844,6 +2036,18 @@ impl lifecycle::MarmotUiPort for RootMarmotUiPort {
         crate::stores::dms::mark_mls_group_read(group_id);
     }
 
+    fn mark_all_groups_read(&self) {
+        let gids: Vec<String> = crate::stores::social::marmot_store::MARMOT_GROUPS
+            .peek()
+            .iter()
+            .filter(|g| !g.is_device_group && !g.pending_confirmation)
+            .map(|g| g.mls_group_id_hex.clone())
+            .collect();
+        for gid in gids {
+            crate::stores::dms::mark_mls_group_read(&gid);
+        }
+    }
+
     fn group_unread_count(&self, group_id: &str) -> u32 {
         crate::stores::dms::mls_group_unread_count(group_id) as u32
     }
@@ -1893,6 +2097,10 @@ impl lifecycle::MarmotUiPort for RootMarmotUiPort {
 
     fn link_previews_enabled(&self) -> bool {
         crate::stores::dms::marmot_link_previews_enabled()
+    }
+
+    fn auto_decrypt_known_media(&self) -> bool {
+        crate::stores::dms::auto_decrypt_known_media_enabled()
     }
 }
 
@@ -2256,7 +2464,7 @@ impl lifecycle::ShopWalletSettlementPort for RootShopWalletSettlementPort {
         addrs: Vec<String>,
         expected_sats: u64,
         min_ts: Option<u64>,
-        check_dsproof: bool,
+        require_spv_if_confirmed: bool,
     ) -> lifecycle::LocalBoxFuture<'static, Result<lifecycle::BchPaymentVerification, String>> {
         Box::pin(async move {
             #[cfg(feature = "bch")]
@@ -2266,7 +2474,7 @@ impl lifecycle::ShopWalletSettlementPort for RootShopWalletSettlementPort {
                     &addrs,
                     expected_sats,
                     min_ts,
-                    check_dsproof,
+                    require_spv_if_confirmed,
                 )
                 .await?;
                 Ok(lifecycle::BchPaymentVerification {
@@ -2274,11 +2482,12 @@ impl lifecycle::ShopWalletSettlementPort for RootShopWalletSettlementPort {
                     confirmations: v.confirmations,
                     confirmed: v.confirmed,
                     double_spend_detected: v.double_spend_detected,
+                    spv_merkle_verified: v.spv_merkle_verified,
                 })
             }
             #[cfg(not(feature = "bch"))]
             {
-                let _ = (txid, addrs, expected_sats, min_ts, check_dsproof);
+                let _ = (txid, addrs, expected_sats, min_ts, require_spv_if_confirmed);
                 Err("Bitcoin Cash wallet is not enabled".to_string())
             }
         })

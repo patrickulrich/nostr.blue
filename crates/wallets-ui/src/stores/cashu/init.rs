@@ -7,7 +7,9 @@ use super::events::{
 };
 use crate::stores::publish_queue;
 use super::history::fetch_history;
-use super::internal::{init_multi_mint_wallet, inject_nip60_proofs_to_cdk};
+use super::internal::{
+    init_multi_mint_wallet, inject_nip60_proofs_to_cdk, warm_mint_capabilities_for_mints,
+};
 use super::recovery::{
     check_cdk_orphan_proofs, mint_all_pending_quotes, recover_cdk_sagas,
     recover_pending_operations, sync_state_with_all_mints,
@@ -105,6 +107,17 @@ async fn initialize_wallet_from_event(
     if !auth_store::session_current(session_gen) {
         return Err("Session changed while initializing WalletRepository".to_string());
     }
+    let warmup_mints: Vec<String> = wallet_data
+        .mints
+        .iter()
+        .map(|u| normalize_mint_url(u.as_ref()))
+        .collect();
+    crate::platform::spawn::spawn_forever_catch_unwind(
+        "cashu_warm_mint_capabilities",
+        async move {
+            warm_mint_capabilities_for_mints(warmup_mints).await;
+        },
+    );
     if let Err(e) = load_pending_events().await {
         log::warn!("Failed to load pending events after localstore init: {}", e);
     }
@@ -137,6 +150,7 @@ async fn initialize_wallet_from_event(
     }
     super::signals::load_pending_secrets().await;
     super::signals::load_in_flight_melt_requests().await;
+    super::recovery::load_counter_backups().await;
     if !auth_store::session_current(session_gen) {
         return Err("Session changed while loading recovery metadata".to_string());
     }
@@ -146,9 +160,13 @@ async fn initialize_wallet_from_event(
     *WALLET_STATUS.write() = WalletStatus::Recovering;
     // Persist the decrypted NIP-60 balance immediately so `/wallet` Portfolio
     // renders the verified balance right away and caches it for frame-0 loads.
-    nostrblue_core::stores::wallet_balance_cache::update_cashu_sats(
-        cashu_cdk_bridge::WALLET_BALANCES.peek().available,
-    );
+    {
+        let balances = cashu_cdk_bridge::WALLET_BALANCES.peek().clone();
+        nostrblue_core::stores::wallet_balance_cache::update_cashu_balances(
+            balances.available,
+            super::signals::non_sat_available_map(&balances),
+        );
+    }
     let recovery_session_gen = session_gen;
     crate::platform::spawn::spawn_forever_catch_unwind("cashu_wallet_recovery", async move {
         crate::platform::timer::sleep_ms(500).await;
@@ -197,7 +215,7 @@ async fn initialize_wallet_from_event(
         if !auth_store::session_current(recovery_session_gen) {
             return;
         }
-        match super::recovery::recover_all_pending_melt_quotes().await {
+        match super::recovery::recover_all_pending_melt_quotes_with_options(false).await {
             Ok(result) => {
                 if result.quotes_paid > 0 || result.change_recovered > 0 {
                     log::info!(
@@ -219,7 +237,7 @@ async fn initialize_wallet_from_event(
         if !auth_store::session_current(recovery_session_gen) {
             return;
         }
-        let result = super::proof_recovery::run_full_recovery().await;
+        let result = super::proof_recovery::run_proof_recovery_after_sagas().await;
         if !auth_store::session_current(recovery_session_gen) {
             return;
         }
@@ -280,9 +298,13 @@ async fn initialize_wallet_from_event(
         log::debug!("Final balance recalculation complete");
         log::info!("Wallet recovery complete");
         *WALLET_STATUS.write() = WalletStatus::Ready;
-        nostrblue_core::stores::wallet_balance_cache::update_cashu_sats(
-            cashu_cdk_bridge::WALLET_BALANCES.peek().available,
-        );
+        {
+            let balances = cashu_cdk_bridge::WALLET_BALANCES.peek().clone();
+            nostrblue_core::stores::wallet_balance_cache::update_cashu_balances(
+                balances.available,
+                super::signals::non_sat_available_map(&balances),
+            );
+        }
     });
     // Rehydrate nutzap receiving state from the user's published kind:10019.
     // Without this, MY_NUTZAP_INFO/NUTZAP_ENABLED stay unset after any reload
@@ -344,25 +366,49 @@ pub async fn check_terms_accepted() -> Result<bool, String> {
     Ok(accepted)
 }
 
+/// Filter fetched `kind:17375` (`Kind::CashuWallet`) events to verified events
+/// authored by `expected_pubkey` and pick the newest per NIP-01 tie-break
+/// (`created_at` desc, `id` asc).
+fn select_newest_wallet_event(
+    events: impl IntoIterator<Item = Event>,
+    expected_pubkey: PublicKey,
+) -> Option<Event> {
+    events
+        .into_iter()
+        .filter(|event| {
+            event.kind == Kind::CashuWallet
+                && event.pubkey == expected_pubkey
+                && event.verify().is_ok()
+        })
+        .max_by_key(|event| (event.created_at, std::cmp::Reverse(event.id)))
+}
+
 /// The migration fallback: the standalone `nostr.blue/cashu/terms` event,
 /// for an account whose acceptance predates the blob carrying it.
 async fn read_legacy_acceptance(pubkey_str: &str) -> Result<bool, String> {
+    let generation = auth_store::session_generation();
     let pubkey = PublicKey::parse(pubkey_str).map_err(|e| format!("Invalid pubkey: {e}"))?;
-    let client = nostr_client::get_client().ok_or("Client not initialized")?;
     let filter = Filter::new()
         .author(pubkey)
-        .kind(Kind::from(30078))
+        .kind(Kind::ApplicationSpecificData)
         .identifier(TERMS_D_TAG)
-        .limit(1);
-    // Gate: ensure the user's NIP-65 outbox relays are in the pool before
-    // fetching, so we query the right relays (not the bootstrap set).
+        .limit(5);
+    // Gate: ensure the user's NIP-65 outbox relays are in the pool BEFORE
+    // acquiring `NOSTR_CLIENT` (R7), so a rebuild during the wait never leaves
+    // this fetch on a stale client.
     crate::stores::relay::wait_for_user_relays(
         std::time::Duration::from_secs(5),
         "cashu::read_legacy_acceptance",
     )
     .await;
+    if !auth_store::session_current(generation) {
+        return Err("the session changed while waiting for user relays".to_string());
+    }
+    let client = nostr_client::get_client().ok_or("Client not initialized")?;
     nostr_client::ensure_relays_ready(&client).await;
-    let generation = auth_store::session_generation();
+    if !auth_store::session_current(generation) {
+        return Err("the session changed while preparing relays".to_string());
+    }
     let events = crate::stores::nostr_client::fetch_with_client(
         &client,
         crate::stores::nostr_client::FetchTarget::Auto(vec![filter]),
@@ -372,8 +418,13 @@ async fn read_legacy_acceptance(pubkey_str: &str) -> Result<bool, String> {
     if !auth_store::session_current(generation) {
         return Err("the session changed while the terms were being read".to_string());
     }
-    // The record is the user's only if their key signed it.
-    Ok(events.iter().any(|event| event.verify().is_ok()))
+    // The record is the user's only if kind, author, d-tag, and signature all match.
+    Ok(events.iter().any(|event| {
+        event.kind == Kind::ApplicationSpecificData
+            && event.pubkey == pubkey
+            && event.tags.identifier().as_deref() == Some(TERMS_D_TAG)
+            && event.verify().is_ok()
+    }))
 }
 
 /// Record the user's acceptance of the wallet terms.
@@ -463,17 +514,12 @@ pub async fn init_wallet() -> Result<(), String> {
 
 async fn init_wallet_inner(session_gen: u64) -> Result<(), String> {
     let pubkey_str = auth_store::get_pubkey().ok_or("Not authenticated")?;
-    let client = nostr_client::NOSTR_CLIENT
-        .read()
-        .as_ref()
-        .ok_or("Client not initialized")?
-        .clone();
     let pubkey = PublicKey::parse(&pubkey_str).map_err(|e| format!("Invalid pubkey: {}", e))?;
     log::info!("Loading Cashu wallet for {}", pubkey_str);
     let filter = Filter::new()
         .author(pubkey)
-        .kind(Kind::from(17375))
-        .limit(1);
+        .kind(Kind::CashuWallet)
+        .limit(5);
     if crate::stores::cashu_cdk_bridge::is_wallet_engine_ready()
         && let Err(e) = load_pending_events().await
     {
@@ -483,9 +529,9 @@ async fn init_wallet_inner(session_gen: u64) -> Result<(), String> {
         return Err("Session changed during wallet initialization".to_string());
     }
     let pending_wallet_event = latest_pending_wallet_snapshot_event();
-    // Gate: ensure the user's NIP-65 outbox relays are in the pool before
-    // fetching, so we query the right relays (not the bootstrap set) — the
-    // gate the terms check already had.
+    // Gate: ensure the user's NIP-65 outbox relays are in the pool BEFORE
+    // acquiring `NOSTR_CLIENT` (R7), so a login/logout rebuild during the wait
+    // cannot leave this fetch on a shut-down client.
     crate::stores::relay::wait_for_user_relays(
         std::time::Duration::from_secs(5),
         "cashu::init_wallet",
@@ -494,6 +540,7 @@ async fn init_wallet_inner(session_gen: u64) -> Result<(), String> {
     if !auth_store::session_current(session_gen) {
         return Err("Session changed while waiting for user relays".to_string());
     }
+    let client = nostr_client::get_client().ok_or("Client not initialized")?;
     nostr_client::ensure_relays_ready(&client).await;
     if !auth_store::session_current(session_gen) {
         return Err("Session changed while preparing relays".to_string());
@@ -509,10 +556,10 @@ async fn init_wallet_inner(session_gen: u64) -> Result<(), String> {
             if !auth_store::session_current(session_gen) {
                 return Err("Session changed while fetching wallet event".to_string());
             }
-            // More than one wallet snapshot may exist (kind 17375 is a
-            // regular event): the newest is the one to load, whatever order
-            // the relays answered in.
-            let relay_wallet_event = events.into_iter().max_by_key(|event| event.created_at);
+            // Kind 17375 (`Kind::CashuWallet`) is a replaceable event
+            // (10000..20000); relays across the pool may return distinct
+            // versions, so verify signature/author/kind first and pick newest.
+            let relay_wallet_event = select_newest_wallet_event(events, pubkey);
             match (pending_wallet_event.as_ref(), relay_wallet_event.as_ref()) {
                 (Some(pending), Some(relay)) => {
                     let (primary, primary_label, fallback, fallback_label) =
@@ -716,6 +763,13 @@ pub async fn create_wallet(mints: Vec<String>) -> Result<(), String> {
     );
     super::internal::remember_wallet_seed(&seed);
     init_multi_mint_wallet(&mint_urls).await?;
+    let warmup_mints = mints.clone();
+    crate::platform::spawn::spawn_forever_catch_unwind(
+        "cashu_warm_mint_capabilities_new_wallet",
+        async move {
+            warm_mint_capabilities_for_mints(warmup_mints).await;
+        },
+    );
     publish_queue::start_processor();
     if let Err(e) = cashu_cdk_bridge::sync_wallet_state().await {
         log::warn!("Failed initial wallet state sync after creation: {}", e);
@@ -881,5 +935,57 @@ mod wallet_event_seed_tests {
         let pairs: Vec<Vec<String>> = serde_json::from_str(&json).unwrap();
         assert_eq!(pairs.len(), 2);
         assert!(pairs.iter().all(|pair| pair[0] != "seed"));
+    }
+
+    #[test]
+    fn select_newest_wallet_event_filters_unverified_wrong_author_and_tie_breaks() {
+        use nostr::event::{EventBuilder, FinalizeEvent};
+        use nostr::key::Keys;
+        use nostr::types::Timestamp;
+
+        let owner = Keys::generate();
+        let attacker = Keys::generate();
+
+        let valid_older = EventBuilder::new(Kind::CashuWallet, "valid-cipher")
+            .custom_created_at(Timestamp::from(1_000))
+            .finalize(&owner)
+            .unwrap();
+
+        let mut tampered_newer = EventBuilder::new(Kind::CashuWallet, "cipher")
+            .custom_created_at(Timestamp::from(2_000))
+            .finalize(&owner)
+            .unwrap();
+        tampered_newer.content = "tampered".to_string();
+
+        let wrong_author = EventBuilder::new(Kind::CashuWallet, "evil")
+            .custom_created_at(Timestamp::from(3_000))
+            .finalize(&attacker)
+            .unwrap();
+
+        let wrong_kind = EventBuilder::new(Kind::TextNote, "note")
+            .custom_created_at(Timestamp::from(4_000))
+            .finalize(&owner)
+            .unwrap();
+
+        let chosen = select_newest_wallet_event(
+            vec![tampered_newer, wrong_author, wrong_kind, valid_older.clone()],
+            owner.public_key(),
+        )
+        .expect("must pick valid_older");
+        assert_eq!(chosen.id, valid_older.id);
+
+        // NIP-01 tie-break: same `created_at` selects lowest event `id`.
+        let tie_a = EventBuilder::new(Kind::CashuWallet, "a")
+            .custom_created_at(Timestamp::from(5_000))
+            .finalize(&owner)
+            .unwrap();
+        let tie_b = EventBuilder::new(Kind::CashuWallet, "b")
+            .custom_created_at(Timestamp::from(5_000))
+            .finalize(&owner)
+            .unwrap();
+        let expected_id = tie_a.id.min(tie_b.id);
+        let chosen_tie =
+            select_newest_wallet_event(vec![tie_a, tie_b], owner.public_key()).unwrap();
+        assert_eq!(chosen_tie.id, expected_id);
     }
 }

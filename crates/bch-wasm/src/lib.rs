@@ -11,16 +11,17 @@ use std::sync::Arc;
 
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine;
-use js_sys::{Function, Promise};
+use js_sys::{Function, Promise, Uint8Array};
 use nostrblue_bch::{
-    verify_payment_to_address, BchClock, BchError, BchNetwork, BchResult, BchStorage,
-    BchWalletEngine,
+    verify_payment_to_address_with_headers, BchClock, BchError, BchHeaderChain, BchHeaderStorage,
+    BchNetwork, BchResult, BchStorage, BchWalletEngine, FulcrumClient, HeaderPushOutcome,
 };
 use nostrblue_protocol::bch_types::{
     BchWorkerPushEvent, BchWorkerRequest, BchWorkerResponse,
 };
 use tokio::sync::Mutex as AsyncMutex;
 use wasm_bindgen::prelude::*;
+use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
 
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
@@ -68,6 +69,10 @@ struct HostCallbacks {
     idb_save: Function,
     idb_delete: Function,
     idb_delete_prefix: Function,
+    idb_headers_load: Function,
+    idb_headers_save: Function,
+    idb_headers_delete: Function,
+    idb_headers_clear_prefix: Function,
 }
 
 struct WorkerBchHolder {
@@ -79,6 +84,8 @@ struct WorkerBchHolder {
 thread_local! {
     static HOST: RefCell<Option<HostCallbacks>> = const { RefCell::new(None) };
     static ENGINE: Arc<AsyncMutex<Option<WorkerBchHolder>>> = Arc::new(AsyncMutex::new(None));
+    static HEADER_CHAIN: Arc<AsyncMutex<Option<BchHeaderChain<WorkerIdbHeaderStorage>>>> =
+        Arc::new(AsyncMutex::new(None));
 }
 
 pub(crate) fn emit_push_event(evt: &BchWorkerPushEvent) {
@@ -94,6 +101,73 @@ pub(crate) fn emit_push_event(evt: &BchWorkerPushEvent) {
 
 fn engine_cell() -> Arc<AsyncMutex<Option<WorkerBchHolder>>> {
     ENGINE.with(Arc::clone)
+}
+
+fn header_chain_cell() -> Arc<AsyncMutex<Option<BchHeaderChain<WorkerIdbHeaderStorage>>>> {
+    HEADER_CHAIN.with(Arc::clone)
+}
+
+async fn ensure_header_chain(
+    guard: &mut Option<BchHeaderChain<WorkerIdbHeaderStorage>>,
+) -> BchResult<&mut BchHeaderChain<WorkerIdbHeaderStorage>> {
+    if guard.is_none() {
+        let opened =
+            BchHeaderChain::open(BchNetwork::Mainnet, Arc::new(WorkerIdbHeaderStorage)).await?;
+        *guard = Some(opened);
+    }
+    Ok(guard.as_mut().expect("header chain just initialized"))
+}
+
+pub(crate) fn on_pushed_header(height: u64, header_hex: String) {
+    wasm_bindgen_futures::spawn_local(async move {
+        let cell = header_chain_cell();
+        let mut guard = cell.lock().await;
+        let Ok(chain) = ensure_header_chain(&mut guard).await else {
+            emit_push_event(&BchWorkerPushEvent::NewTipHeight { height });
+            return;
+        };
+        let clock = WorkerBchClock;
+        match chain
+            .try_append_pushed_header(height, &header_hex, &clock)
+            .await
+        {
+            Ok(HeaderPushOutcome::Appended { new_tip_height }) => {
+                let st = chain.status();
+                drop(guard);
+                if let Ok(mut eng_guard) = engine_cell().try_lock()
+                    && let Some(holder) = eng_guard.as_mut()
+                {
+                    holder.engine.apply_verified_header_tip(new_tip_height);
+                }
+                emit_push_event(&BchWorkerPushEvent::HeaderSyncProgress {
+                    verified_height: st.verified_height,
+                    target_height: st.target_height,
+                    synced: st.synced,
+                });
+                emit_push_event(&BchWorkerPushEvent::NewTipHeight {
+                    height: new_tip_height,
+                });
+            }
+            Ok(HeaderPushOutcome::AlreadyKnown) => {}
+            Ok(HeaderPushOutcome::NeedsCatchUp { pushed_height, .. })
+            | Ok(HeaderPushOutcome::NeedsReorgCheck { pushed_height, .. }) => {
+                let st = chain.status();
+                drop(guard);
+                emit_push_event(&BchWorkerPushEvent::HeaderSyncProgress {
+                    verified_height: st.verified_height,
+                    target_height: st.target_height.max(pushed_height),
+                    synced: false,
+                });
+                emit_push_event(&BchWorkerPushEvent::NewTipHeight {
+                    height: pushed_height,
+                });
+            }
+            Err(_) => {
+                // Header failed consensus ASERT / MTP-11 / PoW / timestamp checks;
+                // refuse to advance the local tip or notify monitors.
+            }
+        }
+    });
 }
 
 fn sanitize_blob_key(key: &str) -> String {
@@ -193,7 +267,101 @@ async fn delete_prefix_blobs(base_prefix: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Default)]
+struct WorkerIdbHeaderStorage;
+
+fn sanitize_header_key(key: &str) -> String {
+    key.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == ':' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+#[async_trait::async_trait(?Send)]
+impl BchHeaderStorage for WorkerIdbHeaderStorage {
+    async fn load_bytes(&self, key: &str) -> BchResult<Option<Vec<u8>>> {
+        let safe = sanitize_header_key(key);
+        let func = HOST
+            .with(|c| c.borrow().as_ref().map(|h| h.idb_headers_load.clone()))
+            .ok_or_else(|| {
+                BchError::Storage("BCH worker header IDB callbacks not initialized".into())
+            })?;
+        let val = func
+            .call1(&JsValue::NULL, &JsValue::from_str(&safe))
+            .map_err(|e| BchError::Storage(format!("idbHeadersLoad call failed: {e:?}")))?;
+        let res = JsFuture::from(Promise::from(val))
+            .await
+            .map_err(|e| BchError::Storage(format!("idbHeadersLoad rejected: {e:?}")))?;
+        if res.is_null() || res.is_undefined() {
+            return Ok(None);
+        }
+        let arr = res
+            .dyn_into::<Uint8Array>()
+            .map_err(|_| BchError::Storage("BCH IDB header value was not Uint8Array".into()))?;
+        Ok(Some(arr.to_vec()))
+    }
+
+    async fn save_bytes(&self, key: &str, data: &[u8]) -> BchResult<()> {
+        let safe = sanitize_header_key(key);
+        let func = HOST
+            .with(|c| c.borrow().as_ref().map(|h| h.idb_headers_save.clone()))
+            .ok_or_else(|| {
+                BchError::Storage("BCH worker header IDB callbacks not initialized".into())
+            })?;
+        let arr = Uint8Array::from(data);
+        let val = func
+            .call2(&JsValue::NULL, &JsValue::from_str(&safe), arr.as_ref())
+            .map_err(|e| BchError::Storage(format!("idbHeadersSave call failed: {e:?}")))?;
+        JsFuture::from(Promise::from(val))
+            .await
+            .map_err(|e| BchError::Storage(format!("idbHeadersSave rejected: {e:?}")))?;
+        Ok(())
+    }
+
+    async fn delete_bytes(&self, key: &str) -> BchResult<()> {
+        let safe = sanitize_header_key(key);
+        let func = HOST
+            .with(|c| c.borrow().as_ref().map(|h| h.idb_headers_delete.clone()))
+            .ok_or_else(|| {
+                BchError::Storage("BCH worker header IDB callbacks not initialized".into())
+            })?;
+        let val = func
+            .call1(&JsValue::NULL, &JsValue::from_str(&safe))
+            .map_err(|e| BchError::Storage(format!("idbHeadersDelete call failed: {e:?}")))?;
+        JsFuture::from(Promise::from(val))
+            .await
+            .map_err(|e| BchError::Storage(format!("idbHeadersDelete rejected: {e:?}")))?;
+        Ok(())
+    }
+
+    async fn clear_prefix(&self, prefix: &str) -> BchResult<()> {
+        let safe = sanitize_header_key(prefix);
+        let func = HOST
+            .with(|c| {
+                c.borrow()
+                    .as_ref()
+                    .map(|h| h.idb_headers_clear_prefix.clone())
+            })
+            .ok_or_else(|| {
+                BchError::Storage("BCH worker header IDB callbacks not initialized".into())
+            })?;
+        let val = func
+            .call1(&JsValue::NULL, &JsValue::from_str(&safe))
+            .map_err(|e| BchError::Storage(format!("idbHeadersClearPrefix call failed: {e:?}")))?;
+        JsFuture::from(Promise::from(val))
+            .await
+            .map_err(|e| BchError::Storage(format!("idbHeadersClearPrefix rejected: {e:?}")))?;
+        Ok(())
+    }
+}
+
 /// Register JS worker event emitter & IndexedDB callbacks once on load.
+#[allow(clippy::too_many_arguments)]
 #[wasm_bindgen]
 pub fn bch_wasm_init(
     emit_event: Function,
@@ -201,6 +369,10 @@ pub fn bch_wasm_init(
     idb_save: Function,
     idb_delete: Function,
     idb_delete_prefix: Function,
+    idb_headers_load: Function,
+    idb_headers_save: Function,
+    idb_headers_delete: Function,
+    idb_headers_clear_prefix: Function,
 ) {
     console_error_panic_hook::set_once();
     HOST.with(|c| {
@@ -210,6 +382,10 @@ pub fn bch_wasm_init(
             idb_save,
             idb_delete,
             idb_delete_prefix,
+            idb_headers_load,
+            idb_headers_save,
+            idb_headers_delete,
+            idb_headers_clear_prefix,
         });
     });
 }
@@ -417,11 +593,69 @@ async fn dispatch_request(req: BchWorkerRequest) -> Result<BchWorkerResponse, St
             fulcrum_worker_ws::disconnect_fulcrum_ws().await;
             Ok(BchWorkerResponse::Ok)
         }
+        BchWorkerRequest::SyncHeaders {
+            custom_server,
+            max_batches,
+        } => {
+            let transport =
+                fulcrum_worker_ws::get_or_connect_transport(custom_server.as_deref())
+                    .await
+                    .map_err(|e| e.to_string())?;
+            let client = FulcrumClient::new(&transport);
+            let clock = WorkerBchClock;
+            let status = {
+                let cell = header_chain_cell();
+                let mut guard = cell.lock().await;
+                let chain = ensure_header_chain(&mut guard)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                chain
+                    .sync_headers_step(&client, &clock, max_batches)
+                    .await
+                    .map_err(|e| e.to_string())?
+            };
+            emit_push_event(&BchWorkerPushEvent::HeaderSyncProgress {
+                verified_height: status.verified_height,
+                target_height: status.target_height,
+                synced: status.synced,
+            });
+            if status.reorg_fork_height.is_some() || status.verified_height > 0 {
+                let cell = engine_cell();
+                let mut eng_guard = cell.lock().await;
+                if let Some(holder) = eng_guard.as_mut() {
+                    if let Some(fork_h) = status.reorg_fork_height {
+                        let _ = holder.engine.invalidate_headers_above(fork_h).await;
+                    }
+                    if status.verified_height > 0 {
+                        holder
+                            .engine
+                            .apply_verified_header_tip(status.verified_height);
+                    }
+                }
+            }
+            Ok(BchWorkerResponse::HeaderSyncStatus { status })
+        }
+        BchWorkerRequest::ResetHeaders => {
+            let cell = header_chain_cell();
+            let mut guard = cell.lock().await;
+            let chain = ensure_header_chain(&mut guard)
+                .await
+                .map_err(|e| e.to_string())?;
+            chain.reset().await.map_err(|e| e.to_string())?;
+            drop(guard);
+            emit_push_event(&BchWorkerPushEvent::HeaderSyncProgress {
+                verified_height: 0,
+                target_height: 0,
+                synced: false,
+            });
+            Ok(BchWorkerResponse::Ok)
+        }
         BchWorkerRequest::EstimateSendFee {
             recipient_cashaddr,
             amount_sats,
             op_return_data,
             fee_rate_override,
+            sig_scheme,
         } => {
             let cell = engine_cell();
             let guard = cell.lock().await;
@@ -430,11 +664,12 @@ async fn dispatch_request(req: BchWorkerRequest) -> Result<BchWorkerResponse, St
                 .ok_or_else(|| "Bitcoin Cash wallet is not initialized".to_string())?;
             let estimate = holder
                 .engine
-                .estimate_fee(
+                .estimate_fee_with_scheme(
                     &recipient_cashaddr,
                     amount_sats,
                     op_return_data.as_deref(),
                     fee_rate_override,
+                    sig_scheme,
                 )
                 .map_err(|e| e.to_string())?;
             Ok(BchWorkerResponse::FeeEstimate { estimate })
@@ -442,6 +677,7 @@ async fn dispatch_request(req: BchWorkerRequest) -> Result<BchWorkerResponse, St
         BchWorkerRequest::EstimateSendMaxFee {
             recipient_cashaddr,
             fee_rate_override,
+            sig_scheme,
         } => {
             let cell = engine_cell();
             let guard = cell.lock().await;
@@ -450,7 +686,12 @@ async fn dispatch_request(req: BchWorkerRequest) -> Result<BchWorkerResponse, St
                 .ok_or_else(|| "Bitcoin Cash wallet is not initialized".to_string())?;
             let estimate = holder
                 .engine
-                .estimate_send_max(&recipient_cashaddr, None, fee_rate_override)
+                .estimate_send_max_with_scheme(
+                    &recipient_cashaddr,
+                    None,
+                    fee_rate_override,
+                    sig_scheme,
+                )
                 .map_err(|e| e.to_string())?;
             Ok(BchWorkerResponse::FeeEstimate { estimate })
         }
@@ -461,6 +702,7 @@ async fn dispatch_request(req: BchWorkerRequest) -> Result<BchWorkerResponse, St
             op_return_data,
             local_memo,
             fee_rate_override,
+            sig_scheme,
         } => {
             let transport = match fulcrum_worker_ws::get_or_connect_transport(custom_server.as_deref()).await {
                 Ok(t) => t,
@@ -483,13 +725,14 @@ async fn dispatch_request(req: BchWorkerRequest) -> Result<BchWorkerResponse, St
             };
             let res = holder
                 .engine
-                .send(
+                .send_with_scheme(
                     &transport,
                     &recipient_cashaddr,
                     amount_sats,
                     op_return_data.as_deref(),
                     local_memo,
                     fee_rate_override,
+                    sig_scheme,
                 )
                 .await;
             transport.subscribe_scripthashes(holder.engine.watched_scripthashes());
@@ -504,6 +747,7 @@ async fn dispatch_request(req: BchWorkerRequest) -> Result<BchWorkerResponse, St
             op_return_data,
             local_memo,
             fee_rate_override,
+            sig_scheme,
         } => {
             let transport = match fulcrum_worker_ws::get_or_connect_transport(custom_server.as_deref()).await {
                 Ok(t) => t,
@@ -526,12 +770,13 @@ async fn dispatch_request(req: BchWorkerRequest) -> Result<BchWorkerResponse, St
             };
             let res = holder
                 .engine
-                .send_many(
+                .send_many_with_scheme(
                     &transport,
                     &recipients,
                     op_return_data.as_deref(),
                     local_memo,
                     fee_rate_override,
+                    sig_scheme,
                 )
                 .await;
             transport.subscribe_scripthashes(holder.engine.watched_scripthashes());
@@ -591,6 +836,7 @@ async fn dispatch_request(req: BchWorkerRequest) -> Result<BchWorkerResponse, St
             recipient_cashaddr,
             local_memo,
             fee_rate_override,
+            sig_scheme,
         } => {
             let transport = match fulcrum_worker_ws::get_or_connect_transport(custom_server.as_deref()).await {
                 Ok(t) => t,
@@ -613,12 +859,13 @@ async fn dispatch_request(req: BchWorkerRequest) -> Result<BchWorkerResponse, St
             };
             let res = holder
                 .engine
-                .send_max(
+                .send_max_with_scheme(
                     &transport,
                     &recipient_cashaddr,
                     None,
                     local_memo,
                     fee_rate_override,
+                    sig_scheme,
                 )
                 .await;
             transport.subscribe_scripthashes(holder.engine.watched_scripthashes());
@@ -627,7 +874,10 @@ async fn dispatch_request(req: BchWorkerRequest) -> Result<BchWorkerResponse, St
                 snapshot: Some(holder.engine.projected_snapshot()),
             })
         }
-        BchWorkerRequest::ConsolidateUtxos { custom_server } => {
+        BchWorkerRequest::ConsolidateUtxos {
+            custom_server,
+            sig_scheme,
+        } => {
             let transport = match fulcrum_worker_ws::get_or_connect_transport(custom_server.as_deref()).await {
                 Ok(t) => t,
                 Err(e) => {
@@ -647,14 +897,21 @@ async fn dispatch_request(req: BchWorkerRequest) -> Result<BchWorkerResponse, St
                     snapshot: None,
                 });
             };
-            let res = holder.engine.consolidate_utxos(&transport, None).await;
+            let res = holder
+                .engine
+                .consolidate_utxos_with_scheme(&transport, None, sig_scheme)
+                .await;
             transport.subscribe_scripthashes(holder.engine.watched_scripthashes());
             Ok(BchWorkerResponse::SendResult {
                 result: res,
                 snapshot: Some(holder.engine.projected_snapshot()),
             })
         }
-        BchWorkerRequest::SweepWif { custom_server, wif } => {
+        BchWorkerRequest::SweepWif {
+            custom_server,
+            wif,
+            sig_scheme,
+        } => {
             let transport = match fulcrum_worker_ws::get_or_connect_transport(custom_server.as_deref()).await {
                 Ok(t) => t,
                 Err(e) => {
@@ -674,7 +931,10 @@ async fn dispatch_request(req: BchWorkerRequest) -> Result<BchWorkerResponse, St
                     snapshot: None,
                 });
             };
-            let res = holder.engine.sweep_wif(&transport, &wif, None).await;
+            let res = holder
+                .engine
+                .sweep_wif_with_scheme(&transport, &wif, None, sig_scheme)
+                .await;
             transport.subscribe_scripthashes(holder.engine.watched_scripthashes());
             Ok(BchWorkerResponse::SendResult {
                 result: res,
@@ -685,6 +945,7 @@ async fn dispatch_request(req: BchWorkerRequest) -> Result<BchWorkerResponse, St
             custom_server,
             external_mnemonic,
             scheme,
+            sig_scheme,
         } => {
             let transport = match fulcrum_worker_ws::get_or_connect_transport(custom_server.as_deref()).await {
                 Ok(t) => t,
@@ -707,7 +968,13 @@ async fn dispatch_request(req: BchWorkerRequest) -> Result<BchWorkerResponse, St
             };
             let res = holder
                 .engine
-                .sweep_external_mnemonic(&transport, &external_mnemonic, scheme, None)
+                .sweep_external_mnemonic_with_scheme(
+                    &transport,
+                    &external_mnemonic,
+                    scheme,
+                    None,
+                    sig_scheme,
+                )
                 .await;
             transport.subscribe_scripthashes(holder.engine.watched_scripthashes());
             Ok(BchWorkerResponse::SendResult {
@@ -741,6 +1008,7 @@ async fn dispatch_request(req: BchWorkerRequest) -> Result<BchWorkerResponse, St
             custom_server,
             txid,
             expected_addresses,
+            expected_vout,
             min_sats,
             require_spv_if_confirmed,
         } => {
@@ -748,16 +1016,36 @@ async fn dispatch_request(req: BchWorkerRequest) -> Result<BchWorkerResponse, St
                 fulcrum_worker_ws::get_or_connect_transport(custom_server.as_deref())
                     .await
                     .map_err(|e| e.to_string())?;
-            let verification = verify_payment_to_address(
-                &transport,
-                BchNetwork::Mainnet,
-                &txid,
-                &expected_addresses,
-                min_sats,
-                require_spv_if_confirmed,
-            )
-            .await
-            .map_err(|e| e.to_string())?;
+            let clock = WorkerBchClock;
+            let (verification, hdr_progress) = {
+                let cell = header_chain_cell();
+                let mut guard = cell.lock().await;
+                let chain = ensure_header_chain(&mut guard)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let ver = verify_payment_to_address_with_headers(
+                    &transport,
+                    chain,
+                    &clock,
+                    BchNetwork::Mainnet,
+                    &txid,
+                    &expected_addresses,
+                    min_sats,
+                    expected_vout,
+                    require_spv_if_confirmed,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+                let prog = chain.is_initialized().then(|| chain.status());
+                (ver, prog)
+            };
+            if let Some(st) = hdr_progress {
+                emit_push_event(&BchWorkerPushEvent::HeaderSyncProgress {
+                    verified_height: st.verified_height,
+                    target_height: st.target_height,
+                    synced: st.synced,
+                });
+            }
             Ok(BchWorkerResponse::Verification { verification })
         }
         BchWorkerRequest::PurgeAccountBlobs { base_prefix } => {
@@ -771,6 +1059,11 @@ async fn dispatch_request(req: BchWorkerRequest) -> Result<BchWorkerResponse, St
             let mut guard = cell.lock().await;
             fulcrum_worker_ws::disconnect_fulcrum_ws().await;
             *guard = None;
+            drop(guard);
+            // Release in-memory header ring/LRU cache on logout without deleting persisted IDB headers.
+            let hdr_cell = header_chain_cell();
+            let mut hdr_guard = hdr_cell.lock().await;
+            *hdr_guard = None;
             Ok(BchWorkerResponse::Ok)
         }
     }

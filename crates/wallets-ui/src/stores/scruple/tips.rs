@@ -25,9 +25,9 @@ use nostrblue_protocol::scruple_tips::{
     KIND_SCRUPLE_TIP_CONFIG,
 };
 use nostrblue_protocol::scruple_types::{
-    compute_nullifier, EcashTxKind, EcashTxRecord, ScrupleError, ScrupleWorkerOutcome,
-    ScrupleWorkerRequest, ScrupleWorkerResponse, StoredUnsentTipRecord, TipActivityContext,
-    MAX_SWAP_INPUTS, PK_LEN,
+    compute_nullifier, truncate_utf8_bytes, EcashTxKind, EcashTxRecord, ScrupleError,
+    ScrupleWorkerOutcome, ScrupleWorkerRequest, ScrupleWorkerResponse, StoredUnsentTipRecord,
+    TipActivityContext, MAX_MEMO_LEN, MAX_SWAP_INPUTS, PK_LEN,
 };
 use rand::RngCore;
 
@@ -48,6 +48,53 @@ use crate::stores::{auth_store, relay};
 const TIP_CONFIG_NEGATIVE_COOLDOWN_SECS: u64 = 120;
 const TIP_CONFIG_BATCH_DEBOUNCE_MS: u32 = 200;
 const TIP_CURSOR_OVERLAP_SECS: u64 = 300;
+const MAX_CUSTOM_TIP_RELAYS: usize = 8;
+
+/// Filter and bound custom `kind:10022` tip relay URLs via `is_connectable_relay_url`
+/// (rejecting loopback, private/non-websocket, and duplicate URLs; capped at 8).
+fn filter_connectable_custom_tip_relays(raw_relays: &[String]) -> Vec<RelayUrl> {
+    let mut urls: Vec<RelayUrl> = Vec::new();
+    for raw in raw_relays {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !relay::coverage::is_connectable_relay_url(trimmed) {
+            log::warn!("Skipping non-connectable Scruple tip relay URL: {trimmed}");
+            continue;
+        }
+        if let Ok(url) = RelayUrl::parse(trimmed)
+            && !urls.contains(&url)
+        {
+            urls.push(url);
+            if urls.len() >= MAX_CUSTOM_TIP_RELAYS {
+                break;
+            }
+        }
+    }
+    urls
+}
+
+/// Validate custom `kind:10022` tip relays, register them in the pool with
+/// `RelayCapabilities::GOSSIP`, and kick off bounded parallel connections before
+/// targeted subscription/fetch so custom relays actually receive subscriptions/REQs.
+async fn prepare_custom_tip_relays(
+    client: &nostr_sdk::client::Client,
+    raw_relays: &[String],
+) -> Vec<RelayUrl> {
+    let urls = filter_connectable_custom_tip_relays(raw_relays);
+    for url in &urls {
+        let _ = client
+            .add_relay(url.clone())
+            .capabilities(nostr_sdk::relay::RelayCapabilities::GOSSIP)
+            .await;
+    }
+    let connect_futs = urls
+        .iter()
+        .map(|url| client.try_connect_relay(url.clone(), Duration::from_secs(3)));
+    let _ = futures::future::join_all(connect_futs).await;
+    urls
+}
 
 /// Tracks successfully claimed note keys (`nf:<hex>` or `cm:<hex>`) for the current session so
 /// fabricated events claiming an occupied leaf index can never poison real tips.
@@ -232,12 +279,26 @@ pub fn clear_tip_session_caches() {
         .clear();
 }
 
+/// Returns `true` when the active Scruple wallet session is running inside an isolated
+/// SIP-0003 sub-seed compartment rather than the account's primary Root Wallet.
+pub(crate) fn active_compartment_is_sub_seed() -> bool {
+    dioxus::core::Runtime::try_current().is_some()
+        && SCRUPLE_WALLET
+            .resolve()
+            .active_compartment()
+            .peek()
+            .is_sub_seed()
+}
+
 /// Hydrate the active user's own `kind:10022` tip config after relays connect and attach
-/// the live `kind:9322` incoming tip subscription.
+/// the live `kind:9322` incoming tip subscription (strictly Root Wallet only).
 pub(crate) async fn hydrate_my_tip_config_and_start_live_sub(owner_pubkey: String) {
+    if active_compartment_is_sub_seed() {
+        return;
+    }
     let session_gen = auth_store::session_generation();
     let _ = relay::wait_for_user_relays(Duration::from_secs(8), "scruple_tips_init").await;
-    if !auth_store::session_current(session_gen) {
+    if !auth_store::session_current(session_gen) || active_compartment_is_sub_seed() {
         return;
     }
     if let Ok(Some(cfg)) = fetch_tip_config(&owner_pubkey, true).await
@@ -284,7 +345,9 @@ async fn start_live_tip_subscription(my_pk_hex: String, session_gen: u64) {
             if let Some(cfg) = peek_tip_config(&my_pk_cb) {
                 super::verifier::enqueue_mode2_tip_verification(&[(ev.clone(), cfg)]);
             }
-            if SCRUPLE_WALLET.resolve().prefs().peek().tips_auto_claim {
+            if !active_compartment_is_sub_seed()
+                && SCRUPLE_WALLET.resolve().prefs().peek().tips_auto_claim
+            {
                 crate::platform::spawn::spawn_forever_catch_unwind(
                     "scruple_live_tip_claim",
                     async {
@@ -313,16 +376,14 @@ async fn start_live_tip_subscription(my_pk_hex: String, session_gen: u64) {
 
     // Honor custom `kind:10022` `relay` tags on live subscriptions (`P1-7`) in addition to
     // NIP-65 READ relays so tips published solely to custom tip relays arrive immediately.
-    let custom_relays: Vec<RelayUrl> = SCRUPLE_WALLET
+    let raw_custom_relays: Vec<String> = SCRUPLE_WALLET
         .resolve()
         .my_tip_config()
         .peek()
         .as_ref()
         .map(|cfg| cfg.relays.clone())
-        .unwrap_or_else(|| SCRUPLE_WALLET.resolve().prefs().peek().tip_relays.clone())
-        .into_iter()
-        .filter_map(|r| RelayUrl::parse(&r).ok())
-        .collect();
+        .unwrap_or_else(|| SCRUPLE_WALLET.resolve().prefs().peek().tip_relays.clone());
+    let custom_relays = prepare_custom_tip_relays(&client, &raw_custom_relays).await;
     if !custom_relays.is_empty() {
         let targets: Vec<(RelayUrl, Vec<Filter>)> = custom_relays
             .into_iter()
@@ -513,15 +574,32 @@ pub async fn fetch_tip_config(
         .kind(Kind::Custom(KIND_SCRUPLE_TIP_CONFIG))
         .limit(5);
 
-    let mut events = nostr_client::fetch(filter.clone(), FetchProfile::Fast)
-        .await
-        .unwrap_or_default();
+    let mut events = Vec::new();
+    let mut any_fetch_ok = false;
+    let mut last_err: Option<String> = None;
 
-    if let Some(client) = nostr_client::NOSTR_CLIENT.peek().clone()
-        && let Ok(idx_events) =
-            relay::nip65::fetch_events_from_indexers(&client, filter, Duration::from_secs(4)).await
-    {
-        events.extend(idx_events);
+    match nostr_client::fetch(filter.clone(), FetchProfile::Fast).await {
+        Ok(main_events) => {
+            any_fetch_ok = true;
+            events.extend(main_events);
+        }
+        Err(e) => {
+            last_err = Some(e.to_string());
+        }
+    }
+
+    if let Some(client) = nostr_client::get_client() {
+        match relay::nip65::fetch_events_from_indexers(&client, filter, Duration::from_secs(4))
+            .await
+        {
+            Ok(idx_events) => {
+                any_fetch_ok = true;
+                events.extend(idx_events);
+            }
+            Err(e) => {
+                last_err = Some(e);
+            }
+        }
     }
 
     let newest = events
@@ -542,6 +620,12 @@ pub async fn fetch_tip_config(
         return Ok(Some(cfg));
     }
 
+    if !any_fetch_ok {
+        return Err(last_err.unwrap_or_else(|| {
+            "Failed to query relays and indexers for kind:10022 tip config".to_string()
+        }));
+    }
+
     let until = crate::platform::timestamp::now_secs()
         .saturating_add(TIP_CONFIG_NEGATIVE_COOLDOWN_SECS);
     TIP_CONFIG_NEGATIVE_CACHE
@@ -559,6 +643,12 @@ pub async fn fetch_tip_config(
 pub async fn publish_my_tip_config(
     custom_relays: Option<Vec<String>>,
 ) -> Result<ScrupleTipConfig, String> {
+    if active_compartment_is_sub_seed() {
+        return Err(
+            "Switch back to your Root Wallet before publishing your Nostr kind:10022 tip configuration."
+                .to_string(),
+        );
+    }
     if !*nostr_client::HAS_SIGNER.peek() {
         return Err("Signer not ready; sign in to publish kind:10022".to_string());
     }
@@ -581,6 +671,12 @@ pub async fn publish_my_tip_config(
                 );
             }
         };
+        if snap.subseed_index.is_some() || snap.storage_namespace.is_some() {
+            return Err(
+                "Switch back to your Root Wallet before publishing your Nostr kind:10022 tip configuration."
+                    .to_string(),
+            );
+        }
         let mints: Vec<ScrupleMintEntry> = snap
             .federations
             .iter()
@@ -600,7 +696,10 @@ pub async fn publish_my_tip_config(
     }
 
     // Fetch existing remote `kind:10022` first so we preserve historical `pubkey` / `pubkey_prev`.
-    let remote_existing = fetch_tip_config(&my_pk, true).await.ok().flatten();
+    // Fail closed on relay/indexer fetch errors so transient failures never overwrite rotated keys.
+    let remote_existing = fetch_tip_config(&my_pk, true)
+        .await
+        .map_err(|e| format!("Failed to fetch existing kind:10022 before update: {e}"))?;
     let mut merged_prev_pks: Vec<String> = SCRUPLE_WALLET
         .resolve()
         .prefs()
@@ -763,6 +862,12 @@ pub struct ScrupleProfilePublishResult {
 /// Strictly adheres to `/home/patrick/nips/A3.md` and never writes non-standard
 /// fields to `kind:0`.
 pub async fn publish_my_l1_payto_address(address: &str) -> Result<String, String> {
+    if active_compartment_is_sub_seed() {
+        return Err(
+            "Switch back to your Root Wallet before publishing your public NIP-A3 Scruple L1 address."
+                .to_string(),
+        );
+    }
     if !*nostr_client::HAS_SIGNER.peek() {
         return Err("Sign in with a signer to publish your Scruple address".to_string());
     }
@@ -800,6 +905,12 @@ pub async fn publish_my_scruple_profile(
     publish_ecash_10022: bool,
     l1_address_override: Option<&str>,
 ) -> Result<ScrupleProfilePublishResult, String> {
+    if active_compartment_is_sub_seed() {
+        return Err(
+            "Switch back to your Root Wallet before publishing Nostr receiving addresses."
+                .to_string(),
+        );
+    }
     if !publish_nipa3_l1 && !publish_ecash_10022 {
         return Err("Select at least one Scruple receiving option to publish".to_string());
     }
@@ -890,28 +1001,34 @@ pub struct SendScrupleTipResult {
 /// to their NIP-65 `kind:10002` read relays via DISCOVERY indexers.
 async fn resolve_recipient_tip_relays(config: &ScrupleTipConfig) -> Vec<String> {
     if !config.relays.is_empty() {
-        return config.relays.clone();
+        let valid: Vec<String> = config
+            .relays
+            .iter()
+            .map(|r| r.trim().to_string())
+            .filter(|r| relay::coverage::is_connectable_relay_url(r))
+            .collect();
+        if !valid.is_empty() {
+            return valid;
+        }
     }
     if let Ok(pk) = PublicKey::parse(&config.nostr_pubkey)
         && let Some(client) = nostr_client::NOSTR_CLIENT.peek().clone()
         && let Ok(events) = relay::nip65::fetch_events_from_indexers(
             &client,
-            Filter::new().author(pk).kind(Kind::RelayList).limit(1),
+            Filter::new().author(pk).kind(Kind::RelayList).limit(5),
             Duration::from_secs(4),
         )
         .await
-        && let Some(ev) = events.into_iter().max_by_key(|e| e.created_at)
+        && let Some(ev) = events
+            .into_iter()
+            .filter(|e| e.kind == Kind::RelayList && e.pubkey == pk && e.verify().is_ok())
+            .max_by_key(|e| (e.created_at, std::cmp::Reverse(e.id)))
     {
-        let mut read_relays = Vec::new();
-        for tag in ev.tags.iter() {
-            let s = tag.as_slice();
-            if s.len() >= 2 && s[0] == "r" {
-                let marker = s.get(2).map(String::as_str);
-                if marker.is_none() || marker == Some("read") {
-                    read_relays.push(s[1].clone());
-                }
-            }
-        }
+        let read_relays: Vec<String> = relay::nip65::parse_relay_list_event(&ev)
+            .into_iter()
+            .filter(|r| r.read && relay::coverage::is_connectable_relay_url(&r.url))
+            .map(|r| r.url)
+            .collect();
         if !read_relays.is_empty() {
             return read_relays;
         }
@@ -1035,6 +1152,7 @@ pub async fn send_scruple_tip(req: SendScrupleTipRequest) -> Result<SendScrupleT
                 ));
             }
 
+            let token_memo = truncate_utf8_bytes(&req.comment, MAX_MEMO_LEN);
             let resp = call_scruple_engine_result(
                 ScrupleWorkerRequest::SendEcashP2pk {
                     fed_id_hex: Some(chosen.federation_id.clone()),
@@ -1043,7 +1161,7 @@ pub async fn send_scruple_tip(req: SendScrupleTipRequest) -> Result<SendScrupleT
                     receiver_pk_hex: hex::encode(receiver_pk_bytes),
                     locktime: 0, // irrevocable tip
                     secret_override_hex: Some(hex::encode(secret)),
-                    memo: req.comment.clone(),
+                    memo: token_memo,
                 },
                 |s| {
                     if auth_store::session_current(session_gen) {
@@ -1325,7 +1443,7 @@ pub async fn get_unsent_tip_token(id: &str) -> Result<String, String> {
     .await
     .map_err(|e| e.to_string())?
     {
-        ScrupleWorkerResponse::StoredUnsentTip { record } => Ok(record.token),
+        ScrupleWorkerResponse::StoredUnsentTip { record } => Ok(record.token.clone()),
         _ => Err("Stranded tip not found".to_string()),
     }
 }
@@ -1453,23 +1571,24 @@ pub(crate) async fn sweep_historical_tip_history(
             .unwrap_or_default(),
     );
 
-    let custom_relays: Vec<RelayUrl> = remote_cfg
+    let client_opt = nostr_client::NOSTR_CLIENT.peek().clone();
+    let raw_custom_relays: Vec<String> = remote_cfg
         .map(|cfg| cfg.relays.clone())
-        .unwrap_or_else(|| SCRUPLE_WALLET.resolve().prefs().peek().tip_relays.clone())
-        .into_iter()
-        .filter_map(|r| RelayUrl::parse(&r).ok())
-        .collect();
-    if !custom_relays.is_empty() {
-        let targets: Vec<(RelayUrl, Vec<Filter>)> = custom_relays
-            .into_iter()
-            .map(|u| (u, vec![rx_filter.clone(), tx_filter.clone()]))
-            .collect();
-        if let Ok(extra) = nostr_client::fetch(FetchTarget::Targeted(targets), FetchProfile::Ui).await
-        {
-            events.extend(extra);
+        .unwrap_or_else(|| SCRUPLE_WALLET.resolve().prefs().peek().tip_relays.clone());
+    if let Some(ref client) = client_opt {
+        let custom_relays = prepare_custom_tip_relays(client, &raw_custom_relays).await;
+        if !custom_relays.is_empty() {
+            let targets: Vec<(RelayUrl, Vec<Filter>)> = custom_relays
+                .into_iter()
+                .map(|u| (u, vec![rx_filter.clone(), tx_filter.clone()]))
+                .collect();
+            if let Ok(extra) =
+                nostr_client::fetch(FetchTarget::Targeted(targets), FetchProfile::Ui).await
+            {
+                events.extend(extra);
+            }
         }
     }
-    let client_opt = nostr_client::NOSTR_CLIENT.peek().clone();
     if let Some(client) = client_opt {
         if let Ok(idx_rx) =
             relay::nip65::fetch_events_from_indexers(&client, rx_filter, Duration::from_secs(4))
@@ -1596,6 +1715,9 @@ pub async fn fetch_and_claim_incoming_tips() -> Result<usize, String> {
 pub async fn fetch_and_claim_incoming_tips_with_options(
     ignore_cursor: bool,
 ) -> Result<usize, String> {
+    if active_compartment_is_sub_seed() {
+        return Ok(0);
+    }
     if !*nostr_client::HAS_SIGNER.peek() || !*relay::USER_RELAYS_APPLIED.peek() {
         return Ok(0);
     }
@@ -1616,6 +1738,9 @@ pub async fn fetch_and_claim_incoming_tips_with_options(
         ScrupleWorkerOutcome::Ok {
             response: ScrupleWorkerResponse::SnapshotOpt { snapshot: Some(snap) },
         } => {
+            if snap.subseed_index.is_some() || snap.storage_namespace.is_some() {
+                return Ok(0);
+            }
             let feds: Vec<String> = snap
                 .federations
                 .into_iter()
@@ -1650,24 +1775,25 @@ pub async fn fetch_and_claim_incoming_tips_with_options(
         .unwrap_or_default();
 
     // Also query any explicit `kind:10022` custom tip relays if configured.
-    let custom_relays: Vec<RelayUrl> = SCRUPLE_WALLET
+    let raw_custom_relays: Vec<String> = SCRUPLE_WALLET
         .resolve()
         .my_tip_config()
         .peek()
         .as_ref()
         .map(|cfg| cfg.relays.clone())
-        .unwrap_or_else(|| SCRUPLE_WALLET.resolve().prefs().peek().tip_relays.clone())
-        .into_iter()
-        .filter_map(|r| RelayUrl::parse(&r).ok())
-        .collect();
-    if !custom_relays.is_empty() {
-        let targets: Vec<(RelayUrl, Vec<Filter>)> = custom_relays
-            .into_iter()
-            .map(|u| (u, vec![filter.clone()]))
-            .collect();
-        if let Ok(extra) = nostr_client::fetch(FetchTarget::Targeted(targets), FetchProfile::Ui).await
-        {
-            events.extend(extra);
+        .unwrap_or_else(|| SCRUPLE_WALLET.resolve().prefs().peek().tip_relays.clone());
+    if let Some(client) = nostr_client::get_client() {
+        let custom_relays = prepare_custom_tip_relays(&client, &raw_custom_relays).await;
+        if !custom_relays.is_empty() {
+            let targets: Vec<(RelayUrl, Vec<Filter>)> = custom_relays
+                .into_iter()
+                .map(|u| (u, vec![filter.clone()]))
+                .collect();
+            if let Ok(extra) =
+                nostr_client::fetch(FetchTarget::Targeted(targets), FetchProfile::Ui).await
+            {
+                events.extend(extra);
+            }
         }
     }
 
@@ -1983,5 +2109,29 @@ mod pr0d_tip_tests {
             sample_pending_tip("ev_claimed_new", 3_000, PendingTipStatus::Claimed),
         ];
         assert_eq!(compute_safe_tip_cursor(900, 3_000, &all_claimed), 3_000);
+    }
+
+    #[test]
+    fn filter_connectable_custom_tip_relays_validates_dedups_and_caps() {
+        let raw = vec![
+            "ws://127.0.0.1:7777".to_string(),
+            "http://example.com".to_string(),
+            "wss://relay1.example.com".to_string(),
+            "wss://relay1.example.com/".to_string(),
+            "wss://relay2.example.com".to_string(),
+            "wss://relay3.example.com".to_string(),
+            "wss://relay4.example.com".to_string(),
+            "wss://relay5.example.com".to_string(),
+            "wss://relay6.example.com".to_string(),
+            "wss://relay7.example.com".to_string(),
+            "wss://relay8.example.com".to_string(),
+            "wss://relay9.example.com".to_string(),
+        ];
+        let filtered = filter_connectable_custom_tip_relays(&raw);
+        assert_eq!(filtered.len(), MAX_CUSTOM_TIP_RELAYS);
+        assert!(filtered
+            .iter()
+            .all(|u| u.as_str().starts_with("wss://relay")));
+        assert!(!filtered.iter().any(|u| u.as_str().contains("relay9")));
     }
 }

@@ -8,7 +8,13 @@
 //!   `★ Default` / `Hide empty` toggles, and `UnifiedActivityFeed`.
 
 use dioxus::prelude::*;
+#[cfg(feature = "cashu")]
+use nostrblue_protocol::cashu_types::{
+    cashu_unit_sort_key, format_cashu_amount, format_cashu_amount_short,
+};
 use nostrblue_protocol::nip99_commerce::{format_market_price_compact, format_sats_exact};
+#[cfg(feature = "cashu")]
+use nostrblue_protocol::CompactSortExt;
 
 use super::activity::UnifiedActivityFeed;
 use super::btc_hub::BitcoinSubWallet;
@@ -75,7 +81,12 @@ pub fn PortfolioOverview(
     let (spark_ready, spark_loading, spark_sats) = (false, false, 0u64);
 
     #[cfg(feature = "cashu")]
-    let (cashu_ready, cashu_loading, cashu_sats) = {
+    let (cashu_ready, cashu_loading, cashu_sats, cashu_other_units): (
+        bool,
+        bool,
+        u64,
+        Vec<(String, u64)>,
+    ) = {
         let status = crate::stores::cashu::WALLET_STATUS.read().clone();
         let has_live = matches!(
             status,
@@ -87,17 +98,38 @@ pub fn PortfolioOverview(
             crate::stores::cashu::WalletStatus::Loading
                 | crate::stores::cashu::WalletStatus::Recovering
         );
-        let sats = if has_live {
-            crate::stores::cashu_cdk_bridge::WALLET_BALANCES
-                .read()
-                .available
+        if has_live {
+            let live = crate::stores::cashu_cdk_bridge::WALLET_BALANCES.read();
+            let other: Vec<(String, u64)> = live
+                .non_sat_units()
+                .filter(|b| b.available > 0)
+                .map(|b| (b.unit.clone(), b.available))
+                .collect();
+            (has_live, loading, live.available, other)
         } else {
-            cached.cashu_sats().read().unwrap_or(0)
-        };
-        (has_live, loading, sats)
+            let sats = cached.cashu_sats().read().unwrap_or(0);
+            let mut other: Vec<(String, u64)> = cached
+                .cashu_other_units()
+                .read()
+                .iter()
+                .filter(|(u, amt)| u.as_str() != "sat" && **amt > 0)
+                .map(|(u, amt)| (u.clone(), *amt))
+                .collect();
+            other.sort_compact_by(|a, b| {
+                cashu_unit_sort_key(&a.0)
+                    .cmp(&cashu_unit_sort_key(&b.0))
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+            (has_live, loading, sats, other)
+        }
     };
     #[cfg(not(feature = "cashu"))]
-    let (cashu_ready, cashu_loading, cashu_sats) = (false, false, 0u64);
+    let (cashu_ready, cashu_loading, cashu_sats, cashu_other_units): (
+        bool,
+        bool,
+        u64,
+        Vec<(String, u64)>,
+    ) = (false, false, 0u64, Vec::new());
 
     let nwc_connected = nwc_store::is_connected();
     let nwc_sats = if nwc_connected {
@@ -331,6 +363,24 @@ pub fn PortfolioOverview(
                                         rsx! {}
                                     }
                                 }
+                                {
+                                    #[cfg(feature = "cashu")]
+                                    {
+                                        rsx! {
+                                            for (u, amt) in cashu_other_units.iter() {
+                                                span {
+                                                    key: "hero-cashu-unit-{u}",
+                                                    class: "inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-blue-500/12 text-blue-700 dark:text-blue-300 font-mono text-[11px] font-semibold tabular-nums",
+                                                    "+ {format_cashu_amount(*amt, u)}"
+                                                }
+                                            }
+                                        }
+                                    }
+                                    #[cfg(not(feature = "cashu"))]
+                                    {
+                                        rsx! {}
+                                    }
+                                }
                             } else {
                                 span { class: "font-mono", "Balances masked" }
                             }
@@ -448,6 +498,7 @@ pub fn PortfolioOverview(
                 // Bitcoin Grouped Card (Spark + Cashu + NWC + CLINK)
                 if !hide_empty
                     || total_btc_sats > 0
+                    || !cashu_other_units.is_empty()
                     || spark_ready
                     || spark_loading
                     || cashu_ready
@@ -519,20 +570,46 @@ pub fn PortfolioOverview(
                                 {
                                     #[cfg(feature = "cashu")]
                                     {
-                                        if !hide_empty || cashu_sats > 0 || cashu_ready || cashu_loading {
+                                        if !hide_empty
+                                            || cashu_sats > 0
+                                            || !cashu_other_units.is_empty()
+                                            || cashu_ready
+                                            || cashu_loading
+                                        {
                                             rsx! {
                                                 button {
                                                     r#type: "button",
-                                                    class: "w-full px-4 py-2 flex items-center justify-between hover:bg-accent/40 transition cursor-pointer",
+                                                    class: "w-full px-4 py-2 flex items-center justify-between gap-2 hover:bg-accent/40 transition cursor-pointer",
                                                     onclick: move |_| on_select_asset.call((WalletAssetTab::Bitcoin, Some(BitcoinSubWallet::Cashu))),
-                                                    span { class: "text-muted-foreground", "↳ Cashu eCash" }
-                                                    span { class: "font-mono font-medium tabular-nums text-foreground",
+                                                    span { class: "text-muted-foreground shrink-0", "↳ Cashu eCash" }
+                                                    div { class: "flex flex-wrap items-center justify-end gap-1.5 font-mono font-medium tabular-nums text-foreground",
                                                         if hide_balances {
-                                                            "••••"
-                                                        } else if cashu_loading && cashu_sats == 0 {
-                                                            "Syncing…"
+                                                            span { "••••" }
+                                                        } else if cashu_loading
+                                                            && cashu_sats == 0
+                                                            && cashu_other_units.is_empty()
+                                                        {
+                                                            span { "Syncing…" }
+                                                        } else if cashu_sats == 0 && !cashu_other_units.is_empty() {
+                                                            if let Some((first_u, first_amt)) = cashu_other_units.first() {
+                                                                span { "{format_cashu_amount(*first_amt, first_u)}" }
+                                                            }
+                                                            for (u, amt) in cashu_other_units.iter().skip(1) {
+                                                                span {
+                                                                    key: "row-cashu-unit-{u}",
+                                                                    class: "px-1.5 py-0.5 rounded-full bg-blue-500/12 text-blue-700 dark:text-blue-300 text-[10px] font-semibold",
+                                                                    "+ {format_cashu_amount_short(*amt, u)}"
+                                                                }
+                                                            }
                                                         } else {
-                                                            "{format_sats_exact(cashu_sats)}"
+                                                            span { "{format_sats_exact(cashu_sats)}" }
+                                                            for (u, amt) in cashu_other_units.iter() {
+                                                                span {
+                                                                    key: "row-cashu-unit-{u}",
+                                                                    class: "px-1.5 py-0.5 rounded-full bg-blue-500/12 text-blue-700 dark:text-blue-300 text-[10px] font-semibold",
+                                                                    "+ {format_cashu_amount_short(*amt, u)}"
+                                                                }
+                                                            }
                                                         }
                                                     }
                                                 }

@@ -3,8 +3,9 @@
 
 use dioxus::prelude::*;
 use nostrblue_protocol::nip99_commerce::format_sats_exact;
+use nostrblue_spark::SparkUnclaimedDeposit;
 
-use super::truncate_mid;
+use super::{truncate_mid, SparkDepositClaimModal};
 use crate::components::icons::AlertTriangleIcon;
 use crate::stores::spark::{self, SparkWalletStoreStoreExt, SPARK_WALLET};
 
@@ -20,6 +21,7 @@ pub fn SparkInFlightStrip() -> Element {
 
     let mut deposit_busy = use_signal(|| Option::<String>::None);
     let mut deposit_feedback = use_signal(|| Option::<Result<String, String>>::None);
+    let mut claim_target = use_signal(|| Option::<SparkUnclaimedDeposit>::None);
     let mut refund_target = use_signal(|| Option::<(String, u32)>::None);
     let mut refund_dest = use_signal(String::new);
     let mut refund_fee_rate = use_signal(|| "5".to_string());
@@ -35,6 +37,7 @@ pub fn SparkInFlightStrip() -> Element {
         && last_sync_err.is_none()
         && visible_deposits.is_empty()
         && deposit_feedback.read().is_none()
+        && claim_target.read().is_none()
     {
         return rsx! {};
     }
@@ -114,11 +117,9 @@ pub fn SparkInFlightStrip() -> Element {
                         for dep in visible_deposits.iter() {
                             {
                                 let key = format!("{}:{}", dep.txid, dep.vout);
-                                let txid_claim = dep.txid.clone();
-                                let vout_claim = dep.vout;
+                                let dep_for_claim = dep.clone();
                                 let txid_refund = dep.txid.clone();
                                 let vout_refund = dep.vout;
-                                let key_busy = key.clone();
                                 let is_this_busy = deposit_busy.read().as_deref() == Some(key.as_str());
                                 let is_refund_open = refund_target.read().as_ref()
                                     == Some(&(dep.txid.clone(), dep.vout));
@@ -160,17 +161,10 @@ pub fn SparkInFlightStrip() -> Element {
                                                     disabled: is_this_busy || dep.is_claim_submitted,
                                                     class: "px-2.5 py-1.5 rounded-lg bg-orange-600 hover:bg-orange-700 text-white text-[11px] font-semibold disabled:opacity-50 transition cursor-pointer",
                                                     onclick: move |_| {
-                                                        let tx = txid_claim.clone();
-                                                        let k = key_busy.clone();
-                                                        deposit_busy.set(Some(k));
                                                         deposit_feedback.set(None);
-                                                        spawn(async move {
-                                                            let res = spark::claim_deposit(&tx, vout_claim, 5).await;
-                                                            deposit_feedback.set(Some(res));
-                                                            deposit_busy.set(None);
-                                                        });
+                                                        claim_target.set(Some(dep_for_claim.clone()));
                                                     },
-                                                    if is_this_busy { "Claiming…" } else { "Claim" }
+                                                    "Claim"
                                                 }
                                                 button {
                                                     r#type: "button",
@@ -249,6 +243,17 @@ pub fn SparkInFlightStrip() -> Element {
                             }
                         }
                     }
+                }
+            }
+
+            if let Some(dep) = claim_target.read().clone() {
+                SparkDepositClaimModal {
+                    deposit: dep,
+                    on_claimed: move |msg| {
+                        claim_target.set(None);
+                        deposit_feedback.set(Some(Ok(msg)));
+                    },
+                    on_close: move |_| claim_target.set(None),
                 }
             }
         }

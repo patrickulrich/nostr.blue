@@ -325,6 +325,15 @@ pub(super) fn UnifiedChatListItem(
 }
 
 fn render_row_avatar(row: &UnifiedChatRow) -> Element {
+    // Zero-fetch privacy wall: pending invitations NEVER trigger remote avatar
+    // or image requests from the sidebar before explicit acceptance.
+    if row.is_pending_invite {
+        return rsx! {
+            div { class: "w-11 h-11 rounded-full bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0 font-bold text-sm",
+                LockIcon { class: "w-5 h-5".to_string() }
+            }
+        };
+    }
     match &row.avatar {
         UnifiedChatAvatar::SingleUser(pk) if !pk.is_empty() => {
             let prof = profiles::get_cached_profile_tracked(pk);
@@ -339,7 +348,8 @@ fn render_row_avatar(row: &UnifiedChatRow) -> Element {
             }
         }
         UnifiedChatAvatar::ImageUrl(url)
-            if crate::utils::validation::is_public_media_url(url.trim()) =>
+            if !url.contains('#')
+                && crate::utils::validation::is_public_media_url(url.trim()) =>
         {
             let safe_url = url.trim();
             rsx! {
@@ -350,6 +360,48 @@ fn render_row_avatar(row: &UnifiedChatRow) -> Element {
                 }
             }
         }
+        UnifiedChatAvatar::MultiUser(pks) if !pks.is_empty() => {
+            let pks_slice: Vec<String> = pks.iter().take(2).cloned().collect();
+            rsx! {
+                div { class: "relative w-11 h-11 shrink-0",
+                    for (idx, pk) in pks_slice.into_iter().enumerate() {
+                        {
+                            let prof = profiles::get_cached_profile_tracked(&pk);
+                            let pic = prof.as_ref().and_then(|p| p.picture.clone());
+                            let nm = prof
+                                .as_ref()
+                                .map(|p| p.get_display_name())
+                                .unwrap_or_else(|| crate::utils::truncate_pubkey(&pk));
+                            let pos = if idx == 0 {
+                                "absolute top-0 left-0 w-7 h-7 rounded-full ring-2 ring-background"
+                            } else {
+                                "absolute bottom-0 right-0 w-7 h-7 rounded-full ring-2 ring-background"
+                            };
+                            rsx! {
+                                UserAvatar {
+                                    key: "multi-{idx}-{pk}",
+                                    picture: pic,
+                                    name: nm,
+                                    class: pos.to_string(),
+                                    author_pubkey: Some(pk),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        UnifiedChatAvatar::EncryptedMarmotAvatar {
+            mls_group_id_hex,
+            blob_hash_hex,
+        } if !blob_hash_hex.is_empty() => rsx! {
+            MarmotEncryptedSidebarAvatar {
+                key: "enc-av-{mls_group_id_hex}-{blob_hash_hex}",
+                group_id: mls_group_id_hex.clone(),
+                blob_hash: blob_hash_hex.clone(),
+                title: row.title.clone(),
+            }
+        },
         UnifiedChatAvatar::EncryptedMarmotAvatar { .. } => rsx! {
             div { class: "w-11 h-11 rounded-full bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0 font-bold text-sm",
                 LockIcon { class: "w-5 h-5".to_string() }
@@ -385,6 +437,97 @@ fn render_row_avatar(row: &UnifiedChatRow) -> Element {
                         UsersIcon { class: "w-5 h-5".to_string() }
                     }
                 }
+            }
+        }
+    }
+}
+
+/// Decrypted `0x8002` encrypted Marmot group avatar for accepted `/dms` sidebar rows.
+/// Enforces trusted-Blossom origin gating and cleans up platform object URLs on drop.
+#[component]
+fn MarmotEncryptedSidebarAvatar(
+    group_id: String,
+    blob_hash: String,
+    title: String,
+) -> Element {
+    let mut avatar_src: Signal<Option<(String, bool)>> = use_signal(|| None);
+    let stale = crate::hooks::use_stale_guard();
+
+    use_drop(move || {
+        if let Some((url, true)) = avatar_src.peek().clone() {
+            crate::platform::download::revoke_object_url(Some(&url));
+        }
+    });
+
+    use_effect(use_reactive((&group_id, &blob_hash), move |(gid, hash)| {
+        let stamp = stale.bump();
+        if let Some((old_url, true)) = avatar_src.peek().clone() {
+            crate::platform::download::revoke_object_url(Some(&old_url));
+        }
+        avatar_src.set(None);
+        if hash.is_empty() {
+            return;
+        }
+        // Only auto-fetch `0x8002` sidebar avatars when configured Blossom servers
+        // cover the group's endpoints (or default Blossom fallback).
+        let group_opt = nostrblue_core::lifecycle::MARMOT_GROUPS
+            .peek()
+            .iter()
+            .find(|g| g.mls_group_id_hex.eq_ignore_ascii_case(&gid))
+            .cloned();
+        let Some(group) = group_opt else {
+            return;
+        };
+        if group.pending_confirmation
+            || group.is_removed
+            || group.lifecycle == nostrblue_protocol::marmot_types::GroupLifecycle::Disbanded
+        {
+            return;
+        }
+        let trusted = crate::stores::blossom_store::get_servers();
+        let endpoints_trusted = !group.blossom_endpoints.is_empty()
+            && group.blossom_endpoints.iter().all(|ep| {
+                let ep_norm = ep.trim().trim_end_matches('/').to_ascii_lowercase();
+                trusted
+                    .iter()
+                    .any(|t| t.trim().trim_end_matches('/').to_ascii_lowercase() == ep_norm)
+            });
+        if !endpoints_trusted {
+            return;
+        }
+        spawn(async move {
+            let Some(port) = nostrblue_core::lifecycle::marmot_ui_port() else {
+                return;
+            };
+            if let Ok(Some(av)) = port.fetch_and_decrypt_group_avatar(gid).await {
+                if stale.is_stale(stamp) {
+                    return;
+                }
+                if let Some(url) =
+                    crate::platform::download::create_object_url(&av.bytes, &av.mime_type)
+                {
+                    avatar_src.set(Some((url, true)));
+                } else {
+                    use base64::Engine as _;
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(&av.bytes);
+                    avatar_src.set(Some((format!("data:{};base64,{b64}", av.mime_type), false)));
+                }
+            }
+        });
+    }));
+
+    if let Some((ref src, _)) = *avatar_src.read() {
+        rsx! {
+            img {
+                src: "{src}",
+                alt: "{title}",
+                class: "w-11 h-11 rounded-full object-cover bg-muted shrink-0",
+            }
+        }
+    } else {
+        rsx! {
+            div { class: "w-11 h-11 rounded-full bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0 font-bold text-sm",
+                LockIcon { class: "w-5 h-5".to_string() }
             }
         }
     }

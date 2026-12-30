@@ -94,6 +94,9 @@ const MAX_CBOR_ITEMS: usize = 65_536;
 pub fn cbor_decode(bytes: &[u8]) -> Result<CborValue, String> {
     let mut pos = 0usize;
     let val = cbor_decode_value(bytes, &mut pos, 0)?;
+    if pos != bytes.len() {
+        return Err("CBOR: trailing bytes after root value".into());
+    }
     Ok(val)
 }
 
@@ -430,13 +433,13 @@ pub struct CashuNut10SecretRequest {
 /// Pure-Rust NUT-18 / NUT-26 Cashu Payment Request.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub struct CashuPaymentRequest {
-    #[serde(rename = "i")]
+    #[serde(rename = "i", default, skip_serializing_if = "Option::is_none")]
     pub payment_id: Option<String>,
-    #[serde(rename = "a")]
+    #[serde(rename = "a", default, skip_serializing_if = "Option::is_none")]
     pub amount: Option<u64>,
-    #[serde(rename = "u")]
+    #[serde(rename = "u", default, skip_serializing_if = "Option::is_none")]
     pub unit: Option<String>,
-    #[serde(rename = "s")]
+    #[serde(rename = "s", default, skip_serializing_if = "Option::is_none")]
     pub single_use: Option<bool>,
     #[serde(rename = "m", default, skip_serializing_if = "Vec::is_empty")]
     pub mints: Vec<String>,
@@ -444,7 +447,7 @@ pub struct CashuPaymentRequest {
     pub mint_preferred: Option<bool>,
     #[serde(rename = "sm", default, skip_serializing_if = "Vec::is_empty")]
     pub supported_methods: Vec<CashuSupportedMethod>,
-    #[serde(rename = "d")]
+    #[serde(rename = "d", default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     #[serde(rename = "t", default, skip_serializing_if = "Vec::is_empty")]
     pub transports: Vec<CashuTransport>,
@@ -609,60 +612,80 @@ impl CashuPaymentRequest {
         for (k, v) in entries {
             let Some(key) = k.as_str() else { continue };
             match key {
-                "i" => {
-                    if let Some(s) = v.as_str() {
-                        req.payment_id = Some(s.to_string());
-                    }
-                }
-                "a" => {
-                    if let Some(n) = v.as_u64() {
-                        req.amount = Some(n);
-                    }
-                }
-                "u" => {
-                    if let Some(s) = v.as_str() {
-                        req.unit = Some(s.to_ascii_lowercase());
-                    }
-                }
-                "s" => {
-                    if let Some(b) = v.as_bool() {
-                        req.single_use = Some(b);
-                    }
-                }
-                "m" => {
-                    if let Some(arr) = v.as_array() {
+                "i" => match v {
+                    CborValue::Null => {}
+                    CborValue::Text(s) => req.payment_id = Some(s.clone()),
+                    _ => return Err("creqA 'i' (payment_id) must be a string".into()),
+                },
+                "a" => match v {
+                    CborValue::Null => {}
+                    CborValue::Unsigned(n) => req.amount = Some(*n),
+                    _ => return Err("creqA 'a' (amount) must be an unsigned integer".into()),
+                },
+                "u" => match v {
+                    CborValue::Null => {}
+                    CborValue::Text(s) => req.unit = Some(s.to_ascii_lowercase()),
+                    _ => return Err("creqA 'u' (unit) must be a string".into()),
+                },
+                "s" => match v {
+                    CborValue::Null => {}
+                    CborValue::Bool(b) => req.single_use = Some(*b),
+                    _ => return Err("creqA 's' (single_use) must be a boolean".into()),
+                },
+                "m" => match v {
+                    CborValue::Null => {}
+                    CborValue::Array(arr) => {
                         for item in arr {
                             let s = item.as_str().ok_or("creqA mint must be string")?;
                             req.mints.push(s.to_string());
                         }
                     }
-                }
-                "mp" => {
-                    if let Some(b) = v.as_bool() {
-                        req.mint_preferred = Some(b);
-                    }
-                }
-                "sm" => {
-                    if let Some(arr) = v.as_array() {
+                    _ => return Err("creqA 'm' (mints) must be an array".into()),
+                },
+                "mp" => match v {
+                    CborValue::Null => {}
+                    CborValue::Bool(b) => req.mint_preferred = Some(*b),
+                    _ => return Err("creqA 'mp' (mint_preferred) must be a boolean".into()),
+                },
+                "sm" => match v {
+                    CborValue::Null => {}
+                    CborValue::Array(arr) => {
                         for item in arr {
+                            if item.as_map().is_none() {
+                                return Err("creqA supported_method entry must be a map".into());
+                            }
                             let method = item
                                 .map_get_str("mn")
                                 .and_then(CborValue::as_str)
                                 .ok_or("creqA supported_method missing mn")?
                                 .to_string();
-                            let fee = item.map_get_str("mf").and_then(CborValue::as_u64);
+                            let fee = match item.map_get_str("mf") {
+                                None | Some(CborValue::Null) => None,
+                                Some(CborValue::Unsigned(f)) => Some(*f),
+                                Some(_) => {
+                                    return Err(
+                                        "creqA supported_method 'mf' must be an unsigned integer"
+                                            .into(),
+                                    );
+                                }
+                            };
                             req.supported_methods.push(CashuSupportedMethod { method, fee });
                         }
                     }
-                }
-                "d" => {
-                    if let Some(s) = v.as_str() {
-                        req.description = Some(s.to_string());
-                    }
-                }
-                "t" => {
-                    if let Some(arr) = v.as_array() {
+                    _ => return Err("creqA 'sm' (supported_methods) must be an array".into()),
+                },
+                "d" => match v {
+                    CborValue::Null => {}
+                    CborValue::Text(s) => req.description = Some(s.clone()),
+                    _ => return Err("creqA 'd' (description) must be a string".into()),
+                },
+                "t" => match v {
+                    CborValue::Null => {}
+                    CborValue::Array(arr) => {
                         for item in arr {
+                            if item.as_map().is_none() {
+                                return Err("creqA transport entry must be a map".into());
+                            }
                             let t_str = item
                                 .map_get_str("t")
                                 .and_then(CborValue::as_str)
@@ -674,18 +697,25 @@ impl CashuPaymentRequest {
                                 .ok_or("creqA transport missing a")?
                                 .to_string();
                             let mut tags = Vec::new();
-                            if let Some(g_arr) = item.map_get_str("g").and_then(CborValue::as_array)
-                            {
-                                for row in g_arr {
-                                    if let Some(cells) = row.as_array() {
+                            match item.map_get_str("g") {
+                                None | Some(CborValue::Null) => {}
+                                Some(CborValue::Array(g_arr)) => {
+                                    for row in g_arr {
+                                        let cells = row
+                                            .as_array()
+                                            .ok_or("creqA transport tag row must be an array")?;
                                         let mut r = Vec::with_capacity(cells.len());
                                         for c in cells {
-                                            if let Some(cs) = c.as_str() {
-                                                r.push(cs.to_string());
-                                            }
+                                            let cs = c
+                                                .as_str()
+                                                .ok_or("creqA transport tag element must be a string")?;
+                                            r.push(cs.to_string());
                                         }
                                         tags.push(r);
                                     }
+                                }
+                                Some(_) => {
+                                    return Err("creqA transport 'g' must be an array".into());
                                 }
                             }
                             req.transports.push(CashuTransport {
@@ -695,31 +725,48 @@ impl CashuPaymentRequest {
                             });
                         }
                     }
-                }
-                "nut10" if !matches!(v, CborValue::Null) => {
-                    let kind = v
-                        .map_get_str("k")
-                        .and_then(CborValue::as_str)
-                        .ok_or("creqA nut10 missing k")?
-                        .to_string();
-                    let data = v
-                        .map_get_str("d")
-                        .and_then(CborValue::as_str)
-                        .ok_or("creqA nut10 missing d")?
-                        .to_string();
-                    let tags = v.map_get_str("t").and_then(CborValue::as_array).map(|arr| {
-                        arr.iter()
-                            .filter_map(CborValue::as_array)
-                            .map(|row| {
-                                row.iter()
-                                    .filter_map(CborValue::as_str)
-                                    .map(str::to_string)
-                                    .collect()
-                            })
-                            .collect()
-                    });
-                    req.nut10 = Some(CashuNut10SecretRequest { kind, data, tags });
-                }
+                    _ => return Err("creqA 't' (transports) must be an array".into()),
+                },
+                "nut10" => match v {
+                    CborValue::Null => {}
+                    CborValue::Map(_) => {
+                        let kind = v
+                            .map_get_str("k")
+                            .and_then(CborValue::as_str)
+                            .ok_or("creqA nut10 missing k")?
+                            .to_string();
+                        let data = v
+                            .map_get_str("d")
+                            .and_then(CborValue::as_str)
+                            .ok_or("creqA nut10 missing d")?
+                            .to_string();
+                        let tags = match v.map_get_str("t") {
+                            None | Some(CborValue::Null) => None,
+                            Some(CborValue::Array(arr)) => {
+                                let mut parsed_rows = Vec::with_capacity(arr.len());
+                                for row in arr {
+                                    let cells = row
+                                        .as_array()
+                                        .ok_or("creqA nut10 tag row must be an array")?;
+                                    let mut parsed_cells = Vec::with_capacity(cells.len());
+                                    for cell in cells {
+                                        let s = cell
+                                            .as_str()
+                                            .ok_or("creqA nut10 tag element must be a string")?;
+                                        parsed_cells.push(s.to_string());
+                                    }
+                                    parsed_rows.push(parsed_cells);
+                                }
+                                Some(parsed_rows)
+                            }
+                            Some(_) => {
+                                return Err("creqA nut10 't' must be an array".into());
+                            }
+                        };
+                        req.nut10 = Some(CashuNut10SecretRequest { kind, data, tags });
+                    }
+                    _ => return Err("creqA 'nut10' must be a map".into()),
+                },
                 _ => {}
             }
         }
@@ -958,12 +1005,16 @@ fn decode_nut26_transport(bytes: &[u8]) -> Result<CashuTransport, String> {
                 .flat_map(|(_, vals)| vals.iter())
                 .filter_map(|r| RelayUrl::parse(r).ok())
                 .collect();
-            let nprofile = Nip19Profile::new(pk, relays)
-                .to_bech32()
-                .map_err(|e| format!("Failed to encode nprofile: {e}"))?;
+            let target = if relays.is_empty() {
+                pk.to_bech32()
+                    .map_err(|e| format!("Failed to encode npub: {e}"))?
+            } else {
+                Nip19Profile::new(pk, relays)
+                    .to_bech32()
+                    .map_err(|e| format!("Failed to encode nprofile: {e}"))?
+            };
             let out_tags: Vec<Vec<String>> = tags
                 .into_iter()
-                .filter(|(k, _)| k != "r")
                 .map(|(k, mut vals)| {
                     let mut row = Vec::with_capacity(1 + vals.len());
                     row.push(k);
@@ -973,7 +1024,7 @@ fn decode_nut26_transport(bytes: &[u8]) -> Result<CashuTransport, String> {
                 .collect();
             Ok(CashuTransport {
                 _type: CashuTransportType::Nostr,
-                target: nprofile,
+                target,
                 tags: out_tags,
             })
         }
@@ -1010,7 +1061,7 @@ fn encode_nut26_transport(t: &CashuTransport) -> Result<Vec<u8>, String> {
                 .filter(|p| p.eq_ignore_ascii_case("nostr:"))
                 .map(|_| &raw_target[6..])
                 .unwrap_or(raw_target);
-            let (public_key, mut all_relays) = if let Ok(profile) =
+            let (public_key, raw_profile_relays) = if let Ok(profile) =
                 Nip19Profile::from_bech32(stripped)
             {
                 (
@@ -1033,13 +1084,23 @@ fn encode_nut26_transport(t: &CashuTransport) -> Result<Vec<u8>, String> {
                     t.target
                 ));
             };
+            let mut all_relays: Vec<String> = Vec::new();
+            for relay in raw_profile_relays {
+                if !all_relays.contains(&relay) {
+                    all_relays.push(relay);
+                }
+            }
             write_tlv(&mut out, 0x02, public_key.as_bytes())?;
             for tag in &t.tags {
                 if tag.is_empty() {
                     continue;
                 }
                 if (tag[0] == "relay" || tag[0] == "r") && tag.len() >= 2 {
-                    all_relays.push(tag[1].clone());
+                    for relay in &tag[1..] {
+                        if !all_relays.contains(relay) {
+                            all_relays.push(relay.clone());
+                        }
+                    }
                 } else {
                     write_tlv(&mut out, 0x03, &encode_tag_tuple(tag)?)?;
                 }
@@ -1320,5 +1381,187 @@ mod tests {
             CashuPaymentRequest::from_str(&bech32m_valid).unwrap().amount,
             Some(1000)
         );
+    }
+
+    #[test]
+    fn cbor_decode_rejects_trailing_bytes_and_creqa_rejects_wrong_field_types() {
+        // 1. Trailing garbage bytes after a valid CBOR map must fail.
+        let mut valid_cbor = Vec::new();
+        cbor_encode(
+            &CborValue::Map(vec![(CborValue::Text("a".into()), CborValue::Unsigned(10))]),
+            &mut valid_cbor,
+        );
+        assert!(cbor_decode(&valid_cbor).is_ok());
+        valid_cbor.push(0x00);
+        assert!(cbor_decode(&valid_cbor).is_err());
+
+        // 2. creqA with wrong-typed fields (e.g. string "a", integer "u", string "m", etc.) must fail.
+        let bad_cases = vec![
+            CborValue::Map(vec![(
+                CborValue::Text("a".into()),
+                CborValue::Text("not-a-number".into()),
+            )]),
+            CborValue::Map(vec![(
+                CborValue::Text("i".into()),
+                CborValue::Unsigned(42),
+            )]),
+            CborValue::Map(vec![(
+                CborValue::Text("u".into()),
+                CborValue::Unsigned(1),
+            )]),
+            CborValue::Map(vec![(
+                CborValue::Text("s".into()),
+                CborValue::Text("true".into()),
+            )]),
+            CborValue::Map(vec![(
+                CborValue::Text("m".into()),
+                CborValue::Text("https://mint.example".into()),
+            )]),
+            CborValue::Map(vec![(
+                CborValue::Text("mp".into()),
+                CborValue::Unsigned(1),
+            )]),
+            CborValue::Map(vec![(
+                CborValue::Text("d".into()),
+                CborValue::Bool(true),
+            )]),
+            CborValue::Map(vec![(
+                CborValue::Text("sm".into()),
+                CborValue::Array(vec![CborValue::Map(vec![
+                    (CborValue::Text("mn".into()), CborValue::Text("bolt11".into())),
+                    (CborValue::Text("mf".into()), CborValue::Text("5".into())),
+                ])]),
+            )]),
+            CborValue::Map(vec![(
+                CborValue::Text("t".into()),
+                CborValue::Text("nostr".into()),
+            )]),
+            CborValue::Map(vec![(
+                CborValue::Text("nut10".into()),
+                CborValue::Text("P2PK".into()),
+            )]),
+        ];
+        for bad in bad_cases {
+            let mut raw = Vec::new();
+            cbor_encode(&bad, &mut raw);
+            let creqa = format!("{CREQ_A_PREFIX}{}", URL_SAFE.encode(raw));
+            assert!(
+                CashuPaymentRequest::from_str(&creqa).is_err(),
+                "wrong-typed creqA must be rejected: {bad:?}"
+            );
+        }
+
+        // 3. Explicit CBOR Null for optional fields remains accepted.
+        let null_map = CborValue::Map(vec![
+            (CborValue::Text("i".into()), CborValue::Null),
+            (CborValue::Text("a".into()), CborValue::Unsigned(5)),
+            (CborValue::Text("d".into()), CborValue::Null),
+        ]);
+        let mut raw = Vec::new();
+        cbor_encode(&null_map, &mut raw);
+        let creqa = format!("{CREQ_A_PREFIX}{}", URL_SAFE.encode(raw));
+        let parsed = CashuPaymentRequest::from_str(&creqa).expect("null optional fields accepted");
+        assert_eq!(parsed.amount, Some(5));
+        assert_eq!(parsed.payment_id, None);
+        assert_eq!(parsed.description, None);
+    }
+
+    #[test]
+    fn nut26_nostr_transport_uses_npub_without_relays_preserves_r_tags_and_deduplicates_multi_value_relays()
+    {
+        let keys = nostr::key::Keys::generate();
+        let npub = keys.public_key().to_bech32().expect("npub");
+
+        // 1. Relay-less Nostr transport decodes as npub1... (not nprofile1...).
+        let req_no_relays = CashuPaymentRequest {
+            amount: Some(10),
+            transports: vec![CashuTransport {
+                _type: CashuTransportType::Nostr,
+                target: npub.clone(),
+                tags: vec![vec!["n".into(), "17".into()]],
+            }],
+            ..Default::default()
+        };
+        let encoded_no_relays = req_no_relays.to_creqb_string().expect("encode relay-less");
+        let decoded_no_relays =
+            CashuPaymentRequest::from_str(&encoded_no_relays).expect("decode relay-less");
+        assert_eq!(decoded_no_relays.transports.len(), 1);
+        assert!(
+            decoded_no_relays.transports[0].target.starts_with("npub1"),
+            "relay-less Nostr transport must decode to npub, got {}",
+            decoded_no_relays.transports[0].target
+        );
+        assert_eq!(decoded_no_relays.transports[0].target, npub);
+        assert_eq!(
+            decoded_no_relays.transports[0].tags,
+            vec![vec!["n".to_string(), "17".to_string()]]
+        );
+
+        // 2. Multi-value ["r", r1, r2] + duplicate relays in nprofile/tags:
+        //    - reads ALL values from ["r", r1, r2]
+        //    - deduplicates relays on encode
+        //    - preserves "r" tags on decode
+        //    - re-encodes identically (idempotent roundtrip)
+        let nprofile_with_r1 = Nip19Profile::new(
+            keys.public_key(),
+            vec![RelayUrl::parse("wss://r1.example.com").unwrap()],
+        )
+        .to_bech32()
+        .unwrap();
+        let req_multi = CashuPaymentRequest {
+            amount: Some(25),
+            transports: vec![CashuTransport {
+                _type: CashuTransportType::Nostr,
+                target: nprofile_with_r1,
+                tags: vec![
+                    vec!["n".into(), "17".into()],
+                    vec![
+                        "r".into(),
+                        "wss://r1.example.com".into(),
+                        "wss://r2.example.com".into(),
+                    ],
+                    vec!["relay".into(), "wss://r2.example.com".into(), "wss://r3.example.com".into()],
+                ],
+            }],
+            ..Default::default()
+        };
+        let creqb_1 = req_multi.to_creqb_string().expect("encode multi-relay");
+        let decoded_1 = CashuPaymentRequest::from_str(&creqb_1).expect("decode multi-relay");
+        let profile = Nip19Profile::from_bech32(&decoded_1.transports[0].target).unwrap();
+        assert_eq!(profile.public_key, keys.public_key());
+        let decoded_relays: Vec<String> = profile.relays.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            decoded_relays,
+            vec![
+                "wss://r1.example.com",
+                "wss://r2.example.com",
+                "wss://r3.example.com",
+            ]
+        );
+        // "r" tags must be preserved on decode
+        let r_tag_vals: Vec<&str> = decoded_1.transports[0]
+            .tags
+            .iter()
+            .filter(|t| t.first().map(String::as_str) == Some("r"))
+            .flat_map(|t| t[1..].iter().map(String::as_str))
+            .collect();
+        assert_eq!(
+            r_tag_vals,
+            vec![
+                "wss://r1.example.com",
+                "wss://r2.example.com",
+                "wss://r3.example.com",
+            ]
+        );
+        // Re-encoding decoded_1 (which has BOTH nprofile relays AND preserved "r" tags)
+        // must deduplicate and remain stable.
+        let creqb_2 = decoded_1.to_creqb_string().expect("re-encode stable");
+        assert_eq!(creqb_1, creqb_2);
+    }
+
+    #[test]
+    fn cashu_payment_request_serde_omits_none_fields() {
+        let json = serde_json::to_value(CashuPaymentRequest::default()).unwrap();
+        assert_eq!(json, serde_json::json!({}));
     }
 }

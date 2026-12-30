@@ -51,14 +51,17 @@ pub async fn purge_account_blobs(pubkey_hex: &str) {
 }
 
 #[cfg(feature = "bch_native")]
-pub use native_impl::{delete_account_blobs_native, PlatformBchClock, PlatformBchStorage};
+pub use native_impl::{
+    delete_account_blobs_native, NativeFileHeaderStorage, PlatformBchClock, PlatformBchStorage,
+};
 
 #[cfg(feature = "bch_native")]
 mod native_impl {
+    use std::io::Write;
     use std::path::PathBuf;
 
     use async_trait::async_trait;
-    use nostrblue_bch::{BchClock, BchError, BchResult, BchStorage};
+    use nostrblue_bch::{BchClock, BchError, BchHeaderStorage, BchResult, BchStorage};
 
     use super::sanitize_blob_key;
 
@@ -185,6 +188,106 @@ mod native_impl {
             })
             .await
             .map_err(|e| BchError::Storage(format!("storage delete task failed: {e}")))?
+        }
+    }
+
+    /// Unencrypted chunked binary SPV header store under `data_dir()/bch/headers_mainnet/`.
+    ///
+    /// Strictly isolated from encrypted per-account `NBB1` wallet blobs (`delete_account_blobs_native`
+    /// never touches this subdirectory), writing raw binary files atomically via `.tmp` + `sync_all` + rename.
+    #[derive(Debug, Clone, Default)]
+    pub struct NativeFileHeaderStorage;
+
+    fn headers_dir() -> PathBuf {
+        crate::platform::storage::data_dir()
+            .join("bch")
+            .join("headers_mainnet")
+    }
+
+    fn header_paths(key: &str) -> (PathBuf, PathBuf) {
+        let dir = headers_dir();
+        let safe = sanitize_blob_key(key);
+        let main = dir.join(format!("{safe}.bin"));
+        let tmp = dir.join(format!("{safe}.bin.tmp"));
+        (main, tmp)
+    }
+
+    #[async_trait(?Send)]
+    impl BchHeaderStorage for NativeFileHeaderStorage {
+        async fn load_bytes(&self, key: &str) -> BchResult<Option<Vec<u8>>> {
+            let key = key.to_string();
+            tokio::task::spawn_blocking(move || {
+                let (main, _) = header_paths(&key);
+                match std::fs::read(&main) {
+                    Ok(bytes) => Ok(Some(bytes)),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                    Err(e) => Err(BchError::Storage(format!(
+                        "read BCH header file {}: {e}",
+                        main.display()
+                    ))),
+                }
+            })
+            .await
+            .map_err(|e| BchError::Storage(format!("header load task failed: {e}")))?
+        }
+
+        async fn save_bytes(&self, key: &str, data: &[u8]) -> BchResult<()> {
+            let key = key.to_string();
+            let data = data.to_vec();
+            tokio::task::spawn_blocking(move || {
+                let (main, tmp) = header_paths(&key);
+                if let Some(parent) = main.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| BchError::Storage(format!("create bch headers dir: {e}")))?;
+                }
+                let mut file = std::fs::File::create(&tmp)
+                    .map_err(|e| BchError::Storage(format!("create tmp BCH header file: {e}")))?;
+                file.write_all(&data)
+                    .map_err(|e| BchError::Storage(format!("write tmp BCH header file: {e}")))?;
+                file.sync_all()
+                    .map_err(|e| BchError::Storage(format!("sync tmp BCH header file: {e}")))?;
+                drop(file);
+                std::fs::rename(&tmp, &main).map_err(|e| {
+                    BchError::Storage(format!("atomic rename BCH header file: {e}"))
+                })?;
+                Ok(())
+            })
+            .await
+            .map_err(|e| BchError::Storage(format!("header save task failed: {e}")))?
+        }
+
+        async fn delete_bytes(&self, key: &str) -> BchResult<()> {
+            let key = key.to_string();
+            tokio::task::spawn_blocking(move || {
+                let (main, tmp) = header_paths(&key);
+                for path in [main, tmp] {
+                    if path.exists() {
+                        let _ = std::fs::remove_file(path);
+                    }
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|e| BchError::Storage(format!("header delete task failed: {e}")))?
+        }
+
+        async fn clear_prefix(&self, prefix: &str) -> BchResult<()> {
+            let safe_prefix = sanitize_blob_key(prefix);
+            tokio::task::spawn_blocking(move || {
+                let dir = headers_dir();
+                if let Ok(entries) = std::fs::read_dir(&dir) {
+                    for entry in entries.flatten() {
+                        let name = entry.file_name();
+                        let name_str = name.to_string_lossy();
+                        if safe_prefix.is_empty() || name_str.starts_with(&safe_prefix) {
+                            let _ = std::fs::remove_file(entry.path());
+                        }
+                    }
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|e| BchError::Storage(format!("header clear_prefix task failed: {e}")))?
         }
     }
 }

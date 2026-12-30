@@ -1,7 +1,6 @@
 //! Wallet Health Modal Component
 //!
 //! Shows detailed wallet health info and recovery options for stuck proofs.
-use nostrblue_protocol::CompactSortExt;
 use crate::components::icons::{AlertTriangleIcon, ClockIcon, InfoIcon};
 use crate::components::modal::{Modal, ModalBody, ModalFooter, ModalHeader};
 use crate::stores::cashu::proof_recovery::{
@@ -9,14 +8,29 @@ use crate::stores::cashu::proof_recovery::{
     RESERVED_TIMEOUT_SECS,
 };
 use crate::stores::cashu::types::ProofState;
-use crate::utils::format_sats_with_separator;
+use crate::stores::cashu_cdk_bridge::WALLET_BALANCES;
 use dioxus::prelude::*;
+use nostrblue_protocol::cashu_types::{format_cashu_amount, normalize_cashu_unit};
+use nostrblue_protocol::CompactSortExt;
 use std::collections::HashMap;
-/// A group of stuck proofs from the same mint and transaction
+/// A group of stuck proofs from the same mint, unit, and transaction
 struct ProofGroup {
     mint_url: String,
+    unit: String,
     transaction_id: Option<u64>,
     proofs: Vec<StuckProofInfo>,
+}
+
+fn format_unit_summary(by_unit: &[(String, u64)], sat_fallback: u64) -> String {
+    if !by_unit.is_empty() {
+        by_unit
+            .iter()
+            .map(|(u, amt)| format_cashu_amount(*amt, u))
+            .collect::<Vec<_>>()
+            .join(" · ")
+    } else {
+        format_cashu_amount(sat_fallback, "sat")
+    }
 }
 /// Format a duration in seconds as a human-readable string
 fn format_duration(secs: u64) -> String {
@@ -42,22 +56,25 @@ fn format_duration(secs: u64) -> String {
         }
     }
 }
-/// Group stuck proofs by mint URL and transaction ID
-///
-/// Groups by (mint_url, transaction_id) to prevent proofs from different mints
-/// with the same transaction_id from being incorrectly merged.
+/// Group stuck proofs by `(mint_url, unit, transaction_id)` so proofs in
+/// different currency units are never summed together.
 fn group_by_transaction(proofs: &[StuckProofInfo]) -> Vec<ProofGroup> {
-    let mut groups: HashMap<(String, Option<u64>), Vec<StuckProofInfo>> = HashMap::new();
+    let mut groups: HashMap<(String, String, Option<u64>), Vec<StuckProofInfo>> = HashMap::new();
     for proof in proofs {
         groups
-            .entry((proof.mint_url.clone(), proof.transaction_id))
+            .entry((
+                proof.mint_url.clone(),
+                normalize_cashu_unit(&proof.unit),
+                proof.transaction_id,
+            ))
             .or_default()
             .push(proof.clone());
     }
     let mut result: Vec<_> = groups
         .into_iter()
-        .map(|((mint_url, transaction_id), proofs)| ProofGroup {
+        .map(|((mint_url, unit, transaction_id), proofs)| ProofGroup {
             mint_url,
+            unit,
             transaction_id,
             proofs,
         })
@@ -105,8 +122,15 @@ fn remaining_until_recovery(proofs: &[StuckProofInfo]) -> Option<u64> {
 }
 /// Transaction group within the modal
 #[component]
-fn TransactionGroup(transaction_id: Option<u64>, proofs: Vec<StuckProofInfo>) -> Element {
-    let total: u64 = proofs.iter().map(|p| p.amount).sum();
+fn TransactionGroup(
+    unit: String,
+    transaction_id: Option<u64>,
+    proofs: Vec<StuckProofInfo>,
+) -> Element {
+    let total: u64 = proofs
+        .iter()
+        .map(|p| p.amount)
+        .fold(0u64, u64::saturating_add);
     let urgency = proofs
         .iter()
         .map(|p| p.urgency)
@@ -139,14 +163,14 @@ fn TransactionGroup(transaction_id: Option<u64>, proofs: Vec<StuckProofInfo>) ->
                         }
                     }
                 }
-                span { class: "font-mono text-sm tabular-nums", "{format_sats_with_separator(total)} sats" }
+                span { class: "font-mono text-sm tabular-nums", "{format_cashu_amount(total, &unit)}" }
             }
             div { class: "space-y-1 text-sm text-muted-foreground",
                 for proof in proofs.iter() {
                     div {
                         key: "{proof.hashed_id}",
                         class: "flex justify-between pl-4",
-                        span { "{format_sats_with_separator(proof.amount)} - {proof.state:?}" }
+                        span { class: "font-mono tabular-nums", "{format_cashu_amount(proof.amount, &proof.unit)} - {proof.state:?}" }
                         span { "{format_duration(proof.stuck_duration_secs)}" }
                     }
                 }
@@ -215,18 +239,20 @@ pub fn WalletHealthModal(open: Signal<bool>, on_close: EventHandler<()>) -> Elem
                 return;
             }
             let msg = if result.recovered_count > 0 {
-                if result.recovered_value > 0 {
+                if !result.recovered_by_unit.is_empty() || result.recovered_value > 0 {
                     format!(
-                        "Recovered {} item(s) ({} sats)",
-                        result.recovered_count, result.recovered_value,
+                        "Recovered {} item(s) ({})",
+                        result.recovered_count,
+                        format_unit_summary(&result.recovered_by_unit, result.recovered_value),
                     )
                 } else {
                     format!("Recovered {} item(s)", result.recovered_count)
                 }
             } else if result.spent_count > 0 && result.errors.is_empty() {
                 format!(
-                    "Cleaned {} spent proof(s) ({} sats)",
-                    result.spent_count, result.spent_value,
+                    "Cleaned {} spent proof(s) ({})",
+                    result.spent_count,
+                    format_unit_summary(&result.spent_by_unit, result.spent_value),
                 )
             } else if !result.errors.is_empty() {
                 let display = if result.errors.len() <= 3 {
@@ -263,25 +289,44 @@ pub fn WalletHealthModal(open: Signal<bool>, on_close: EventHandler<()>) -> Elem
             ModalBody {
                 div { class: "min-w-[320px] max-w-md max-h-[65vh] overflow-y-auto scrollbar-styled pr-1",
                     div { class: "space-y-2 mb-6",
-                        div { class: "flex justify-between",
-                            span { class: "text-muted-foreground", "Spendable" }
-                            span { class: "font-mono tabular-nums",
-                                "{format_sats_with_separator(health.spendable_balance)} sats"
-                            }
-                        }
-                        if health.pending_count > 0 {
-                            div { class: "flex justify-between text-amber-600 dark:text-amber-400",
-                                span { "Pending ({health.pending_count} proofs)" }
-                                span { class: "font-mono tabular-nums",
-                                    "{format_sats_with_separator(health.pending_balance)} sats"
+                        {
+                            let wallet_bals = WALLET_BALANCES.read().clone();
+                            let spendable_units: Vec<(String, u64)> = wallet_bals
+                                .by_unit
+                                .iter()
+                                .filter(|b| b.available > 0)
+                                .map(|b| (b.unit.clone(), b.available))
+                                .collect();
+                            let spendable_display =
+                                format_unit_summary(&spendable_units, health.spendable_balance);
+                            let pending_display = format_unit_summary(
+                                &health.pending_by_unit,
+                                health.pending_balance,
+                            );
+                            let stuck_display =
+                                format_unit_summary(&health.stuck_by_unit, health.stuck_balance);
+                            rsx! {
+                                div { class: "flex justify-between gap-2",
+                                    span { class: "text-muted-foreground", "Spendable" }
+                                    span { class: "font-mono tabular-nums text-right",
+                                        "{spendable_display}"
+                                    }
                                 }
-                            }
-                        }
-                        if health.stuck_count > 0 {
-                            div { class: "flex justify-between text-destructive",
-                                span { "Stuck ({health.stuck_count} proofs)" }
-                                span { class: "font-mono tabular-nums",
-                                    "{format_sats_with_separator(health.stuck_balance)} sats"
+                                if health.pending_count > 0 {
+                                    div { class: "flex justify-between gap-2 text-amber-600 dark:text-amber-400",
+                                        span { "Pending ({health.pending_count} proofs)" }
+                                        span { class: "font-mono tabular-nums text-right",
+                                            "{pending_display}"
+                                        }
+                                    }
+                                }
+                                if health.stuck_count > 0 {
+                                    div { class: "flex justify-between gap-2 text-destructive",
+                                        span { "Stuck ({health.stuck_count} proofs)" }
+                                        span { class: "font-mono tabular-nums text-right",
+                                            "{stuck_display}"
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -321,7 +366,7 @@ pub fn WalletHealthModal(open: Signal<bool>, on_close: EventHandler<()>) -> Elem
                                                     }
                                                 }
                                                 span { class: "font-mono text-sm tabular-nums shrink-0",
-                                                    "{format_sats_with_separator(send.amount_sats)} sats"
+                                                    "{format_cashu_amount(send.amount_sats, &send.unit)}"
                                                 }
                                             }
                                             if let Some(ref memo) = send.memo {
@@ -345,14 +390,14 @@ pub fn WalletHealthModal(open: Signal<bool>, on_close: EventHandler<()>) -> Elem
                                                             crate::platform::spawn::spawn_forever_catch_unwind(
                                                                 "cashu_reclaim_bearer_send",
                                                                 async move {
-                                                                    let res = proof_recovery::reclaim_bearer_send(&mint, op_id).await;
+                                                                    let res = proof_recovery::reclaim_bearer_send_with_unit(&mint, op_id).await;
                                                                     if !crate::stores::auth_store::session_current(session_gen) {
                                                                         return;
                                                                     }
                                                                     let msg = match res {
-                                                                        Ok(sats) => format!(
-                                                                            "Reclaimed {} sats back into your wallet",
-                                                                            format_sats_with_separator(sats)
+                                                                        Ok((amount, unit)) => format!(
+                                                                            "Reclaimed {} back into your wallet",
+                                                                            format_cashu_amount(amount, &unit)
                                                                         ),
                                                                         Err(e) => format!("Reclaim failed: {}", e),
                                                                     };
@@ -433,12 +478,17 @@ pub fn WalletHealthModal(open: Signal<bool>, on_close: EventHandler<()>) -> Elem
                             for (idx , group) in grouped.iter().enumerate() {
                                 {
                                     let group_key = match group.transaction_id {
-                                        Some(tx_id) => format!("{}_tx_{}", group.mint_url, tx_id),
-                                        None => format!("{}_idx_{}", group.mint_url, idx),
+                                        Some(tx_id) => {
+                                            format!("{}_{}_tx_{}", group.mint_url, group.unit, tx_id)
+                                        }
+                                        None => {
+                                            format!("{}_{}_idx_{}", group.mint_url, group.unit, idx)
+                                        }
                                     };
                                     rsx! {
                                         TransactionGroup {
                                             key: "{group_key}",
+                                            unit: group.unit.clone(),
                                             transaction_id: group.transaction_id,
                                             proofs: group.proofs.clone(),
                                         }

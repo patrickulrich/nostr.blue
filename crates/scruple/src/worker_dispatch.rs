@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 
+use nostrblue_protocol::nips::scruple_multisig_qr as msqr;
 use nostrblue_protocol::scruple_types as proto;
 use scruple_cash_core::{
     FederationInfo, FederationStatus, Hash32, MeltSpeed, MeltState, MerkleRootResponse,
@@ -22,11 +23,18 @@ use crate::ecash::{
     StoredUnsentTipRecord, TipActivityContext, DEFAULT_RESTORE_GAP_LIMIT,
 };
 use crate::error::ScrupleError;
+use crate::onchain::multisig_qr::{
+    cosign_request_from_partial_tx, create_signed_key_share, create_signed_pairing_response,
+    final_payload_from_multisig_vault, multisig_vault_from_final_payload, onchain_role_from_proto,
+    partial_tx_from_cosign_request, proto_network_from_core, validate_final_vault_pubkeys,
+    verify_key_share_compat, verify_pairing_response_compat, EphemeralBackupKey,
+};
 use crate::onchain::{
     AddressHistoryEntry, DoubleSpendProofSummary, ElectrumClient, FeeRatePresets, L1BalanceSummary,
-    L1FeeEstimate, L1PaymentVerification, MultisigVaultSummary, OnChainSendResult, OutPoint,
-    PartialTxInspection, PartialTxOutputInspection, PartialTxSigProgress, PendingBroadcastTx,
-    PendingTxStatus, ScrupleOnChainEngine, SpendableUtxo, Transaction, verify_tx_merkle_inclusion,
+    L1FeeEstimate, L1PaymentVerification, MultisigVault, MultisigVaultSummary, OnChainSendResult,
+    OutPoint, PartialTx, PartialTxInspection, PartialTxOutputInspection, PartialTxSigProgress,
+    PendingBroadcastTx, PendingTxStatus, ScrupleOnChainEngine, SpendableUtxo, Transaction,
+    verify_tx_merkle_inclusion,
 };
 use crate::traits::{ScrupleClock, ScrupleStorage, ScrupleTransport, StarkProverBackend};
 use crate::DEFAULT_FEDERATION_URL;
@@ -222,6 +230,9 @@ fn to_proto_fed_balance(b: FederationBalance) -> proto::FederationBalance {
         standard_confirmations: b.standard_confirmations,
         needs_consolidation: b.needs_consolidation,
         max_single_send_grains: b.max_single_send_grains,
+        supported_lock_tags: b.supported_lock_tags,
+        htlc_preimage_disclosure: b.htlc_preimage_disclosure,
+        synced_epoch_timestamp: b.synced_epoch_timestamp,
     }
 }
 
@@ -258,6 +269,7 @@ fn to_proto_send_result(r: SendResult) -> proto::SendResult {
         change_grains: r.change_grains,
         fed_id_hex: r.fed_id_hex,
         request_id: r.swap.request_id,
+        outgoing_id: r.outgoing_id,
     }
 }
 
@@ -303,46 +315,48 @@ fn to_proto_restore(r: RestoreSummary) -> proto::RestoreSummary {
         total_hints_found: r.total_hints_found,
         unspent_notes_restored: r.unspent_notes_restored,
         restored_balance_grains: r.restored_balance_grains,
+        unclaimed_sent_tokens_restored: r.unclaimed_sent_tokens_restored,
+        unclaimed_sent_grains: r.unclaimed_sent_grains,
         next_counters: r.next_counters,
     }
 }
 
-fn to_proto_unsent_tip(r: StoredUnsentTipRecord) -> proto::StoredUnsentTipRecord {
+fn to_proto_unsent_tip(mut r: StoredUnsentTipRecord) -> proto::StoredUnsentTipRecord {
     proto::StoredUnsentTipRecord {
-        id: r.id,
-        recipient_pubkey: r.recipient_pubkey,
-        fed_id: r.fed_id,
+        id: std::mem::take(&mut r.id),
+        recipient_pubkey: std::mem::take(&mut r.recipient_pubkey),
+        fed_id: std::mem::take(&mut r.fed_id),
         amount_grains: r.amount_grains,
-        comment: r.comment,
-        token: r.token,
-        salt_hex: r.salt_hex,
-        gateway_url: r.gateway_url,
+        comment: std::mem::take(&mut r.comment),
+        token: std::mem::take(&mut r.token),
+        salt_hex: std::mem::take(&mut r.salt_hex),
+        gateway_url: std::mem::take(&mut r.gateway_url),
         locktime: r.locktime,
         anonymous: r.anonymous,
         created_at: r.created_at,
-        last_error: r.last_error,
-        target_event_id: r.target_event_id,
-        target_coordinate: r.target_coordinate,
+        last_error: std::mem::take(&mut r.last_error),
+        target_event_id: std::mem::take(&mut r.target_event_id),
+        target_coordinate: std::mem::take(&mut r.target_coordinate),
         target_kind: r.target_kind,
     }
 }
 
-fn from_proto_unsent_tip(r: proto::StoredUnsentTipRecord) -> StoredUnsentTipRecord {
+fn from_proto_unsent_tip(mut r: proto::StoredUnsentTipRecord) -> StoredUnsentTipRecord {
     StoredUnsentTipRecord {
-        id: r.id,
-        recipient_pubkey: r.recipient_pubkey,
-        fed_id: r.fed_id,
+        id: std::mem::take(&mut r.id),
+        recipient_pubkey: std::mem::take(&mut r.recipient_pubkey),
+        fed_id: std::mem::take(&mut r.fed_id),
         amount_grains: r.amount_grains,
-        comment: r.comment,
-        token: r.token,
-        salt_hex: r.salt_hex,
-        gateway_url: r.gateway_url,
+        comment: std::mem::take(&mut r.comment),
+        token: std::mem::take(&mut r.token),
+        salt_hex: std::mem::take(&mut r.salt_hex),
+        gateway_url: std::mem::take(&mut r.gateway_url),
         locktime: r.locktime,
         anonymous: r.anonymous,
         created_at: r.created_at,
-        last_error: r.last_error,
-        target_event_id: r.target_event_id,
-        target_coordinate: r.target_coordinate,
+        last_error: std::mem::take(&mut r.last_error),
+        target_event_id: std::mem::take(&mut r.target_event_id),
+        target_coordinate: std::mem::take(&mut r.target_coordinate),
         target_kind: r.target_kind,
     }
 }
@@ -564,7 +578,7 @@ fn parse_pk83_hex(s: &str) -> Result<[u8; PK_LEN], proto::ScrupleError> {
 
 #[derive(Default)]
 struct ObserverCache {
-    fed_cache: HashMap<String, FederationInfo>,
+    fed_cache: HashMap<String, (FederationInfo, Vec<String>)>,
     fed_order: VecDeque<String>,
     subtree_cache: HashMap<(String, u32, u32), (MerkleRootResponse, MerkleSubtreeResponse)>,
     subtree_order: VecDeque<(String, u32, u32)>,
@@ -622,6 +636,195 @@ fn build_observer_url(
 // Unified ScrupleEngineHost
 // ============================================================================
 
+enum CompartmentSeedMode<'a> {
+    Root {
+        mnemonic: &'a str,
+    },
+    DerivedSubSeed {
+        mnemonic: &'a str,
+        subseed_index: u32,
+    },
+    ImportedSubSeedToken {
+        token: &'a str,
+    },
+}
+
+struct ResolvedCompartment<'a> {
+    seed_mode: CompartmentSeedMode<'a>,
+    keys: proto::ScrupleVaultKeySet,
+}
+
+fn resolve_compartment<'a>(
+    owner_pubkey: &str,
+    mnemonic: &'a str,
+    subseed_index: Option<u32>,
+    subseed_token: Option<&'a str>,
+    storage_namespace: Option<&str>,
+) -> Result<ResolvedCompartment<'a>, proto::ScrupleError> {
+    // Do NOT trim `subseed_token`: SIP-0003 §3.4 strictly rejects surrounding whitespace.
+    let active_token = subseed_token.filter(|s| !s.is_empty());
+    let explicit_ns = proto::validate_storage_namespace(storage_namespace)?;
+
+    if active_token.is_some() && subseed_index.is_some() {
+        return Err(proto::ScrupleError::InvalidArgument(
+            "cannot specify both subseed_index and subseed_token".into(),
+        ));
+    }
+
+    if let Some(tok) = active_token {
+        let (idx, _) = decode_sip0003_sub_seed_token(tok).map_err(to_proto_error)?;
+        let effective_ns = explicit_ns.unwrap_or_else(|| format!("sub{idx}"));
+        let keys = proto::scruple_vault_keys(owner_pubkey, Some(&effective_ns))?;
+        return Ok(ResolvedCompartment {
+            seed_mode: CompartmentSeedMode::ImportedSubSeedToken { token: tok },
+            keys,
+        });
+    }
+
+    if let Some(idx) = subseed_index {
+        if idx == 0 {
+            return Err(proto::ScrupleError::InvalidArgument(
+                "SIP-0003 subseed_index must be >= 1".into(),
+            ));
+        }
+        let effective_ns = explicit_ns.unwrap_or_else(|| format!("sub{idx}"));
+        let keys = proto::scruple_vault_keys(owner_pubkey, Some(&effective_ns))?;
+        return Ok(ResolvedCompartment {
+            seed_mode: CompartmentSeedMode::DerivedSubSeed {
+                mnemonic,
+                subseed_index: idx,
+            },
+            keys,
+        });
+    }
+
+    if explicit_ns.is_some() {
+        return Err(proto::ScrupleError::InvalidArgument(
+            "storage_namespace cannot be set for the primary root wallet compartment".into(),
+        ));
+    }
+    let keys = proto::scruple_vault_keys(owner_pubkey, None)?;
+    Ok(ResolvedCompartment {
+        seed_mode: CompartmentSeedMode::Root { mnemonic },
+        keys,
+    })
+}
+
+async fn open_ecash_for_compartment<T, S, P, C>(
+    seed_mode: &CompartmentSeedMode<'_>,
+    storage_key: String,
+    transport: Arc<T>,
+    storage: Arc<S>,
+    prover: Arc<P>,
+    clock: Arc<C>,
+) -> crate::error::ScrupleResult<ScrupleEcashEngine<T, S, P, C>>
+where
+    T: ScrupleTransport,
+    S: ScrupleStorage,
+    P: StarkProverBackend,
+    C: ScrupleClock,
+{
+    match seed_mode {
+        CompartmentSeedMode::Root { mnemonic } => {
+            ScrupleEcashEngine::open_from_mnemonic(
+                mnemonic,
+                Network::Mainnet,
+                storage_key,
+                transport,
+                storage,
+                prover,
+                clock,
+            )
+            .await
+        }
+        CompartmentSeedMode::DerivedSubSeed {
+            mnemonic,
+            subseed_index,
+        } => {
+            ScrupleEcashEngine::open_from_mnemonic_with_subseed(
+                mnemonic,
+                Some(*subseed_index),
+                Network::Mainnet,
+                storage_key,
+                transport,
+                storage,
+                prover,
+                clock,
+            )
+            .await
+        }
+        CompartmentSeedMode::ImportedSubSeedToken { token } => {
+            ScrupleEcashEngine::open_from_sub_seed_token(
+                token,
+                Network::Mainnet,
+                storage_key,
+                transport,
+                storage,
+                prover,
+                clock,
+            )
+            .await
+        }
+    }
+}
+
+async fn open_onchain_for_compartment<T, S, C>(
+    seed_mode: &CompartmentSeedMode<'_>,
+    storage_key: String,
+    electrum_url: Option<&str>,
+    transport: Arc<T>,
+    storage: Arc<S>,
+    clock: Arc<C>,
+) -> crate::error::ScrupleResult<ScrupleOnChainEngine<T, S, C>>
+where
+    T: ScrupleTransport,
+    S: ScrupleStorage,
+    C: ScrupleClock,
+{
+    match seed_mode {
+        CompartmentSeedMode::Root { mnemonic } => {
+            ScrupleOnChainEngine::open_from_mnemonic(
+                mnemonic,
+                Network::Mainnet,
+                storage_key,
+                electrum_url,
+                transport,
+                storage,
+                clock,
+            )
+            .await
+        }
+        CompartmentSeedMode::DerivedSubSeed {
+            mnemonic,
+            subseed_index,
+        } => {
+            ScrupleOnChainEngine::open_from_mnemonic_with_subseed(
+                mnemonic,
+                Some(*subseed_index),
+                Network::Mainnet,
+                storage_key,
+                electrum_url,
+                transport,
+                storage,
+                clock,
+            )
+            .await
+        }
+        CompartmentSeedMode::ImportedSubSeedToken { token } => {
+            ScrupleOnChainEngine::open_from_sub_seed_token(
+                token,
+                Network::Mainnet,
+                storage_key,
+                electrum_url,
+                transport,
+                storage,
+                clock,
+            )
+            .await
+        }
+    }
+}
+
 struct ActiveEngines<T, S, P, C>
 where
     T: ScrupleTransport,
@@ -629,6 +832,8 @@ where
     C: ScrupleClock,
 {
     owner_pubkey: String,
+    storage_namespace: Option<String>,
+    is_imported_subseed: bool,
     ecash: ScrupleEcashEngine<T, S, P, C>,
     onchain: ScrupleOnChainEngine<T, S, C>,
 }
@@ -641,11 +846,15 @@ where
     C: ScrupleClock,
 {
     transport: Arc<T>,
+    electrum_transport: Arc<T>,
     storage: Arc<S>,
     prover: Arc<P>,
     clock: Arc<C>,
     active: Option<ActiveEngines<T, S, P, C>>,
     observer: ObserverCache,
+    /// Strictly volatile RAM-only paper-backup keys created during local multisig vault setup.
+    /// Zeroized on drop, cleared on `Shutdown`/`clear_active`/`ClearEphemeralBackupKeys`.
+    ephemeral_backups: Vec<EphemeralBackupKey>,
 }
 
 impl<T, S, P, C> ScrupleEngineHost<T, S, P, C>
@@ -656,19 +865,36 @@ where
     C: ScrupleClock,
 {
     pub fn new(transport: Arc<T>, storage: Arc<S>, prover: Arc<P>, clock: Arc<C>) -> Self {
+        let electrum_transport = Arc::clone(&transport);
+        Self::new_with_electrum_transport(transport, electrum_transport, storage, prover, clock)
+    }
+
+    /// Construct a host with distinct transports for untrusted eCash/observer gateways
+    /// (blocking loopback SSRF unconditionally) and user-configured L1 Electrum JSON-RPC
+    /// servers (permitting self-hosted local `scruple-electrum` nodes).
+    pub fn new_with_electrum_transport(
+        ecash_transport: Arc<T>,
+        electrum_transport: Arc<T>,
+        storage: Arc<S>,
+        prover: Arc<P>,
+        clock: Arc<C>,
+    ) -> Self {
         Self {
-            transport,
+            transport: ecash_transport,
+            electrum_transport,
             storage,
             prover,
             clock,
             active: None,
             observer: ObserverCache::default(),
+            ephemeral_backups: Vec::new(),
         }
     }
 
     pub fn clear_active(&mut self) {
         self.active = None;
         self.observer.clear();
+        self.ephemeral_backups.clear();
     }
 
     pub fn active_owner_pubkey(&self) -> Option<&str> {
@@ -706,10 +932,12 @@ where
 
     fn project_active(&mut self) -> Option<Box<proto::ScrupleProjectedSnapshot>> {
         let pair = self.active.as_mut()?;
-        Some(Box::new(project_snapshot(
+        Some(Box::new(project_snapshot_with_compartment(
             &pair.owner_pubkey,
             &pair.ecash,
             &mut pair.onchain,
+            pair.storage_namespace.clone(),
+            pair.is_imported_subseed,
         )))
     }
 
@@ -807,66 +1035,36 @@ where
                 skip_mint_quote_ids,
                 subseed_index,
                 subseed_token,
+                storage_namespace,
             } => {
                 let owner_pubkey = owner_pubkey.trim().to_ascii_lowercase();
+                let compartment = resolve_compartment(
+                    &owner_pubkey,
+                    &mnemonic,
+                    subseed_index,
+                    subseed_token.as_deref(),
+                    storage_namespace.as_deref(),
+                )
+                .map_err(|e| (e, false))?;
+
                 self.storage.reconcile_orphaned_restore_staging(&owner_pubkey).await;
 
-                let onchain_key = format!("scruple_onchain_{owner_pubkey}");
-                let trimmed_subseed_token = subseed_token
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-
-                let mut ecash = if let Some(tok) = trimmed_subseed_token {
-                    let (idx, _) = decode_sip0003_sub_seed_token(tok)
-                        .map_err(|e| (to_proto_error(e), false))?;
-                    let ecash_key = format!("scruple_ecash_{owner_pubkey}_sub{idx}");
-                    ScrupleEcashEngine::open_from_sub_seed_token(
-                        tok,
-                        Network::Mainnet,
-                        ecash_key,
-                        Arc::clone(&self.transport),
-                        Arc::clone(&self.storage),
-                        Arc::clone(&self.prover),
-                        Arc::clone(&self.clock),
-                    )
-                    .await
-                    .map_err(|e| (to_proto_error(e), false))?
-                } else if let Some(idx) = subseed_index {
-                    let ecash_key = format!("scruple_ecash_{owner_pubkey}_sub{idx}");
-                    ScrupleEcashEngine::open_from_mnemonic_with_subseed(
-                        &mnemonic,
-                        Some(idx),
-                        Network::Mainnet,
-                        ecash_key,
-                        Arc::clone(&self.transport),
-                        Arc::clone(&self.storage),
-                        Arc::clone(&self.prover),
-                        Arc::clone(&self.clock),
-                    )
-                    .await
-                    .map_err(|e| (to_proto_error(e), false))?
-                } else {
-                    let ecash_key = format!("scruple_ecash_{owner_pubkey}");
-                    ScrupleEcashEngine::open_from_mnemonic(
-                        &mnemonic,
-                        Network::Mainnet,
-                        ecash_key,
-                        Arc::clone(&self.transport),
-                        Arc::clone(&self.storage),
-                        Arc::clone(&self.prover),
-                        Arc::clone(&self.clock),
-                    )
-                    .await
-                    .map_err(|e| (to_proto_error(e), false))?
-                };
-
-                let mut onchain = ScrupleOnChainEngine::open_from_mnemonic(
-                    &mnemonic,
-                    Network::Mainnet,
-                    onchain_key,
-                    Some(&electrum_url),
+                let mut ecash = open_ecash_for_compartment(
+                    &compartment.seed_mode,
+                    compartment.keys.ecash_key.clone(),
                     Arc::clone(&self.transport),
+                    Arc::clone(&self.storage),
+                    Arc::clone(&self.prover),
+                    Arc::clone(&self.clock),
+                )
+                .await
+                .map_err(|e| (to_proto_error(e), false))?;
+
+                let mut onchain = open_onchain_for_compartment(
+                    &compartment.seed_mode,
+                    compartment.keys.l1_key.clone(),
+                    Some(&electrum_url),
+                    Arc::clone(&self.electrum_transport),
                     Arc::clone(&self.storage),
                     Arc::clone(&self.clock),
                 )
@@ -875,7 +1073,7 @@ where
 
                 let fresh_ecash_device = !ecash.had_existing_vault();
                 let mut migrated_legacy = false;
-                if !legacy_unsent_tips.is_empty() {
+                if !ecash.is_sub_seed() && !legacy_unsent_tips.is_empty() {
                     let converted: Vec<StoredUnsentTipRecord> = legacy_unsent_tips
                         .into_iter()
                         .map(from_proto_unsent_tip)
@@ -885,16 +1083,18 @@ where
                     }
                 }
 
-                // Only apply shared NIP-78 root-seed eCash counter HWMs on primary root-seed
-                // vaults; isolated SIP-0003 sub-seed wallets own an independent counter space.
+                // Only apply shared NIP-78 root-seed eCash & L1 counter HWMs on primary root-seed
+                // vaults; isolated SIP-0003 sub-seed compartments own an independent key/counter space.
                 if !ecash.is_sub_seed() {
                     let _ = ecash
                         .apply_counter_hwms(&ecash_counter_hwm, &mint_claim_counter_hwm)
                         .await;
                 }
-                let _ = onchain
-                    .apply_index_hwms(l1_next_receive_hwm, l1_next_change_hwm)
-                    .await;
+                if !onchain.is_sub_seed() {
+                    let _ = onchain
+                        .apply_index_hwms(l1_next_receive_hwm, l1_next_change_hwm)
+                        .await;
+                }
 
                 ecash.set_allow_onion_http(allow_onion_http);
                 if let Some(ref gp) = default_cors_proxy_url {
@@ -965,9 +1165,11 @@ where
                 if let Err(e) = onchain.sync().await {
                     startup_warning = Some(to_proto_error(e));
                 }
-                let _ = onchain
-                    .apply_index_hwms(l1_next_receive_hwm, l1_next_change_hwm)
-                    .await;
+                if !onchain.is_sub_seed() {
+                    let _ = onchain
+                        .apply_index_hwms(l1_next_receive_hwm, l1_next_change_hwm)
+                        .await;
+                }
 
                 let opts = RecoveryOptions {
                     skip_mint_quote_ids: skip_mint_quote_ids.into_iter().collect(),
@@ -981,9 +1183,22 @@ where
                     },
                 };
 
-                let snapshot = Box::new(project_snapshot(&owner_pubkey, &ecash, &mut onchain));
+                let active_ns = compartment.keys.storage_namespace;
+                let is_imported = matches!(
+                    compartment.seed_mode,
+                    CompartmentSeedMode::ImportedSubSeedToken { .. }
+                );
+                let snapshot = Box::new(project_snapshot_with_compartment(
+                    &owner_pubkey,
+                    &ecash,
+                    &mut onchain,
+                    active_ns.clone(),
+                    is_imported,
+                ));
                 self.active = Some(ActiveEngines {
                     owner_pubkey,
+                    storage_namespace: active_ns,
+                    is_imported_subseed: is_imported,
                     ecash,
                     onchain,
                 });
@@ -1012,10 +1227,12 @@ where
                             .apply_counter_hwms(&ecash_counter_hwm, &mint_claim_counter_hwm)
                             .await;
                     }
-                    let _ = pair
-                        .onchain
-                        .apply_index_hwms(l1_next_receive_hwm, l1_next_change_hwm)
-                        .await;
+                    if !pair.onchain.is_sub_seed() {
+                        let _ = pair
+                            .onchain
+                            .apply_index_hwms(l1_next_receive_hwm, l1_next_change_hwm)
+                            .await;
+                    }
                 }
                 Ok(Resp::SnapshotOpt {
                     snapshot: self.project_active(),
@@ -1579,13 +1796,16 @@ where
                 } else {
                     let decoded = decode_token_offline(&raw_token)
                         .map_err(|e| (to_proto_error(e), false))?;
-                    let digest_hex = decoded
+                    let (digest_hex, hash_alg) = decoded
                         .notes
                         .first()
                         .and_then(|n| match &n.lock {
-                            DecodedLock::Htlc { htlc_digest_hex, .. } => {
-                                Some(htlc_digest_hex.clone())
-                            }
+                            DecodedLock::Htlc {
+                                htlc_digest_hex, ..
+                            } => Some((htlc_digest_hex.clone(), proto::HtlcHashAlgorithm::Blake3)),
+                            DecodedLock::HtlcSha256 {
+                                htlc_digest_hex, ..
+                            } => Some((htlc_digest_hex.clone(), proto::HtlcHashAlgorithm::Sha256)),
                             _ => None,
                         })
                         .ok_or_else(|| {
@@ -1596,14 +1816,17 @@ where
                                 false,
                             )
                         })?;
-                    *pair.ecash.find_htlc_preimage(&digest_hex).ok_or_else(|| {
-                        (
-                            proto::ScrupleError::InvalidArgument(
-                                "Preimage not stored locally — paste the 64-hex HTLC preimage to claim".into(),
-                            ),
-                            false,
-                        )
-                    })?
+                    *pair
+                        .ecash
+                        .find_htlc_preimage_for_alg(&digest_hex, hash_alg)
+                        .ok_or_else(|| {
+                            (
+                                proto::ScrupleError::InvalidArgument(
+                                    "Preimage not stored locally — paste the 64-hex HTLC preimage to claim".into(),
+                                ),
+                                false,
+                            )
+                        })?
                 };
                 let (note, _) = pair
                     .ecash
@@ -1775,6 +1998,20 @@ where
                     snapshot,
                 })
             }
+            Req::DismissOutgoingToken { outgoing_id } => {
+                self.ensure_fresh().await.map_err(|e| (e, false))?;
+                let pair = self.require_active_mut().map_err(|e| (e, false))?;
+                let removed = pair
+                    .ecash
+                    .dismiss_outgoing(&outgoing_id)
+                    .await
+                    .map_err(|e| (to_proto_error(e), true))?;
+                let snapshot = self.project_active().expect("active");
+                Ok(Resp::BoolWithSnapshot {
+                    value: removed,
+                    snapshot,
+                })
+            }
             Req::ReclaimExpiredP2pkToken { raw_token } => {
                 self.ensure_fresh().await.map_err(|e| (e, false))?;
                 let pair = self.require_active_mut().map_err(|e| (e, false))?;
@@ -1938,10 +2175,24 @@ where
                 l1_next_receive_hwm,
                 l1_next_change_hwm,
                 subseed_index,
+                subseed_token,
+                storage_namespace,
             } => {
                 let owner_pk = owner_pubkey.trim().to_ascii_lowercase();
+                let compartment = resolve_compartment(
+                    &owner_pk,
+                    &mnemonic,
+                    subseed_index,
+                    subseed_token.as_deref(),
+                    storage_namespace.as_deref(),
+                )
+                .map_err(|e| (e, false))?;
+
                 let (existing_urls, existing_unsent_tips, existing_cors_proxies, existing_connector) =
-                    if let Some(pair) = self.active.as_ref().filter(|p| p.owner_pubkey == owner_pk) {
+                    if let Some(pair) = self.active.as_ref().filter(|p| {
+                        p.owner_pubkey == owner_pk
+                            && p.storage_namespace == compartment.keys.storage_namespace
+                    }) {
                         let urls: Vec<String> = pair
                             .ecash
                             .state()
@@ -1980,13 +2231,10 @@ where
                     }
                 }
 
-                let ecash_live_key = match subseed_index {
-                    Some(idx) => format!("scruple_ecash_{owner_pk}_sub{idx}"),
-                    None => format!("scruple_ecash_{owner_pk}"),
-                };
-                let onchain_live_key = format!("scruple_onchain_{owner_pk}");
-                let ecash_stage_key = format!("scruple_ecash_restore_stage_{owner_pk}");
-                let onchain_stage_key = format!("scruple_onchain_restore_stage_{owner_pk}");
+                let ecash_live_key = compartment.keys.ecash_key.clone();
+                let onchain_live_key = compartment.keys.l1_key.clone();
+                let ecash_stage_key = compartment.keys.ecash_stage_key.clone();
+                let onchain_stage_key = compartment.keys.l1_stage_key.clone();
 
                 self.storage
                     .cleanup_staged_restore_blobs(&owner_pk, &ecash_stage_key, &onchain_stage_key)
@@ -1998,10 +2246,8 @@ where
                 let mut ecash_grains_restored = 0u64;
                 let mut warnings: Vec<String> = Vec::new();
 
-                let mut staged_ecash = ScrupleEcashEngine::open_from_mnemonic_with_subseed(
-                    &mnemonic,
-                    subseed_index,
-                    Network::Mainnet,
+                let mut staged_ecash = open_ecash_for_compartment(
+                    &compartment.seed_mode,
                     ecash_stage_key.clone(),
                     Arc::clone(&self.transport),
                     Arc::clone(&self.storage),
@@ -2026,12 +2272,11 @@ where
                         .await;
                 }
 
-                let mut staged_onchain = ScrupleOnChainEngine::open_from_mnemonic(
-                    &mnemonic,
-                    Network::Mainnet,
+                let mut staged_onchain = open_onchain_for_compartment(
+                    &compartment.seed_mode,
                     onchain_stage_key.clone(),
                     Some(&electrum_url),
-                    Arc::clone(&self.transport),
+                    Arc::clone(&self.electrum_transport),
                     Arc::clone(&self.storage),
                     Arc::clone(&self.clock),
                 )
@@ -2108,17 +2353,17 @@ where
                     if let Err(e) = staged_onchain.sync().await {
                         warnings.push(format!("L1 Electrum sync warning during restore: {e}"));
                     }
-                    let _ = staged_onchain
-                        .apply_index_hwms(l1_next_receive_hwm, l1_next_change_hwm)
-                        .await;
+                    if !staged_onchain.is_sub_seed() {
+                        let _ = staged_onchain
+                            .apply_index_hwms(l1_next_receive_hwm, l1_next_change_hwm)
+                            .await;
+                    }
 
                     let _ = staged_ecash.save().await;
                     let _ = staged_onchain.save().await;
 
-                    let verify_ecash = ScrupleEcashEngine::open_from_mnemonic_with_subseed(
-                        &mnemonic,
-                        subseed_index,
-                        Network::Mainnet,
+                    let verify_ecash = open_ecash_for_compartment(
+                        &compartment.seed_mode,
                         ecash_stage_key.clone(),
                         Arc::clone(&self.transport),
                         Arc::clone(&self.storage),
@@ -2128,12 +2373,11 @@ where
                     .await
                     .map_err(|e| proto::ScrupleError::Storage(format!("Staged eCash vault verification failed: {e}")))?;
 
-                    let verify_onchain = ScrupleOnChainEngine::open_from_mnemonic(
-                        &mnemonic,
-                        Network::Mainnet,
+                    let verify_onchain = open_onchain_for_compartment(
+                        &compartment.seed_mode,
                         onchain_stage_key.clone(),
                         Some(&electrum_url),
-                        Arc::clone(&self.transport),
+                        Arc::clone(&self.electrum_transport),
                         Arc::clone(&self.storage),
                         Arc::clone(&self.clock),
                     )
@@ -2185,7 +2429,12 @@ where
                     .await
                     .map_err(|e| (to_proto_error(e), false))?;
 
-                if let Some(pair) = self.active.as_mut().filter(|p| p.owner_pubkey == owner_pk) {
+                let mut matches_active = false;
+                if let Some(pair) = self.active.as_mut().filter(|p| {
+                    p.owner_pubkey == owner_pk
+                        && p.storage_namespace == compartment.keys.storage_namespace
+                }) {
+                    matches_active = true;
                     pair.ecash
                         .reload_from_storage()
                         .await
@@ -2210,7 +2459,11 @@ where
                     warnings,
                     owned_sqisign_pks,
                     joined_fed_ids,
-                    snapshot: self.project_active(),
+                    snapshot: if matches_active {
+                        self.project_active()
+                    } else {
+                        None
+                    },
                 })
             }
             Req::MergeHistoricalTipActivity { records } => {
@@ -2326,7 +2579,7 @@ where
                 }
 
                 let verif = verify_l1_stateless(
-                    Arc::clone(&self.transport),
+                    Arc::clone(&self.electrum_transport),
                     electrum_url,
                     &txid,
                     &expected_address,
@@ -2378,6 +2631,7 @@ where
                 })
             }
             Req::RefreshMultisigVaultBalance { vault_id } => {
+                self.ensure_fresh().await.map_err(|e| (e, false))?;
                 let pair = self.require_active_mut().map_err(|e| (e, false))?;
                 let (bal, utxos) = pair
                     .onchain
@@ -2397,6 +2651,7 @@ where
                 amount_grains,
                 fee_rate,
             } => {
+                self.ensure_fresh().await.map_err(|e| (e, false))?;
                 let pair = self.require_active_mut().map_err(|e| (e, false))?;
                 let (json, inspection) = pair
                     .onchain
@@ -2477,6 +2732,807 @@ where
                     failed_keys,
                 })
             }
+            // ── SIP-0003 Sub-Seed Compartment RPCs ─────────────────────────
+            Req::DeriveSubSeedToken { index } => {
+                self.ensure_fresh().await.map_err(|e| (e, false))?;
+                let pair = self.require_active_mut().map_err(|e| (e, false))?;
+                let token = pair
+                    .ecash
+                    .derive_sub_seed_token_and_advance(index)
+                    .await
+                    .map_err(|e| (to_proto_error(e), false))?;
+                let snapshot = self.project_active().expect("active");
+                Ok(Resp::SubSeedToken {
+                    index,
+                    token: token.as_str().to_string(),
+                    snapshot,
+                })
+            }
+            Req::AllocateNextSubSeedToken => {
+                self.ensure_fresh().await.map_err(|e| (e, false))?;
+                let pair = self.require_active_mut().map_err(|e| (e, false))?;
+                let (index, token) = pair
+                    .ecash
+                    .allocate_next_sub_seed_token()
+                    .await
+                    .map_err(|e| (to_proto_error(e), false))?;
+                let snapshot = self.project_active().expect("active");
+                Ok(Resp::SubSeedToken {
+                    index,
+                    token: token.as_str().to_string(),
+                    snapshot,
+                })
+            }
+            Req::ConfirmNextSubseedIndex { next_index } => {
+                self.ensure_fresh().await.map_err(|e| (e, false))?;
+                let pair = self.require_active_mut().map_err(|e| (e, false))?;
+                pair.ecash
+                    .confirm_next_subseed_index(next_index)
+                    .await
+                    .map_err(|e| (to_proto_error(e), false))?;
+                let snapshot = self.project_active().expect("active");
+                Ok(Resp::Snapshot { snapshot })
+            }
+            Req::ExportActiveSubSeedToken => {
+                let pair = self.require_active().map_err(|e| (e, false))?;
+                let (index, token) = pair
+                    .ecash
+                    .export_active_sub_seed_token()
+                    .map_err(|e| (to_proto_error(e), false))?;
+                let snapshot = self.project_active().expect("active");
+                Ok(Resp::SubSeedToken {
+                    index,
+                    token: token.as_str().to_string(),
+                    snapshot,
+                })
+            }
+            // ── `xslms1:` Multisig QR Ceremony & Local M-of-N Vault Wizard ─
+            Req::ExportCosignerKeyShareQr {
+                role,
+                label,
+                account,
+                pool_size,
+            } => {
+                if pool_size == 0 || pool_size > proto::MAX_MULTISIG_POOL_SIZE {
+                    return Err((
+                        proto::ScrupleError::InvalidArgument(format!(
+                            "pool_size {pool_size} out of range 1..={}",
+                            proto::MAX_MULTISIG_POOL_SIZE
+                        )),
+                        false,
+                    ));
+                }
+                let pair = self.require_active().map_err(|e| (e, false))?;
+                let (pk0, sk0) = pair.onchain.my_multisig_keypair(account, 0);
+                let ks = create_signed_key_share(
+                    pair.onchain.state().network,
+                    role,
+                    label,
+                    pk0,
+                    &sk0,
+                )
+                .map_err(|e| (to_proto_error(e), false))?;
+                let raw = ks
+                    .encode()
+                    .map_err(|e| (proto::ScrupleError::InvalidArgument(e.to_string()), false))?;
+                let frames = msqr::encode_qr_frames(&raw)
+                    .map_err(|e| (proto::ScrupleError::InvalidArgument(e.to_string()), false))?;
+                Ok(Resp::QrPayload { raw, frames })
+            }
+            Req::CreatePairingInviteQr {
+                vault_name,
+                threshold,
+                total_keys,
+                initiator_role,
+                initiator_label,
+                account,
+                pool_size,
+            } => {
+                if pool_size == 0 || pool_size > proto::MAX_MULTISIG_POOL_SIZE {
+                    return Err((
+                        proto::ScrupleError::InvalidArgument(format!(
+                            "pool_size {pool_size} out of range 1..={}",
+                            proto::MAX_MULTISIG_POOL_SIZE
+                        )),
+                        false,
+                    ));
+                }
+                let pair = self.require_active().map_err(|e| (e, false))?;
+                let session_id = msqr::generate_session_id()
+                    .map_err(|e| (proto::ScrupleError::InvalidArgument(e.to_string()), false))?;
+                let (pk0, _) = pair.onchain.my_multisig_keypair(account, 0);
+                let clean_vault = msqr::sanitize_label(&vault_name);
+                let clean_init = msqr::sanitize_label(&initiator_label);
+                let invite = msqr::PairingInvite {
+                    network: proto_network_from_core(pair.onchain.state().network),
+                    session_id,
+                    threshold,
+                    total_keys,
+                    vault_name: if clean_vault.is_empty() {
+                        format!("{threshold}-of-{total_keys} Vault")
+                    } else {
+                        clean_vault
+                    },
+                    initiator_role,
+                    initiator_label: if clean_init.is_empty() {
+                        initiator_role.display_name().to_string()
+                    } else {
+                        clean_init
+                    },
+                    initiator_pubkey: pk0,
+                    callback_url: None,
+                    account,
+                    pool_size: pool_size as u16,
+                };
+                let raw = invite
+                    .encode()
+                    .map_err(|e| (proto::ScrupleError::InvalidArgument(e.to_string()), false))?;
+                let frames = msqr::encode_qr_frames(&raw)
+                    .map_err(|e| (proto::ScrupleError::InvalidArgument(e.to_string()), false))?;
+                let pool_size = u32::from(invite.effective_pool_size());
+                let summary = proto::PairingInviteSummary {
+                    network: invite.network,
+                    session_id_hex: hex::encode(invite.session_id),
+                    threshold: invite.threshold,
+                    total_keys: invite.total_keys,
+                    vault_name: invite.vault_name,
+                    initiator_role: invite.initiator_role,
+                    initiator_label: invite.initiator_label,
+                    initiator_pubkey_hex: hex::encode(invite.initiator_pubkey),
+                    account: invite.account,
+                    pool_size,
+                    callback_url: invite.callback_url,
+                };
+                Ok(Resp::PairingInviteCreated {
+                    raw,
+                    frames,
+                    summary,
+                })
+            }
+            Req::RespondToPairingInviteQr {
+                invite_qr,
+                role,
+                label,
+            } => {
+                let pair = self.require_active().map_err(|e| (e, false))?;
+                let msg = msqr::MultisigQrMessage::decode(invite_qr.trim())
+                    .map_err(|e| (proto::ScrupleError::InvalidArgument(e.to_string()), false))?;
+                let msqr::MultisigQrMessage::Invite(invite) = msg else {
+                    return Err((
+                        proto::ScrupleError::InvalidArgument(
+                            "Expected an xslms1:i: vault pairing invite QR".into(),
+                        ),
+                        false,
+                    ));
+                };
+                let net = pair.onchain.state().network;
+                if invite.network != proto_network_from_core(net) {
+                    return Err((
+                        proto::ScrupleError::NetworkMismatch {
+                            expected: net.to_string(),
+                            actual: format!("{:?}", invite.network),
+                        },
+                        false,
+                    ));
+                }
+                let pool_size = u32::from(invite.effective_pool_size());
+                let (pk0, sk0) = pair.onchain.my_multisig_keypair(invite.account, 0);
+                if pk0 == invite.initiator_pubkey {
+                    return Err((
+                        proto::ScrupleError::InvalidArgument(
+                            "Cannot pair this wallet with itself — scan from a different device or sub-seed."
+                                .into(),
+                        ),
+                        false,
+                    ));
+                }
+                let pool = pair
+                    .onchain
+                    .derive_my_multisig_pubkey_pool(invite.account, pool_size)
+                    .map_err(|e| (to_proto_error(e), false))?;
+                let extra = pool[1..].to_vec();
+                let resp = create_signed_pairing_response(
+                    net,
+                    invite.session_id,
+                    &invite.initiator_pubkey,
+                    role,
+                    label,
+                    pk0,
+                    &sk0,
+                    extra,
+                )
+                .map_err(|e| (to_proto_error(e), false))?;
+                let raw = resp
+                    .encode()
+                    .map_err(|e| (proto::ScrupleError::InvalidArgument(e.to_string()), false))?;
+                let frames = msqr::encode_qr_frames(&raw)
+                    .map_err(|e| (proto::ScrupleError::InvalidArgument(e.to_string()), false))?;
+                let invite_summary = proto::PairingInviteSummary {
+                    network: invite.network,
+                    session_id_hex: hex::encode(invite.session_id),
+                    threshold: invite.threshold,
+                    total_keys: invite.total_keys,
+                    vault_name: invite.vault_name,
+                    initiator_role: invite.initiator_role,
+                    initiator_label: invite.initiator_label,
+                    initiator_pubkey_hex: hex::encode(invite.initiator_pubkey),
+                    account: invite.account,
+                    pool_size,
+                    callback_url: invite.callback_url,
+                };
+                Ok(Resp::PairingResponseCreated {
+                    raw,
+                    frames,
+                    invite: invite_summary,
+                    local_pubkey_hex: hex::encode(pk0),
+                })
+            }
+            Req::VerifyCosignerQr {
+                qr,
+                expected_session_id_hex,
+                expected_initiator_pk_hex,
+                expected_pool_size,
+            } => {
+                let pair = self.require_active().map_err(|e| (e, false))?;
+                let net = pair.onchain.state().network;
+                let trimmed = qr.trim();
+                if msqr::LanHandoffPointer::is_handoff_qr(trimmed) {
+                    return Err((
+                        proto::ScrupleError::InvalidArgument(
+                            "This is a local-network LAN handoff QR (xslms1:l:). Browser wallets cannot open raw LAN TCP connections — tap 'Use Animated QR' on the cosigner device instead."
+                                .into(),
+                        ),
+                        false,
+                    ));
+                }
+                let msg = msqr::MultisigQrMessage::decode(trimmed)
+                    .map_err(|e| (proto::ScrupleError::InvalidArgument(e.to_string()), false))?;
+                match msg {
+                    msqr::MultisigQrMessage::Response(resp) => {
+                        let sid_hex = expected_session_id_hex.as_deref().ok_or_else(|| {
+                            (
+                                proto::ScrupleError::InvalidArgument(
+                                    "Active pairing session_id is required to verify xslms1:r: response"
+                                        .into(),
+                                ),
+                                false,
+                            )
+                        })?;
+                        let expected_sid = parse_session_id_hex(sid_hex).map_err(|e| (e, false))?;
+                        let init_pk = match expected_initiator_pk_hex.as_deref() {
+                            Some(h) if !h.trim().is_empty() => {
+                                parse_pk_hex(h, "initiator pubkey").map_err(|e| (e, false))?
+                            }
+                            _ => pair.onchain.my_multisig_keypair(0, 0).0,
+                        };
+                        if let Some(exp_ps) = expected_pool_size
+                            && resp.pool_size() != exp_ps as usize
+                        {
+                            return Err((
+                                proto::ScrupleError::InvalidArgument(format!(
+                                    "Cosigner response contains {} pooled keys, expected {exp_ps}",
+                                    resp.pool_size()
+                                )),
+                                false,
+                            ));
+                        }
+                        let _auth =
+                            verify_pairing_response_compat(&resp, net, &expected_sid, &init_pk)
+                                .map_err(|e| (to_proto_error(e), false))?;
+                        let full_pool: Vec<String> = resp
+                            .full_pubkey_pool()
+                            .into_iter()
+                            .map(hex::encode)
+                            .collect();
+                        let pool_size = full_pool.len() as u32;
+                        Ok(Resp::VerifiedCosignerQr {
+                            cosigner: proto::VerifiedCosignerQr {
+                                role: resp.cosigner_role,
+                                label: resp.cosigner_label,
+                                pubkeys_hex: full_pool,
+                                backup_reserve_hex: Vec::new(),
+                                pool_size,
+                                from_pairing_response: true,
+                            },
+                        })
+                    }
+                    msqr::MultisigQrMessage::KeyShare(ks) => {
+                        let _auth = verify_key_share_compat(&ks, net)
+                            .map_err(|e| (to_proto_error(e), false))?;
+                        Ok(Resp::VerifiedCosignerQr {
+                            cosigner: proto::VerifiedCosignerQr {
+                                role: ks.cosigner_role,
+                                label: ks.cosigner_label,
+                                pubkeys_hex: vec![hex::encode(ks.cosigner_pubkey)],
+                                backup_reserve_hex: Vec::new(),
+                                pool_size: 1,
+                                from_pairing_response: false,
+                            },
+                        })
+                    }
+                    _ => Err((
+                        proto::ScrupleError::InvalidArgument(
+                            "Expected a cosigner pairing response (xslms1:r:) or key share (xslms1:k:)"
+                                .into(),
+                        ),
+                        false,
+                    )),
+                }
+            }
+            Req::GenerateEphemeralBackupKey {
+                account,
+                pool_size,
+                backup_reserve,
+            } => {
+                if pool_size == 0
+                    || pool_size > proto::MAX_MULTISIG_POOL_SIZE
+                    || backup_reserve > proto::MAX_MULTISIG_BACKUP_RESERVE
+                {
+                    return Err((
+                        proto::ScrupleError::InvalidArgument(format!(
+                            "pool_size ({pool_size}) must be in 1..={} and backup_reserve ({backup_reserve}) <= {}",
+                            proto::MAX_MULTISIG_POOL_SIZE,
+                            proto::MAX_MULTISIG_BACKUP_RESERVE
+                        )),
+                        false,
+                    ));
+                }
+                let _ = self.require_active().map_err(|e| (e, false))?;
+                let eph =
+                    EphemeralBackupKey::generate_random().map_err(|e| (to_proto_error(e), false))?;
+                let total_keys = (pool_size as usize).saturating_add(backup_reserve as usize);
+                let all_pks = eph
+                    .derive_pubkey_pool(account, 0, total_keys)
+                    .map_err(|e| (to_proto_error(e), false))?;
+                let pubkeys_hex: Vec<String> = all_pks[..(pool_size as usize)]
+                    .iter()
+                    .map(hex::encode)
+                    .collect();
+                let backup_reserve_hex: Vec<String> = all_pks[(pool_size as usize)..]
+                    .iter()
+                    .map(hex::encode)
+                    .collect();
+                let pubkey_hex = pubkeys_hex
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| hex::encode(eph.pubkey()));
+                let summary = proto::EphemeralBackupKeySummary {
+                    backup_id: eph.id().to_string(),
+                    mnemonic_phrase: eph.mnemonic_phrase().to_string(),
+                    pubkey_hex,
+                    pubkeys_hex,
+                    backup_reserve_hex,
+                    verify_word_indices: eph.verify_word_indices(),
+                };
+                if self.ephemeral_backups.len() >= 4 {
+                    self.ephemeral_backups.remove(0);
+                }
+                self.ephemeral_backups.push(eph);
+                Ok(Resp::EphemeralBackupKeyCreated { summary })
+            }
+            Req::ClearEphemeralBackupKeys => {
+                self.ephemeral_backups.clear();
+                Ok(Resp::Ok)
+            }
+            Req::CreateMultisigVault {
+                name,
+                threshold,
+                account,
+                pool_size,
+                session_id_hex,
+                cosigners,
+                ephemeral_backup_ids,
+            } => {
+                self.ensure_fresh().await.map_err(|e| (e, false))?;
+                if pool_size == 0 || pool_size > proto::MAX_MULTISIG_POOL_SIZE {
+                    return Err((
+                        proto::ScrupleError::InvalidArgument(format!(
+                            "pool_size {pool_size} out of range 1..={}",
+                            proto::MAX_MULTISIG_POOL_SIZE
+                        )),
+                        false,
+                    ));
+                }
+                let mut parsed_cosigners = Vec::with_capacity(cosigners.len());
+                let mut used_local_self = false;
+                for c in cosigners {
+                    let pool = if c.pubkeys_hex.is_empty() {
+                        if used_local_self {
+                            return Err((
+                                proto::ScrupleError::InvalidArgument(
+                                    "Cannot include this device as cosigner more than once".into(),
+                                ),
+                                false,
+                            ));
+                        }
+                        used_local_self = true;
+                        let pair = self.require_active().map_err(|e| (e, false))?;
+                        pair.onchain
+                            .derive_my_multisig_pubkey_pool(account, pool_size)
+                            .map_err(|e| (to_proto_error(e), false))?
+                    } else {
+                        let mut p = Vec::with_capacity(c.pubkeys_hex.len());
+                        for h in &c.pubkeys_hex {
+                            p.push(parse_pk_hex(h, "cosigner pubkey").map_err(|e| (e, false))?);
+                        }
+                        p
+                    };
+                    if pool.len() != pool_size as usize {
+                        return Err((
+                            proto::ScrupleError::InvalidArgument(format!(
+                                "Cosigner {:?} has {} keys, expected pool_size {pool_size}",
+                                c.label,
+                                pool.len()
+                            )),
+                            false,
+                        ));
+                    }
+                    let reserve = if c.backup_reserve_hex.is_empty() {
+                        None
+                    } else {
+                        let mut res = Vec::with_capacity(c.backup_reserve_hex.len());
+                        for h in &c.backup_reserve_hex {
+                            res.push(
+                                parse_pk_hex(h, "backup reserve pubkey")
+                                    .map_err(|e| (e, false))?,
+                            );
+                        }
+                        Some(res)
+                    };
+                    parsed_cosigners.push((
+                        c.label,
+                        onchain_role_from_proto(c.role),
+                        pool,
+                        reserve,
+                    ));
+                }
+                let now = self.clock.now_secs();
+                let vault = MultisigVault::new_with_pools(
+                    name,
+                    threshold,
+                    account,
+                    parsed_cosigners,
+                    now,
+                )
+                .map_err(|e| (to_proto_error(e), false))?;
+
+                let session_id = match session_id_hex.as_deref().filter(|s| !s.trim().is_empty()) {
+                    Some(h) => parse_session_id_hex(h).map_err(|e| (e, false))?,
+                    None => msqr::generate_session_id().map_err(|e| {
+                        (proto::ScrupleError::InvalidArgument(e.to_string()), false)
+                    })?,
+                };
+
+                let (vault_id, security_code, compact_qr_raw, compact_qr_frames, backup_json) = {
+                    let pair = self.require_active_mut().map_err(|e| (e, false))?;
+                    let saved = pair
+                        .onchain
+                        .upsert_multisig_vault(vault)
+                        .await
+                        .map_err(|e| (to_proto_error(e), false))?;
+                    let net = pair.onchain.state().network;
+                    let security_code = saved
+                        .security_code(net)
+                        .map_err(|e| (to_proto_error(e), false))?;
+                    let compact_payload =
+                        final_payload_from_multisig_vault(&saved, net, session_id, true)
+                            .map_err(|e| (to_proto_error(e), false))?;
+                    let compact_qr_raw = compact_payload.encode().map_err(|e| {
+                        (proto::ScrupleError::InvalidArgument(e.to_string()), false)
+                    })?;
+                    let compact_qr_frames = msqr::encode_qr_frames(&compact_qr_raw).map_err(
+                        |e| (proto::ScrupleError::InvalidArgument(e.to_string()), false),
+                    )?;
+                    let backup_json = pair
+                        .onchain
+                        .export_multisig_vault_backup(&saved.id)
+                        .map_err(|e| (to_proto_error(e), false))?;
+                    (
+                        saved.id,
+                        security_code,
+                        compact_qr_raw,
+                        compact_qr_frames,
+                        backup_json,
+                    )
+                };
+                if !ephemeral_backup_ids.is_empty() {
+                    self.ephemeral_backups
+                        .retain(|b| !ephemeral_backup_ids.iter().any(|id| id == b.id()));
+                }
+                let snapshot = self.project_active().expect("active");
+                Ok(Resp::FinalVaultCreated {
+                    vault_id,
+                    security_code,
+                    compact_qr_raw,
+                    compact_qr_frames,
+                    backup_json,
+                    snapshot,
+                })
+            }
+            Req::ExportFinalVaultQr { vault_id, compact } => {
+                let pair = self.require_active().map_err(|e| (e, false))?;
+                let vault = pair.onchain.get_multisig_vault(&vault_id).ok_or_else(|| {
+                    (
+                        proto::ScrupleError::InvalidArgument(format!(
+                            "multisig vault {vault_id} not found"
+                        )),
+                        false,
+                    )
+                })?;
+                let session_id = msqr::generate_session_id()
+                    .map_err(|e| (proto::ScrupleError::InvalidArgument(e.to_string()), false))?;
+                let payload = final_payload_from_multisig_vault(
+                    vault,
+                    pair.onchain.state().network,
+                    session_id,
+                    compact,
+                )
+                .map_err(|e| (to_proto_error(e), false))?;
+                let raw = payload
+                    .encode()
+                    .map_err(|e| (proto::ScrupleError::InvalidArgument(e.to_string()), false))?;
+                let frames = msqr::encode_qr_frames(&raw)
+                    .map_err(|e| (proto::ScrupleError::InvalidArgument(e.to_string()), false))?;
+                Ok(Resp::QrPayload { raw, frames })
+            }
+            Req::PreviewFinalVaultQr { qr } => {
+                let pair = self.require_active().map_err(|e| (e, false))?;
+                let net = pair.onchain.state().network;
+                let msg = msqr::MultisigQrMessage::decode(qr.trim())
+                    .map_err(|e| (proto::ScrupleError::InvalidArgument(e.to_string()), false))?;
+                let msqr::MultisigQrMessage::FinalVault(payload) = msg else {
+                    return Err((
+                        proto::ScrupleError::InvalidArgument(
+                            "Expected an xslms1:v: final multisig vault QR".into(),
+                        ),
+                        false,
+                    ));
+                };
+                if payload.network != proto_network_from_core(net) {
+                    return Err((
+                        proto::ScrupleError::NetworkMismatch {
+                            expected: net.to_string(),
+                            actual: format!("{:?}", payload.network),
+                        },
+                        false,
+                    ));
+                }
+                validate_final_vault_pubkeys(&payload).map_err(|e| (to_proto_error(e), false))?;
+                let (my_pk0, _) = pair.onchain.my_multisig_keypair(payload.account, 0);
+                let is_local_cosigner = payload.cosigners.iter().any(|c| c.pubkey == my_pk0);
+                let bech32m_address = payload
+                    .bech32m_address()
+                    .map_err(|e| (proto::ScrupleError::InvalidArgument(e.to_string()), false))?;
+                let security_code = payload
+                    .security_code()
+                    .map_err(|e| (proto::ScrupleError::InvalidArgument(e.to_string()), false))?;
+                Ok(Resp::FinalVaultQrPreview {
+                    preview: proto::FinalVaultQrPreview {
+                        vault_name: payload.vault_name.clone(),
+                        threshold: payload.threshold,
+                        total_cosigners: payload.cosigners.len(),
+                        pool_size: payload.pool_size(),
+                        account: payload.account,
+                        bech32m_address,
+                        security_code,
+                        cosigner_labels: payload
+                            .cosigners
+                            .iter()
+                            .map(|c| c.label.clone())
+                            .collect(),
+                        is_local_cosigner,
+                    },
+                })
+            }
+            Req::ImportFinalVaultQr { qr } => {
+                self.ensure_fresh().await.map_err(|e| (e, false))?;
+                let msg = msqr::MultisigQrMessage::decode(qr.trim())
+                    .map_err(|e| (proto::ScrupleError::InvalidArgument(e.to_string()), false))?;
+                let msqr::MultisigQrMessage::FinalVault(payload) = msg else {
+                    return Err((
+                        proto::ScrupleError::InvalidArgument(
+                            "Expected an xslms1:v: final multisig vault QR".into(),
+                        ),
+                        false,
+                    ));
+                };
+                let now = self.clock.now_secs();
+                let vault_id = {
+                    let pair = self.require_active_mut().map_err(|e| (e, false))?;
+                    let vault = multisig_vault_from_final_payload(
+                        &payload,
+                        pair.onchain.state().network,
+                        now,
+                    )
+                    .map_err(|e| (to_proto_error(e), false))?;
+                    let saved = pair
+                        .onchain
+                        .upsert_multisig_vault(vault)
+                        .await
+                        .map_err(|e| (to_proto_error(e), false))?;
+                    saved.id
+                };
+                let snapshot = self.project_active().expect("active");
+                Ok(Resp::StringWithSnapshot {
+                    value: vault_id,
+                    snapshot,
+                })
+            }
+            Req::EncodePartialTxQr { partial_tx_json } => {
+                let pair = self.require_active().map_err(|e| (e, false))?;
+                let ptx =
+                    PartialTx::from_json(&partial_tx_json).map_err(|e| (to_proto_error(e), false))?;
+                let wire = cosign_request_from_partial_tx(pair.onchain.state().network, &ptx)
+                    .map_err(|e| (to_proto_error(e), false))?;
+                let raw = wire
+                    .encode()
+                    .map_err(|e| (proto::ScrupleError::InvalidArgument(e.to_string()), false))?;
+                let frames = msqr::encode_qr_frames(&raw)
+                    .map_err(|e| (proto::ScrupleError::InvalidArgument(e.to_string()), false))?;
+                Ok(Resp::QrPayload { raw, frames })
+            }
+            Req::DecodePartialTxQr { qr } => {
+                let pair = self.require_active().map_err(|e| (e, false))?;
+                let msg = msqr::MultisigQrMessage::decode(qr.trim())
+                    .map_err(|e| (proto::ScrupleError::InvalidArgument(e.to_string()), false))?;
+                let msqr::MultisigQrMessage::CosignRequest(payload) = msg else {
+                    return Err((
+                        proto::ScrupleError::InvalidArgument(
+                            "Expected an xslms1:p: multisig cosign request QR".into(),
+                        ),
+                        false,
+                    ));
+                };
+                let net = pair.onchain.state().network;
+                let ptx = partial_tx_from_cosign_request(&payload, net)
+                    .map_err(|e| (to_proto_error(e), false))?;
+                let trusted = pair.onchain.trusted_multisig_addr_hashes();
+                let inspection = ptx
+                    .inspect(net, &trusted)
+                    .map_err(|e| (to_proto_error(e), false))?;
+                let partial_tx_json =
+                    ptx.to_json_pretty().map_err(|e| (to_proto_error(e), false))?;
+                Ok(Resp::DecodedPartialTxQr {
+                    partial_tx_json,
+                    inspection: to_proto_partial_inspection(inspection),
+                })
+            }
+            // ── Outgoing HTLC Creation & Invoice Management RPCs ───────────
+            Req::CreateHtlcInvoice {
+                fed_id_hex,
+                amount_grains,
+                hash_alg,
+                memo,
+            } => {
+                self.ensure_fresh().await.map_err(|e| (e, false))?;
+                let fed_id = match fed_id_hex.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(h) => Some(parse_hash32_hex(h, "federation ID").map_err(|e| (e, false))?),
+                    None => None,
+                };
+                let pair = self.require_active_mut().map_err(|e| (e, false))?;
+                let (inv, preimage) = pair
+                    .ecash
+                    .htlc_create_invoice_with_alg(fed_id.as_ref(), amount_grains, hash_alg, &memo)
+                    .await
+                    .map_err(|e| (to_proto_error(e), false))?;
+                let created = proto::CreatedHtlcInvoice {
+                    htlc_digest_hex: inv.htlc_digest_hex,
+                    preimage_hex: hex::encode(*preimage),
+                    receiver_pk_hex: inv.receiver_pk_hex,
+                    hash_alg,
+                    amount_grains,
+                    memo: memo.trim().to_string(),
+                };
+                let snapshot = self.project_active().expect("active");
+                Ok(Resp::HtlcInvoiceCreated {
+                    invoice: created,
+                    snapshot,
+                })
+            }
+            Req::CreateHtlcNote {
+                fed_id_hex,
+                default_federation_id,
+                amount_grains,
+                receiver_pk_hex,
+                htlc_digest_hex,
+                hash_alg,
+                locktime_offset_secs,
+                memo,
+            } => {
+                if locktime_offset_secs < proto::MIN_HTLC_LOCKTIME_MARGIN_SECS {
+                    return Err((
+                        proto::ScrupleError::Htlc(format!(
+                            "HTLC locktime offset must be at least {} seconds (5 minutes)",
+                            proto::MIN_HTLC_LOCKTIME_MARGIN_SECS
+                        )),
+                        false,
+                    ));
+                }
+                if locktime_offset_secs > proto::MAX_HTLC_LOCKTIME_OFFSET_SECS {
+                    return Err((
+                        proto::ScrupleError::Htlc(format!(
+                            "HTLC locktime offset exceeds maximum {} seconds (30 days)",
+                            proto::MAX_HTLC_LOCKTIME_OFFSET_SECS
+                        )),
+                        false,
+                    ));
+                }
+                let receiver_pk =
+                    parse_pk_hex(&receiver_pk_hex, "recipient SQIsign public key")
+                        .map_err(|e| (e, false))?;
+                let htlc_digest =
+                    parse_hash32_hex(&htlc_digest_hex, "HTLC payment hash digest")
+                        .map_err(|e| (e, false))?;
+
+                self.ensure_fresh().await.map_err(|e| (e, false))?;
+                let pair = self.require_active_mut().map_err(|e| (e, false))?;
+                let fed_id = Self::resolve_target_fed(
+                    &pair.ecash,
+                    fed_id_hex.as_deref(),
+                    default_federation_id.as_deref(),
+                )
+                .map_err(|e| (e, false))?;
+                let (res, abs_locktime) = match hash_alg {
+                    proto::HtlcHashAlgorithm::Blake3 => {
+                        let (r, lock) = pair
+                            .ecash
+                            .htlc_create_note(
+                                &fed_id,
+                                amount_grains,
+                                htlc_digest,
+                                receiver_pk,
+                                locktime_offset_secs,
+                                &memo,
+                            )
+                            .await
+                            .map_err(|e| (to_proto_error(e), true))?;
+                        (r, lock.locktime)
+                    }
+                    proto::HtlcHashAlgorithm::Sha256 => {
+                        let (r, lock) = pair
+                            .ecash
+                            .htlc_create_sha256_note(
+                                &fed_id,
+                                amount_grains,
+                                htlc_digest,
+                                receiver_pk,
+                                locktime_offset_secs,
+                                &memo,
+                            )
+                            .await
+                            .map_err(|e| (to_proto_error(e), true))?;
+                        (r, lock.locktime)
+                    }
+                };
+                let created = proto::CreatedHtlcNote {
+                    token: res.token,
+                    amount_grains: res.amount_grains,
+                    fee_grains: res.fee_grains,
+                    htlc_digest_hex: hex::encode(htlc_digest),
+                    hash_alg,
+                    locktime: abs_locktime,
+                    outgoing_id: res.outgoing_id,
+                };
+                let snapshot = self.project_active().expect("active");
+                Ok(Resp::HtlcNoteCreated {
+                    result: created,
+                    snapshot,
+                })
+            }
+            Req::DeleteHtlcInvoice { htlc_digest_hex } => {
+                self.ensure_fresh().await.map_err(|e| (e, false))?;
+                let pair = self.require_active_mut().map_err(|e| (e, false))?;
+                let removed = pair
+                    .ecash
+                    .delete_htlc_invoice(&htlc_digest_hex)
+                    .await
+                    .map_err(|e| (to_proto_error(e), false))?;
+                let snapshot = self.project_active().expect("active");
+                Ok(Resp::BoolWithSnapshot {
+                    value: removed,
+                    snapshot,
+                })
+            }
         }
     }
 
@@ -2510,9 +3566,25 @@ where
             };
 
             let (info, verified_urls) = match self.observer.fed_cache.get(&fed_hex).cloned() {
-                Some(info) => {
-                    let urls = resolve_canonical_guardian_urls(&info, allow_onion);
-                    if urls.is_empty() {
+                Some((info, cached_urls)) => {
+                    let policy = GatewayUrlPolicy::strict_mainnet(allow_onion);
+                    let urls: Vec<String> = cached_urls
+                        .into_iter()
+                        .filter(|u| validate_untrusted_gateway_url(u, policy).is_ok())
+                        .collect();
+                    let min_required = if info.custody.guardians_total > 1 {
+                        usize::from(
+                            info.custody
+                                .guardians_total
+                                .saturating_sub(info.custody.threshold)
+                                .saturating_add(1),
+                        )
+                        .max(1)
+                    } else {
+                        1
+                    };
+                    if urls.len() < min_required {
+                        failed_keys.push(fed_hex);
                         continue;
                     }
                     (info, urls)
@@ -2555,15 +3627,40 @@ where
                         failed_keys.push(fed_hex);
                         continue;
                     }
-                    let urls = resolve_canonical_guardian_urls(&info, allow_onion);
-                    let urls_to_use = if urls.is_empty() { vec![canon] } else { urls };
+                    let discovered = resolve_canonical_guardian_urls(&info, allow_onion);
+                    let mut dns_verified = Vec::with_capacity(discovered.len());
+                    for u in discovered {
+                        if self.transport.verify_untrusted_gateway_dns(&u).await.is_ok() {
+                            dns_verified.push(u);
+                        }
+                    }
+                    let urls_to_use = if info.custody.guardians_total > 1 {
+                        let min_required = usize::from(
+                            info.custody
+                                .guardians_total
+                                .saturating_sub(info.custody.threshold)
+                                .saturating_add(1),
+                        )
+                        .max(1);
+                        if dns_verified.len() < min_required {
+                            failed_keys.push(fed_hex);
+                            continue;
+                        }
+                        dns_verified
+                    } else if dns_verified.is_empty() {
+                        vec![canon]
+                    } else {
+                        dns_verified
+                    };
                     if self.observer.fed_cache.len() >= MAX_OBSERVER_FEDS
                         && !self.observer.fed_cache.contains_key(&fed_hex)
                         && let Some(evict) = self.observer.fed_order.pop_front()
                     {
                         self.observer.fed_cache.remove(&evict);
                     }
-                    self.observer.fed_cache.insert(fed_hex.clone(), info.clone());
+                    self.observer
+                        .fed_cache
+                        .insert(fed_hex.clone(), (info.clone(), urls_to_use.clone()));
                     self.observer.fed_order.push_back(fed_hex.clone());
                     (info, urls_to_use)
                 }
@@ -2994,6 +4091,46 @@ where
     P: StarkProverBackend,
     C: ScrupleClock,
 {
+    let inferred_ns =
+        proto::infer_storage_namespace_from_live_key(owner_pubkey, ecash.storage_key())
+            .ok()
+            .flatten();
+    project_snapshot_with_namespace(owner_pubkey, ecash, onchain, inferred_ns)
+}
+
+/// Project both active Scruple engines with an explicit `storage_namespace` into a UI snapshot.
+pub fn project_snapshot_with_namespace<T, S, P, C>(
+    owner_pubkey: &str,
+    ecash: &ScrupleEcashEngine<T, S, P, C>,
+    onchain: &mut ScrupleOnChainEngine<T, S, C>,
+    storage_namespace: Option<String>,
+) -> proto::ScrupleProjectedSnapshot
+where
+    T: ScrupleTransport,
+    S: ScrupleStorage,
+    P: StarkProverBackend,
+    C: ScrupleClock,
+{
+    let is_imported = storage_namespace
+        .as_deref()
+        .is_some_and(|ns| ns.starts_with("imp_"));
+    project_snapshot_with_compartment(owner_pubkey, ecash, onchain, storage_namespace, is_imported)
+}
+
+/// Project both active Scruple engines with explicit compartment metadata into a UI snapshot.
+pub fn project_snapshot_with_compartment<T, S, P, C>(
+    owner_pubkey: &str,
+    ecash: &ScrupleEcashEngine<T, S, P, C>,
+    onchain: &mut ScrupleOnChainEngine<T, S, C>,
+    storage_namespace: Option<String>,
+    is_imported_subseed: bool,
+) -> proto::ScrupleProjectedSnapshot
+where
+    T: ScrupleTransport,
+    S: ScrupleStorage,
+    P: StarkProverBackend,
+    C: ScrupleClock,
+{
     let feds_raw = ecash.balances();
     let mut max_quotes: BTreeMap<String, proto::FedMaxQuotes> = BTreeMap::new();
     for fed in &feds_raw {
@@ -3074,16 +4211,70 @@ where
         .state()
         .outgoing_tokens
         .iter()
-        .map(|t| proto::OutgoingTokenSnapshot {
-            id: t.id.clone(),
-            fed_id: hex::encode(t.fed_id),
-            amount_grains: t.amount_grains,
-            fee_grains: t.fee_grains,
-            memo: t.memo.clone(),
-            created_at: t.created_at,
-            status: to_proto_outgoing_status(t.status),
+        .map(|t| {
+            let (htlc_hash_alg, locktime, htlc_digest_hex) = if t.has_lock_descriptor {
+                decode_token_offline(&t.token)
+                    .ok()
+                    .and_then(|d| d.notes.into_iter().next())
+                    .map(|n| match n.lock {
+                        DecodedLock::Htlc {
+                            htlc_digest_hex,
+                            locktime,
+                            ..
+                        } => (
+                            Some(proto::HtlcHashAlgorithm::Blake3),
+                            Some(locktime),
+                            Some(htlc_digest_hex),
+                        ),
+                        DecodedLock::HtlcSha256 {
+                            htlc_digest_hex,
+                            locktime,
+                            ..
+                        } => (
+                            Some(proto::HtlcHashAlgorithm::Sha256),
+                            Some(locktime),
+                            Some(htlc_digest_hex),
+                        ),
+                        DecodedLock::P2pk { locktime, .. } => {
+                            (None, (locktime > 0).then_some(locktime), None)
+                        }
+                        DecodedLock::Bearer => (None, None, None),
+                    })
+                    .unwrap_or((None, None, None))
+            } else {
+                (None, None, None)
+            };
+            proto::OutgoingTokenSnapshot {
+                id: t.id.clone(),
+                fed_id: hex::encode(t.fed_id),
+                amount_grains: t.amount_grains,
+                fee_grains: t.fee_grains,
+                memo: t.memo.clone(),
+                created_at: t.created_at,
+                status: to_proto_outgoing_status(t.status),
+                has_lock_descriptor: t.has_lock_descriptor,
+                htlc_hash_alg,
+                locktime,
+                htlc_digest_hex,
+            }
         })
         .collect();
+
+    let mut htlc_invoices: Vec<proto::HtlcInvoiceSummary> = ecash
+        .state()
+        .htlc_secrets
+        .values()
+        .map(|r| proto::HtlcInvoiceSummary {
+            htlc_digest_hex: r.htlc_digest_hex.clone(),
+            fed_id: r.fed_id_hex.clone(),
+            amount_grains: r.amount_grains,
+            hash_alg: r.hash_alg,
+            memo: r.memo.clone(),
+            created_at: r.created_at,
+            claimed: false,
+        })
+        .collect();
+    htlc_invoices.sort_by_key(|a| std::cmp::Reverse(a.created_at));
 
     let unsent_tips: Vec<proto::UnsentScrupleTipSnapshot> = ecash
         .stored_unsent_tips()
@@ -3175,15 +4366,51 @@ where
         l1_next_receive_hwm,
         l1_next_change_hwm,
         subseed_index: ecash.subseed_index(),
+        storage_namespace,
+        is_imported_subseed,
+        next_subseed_index: ecash.state().next_subseed_index,
+        subseed_index_needs_confirmation: ecash.state().subseed_index_needs_confirmation,
+        htlc_invoices,
     }
+}
+
+fn parse_pk_hex(raw: &str, label: &str) -> Result<[u8; PK_LEN], proto::ScrupleError> {
+    let trimmed = raw.trim();
+    let bytes = hex::decode(trimmed).map_err(|_| {
+        proto::ScrupleError::InvalidArgument(format!("Invalid hex for {label}"))
+    })?;
+    bytes.try_into().map_err(|_| {
+        proto::ScrupleError::InvalidArgument(format!(
+            "{label} must be {PK_LEN} bytes ({} hex chars)",
+            PK_LEN * 2
+        ))
+    })
+}
+
+fn parse_session_id_hex(raw: &str) -> Result<[u8; 8], proto::ScrupleError> {
+    let trimmed = raw.trim();
+    let bytes = hex::decode(trimmed).map_err(|_| {
+        proto::ScrupleError::InvalidArgument("Invalid hex for pairing session_id".into())
+    })?;
+    let arr: [u8; 8] = bytes.try_into().map_err(|_| {
+        proto::ScrupleError::InvalidArgument(
+            "pairing session_id must be 8 bytes (16 hex chars)".into(),
+        )
+    })?;
+    if arr == [0u8; 8] {
+        return Err(proto::ScrupleError::InvalidArgument(
+            "pairing session_id must be non-zero".into(),
+        ));
+    }
+    Ok(arr)
 }
 
 #[cfg(test)]
 mod parity_tests {
     use super::*;
     use scruple_cash_core::{
-        CompactNote, HtlcLock, LockDescriptor, P2pkLock, TokenV1, SUITE_PQ_STARK_BLAKE3,
-        TOKEN_VERSION_V1,
+        CompactNote, HtlcLock, HtlcSha256Lock, LockDescriptor, P2pkLock, TokenV1,
+        SUITE_PQ_STARK_BLAKE3, TOKEN_VERSION_V1,
     };
 
     #[test]
@@ -3227,6 +4454,12 @@ mod parity_tests {
             locktime: 1_850_000_000,
             refund_pk: [0x78u8; PK_LEN],
         });
+        let htlc_sha256 = LockDescriptor::HtlcSha256(HtlcSha256Lock {
+            htlc_digest: [0x88u8; 32],
+            receiver_pk: [0x42u8; PK_LEN],
+            locktime: 1_900_000_000,
+            refund_pk: [0x24u8; PK_LEN],
+        });
         let tok = TokenV1 {
             version: TOKEN_VERSION_V1,
             suite_id: SUITE_PQ_STARK_BLAKE3,
@@ -3254,6 +4487,13 @@ mod parity_tests {
                     amount: 3000,
                     secret: [0xa3; 32],
                     lock_desc: Some(htlc.to_bytes()),
+                },
+                CompactNote {
+                    tree_id: 1,
+                    leaf_index: 4,
+                    amount: 4000,
+                    secret: [0xa4; 32],
+                    lock_desc: Some(htlc_sha256.to_bytes()),
                 },
             ],
         }
@@ -3298,9 +4538,1179 @@ mod parity_tests {
                     secret: [0xa3; 32],
                     lock_desc: Some(htlc.to_bytes()),
                 },
+                proto::CompactNoteInput {
+                    tree_id: 1,
+                    leaf_index: 4,
+                    amount: 4000,
+                    secret: [0xa4; 32],
+                    lock_desc: Some(htlc_sha256.to_bytes()),
+                },
             ],
         )
         .unwrap();
         assert_eq!(tok, re_encoded);
+    }
+
+    #[tokio::test]
+    async fn observer_batch_dns_validates_discovered_guardians_and_fails_closed() {
+        use crate::ecash::engine::tests::{
+            build_valid_bucket0_subtree_and_root, make_test_3of4_with_keys, DummyProver,
+            FixedClock, MemStorage,
+        };
+        use crate::traits::{HttpResponse, TransportError};
+        use std::sync::Mutex;
+
+        let (info, sks) = make_test_3of4_with_keys(10);
+        let fed_hex = hex::encode(info.federation_id);
+        let cm = [0x66u8; 32];
+        let cm_hex = hex::encode(cm);
+        let (root, sub) =
+            build_valid_bucket0_subtree_and_root(&info, &sks, 1, 15, 1_750_000_100, &[(4, cm)]);
+
+        struct ObserverDnsTransport {
+            info: FederationInfo,
+            root: MerkleRootResponse,
+            sub: MerkleSubtreeResponse,
+            allowed_prefixes: Mutex<Vec<String>>,
+            fetched_urls: Mutex<Vec<String>>,
+        }
+        #[async_trait::async_trait(?Send)]
+        impl ScrupleTransport for ObserverDnsTransport {
+            async fn get(&self, url: &str) -> Result<HttpResponse, TransportError> {
+                self.fetched_urls.lock().unwrap().push(url.to_string());
+                if url.ends_with("/v1/info") {
+                    return Ok(HttpResponse {
+                        status: 200,
+                        body: serde_json::to_vec(&self.info).unwrap(),
+                    });
+                }
+                if url.contains("/v1/merkle/root/1") {
+                    return Ok(HttpResponse {
+                        status: 200,
+                        body: serde_json::to_vec(&self.root).unwrap(),
+                    });
+                }
+                if url.contains("/v1/merkle/subtree/1/0") {
+                    return Ok(HttpResponse {
+                        status: 200,
+                        body: serde_json::to_vec(&self.sub).unwrap(),
+                    });
+                }
+                Ok(HttpResponse {
+                    status: 404,
+                    body: Vec::new(),
+                })
+            }
+            async fn post_json(
+                &self,
+                _url: &str,
+                _body_json: &str,
+            ) -> Result<HttpResponse, TransportError> {
+                Ok(HttpResponse {
+                    status: 404,
+                    body: Vec::new(),
+                })
+            }
+            async fn verify_untrusted_gateway_dns(&self, url: &str) -> Result<(), String> {
+                let allowed = self.allowed_prefixes.lock().unwrap();
+                if allowed.iter().any(|p| url.starts_with(p)) {
+                    Ok(())
+                } else {
+                    Err(format!("DNS SSRF rejected {url}"))
+                }
+            }
+        }
+
+        // Case 1: Only g0 passes DNS on a 3-of-4 federation (< f+1 = 2) -> must fail closed!
+        let transport = Arc::new(ObserverDnsTransport {
+            info: info.clone(),
+            root,
+            sub,
+            allowed_prefixes: Mutex::new(vec!["https://g0.mint.example".to_string()]),
+            fetched_urls: Mutex::new(Vec::new()),
+        });
+        let mut host = ScrupleEngineHost::new(
+            Arc::clone(&transport),
+            Arc::new(MemStorage::default()),
+            Arc::new(DummyProver),
+            Arc::new(FixedClock(1_750_000_100)),
+        );
+        let item = proto::ObserverTipVerifyItem {
+            fed_id_hex: fed_hex.clone(),
+            gateway_url: "https://g0.mint.example".to_string(),
+            tree_id: 1,
+            leaf_index: 4,
+            cm_hex: cm_hex.clone(),
+        };
+        let (verified, failed) = host
+            .verify_observer_batch(vec![item.clone()], false, None, &BTreeMap::new())
+            .await;
+        assert!(verified.is_empty());
+        assert!(failed.contains(&fed_hex));
+        assert!(
+            transport
+                .fetched_urls
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|u| u.starts_with("https://g0.mint.example")),
+            "DNS-rejected guardians must never be contacted"
+        );
+
+        // Case 2: g0 + g1 pass DNS (>= f+1 = 2) while g2/g3 fail -> verifies cleanly without contacting g2/g3.
+        transport
+            .allowed_prefixes
+            .lock()
+            .unwrap()
+            .push("https://g1.mint.example".to_string());
+        transport.fetched_urls.lock().unwrap().clear();
+        let (verified2, failed2) = host
+            .verify_observer_batch(vec![item], false, None, &BTreeMap::new())
+            .await;
+        assert_eq!(verified2, vec![cm_hex]);
+        assert!(failed2.is_empty());
+        assert!(
+            transport
+                .fetched_urls
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|u| u.starts_with("https://g0.mint.example")
+                    || u.starts_with("https://g1.mint.example")),
+            "DNS-rejected g2/g3 must never be contacted"
+        );
+    }
+
+    #[tokio::test]
+    async fn h4_worker_init_and_restore_isolate_root_derived_and_imported_compartments() {
+        use crate::ecash::derive_sip0003_sub_seed_token;
+        use crate::ecash::engine::tests::{DummyProver, FixedClock};
+        use crate::traits::{HttpResponse, TransportError};
+        use scruple_cash_core::{mnemonic_to_master_seed, parse_mnemonic_24};
+        use std::sync::Mutex;
+
+        const MNEMONIC_A: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art";
+        const MNEMONIC_B: &str = "legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth title";
+
+        struct OfflineTransport;
+        #[async_trait::async_trait(?Send)]
+        impl ScrupleTransport for OfflineTransport {
+            async fn get(&self, _url: &str) -> Result<HttpResponse, TransportError> {
+                Err(TransportError::Network("offline test".into()))
+            }
+            async fn post_json(
+                &self,
+                _url: &str,
+                _body_json: &str,
+            ) -> Result<HttpResponse, TransportError> {
+                Err(TransportError::Network("offline test".into()))
+            }
+        }
+
+        #[derive(Default)]
+        struct TrackingStorage {
+            blobs: Mutex<BTreeMap<String, Vec<u8>>>,
+            promoted: Mutex<Vec<(String, String, String, String)>>,
+        }
+        #[async_trait::async_trait(?Send)]
+        impl ScrupleStorage for TrackingStorage {
+            async fn load_blob(&self, key: &str) -> crate::error::ScrupleResult<Option<Vec<u8>>> {
+                Ok(self.blobs.lock().unwrap().get(key).cloned())
+            }
+            async fn save_blob(&self, key: &str, data: &[u8]) -> crate::error::ScrupleResult<()> {
+                self.blobs
+                    .lock()
+                    .unwrap()
+                    .insert(key.to_string(), data.to_vec());
+                Ok(())
+            }
+            async fn delete_blob(&self, key: &str) -> crate::error::ScrupleResult<()> {
+                self.blobs.lock().unwrap().remove(key);
+                Ok(())
+            }
+            async fn promote_staged_vault_blobs(
+                &self,
+                owner_pubkey: &str,
+                ecash_live_key: &str,
+                ecash_stage_key: &str,
+                onchain_live_key: &str,
+                onchain_stage_key: &str,
+            ) -> crate::error::ScrupleResult<()> {
+                self.promoted.lock().unwrap().push((
+                    ecash_live_key.to_string(),
+                    ecash_stage_key.to_string(),
+                    onchain_live_key.to_string(),
+                    onchain_stage_key.to_string(),
+                ));
+                let ecash_bytes = self
+                    .load_blob(ecash_stage_key)
+                    .await?
+                    .ok_or_else(|| ScrupleError::Storage("missing ecash stage".into()))?;
+                let onchain_bytes = self
+                    .load_blob(onchain_stage_key)
+                    .await?
+                    .ok_or_else(|| ScrupleError::Storage("missing onchain stage".into()))?;
+                self.save_blob(ecash_live_key, &ecash_bytes).await?;
+                self.save_blob(onchain_live_key, &onchain_bytes).await?;
+                self.cleanup_staged_restore_blobs(owner_pubkey, ecash_stage_key, onchain_stage_key)
+                    .await;
+                Ok(())
+            }
+        }
+
+        let owner_pk = "ab".repeat(32);
+        let seed_b = mnemonic_to_master_seed(&parse_mnemonic_24(MNEMONIC_B).unwrap(), "");
+        // Imported token ALSO has subseed_index = 1, from a different master seed B!
+        let imported_tok1 = derive_sip0003_sub_seed_token(&seed_b, 1).unwrap();
+
+        let storage = Arc::new(TrackingStorage::default());
+        let mut host = ScrupleEngineHost::new(
+            Arc::new(OfflineTransport),
+            Arc::clone(&storage),
+            Arc::new(DummyProver),
+            Arc::new(FixedClock(1_750_000_000)),
+        );
+
+        let make_init = |mnemonic: &str,
+                         subseed_index: Option<u32>,
+                         subseed_token: Option<String>,
+                         storage_namespace: Option<String>| {
+            proto::ScrupleWorkerRequest::Init {
+                owner_pubkey: owner_pk.clone(),
+                mnemonic: mnemonic.to_string(),
+                electrum_url: "https://electrum.scruple.money".to_string(),
+                default_cors_proxy_url: None,
+                cors_proxies: BTreeMap::new(),
+                soft_balance_cap_grains: None,
+                default_mint_dismissed: true,
+                allow_onion_http: false,
+                ecash_counter_hwm: BTreeMap::new(),
+                mint_claim_counter_hwm: BTreeMap::new(),
+                l1_next_receive_hwm: 20,
+                l1_next_change_hwm: 21,
+                legacy_unsent_tips: Vec::new(),
+                skip_mint_quote_ids: Vec::new(),
+                subseed_index,
+                subseed_token,
+                storage_namespace,
+            }
+        };
+
+        // 1. Strict validation failures before opening any engine:
+        for bad_req in [
+            // storage_namespace on root compartment
+            make_init(MNEMONIC_A, None, None, Some("sub1".into())),
+            // invalid namespace chars / suffix collision
+            make_init(MNEMONIC_A, Some(1), None, Some("_bak".into())),
+            make_init(MNEMONIC_A, Some(1), None, Some("sub1__rev".into())),
+            make_init(MNEMONIC_A, Some(1), None, Some("../evil".into())),
+            make_init(MNEMONIC_A, Some(1), None, Some(String::new())),
+            // slot 0
+            make_init(MNEMONIC_A, Some(0), None, Some("sub0".into())),
+            // both subseed_index and subseed_token
+            make_init(
+                MNEMONIC_A,
+                Some(1),
+                Some(imported_tok1.to_string()),
+                Some("imp_abc".into()),
+            ),
+            // leading/trailing whitespace in subseed_token (SIP-0003 §3.4 strict!)
+            make_init(
+                "",
+                None,
+                Some(format!(" {}", imported_tok1.as_str())),
+                Some("imp_abc".into()),
+            ),
+        ] {
+            assert!(
+                matches!(
+                    host.dispatch(bad_req, |_| {}).await,
+                    proto::ScrupleWorkerOutcome::Err { .. }
+                ),
+                "invalid compartment Init request must be rejected"
+            );
+        }
+
+        // 2. Init Root (None): applies L1 HWMs (20, 21).
+        let proto::ScrupleWorkerOutcome::Ok {
+            response: proto::ScrupleWorkerResponse::InitResult { snapshot: root_snap, .. },
+        } = host
+            .dispatch(make_init(MNEMONIC_A, None, None, None), |_| {})
+            .await
+        else {
+            panic!("root Init failed");
+        };
+        assert_eq!(root_snap.subseed_index, None);
+        assert_eq!(root_snap.storage_namespace, None);
+        assert_eq!(root_snap.l1_next_receive_hwm, 20);
+        assert_eq!(root_snap.l1_next_change_hwm, 21);
+
+        // 3. Init Derived slot 1 (Some("sub1")): isolated eCash AND L1 keys, ignores root L1 HWMs!
+        let proto::ScrupleWorkerOutcome::Ok {
+            response: proto::ScrupleWorkerResponse::InitResult { snapshot: sub1_snap, .. },
+        } = host
+            .dispatch(
+                make_init(MNEMONIC_A, Some(1), None, Some("sub1".into())),
+                |_| {},
+            )
+            .await
+        else {
+            panic!("sub1 Init failed");
+        };
+        assert_eq!(sub1_snap.subseed_index, Some(1));
+        assert_eq!(sub1_snap.storage_namespace.as_deref(), Some("sub1"));
+        assert_eq!(sub1_snap.l1_next_receive_hwm, 0);
+        assert_eq!(sub1_snap.l1_next_change_hwm, 1);
+
+        // 4. Init Imported slot 1 (Some("imp_abc")) with EMPTY root mnemonic:
+        //    proves BOTH eCash & L1 derive strictly from the token and never fall back to mnemonic!
+        let proto::ScrupleWorkerOutcome::Ok {
+            response: proto::ScrupleWorkerResponse::InitResult { snapshot: imp_snap, .. },
+        } = host
+            .dispatch(
+                make_init(
+                    "",
+                    None,
+                    Some(imported_tok1.to_string()),
+                    Some("imp_abc".into()),
+                ),
+                |_| {},
+            )
+            .await
+        else {
+            panic!("imp_abc Init failed");
+        };
+        assert_eq!(imp_snap.subseed_index, Some(1));
+        assert_eq!(imp_snap.storage_namespace.as_deref(), Some("imp_abc"));
+        assert_eq!(imp_snap.l1_next_receive_hwm, 0);
+        assert_eq!(imp_snap.l1_next_change_hwm, 1);
+
+        // All 3 compartments MUST have completely disjoint eCash lock keys, L1 addresses, and multisig keys!
+        assert_ne!(root_snap.tip_sqisign_pk, sub1_snap.tip_sqisign_pk);
+        assert_ne!(root_snap.tip_sqisign_pk, imp_snap.tip_sqisign_pk);
+        assert_ne!(sub1_snap.tip_sqisign_pk, imp_snap.tip_sqisign_pk);
+        assert_ne!(root_snap.current_l1_address, sub1_snap.current_l1_address);
+        assert_ne!(root_snap.current_l1_address, imp_snap.current_l1_address);
+        assert_ne!(sub1_snap.current_l1_address, imp_snap.current_l1_address);
+        assert_ne!(
+            root_snap.my_multisig_pubkey_hex,
+            sub1_snap.my_multisig_pubkey_hex
+        );
+        assert_ne!(
+            sub1_snap.my_multisig_pubkey_hex,
+            imp_snap.my_multisig_pubkey_hex
+        );
+
+        // 5. FullWalletRestore across None, Some("sub1"), and Some("imp_abc"):
+        //    stages to namespace-scoped keys and promotes strictly into each compartment's own live keys.
+        let make_restore = |mnemonic: &str,
+                            subseed_index: Option<u32>,
+                            subseed_token: Option<String>,
+                            storage_namespace: Option<String>| {
+            proto::ScrupleWorkerRequest::FullWalletRestore {
+                owner_pubkey: owner_pk.clone(),
+                mnemonic: mnemonic.to_string(),
+                validated_urls: Vec::new(),
+                electrum_url: "https://electrum.scruple.money".to_string(),
+                default_cors_proxy_url: None,
+                cors_proxies: BTreeMap::new(),
+                soft_balance_cap_grains: None,
+                allow_onion_http: false,
+                ecash_counter_hwm: BTreeMap::new(),
+                mint_claim_counter_hwm: BTreeMap::new(),
+                l1_next_receive_hwm: 20,
+                l1_next_change_hwm: 21,
+                subseed_index,
+                subseed_token,
+                storage_namespace,
+            }
+        };
+
+        for (mnemonic, idx, tok, ns, expected_pk) in [
+            (MNEMONIC_A, None, None, None, root_snap.tip_sqisign_pk.clone()),
+            (
+                MNEMONIC_A,
+                Some(1),
+                None,
+                Some("sub1".into()),
+                sub1_snap.tip_sqisign_pk.clone(),
+            ),
+            (
+                "",
+                None,
+                Some(imported_tok1.to_string()),
+                Some("imp_abc".into()),
+                imp_snap.tip_sqisign_pk.clone(),
+            ),
+        ] {
+            let proto::ScrupleWorkerOutcome::Ok {
+                response:
+                    proto::ScrupleWorkerResponse::FullRestoreResult {
+                        owned_sqisign_pks, ..
+                    },
+            } = host
+                .dispatch(make_restore(mnemonic, idx, tok, ns), |_| {})
+                .await
+            else {
+                panic!("FullWalletRestore failed");
+            };
+            assert!(
+                owned_sqisign_pks.contains(&expected_pk),
+                "FullWalletRestore must verify and return the exact compartment's SQIsign key"
+            );
+        }
+
+        let promotions = storage.promoted.lock().unwrap().clone();
+        assert_eq!(promotions.len(), 3);
+        assert_eq!(
+            promotions[0],
+            (
+                format!("scruple_ecash_{owner_pk}"),
+                format!("scruple_ecash_restore_stage_{owner_pk}"),
+                format!("scruple_onchain_{owner_pk}"),
+                format!("scruple_onchain_restore_stage_{owner_pk}"),
+            )
+        );
+        assert_eq!(
+            promotions[1],
+            (
+                format!("scruple_ecash_{owner_pk}_sub1"),
+                format!("scruple_ecash_restore_stage_{owner_pk}_sub1"),
+                format!("scruple_onchain_{owner_pk}_sub1"),
+                format!("scruple_onchain_restore_stage_{owner_pk}_sub1"),
+            )
+        );
+        assert_eq!(
+            promotions[2],
+            (
+                format!("scruple_ecash_{owner_pk}_imp_abc"),
+                format!("scruple_ecash_restore_stage_{owner_pk}_imp_abc"),
+                format!("scruple_onchain_{owner_pk}_imp_abc"),
+                format!("scruple_onchain_restore_stage_{owner_pk}_imp_abc"),
+            )
+        );
+
+        // Verify both derived sub1 AND imported imp_abc vaults coexist without AEAD collision!
+        let blobs = storage.blobs.lock().unwrap();
+        assert!(blobs.contains_key(&format!("scruple_ecash_{owner_pk}")));
+        assert!(blobs.contains_key(&format!("scruple_onchain_{owner_pk}")));
+        assert!(blobs.contains_key(&format!("scruple_ecash_{owner_pk}_sub1")));
+        assert!(blobs.contains_key(&format!("scruple_onchain_{owner_pk}_sub1")));
+        assert!(blobs.contains_key(&format!("scruple_ecash_{owner_pk}_imp_abc")));
+        assert!(blobs.contains_key(&format!("scruple_onchain_{owner_pk}_imp_abc")));
+        // Every blob key matches the account prefix purge predicate.
+        for key in blobs.keys() {
+            assert!(
+                proto::matches_scruple_account_blob_key(key, &owner_pk),
+                "stored key {key} must be matched by account prefix purge"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn h4_subseed_restore_crash_recovery_never_overwrites_primary_root_vault() {
+        use crate::ecash::engine::tests::{DummyProver, FixedClock};
+        use crate::traits::{HttpResponse, TransportError};
+        use std::sync::Mutex;
+
+        const MNEMONIC_A: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art";
+
+        struct OfflineTransport;
+        #[async_trait::async_trait(?Send)]
+        impl ScrupleTransport for OfflineTransport {
+            async fn get(&self, _url: &str) -> Result<HttpResponse, TransportError> {
+                Err(TransportError::Network("offline".into()))
+            }
+            async fn post_json(&self, _url: &str, _b: &str) -> Result<HttpResponse, TransportError> {
+                Err(TransportError::Network("offline".into()))
+            }
+        }
+
+        /// Mirrors `PlatformScrupleStorage`'s JSON commit-marker crash recovery protocol.
+        #[derive(Default)]
+        struct CrashRecoveryStorage {
+            blobs: Mutex<BTreeMap<String, Vec<u8>>>,
+            markers: Mutex<BTreeMap<String, serde_json::Value>>,
+        }
+        #[async_trait::async_trait(?Send)]
+        impl ScrupleStorage for CrashRecoveryStorage {
+            async fn load_blob(&self, key: &str) -> crate::error::ScrupleResult<Option<Vec<u8>>> {
+                Ok(self.blobs.lock().unwrap().get(key).cloned())
+            }
+            async fn save_blob(&self, key: &str, data: &[u8]) -> crate::error::ScrupleResult<()> {
+                self.blobs
+                    .lock()
+                    .unwrap()
+                    .insert(key.to_string(), data.to_vec());
+                Ok(())
+            }
+            async fn delete_blob(&self, key: &str) -> crate::error::ScrupleResult<()> {
+                self.blobs.lock().unwrap().remove(key);
+                Ok(())
+            }
+            async fn promote_staged_vault_blobs(
+                &self,
+                owner_pubkey: &str,
+                ecash_live_key: &str,
+                ecash_stage_key: &str,
+                onchain_live_key: &str,
+                onchain_stage_key: &str,
+            ) -> crate::error::ScrupleResult<()> {
+                let ns = proto::infer_storage_namespace_from_live_key(owner_pubkey, ecash_live_key)
+                    .map_err(|e| ScrupleError::Storage(e.to_string()))?;
+                let expected = proto::scruple_vault_keys(owner_pubkey, ns.as_deref())
+                    .map_err(|e| ScrupleError::Storage(e.to_string()))?;
+                if ecash_live_key != expected.ecash_key
+                    || ecash_stage_key != expected.ecash_stage_key
+                    || onchain_live_key != expected.l1_key
+                    || onchain_stage_key != expected.l1_stage_key
+                {
+                    return Err(ScrupleError::Storage("namespace mismatch".into()));
+                }
+                let eb = self
+                    .load_blob(ecash_stage_key)
+                    .await?
+                    .ok_or_else(|| ScrupleError::Storage("missing ecash stage".into()))?;
+                let lb = self
+                    .load_blob(onchain_stage_key)
+                    .await?
+                    .ok_or_else(|| ScrupleError::Storage("missing l1 stage".into()))?;
+                let marker_key =
+                    proto::scruple_restore_commit_marker_key(owner_pubkey, ns.as_deref())
+                        .map_err(|e| ScrupleError::Storage(e.to_string()))?;
+                let marker = proto::ScrupleRestoreCommitMarker {
+                    storage_namespace: expected.storage_namespace,
+                    ecash_key: expected.ecash_key,
+                    l1_key: expected.l1_key,
+                    ecash_stage_key: Some(expected.ecash_stage_key),
+                    l1_stage_key: Some(expected.l1_stage_key),
+                };
+                self.markers
+                    .lock()
+                    .unwrap()
+                    .insert(marker_key, serde_json::to_value(marker).unwrap());
+                self.save_blob(ecash_live_key, &eb).await?;
+                self.save_blob(onchain_live_key, &lb).await?;
+                self.cleanup_staged_restore_blobs(owner_pubkey, ecash_stage_key, onchain_stage_key)
+                    .await;
+                Ok(())
+            }
+            async fn cleanup_staged_restore_blobs(
+                &self,
+                owner_pubkey: &str,
+                ecash_stage_key: &str,
+                onchain_stage_key: &str,
+            ) {
+                let _ = self.delete_blob(ecash_stage_key).await;
+                let _ = self.delete_blob(onchain_stage_key).await;
+                if let Ok(ns) =
+                    proto::infer_storage_namespace_from_stage_key(owner_pubkey, ecash_stage_key)
+                    && let Ok(mk) =
+                        proto::scruple_restore_commit_marker_key(owner_pubkey, ns.as_deref())
+                {
+                    self.markers.lock().unwrap().remove(&mk);
+                }
+            }
+            async fn reconcile_orphaned_restore_staging(&self, owner_pubkey: &str) {
+                let pk = owner_pubkey.trim().to_ascii_lowercase();
+                let mut candidates: BTreeSet<Option<String>> = BTreeSet::new();
+                candidates.insert(None);
+                for key in self.blobs.lock().unwrap().keys() {
+                    if let Ok(ns) = proto::infer_storage_namespace_from_stage_key(&pk, key) {
+                        candidates.insert(ns);
+                    }
+                }
+                for ns in candidates {
+                    let Ok(keys) = proto::scruple_vault_keys(&pk, ns.as_deref()) else {
+                        continue;
+                    };
+                    let Ok(mk) = proto::scruple_restore_commit_marker_key(&pk, ns.as_deref()) else {
+                        continue;
+                    };
+                    let raw = self.markers.lock().unwrap().get(&mk).cloned();
+                    match raw {
+                        Some(serde_json::Value::Object(map)) => {
+                            if let Ok(marker) = serde_json::from_value::<
+                                proto::ScrupleRestoreCommitMarker,
+                            >(serde_json::Value::Object(map))
+                                && let Ok(verified) = proto::validate_restore_commit_marker(
+                                    &pk,
+                                    ns.as_deref(),
+                                    &marker,
+                                )
+                            {
+                                let _ = self
+                                    .promote_staged_vault_blobs(
+                                        &pk,
+                                        &verified.ecash_key,
+                                        &verified.ecash_stage_key,
+                                        &verified.l1_key,
+                                        &verified.l1_stage_key,
+                                    )
+                                    .await;
+                            } else {
+                                self.cleanup_staged_restore_blobs(
+                                    &pk,
+                                    &keys.ecash_stage_key,
+                                    &keys.l1_stage_key,
+                                )
+                                .await;
+                            }
+                        }
+                        _ => {
+                            self.cleanup_staged_restore_blobs(
+                                &pk,
+                                &keys.ecash_stage_key,
+                                &keys.l1_stage_key,
+                            )
+                            .await;
+                        }
+                    }
+                }
+            }
+        }
+
+        let owner_pk = "cd".repeat(32);
+        let root_keys = proto::scruple_vault_keys(&owner_pk, None).unwrap();
+        let sub1_keys = proto::scruple_vault_keys(&owner_pk, Some("sub1")).unwrap();
+        let imp_keys = proto::scruple_vault_keys(&owner_pk, Some("imp_abc")).unwrap();
+
+        let storage = Arc::new(CrashRecoveryStorage::default());
+        let transport = Arc::new(OfflineTransport);
+        let prover = Arc::new(DummyProver);
+        let clock = Arc::new(FixedClock(1_750_000_000));
+
+        // Seed primary root vault blobs with real encrypted state!
+        let root_ecash = ScrupleEcashEngine::open_from_mnemonic(
+            MNEMONIC_A,
+            Network::Mainnet,
+            root_keys.ecash_key.clone(),
+            Arc::clone(&transport),
+            Arc::clone(&storage),
+            Arc::clone(&prover),
+            Arc::clone(&clock),
+        )
+        .await
+        .unwrap();
+        root_ecash.save().await.unwrap();
+        let root_onchain = ScrupleOnChainEngine::open_from_mnemonic(
+            MNEMONIC_A,
+            Network::Mainnet,
+            root_keys.l1_key.clone(),
+            None,
+            Arc::clone(&transport),
+            Arc::clone(&storage),
+            Arc::clone(&clock),
+        )
+        .await
+        .unwrap();
+        root_onchain.save().await.unwrap();
+        let root_ecash_before = storage.load_blob(&root_keys.ecash_key).await.unwrap().unwrap();
+        let root_l1_before = storage.load_blob(&root_keys.l1_key).await.unwrap().unwrap();
+
+        // Case 1: Committed crash mid-promotion for `sub1` -> promotes ONLY `sub1`, NEVER touches root!
+        let sub1_stage_ecash = ScrupleEcashEngine::open_from_mnemonic_with_subseed(
+            MNEMONIC_A,
+            Some(1),
+            Network::Mainnet,
+            sub1_keys.ecash_stage_key.clone(),
+            Arc::clone(&transport),
+            Arc::clone(&storage),
+            Arc::clone(&prover),
+            Arc::clone(&clock),
+        )
+        .await
+        .unwrap();
+        sub1_stage_ecash.save().await.unwrap();
+        let sub1_stage_l1 = ScrupleOnChainEngine::open_from_mnemonic_with_subseed(
+            MNEMONIC_A,
+            Some(1),
+            Network::Mainnet,
+            sub1_keys.l1_stage_key.clone(),
+            None,
+            Arc::clone(&transport),
+            Arc::clone(&storage),
+            Arc::clone(&clock),
+        )
+        .await
+        .unwrap();
+        sub1_stage_l1.save().await.unwrap();
+        let sub1_mk = proto::scruple_restore_commit_marker_key(&owner_pk, Some("sub1")).unwrap();
+        storage.markers.lock().unwrap().insert(
+            sub1_mk.clone(),
+            serde_json::to_value(proto::ScrupleRestoreCommitMarker {
+                storage_namespace: Some("sub1".into()),
+                ecash_key: sub1_keys.ecash_key.clone(),
+                l1_key: sub1_keys.l1_key.clone(),
+                ecash_stage_key: Some(sub1_keys.ecash_stage_key.clone()),
+                l1_stage_key: Some(sub1_keys.l1_stage_key.clone()),
+            })
+            .unwrap(),
+        );
+
+        // Case 2: Uncommitted crash during `imp_abc` restore (no commit marker) -> cleans staging only!
+        storage
+            .save_blob(&imp_keys.ecash_stage_key, b"uncommitted-imp-ecash")
+            .await
+            .unwrap();
+        storage
+            .save_blob(&imp_keys.l1_stage_key, b"uncommitted-imp-l1")
+            .await
+            .unwrap();
+
+        storage.reconcile_orphaned_restore_staging(&owner_pk).await;
+
+        // Primary root vault MUST be 100% byte-for-byte untouched!
+        assert_eq!(
+            storage.load_blob(&root_keys.ecash_key).await.unwrap().unwrap(),
+            root_ecash_before
+        );
+        assert_eq!(
+            storage.load_blob(&root_keys.l1_key).await.unwrap().unwrap(),
+            root_l1_before
+        );
+        // `sub1` WAS promoted cleanly and decrypts as slot 1; its staging + marker are gone.
+        let recovered_sub1_ecash = ScrupleEcashEngine::open_from_mnemonic_with_subseed(
+            MNEMONIC_A,
+            Some(1),
+            Network::Mainnet,
+            sub1_keys.ecash_key.clone(),
+            Arc::clone(&transport),
+            Arc::clone(&storage),
+            Arc::clone(&prover),
+            Arc::clone(&clock),
+        )
+        .await
+        .unwrap();
+        assert!(recovered_sub1_ecash.had_existing_vault());
+        assert_eq!(recovered_sub1_ecash.subseed_index(), Some(1));
+        assert!(storage.load_blob(&sub1_keys.ecash_stage_key).await.unwrap().is_none());
+        assert!(storage.load_blob(&sub1_keys.l1_stage_key).await.unwrap().is_none());
+        assert!(!storage.markers.lock().unwrap().contains_key(&sub1_mk));
+
+        // Uncommitted `imp_abc` staging was deleted without creating live blobs.
+        assert!(storage.load_blob(&imp_keys.ecash_stage_key).await.unwrap().is_none());
+        assert!(storage.load_blob(&imp_keys.ecash_key).await.unwrap().is_none());
+
+        // Case 3: Tampered commit marker pointing sub1 staging at root live keys MUST be refused!
+        storage
+            .save_blob(&sub1_keys.ecash_stage_key, b"tampered-stage-ecash")
+            .await
+            .unwrap();
+        storage
+            .save_blob(&sub1_keys.l1_stage_key, b"tampered-stage-l1")
+            .await
+            .unwrap();
+        storage.markers.lock().unwrap().insert(
+            sub1_mk.clone(),
+            serde_json::to_value(proto::ScrupleRestoreCommitMarker {
+                storage_namespace: Some("sub1".into()),
+                ecash_key: root_keys.ecash_key.clone(),
+                l1_key: root_keys.l1_key.clone(),
+                ecash_stage_key: Some(sub1_keys.ecash_stage_key.clone()),
+                l1_stage_key: Some(sub1_keys.l1_stage_key.clone()),
+            })
+            .unwrap(),
+        );
+        storage.reconcile_orphaned_restore_staging(&owner_pk).await;
+        assert_eq!(
+            storage.load_blob(&root_keys.ecash_key).await.unwrap().unwrap(),
+            root_ecash_before,
+            "tampered sub-seed commit marker must NEVER overwrite primary root vault"
+        );
+        assert_eq!(
+            storage.load_blob(&root_keys.l1_key).await.unwrap().unwrap(),
+            root_l1_before
+        );
+        assert!(storage.load_blob(&sub1_keys.ecash_stage_key).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn wave4_sip0003_multisig_qr_and_htlc_worker_rpcs_end_to_end() {
+        use crate::ecash::engine::tests::{DummyProver, FixedClock, MemStorage};
+        use crate::traits::{HttpResponse, TransportError};
+        use async_trait::async_trait;
+        use std::sync::Mutex;
+
+        struct OfflineTransport;
+        #[async_trait(?Send)]
+        impl ScrupleTransport for OfflineTransport {
+            async fn get(&self, _url: &str) -> Result<HttpResponse, TransportError> {
+                Err(TransportError::Network("offline".into()))
+            }
+            async fn post_json(
+                &self,
+                _url: &str,
+                _body_json: &str,
+            ) -> Result<HttpResponse, TransportError> {
+                Err(TransportError::Network("offline".into()))
+            }
+        }
+
+        const MNEMONIC_A: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art";
+        const MNEMONIC_B: &str = "legal winner thank year wave sausage worth useful legal winner thank yellow legal winner thank year wave sausage worth useful legal winner thank yellow";
+
+        let storage_a = Arc::new(MemStorage(Mutex::new(BTreeMap::new())));
+        let mut host_a = ScrupleEngineHost::new(
+            Arc::new(OfflineTransport),
+            Arc::clone(&storage_a),
+            Arc::new(DummyProver),
+            Arc::new(FixedClock(1_700_000_000)),
+        );
+        let storage_b = Arc::new(MemStorage(Mutex::new(BTreeMap::new())));
+        let mut host_b = ScrupleEngineHost::new(
+            Arc::new(OfflineTransport),
+            Arc::clone(&storage_b),
+            Arc::new(DummyProver),
+            Arc::new(FixedClock(1_700_000_000)),
+        );
+
+        let init_req = |owner: &str, mnem: &str, sub_idx: Option<u32>, sub_tok: Option<String>, ns: Option<String>| {
+            proto::ScrupleWorkerRequest::Init {
+                owner_pubkey: owner.into(),
+                mnemonic: mnem.into(),
+                electrum_url: "https://electrum.scruple.money".into(),
+                default_cors_proxy_url: None,
+                cors_proxies: BTreeMap::new(),
+                default_mint_dismissed: true,
+                soft_balance_cap_grains: None,
+                allow_onion_http: false,
+                ecash_counter_hwm: BTreeMap::new(),
+                mint_claim_counter_hwm: BTreeMap::new(),
+                l1_next_receive_hwm: 0,
+                l1_next_change_hwm: 0,
+                legacy_unsent_tips: Vec::new(),
+                skip_mint_quote_ids: Vec::new(),
+                subseed_index: sub_idx,
+                subseed_token: sub_tok,
+                storage_namespace: ns,
+            }
+        };
+
+        // 1. Init Root wallet A and exercise SIP-0003 RPCs
+        let owner_a = "11".repeat(32);
+        let _ = host_a
+            .dispatch(init_req(&owner_a, MNEMONIC_A, None, None, None), |_| {})
+            .await;
+
+        // Root refuses ExportActiveSubSeedToken
+        assert!(matches!(
+            host_a
+                .dispatch(proto::ScrupleWorkerRequest::ExportActiveSubSeedToken, |_| {})
+                .await,
+            proto::ScrupleWorkerOutcome::Err { .. }
+        ));
+
+        // AllocateNextSubSeedToken produces slot #1 and advances next_subseed_index -> 2
+        let (slot1_token, snap1) = match host_a
+            .dispatch(proto::ScrupleWorkerRequest::AllocateNextSubSeedToken, |_| {})
+            .await
+        {
+            proto::ScrupleWorkerOutcome::Ok {
+                response: proto::ScrupleWorkerResponse::SubSeedToken { index, token, snapshot },
+            } => {
+                assert_eq!(index, 1);
+                (token, snapshot)
+            }
+            other => panic!("expected SubSeedToken, got {other:?}"),
+        };
+        assert_eq!(snap1.next_subseed_index, 2);
+
+        // ConfirmNextSubseedIndex raises floor to 5
+        let snap_confirmed = match host_a
+            .dispatch(
+                proto::ScrupleWorkerRequest::ConfirmNextSubseedIndex { next_index: 5 },
+                |_| {},
+            )
+            .await
+        {
+            proto::ScrupleWorkerOutcome::Ok {
+                response: proto::ScrupleWorkerResponse::Snapshot { snapshot },
+            } => snapshot,
+            other => panic!("expected Snapshot, got {other:?}"),
+        };
+        assert_eq!(snap_confirmed.next_subseed_index, 5);
+        assert!(!snap_confirmed.subseed_index_needs_confirmation);
+
+        // Open imported sub-seed compartment on host_b, verify ExportActiveSubSeedToken matches & nested derive is refused
+        let owner_b = "22".repeat(32);
+        let imp_ns = format!(
+            "imp_{}",
+            proto::inspect_sub_seed_token_offline(&slot1_token)
+                .unwrap()
+                .compartment_id_hex
+        );
+        let imp_snap = match host_b
+            .dispatch(
+                init_req(&owner_b, "", None, Some(slot1_token.clone()), Some(imp_ns)),
+                |_| {},
+            )
+            .await
+        {
+            proto::ScrupleWorkerOutcome::Ok {
+                response: proto::ScrupleWorkerResponse::InitResult { snapshot, .. },
+            } => snapshot,
+            other => panic!("expected InitResult for imported sub-seed, got {other:?}"),
+        };
+        assert!(imp_snap.is_imported_subseed);
+        assert_eq!(imp_snap.subseed_index, Some(1));
+
+        match host_b
+            .dispatch(proto::ScrupleWorkerRequest::ExportActiveSubSeedToken, |_| {})
+            .await
+        {
+            proto::ScrupleWorkerOutcome::Ok {
+                response: proto::ScrupleWorkerResponse::SubSeedToken { index, token, .. },
+            } => {
+                assert_eq!(index, 1);
+                assert_eq!(token, slot1_token);
+            }
+            other => panic!("expected ExportActiveSubSeedToken success, got {other:?}"),
+        }
+        assert!(matches!(
+            host_b
+                .dispatch(proto::ScrupleWorkerRequest::DeriveSubSeedToken { index: 2 }, |_| {})
+                .await,
+            proto::ScrupleWorkerOutcome::Err { .. }
+        ));
+
+        // 2. Full 2-of-3 local multisig QR ceremony (Device A + Device B + Paper Backup)
+        let _ = host_b
+            .dispatch(init_req(&owner_b, MNEMONIC_B, None, None, None), |_| {})
+            .await;
+
+        let (invite_raw, invite_summary) = match host_a
+            .dispatch(
+                proto::ScrupleWorkerRequest::CreatePairingInviteQr {
+                    vault_name: "Wave4 Vault".into(),
+                    threshold: 2,
+                    total_keys: 3,
+                    initiator_role: proto::CosignerRole::Desktop,
+                    initiator_label: "Desktop A".into(),
+                    account: 0,
+                    pool_size: 2,
+                },
+                |_| {},
+            )
+            .await
+        {
+            proto::ScrupleWorkerOutcome::Ok {
+                response:
+                    proto::ScrupleWorkerResponse::PairingInviteCreated { raw, summary, .. },
+            } => (raw, summary),
+            other => panic!("expected PairingInviteCreated, got {other:?}"),
+        };
+
+        let resp_raw = match host_b
+            .dispatch(
+                proto::ScrupleWorkerRequest::RespondToPairingInviteQr {
+                    invite_qr: invite_raw,
+                    role: proto::CosignerRole::Phone,
+                    label: "Phone B".into(),
+                },
+                |_| {},
+            )
+            .await
+        {
+            proto::ScrupleWorkerOutcome::Ok {
+                response: proto::ScrupleWorkerResponse::PairingResponseCreated { raw, .. },
+            } => raw,
+            other => panic!("expected PairingResponseCreated, got {other:?}"),
+        };
+
+        let verified_b = match host_a
+            .dispatch(
+                proto::ScrupleWorkerRequest::VerifyCosignerQr {
+                    qr: resp_raw,
+                    expected_session_id_hex: Some(invite_summary.session_id_hex.clone()),
+                    expected_initiator_pk_hex: Some(invite_summary.initiator_pubkey_hex.clone()),
+                    expected_pool_size: Some(2),
+                },
+                |_| {},
+            )
+            .await
+        {
+            proto::ScrupleWorkerOutcome::Ok {
+                response: proto::ScrupleWorkerResponse::VerifiedCosignerQr { cosigner },
+            } => cosigner,
+            other => panic!("expected VerifiedCosignerQr, got {other:?}"),
+        };
+        assert_eq!(verified_b.pubkeys_hex.len(), 2);
+
+        let eph = match host_a
+            .dispatch(
+                proto::ScrupleWorkerRequest::GenerateEphemeralBackupKey {
+                    account: 0,
+                    pool_size: 2,
+                    backup_reserve: 2,
+                },
+                |_| {},
+            )
+            .await
+        {
+            proto::ScrupleWorkerOutcome::Ok {
+                response: proto::ScrupleWorkerResponse::EphemeralBackupKeyCreated { summary },
+            } => summary,
+            other => panic!("expected EphemeralBackupKeyCreated, got {other:?}"),
+        };
+        assert_eq!(eph.pubkeys_hex.len(), 2);
+        assert_eq!(eph.backup_reserve_hex.len(), 2);
+
+        // Derive Host A's own 2-key pool for inclusion in CreateMultisigVault.
+        let host_a_pool: Vec<String> = host_a
+            .active
+            .as_ref()
+            .unwrap()
+            .onchain
+            .derive_my_multisig_pubkey_pool(0, 2)
+            .unwrap()
+            .into_iter()
+            .map(hex::encode)
+            .collect();
+
+        let (vault_id_a, sec_code_a, compact_qr) = match host_a
+            .dispatch(
+                proto::ScrupleWorkerRequest::CreateMultisigVault {
+                    name: "Wave4 Vault".into(),
+                    threshold: 2,
+                    account: 0,
+                    pool_size: 2,
+                    session_id_hex: Some(invite_summary.session_id_hex),
+                    cosigners: vec![
+                        proto::CreateVaultCosignerInput {
+                            role: proto::CosignerRole::Desktop,
+                            label: "Desktop A".into(),
+                            pubkeys_hex: host_a_pool,
+                            backup_reserve_hex: Vec::new(),
+                        },
+                        proto::CreateVaultCosignerInput {
+                            role: verified_b.role,
+                            label: verified_b.label,
+                            pubkeys_hex: verified_b.pubkeys_hex,
+                            backup_reserve_hex: Vec::new(),
+                        },
+                        proto::CreateVaultCosignerInput {
+                            role: proto::CosignerRole::OfflineBackup,
+                            label: "Paper Backup".into(),
+                            pubkeys_hex: eph.pubkeys_hex,
+                            backup_reserve_hex: eph.backup_reserve_hex,
+                        },
+                    ],
+                    ephemeral_backup_ids: vec![eph.backup_id],
+                },
+                |_| {},
+            )
+            .await
+        {
+            proto::ScrupleWorkerOutcome::Ok {
+                response:
+                    proto::ScrupleWorkerResponse::FinalVaultCreated {
+                        vault_id,
+                        security_code,
+                        compact_qr_raw,
+                        ..
+                    },
+            } => (vault_id, security_code, compact_qr_raw),
+            other => panic!("expected FinalVaultCreated, got {other:?}"),
+        };
+        assert!(host_a.ephemeral_backups.is_empty());
+
+        // Host B previews & imports compact `xslms1:v:` and matches identical security code & vault ID!
+        let preview_b = match host_b
+            .dispatch(
+                proto::ScrupleWorkerRequest::PreviewFinalVaultQr {
+                    qr: compact_qr.clone(),
+                },
+                |_| {},
+            )
+            .await
+        {
+            proto::ScrupleWorkerOutcome::Ok {
+                response: proto::ScrupleWorkerResponse::FinalVaultQrPreview { preview },
+            } => preview,
+            other => panic!("expected FinalVaultQrPreview, got {other:?}"),
+        };
+        assert_eq!(preview_b.security_code, sec_code_a);
+        assert!(preview_b.is_local_cosigner);
+
+        let vault_id_b = match host_b
+            .dispatch(
+                proto::ScrupleWorkerRequest::ImportFinalVaultQr { qr: compact_qr },
+                |_| {},
+            )
+            .await
+        {
+            proto::ScrupleWorkerOutcome::Ok {
+                response: proto::ScrupleWorkerResponse::StringWithSnapshot { value, .. },
+            } => value,
+            other => panic!("expected ImportFinalVaultQr success, got {other:?}"),
+        };
+        assert_eq!(vault_id_a, vault_id_b);
+
+        // 3. HTLC invoice creation returns preimage once; snapshot NEVER exposes preimage!
+        let (created_inv, inv_snap) = match host_a
+            .dispatch(
+                proto::ScrupleWorkerRequest::CreateHtlcInvoice {
+                    fed_id_hex: None,
+                    amount_grains: 50_000,
+                    hash_alg: proto::HtlcHashAlgorithm::Sha256,
+                    memo: "atomic swap".into(),
+                },
+                |_| {},
+            )
+            .await
+        {
+            proto::ScrupleWorkerOutcome::Ok {
+                response: proto::ScrupleWorkerResponse::HtlcInvoiceCreated { invoice, snapshot },
+            } => (invoice, snapshot),
+            other => panic!("expected HtlcInvoiceCreated, got {other:?}"),
+        };
+        assert_eq!(created_inv.preimage_hex.len(), 64);
+        assert_eq!(inv_snap.htlc_invoices.len(), 1);
+        let snap_json = serde_json::to_string(&inv_snap).unwrap();
+        assert!(
+            !snap_json.contains(&created_inv.preimage_hex),
+            "Projected snapshot MUST NEVER contain HTLC preimage secret!"
+        );
+
+        // Locktime offset below 300s safety floor is hard-rejected.
+        assert!(matches!(
+            host_a
+                .dispatch(
+                    proto::ScrupleWorkerRequest::CreateHtlcNote {
+                        fed_id_hex: None,
+                        default_federation_id: None,
+                        amount_grains: 5_000,
+                        receiver_pk_hex: created_inv.receiver_pk_hex,
+                        htlc_digest_hex: created_inv.htlc_digest_hex.clone(),
+                        hash_alg: proto::HtlcHashAlgorithm::Blake3,
+                        locktime_offset_secs: 60,
+                        memo: "too short".into(),
+                    },
+                    |_| {},
+                )
+                .await,
+            proto::ScrupleWorkerOutcome::Err { .. }
+        ));
+
+        // DeleteHtlcInvoice cleans up secret record.
+        let deleted = match host_a
+            .dispatch(
+                proto::ScrupleWorkerRequest::DeleteHtlcInvoice {
+                    htlc_digest_hex: created_inv.htlc_digest_hex,
+                },
+                |_| {},
+            )
+            .await
+        {
+            proto::ScrupleWorkerOutcome::Ok {
+                response: proto::ScrupleWorkerResponse::BoolWithSnapshot { value, snapshot },
+            } => {
+                assert!(snapshot.htlc_invoices.is_empty());
+                value
+            }
+            other => panic!("expected BoolWithSnapshot, got {other:?}"),
+        };
+        assert!(deleted);
     }
 }

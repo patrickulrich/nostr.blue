@@ -12,6 +12,10 @@ use crate::stores::cashu;
 use crate::utils::format::safe_slice;
 use crate::utils::shorten_url;
 use dioxus::prelude::*;
+use nostrblue_protocol::cashu_types::{
+    cashu_unit_sort_key, format_cashu_unit_label, is_auth_unit, normalize_cashu_unit,
+};
+use nostrblue_protocol::CompactSortExt;
 use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use std::time::Duration;
 use crate::components::icons::{CheckIcon, XIcon};
@@ -26,8 +30,25 @@ pub fn NutzapSettingsModal(on_close: EventHandler<()>) -> Element {
     let mut selected_mints = use_signal(|| {
         my_info
             .as_ref()
-            .map(|info| info.mints.iter().map(|m| m.url.clone()).collect())
-            .unwrap_or_else(cashu::get_mints)
+            .map(|info| {
+                info.mints
+                    .iter()
+                    .map(|m| cashu::NutzapMint {
+                        url: cashu::normalize_mint_url(&m.url),
+                        unit: normalize_cashu_unit(&m.unit),
+                    })
+                    .filter(|m| !is_auth_unit(&m.unit))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_else(|| {
+                cashu::get_mints()
+                    .into_iter()
+                    .map(|url| cashu::NutzapMint {
+                        url: cashu::normalize_mint_url(&url),
+                        unit: "sat".to_string(),
+                    })
+                    .collect()
+            })
     });
     let mut relay_input = use_signal(|| {
         my_info
@@ -50,10 +71,29 @@ pub fn NutzapSettingsModal(on_close: EventHandler<()>) -> Element {
             return;
         }
         if let Some(info) = latest_info {
-            selected_mints.set(info.mints.iter().map(|m| m.url.clone()).collect());
+            selected_mints.set(
+                info.mints
+                    .iter()
+                    .map(|m| cashu::NutzapMint {
+                        url: cashu::normalize_mint_url(&m.url),
+                        unit: normalize_cashu_unit(&m.unit),
+                    })
+                    .filter(|m| !is_auth_unit(&m.unit))
+                    .collect(),
+            );
             relay_input.set(info.relays.join("\n"));
         }
         auto_redeem_enabled.set(latest_auto);
+    });
+    // Warm capabilities for configured wallet mints so multi-unit toggles appear.
+    use_hook(|| {
+        for mint in cashu::get_mints() {
+            if cashu::peek_mint_capabilities(&mint).is_none() {
+                spawn(async move {
+                    let _ = cashu::get_mint_info(&mint).await;
+                });
+            }
+        }
     });
     let all_mints = cashu::get_mints();
     let p2pk_pubkey = cashu::get_nutzap_p2pk_pubkey().ok();
@@ -61,10 +101,45 @@ pub fn NutzapSettingsModal(on_close: EventHandler<()>) -> Element {
         dirty.set(true);
         let normalized = cashu::normalize_mint_url(&mint_url);
         let mut mints = selected_mints.write();
-        if mints.iter().any(|m| cashu::mint_matches(m, &normalized)) {
-            mints.retain(|m| !cashu::mint_matches(m, &normalized));
+        if mints.iter().any(|m| cashu::mint_matches(&m.url, &normalized)) {
+            mints.retain(|m| !cashu::mint_matches(&m.url, &normalized));
         } else {
-            mints.push(normalized);
+            let default_unit = cashu::get_mint_available_units(&normalized)
+                .into_iter()
+                .find(|u| u == "sat")
+                .or_else(|| {
+                    cashu::get_mint_available_units(&normalized)
+                        .into_iter()
+                        .next()
+                })
+                .unwrap_or_else(|| "sat".to_string());
+            mints.push(cashu::NutzapMint {
+                url: normalized,
+                unit: default_unit,
+            });
+        }
+    };
+    let mut toggle_mint_unit = move |mint_url: String, unit: String| {
+        dirty.set(true);
+        let normalized = cashu::normalize_mint_url(&mint_url);
+        let norm_unit = normalize_cashu_unit(&unit);
+        if is_auth_unit(&norm_unit) {
+            return;
+        }
+        let mut mints = selected_mints.write();
+        let has_entry = mints.iter().any(|m| {
+            cashu::mint_matches(&m.url, &normalized) && normalize_cashu_unit(&m.unit) == norm_unit
+        });
+        if has_entry {
+            mints.retain(|m| {
+                !(cashu::mint_matches(&m.url, &normalized)
+                    && normalize_cashu_unit(&m.unit) == norm_unit)
+            });
+        } else {
+            mints.push(cashu::NutzapMint {
+                url: normalized,
+                unit: norm_unit,
+            });
         }
     };
     let on_publish = move |_| {
@@ -72,20 +147,20 @@ pub fn NutzapSettingsModal(on_close: EventHandler<()>) -> Element {
             return;
         }
         let current_wallet_mints = cashu::get_mints();
-        let mut seen_mints = std::collections::HashSet::new();
+        let mut seen_pairs = std::collections::HashSet::new();
         let mints: Vec<cashu::NutzapMint> = selected_mints
             .read()
             .iter()
-            .map(|url| cashu::normalize_mint_url(url))
-            .filter(|normalized_url| seen_mints.insert(normalized_url.clone()))
-            .filter(|normalized_url| {
+            .map(|entry| cashu::NutzapMint {
+                url: cashu::normalize_mint_url(&entry.url),
+                unit: normalize_cashu_unit(&entry.unit),
+            })
+            .filter(|entry| !is_auth_unit(&entry.unit))
+            .filter(|entry| seen_pairs.insert((entry.url.clone(), entry.unit.clone())))
+            .filter(|entry| {
                 current_wallet_mints
                     .iter()
-                    .any(|m| cashu::mint_matches(m, normalized_url))
-            })
-            .map(|normalized_url| cashu::NutzapMint {
-                url: normalized_url,
-                unit: "sat".to_string(),
+                    .any(|m| cashu::mint_matches(m, &entry.url))
             })
             .collect();
         if mints.is_empty() {
@@ -218,24 +293,72 @@ pub fn NutzapSettingsModal(on_close: EventHandler<()>) -> Element {
                         } else {
                             for mint_url in all_mints.iter() {
                                 {
-                                    let is_selected = {
-                                        let normalized = cashu::normalize_mint_url(mint_url);
-                                        selected_mints.read().iter().any(|m| cashu::mint_matches(m, &normalized))
-                                    };
+                                    let normalized = cashu::normalize_mint_url(mint_url);
+                                    let selected_units_for_mint: Vec<String> = selected_mints
+                                        .read()
+                                        .iter()
+                                        .filter(|m| cashu::mint_matches(&m.url, &normalized))
+                                        .map(|m| normalize_cashu_unit(&m.unit))
+                                        .collect();
+                                    let is_selected = !selected_units_for_mint.is_empty();
+                                    let mut candidate_units =
+                                        cashu::get_mint_available_units(&normalized);
+                                    for su in &selected_units_for_mint {
+                                        if !candidate_units.contains(su) && !is_auth_unit(su) {
+                                            candidate_units.push(su.clone());
+                                        }
+                                    }
+                                    candidate_units.sort_compact_by(|a, b| {
+                                        cashu_unit_sort_key(a)
+                                            .cmp(&cashu_unit_sort_key(b))
+                                            .then_with(|| a.cmp(b))
+                                    });
+                                    candidate_units.dedup();
+                                    let show_unit_chips =
+                                        is_selected && candidate_units.len() >= 2;
                                     let mint_url_clone = mint_url.clone();
                                     rsx! {
-                                        button {
+                                        div {
                                             key: "mint-{mint_url}",
-                                            r#type: "button",
-                                            class: if is_selected { "w-full px-4 py-3 text-left rounded-xl border-2 border-blue-500 bg-blue-500/10 transition cursor-pointer" } else { "w-full px-4 py-3 text-left rounded-xl border border-border hover:border-blue-400/60 bg-background transition cursor-pointer" },
-                                            onclick: move |_| toggle_mint(mint_url_clone.clone()),
-                                            div { class: "flex items-center gap-3",
-                                                div { class: if is_selected { "w-5 h-5 rounded border-2 border-blue-500 bg-blue-500 flex items-center justify-center text-white shrink-0" } else { "w-5 h-5 rounded border-2 border-border shrink-0" },
-                                                    if is_selected {
-                                                        CheckIcon { class: "w-3.5 h-3.5".to_string() }
+                                            class: if is_selected { "rounded-xl border-2 border-blue-500 bg-blue-500/10 transition" } else { "rounded-xl border border-border hover:border-blue-400/60 bg-background transition" },
+                                            button {
+                                                r#type: "button",
+                                                class: "w-full px-4 py-3 text-left cursor-pointer",
+                                                onclick: move |_| toggle_mint(mint_url_clone.clone()),
+                                                div { class: "flex items-center gap-3",
+                                                    div { class: if is_selected { "w-5 h-5 rounded border-2 border-blue-500 bg-blue-500 flex items-center justify-center text-white shrink-0" } else { "w-5 h-5 rounded border-2 border-border shrink-0" },
+                                                        if is_selected {
+                                                            CheckIcon { class: "w-3.5 h-3.5".to_string() }
+                                                        }
+                                                    }
+                                                    span { class: "font-mono text-sm truncate", {shorten_url(mint_url, 40)} }
+                                                }
+                                            }
+                                            if show_unit_chips {
+                                                div { class: "px-4 pb-3 pt-0.5 flex flex-wrap items-center gap-1.5",
+                                                    span { class: "text-[11px] text-muted-foreground mr-1", "Units:" }
+                                                    for unit in candidate_units.iter() {
+                                                        {
+                                                            let unit_active = selected_units_for_mint.iter().any(|u| u == unit);
+                                                            let m_for_unit = mint_url.clone();
+                                                            let u_click = unit.clone();
+                                                            let lbl = format_cashu_unit_label(unit);
+                                                            rsx! {
+                                                                button {
+                                                                    key: "unit-{mint_url}-{unit}",
+                                                                    r#type: "button",
+                                                                    class: if unit_active {
+                                                                        "px-2 py-0.5 rounded-md border border-primary bg-primary text-primary-foreground text-[11px] font-semibold transition cursor-pointer"
+                                                                    } else {
+                                                                        "px-2 py-0.5 rounded-md border border-border bg-card text-muted-foreground hover:text-foreground hover:bg-accent text-[11px] font-medium transition cursor-pointer"
+                                                                    },
+                                                                    onclick: move |_| toggle_mint_unit(m_for_unit.clone(), u_click.clone()),
+                                                                    "{lbl}"
+                                                                }
+                                                            }
+                                                        }
                                                     }
                                                 }
-                                                span { class: "font-mono text-sm truncate", {shorten_url(mint_url, 40)} }
                                             }
                                         }
                                     }

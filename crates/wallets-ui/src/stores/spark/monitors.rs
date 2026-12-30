@@ -1,4 +1,4 @@
-//! Live SDK event bridge & cancellable Receive-screen fast-poll monitor for Spark.
+//! Live SDK event bridge & cancellable Receive-screen fallback poll monitor for Spark.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -39,11 +39,16 @@ fn handle_event_on_ui_thread(event: SparkEventSummary) -> bool {
     let has_rt = dioxus::core::Runtime::try_current().is_some();
     match event {
         SparkEventSummary::Synced => true,
-        SparkEventSummary::PaymentSucceeded(_)
-        | SparkEventSummary::PaymentPending(_)
-        | SparkEventSummary::PaymentFailed(_)
-        | SparkEventSummary::PaymentMetadataUpdated(_)
-        | SparkEventSummary::ClaimedDeposits(_)
+        SparkEventSummary::PaymentSucceeded(row)
+        | SparkEventSummary::PaymentPending(row)
+        | SparkEventSummary::PaymentFailed(row)
+        | SparkEventSummary::PaymentMetadataUpdated(row) => {
+            if has_rt {
+                super::signals::upsert_live_payment_row(row);
+            }
+            true
+        }
+        SparkEventSummary::ClaimedDeposits(_)
         | SparkEventSummary::NewDeposits(_)
         | SparkEventSummary::UnilateralExitStateChanged => true,
         SparkEventSummary::UnclaimedDeposits(deposits) => {
@@ -92,8 +97,14 @@ fn schedule_debounced_refresh(session_gen: u64) {
     });
 }
 
-/// Start a cancellable fast `sync_wallet()` poll while the Receive invoice panel is
-/// mounted so incoming Lightning/Spark payments appear promptly.
+/// Fallback polling interval while the Receive invoice panel is visible (15s).
+/// Live `SdkEvent::PaymentSucceeded` already pushes instant updates; this timer
+/// serves only as a low-frequency safety net for missed operator events.
+pub const RECEIVE_FALLBACK_POLL_INTERVAL_MS: u32 = 15_000;
+const RECEIVE_FALLBACK_POLL_MAX_ITERATIONS: usize = 40; // 40 * 15s = 10 minutes max
+
+/// Start a cancellable fallback `sync_wallet()` poll while the Receive invoice panel is
+/// mounted so incoming Lightning/Spark payments are reconciled even if a live event is missed.
 ///
 /// Returns a generation token; pass it to [`stop_receive_poll`] (or let a newer call
 /// supersede it) when unmounting the Receive view.
@@ -101,9 +112,9 @@ pub fn start_receive_poll() -> u64 {
     let poll_gen = RECEIVE_POLL_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     let session_gen = auth_store::session_generation();
     crate::platform::spawn::spawn_forever_catch_unwind("spark_receive_poll", async move {
-        // Bound total fast-poll lifetime to 10 minutes (200 * 3s) so a forgotten tab never loops forever.
-        for _ in 0..200 {
-            crate::platform::timer::sleep_ms(3_000).await;
+        // Bound total fallback-poll lifetime to 10 minutes (40 * 15s) so a forgotten tab never loops forever.
+        for _ in 0..RECEIVE_FALLBACK_POLL_MAX_ITERATIONS {
+            crate::platform::timer::sleep_ms(RECEIVE_FALLBACK_POLL_INTERVAL_MS).await;
             if RECEIVE_POLL_GEN.load(Ordering::SeqCst) != poll_gen
                 || !auth_store::session_current(session_gen)
             {
@@ -115,7 +126,7 @@ pub fn start_receive_poll() -> u64 {
     poll_gen
 }
 
-/// Stop any active Receive-screen fast poll (called from `use_drop` and logout).
+/// Stop any active Receive-screen fallback poll (called from `use_drop` and logout).
 pub fn stop_receive_poll() {
     RECEIVE_POLL_GEN.fetch_add(1, Ordering::SeqCst);
     REFRESH_DEBOUNCE_SCHEDULED.store(false, Ordering::SeqCst);

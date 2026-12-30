@@ -15,6 +15,9 @@ pub fn BchSettingsTab() -> Element {
     let store = BCH_WALLET.resolve();
     let prefs = store.prefs().read().clone();
     let active_server = store.active_server().read().clone();
+    let header_sync_height = *store.header_sync_height().read();
+    let header_sync_target = *store.header_sync_target().read();
+    let header_sync_verified = *store.header_sync_verified().read();
     let published_tip_addr = store.published_tip_address().read().clone();
     let xpub = store.xpub().read().clone();
     let unit = prefs.display_unit;
@@ -152,6 +155,26 @@ pub fn BchSettingsTab() -> Element {
                             class: "mt-0.5 rounded border-border text-emerald-600 focus:ring-emerald-500",
                         }
                     }
+
+                    label { class: "py-2.5 flex items-start justify-between gap-3 cursor-pointer",
+                        div { class: "space-y-0.5",
+                            p { class: "text-xs font-medium text-foreground",
+                                "Use 65-byte BCH Schnorr signatures (2019-05-15)"
+                            }
+                            p { class: "text-[11px] text-muted-foreground leading-relaxed",
+                                "Opt-in: sign outgoing P2PKH transactions using deterministic 65-byte Bitcoin Cash Schnorr signatures (RFC 6979 Schnorr+SHA256) with mandatory post-sign self-verification instead of ECDSA."
+                            }
+                        }
+                        input {
+                            r#type: "checkbox",
+                            checked: prefs.use_schnorr_signatures,
+                            onchange: move |evt| {
+                                let v = evt.checked();
+                                bch::update_bch_prefs(move |p| p.use_schnorr_signatures = v);
+                            },
+                            class: "mt-0.5 rounded border-border text-emerald-600 focus:ring-emerald-500",
+                        }
+                    }
                 }
             }
 
@@ -161,7 +184,7 @@ pub fn BchSettingsTab() -> Element {
                     "Fulcrum Electrum Cash Network"
                 }
                 p { class: "text-xs text-muted-foreground leading-relaxed",
-                    "Every Fulcrum server is verified against the Bitcoin Cash mainnet block 792,772 checkpoint before syncing. Custom wss:// and Tor .onion servers are supported."
+                    "Every Fulcrum server is verified against the Bitcoin Cash mainnet block 792,772 checkpoint before syncing. Custom wss:// and Tor .onion servers are strictly pinned (no silent fallback to public servers); leave blank to use automatic failover across the curated pool."
                 }
                 div { class: "text-xs font-mono text-muted-foreground bg-muted/25 border border-border/80 rounded-xl px-3 py-2 truncate",
                     "Active server: {active_server}"
@@ -245,6 +268,94 @@ pub fn BchSettingsTab() -> Element {
                         }
                     }
                 }
+
+                // ASERT SPV Header Chain verification status & controls
+                div { class: "pt-3 border-t border-border/70 space-y-2.5",
+                    div { class: "flex flex-wrap items-center justify-between gap-2",
+                        div { class: "space-y-0.5",
+                            p { class: "text-xs font-medium text-foreground",
+                                "ASERT SPV Header Chain"
+                            }
+                            p { class: "text-[11px] text-muted-foreground",
+                                if header_sync_verified && header_sync_height > 0 {
+                                    "Verified locally through block #{header_sync_height} (exact aserti3-2d PoW & MTP-11)"
+                                } else if header_sync_target > 0 && header_sync_height < header_sync_target {
+                                    "Syncing headers: #{header_sync_height} / #{header_sync_target}"
+                                } else {
+                                    "Local header chain not synced yet (dual-server SPV fallback active)"
+                                }
+                            }
+                        }
+                        span {
+                            class: if header_sync_verified && header_sync_height > 0 {
+                                "px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                            } else if header_sync_target > header_sync_height {
+                                "px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                            } else {
+                                "px-2 py-0.5 rounded-full text-[10px] font-semibold bg-muted text-muted-foreground"
+                            },
+                            if header_sync_verified && header_sync_height > 0 {
+                                "SPV Verified"
+                            } else if header_sync_target > header_sync_height {
+                                "Syncing…"
+                            } else {
+                                "Pending"
+                            }
+                        }
+                    }
+                    div { class: "flex flex-wrap items-center gap-2",
+                        button {
+                            r#type: "button",
+                            disabled: busy.read().is_some(),
+                            class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-border bg-background hover:bg-accent text-xs font-semibold text-foreground cursor-pointer disabled:opacity-50",
+                            onclick: move |_| {
+                                busy.set(Some("headers_sync"));
+                                feedback.set(None);
+                                spawn(async move {
+                                    match bch::sync_headers_now().await {
+                                        Ok(st) => {
+                                            let msg = if st.synced {
+                                                format!(
+                                                    "SPV headers verified through block #{}.",
+                                                    st.verified_height
+                                                )
+                                            } else {
+                                                format!(
+                                                    "Verified through block #{} / #{} — continuing background catch-up…",
+                                                    st.verified_height, st.target_height
+                                                )
+                                            };
+                                            feedback.set(Some(Ok(msg)));
+                                        }
+                                        Err(e) => feedback.set(Some(Err(e))),
+                                    }
+                                    busy.set(None);
+                                });
+                            },
+                            RefreshIcon { class: "w-3.5 h-3.5".to_string() }
+                            if *busy.read() == Some("headers_sync") { "Syncing Headers…" } else { "Sync SPV Headers" }
+                        }
+                        button {
+                            r#type: "button",
+                            disabled: busy.read().is_some(),
+                            class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-border bg-background hover:bg-accent text-xs font-medium text-muted-foreground hover:text-foreground cursor-pointer disabled:opacity-50",
+                            onclick: move |_| {
+                                busy.set(Some("headers_reset"));
+                                feedback.set(None);
+                                spawn(async move {
+                                    match bch::reset_header_cache().await {
+                                        Ok(()) => feedback.set(Some(Ok(
+                                            "Cleared local SPV header cache; re-syncing from anchor.".to_string()
+                                        ))),
+                                        Err(e) => feedback.set(Some(Err(e))),
+                                    }
+                                    busy.set(None);
+                                });
+                            },
+                            if *busy.read() == Some("headers_reset") { "Resetting…" } else { "Reset SPV Header Cache" }
+                        }
+                    }
+                }
             }
 
             // ── 3. Backup, Recovery & Watch-Only xpub ──
@@ -256,7 +367,7 @@ pub fn BchSettingsTab() -> Element {
                     }
                 }
                 p { class: "text-xs text-muted-foreground leading-relaxed",
-                    "Standard BIP-44 derivation (m/44'/145'/0'/{{0|1}}/{{index}}) — 100% compatible with Electron Cash, Selene, and Paytaca using your unified Funding Recovery Phrase."
+                    "Standard BIP-44 derivation (m/44'/145'/0'/{{0|1}}/{{index}}) — interoperable with standard BIP-39 / BIP-44 coin-type 145 Bitcoin Cash wallets using your unified Funding Recovery Phrase."
                 }
 
                 div { class: "flex flex-wrap items-center gap-2",

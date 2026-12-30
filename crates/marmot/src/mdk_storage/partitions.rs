@@ -7,7 +7,7 @@
 use cgka_traits::app_event::PendingAppMessageAuthority;
 use cgka_traits::capabilities::{Capability, CapabilityRequirement, RequirementLevel};
 use cgka_traits::convergence_pass::DurableConvergencePass;
-use cgka_traits::engine::GroupEvent;
+use cgka_traits::engine::{GroupEvent, OutboundWelcome};
 use cgka_traits::group::{DisbandTombstone, Group, GroupReInitLineageEdge, InvitationAdmission};
 use cgka_traits::maintenance::{
     DurableGroupEvolution, DurableTransportFanout, GroupMaintenanceState, KeyPackageLifecycleState,
@@ -19,7 +19,7 @@ use cgka_traits::ratchet_tree_reference::{
     OutboundRatchetTreeBlob, OutboundRatchetTreeBlobMetadata, OutboundRatchetTreeBlobState,
     RatchetTreeInviteCustodyRecord, RatchetTreeLocator, RatchetTreeReference,
 };
-use nostrblue_protocol::marmot_types::MarmotPendingWelcomeInfo;
+use nostrblue_protocol::marmot_types::{MarmotPendingWelcomeInfo, PeerPqKeyAlertSource};
 use cgka_traits::storage::{
     AccountDeviceHistoryKey, AccountDeviceSignerBinding, ChangeNotDelivered, CommittedMembers,
     CommittedRoster, DeferredPeelGeneration, DeviceGroupWelcomeExpectation, DisbandCandidate,
@@ -86,7 +86,13 @@ impl From<StoredCapabilityRequirement> for CapabilityRequirement {
     }
 }
 
+const MAX_INTERNED_CAP_DESCRIPTIONS: usize = 256;
+const MAX_INTERNED_DESC_LEN: usize = 256;
+
 fn intern_capability_description(description: String) -> &'static str {
+    if description.len() > MAX_INTERNED_DESC_LEN {
+        return "custom capability";
+    }
     static INTERNER: OnceLock<Mutex<HashMap<String, &'static str>>> = OnceLock::new();
     let interner = INTERNER.get_or_init(|| Mutex::new(HashMap::new()));
     let mut guard = interner
@@ -94,6 +100,9 @@ fn intern_capability_description(description: String) -> &'static str {
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(&interned) = guard.get(description.as_str()) {
         return interned;
+    }
+    if guard.len() >= MAX_INTERNED_CAP_DESCRIPTIONS {
+        return "custom capability";
     }
     let interned: &'static str = Box::leak(description.clone().into_boxed_str());
     guard.insert(description, interned);
@@ -105,6 +114,87 @@ pub struct StoredInvitationAdmission {
     pub generation: [u8; 32],
     pub created_locally: bool,
     pub via_welcome: Option<MessageId>,
+}
+
+/// Durable app-projection confirmation state matching MDK `marmot-app`
+/// (`pending_confirmation`, `via_welcome_message_id_hex`, `welcomer_account_id_hex`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredGroupConfirmation {
+    #[serde(default)]
+    pub pending_confirmation: bool,
+    #[serde(default)]
+    pub via_welcome_message_id_hex: Option<String>,
+    #[serde(default)]
+    pub welcomer_account_id_hex: Option<String>,
+}
+
+/// Transition input for [`StoredGroupConfirmation::apply_confirmation_state`],
+/// matching MDK `marmot-app/src/groups.rs` 1:1.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GroupConfirmationProjection {
+    Preserve,
+    PendingWithoutWelcome,
+    Accepted,
+    ReInitAutoAccepted {
+        via_welcome_message_id_hex: String,
+        welcomer_account_id_hex: Option<String>,
+    },
+    Welcome {
+        explicitly_confirmed: bool,
+        via_welcome_message_id_hex: String,
+        welcomer_account_id_hex: Option<String>,
+    },
+}
+
+impl StoredGroupConfirmation {
+    /// Apply one confirmation state transition. Returns `true` iff the host
+    /// should clear local archive intent (strictly for a non-replayed
+    /// consented rejoin where `explicitly_confirmed == true`).
+    pub fn apply_confirmation_state(&mut self, state: GroupConfirmationProjection) -> bool {
+        match state {
+            GroupConfirmationProjection::Preserve => false,
+            GroupConfirmationProjection::PendingWithoutWelcome => {
+                self.pending_confirmation = true;
+                false
+            }
+            GroupConfirmationProjection::Accepted => {
+                self.pending_confirmation = false;
+                false
+            }
+            GroupConfirmationProjection::ReInitAutoAccepted {
+                via_welcome_message_id_hex,
+                welcomer_account_id_hex,
+            } => {
+                self.pending_confirmation = false;
+                self.via_welcome_message_id_hex = Some(via_welcome_message_id_hex);
+                if let Some(welcomer) = welcomer_account_id_hex {
+                    self.welcomer_account_id_hex = Some(welcomer);
+                }
+                false
+            }
+            GroupConfirmationProjection::Welcome {
+                explicitly_confirmed,
+                via_welcome_message_id_hex,
+                welcomer_account_id_hex,
+            } => {
+                // Short-circuit only on a true replay: an already-resolved
+                // group (accepted or declined, so `pending_confirmation == false`)
+                // whose recorded welcome id matches the incoming one. A genuine
+                // re-invite carries a *different* `via_welcome` id and MUST
+                // re-surface as pending even though MLS auto-joined.
+                if !self.pending_confirmation
+                    && self.via_welcome_message_id_hex.as_deref()
+                        == Some(via_welcome_message_id_hex.as_str())
+                {
+                    return false;
+                }
+                self.pending_confirmation = !explicitly_confirmed;
+                self.via_welcome_message_id_hex = Some(via_welcome_message_id_hex);
+                self.welcomer_account_id_hex = welcomer_account_id_hex;
+                explicitly_confirmed
+            }
+        }
+    }
 }
 
 impl From<&InvitationAdmission> for StoredInvitationAdmission {
@@ -400,7 +490,16 @@ pub struct StoredGroupSnapshot {
     /// Present only for full snapshots (`create_group_snapshot`); `None` for
     /// state-scoped snapshots (`create_group_state_snapshot`).
     pub messages: Option<Vec<MessageRecord>>,
+    /// Original global monotonic insert orders for `messages` so full-snapshot
+    /// restore preserves cross-group ordering without resetting orders to `1..N`.
+    #[serde(default)]
+    pub message_insert_orders: Option<Vec<(Vec<u8>, u64)>>,
     pub queued_outbound_intents: Option<Vec<QueuedOutboundIntent>>,
+    /// Retained only for backward-compatible deserialization of pre-fix
+    /// snapshots; never populated on new captures and never applied on restore
+    /// (MDK contract: surviving live outbox rows are preserved, discarded
+    /// messages' outbox rows are pruned).
+    #[serde(default)]
     pub pending_application_events: Option<Vec<StoredPendingAppEvent>>,
     pub fingerprint: [u8; 32],
 }
@@ -453,6 +552,56 @@ pub struct StoredStashedSiblingWelcome {
     pub received_at: u64,
     #[serde(default)]
     pub held_group_id_hex: Option<String>,
+}
+
+/// Pinned SHA-256 hash of a peer account's verified `0x8011` ML-DSA-44 public key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredPeerPqPin {
+    pub pq_key_hash: [u8; 32],
+    #[serde(default)]
+    pub pinned_at: u64,
+    #[serde(default)]
+    pub superseded: bool,
+}
+
+/// Baseline scanned leaf record for pre-compromise peer PQ key pinning.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredGroupLeafPqKey {
+    pub leaf_index: u32,
+    pub account_id_hex: String,
+    #[serde(default)]
+    pub pq_key_hash: Option<[u8; 32]>,
+    #[serde(default)]
+    pub downgraded: bool,
+    #[serde(default)]
+    pub incarnation_epoch: u64,
+    #[serde(default)]
+    pub held: bool,
+    #[serde(default)]
+    pub signature_key_hash: [u8; 32],
+}
+
+/// Persisted peer `0x8011` PQ key conflict or downgrade alert.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredPeerPqKeyAlert {
+    pub account_id_hex: String,
+    #[serde(default)]
+    pub observed_pq_key_hash: Option<[u8; 32]>,
+    #[serde(default)]
+    pub pinned_pq_key_hash: Option<[u8; 32]>,
+    #[serde(default)]
+    pub group_id_hex: Option<String>,
+    #[serde(default)]
+    pub leaf_index: Option<u32>,
+    pub source: PeerPqKeyAlertSource,
+    #[serde(default)]
+    pub first_seen_at: u64,
+    #[serde(default)]
+    pub dismissed: bool,
+}
+
+fn default_next_message_insert_order() -> u64 {
+    1
 }
 
 /// Account-wide partition serialized atomically when account-scoped records change.
@@ -519,6 +668,10 @@ pub struct AccountPartition {
     pub pending_ref_high_water: u64,
     #[serde(default)]
     pub committed_roster_revision_counter: u64,
+    /// Account-wide globally monotonic message insert order so cross-group
+    /// `list_pending_application_events` ordering matches MDK SQLite AUTOINCREMENT.
+    #[serde(default = "default_next_message_insert_order")]
+    pub next_message_insert_order: u64,
     /// Durable per-`(mls_group_id_hex, normalized_relay_url)` high-water `created_at`
     /// cursors so group sync fetches incremental deltas rather than full history.
     #[serde(default)]
@@ -535,6 +688,28 @@ pub struct AccountPartition {
     /// ratchet-tree blob fetch), keyed by lowercase carrier message ID hex.
     #[serde(default)]
     pub stashed_sibling_welcomes: BTreeMap<String, StoredStashedSiblingWelcome>,
+    /// Local invitation acceptance/decline decisions keyed by
+    /// `InvitationAdmission::generation` (`true` = accepted, `false` = declined)
+    /// so sibling/ReInit joins inherit prior decisions accurately.
+    #[serde(default)]
+    pub confirmed_invitation_generations: BTreeMap<[u8; 32], bool>,
+    /// Durable staged external ratchet-tree (`0xF2E1`) invite Welcomes keyed by
+    /// `pending_ref` so worker restart mid-upload never orphans staged Welcomes.
+    #[serde(default)]
+    pub staged_external_invite_welcomes: BTreeMap<u64, Vec<OutboundWelcome>>,
+    /// Pre-compromise `0x8011` ML-DSA-44 peer key pins keyed by lowercase
+    /// peer account pubkey hex.
+    #[serde(default)]
+    pub peer_pq_key_pins: BTreeMap<String, Vec<StoredPeerPqPin>>,
+    /// Baseline scanned peer leaves per lowercase MLS group ID hex.
+    #[serde(default)]
+    pub group_leaf_pq_keys: BTreeMap<String, Vec<StoredGroupLeafPqKey>>,
+    /// Groups that have been scanned at least once for `0x8011` peer PQ keys.
+    #[serde(default)]
+    pub group_pq_key_scanned: BTreeSet<String>,
+    /// Persisted peer `0x8011` PQ key conflict / downgrade alerts.
+    #[serde(default)]
+    pub peer_pq_key_alerts: Vec<StoredPeerPqKeyAlert>,
 }
 
 impl Default for AccountPartition {
@@ -569,10 +744,17 @@ impl Default for AccountPartition {
             ratchet_tree_invite_custody: BTreeMap::new(),
             pending_ref_high_water: 0,
             committed_roster_revision_counter: 0,
+            next_message_insert_order: default_next_message_insert_order(),
             group_sync_cursors: BTreeMap::new(),
             trusted_device_group_id_hex: None,
             received_sibling_key_packages: BTreeMap::new(),
             stashed_sibling_welcomes: BTreeMap::new(),
+            confirmed_invitation_generations: BTreeMap::new(),
+            staged_external_invite_welcomes: BTreeMap::new(),
+            peer_pq_key_pins: BTreeMap::new(),
+            group_leaf_pq_keys: BTreeMap::new(),
+            group_pq_key_scanned: BTreeSet::new(),
+            peer_pq_key_alerts: Vec::new(),
         }
     }
 }
@@ -607,6 +789,8 @@ pub struct GroupPartition {
     pub group: Option<Group>,
     #[serde(default)]
     pub invitation_admission: Option<StoredInvitationAdmission>,
+    #[serde(default)]
+    pub confirmation: StoredGroupConfirmation,
     #[serde(default)]
     pub committed_roster: Option<StoredCommittedRoster>,
     /// Group-scoped OpenMLS entries (`Tree`, `GroupContext`, `GroupState`, `EpochSecrets`, etc.).
@@ -667,6 +851,7 @@ impl Default for GroupPartition {
             format_version: PARTITION_FORMAT_VERSION,
             group: None,
             invitation_admission: None,
+            confirmation: StoredGroupConfirmation::default(),
             committed_roster: None,
             openmls_group_values: BTreeMap::new(),
             messages: Vec::new(),

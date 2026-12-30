@@ -10,6 +10,50 @@
 use nostrblue_protocol::bch_types::{BchWorkerPushEvent, BchWorkerRequest, BchWorkerResponse};
 use tokio::sync::mpsc;
 
+#[cfg_attr(
+    not(all(not(feature = "bch_native"), target_arch = "wasm32")),
+    allow(dead_code)
+)]
+const BCH_WORKER_TIMEOUT_SECS: u64 = 90;
+
+#[cfg_attr(
+    not(all(not(feature = "bch_native"), target_arch = "wasm32")),
+    allow(dead_code)
+)]
+const BCH_WORKER_LONG_TIMEOUT_SECS: u64 = 180;
+
+/// Select per-operation Web Worker RPC timeout: long-running scans & sweeps get 180s
+/// while interactive operations keep a 90s ceiling.
+#[cfg_attr(
+    not(all(not(feature = "bch_native"), target_arch = "wasm32")),
+    allow(dead_code)
+)]
+fn worker_timeout_secs(req: &BchWorkerRequest) -> u64 {
+    match req {
+        BchWorkerRequest::FullRescan { .. }
+        | BchWorkerRequest::SweepWif { .. }
+        | BchWorkerRequest::SweepExternalMnemonic { .. } => BCH_WORKER_LONG_TIMEOUT_SECS,
+        _ => BCH_WORKER_TIMEOUT_SECS,
+    }
+}
+
+/// Returns `true` for transient read/sync RPCs whose timeout should surface a non-fatal
+/// error banner without terminating the initialized worker or locking `/wallet?asset=bch`
+/// behind `BchWalletStatus::Error`.
+#[cfg_attr(
+    not(all(not(feature = "bch_native"), target_arch = "wasm32")),
+    allow(dead_code)
+)]
+fn is_non_fatal_timeout_request(req: &BchWorkerRequest) -> bool {
+    matches!(
+        req,
+        BchWorkerRequest::Sync { .. }
+            | BchWorkerRequest::FullRescan { .. }
+            | BchWorkerRequest::SyncHeaders { .. }
+            | BchWorkerRequest::VerifyPayment { .. }
+    )
+}
+
 pub fn register_push_channel(tx: mpsc::UnboundedSender<BchWorkerPushEvent>) {
     imp::register_push_channel(tx);
 }
@@ -24,10 +68,11 @@ pub async fn call_bch_engine(req: BchWorkerRequest) -> Result<BchWorkerResponse,
 
 #[cfg(feature = "bch_native")]
 mod imp {
-    use std::sync::{Arc, LazyLock};
+    use std::sync::{Arc, LazyLock, Mutex as StdMutex};
 
     use nostrblue_bch::{
-        verify_payment_to_address, BchError, BchNetwork, BchStorage, BchWalletEngine,
+        verify_payment_to_address_with_headers, BchError, BchHeaderChain, BchNetwork, BchResult,
+        BchStorage, BchWalletEngine, FulcrumClient, HeaderPushOutcome,
     };
     use nostrblue_protocol::bch_types::{BchWorkerPushEvent, BchWorkerRequest, BchWorkerResponse};
     use tokio::sync::{mpsc, Mutex};
@@ -37,10 +82,11 @@ mod imp {
         stop_fulcrum_ws, try_get_active_transport, FulcrumPushEvent,
     };
     use crate::stores::bch::storage::{
-        delete_account_blobs_native, PlatformBchClock, PlatformBchStorage,
+        delete_account_blobs_native, NativeFileHeaderStorage, PlatformBchClock, PlatformBchStorage,
     };
 
     type NativeBchEngine = BchWalletEngine<PlatformBchStorage, PlatformBchClock>;
+    type NativeHeaderChain = BchHeaderChain<NativeFileHeaderStorage>;
 
     struct NativeBchHolder {
         owner_pubkey: String,
@@ -49,32 +95,139 @@ mod imp {
     }
 
     static ENGINE: LazyLock<Mutex<Option<NativeBchHolder>>> = LazyLock::new(|| Mutex::new(None));
+    static HEADER_CHAIN: LazyLock<Mutex<Option<NativeHeaderChain>>> =
+        LazyLock::new(|| Mutex::new(None));
+    static PUSH_BRIDGE_TX: LazyLock<StdMutex<Option<mpsc::UnboundedSender<BchWorkerPushEvent>>>> =
+        LazyLock::new(|| StdMutex::new(None));
     static ENGINE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+    fn emit_native_push(evt: BchWorkerPushEvent) {
+        if let Some(ref tx) = *PUSH_BRIDGE_TX.lock().unwrap_or_else(|e| e.into_inner()) {
+            let _ = tx.send(evt);
+        }
+    }
+
+    async fn ensure_header_chain(
+        guard: &mut Option<NativeHeaderChain>,
+    ) -> BchResult<&mut NativeHeaderChain> {
+        if guard.is_none() {
+            let opened =
+                BchHeaderChain::open(BchNetwork::Mainnet, Arc::new(NativeFileHeaderStorage))
+                    .await?;
+            *guard = Some(opened);
+        }
+        Ok(guard.as_mut().expect("header chain just initialized"))
+    }
+
     pub fn register_push_channel(tx: mpsc::UnboundedSender<BchWorkerPushEvent>) {
+        *PUSH_BRIDGE_TX.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx.clone());
         let (ws_tx, mut ws_rx) = mpsc::unbounded_channel::<FulcrumPushEvent>();
         ws_register_push(ws_tx);
         crate::platform::spawn::spawn_forever_catch_unwind("bch_native_push_bridge", async move {
             while let Some(evt) = ws_rx.recv().await {
-                let mapped = match evt {
-                    FulcrumPushEvent::NewTipHeight(height) => {
-                        BchWorkerPushEvent::NewTipHeight { height }
+                match evt {
+                    FulcrumPushEvent::NewTipHeader { height, header_hex } => {
+                        let mut hdr_guard = HEADER_CHAIN.lock().await;
+                        let outcome = match ensure_header_chain(&mut hdr_guard).await {
+                            Ok(chain) => {
+                                let res = chain
+                                    .try_append_pushed_header(
+                                        height,
+                                        &header_hex,
+                                        &PlatformBchClock,
+                                    )
+                                    .await;
+                                let status = chain.status();
+                                Some((res, status))
+                            }
+                            Err(e) => {
+                                log::warn!("BCH native header chain open failed on push: {e}");
+                                None
+                            }
+                        };
+                        drop(hdr_guard);
+                        match outcome {
+                            Some((Ok(HeaderPushOutcome::Appended { new_tip_height }), st)) => {
+                                if let Ok(mut eng_guard) = ENGINE.try_lock()
+                                    && let Some(holder) = eng_guard.as_mut()
+                                {
+                                    holder.engine.apply_verified_header_tip(new_tip_height);
+                                }
+                                let _ = tx.send(BchWorkerPushEvent::HeaderSyncProgress {
+                                    verified_height: st.verified_height,
+                                    target_height: st.target_height,
+                                    synced: st.synced,
+                                });
+                                if tx
+                                    .send(BchWorkerPushEvent::NewTipHeight {
+                                        height: new_tip_height,
+                                    })
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            Some((Ok(HeaderPushOutcome::AlreadyKnown), _)) => {}
+                            Some((
+                                Ok(HeaderPushOutcome::NeedsCatchUp { pushed_height, .. })
+                                | Ok(HeaderPushOutcome::NeedsReorgCheck { pushed_height, .. }),
+                                st,
+                            )) => {
+                                let _ = tx.send(BchWorkerPushEvent::HeaderSyncProgress {
+                                    verified_height: st.verified_height,
+                                    target_height: st.target_height.max(pushed_height),
+                                    synced: false,
+                                });
+                                if tx
+                                    .send(BchWorkerPushEvent::NewTipHeight {
+                                        height: pushed_height,
+                                    })
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            Some((Err(e), _)) => {
+                                log::warn!(
+                                    "Rejected Fulcrum pushed header at height {height} (consensus validation failed): {e}"
+                                );
+                            }
+                            None => {
+                                if tx.send(BchWorkerPushEvent::NewTipHeight { height }).is_err() {
+                                    break;
+                                }
+                            }
+                        }
                     }
                     FulcrumPushEvent::ScripthashChanged(scripthash) => {
-                        BchWorkerPushEvent::ScripthashChanged { scripthash }
+                        if tx
+                            .send(BchWorkerPushEvent::ScripthashChanged { scripthash })
+                            .is_err()
+                        {
+                            break;
+                        }
                     }
-                    FulcrumPushEvent::DsProofAlert => BchWorkerPushEvent::DsProofAlert,
-                    FulcrumPushEvent::Disconnected => BchWorkerPushEvent::Disconnected,
-                };
-                if tx.send(mapped).is_err() {
-                    break;
+                    FulcrumPushEvent::DsProofAlert => {
+                        if tx.send(BchWorkerPushEvent::DsProofAlert).is_err() {
+                            break;
+                        }
+                    }
+                    FulcrumPushEvent::Disconnected => {
+                        if tx.send(BchWorkerPushEvent::Disconnected).is_err() {
+                            break;
+                        }
+                    }
                 }
             }
         });
     }
 
     pub fn shutdown_sync() {
+        *PUSH_BRIDGE_TX.lock().unwrap_or_else(|e| e.into_inner()) = None;
         stop_fulcrum_ws();
+        if let Ok(mut hdr_guard) = HEADER_CHAIN.try_lock() {
+            *hdr_guard = None;
+        }
         let clear_gen = ENGINE_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         if let Ok(mut guard) = ENGINE.try_lock() {
             *guard = None;
@@ -99,6 +252,9 @@ mod imp {
                 | BchWorkerRequest::Shutdown
                 | BchWorkerRequest::PurgeAccountBlobs { .. }
                 | BchWorkerRequest::DisconnectFulcrum
+                | BchWorkerRequest::SyncHeaders { .. }
+                | BchWorkerRequest::ResetHeaders
+                | BchWorkerRequest::VerifyPayment { .. }
         ) {
             let mut guard = ENGINE.lock().await;
             if let Some(holder) = guard.as_ref() {
@@ -320,11 +476,65 @@ mod imp {
                 disconnect_fulcrum_ws();
                 Ok(BchWorkerResponse::Ok)
             }
+            BchWorkerRequest::SyncHeaders {
+                custom_server,
+                max_batches,
+            } => {
+                let transport = get_or_connect_transport(custom_server.as_deref())
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let client = FulcrumClient::new(&transport);
+                let status = {
+                    let mut guard = HEADER_CHAIN.lock().await;
+                    let chain = ensure_header_chain(&mut guard)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    chain
+                        .sync_headers_step(&client, &PlatformBchClock, max_batches)
+                        .await
+                        .map_err(|e| e.to_string())?
+                };
+                emit_native_push(BchWorkerPushEvent::HeaderSyncProgress {
+                    verified_height: status.verified_height,
+                    target_height: status.target_height,
+                    synced: status.synced,
+                });
+                if status.reorg_fork_height.is_some() || status.verified_height > 0 {
+                    let mut eng_guard = ENGINE.lock().await;
+                    if let Some(holder) = eng_guard.as_mut() {
+                        if let Some(fork_h) = status.reorg_fork_height {
+                            let _ = holder.engine.invalidate_headers_above(fork_h).await;
+                        }
+                        if status.verified_height > 0 {
+                            holder
+                                .engine
+                                .apply_verified_header_tip(status.verified_height);
+                        }
+                    }
+                }
+                Ok(BchWorkerResponse::HeaderSyncStatus { status })
+            }
+            BchWorkerRequest::ResetHeaders => {
+                {
+                    let mut guard = HEADER_CHAIN.lock().await;
+                    let chain = ensure_header_chain(&mut guard)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    chain.reset().await.map_err(|e| e.to_string())?;
+                }
+                emit_native_push(BchWorkerPushEvent::HeaderSyncProgress {
+                    verified_height: 0,
+                    target_height: 0,
+                    synced: false,
+                });
+                Ok(BchWorkerResponse::Ok)
+            }
             BchWorkerRequest::EstimateSendFee {
                 recipient_cashaddr,
                 amount_sats,
                 op_return_data,
                 fee_rate_override,
+                sig_scheme,
             } => {
                 let guard = ENGINE.lock().await;
                 let holder = guard
@@ -332,11 +542,12 @@ mod imp {
                     .ok_or_else(|| "Bitcoin Cash wallet is not initialized".to_string())?;
                 let estimate = holder
                     .engine
-                    .estimate_fee(
+                    .estimate_fee_with_scheme(
                         &recipient_cashaddr,
                         amount_sats,
                         op_return_data.as_deref(),
                         fee_rate_override,
+                        sig_scheme,
                     )
                     .map_err(|e| e.to_string())?;
                 Ok(BchWorkerResponse::FeeEstimate { estimate })
@@ -344,6 +555,7 @@ mod imp {
             BchWorkerRequest::EstimateSendMaxFee {
                 recipient_cashaddr,
                 fee_rate_override,
+                sig_scheme,
             } => {
                 let guard = ENGINE.lock().await;
                 let holder = guard
@@ -351,7 +563,12 @@ mod imp {
                     .ok_or_else(|| "Bitcoin Cash wallet is not initialized".to_string())?;
                 let estimate = holder
                     .engine
-                    .estimate_send_max(&recipient_cashaddr, None, fee_rate_override)
+                    .estimate_send_max_with_scheme(
+                        &recipient_cashaddr,
+                        None,
+                        fee_rate_override,
+                        sig_scheme,
+                    )
                     .map_err(|e| e.to_string())?;
                 Ok(BchWorkerResponse::FeeEstimate { estimate })
             }
@@ -362,6 +579,7 @@ mod imp {
                 op_return_data,
                 local_memo,
                 fee_rate_override,
+                sig_scheme,
             } => {
                 let transport = match get_or_connect_transport(custom_server.as_deref()).await {
                     Ok(t) => t,
@@ -383,13 +601,14 @@ mod imp {
                 };
                 let res = holder
                     .engine
-                    .send(
+                    .send_with_scheme(
                         &transport,
                         &recipient_cashaddr,
                         amount_sats,
                         op_return_data.as_deref(),
                         local_memo,
                         fee_rate_override,
+                        sig_scheme,
                     )
                     .await;
                 transport.subscribe_scripthashes(holder.engine.watched_scripthashes());
@@ -404,6 +623,7 @@ mod imp {
                 op_return_data,
                 local_memo,
                 fee_rate_override,
+                sig_scheme,
             } => {
                 let transport = match get_or_connect_transport(custom_server.as_deref()).await {
                     Ok(t) => t,
@@ -425,12 +645,13 @@ mod imp {
                 };
                 let res = holder
                     .engine
-                    .send_many(
+                    .send_many_with_scheme(
                         &transport,
                         &recipients,
                         op_return_data.as_deref(),
                         local_memo,
                         fee_rate_override,
+                        sig_scheme,
                     )
                     .await;
                 transport.subscribe_scripthashes(holder.engine.watched_scripthashes());
@@ -486,6 +707,7 @@ mod imp {
                 recipient_cashaddr,
                 local_memo,
                 fee_rate_override,
+                sig_scheme,
             } => {
                 let transport = match get_or_connect_transport(custom_server.as_deref()).await {
                     Ok(t) => t,
@@ -507,12 +729,13 @@ mod imp {
                 };
                 let res = holder
                     .engine
-                    .send_max(
+                    .send_max_with_scheme(
                         &transport,
                         &recipient_cashaddr,
                         None,
                         local_memo,
                         fee_rate_override,
+                        sig_scheme,
                     )
                     .await;
                 transport.subscribe_scripthashes(holder.engine.watched_scripthashes());
@@ -521,7 +744,10 @@ mod imp {
                     snapshot: Some(holder.engine.projected_snapshot()),
                 })
             }
-            BchWorkerRequest::ConsolidateUtxos { custom_server } => {
+            BchWorkerRequest::ConsolidateUtxos {
+                custom_server,
+                sig_scheme,
+            } => {
                 let transport = match get_or_connect_transport(custom_server.as_deref()).await {
                     Ok(t) => t,
                     Err(e) => {
@@ -540,14 +766,21 @@ mod imp {
                         snapshot: None,
                     });
                 };
-                let res = holder.engine.consolidate_utxos(&transport, None).await;
+                let res = holder
+                    .engine
+                    .consolidate_utxos_with_scheme(&transport, None, sig_scheme)
+                    .await;
                 transport.subscribe_scripthashes(holder.engine.watched_scripthashes());
                 Ok(BchWorkerResponse::SendResult {
                     result: res,
                     snapshot: Some(holder.engine.projected_snapshot()),
                 })
             }
-            BchWorkerRequest::SweepWif { custom_server, wif } => {
+            BchWorkerRequest::SweepWif {
+                custom_server,
+                wif,
+                sig_scheme,
+            } => {
                 let transport = match get_or_connect_transport(custom_server.as_deref()).await {
                     Ok(t) => t,
                     Err(e) => {
@@ -566,7 +799,10 @@ mod imp {
                         snapshot: None,
                     });
                 };
-                let res = holder.engine.sweep_wif(&transport, &wif, None).await;
+                let res = holder
+                    .engine
+                    .sweep_wif_with_scheme(&transport, &wif, None, sig_scheme)
+                    .await;
                 transport.subscribe_scripthashes(holder.engine.watched_scripthashes());
                 Ok(BchWorkerResponse::SendResult {
                     result: res,
@@ -577,6 +813,7 @@ mod imp {
                 custom_server,
                 external_mnemonic,
                 scheme,
+                sig_scheme,
             } => {
                 let transport = match get_or_connect_transport(custom_server.as_deref()).await {
                     Ok(t) => t,
@@ -598,7 +835,13 @@ mod imp {
                 };
                 let res = holder
                     .engine
-                    .sweep_external_mnemonic(&transport, &external_mnemonic, scheme, None)
+                    .sweep_external_mnemonic_with_scheme(
+                        &transport,
+                        &external_mnemonic,
+                        scheme,
+                        None,
+                        sig_scheme,
+                    )
                     .await;
                 transport.subscribe_scripthashes(holder.engine.watched_scripthashes());
                 Ok(BchWorkerResponse::SendResult {
@@ -630,22 +873,41 @@ mod imp {
                 custom_server,
                 txid,
                 expected_addresses,
+                expected_vout,
                 min_sats,
                 require_spv_if_confirmed,
             } => {
                 let transport = get_or_connect_transport(custom_server.as_deref())
                     .await
                     .map_err(|e| e.to_string())?;
-                let verification = verify_payment_to_address(
-                    &transport,
-                    BchNetwork::Mainnet,
-                    &txid,
-                    &expected_addresses,
-                    min_sats,
-                    require_spv_if_confirmed,
-                )
-                .await
-                .map_err(|e| e.to_string())?;
+                let (verification, hdr_progress) = {
+                    let mut guard = HEADER_CHAIN.lock().await;
+                    let chain = ensure_header_chain(&mut guard)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let ver = verify_payment_to_address_with_headers(
+                        &transport,
+                        chain,
+                        &PlatformBchClock,
+                        BchNetwork::Mainnet,
+                        &txid,
+                        &expected_addresses,
+                        min_sats,
+                        expected_vout,
+                        require_spv_if_confirmed,
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                    let prog = chain.is_initialized().then(|| chain.status());
+                    (ver, prog)
+                };
+                if let Some(st) = hdr_progress {
+                    emit_native_push(BchWorkerPushEvent::HeaderSyncProgress {
+                        verified_height: st.verified_height,
+                        target_height: st.target_height,
+                        synced: st.synced,
+                    });
+                }
                 Ok(BchWorkerResponse::Verification { verification })
             }
             BchWorkerRequest::PurgeAccountBlobs { base_prefix } => {
@@ -682,7 +944,6 @@ mod imp {
     };
 
     const BCH_WORKER_SCRIPT_PATH: &str = "/bch-worker.js";
-    const BCH_WORKER_TIMEOUT_SECS: u64 = 90;
 
     static NEXT_WORKER_GEN: AtomicU64 = AtomicU64::new(1);
 
@@ -756,22 +1017,36 @@ mod imp {
     }
 
     fn handle_worker_event(evt: BchWorkerPushEvent) {
-        if let BchWorkerPushEvent::TransportState {
-            ref mode,
-            ref server_url,
-        } = evt
-            && dioxus::core::Runtime::try_current().is_some()
-        {
-            let mapped = match mode.as_str() {
-                "live_web_socket" => BchTransportMode::LiveWebSocket,
-                "live_web_socket_tor" => BchTransportMode::LiveWebSocketTor,
-                "connecting" => BchTransportMode::Connecting,
-                _ => BchTransportMode::Offline,
-            };
-            let store = BCH_WALLET.resolve();
-            store.transport_mode().set(mapped);
-            if let Some(url) = server_url {
-                store.active_server().set(url.clone());
+        if dioxus::core::Runtime::try_current().is_some() {
+            match evt {
+                BchWorkerPushEvent::TransportState {
+                    ref mode,
+                    ref server_url,
+                } => {
+                    let mapped = match mode.as_str() {
+                        "live_web_socket" => BchTransportMode::LiveWebSocket,
+                        "live_web_socket_tor" => BchTransportMode::LiveWebSocketTor,
+                        "connecting" => BchTransportMode::Connecting,
+                        _ => BchTransportMode::Offline,
+                    };
+                    let store = BCH_WALLET.resolve();
+                    store.transport_mode().set(mapped);
+                    if let Some(url) = server_url {
+                        store.active_server().set(url.clone());
+                    }
+                }
+                BchWorkerPushEvent::HeaderSyncProgress {
+                    verified_height,
+                    target_height,
+                    synced,
+                } => {
+                    crate::stores::bch::monitors::update_header_sync_signals(
+                        verified_height,
+                        target_height,
+                        synced,
+                    );
+                }
+                _ => {}
             }
         }
         PUSH_TX.with(|c| {
@@ -922,6 +1197,8 @@ mod imp {
                 }
             });
         }
+        let timeout_secs = super::worker_timeout_secs(&req);
+        let non_fatal_timeout = super::is_non_fatal_timeout_request(&req);
         let payload_json = serde_json::to_string(&req)
             .map_err(|e| format!("Failed serializing BCH worker request: {e}"))?;
 
@@ -950,7 +1227,7 @@ mod imp {
             Ok(id)
         })?;
 
-        let timeout = crate::platform::timer::sleep(Duration::from_secs(BCH_WORKER_TIMEOUT_SECS));
+        let timeout = crate::platform::timer::sleep(Duration::from_secs(timeout_secs));
         let raw_json = futures::select! {
             res = rx.fuse() => {
                 match res {
@@ -970,8 +1247,19 @@ mod imp {
                         st.pending.remove(&req_id);
                     }
                 });
-                let msg = format!("BCH worker timed out after {BCH_WORKER_TIMEOUT_SECS}s");
-                terminate_and_reset_worker(&msg, Some(worker_gen), true);
+                let msg = format!("BCH worker timed out after {timeout_secs}s");
+                if non_fatal_timeout {
+                    // Preserve an already-initialized wallet session on transient sync/rescan/verify
+                    // timeouts so `/wallet?asset=bch` stays usable with its hydrated balance instead
+                    // of locking behind `BchWalletStatus::Error`.
+                    if dioxus::core::Runtime::try_current().is_some() {
+                        let store = BCH_WALLET.resolve();
+                        store.transport_mode().set(BchTransportMode::Offline);
+                        store.last_error().set(Some(msg.clone()));
+                    }
+                } else {
+                    terminate_and_reset_worker(&msg, Some(worker_gen), true);
+                }
                 return Err(msg);
             }
         };
@@ -992,5 +1280,63 @@ mod imp {
 
     pub async fn call(_req: BchWorkerRequest) -> Result<BchWorkerResponse, String> {
         Err("Bitcoin Cash wallet engine requires bch_native or wasm32 browser worker".to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nostrblue_protocol::bch_types::{BchDerivationScheme, BchSigScheme};
+
+    #[test]
+    fn worker_timeout_policy_gives_scans_and_sweeps_180s_and_keeps_sync_non_fatal() {
+        let sync = BchWorkerRequest::Sync { custom_server: None };
+        let rescan = BchWorkerRequest::FullRescan { custom_server: None };
+        let sync_headers = BchWorkerRequest::SyncHeaders {
+            custom_server: None,
+            max_batches: Some(8),
+        };
+        let sweep_wif = BchWorkerRequest::SweepWif {
+            custom_server: None,
+            wif: String::new(),
+            sig_scheme: BchSigScheme::Ecdsa,
+        };
+        let sweep_seed = BchWorkerRequest::SweepExternalMnemonic {
+            custom_server: None,
+            external_mnemonic: String::new(),
+            scheme: BchDerivationScheme::StandardBip44Coin145,
+            sig_scheme: BchSigScheme::Ecdsa,
+        };
+        let verify = BchWorkerRequest::VerifyPayment {
+            custom_server: None,
+            txid: "00".repeat(32),
+            expected_addresses: vec![],
+            expected_vout: None,
+            min_sats: 546,
+            require_spv_if_confirmed: false,
+        };
+        let send = BchWorkerRequest::Send {
+            custom_server: None,
+            recipient_cashaddr: String::new(),
+            amount_sats: 1_000,
+            op_return_data: None,
+            local_memo: None,
+            fee_rate_override: None,
+            sig_scheme: BchSigScheme::Ecdsa,
+        };
+
+        assert_eq!(worker_timeout_secs(&sync), 90);
+        assert_eq!(worker_timeout_secs(&sync_headers), 90);
+        assert_eq!(worker_timeout_secs(&rescan), 180);
+        assert_eq!(worker_timeout_secs(&sweep_wif), 180);
+        assert_eq!(worker_timeout_secs(&sweep_seed), 180);
+        assert_eq!(worker_timeout_secs(&send), 90);
+
+        assert!(is_non_fatal_timeout_request(&sync));
+        assert!(is_non_fatal_timeout_request(&sync_headers));
+        assert!(is_non_fatal_timeout_request(&rescan));
+        assert!(is_non_fatal_timeout_request(&verify));
+        assert!(!is_non_fatal_timeout_request(&send));
+        assert!(!is_non_fatal_timeout_request(&sweep_wif));
     }
 }

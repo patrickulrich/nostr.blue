@@ -5,7 +5,7 @@
 use dioxus::prelude::*;
 use nostrblue_core::lifecycle::{PendingMarmotWelcome, marmot_ui_port};
 use nostrblue_core::stores::{profiles, social::wot_store};
-use nostrblue_icons::{CheckIcon, LockIcon, ShieldIcon, SpinnerIcon, XIcon};
+use nostrblue_icons::{CheckIcon, ShieldIcon, SpinnerIcon, XIcon};
 use nostrblue_protocol::format::truncate_pubkey;
 use nostrblue_shared_ui::components::UserAvatar;
 use nostrblue_ui::toast::{ToastOptions, consume_toast};
@@ -30,7 +30,6 @@ pub fn WelcomeInviteCard(
                 truncate_pubkey(&sender_pk)
             }
         });
-    let inviter_pic = inviter_profile.as_ref().and_then(|p| p.picture.clone());
     let inviter_trusted = !sender_pk.is_empty() && wot_store::is_known_or_trusted(&sender_pk);
 
     let title = if welcome.group_name.trim().is_empty() {
@@ -46,21 +45,18 @@ pub fn WelcomeInviteCard(
     rsx! {
         div { class: "rounded-2xl border border-border bg-card p-3.5 space-y-3 shadow-xs",
             div { class: "flex items-start gap-3",
+                // Zero-fetch privacy wall: never trigger remote HTTP avatar
+                // loads prior to explicit invitation acceptance.
                 UserAvatar {
-                    picture: inviter_pic,
+                    picture: None,
                     name: inviter_name.clone(),
                     class: "w-10 h-10 rounded-full shrink-0".to_string(),
-                    author_pubkey: (!sender_pk.is_empty()).then(|| sender_pk.clone()),
+                    disc_class: "bg-emerald-500/15 border border-emerald-500/30 text-emerald-600 dark:text-emerald-400 font-bold".to_string(),
+                    author_pubkey: None,
                 }
                 div { class: "min-w-0 flex-1 space-y-1",
                     div { class: "flex items-center gap-1.5 flex-wrap",
                         span { class: "text-sm font-semibold text-foreground truncate", "{title}" }
-                        if welcome.is_post_quantum {
-                            span { class: "inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-emerald-500/12 text-emerald-600 dark:text-emerald-400 text-[10px] font-semibold",
-                                LockIcon { class: "w-2.5 h-2.5".to_string() }
-                                "PQ"
-                            }
-                        }
                         if welcome.is_rejoin {
                             span { class: "px-1.5 py-0.5 rounded-full bg-amber-500/12 text-amber-600 dark:text-amber-400 text-[10px] font-semibold",
                                 "Rejoin"

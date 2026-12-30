@@ -1,14 +1,21 @@
-//! Filterable 3-State Payment Activity History Tab for `/sparkwallet`.
+//! Filterable 3-State Payment Activity History Tab for `/sparkwallet` with
+//! local paginated queries, live updates, and stale-request protection.
+
+use std::collections::HashSet;
 
 use dioxus::prelude::*;
 use nostrblue_protocol::nip99_commerce::format_sats_exact;
 use nostrblue_protocol::spark_uri::btc_explorer_tx_url;
-use nostrblue_spark::{SparkPaymentDirection, SparkPaymentKind, SparkPaymentStatus};
+use nostrblue_spark::{
+    SparkPaymentDirection, SparkPaymentKind, SparkPaymentRow, SparkPaymentStatus,
+    SparkPaymentsPageQuery, SPARK_INITIAL_PAYMENTS_PAGE_SIZE, SPARK_MAX_PAYMENTS_PAGE_SIZE,
+};
 
 use super::{format_btc_fiat, format_relative_ts, truncate_mid};
 use crate::components::copy_button::CopyButton;
 use crate::components::icons::ExternalLinkIcon;
-use crate::stores::spark::{SparkWalletStoreStoreExt, SPARK_WALLET};
+use crate::hooks::use_stale_guard;
+use crate::stores::spark::{self, SparkWalletStoreStoreExt, SPARK_WALLET};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ActivityFilter {
@@ -18,25 +25,239 @@ enum ActivityFilter {
     Pending,
 }
 
+impl ActivityFilter {
+    fn to_worker_filters(
+        self,
+    ) -> (
+        Option<Vec<SparkPaymentDirection>>,
+        Option<Vec<SparkPaymentStatus>>,
+    ) {
+        match self {
+            Self::All => (None, None),
+            Self::Incoming => (Some(vec![SparkPaymentDirection::Receive]), None),
+            Self::Outgoing => (Some(vec![SparkPaymentDirection::Send]), None),
+            Self::Pending => (None, Some(vec![SparkPaymentStatus::Pending])),
+        }
+    }
+}
+
 #[component]
 pub fn SparkActivityTab() -> Element {
     let store = SPARK_WALLET.resolve();
-    let payments = store.payments().read().clone();
 
     let mut filter = use_signal(|| ActivityFilter::All);
     let mut expanded_id = use_signal(|| Option::<String>::None);
+    let mut last_filter_key = use_signal(|| Option::<(ActivityFilter, Option<String>)>::None);
+    let mut filtered_rows = use_signal(Vec::<SparkPaymentRow>::new);
+    let mut filtered_has_more = use_signal(|| false);
+    let mut filtered_offset = use_signal(|| 0u32);
+    let mut loading_page = use_signal(|| false);
+    let mut load_more_error = use_signal(|| Option::<String>::None);
+    let page_guard = use_stale_guard();
+
+    // Single unified effect tracking `(filter, identity_pubkey, payments_revision)` to
+    // prevent dual-effect races and infinite loops (all non-trigger state read via `.peek()`).
+    use_effect(move || {
+        let active_filter = *filter.read();
+        let identity = store.identity_pubkey().read().clone();
+        let _rev = *store.payments_revision().read();
+        let next_key = (active_filter, identity.clone());
+        let key_changed = last_filter_key.peek().as_ref() != Some(&next_key);
+
+        if active_filter == ActivityFilter::All {
+            if key_changed {
+                page_guard.bump();
+                last_filter_key.set(Some(next_key));
+                loading_page.set(false);
+                load_more_error.set(None);
+            }
+            return;
+        }
+
+        if identity.is_none() {
+            page_guard.bump();
+            last_filter_key.set(Some(next_key));
+            filtered_rows.set(Vec::new());
+            filtered_offset.set(0);
+            filtered_has_more.set(false);
+            loading_page.set(false);
+            load_more_error.set(None);
+            return;
+        }
+
+        let stamp = page_guard.bump();
+        let limit = if key_changed {
+            last_filter_key.set(Some(next_key));
+            filtered_rows.set(Vec::new());
+            filtered_offset.set(0);
+            filtered_has_more.set(false);
+            load_more_error.set(None);
+            loading_page.set(true);
+            SPARK_INITIAL_PAYMENTS_PAGE_SIZE
+        } else if active_filter == ActivityFilter::Pending {
+            (filtered_rows.peek().len() as u32)
+                .clamp(SPARK_INITIAL_PAYMENTS_PAGE_SIZE, SPARK_MAX_PAYMENTS_PAGE_SIZE)
+        } else {
+            SPARK_INITIAL_PAYMENTS_PAGE_SIZE
+        };
+
+        let (direction_filter, status_filter) = active_filter.to_worker_filters();
+        spawn(async move {
+            let res = spark::list_payments_page(SparkPaymentsPageQuery {
+                offset: 0,
+                limit,
+                direction_filter,
+                status_filter,
+            })
+            .await;
+            if page_guard.is_stale(stamp) {
+                return;
+            }
+            match res {
+                Ok(page) => {
+                    if key_changed || active_filter == ActivityFilter::Pending {
+                        filtered_offset.set(page.next_offset);
+                        filtered_has_more.set(page.has_more);
+                        filtered_rows.set(page.payments);
+                    } else {
+                        // Incoming / Outgoing are append-only: merge head page into loaded
+                        // rows without truncating deeper paginated pages.
+                        let (merged, had_overlap, prev_empty) = {
+                            let existing = filtered_rows.peek();
+                            let existing_ids: HashSet<&str> =
+                                existing.iter().map(|r| r.id.as_str()).collect();
+                            let overlap = page
+                                .payments
+                                .iter()
+                                .any(|r| existing_ids.contains(r.id.as_str()));
+                            let merged =
+                                spark::signals::merge_payment_rows(&existing, &page.payments);
+                            (merged, overlap, existing.is_empty())
+                        };
+                        let next_offset = merged.len() as u32;
+                        let was_has_more = *filtered_has_more.peek();
+                        let next_has_more = if prev_empty {
+                            page.has_more
+                        } else if !was_has_more {
+                            !had_overlap && page.has_more
+                        } else {
+                            page.has_more
+                        };
+                        filtered_offset.set(next_offset);
+                        filtered_has_more.set(next_has_more);
+                        filtered_rows.set(merged);
+                    }
+                    load_more_error.set(None);
+                }
+                Err(e) => {
+                    if key_changed {
+                        load_more_error.set(Some(e));
+                    }
+                }
+            }
+            loading_page.set(false);
+        });
+    });
+
+    let trigger_load_more = use_callback(move |_: ()| {
+        if *loading_page.peek() {
+            return;
+        }
+        let active_f = *filter.peek();
+        let stamp = page_guard.bump();
+        loading_page.set(true);
+        load_more_error.set(None);
+
+        if active_f == ActivityFilter::All {
+            spawn(async move {
+                let res = spark::load_more_payments().await;
+                if page_guard.is_stale(stamp) {
+                    return;
+                }
+                if let Err(e) = res {
+                    load_more_error.set(Some(e));
+                }
+                loading_page.set(false);
+            });
+            return;
+        }
+
+        let initial_offset = if filtered_rows.peek().is_empty() {
+            0
+        } else {
+            *filtered_offset.peek()
+        };
+        let (direction_filter, status_filter) = active_f.to_worker_filters();
+        spawn(async move {
+            const MAX_OVERLAP_HOPS: usize = 3;
+            let mut offset = initial_offset;
+            let max_hops = if active_f == ActivityFilter::Pending {
+                1
+            } else {
+                MAX_OVERLAP_HOPS
+            };
+
+            for _ in 0..max_hops {
+                let res = spark::list_payments_page(SparkPaymentsPageQuery {
+                    offset,
+                    limit: SPARK_INITIAL_PAYMENTS_PAGE_SIZE,
+                    direction_filter: direction_filter.clone(),
+                    status_filter: status_filter.clone(),
+                })
+                .await;
+                if page_guard.is_stale(stamp) {
+                    return;
+                }
+                match res {
+                    Ok(page) => {
+                        let (prev_len, merged) = {
+                            let existing = filtered_rows.peek();
+                            let merged =
+                                spark::signals::merge_payment_rows(&existing, &page.payments);
+                            (existing.len(), merged)
+                        };
+                        let added_new = merged.len().saturating_sub(prev_len);
+                        let next_offset = if active_f == ActivityFilter::Pending {
+                            page.next_offset
+                        } else {
+                            merged.len() as u32
+                        };
+                        filtered_rows.set(merged);
+                        filtered_offset.set(next_offset);
+                        filtered_has_more.set(page.has_more);
+
+                        if !page.has_more
+                            || added_new > 0
+                            || active_f == ActivityFilter::Pending
+                            || page.next_offset <= offset
+                        {
+                            break;
+                        }
+                        offset = page.next_offset;
+                    }
+                    Err(e) => {
+                        load_more_error.set(Some(e));
+                        break;
+                    }
+                }
+            }
+            if !page_guard.is_stale(stamp) {
+                loading_page.set(false);
+            }
+        });
+    });
 
     let active_filter = *filter.read();
-    let filtered: Vec<_> = payments
-        .iter()
-        .filter(|row| match active_filter {
-            ActivityFilter::All => true,
-            ActivityFilter::Incoming => row.direction == SparkPaymentDirection::Receive,
-            ActivityFilter::Outgoing => row.direction == SparkPaymentDirection::Send,
-            ActivityFilter::Pending => row.status == SparkPaymentStatus::Pending,
-        })
-        .cloned()
-        .collect();
+    let is_loading = *loading_page.read();
+    let error_msg = load_more_error.read().clone();
+    let (filtered, has_more) = if active_filter == ActivityFilter::All {
+        (
+            store.payments().read().clone(),
+            *store.payments_has_more().read(),
+        )
+    } else {
+        (filtered_rows.read().clone(), *filtered_has_more.read())
+    };
 
     rsx! {
         div { class: "space-y-4",
@@ -65,7 +286,11 @@ pub fn SparkActivityTab() -> Element {
             section { class: "rounded-2xl border border-border bg-card p-4 sm:p-5",
                 if filtered.is_empty() {
                     p { class: "text-xs text-muted-foreground py-8 text-center",
-                        "No matching Spark payments."
+                        if is_loading {
+                            "Loading Spark payments…"
+                        } else {
+                            "No matching Spark payments."
+                        }
                     }
                 } else {
                     div { class: "divide-y divide-border/70",
@@ -235,6 +460,35 @@ pub fn SparkActivityTab() -> Element {
                                 }
                             }
                         }
+                    }
+                }
+
+                if let Some(ref err) = error_msg {
+                    div { class: "mt-3 rounded-xl border border-destructive/40 bg-destructive/10 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs text-destructive",
+                        span { class: "break-words", "{err}" }
+                        button {
+                            r#type: "button",
+                            disabled: is_loading,
+                            class: "px-2.5 py-1 rounded-lg border border-destructive/40 bg-background hover:bg-accent text-foreground text-xs font-medium transition cursor-pointer disabled:opacity-50 shrink-0",
+                            onclick: move |_| trigger_load_more.call(()),
+                            "Retry"
+                        }
+                    }
+                }
+
+                if has_more {
+                    div { class: "pt-4 flex justify-center",
+                        button {
+                            r#type: "button",
+                            disabled: is_loading,
+                            class: "px-4 py-2 rounded-xl border border-border bg-background hover:bg-accent text-xs font-medium text-foreground transition cursor-pointer disabled:opacity-50",
+                            onclick: move |_| trigger_load_more.call(()),
+                            if is_loading { "Loading…" } else { "Load more" }
+                        }
+                    }
+                } else if !filtered.is_empty() && !is_loading && error_msg.is_none() {
+                    p { class: "pt-3 text-[11px] text-muted-foreground text-center",
+                        "All activity loaded"
                     }
                 }
             }

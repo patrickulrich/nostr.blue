@@ -6,6 +6,10 @@
 //! [`TxReceiptSheet`] on click.
 
 use dioxus::prelude::*;
+#[cfg(feature = "cashu")]
+use nostrblue_protocol::cashu_types::{
+    format_cashu_amount, format_cashu_unit_label, normalize_cashu_unit,
+};
 use nostrblue_protocol::nip99_commerce::format_sats_exact;
 use nostrblue_protocol::CompactSortExt;
 
@@ -34,9 +38,9 @@ fn format_cashu_history_unit(
     is_incoming: bool,
 ) -> (ActivityFilter, String, String, Option<u64>) {
     let sign = if is_incoming { "+" } else { "-" };
-    let norm = unit.trim().to_ascii_lowercase();
+    let norm = normalize_cashu_unit(unit);
     match norm.as_str() {
-        "" | "sat" => (
+        "sat" => (
             ActivityFilter::Btc,
             "BTC".to_string(),
             format!("{sign}{}", format_sats_exact(amount)),
@@ -45,30 +49,15 @@ fn format_cashu_history_unit(
         "msat" => (
             ActivityFilter::Btc,
             "BTC".to_string(),
-            format!("{sign}{amount} msat"),
+            format!("{sign}{}", format_cashu_amount(amount, "msat")),
             Some(amount / 1000),
         ),
-        "usd" => (
+        other => (
             ActivityFilter::Other,
-            "USD".to_string(),
-            format!("{sign}${}.{:02} USD", amount / 100, amount % 100),
+            format_cashu_unit_label(other),
+            format!("{sign}{}", format_cashu_amount(amount, other)),
             None,
         ),
-        "eur" => (
-            ActivityFilter::Other,
-            "EUR".to_string(),
-            format!("{sign}€{}.{:02} EUR", amount / 100, amount % 100),
-            None,
-        ),
-        other => {
-            let upper = other.to_ascii_uppercase();
-            (
-                ActivityFilter::Other,
-                upper.clone(),
-                format!("{sign}{amount} {upper}"),
-                None,
-            )
-        }
     }
 }
 
@@ -327,6 +316,20 @@ pub fn UnifiedActivityFeed() -> Element {
     rows.sort_compact_by(|a, b| b.timestamp.cmp(&a.timestamp));
 
     let cur_filter = *filter.read();
+    #[cfg(feature = "cashu")]
+    let show_other_filter = cur_filter == ActivityFilter::Other
+        || rows.iter().any(|r| r.asset == ActivityFilter::Other);
+    #[cfg_attr(not(feature = "cashu"), allow(unused_mut))]
+    let mut filter_pills: Vec<(ActivityFilter, &'static str)> = vec![
+        (ActivityFilter::All, "All"),
+        (ActivityFilter::Btc, "BTC"),
+        (ActivityFilter::Bch, "BCH"),
+        (ActivityFilter::Xsl, "XSL"),
+    ];
+    #[cfg(feature = "cashu")]
+    if show_other_filter {
+        filter_pills.push((ActivityFilter::Other, "Other"));
+    }
     let visible: Vec<UnifiedActivityItem> = rows
         .into_iter()
         .filter(|r| cur_filter == ActivityFilter::All || r.asset == cur_filter)
@@ -341,12 +344,7 @@ pub fn UnifiedActivityFeed() -> Element {
                     h2 { class: "text-sm font-bold tracking-tight text-foreground", "Recent Activity" }
                 }
                 div { class: "flex items-center gap-1",
-                    for (f, lbl) in [
-                        (ActivityFilter::All, "All"),
-                        (ActivityFilter::Btc, "BTC"),
-                        (ActivityFilter::Bch, "BCH"),
-                        (ActivityFilter::Xsl, "XSL"),
-                    ] {
+                    for (f, lbl) in filter_pills {
                         {
                             let active = cur_filter == f;
                             rsx! {
@@ -450,14 +448,20 @@ mod tests {
             format_cashu_history_unit(2000, "msat", true);
         assert_eq!(f_msat, ActivityFilter::Btc);
         assert_eq!(badge_msat, "BTC");
-        assert_eq!(disp_msat, "+2000 msat");
+        assert_eq!(disp_msat, "+2,000 msat");
         assert_eq!(sats_msat, Some(2));
 
+        let (f_chf, badge_chf, disp_chf, sats_chf) = format_cashu_history_unit(42, "chf", false);
+        assert_eq!(f_chf, ActivityFilter::Other);
+        assert_eq!(badge_chf, "CHF");
+        assert_eq!(disp_chf, "-0.42 CHF");
+        assert_eq!(sats_chf, None);
+
         let (f_custom, badge_custom, disp_custom, sats_custom) =
-            format_cashu_history_unit(42, "chf", false);
+            format_cashu_history_unit(42, "points", false);
         assert_eq!(f_custom, ActivityFilter::Other);
-        assert_eq!(badge_custom, "CHF");
-        assert_eq!(disp_custom, "-42 CHF");
+        assert_eq!(badge_custom, "POINTS");
+        assert_eq!(disp_custom, "-42 POINTS");
         assert_eq!(sats_custom, None);
     }
 }

@@ -103,8 +103,9 @@ mod imp {
 
     static HOST: LazyLock<Mutex<NativeHostState>> = LazyLock::new(|| {
         Mutex::new(NativeHostState {
-            host: ScrupleEngineHost::new(
-                Arc::new(PlatformScrupleTransport),
+            host: ScrupleEngineHost::new_with_electrum_transport(
+                Arc::new(PlatformScrupleTransport::ecash()),
+                Arc::new(PlatformScrupleTransport::electrum()),
                 Arc::new(PlatformScrupleStorage),
                 Arc::new(PlatformStarkProver),
                 Arc::new(PlatformScrupleClock),
@@ -691,6 +692,10 @@ mod tests {
         assert!(
             js_src.contains("/scruple-sdk/nostrblue_scruple_wasm.js"),
             "JS worker must load unified /scruple-sdk/nostrblue_scruple_wasm.js"
+        );
+        assert!(
+            js_src.contains("activeVaultKeys") && js_src.contains("isLiveVaultKeyForOwner"),
+            "JS worker idbHasExternalRevBump must track active SIP-0003 compartment storage keys"
         );
     }
 }

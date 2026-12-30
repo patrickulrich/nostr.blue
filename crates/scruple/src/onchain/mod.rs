@@ -8,6 +8,7 @@ pub mod electrum;
 pub mod fees;
 pub mod hd;
 pub mod multisig;
+pub mod multisig_qr;
 pub mod state;
 pub mod tx;
 

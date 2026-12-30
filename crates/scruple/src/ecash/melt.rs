@@ -63,6 +63,43 @@ where
         }
         let _ = self.sync_note_states(fed_id).await;
         let (info, synced_root) = self.sync_federation(fed_id).await?;
+        let min_melt = info.limits.min_melt_grains;
+        let max_melt = info.limits.max_melt_grains;
+        if amount_grains < min_melt {
+            return Err(ScrupleError::InvalidArgument(format!(
+                "withdrawal amount {amount_grains} grains is below mint minimum ({min_melt} grains)"
+            )));
+        }
+        if max_melt > 0 && amount_grains > max_melt {
+            return Err(ScrupleError::InvalidArgument(format!(
+                "withdrawal amount {amount_grains} grains exceeds mint maximum ({max_melt} grains)"
+            )));
+        }
+
+        // Consolidate fragmented notes BEFORE requesting `/v1/melt/quote/xsl` so multi-round
+        // STARK consolidation finishes before the melt quote expiry clock starts ticking and
+        // consolidation errors fail cleanly instead of being swallowed post-quote.
+        let est_fee_reserve = match speed {
+            MeltSpeed::Batched => info.fees.min_melt_fee_reserve_grains,
+            MeltSpeed::Immediate => info.fees.min_melt_fee_reserve_grains.saturating_mul(2),
+        };
+        let est_needed = amount_grains
+            .checked_add(est_fee_reserve)
+            .ok_or_else(|| ScrupleError::InvalidArgument("melt_amount overflow".into()))?;
+        let mut active_synced_root = synced_root;
+        match self.select_unspent_notes(fed_id, est_needed) {
+            Ok(_) => {}
+            Err(ScrupleError::InsufficientFunds { available, .. }) if available >= est_needed => {
+                let swaps = self.consolidate_notes_until(fed_id, est_needed).await?;
+                if swaps > 0 {
+                    let (_, refreshed_root) = self.sync_federation(fed_id).await?;
+                    active_synced_root = refreshed_root;
+                }
+                self.select_unspent_notes(fed_id, est_needed)?;
+            }
+            Err(e) => return Err(e),
+        }
+
         let fed_rec = self.federation_rec(fed_id)?.clone();
 
         let quote: MeltQuote = self
@@ -156,8 +193,18 @@ where
             .amount_grains
             .checked_add(quote.fee_reserve_grains)
             .ok_or_else(|| ScrupleError::InvalidArgument("melt_amount overflow".into()))?;
-        let _ = self.consolidate_notes_until(fed_id, melt_amount).await;
-        let selected = self.select_unspent_notes(fed_id, melt_amount)?;
+        let selected = match self.select_unspent_notes(fed_id, melt_amount) {
+            Ok(sel) => sel,
+            Err(ScrupleError::InsufficientFunds { available, .. }) if available >= melt_amount => {
+                let swaps = self.consolidate_notes_until(fed_id, melt_amount).await?;
+                if swaps > 0 {
+                    let (_, refreshed_root) = self.sync_federation(fed_id).await?;
+                    active_synced_root = refreshed_root;
+                }
+                self.select_unspent_notes(fed_id, melt_amount)?
+            }
+            Err(e) => return Err(e),
+        };
         let in_tree_id = selected[0].tree_id;
         let out_tree_id = info.trees.active_tree_id;
         let total_in: u64 = selected.iter().map(|n| n.amount).sum();
@@ -260,7 +307,7 @@ where
         );
         self.save().await?;
 
-        self.execute_pending_melt_inner(&quote.quote_id, Some(&synced_root))
+        self.execute_pending_melt_inner(&quote.quote_id, Some(&active_synced_root))
             .await
     }
 

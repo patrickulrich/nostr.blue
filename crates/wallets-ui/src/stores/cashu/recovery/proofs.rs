@@ -6,10 +6,10 @@ use super::super::init::is_wallet_initialized;
 use super::super::internal::{ensure_mint_in_engine, inject_nip60_proofs_to_cdk};
 use super::super::mint_mgmt::get_mints;
 use super::super::proofs::{
-    cleanup_old_pending_at_mint, dto_to_proof_data, get_all_proofs_for_mint,
-    get_pending_transactions, is_proof_pending_at_mint, move_proofs_to_spent, proof_data_to_dto,
-    register_proofs_pending_at_mint, remove_from_pending_at_mint, revert_proofs_to_spendable,
-    update_transaction_status,
+    can_locally_revert_to_unspent, cleanup_old_pending_at_mint, dto_to_proof_data,
+    get_all_proofs_for_mint, get_pending_transactions, is_proof_pending_at_mint,
+    move_proofs_to_spent, proof_data_to_dto, register_proofs_pending_at_mint,
+    remove_from_pending_at_mint, revert_proofs_to_spendable, update_transaction_status,
 };
 use super::super::signals::{try_acquire_mint_lock, MAX_SYNC_INPUT_SIZE};
 use super::super::types::*;
@@ -19,10 +19,12 @@ use crate::stores::cashu_cdk_bridge;
 use crate::utils::format::safe_slice;
 use dioxus::prelude::*;
 use nostrblue_protocol::cashu_types::{
-    cashu_secret_to_y_hex, is_valid_compressed_secp256k1_pubkey_hex, CashuProofDto,
-    CashuProofState, CashuProofStateEntry, CashuWorkerRequest, CashuWorkerResponse,
+    cashu_secret_to_y_hex, cashu_unit_sort_key, format_cashu_amount, is_auth_unit,
+    is_valid_compressed_secp256k1_pubkey_hex, normalize_cashu_unit, CashuProofDto, CashuProofState,
+    CashuProofStateEntry, CashuWorkerRequest, CashuWorkerResponse,
 };
-use std::collections::{HashMap, HashSet};
+use nostrblue_protocol::CompactSortExt;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub async fn refresh_wallet() -> Result<(), String> {
     if !is_wallet_initialized() {
@@ -97,6 +99,27 @@ pub(super) fn align_states_by_y(
         .collect()
 }
 
+/// Decide whether `sync_state_with_mint` may locally revert a proof to `Unspent`.
+///
+/// Safety invariant: `PendingSpent` (external bearer sends) and `Spent` MUST NEVER
+/// be flipped locally to `Unspent` even when the mint reports `Unspent` and even
+/// if the secret was previously recorded in `PENDING_BY_MINT_SECRETS`.
+pub(super) fn should_revert_sync_proof_to_unspent(
+    local_state: ProofState,
+    mint_state: CashuProofState,
+    pending_at_mint: bool,
+    has_transaction_id: bool,
+) -> bool {
+    if !can_locally_revert_to_unspent(local_state) {
+        return false;
+    }
+    match mint_state {
+        CashuProofState::Unspent => pending_at_mint,
+        CashuProofState::Reserved => !has_transaction_id,
+        CashuProofState::Spent | CashuProofState::Pending | CashuProofState::PendingSpent => false,
+    }
+}
+
 /// Pair every proof with ITS OWN mint state.
 pub(super) fn pair_proofs_with_states<'a>(
     batch: &'a [ProofData],
@@ -154,11 +177,35 @@ pub async fn sync_state_with_mint(mint_url: &str) -> CashuResult<SyncResult> {
     log::info!("Syncing state with mint: {}", mint_url);
     cleanup_old_pending_at_mint();
     let mut result = SyncResult::default();
-    let proofs = get_all_proofs_for_mint(mint_url);
-    if proofs.is_empty() {
+    let proofs_with_units: Vec<(String, ProofData)> = {
+        let store = super::super::signals::WALLET_TOKENS.resolve();
+        let data = store.data();
+        let tokens = data.peek();
+        let mut out = Vec::new();
+        for token in tokens
+            .iter()
+            .filter(|t| super::super::utils::mint_matches(&t.mint, mint_url))
+        {
+            let unit = normalize_cashu_unit(&token.unit);
+            if is_auth_unit(&unit) {
+                continue;
+            }
+            for proof in &token.proofs {
+                out.push((unit.clone(), proof.clone()));
+            }
+        }
+        out
+    };
+    if proofs_with_units.is_empty() {
         log::debug!("No proofs to sync for mint {}", mint_url);
         return Ok(result);
     }
+    let unit_by_secret: HashMap<String, String> = proofs_with_units
+        .iter()
+        .map(|(u, p)| (p.secret.clone(), u.clone()))
+        .collect();
+    let proofs: Vec<ProofData> = proofs_with_units.into_iter().map(|(_, p)| p).collect();
+    let mut cleaned_by_unit_map: BTreeMap<String, u64> = BTreeMap::new();
     ensure_mint_in_engine(mint_url).await.map_err(|e| {
         super::super::errors::CashuWalletError::MintConnection {
             mint_url: mint_url.to_string(),
@@ -217,14 +264,22 @@ pub async fn sync_state_with_mint(mint_url: &str) -> CashuResult<SyncResult> {
                     move_proofs_to_spent(std::slice::from_ref(&proof.secret));
                     result.spent_found += 1;
                     spent_in_batch += 1;
-                    result.sats_cleaned += proof.amount;
+                    let unit = unit_by_secret
+                        .get(&proof.secret)
+                        .map(|s| s.as_str())
+                        .unwrap_or("sat");
+                    if unit == "sat" {
+                        result.sats_cleaned = result.sats_cleaned.saturating_add(proof.amount);
+                    }
+                    let entry = cleaned_by_unit_map.entry(unit.to_string()).or_insert(0);
+                    *entry = entry.saturating_add(proof.amount);
                     if is_proof_pending_at_mint(&proof.secret) {
                         remove_from_pending_at_mint(std::slice::from_ref(&proof.secret));
                     }
                     log::debug!(
-                        "Proof {} marked as spent ({} sats)",
+                        "Proof {} marked as spent ({})",
                         safe_slice(&proof.secret, 8),
-                        proof.amount
+                        format_cashu_amount(proof.amount, unit)
                     );
                 }
                 CashuProofState::Pending => {
@@ -240,49 +295,78 @@ pub async fn sync_state_with_mint(mint_url: &str) -> CashuResult<SyncResult> {
                 CashuProofState::Unspent => {
                     if is_proof_pending_at_mint(&proof.secret) {
                         remove_from_pending_at_mint(std::slice::from_ref(&proof.secret));
-                        revert_proofs_to_spendable(std::slice::from_ref(&proof.secret));
-                        log::info!(
-                            "Proof {} reverted to spendable (payment failed)",
-                            safe_slice(&proof.secret, 8)
-                        );
+                        if should_revert_sync_proof_to_unspent(
+                            proof.state,
+                            CashuProofState::Unspent,
+                            true,
+                            proof.transaction_id.is_some(),
+                        ) {
+                            revert_proofs_to_spendable(std::slice::from_ref(&proof.secret));
+                            log::info!(
+                                "Proof {} reverted to spendable (payment failed)",
+                                safe_slice(&proof.secret, 8)
+                            );
+                        } else {
+                            log::debug!(
+                                "Proof {} is {:?} locally while mint reports Unspent; refusing unsafe local revert",
+                                safe_slice(&proof.secret, 8),
+                                proof.state
+                            );
+                        }
                     }
                 }
                 CashuProofState::Reserved => {
-                    if proof.transaction_id.is_some() {
-                        log::debug!(
-                            "Proof {} is Reserved but has active transaction - skipping revert",
-                            safe_slice(&proof.secret, 8)
-                        );
-                    } else {
+                    if should_revert_sync_proof_to_unspent(
+                        proof.state,
+                        CashuProofState::Reserved,
+                        false,
+                        proof.transaction_id.is_some(),
+                    ) {
                         revert_proofs_to_spendable(std::slice::from_ref(&proof.secret));
                         log::info!(
                             "Proof {} reverted from Reserved to Unspent (orphaned reserve)",
                             safe_slice(&proof.secret, 8)
                         );
+                    } else {
+                        log::debug!(
+                            "Proof {} is {:?} (tx={:?}) - skipping revert",
+                            safe_slice(&proof.secret, 8),
+                            proof.state,
+                            proof.transaction_id
+                        );
                     }
                 }
                 CashuProofState::PendingSpent => {
+                    // Never insert PendingSpent into PENDING_BY_MINT_SECRETS: that map
+                    // is strictly for mint-in-flight melt/swap proofs that may revert
+                    // locally on failure, whereas PendingSpent requires explicit revoke_send.
                     result.pending_found += 1;
-                    if !is_proof_pending_at_mint(&proof.secret) {
-                        register_proofs_pending_at_mint(std::slice::from_ref(&proof.secret));
-                        log::debug!(
-                            "Proof {} registered as pending (PendingSpent)",
-                            safe_slice(&proof.secret, 8)
-                        );
-                    }
+                    log::debug!(
+                        "Proof {} is PendingSpent (external send); leaving untouched until claimed or revoked",
+                        safe_slice(&proof.secret, 8)
+                    );
                 }
             }
         }
         result.proofs_cleaned += spent_in_batch;
     }
+    let mut cleaned_by_unit: Vec<(String, u64)> =
+        cleaned_by_unit_map.into_iter().filter(|(_, v)| *v > 0).collect();
+    cleaned_by_unit.sort_compact_by(|a, b| {
+        cashu_unit_sort_key(&a.0)
+            .cmp(&cashu_unit_sort_key(&b.0))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    result.cleaned_by_unit = cleaned_by_unit;
     if let Err(e) = cashu_cdk_bridge::sync_wallet_state_for_mint(mint_url).await {
         log::warn!("Failed to sync wallet state after NUT-07 check: {}", e);
     }
     log::info!(
-        "Sync complete for {}: {} spent, {} sats cleaned",
+        "Sync complete for {}: {} spent, {} sats cleaned ({} unit(s))",
         mint_url,
         result.spent_found,
-        result.sats_cleaned
+        result.sats_cleaned,
+        result.cleaned_by_unit.len()
     );
     Ok(result)
 }
@@ -298,19 +382,32 @@ pub async fn sync_state_with_all_mints() -> CashuResult<SyncResult> {
         .collect();
     let results = futures::future::join_all(futures).await;
     let mut total_result = SyncResult::default();
+    let mut by_unit_map: BTreeMap<String, u64> = BTreeMap::new();
     for (mint_url, result) in mints.iter().zip(results) {
         match result {
             Ok(r) => {
                 total_result.spent_found += r.spent_found;
                 total_result.proofs_cleaned += r.proofs_cleaned;
-                total_result.sats_cleaned += r.sats_cleaned;
+                total_result.sats_cleaned = total_result.sats_cleaned.saturating_add(r.sats_cleaned);
                 total_result.pending_found += r.pending_found;
+                for (u, v) in r.cleaned_by_unit {
+                    let entry = by_unit_map.entry(u).or_insert(0);
+                    *entry = entry.saturating_add(v);
+                }
             }
             Err(e) => {
                 log::warn!("Failed to sync with mint {}: {}", mint_url, e);
             }
         }
     }
+    let mut cleaned_by_unit: Vec<(String, u64)> =
+        by_unit_map.into_iter().filter(|(_, v)| *v > 0).collect();
+    cleaned_by_unit.sort_compact_by(|a, b| {
+        cashu_unit_sort_key(&a.0)
+            .cmp(&cashu_unit_sort_key(&b.0))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    total_result.cleaned_by_unit = cleaned_by_unit;
     Ok(total_result)
 }
 
@@ -331,11 +428,11 @@ pub async fn recover_pending_operations() -> CashuResult<()> {
                 if let Some(ref quote_id) = tx.quote_id {
                     match recover_mint_quote(&tx.mint_url, quote_id).await {
                         Ok(result) => {
-                            if result.recovered_amount > 0 {
+                            if result.recovered_amount > 0 || !result.recovered_by_unit.is_empty() {
                                 log::info!(
-                                    "Recovered {} sats from mint quote {}",
-                                    result.recovered_amount,
-                                    quote_id
+                                    "Recovered from mint quote {}: {:?}",
+                                    quote_id,
+                                    result.recovered_by_unit
                                 );
                                 update_transaction_status(
                                     tx.id,
@@ -355,11 +452,11 @@ pub async fn recover_pending_operations() -> CashuResult<()> {
                 if let Some(ref quote_id) = tx.quote_id {
                     match recover_melt_quote_change(&tx.mint_url, quote_id).await {
                         Ok(result) => {
-                            if result.recovered_amount > 0 {
+                            if result.recovered_amount > 0 || !result.recovered_by_unit.is_empty() {
                                 log::info!(
-                                    "Recovered {} sats change from melt quote {}",
-                                    result.recovered_amount,
-                                    quote_id
+                                    "Recovered change from melt quote {}: {:?}",
+                                    quote_id,
+                                    result.recovered_by_unit
                                 );
                                 update_transaction_status(
                                     tx.id,
@@ -471,7 +568,7 @@ pub async fn sync_orphaned_cdk_proofs_to_nostr() -> CashuResult<OrphanSyncResult
     let mut known_ys: HashSet<String> = {
         let store = WALLET_TOKENS.resolve();
         let data = store.data();
-        let tokens = data.read();
+        let tokens = data.peek();
         tokens
             .iter()
             .filter(|t| super::super::events::is_published_nip60_event_id(&t.event_id))
@@ -494,7 +591,12 @@ pub async fn sync_orphaned_cdk_proofs_to_nostr() -> CashuResult<OrphanSyncResult
             return Ok(result);
         }
     };
-    for (raw_mint_url, unit, engine_proofs) in wallets {
+    let mut recovered_by_unit_map: BTreeMap<String, u64> = BTreeMap::new();
+    for (raw_mint_url, raw_unit, engine_proofs) in wallets {
+        let unit = normalize_cashu_unit(&raw_unit);
+        if is_auth_unit(&unit) {
+            continue;
+        }
         let mint_url = super::super::utils::normalize_mint_url(&raw_mint_url);
         let Some(_lock_guard) = try_acquire_mint_lock(&mint_url) else {
             log::debug!(
@@ -577,9 +679,9 @@ pub async fn sync_orphaned_cdk_proofs_to_nostr() -> CashuResult<OrphanSyncResult
             .map(|p| p.amount)
             .fold(0, |acc, a| acc.saturating_add(a));
         log::info!(
-            "Confirmed {} orphaned proofs ({} sats) in CDK for {}, publishing to Nostr...",
+            "Confirmed {} orphaned proofs ({}) in CDK for {}, publishing to Nostr...",
             confirmed_orphaned.len(),
-            orphaned_amount,
+            format_cashu_amount(orphaned_amount, &unit),
             mint_url
         );
         let proof_data: Vec<ProofData> = confirmed_orphaned.iter().map(dto_to_proof_data).collect();
@@ -595,7 +697,11 @@ pub async fn sync_orphaned_cdk_proofs_to_nostr() -> CashuResult<OrphanSyncResult
                     }
                 }
                 result.proofs_recovered += confirmed_orphaned.len();
-                result.sats_recovered += orphaned_amount;
+                if unit == "sat" {
+                    result.sats_recovered = result.sats_recovered.saturating_add(orphaned_amount);
+                }
+                let entry = recovered_by_unit_map.entry(unit.clone()).or_insert(0);
+                *entry = entry.saturating_add(orphaned_amount);
             }
             Err(e) => {
                 log::warn!("Failed to publish orphaned proofs: {}", e);
@@ -603,11 +709,20 @@ pub async fn sync_orphaned_cdk_proofs_to_nostr() -> CashuResult<OrphanSyncResult
             }
         }
     }
+    let mut recovered_by_unit: Vec<(String, u64)> =
+        recovered_by_unit_map.into_iter().filter(|(_, v)| *v > 0).collect();
+    recovered_by_unit.sort_compact_by(|a, b| {
+        cashu_unit_sort_key(&a.0)
+            .cmp(&cashu_unit_sort_key(&b.0))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    result.recovered_by_unit = recovered_by_unit;
     if result.proofs_recovered > 0 {
         log::info!(
-            "Recovered {} orphaned proofs ({} sats) from CDK to NIP-60",
+            "Recovered {} orphaned proofs ({} sats, {} unit(s)) from CDK to NIP-60",
             result.proofs_recovered,
-            result.sats_recovered
+            result.sats_recovered,
+            result.recovered_by_unit.len()
         );
     }
     Ok(result)
@@ -645,6 +760,33 @@ pub(super) async fn publish_recovered_proofs_token(
     .await
 }
 
+fn apply_recovered_token_to_list(
+    tokens: &mut Vec<TokenData>,
+    event_id: &str,
+    mint_url: &str,
+    unit: &str,
+    proofs: &[ProofData],
+    created_at: u64,
+) {
+    use super::super::utils::{mint_matches, normalize_mint_url};
+    let recovered_secrets: HashSet<&str> = proofs.iter().map(|p| p.secret.as_str()).collect();
+    for token in tokens.iter_mut() {
+        if mint_matches(&token.mint, mint_url) {
+            token
+                .proofs
+                .retain(|p| !recovered_secrets.contains(p.secret.as_str()));
+        }
+    }
+    tokens.retain(|t| !t.proofs.is_empty());
+    tokens.push(TokenData {
+        event_id: event_id.to_string(),
+        mint: normalize_mint_url(mint_url),
+        unit: unit.to_string(),
+        proofs: proofs.to_vec(),
+        created_at,
+    });
+}
+
 pub(super) fn record_recovered_token(
     event_id: &str,
     mint_url: &str,
@@ -652,26 +794,18 @@ pub(super) fn record_recovered_token(
     proofs: &[ProofData],
 ) {
     use super::super::signals::{update_wallet_balances, WALLET_TOKENS};
-    use super::super::utils::{mint_matches, normalize_mint_url};
-    let recovered_secrets: HashSet<&str> = proofs.iter().map(|p| p.secret.as_str()).collect();
     {
         let store = WALLET_TOKENS.resolve();
         let mut data = store.data();
         let mut tokens = data.write();
-        for token in tokens.iter_mut() {
-            if mint_matches(&token.mint, mint_url) {
-                token
-                    .proofs
-                    .retain(|p| !recovered_secrets.contains(p.secret.as_str()));
-            }
-        }
-        tokens.push(TokenData {
-            event_id: event_id.to_string(),
-            mint: normalize_mint_url(mint_url),
-            unit: unit.to_string(),
-            proofs: proofs.to_vec(),
-            created_at: now_secs(),
-        });
+        apply_recovered_token_to_list(
+            &mut tokens,
+            event_id,
+            mint_url,
+            unit,
+            proofs,
+            now_secs(),
+        );
     }
     super::super::proofs::register_proofs_in_event_map(event_id, proofs);
     update_wallet_balances();
@@ -699,63 +833,100 @@ pub(super) async fn recover_unrecorded_proofs_locked(
             message: e,
         }
     })?;
-    let engine_proofs = match engine_client::call_cashu_engine_str(
-        CashuWorkerRequest::GetUnspentProofs {
-            mint_url: super::super::utils::normalize_mint_url(mint_url),
-        },
+    let norm_mint = super::super::utils::normalize_mint_url(mint_url);
+    let wallets = match engine_client::call_cashu_engine_str(
+        CashuWorkerRequest::GetAllWalletsUnspentProofs,
     )
     .await
     .map_err(super::super::errors::CashuWalletError::Engine)?
     {
-        CashuWorkerResponse::Proofs { proofs } => proofs,
+        CashuWorkerResponse::AllWalletsProofs { wallets } => wallets,
         other => {
             return Err(super::super::errors::CashuWalletError::Engine(format!(
                 "Unexpected response loading unspent proofs: {other:?}"
             )));
         }
     };
-    let known_proofs = get_all_proofs_for_mint(mint_url);
+    let known_proofs = get_all_proofs_for_mint(&norm_mint);
     let known_secrets: HashSet<String> = known_proofs.iter().map(|p| p.secret.clone()).collect();
-    let (recovered, recovered_amount) = select_unrecorded_proofs(&engine_proofs, &known_secrets);
-    if recovered.is_empty() {
+    let mut recovered_sats = 0u64;
+    let mut recovered_by_unit_map: BTreeMap<String, u64> = BTreeMap::new();
+    let mut total_proofs = 0usize;
+    let mut any_publish_failed = false;
+
+    for (raw_mint, raw_unit, engine_proofs) in wallets {
+        if !super::super::utils::mint_matches(&raw_mint, &norm_mint) {
+            continue;
+        }
+        let unit = normalize_cashu_unit(&raw_unit);
+        if is_auth_unit(&unit) {
+            continue;
+        }
+        let (recovered, recovered_amount) = select_unrecorded_proofs(&engine_proofs, &known_secrets);
+        if recovered.is_empty() {
+            continue;
+        }
+        log::info!(
+            "Found {} unrecorded proofs ({}) for mint {}",
+            recovered.len(),
+            format_cashu_amount(recovered_amount, &unit),
+            norm_mint
+        );
+        let proof_data: Vec<ProofData> = recovered.iter().map(dto_to_proof_data).collect();
+        match publish_recovered_proofs_token(&norm_mint, &unit, &proof_data).await {
+            Ok(event_id) => {
+                record_recovered_token(&event_id, &norm_mint, &unit, &proof_data);
+                log::info!(
+                    "Published {} recovered proofs ({}) as token event {}",
+                    proof_data.len(),
+                    format_cashu_amount(recovered_amount, &unit),
+                    event_id
+                );
+            }
+            Err(e) => {
+                any_publish_failed = true;
+                log::warn!(
+                    "Recovered {} proofs ({}) locally but failed to publish their token event: {}",
+                    proof_data.len(),
+                    format_cashu_amount(recovered_amount, &unit),
+                    e
+                );
+            }
+        }
+        total_proofs += recovered.len();
+        if unit == "sat" {
+            recovered_sats = recovered_sats.saturating_add(recovered_amount);
+        }
+        let entry = recovered_by_unit_map.entry(unit).or_insert(0);
+        *entry = entry.saturating_add(recovered_amount);
+    }
+    if total_proofs == 0 {
         return Ok(RecoveryResult::none());
     }
-    log::info!(
-        "Found {} unrecorded proofs ({} sats) for mint {}",
-        recovered.len(),
-        recovered_amount,
-        mint_url
-    );
-    let _ = cashu_cdk_bridge::sync_wallet_state_for_mint(mint_url).await;
-    let proof_data: Vec<ProofData> = recovered.iter().map(dto_to_proof_data).collect();
-    let unit = "sat";
-    let publish_note = match publish_recovered_proofs_token(mint_url, unit, &proof_data).await {
-        Ok(event_id) => {
-            record_recovered_token(&event_id, mint_url, unit, &proof_data);
-            log::info!(
-                "Published {} recovered proofs ({} sats) as token event {}",
-                proof_data.len(),
-                recovered_amount,
-                event_id
-            );
-            String::new()
-        }
-        Err(e) => {
-            log::warn!(
-                "Recovered {} proofs ({} sats) locally but failed to publish their token event: {}",
-                proof_data.len(),
-                recovered_amount,
-                e
-            );
-            " (token event not published)".to_string()
-        }
+    let _ = cashu_cdk_bridge::sync_wallet_state_for_mint(&norm_mint).await;
+    let mut recovered_by_unit: Vec<(String, u64)> =
+        recovered_by_unit_map.into_iter().filter(|(_, v)| *v > 0).collect();
+    recovered_by_unit.sort_compact_by(|a, b| {
+        cashu_unit_sort_key(&a.0)
+            .cmp(&cashu_unit_sort_key(&b.0))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    let summary_amounts: Vec<String> = recovered_by_unit
+        .iter()
+        .map(|(u, amt)| format_cashu_amount(*amt, u))
+        .collect();
+    let publish_note = if any_publish_failed {
+        " (token event not published)"
+    } else {
+        ""
     };
     Ok(RecoveryResult {
-        recovered_amount,
+        recovered_amount: recovered_sats,
+        recovered_by_unit,
         message: Some(format!(
-            "Recovered {} unrecorded proofs ({} sats){}",
-            recovered.len(),
-            recovered_amount,
+            "Recovered {} unrecorded proofs ({}){}",
+            total_proofs,
+            summary_amounts.join(", "),
             publish_note
         )),
     })
@@ -786,15 +957,19 @@ pub async fn check_cdk_orphan_proofs() -> (usize, u64) {
         })
         .await
         {
-            Ok(CashuWorkerResponse::U64 { value: sats }) => {
-                if sats > 0 {
+            Ok(CashuWorkerResponse::PendingProofsChecked { total_sats, by_unit }) => {
+                if !by_unit.is_empty() {
+                    let formatted: Vec<String> = by_unit
+                        .iter()
+                        .map(|(u, amt)| format_cashu_amount(*amt, u))
+                        .collect();
                     log::info!(
-                        "Orphan proof cleanup for {}: {} sats still pending",
+                        "Orphan proof cleanup for {}: {} still pending",
                         mint_url,
-                        sats
+                        formatted.join(", ")
                     );
                 }
-                total_pending_sats = total_pending_sats.saturating_add(sats);
+                total_pending_sats = total_pending_sats.saturating_add(total_sats);
                 wallets_checked += 1;
             }
             Ok(_) => {
@@ -984,5 +1159,114 @@ mod nut07_pairing_tests {
         let (none, zero) = select_unrecorded_proofs(&held, &all_known);
         assert!(none.is_empty());
         assert_eq!(zero, 0);
+    }
+
+    #[test]
+    fn sync_state_never_reverts_pending_spent_or_spent() {
+        // PendingSpent must NEVER revert even when mint reports Unspent and pending_at_mint is true.
+        assert!(!should_revert_sync_proof_to_unspent(
+            ProofState::PendingSpent,
+            CashuProofState::Unspent,
+            true,
+            false
+        ));
+        assert!(!should_revert_sync_proof_to_unspent(
+            ProofState::PendingSpent,
+            CashuProofState::Reserved,
+            false,
+            false
+        ));
+        assert!(!should_revert_sync_proof_to_unspent(
+            ProofState::Spent,
+            CashuProofState::Unspent,
+            true,
+            false
+        ));
+        // Pending / Reserved mint-in-flight proofs MAY revert on Unspent when pending_at_mint,
+        // or on orphaned Reserved without a transaction_id.
+        assert!(should_revert_sync_proof_to_unspent(
+            ProofState::Pending,
+            CashuProofState::Unspent,
+            true,
+            false
+        ));
+        assert!(should_revert_sync_proof_to_unspent(
+            ProofState::Reserved,
+            CashuProofState::Reserved,
+            false,
+            false
+        ));
+        assert!(!should_revert_sync_proof_to_unspent(
+            ProofState::Reserved,
+            CashuProofState::Reserved,
+            false,
+            true
+        ));
+    }
+
+    #[test]
+    fn record_recovered_token_prunes_empty_token_shells() {
+        let p_all_recovered = proof_data(TEST_KEYSET_ID, "sec-1", 64);
+        let p_partial_recovered = proof_data(TEST_KEYSET_ID, "sec-2", 32);
+        let p_remaining = proof_data(TEST_KEYSET_ID, "sec-3", 16);
+        let p_other_mint = proof_data(TEST_KEYSET_ID, "sec-1", 8);
+
+        let mut tokens = vec![
+            TokenData {
+                event_id: "ev-emptied".to_string(),
+                mint: "https://mint.example/".to_string(),
+                unit: "sat".to_string(),
+                proofs: vec![p_all_recovered.clone()],
+                created_at: 10,
+            },
+            TokenData {
+                event_id: "ev-partial".to_string(),
+                mint: "https://MINT.EXAMPLE".to_string(),
+                unit: "sat".to_string(),
+                proofs: vec![p_partial_recovered.clone(), p_remaining.clone()],
+                created_at: 11,
+            },
+            TokenData {
+                event_id: "ev-other-mint".to_string(),
+                mint: "https://other.example".to_string(),
+                unit: "sat".to_string(),
+                proofs: vec![p_other_mint],
+                created_at: 12,
+            },
+        ];
+
+        apply_recovered_token_to_list(
+            &mut tokens,
+            "ev-recovered",
+            "https://mint.example",
+            "sat",
+            &[p_all_recovered, p_partial_recovered],
+            20,
+        );
+
+        assert!(
+            !tokens.iter().any(|t| t.event_id == "ev-emptied"),
+            "fully-drained TokenData shell must be removed"
+        );
+        assert!(tokens.iter().all(|t| !t.proofs.is_empty()));
+        let partial = tokens
+            .iter()
+            .find(|t| t.event_id == "ev-partial")
+            .expect("partially drained token stays");
+        assert_eq!(partial.proofs.len(), 1);
+        assert_eq!(partial.proofs[0].secret, "sec-3");
+
+        let other = tokens
+            .iter()
+            .find(|t| t.event_id == "ev-other-mint")
+            .expect("other mint token untouched");
+        assert_eq!(other.proofs.len(), 1);
+
+        let added = tokens
+            .iter()
+            .find(|t| t.event_id == "ev-recovered")
+            .expect("recovered token appended");
+        assert_eq!(added.mint, "https://mint.example");
+        assert_eq!(added.proofs.len(), 2);
     }
 }

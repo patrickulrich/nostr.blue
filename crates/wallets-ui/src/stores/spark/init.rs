@@ -11,10 +11,14 @@ use nostr::filter::Filter;
 use nostr::key::PublicKey;
 use nostr::nips::nip01::Metadata;
 use nostrblue_spark::{
-    build_time_api_key, spark_seed_fingerprint_8hex, SparkInitConfig, SparkLightningAddress,
-    SparkNetwork, SparkOnchainSpeed, SparkParsedInput, SparkPayOutcome, SparkPaymentRow,
-    SparkProxyConfig, SparkSendPreview, SparkWithdrawOutcome, SparkWithdrawQuote, Zeroizing,
-    DEFAULT_LIGHTNING_PAY_TIMEOUT_SECS,
+    build_time_api_key, spark_seed_fingerprint_8hex, SparkCheckRecoverFundsResult,
+    SparkClaimDepositQuote, SparkDepositMaxFee, SparkError, SparkExitStateExport,
+    SparkExitStateImportResult, SparkInitConfig, SparkLightningAddress, SparkNetwork,
+    SparkOnchainSpeed, SparkParsedInput, SparkPayOutcome, SparkPaymentRow, SparkPaymentsPage,
+    SparkPaymentsPageQuery, SparkPrepareRecoverFundsResult, SparkProxyConfig,
+    SparkRecoverFundsResult, SparkRecoverySelection, SparkSendPreview, SparkWithdrawOutcome,
+    SparkWithdrawQuote, Zeroizing, DEFAULT_LIGHTNING_PAY_TIMEOUT_SECS,
+    SPARK_INITIAL_PAYMENTS_PAGE_SIZE,
 };
 use tokio::sync::Mutex;
 
@@ -23,8 +27,8 @@ use super::monitors::{build_event_listener, stop_receive_poll};
 use super::nip78_backup;
 use super::operation_gate::{acquire_operation, try_acquire_operation};
 use super::signals::{
-    clear_connected_display_state, project_snapshot_granular, SparkKeySource, SparkPrefsData,
-    SparkWalletStatus, SparkWalletStoreStoreExt, SPARK_WALLET,
+    clear_connected_display_state, merge_payment_rows, project_snapshot_granular, SparkKeySource,
+    SparkPrefsData, SparkWalletStatus, SparkWalletStoreStoreExt, SPARK_WALLET,
 };
 use crate::stores::nostr_client::{self, FetchProfile, FetchTarget};
 use crate::stores::{auth_store, onboarding, relay};
@@ -106,25 +110,102 @@ pub async fn clear_api_key_override() -> Result<(), String> {
     }
 }
 
-/// Parse the active native SOCKS5/Tor proxy URL (returns `Ok(None)` on WASM or when disabled).
-/// Fails closed if a non-empty proxy URL is configured but cannot be parsed.
-#[cfg(not(target_arch = "wasm32"))]
-fn resolve_native_proxy() -> Result<Option<SparkProxyConfig>, String> {
-    let Some(raw) = crate::stores::settings_store::get_proxy_url() else {
-        return Ok(None);
-    };
+/// Decode RFC 3986 percent-encoding at most ONCE, rejecting malformed escapes,
+/// invalid UTF-8, and any ASCII control characters (including CR, LF, NUL).
+#[cfg(any(not(target_arch = "wasm32"), test))]
+fn percent_decode_once(input: &str) -> Result<String, String> {
+    fn hex_val(b: u8) -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    }
+
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err("Invalid percent-encoding in Spark proxy credentials".to_string());
+            }
+            let Some(hi) = hex_val(bytes[i + 1]) else {
+                return Err("Invalid percent-encoding in Spark proxy credentials".to_string());
+            };
+            let Some(lo) = hex_val(bytes[i + 2]) else {
+                return Err("Invalid percent-encoding in Spark proxy credentials".to_string());
+            };
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+
+    if out.iter().any(|&b| b < 0x20 || b == 0x7f) {
+        return Err(
+            "Proxy credentials contain disallowed control characters (refusing direct clearnet fallback)"
+                .to_string(),
+        );
+    }
+    String::from_utf8(out)
+        .map_err(|_| "Proxy credentials are not valid UTF-8 (refusing direct clearnet fallback)".to_string())
+}
+
+/// Strictly parse a configured native SOCKS5/Tor proxy URL:
+/// - Allowlists ONLY `socks5://`, `socks5h://`, `socks://`, `onion://` (case-insensitive)
+///   or bare `host:port` without a scheme; fails closed on `http://`, `https://`, `socks4://`, etc.
+/// - Rejects control characters / CR / LF anywhere in the URL or decoded credentials.
+/// - Performs at most a single percent-decode of `username`/`password` (so `breez-sdk-spark`
+///   never double-encodes special characters like `@`, `:`, `/`, `%`).
+/// - Rejects half-set credentials (matching `breez_sdk_spark::ProxyConfig::validate`).
+#[cfg(any(not(target_arch = "wasm32"), test))]
+pub(crate) fn parse_native_proxy_url(raw: &str) -> Result<Option<SparkProxyConfig>, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(None);
     }
-    let normalized = if trimmed.contains("://") {
-        trimmed.replace("onion://", "socks5h://")
+    if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(
+            "Proxy URL contains disallowed control characters (refusing direct clearnet fallback)"
+                .to_string(),
+        );
+    }
+
+    let normalized = if let Some((scheme_raw, rest)) = trimmed.split_once("://") {
+        let scheme = scheme_raw.to_ascii_lowercase();
+        if !matches!(scheme.as_str(), "socks5" | "socks5h" | "socks" | "onion") {
+            return Err(format!(
+                "Unsupported proxy scheme '{scheme_raw}://': Spark requires a SOCKS5/Tor proxy (socks5h:// or socks5://); refusing direct clearnet fallback"
+            ));
+        }
+        format!("socks5h://{rest}")
     } else {
         format!("socks5h://{trimmed}")
     };
+
     let parsed = url::Url::parse(&normalized).map_err(|e| {
         format!("Invalid proxy URL configured for Spark wallet (refusing direct clearnet fallback): {e}")
     })?;
+    if parsed.scheme() != "socks5h" {
+        return Err(
+            "Spark requires a SOCKS5/Tor proxy (socks5h:// or socks5://); refusing direct clearnet fallback"
+                .to_string(),
+        );
+    }
+    if (!parsed.path().is_empty() && parsed.path() != "/")
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(
+            "SOCKS5 proxy URL must not include a path, query, or fragment (refusing direct clearnet fallback)"
+                .to_string(),
+        );
+    }
+
     let host = parsed
         .host_str()
         .filter(|h| !h.is_empty())
@@ -133,14 +214,44 @@ fn resolve_native_proxy() -> Result<Option<SparkProxyConfig>, String> {
         })?
         .to_string();
     let port = parsed.port().unwrap_or(9050);
-    let username = (!parsed.username().is_empty()).then(|| parsed.username().to_string());
-    let password = parsed.password().map(ToString::to_string);
+    if port == 0 {
+        return Err(
+            "Configured proxy URL has invalid port 0 (refusing direct clearnet fallback)".to_string(),
+        );
+    }
+
+    let username = if parsed.username().is_empty() {
+        None
+    } else {
+        Some(percent_decode_once(parsed.username())?)
+    };
+    let password = match parsed.password() {
+        Some(raw_pass) => Some(percent_decode_once(raw_pass)?),
+        None => None,
+    };
+    if username.is_some() != password.is_some() {
+        return Err(
+            "SOCKS5 proxy authentication requires both username and password (refusing direct clearnet fallback)"
+                .to_string(),
+        );
+    }
+
     Ok(Some(SparkProxyConfig {
         host,
         port,
         username,
         password,
     }))
+}
+
+/// Parse the active native SOCKS5/Tor proxy URL (returns `Ok(None)` on WASM or when disabled).
+/// Fails closed if a non-empty proxy URL is configured with an unsupported scheme or invalid syntax.
+#[cfg(not(target_arch = "wasm32"))]
+fn resolve_native_proxy() -> Result<Option<SparkProxyConfig>, String> {
+    let Some(raw) = crate::stores::settings_store::get_proxy_url() else {
+        return Ok(None);
+    };
+    parse_native_proxy_url(&raw)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -351,7 +462,7 @@ pub fn shutdown_runtime() {
     }
 }
 
-async fn get_active_engine() -> Result<SparkEngineClient, String> {
+async fn get_active_engine_with_gen() -> Result<(SparkEngineClient, u64), String> {
     let active_pk = auth_store::mirrored_pubkey().map(|s| s.trim().to_ascii_lowercase());
     let mut guard = SPARK_ENGINE.lock().await;
     if let Some(holder) = guard.as_ref() {
@@ -369,9 +480,13 @@ async fn get_active_engine() -> Result<SparkEngineClient, String> {
             }
             return Err("Spark wallet is not connected".to_string());
         }
-        return Ok(holder.engine.clone());
+        return Ok((holder.engine.clone(), holder.generation));
     }
     Err("Spark wallet is not connected".to_string())
+}
+
+async fn get_active_engine() -> Result<SparkEngineClient, String> {
+    Ok(get_active_engine_with_gen().await?.0)
 }
 
 fn project_current_snapshot(snapshot: &nostrblue_spark::SparkWalletSnapshot, source: SparkKeySource) {
@@ -383,12 +498,19 @@ fn project_current_snapshot(snapshot: &nostrblue_spark::SparkWalletSnapshot, sou
 
 fn build_init_config(mnemonic: ZeroizeString) -> Result<SparkInitConfig, String> {
     let api_key = resolve_effective_api_key();
-    let (custom_domain, private_default) = if dioxus::core::Runtime::try_current().is_some() {
-        let p = SPARK_WALLET.resolve().prefs().peek().clone();
-        (p.custom_lnurl_domain, p.private_mode)
-    } else {
-        (None, true)
-    };
+    let (custom_domain, private_default, max_deposit_claim_fee, real_time_sync_enabled) =
+        if dioxus::core::Runtime::try_current().is_some() {
+            let p = SPARK_WALLET.resolve().prefs().peek().clone();
+            let claim_ceiling = p.effective_auto_claim_max_fee();
+            (
+                p.custom_lnurl_domain,
+                p.private_mode,
+                Some(claim_ceiling),
+                p.real_time_sync_enabled,
+            )
+        } else {
+            (None, true, Some(SparkDepositMaxFee::default()), false)
+        };
     Ok(SparkInitConfig {
         mnemonic: Zeroizing::new(mnemonic.0.clone()),
         network: SparkNetwork::Mainnet,
@@ -396,6 +518,8 @@ fn build_init_config(mnemonic: ZeroizeString) -> Result<SparkInitConfig, String>
         lnurl_domain: custom_domain,
         private_enabled_default: private_default,
         proxy: resolve_native_proxy()?,
+        max_deposit_claim_fee,
+        real_time_sync_enabled,
     })
 }
 
@@ -638,9 +762,9 @@ pub async fn sync_wallet() -> Result<(), String> {
     Ok(())
 }
 
-/// Reconnect Spark on native platforms when the user updates their SOCKS5/Tor proxy URL.
-#[cfg(not(target_arch = "wasm32"))]
-pub async fn reapply_proxy() -> Result<(), String> {
+/// Reconnect the Spark SDK if currently connected so startup-level preferences
+/// (such as real-time sync opt-in or automatic deposit claim fee ceiling) take effect.
+pub async fn reconnect_wallet() -> Result<(), String> {
     let was_connected = {
         let guard = SPARK_ENGINE.lock().await;
         guard.is_some()
@@ -650,6 +774,12 @@ pub async fn reapply_proxy() -> Result<(), String> {
     }
     disconnect_wallet().await;
     init_wallet().await
+}
+
+/// Reconnect Spark on native platforms when the user updates their SOCKS5/Tor proxy URL.
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn reapply_proxy() -> Result<(), String> {
+    reconnect_wallet().await
 }
 
 /// Switch between the Unified 24-word Funding Key and an imported standalone key.
@@ -806,6 +936,8 @@ pub async fn migrate_standalone_to_unified(transfer_lightning_address: bool) -> 
                     None,
                     SparkOnchainSpeed::Medium,
                     false,
+                    None,
+                    Some(uuid::Uuid::new_v4().to_string()),
                 )
                 .await
                 .map_err(|e| format!("Failed sweeping {swept_sats} sats to Unified wallet: {e}"))?;
@@ -911,6 +1043,8 @@ pub async fn sweep_legacy_spark_mnemonic(index: usize) -> Result<u64, String> {
                         None,
                         SparkOnchainSpeed::Medium,
                         false,
+                        None,
+                        Some(uuid::Uuid::new_v4().to_string()),
                     )
                     .await
                     .map_err(|e| format!("Failed sweeping archived Spark balance: {e}"))?;
@@ -963,7 +1097,7 @@ pub async fn publish_lightning_address_to_nostr(address: &str) -> Result<String,
     let my_pk = PublicKey::parse(&pk_hex).map_err(|e| e.to_string())?;
 
     // 1. Safe read-modify-write `kind:0` (queries DB, DISCOVERY indexers, and user relays).
-    let filter_kind0 = Filter::new().author(my_pk).kind(Kind::Metadata).limit(1);
+    let filter_kind0 = Filter::new().author(my_pk).kind(Kind::Metadata).limit(5);
     let mut candidates = Vec::new();
     if let Some(client) = nostr_client::get_client() {
         if let Ok(local) = client.database().query(filter_kind0.clone()).await {
@@ -984,8 +1118,8 @@ pub async fn publish_lightning_address_to_nostr(address: &str) -> Result<String,
 
     let newest = candidates
         .into_iter()
-        .filter(|e| e.verify().is_ok())
-        .max_by_key(|e| e.created_at)
+        .filter(|e| e.verify().is_ok() && e.pubkey == my_pk && e.kind == Kind::Metadata)
+        .max_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| b.id.cmp(&a.id)))
         .ok_or("Could not load an existing Nostr profile (kind:0); edit your profile first so existing fields are not overwritten")?;
 
     let mut metadata = Metadata::from_json(&newest.content)
@@ -1006,7 +1140,8 @@ pub async fn publish_lightning_address_to_nostr(address: &str) -> Result<String,
     }
 
     metadata.lud16 = Some(clean.clone());
-    nostr_client::publish_metadata(metadata).await?;
+    nostr_client::publish_metadata_with_extra_tags(metadata, newest.tags.iter().cloned().collect())
+        .await?;
 
     // 2. Canonical NIP-A3 `kind:10133` safe read-modify-write + indexer broadcast.
     if let Err(e) = nipa3::upsert_payment_target("lightning", &clean).await {
@@ -1072,19 +1207,29 @@ pub async fn preview_send(
         .map_err(|e| e.to_string())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn execute_send(
     input: &str,
     amount_sats: Option<u64>,
     comment: Option<String>,
     speed: SparkOnchainSpeed,
     fees_included: bool,
-) -> Result<SparkPaymentRow, String> {
+    quote_id: Option<String>,
+    idempotency_key: Option<String>,
+) -> Result<SparkPaymentRow, SparkError> {
     let _op = acquire_operation("Sending Spark payment…").await;
-    let engine = get_active_engine().await?;
+    let engine = get_active_engine().await.map_err(|_| SparkError::NotConnected)?;
     let row = engine
-        .execute_send(input, amount_sats, comment, speed, fees_included)
-        .await
-        .map_err(|e| e.to_string())?;
+        .execute_send(
+            input,
+            amount_sats,
+            comment,
+            speed,
+            fees_included,
+            quote_id,
+            idempotency_key,
+        )
+        .await?;
     if let Ok(snap) = engine.snapshot(false).await {
         let source = if dioxus::core::Runtime::try_current().is_some() {
             *SPARK_WALLET.resolve().key_source().peek()
@@ -1094,6 +1239,105 @@ pub async fn execute_send(
         project_current_snapshot(&snap, source);
     }
     Ok(row)
+}
+
+pub async fn get_payment(payment_id: &str) -> Result<Option<SparkPaymentRow>, String> {
+    let engine = get_active_engine().await?;
+    engine
+        .get_payment(payment_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Read-only paginated Spark payment query (never contends on `SPARK_OP_LOCK`).
+/// Guarded by `session_current` + `SPARK_ENGINE_GEN` so account/key switches mid-RPC
+/// never return stale pages to a newly connected wallet.
+pub async fn list_payments_page(query: SparkPaymentsPageQuery) -> Result<SparkPaymentsPage, String> {
+    let session_gen = auth_store::session_generation();
+    let (engine, engine_gen) = get_active_engine_with_gen().await?;
+    let page = engine
+        .list_payments_page(query)
+        .await
+        .map_err(|e| e.to_string())?;
+    if !auth_store::session_current(session_gen)
+        || SPARK_ENGINE_GEN.load(Ordering::SeqCst) != engine_gen
+    {
+        return Err("Spark wallet session changed".to_string());
+    }
+    Ok(page)
+}
+
+/// Load the next unfiltered page of Spark payment history into `SPARK_WALLET.payments`
+/// (read-only: never acquires `SPARK_OP_LOCK`, guarded by `session_current` + `SPARK_ENGINE_GEN`).
+///
+/// Returns `Ok(has_more)`.
+pub async fn load_more_payments() -> Result<bool, String> {
+    const MAX_OVERLAP_HOPS: usize = 3;
+
+    let session_gen = auth_store::session_generation();
+    let (engine, engine_gen) = get_active_engine_with_gen().await?;
+    let mut offset = if dioxus::core::Runtime::try_current().is_some() {
+        SPARK_WALLET.resolve().payments().peek().len() as u32
+    } else {
+        0
+    };
+
+    let mut final_has_more = false;
+    for _ in 0..MAX_OVERLAP_HOPS {
+        let page = engine
+            .list_payments_page(SparkPaymentsPageQuery {
+                offset,
+                limit: SPARK_INITIAL_PAYMENTS_PAGE_SIZE,
+                direction_filter: None,
+                status_filter: None,
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+
+        if !auth_store::session_current(session_gen)
+            || SPARK_ENGINE_GEN.load(Ordering::SeqCst) != engine_gen
+        {
+            return Ok(false);
+        }
+
+        final_has_more = page.has_more;
+
+        if dioxus::core::Runtime::try_current().is_none() {
+            return Ok(final_has_more);
+        }
+
+        let store = SPARK_WALLET.resolve();
+        let (prev_len, merged, changed) = {
+            let payments_lens = store.payments();
+            let existing = payments_lens.peek();
+            let merged = merge_payment_rows(&existing, &page.payments);
+            let changed = merged != *existing;
+            (existing.len(), merged, changed)
+        };
+        let added_new = merged.len().saturating_sub(prev_len);
+
+        if changed {
+            store.payments().set(merged);
+            let next_rev = store.payments_revision().peek().wrapping_add(1);
+            store.payments_revision().set(next_rev);
+        }
+
+        if !page.has_more {
+            store.payments_has_more().set(false);
+            store.payments_exhausted().set(true);
+            return Ok(false);
+        }
+
+        store.payments_has_more().set(true);
+        store.payments_exhausted().set(false);
+
+        if added_new > 0 || page.next_offset <= offset {
+            return Ok(true);
+        }
+        offset = page.next_offset;
+    }
+
+    Ok(final_has_more)
 }
 
 pub async fn claim_lnurl_withdraw(
@@ -1189,15 +1433,26 @@ pub async fn get_bitcoin_deposit_address(new_address: bool) -> Result<String, St
         .map_err(|e| e.to_string())
 }
 
+pub async fn fetch_claim_deposit_quote(
+    txid: &str,
+    vout: u32,
+) -> Result<SparkClaimDepositQuote, String> {
+    let engine = get_active_engine().await?;
+    engine
+        .fetch_claim_deposit_quote(txid, vout)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 pub async fn claim_deposit(
     txid: &str,
     vout: u32,
-    leeway_sat_per_vbyte: u64,
+    max_fee: SparkDepositMaxFee,
 ) -> Result<String, String> {
     let _op = acquire_operation("Claiming Bitcoin L1 deposit…").await;
     let engine = get_active_engine().await?;
     let status = engine
-        .claim_deposit(txid, vout, leeway_sat_per_vbyte)
+        .claim_deposit(txid, vout, max_fee)
         .await
         .map_err(|e| e.to_string())?;
     if let Ok(snap) = engine.snapshot(false).await {
@@ -1294,12 +1549,86 @@ pub async fn set_private_mode(enabled: bool) -> Result<(), String> {
     Ok(())
 }
 
-pub async fn export_unilateral_exit_state() -> Result<String, String> {
+pub async fn export_unilateral_exit_state() -> Result<SparkExitStateExport, String> {
     let engine = get_active_engine().await?;
     engine
         .export_unilateral_exit_state()
         .await
         .map_err(|e| e.to_string())
+}
+
+pub async fn import_unilateral_exit_state(
+    exit_state: &str,
+) -> Result<SparkExitStateImportResult, String> {
+    let _op = acquire_operation("Importing unilateral exit state…").await;
+    let engine = get_active_engine().await?;
+    let res = engine
+        .import_unilateral_exit_state(exit_state)
+        .await
+        .map_err(|e| e.to_string())?;
+    if let Ok(snap) = engine.snapshot(false).await {
+        let source = if dioxus::core::Runtime::try_current().is_some() {
+            *SPARK_WALLET.resolve().key_source().peek()
+        } else {
+            SparkKeySource::UnifiedFundingKey
+        };
+        project_current_snapshot(&snap, source);
+    }
+    Ok(res)
+}
+
+pub async fn prepare_recover_funds(
+    destination: &str,
+    fee_rate_sat_per_vbyte: u64,
+    selection: SparkRecoverySelection,
+) -> Result<SparkPrepareRecoverFundsResult, String> {
+    let _op = acquire_operation("Preparing Spark fund recovery quote…").await;
+    let engine = get_active_engine().await?;
+    engine
+        .prepare_recover_funds(destination, fee_rate_sat_per_vbyte, selection)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+pub async fn recover_funds(
+    prepared_json: &str,
+    cooperative_only: bool,
+) -> Result<SparkRecoverFundsResult, String> {
+    let _op = acquire_operation("Building signed Spark recovery transactions…").await;
+    let engine = get_active_engine().await?;
+    let res = engine
+        .recover_funds(prepared_json, cooperative_only)
+        .await
+        .map_err(|e| e.to_string())?;
+    if let Ok(snap) = engine.snapshot(false).await {
+        let source = if dioxus::core::Runtime::try_current().is_some() {
+            *SPARK_WALLET.resolve().key_source().peek()
+        } else {
+            SparkKeySource::UnifiedFundingKey
+        };
+        project_current_snapshot(&snap, source);
+    }
+    Ok(res)
+}
+
+pub async fn check_recover_funds(
+    recovery_json: &str,
+) -> Result<SparkCheckRecoverFundsResult, String> {
+    let _op = acquire_operation("Checking Spark recovery transactions on-chain…").await;
+    let engine = get_active_engine().await?;
+    let res = engine
+        .check_recover_funds(recovery_json)
+        .await
+        .map_err(|e| e.to_string())?;
+    if let Ok(snap) = engine.snapshot(false).await {
+        let source = if dioxus::core::Runtime::try_current().is_some() {
+            *SPARK_WALLET.resolve().key_source().peek()
+        } else {
+            SparkKeySource::UnifiedFundingKey
+        };
+        project_current_snapshot(&snap, source);
+    }
+    Ok(res)
 }
 
 /// Publish the active Spark mnemonic to Nostr relays as a strictly NIP-44 self-encrypted
@@ -1314,16 +1643,148 @@ pub async fn publish_nip78_backup() -> Result<(), String> {
     Ok(())
 }
 
-/// Restore and import a Spark mnemonic from a NIP-44 self-encrypted NIP-78 backup
-/// event (`d = "spark-wallet-backup:<sha256_16hex>"`) as the standalone Spark key.
-pub async fn restore_from_nip78_backup() -> Result<(), String> {
-    let mnemonic = nip78_backup::restore_encrypted_backup().await?;
+/// List all active (non-tombstoned) NIP-78 encrypted Spark backup slots on relays.
+pub async fn list_nip78_backup_slots() -> Result<Vec<nip78_backup::SparkBackupSlotInfo>, String> {
+    let slots = nip78_backup::list_backup_slots().await?;
+    if dioxus::core::Runtime::try_current().is_some() {
+        SPARK_WALLET
+            .resolve()
+            .has_nip78_backup()
+            .set(!slots.is_empty());
+    }
+    Ok(slots)
+}
+
+/// Restore and import a Spark mnemonic from a specific NIP-78 `spark-wallet-backup*`
+/// slot (`Some(d_tag)`) or the newest active slot (`None`) as the standalone Spark key.
+pub async fn restore_from_nip78_backup_slot(d_tag: Option<&str>) -> Result<(), String> {
+    let mnemonic = nip78_backup::restore_encrypted_backup_for_slot(d_tag).await?;
     import_standalone_mnemonic(&mnemonic).await
+}
+
+/// Restore and import a Spark mnemonic from the newest active NIP-44 self-encrypted
+/// NIP-78 `spark-wallet-backup*` backup event as the standalone Spark key.
+pub async fn restore_from_nip78_backup() -> Result<(), String> {
+    restore_from_nip78_backup_slot(None).await
+}
+
+/// Tombstone (delete) a single verified `spark-wallet-backup*` NIP-78 slot on relays
+/// (defaults to the active user's primary pubkey-scoped slot when `d_tag` is `None`).
+pub async fn delete_nip78_backup(d_tag: Option<&str>) -> Result<(), String> {
+    let resolved_tag = match d_tag {
+        Some(tag) => tag.to_string(),
+        None => {
+            if !*nostr_client::HAS_SIGNER.peek() {
+                return Err("Sign in with a signer to delete an encrypted backup".to_string());
+            }
+            let active = crate::stores::signer::get_signer()
+                .ok_or("Sign in with a signer to delete an encrypted backup")?
+                .as_nostr_signer();
+            let pk = active
+                .get_public_key()
+                .await
+                .map_err(|e| format!("Failed resolving signer public key: {e}"))?;
+            nip78_backup::backup_d_tag(&pk.to_hex())
+        }
+    };
+    nip78_backup::delete_encrypted_backup(&resolved_tag).await?;
+    if let Ok(exists) = nip78_backup::probe_backup_exists().await
+        && dioxus::core::Runtime::try_current().is_some()
+    {
+        SPARK_WALLET.resolve().has_nip78_backup().set(exists);
+    }
+    Ok(())
 }
 
 /// Clear the non-fatal error banner in `/sparkwallet`.
 pub fn clear_error_banner() {
     if dioxus::core::Runtime::try_current().is_some() {
         SPARK_WALLET.resolve().last_error().set(None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_proxy_allowlists_socks5_and_rejects_http_or_other_schemes() {
+        assert_eq!(parse_native_proxy_url("").unwrap(), None);
+        assert_eq!(parse_native_proxy_url("   ").unwrap(), None);
+
+        let p1 = parse_native_proxy_url("socks5h://127.0.0.1:9050")
+            .unwrap()
+            .unwrap();
+        assert_eq!(p1.host, "127.0.0.1");
+        assert_eq!(p1.port, 9050);
+        assert_eq!(p1.username, None);
+        assert_eq!(p1.password, None);
+
+        let p2 = parse_native_proxy_url("SOCKS5://127.0.0.1:9150")
+            .unwrap()
+            .unwrap();
+        assert_eq!(p2.host, "127.0.0.1");
+        assert_eq!(p2.port, 9150);
+
+        let p3 = parse_native_proxy_url("onion://127.0.0.1:9050")
+            .unwrap()
+            .unwrap();
+        assert_eq!(p3.host, "127.0.0.1");
+        assert_eq!(p3.port, 9050);
+
+        // Bare host:port defaults to socks5h.
+        let p4 = parse_native_proxy_url("127.0.0.1:9050").unwrap().unwrap();
+        assert_eq!(p4.host, "127.0.0.1");
+        assert_eq!(p4.port, 9050);
+
+        // Strictly reject HTTP/HTTPS/SOCKS4/FTP/etc. fail-closed.
+        for bad in [
+            "http://127.0.0.1:8080",
+            "https://proxy.example.com:443",
+            "HTTP://127.0.0.1:8080",
+            "socks4://127.0.0.1:9050",
+            "socks4a://127.0.0.1:9050",
+            "ftp://127.0.0.1:21",
+            "socks5h://127.0.0.1:0",
+            "socks5h://127.0.0.1:9050/extra-path",
+            "socks5h://127.0.0.1:9050?foo=bar",
+        ] {
+            assert!(
+                parse_native_proxy_url(bad).is_err(),
+                "expected proxy URL '{bad}' to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn native_proxy_decodes_credentials_once_and_rejects_crlf_and_half_creds() {
+        // Single percent-decode preserves special chars (`@`, `:`, `/`, `%`) without double-decoding.
+        let p = parse_native_proxy_url(
+            "socks5h://alice%40tor:p%40ss%3A%2F%25%2540@127.0.0.1:9050",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(p.username.as_deref(), Some("alice@tor"));
+        // `%25` -> `%`, `%2540` -> `%40` (NOT double-decoded to `@`!).
+        assert_eq!(p.password.as_deref(), Some("p@ss:/%%40"));
+
+        // Leading scheme normalization must not rewrite "onion://" embedded inside credentials.
+        let p_embedded = parse_native_proxy_url(
+            "socks5h://user:onion%3A%2F%2Fsecret@127.0.0.1:9050",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(p_embedded.password.as_deref(), Some("onion://secret"));
+
+        // Reject CR/LF/NUL control characters both raw and percent-encoded.
+        assert!(parse_native_proxy_url("socks5h://127.0.0.1:9050\r\n").is_ok()); // trimmed outer whitespace
+        assert!(parse_native_proxy_url("socks5h://user\r:pass@127.0.0.1:9050").is_err());
+        assert!(parse_native_proxy_url("socks5h://user:pa%0d%0ass@127.0.0.1:9050").is_err());
+        assert!(parse_native_proxy_url("socks5h://user:pa%00ss@127.0.0.1:9050").is_err());
+        assert!(parse_native_proxy_url("socks5h://user:bad%ZZ@127.0.0.1:9050").is_err());
+
+        // Reject half-set credentials (username without password, or password without username).
+        assert!(parse_native_proxy_url("socks5h://onlyuser@127.0.0.1:9050").is_err());
+        assert!(parse_native_proxy_url("socks5h://:onlypass@127.0.0.1:9050").is_err());
     }
 }

@@ -10,7 +10,8 @@ use url::form_urlencoded;
 
 use crate::nips::bch_uri::{parse_bch_input, ParsedBchInput};
 use crate::nips::clink::{ClinkPointer, ClinkPointerParser};
-use crate::nips::scruple_uri::{parse_scruple_input, ParsedScrupleInput};
+use crate::nips::scruple_multisig_qr::MultisigQrKind;
+use crate::nips::scruple_uri::{parse_scruple_qr_input, ParsedScrupleInput, ParsedScrupleQrInput};
 use crate::nips::spark_uri::{
     classify_spark_input, is_valid_lightning_address, strip_lightning_uri_prefix,
     validate_spark_bech32m, ParsedSparkInput,
@@ -58,6 +59,17 @@ pub enum UniversalWalletInput {
     Clink(ClinkPointer),
     /// Scruple (`XSL`) bearer token, eCash request, L1 URI/address, or ScruplePay checkout URL.
     Scruple(ParsedScrupleInput),
+    /// Scruple L1 `xslms1:` multisig pairing/vault/cosign QR payload.
+    ScrupleMultisigQr {
+        raw_payload: String,
+        kind: MultisigQrKind,
+    },
+    /// Scruple SIP-0003 portable `xslsubA...` sub-seed compartment envelope.
+    ScrupleSubSeedToken {
+        raw_token: String,
+        subseed_index: u32,
+        fingerprint_hex: String,
+    },
     /// Cashu eCash token, NUT-18/26 payment request, or BC-UR animated QR fragment.
     Cashu(ParsedCashuInput),
     /// Bitcoin Cash (`BCH`) CashAddr/BIP-21 URI or validated mainnet WIF / CashStamp gift key.
@@ -276,11 +288,31 @@ pub fn classify_universal_input(raw: &str) -> Result<UniversalWalletInput, Strin
         return Ok(UniversalWalletInput::Clink(clink));
     }
 
-    // 3. Scruple tokens/URIs/addresses/ScruplePay checkout URLs (exclude generic MintGatewayUrl).
-    if let Ok(scruple) = parse_scruple_input(trimmed)
-        && !matches!(scruple, ParsedScrupleInput::MintGatewayUrl { .. })
-    {
-        return Ok(UniversalWalletInput::Scruple(scruple));
+    // 3. Scruple multisig QR (`xslms1:`), SIP-0003 sub-seed (`xslsubA...`), and payment inputs
+    //    (exclude generic MintGatewayUrl so arbitrary https URLs are not captured here).
+    if let Ok(scruple_qr) = parse_scruple_qr_input(raw) {
+        match scruple_qr {
+            ParsedScrupleQrInput::MultisigQr { raw_payload, kind } => {
+                return Ok(UniversalWalletInput::ScrupleMultisigQr { raw_payload, kind });
+            }
+            ParsedScrupleQrInput::SubSeedToken {
+                raw_token,
+                subseed_index,
+                fingerprint_hex,
+            } => {
+                return Ok(UniversalWalletInput::ScrupleSubSeedToken {
+                    raw_token,
+                    subseed_index,
+                    fingerprint_hex,
+                });
+            }
+            ParsedScrupleQrInput::Payment(scruple)
+                if !matches!(scruple, ParsedScrupleInput::MintGatewayUrl { .. }) =>
+            {
+                return Ok(UniversalWalletInput::Scruple(scruple));
+            }
+            ParsedScrupleQrInput::Payment(_) => {}
+        }
     }
 
     // 4. Cashu tokens, NUT-18/26 requests, and animated `ur:bytes/` fragments.
@@ -429,6 +461,17 @@ mod tests {
         ));
         // Arbitrary https URL must NOT be misclassified as a Scruple MintGatewayUrl.
         assert!(classify_universal_input("https://example.com/blog/post").is_err());
+
+        // Scruple multisig QR and SIP-0003 sub-seed token classify cleanly without colliding.
+        assert!(matches!(
+            classify_universal_input("xslms1:i:AAAA").unwrap(),
+            UniversalWalletInput::ScrupleMultisigQr { kind: MultisigQrKind::Invite, .. }
+        ));
+        const A1_TOKEN: &str = "xslsubAAQEAAABWn92CGnkCjd5NnzggqBeK-VCu4gHnmEUoxdy41lWLnFqzkd39vEQDiKW2KiwXiFR9dQGTaC92OHe0ypmtXupYToe9lA";
+        assert!(matches!(
+            classify_universal_input(A1_TOKEN).unwrap(),
+            UniversalWalletInput::ScrupleSubSeedToken { subseed_index: 1, .. }
+        ));
     }
 
     #[test]

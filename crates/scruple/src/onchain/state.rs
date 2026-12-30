@@ -10,12 +10,13 @@ use std::sync::Arc;
 
 use scruple_cash_core::{
     mnemonic_to_master_seed, parse_bech32m_for_network, parse_mnemonic_24, Hash32, Network,
-    ADDR_VERSION_SQISIGN_L1,
+    ADDR_VERSION_MULTISIG_SQISIGN_L1, ADDR_VERSION_SQISIGN_L1, PK_LEN,
 };
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::crypto_envelope::{load_json_with_backup, seal_json};
+use crate::ecash::{decode_sip0003_sub_seed_token, derive_sip0003_sub_seed};
 use crate::error::{ScrupleError, ScrupleResult};
 use crate::onchain::coin_selection::{
     estimate_single_sig_tx_bytes, outpoint_key, select_coins, select_coins_send_max,
@@ -27,7 +28,10 @@ use crate::onchain::electrum::{
     DoubleSpendProofSummary, ElectrumClient, L1PaymentVerification,
 };
 use crate::onchain::fees::FeeRatePresets;
-use crate::onchain::hd::{derive_l1_keypair, derive_multisig_pubkey, DerivedL1Address, HD_GAP_LIMIT};
+use crate::onchain::hd::{
+    derive_l1_keypair, derive_multisig_keypair, derive_multisig_pubkey, DerivedL1Address,
+    HD_GAP_LIMIT,
+};
 use crate::onchain::multisig::{
     MultisigDescriptor, MultisigVault, MultisigVaultSummary, PartialTx, PartialTxInspection,
     VaultBackupConfig,
@@ -164,6 +168,9 @@ pub struct OnChainWalletState {
     pub chain_tip: Option<ChainTipInfo>,
     /// Last successful Electrum sync timestamp (Unix seconds).
     pub last_sync_secs: u64,
+    /// Optional SIP-0003 child sub-seed slot index (`>= 1`); `None` for primary root-seed vaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subseed_index: Option<u32>,
 }
 
 impl OnChainWalletState {
@@ -189,6 +196,7 @@ impl OnChainWalletState {
             fee_presets: FeeRatePresets::default(),
             chain_tip: None,
             last_sync_secs: 0,
+            subseed_index: None,
         }
     }
 }
@@ -201,6 +209,7 @@ where
     C: ScrupleClock,
 {
     master_seed: Zeroizing<[u8; 64]>,
+    subseed_index: Option<u32>,
     storage_key: String,
     had_existing_vault: bool,
     initial_discovery_done: bool,
@@ -233,7 +242,8 @@ where
     S: ScrupleStorage,
     C: ScrupleClock,
 {
-    /// Open or initialize the encrypted Scruple L1 on-chain wallet from a 24-word BIP-39 phrase.
+    /// Open or initialize the encrypted Scruple L1 on-chain wallet from a 24-word BIP-39 phrase
+    /// (primary root seed, `subseed_index = None`).
     pub async fn open_from_mnemonic(
         mnemonic_24: &str,
         network: Network,
@@ -243,9 +253,95 @@ where
         storage: Arc<S>,
         clock: Arc<C>,
     ) -> ScrupleResult<Self> {
+        Self::open_from_mnemonic_with_subseed(
+            mnemonic_24,
+            None,
+            network,
+            storage_key,
+            electrum_url,
+            transport,
+            storage,
+            clock,
+        )
+        .await
+    }
+
+    /// Open or initialize the encrypted Scruple L1 on-chain wallet from a 24-word BIP-39 phrase,
+    /// optionally isolating all L1 HD receive/change/multisig keys onto a deterministic SIP-0003
+    /// (`scruple-subseed-v1`) child slot `subseed_index >= 1`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn open_from_mnemonic_with_subseed(
+        mnemonic_24: &str,
+        subseed_index: Option<u32>,
+        network: Network,
+        storage_key: impl Into<String>,
+        electrum_url: Option<&str>,
+        transport: Arc<T>,
+        storage: Arc<S>,
+        clock: Arc<C>,
+    ) -> ScrupleResult<Self> {
         let parsed = parse_mnemonic_24(mnemonic_24)
             .map_err(|e| ScrupleError::InvalidArgument(format!("invalid 24-word mnemonic: {e}")))?;
-        let master_seed = mnemonic_to_master_seed(&parsed, "");
+        let root_seed = mnemonic_to_master_seed(&parsed, "");
+        let active_seed = match subseed_index {
+            Some(idx) => derive_sip0003_sub_seed(&root_seed, idx)?,
+            None => root_seed,
+        };
+        Self::open_from_seed_material(
+            active_seed,
+            subseed_index,
+            network,
+            storage_key,
+            electrum_url,
+            transport,
+            storage,
+            clock,
+        )
+        .await
+    }
+
+    /// Open or initialize an isolated SIP-0003 sub-seed L1 on-chain engine directly from a
+    /// portable 105-character `xslsubA...` envelope (deriving all L1 HD keys strictly from
+    /// the decoded 64-byte `sub_seed`, never touching any root mnemonic).
+    pub async fn open_from_sub_seed_token(
+        subseed_token: &str,
+        network: Network,
+        storage_key: impl Into<String>,
+        electrum_url: Option<&str>,
+        transport: Arc<T>,
+        storage: Arc<S>,
+        clock: Arc<C>,
+    ) -> ScrupleResult<Self> {
+        let (subseed_index, sub_seed) = decode_sip0003_sub_seed_token(subseed_token)?;
+        Self::open_from_seed_material(
+            sub_seed,
+            Some(subseed_index),
+            network,
+            storage_key,
+            electrum_url,
+            transport,
+            storage,
+            clock,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn open_from_seed_material(
+        master_seed: Zeroizing<[u8; 64]>,
+        subseed_index: Option<u32>,
+        network: Network,
+        storage_key: impl Into<String>,
+        electrum_url: Option<&str>,
+        transport: Arc<T>,
+        storage: Arc<S>,
+        clock: Arc<C>,
+    ) -> ScrupleResult<Self> {
+        if let Some(0) = subseed_index {
+            return Err(ScrupleError::InvalidArgument(
+                "SIP-0003 subseed_index must be >= 1".into(),
+            ));
+        }
         let storage_key = storage_key.into();
 
         let validated_override = match electrum_url.map(str::trim).filter(|s| !s.is_empty()) {
@@ -268,17 +364,24 @@ where
                         actual: loaded.network.to_string(),
                     });
                 }
+                if loaded.subseed_index != subseed_index {
+                    return Err(ScrupleError::InvalidArgument(format!(
+                        "L1 vault SIP-0003 subseed_index mismatch: stored {:?}, requested {:?}",
+                        loaded.subseed_index, subseed_index
+                    )));
+                }
                 (loaded, true)
             }
-            None => (
-                OnChainWalletState::new(
+            None => {
+                let mut fresh = OnChainWalletState::new(
                     network,
                     validated_override
                         .as_deref()
                         .unwrap_or(DEFAULT_ELECTRUM_URL),
-                ),
-                false,
-            ),
+                );
+                fresh.subseed_index = subseed_index;
+                (fresh, false)
+            }
         };
         if let Some(url) = validated_override {
             state.electrum_url = url;
@@ -288,6 +391,7 @@ where
 
         let mut engine = Self {
             master_seed,
+            subseed_index,
             storage_key,
             had_existing_vault,
             initial_discovery_done: false,
@@ -300,6 +404,21 @@ where
         engine.ensure_address_derived(engine.state.next_receive_index);
         engine.ensure_address_derived(engine.state.next_change_index);
         Ok(engine)
+    }
+
+    /// Returns `true` when this L1 engine runs on an isolated SIP-0003 child sub-seed (`>= 1`).
+    pub fn is_sub_seed(&self) -> bool {
+        self.subseed_index.is_some()
+    }
+
+    /// Returns the SIP-0003 child slot index (`Some(idx >= 1)`) or `None` for primary root wallets.
+    pub fn subseed_index(&self) -> Option<u32> {
+        self.subseed_index
+    }
+
+    /// Returns the encrypted vault storage key backing this L1 engine.
+    pub fn storage_key(&self) -> &str {
+        &self.storage_key
     }
 
     pub fn had_existing_vault(&self) -> bool {
@@ -323,6 +442,12 @@ where
                 expected: self.state.network.to_string(),
                 actual: loaded.network.to_string(),
             });
+        }
+        if loaded.subseed_index != self.subseed_index {
+            return Err(ScrupleError::InvalidArgument(format!(
+                "reloaded L1 vault SIP-0003 subseed_index mismatch: stored {:?}, active {:?}",
+                loaded.subseed_index, self.subseed_index
+            )));
         }
         self.state = loaded;
         self.had_existing_vault = true;
@@ -2039,6 +2164,63 @@ where
         hex::encode(derive_multisig_pubkey(&self.master_seed, account, 0))
     }
 
+    /// Derive this wallet's SQIsign cosigner `(pubkey, Zeroizing<sk>)` at `(account, index)`.
+    pub fn my_multisig_keypair(
+        &self,
+        account: u32,
+        index: u32,
+    ) -> ([u8; PK_LEN], Zeroizing<Vec<u8>>) {
+        derive_multisig_keypair(&self.master_seed, account, index)
+    }
+
+    /// Derive `count` consecutive multisig HD public keys (`0..count`) for `account`.
+    pub fn derive_my_multisig_pubkey_pool(
+        &self,
+        account: u32,
+        count: u32,
+    ) -> ScrupleResult<Vec<[u8; PK_LEN]>> {
+        if count == 0 || count > nostrblue_protocol::scruple_types::MAX_MULTISIG_POOL_SIZE {
+            return Err(ScrupleError::InvalidArgument(format!(
+                "multisig pool_size {count} out of range 1..={}",
+                nostrblue_protocol::scruple_types::MAX_MULTISIG_POOL_SIZE
+            )));
+        }
+        let mut out = Vec::with_capacity(count as usize);
+        for idx in 0..count {
+            out.push(derive_multisig_pubkey(&self.master_seed, account, idx));
+        }
+        Ok(out)
+    }
+
+    /// Look up a saved local multisig vault by its hex `vault_id`.
+    pub fn get_multisig_vault(&self, vault_id: &str) -> Option<&MultisigVault> {
+        let norm = vault_id.trim().to_ascii_lowercase();
+        self.state
+            .multisig_vaults
+            .iter()
+            .find(|v| v.id.eq_ignore_ascii_case(&norm))
+    }
+
+    /// Insert or update a validated `MultisigVault` in encrypted L1 state and persist.
+    pub async fn upsert_multisig_vault(
+        &mut self,
+        vault: MultisigVault,
+    ) -> ScrupleResult<MultisigVault> {
+        vault.validate()?;
+        if let Some(existing) = self
+            .state
+            .multisig_vaults
+            .iter_mut()
+            .find(|v| v.id == vault.id)
+        {
+            *existing = vault.clone();
+        } else {
+            self.state.multisig_vaults.push(vault.clone());
+        }
+        self.save().await?;
+        Ok(vault)
+    }
+
     /// Return UI summaries for all saved multisig vaults (zero secrets).
     pub fn multisig_vault_summaries(&self) -> Vec<MultisigVaultSummary> {
         let pk0_acc0 = derive_multisig_pubkey(&self.master_seed, 0, 0);
@@ -2046,7 +2228,9 @@ where
             .multisig_vaults
             .iter()
             .filter_map(|v| {
-                let bech32m_address = v.address_bech32m(self.state.network).ok()?;
+                let bech32m_address = v
+                    .address_bech32m_at(self.state.network, v.current_receive_index())
+                    .ok()?;
                 let security_code = v.security_code(self.state.network).ok()?;
                 let my_pk0 = if v.account == 0 {
                     pk0_acc0
@@ -2137,8 +2321,10 @@ where
         Ok(removed)
     }
 
-    /// Sync watch-only balance & UTXOs for `vault_id` via `scruple-electrum` (scanning up to
-    /// `pool_size.min(64)` active addresses per query window).
+    /// Sync watch-only balance & UTXOs for `vault_id` via `scruple-electrum`, performing
+    /// BIP-44 gap discovery across rotating vault pools and advancing `vault.next_receive_index`
+    /// and `vault.next_change_index` past the highest used receive/change indices observed in
+    /// transaction history or the live UTXO set.
     pub async fn sync_multisig_vault(
         &mut self,
         vault_id: &str,
@@ -2151,22 +2337,83 @@ where
             .find(|v| v.id.eq_ignore_ascii_case(&norm))
             .cloned()
             .ok_or_else(|| ScrupleError::InvalidArgument(format!("multisig vault {norm} not found")))?;
-        let scan_cap = vault
-            .next_receive_index
-            .max(vault.next_change_index)
-            .saturating_add(HD_GAP_LIMIT.saturating_mul(2))
-            .min(vault.pool_size())
-            .max(1);
-        let descs = vault.all_descriptors_up_to(scan_cap)?;
-        let addrs: Vec<(String, u32)> = descs
-            .iter()
-            .map(|(idx, h, _)| (hex::encode(h), *idx))
-            .collect();
-        let utxos = self.electrum().get_utxos(&addrs).await?;
+        let client = self.electrum();
+        let pool_size = vault.pool_size();
+        let mut used_indices: BTreeSet<u32> = BTreeSet::new();
+        let mut utxos: Vec<SpendableUtxo> = Vec::new();
+
+        if !vault.is_rotating() {
+            let descs = vault.all_descriptors_up_to(1)?;
+            let addrs: Vec<(String, u32)> = descs
+                .iter()
+                .map(|(idx, h, _)| (hex::encode(h), *idx))
+                .collect();
+            utxos = client.get_utxos(&addrs).await?;
+        } else {
+            let gap_span = HD_GAP_LIMIT.saturating_mul(2);
+            let mut scanned_up_to: u32 = 0;
+            let mut target_cap: u32 = vault
+                .next_receive_index
+                .max(vault.next_change_index)
+                .saturating_add(gap_span)
+                .min(pool_size)
+                .max(1);
+
+            while scanned_up_to < target_cap {
+                let slice_descs = vault.descriptors_in_range(scanned_up_to, target_cap)?;
+                let slice_addrs: Vec<(String, u32)> = slice_descs
+                    .iter()
+                    .map(|(idx, h, _)| (hex::encode(h), *idx))
+                    .collect();
+                let slice_hashes: Vec<String> =
+                    slice_addrs.iter().map(|(h, _)| h.clone()).collect();
+
+                let seen_set: BTreeSet<String> = client
+                    .get_seen_addresses(&slice_hashes)
+                    .await?
+                    .into_iter()
+                    .map(|h| h.to_ascii_lowercase())
+                    .collect();
+                for (hash, idx) in &slice_addrs {
+                    if seen_set.contains(hash) {
+                        used_indices.insert(*idx);
+                    }
+                }
+
+                let slice_utxos = client.get_utxos(&slice_addrs).await?;
+                for u in &slice_utxos {
+                    used_indices.insert(u.hd_index);
+                }
+                utxos.extend(slice_utxos);
+
+                scanned_up_to = target_cap;
+
+                let expanded_cap = match used_indices.iter().copied().max() {
+                    Some(highest) => highest
+                        .saturating_add(gap_span)
+                        .saturating_add(1)
+                        .min(pool_size),
+                    None => scanned_up_to,
+                };
+                if expanded_cap <= scanned_up_to {
+                    break;
+                }
+                target_cap = expanded_cap;
+            }
+        }
+
         let balance: u64 = utxos
             .iter()
             .filter(|u| !u.spent_in_mempool)
             .fold(0u64, |acc, u| acc.saturating_add(u.amount_grains));
+        if let Some(stored) = self
+            .state
+            .multisig_vaults
+            .iter_mut()
+            .find(|v| v.id.eq_ignore_ascii_case(&norm))
+        {
+            stored.advance_indices_past_used(&used_indices);
+        }
         self.state
             .multisig_vault_balances
             .insert(vault.id.clone(), (balance, utxos.len()));
@@ -2175,6 +2422,9 @@ where
     }
 
     /// Propose a canonical unsigned `PartialTx` JSON spending from `vault_id` to `to_address`.
+    /// For rotating vaults, monotonically advances `vault.next_change_index` whenever a change
+    /// output is generated (rolling back on persistence failure) so consecutive proposals never
+    /// reuse the same change address.
     pub async fn propose_multisig_partial_tx(
         &mut self,
         vault_id: &str,
@@ -2187,6 +2437,7 @@ where
                 ScrupleError::InvalidArgument(format!("invalid Bech32m Scruple address: {e}"))
             })?;
         let norm = vault_id.trim().to_ascii_lowercase();
+        let (_, utxos) = self.sync_multisig_vault(&norm).await?;
         let vault = self
             .state
             .multisig_vaults
@@ -2194,10 +2445,11 @@ where
             .find(|v| v.id.eq_ignore_ascii_case(&norm))
             .cloned()
             .ok_or_else(|| ScrupleError::InvalidArgument(format!("multisig vault {norm} not found")))?;
-        let (_, utxos) = self.sync_multisig_vault(&norm).await?;
+        let max_utxo_idx = utxos.iter().map(|u| u.hd_index).max().unwrap_or(0);
         let scan_cap = vault
             .next_receive_index
             .max(vault.next_change_index)
+            .max(max_utxo_idx)
             .saturating_add(HD_GAP_LIMIT.saturating_mul(2))
             .min(vault.pool_size())
             .max(1);
@@ -2205,11 +2457,7 @@ where
         for (_, h, d) in vault.all_descriptors_up_to(scan_cap)? {
             descs_by_hash.insert(h, d);
         }
-        let change_idx = if vault.is_rotating() {
-            vault.next_change_index.min(vault.pool_size().saturating_sub(1))
-        } else {
-            0
-        };
+        let change_idx = vault.current_change_index();
         let change_hash = vault.addr_hash_at(change_idx)?;
         let mut spendable = Vec::new();
         for u in utxos {
@@ -2256,6 +2504,38 @@ where
         let trusted = self.trusted_multisig_addr_hashes();
         let inspection = partial.inspect(self.state.network, &trusted)?;
         let json = partial.to_json_pretty()?;
+
+        let used_change_output = vault.is_rotating()
+            && partial.outputs.iter().any(|o| {
+                o.addr_version == ADDR_VERSION_MULTISIG_SQISIGN_L1 && o.addr_hash == change_hash
+            });
+        if used_change_output {
+            let mut prev_change_index = None;
+            if let Some(stored) = self
+                .state
+                .multisig_vaults
+                .iter_mut()
+                .find(|v| v.id.eq_ignore_ascii_case(&norm))
+            {
+                let prev = stored.next_change_index;
+                if stored.advance_change_index_after_use(change_idx) {
+                    prev_change_index = Some(prev);
+                }
+            }
+            if let Some(prev) = prev_change_index
+                && let Err(e) = self.save().await
+            {
+                if let Some(stored) = self
+                    .state
+                    .multisig_vaults
+                    .iter_mut()
+                    .find(|v| v.id.eq_ignore_ascii_case(&norm))
+                {
+                    stored.next_change_index = prev;
+                }
+                return Err(e);
+            }
+        }
         Ok((json, inspection))
     }
 
@@ -2875,5 +3155,367 @@ mod tests {
         // Canonical pending record must NOT be overwritten with the server's fake `ff..ff` txid!
         assert!(!engine.state.pending_outgoing.contains_key(&"ff".repeat(32)));
         assert_eq!(engine.state.pending_outgoing.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn h4_onchain_subseed_constructors_isolate_keys_and_validate_slot() {
+        use crate::ecash::derive_sip0003_sub_seed_token;
+
+        struct IdleTransport;
+        #[async_trait(?Send)]
+        impl ScrupleTransport for IdleTransport {
+            async fn get(&self, _url: &str) -> Result<HttpResponse, TransportError> {
+                Ok(HttpResponse { status: 404, body: vec![] })
+            }
+            async fn post_json(&self, _url: &str, _b: &str) -> Result<HttpResponse, TransportError> {
+                Ok(HttpResponse { status: 404, body: vec![] })
+            }
+        }
+
+        let parsed = parse_mnemonic_24(GOLDEN_24W).unwrap();
+        let root_seed = mnemonic_to_master_seed(&parsed, "");
+        let tok1 = derive_sip0003_sub_seed_token(&root_seed, 1).unwrap();
+
+        let storage = Arc::new(MemStorage::default());
+        let transport = Arc::new(IdleTransport);
+        let clock = Arc::new(FixedClock(1_796_500_000));
+
+        // Slot 0 MUST be rejected.
+        assert!(
+            ScrupleOnChainEngine::open_from_mnemonic_with_subseed(
+                GOLDEN_24W,
+                Some(0),
+                Network::Mainnet,
+                "l1_slot0",
+                None,
+                Arc::clone(&transport),
+                Arc::clone(&storage),
+                Arc::clone(&clock),
+            )
+            .await
+            .is_err()
+        );
+
+        let mut root = ScrupleOnChainEngine::open_from_mnemonic(
+            GOLDEN_24W,
+            Network::Mainnet,
+            "l1_root",
+            None,
+            Arc::clone(&transport),
+            Arc::clone(&storage),
+            Arc::clone(&clock),
+        )
+        .await
+        .unwrap();
+        let mut sub1_derived = ScrupleOnChainEngine::open_from_mnemonic_with_subseed(
+            GOLDEN_24W,
+            Some(1),
+            Network::Mainnet,
+            "l1_sub1_derived",
+            None,
+            Arc::clone(&transport),
+            Arc::clone(&storage),
+            Arc::clone(&clock),
+        )
+        .await
+        .unwrap();
+        let mut sub1_token = ScrupleOnChainEngine::open_from_sub_seed_token(
+            &tok1,
+            Network::Mainnet,
+            "l1_sub1_token",
+            None,
+            Arc::clone(&transport),
+            Arc::clone(&storage),
+            Arc::clone(&clock),
+        )
+        .await
+        .unwrap();
+        let mut sub2_derived = ScrupleOnChainEngine::open_from_mnemonic_with_subseed(
+            GOLDEN_24W,
+            Some(2),
+            Network::Mainnet,
+            "l1_sub2_derived",
+            None,
+            Arc::clone(&transport),
+            Arc::clone(&storage),
+            Arc::clone(&clock),
+        )
+        .await
+        .unwrap();
+
+        assert!(!root.is_sub_seed());
+        assert_eq!(root.subseed_index(), None);
+        assert!(sub1_derived.is_sub_seed());
+        assert_eq!(sub1_derived.subseed_index(), Some(1));
+        assert!(sub1_token.is_sub_seed());
+        assert_eq!(sub1_token.subseed_index(), Some(1));
+
+        // Token-opened slot 1 MUST match mnemonic-derived slot 1 bit-for-bit,
+        // and differ completely from root and slot 2.
+        assert_eq!(
+            sub1_token.current_receive_address().address,
+            sub1_derived.current_receive_address().address
+        );
+        assert_eq!(
+            sub1_token.my_multisig_pubkey_hex(0),
+            sub1_derived.my_multisig_pubkey_hex(0)
+        );
+        assert_ne!(
+            root.current_receive_address().address,
+            sub1_token.current_receive_address().address
+        );
+        assert_ne!(
+            sub1_token.current_receive_address().address,
+            sub2_derived.current_receive_address().address
+        );
+
+        // Save and reopen from storage: preserves subseed_index cleanly and rejects reload mismatch.
+        sub1_token.save().await.unwrap();
+        let reopened = ScrupleOnChainEngine::open_from_sub_seed_token(
+            &tok1,
+            Network::Mainnet,
+            "l1_sub1_token",
+            None,
+            Arc::clone(&transport),
+            Arc::clone(&storage),
+            Arc::clone(&clock),
+        )
+        .await
+        .unwrap();
+        assert!(reopened.had_existing_vault());
+        assert_eq!(reopened.subseed_index(), Some(1));
+    }
+
+    #[tokio::test]
+    async fn l1_rotating_multisig_advances_receive_and_change_indices_on_sync_and_propose() {
+        use crate::onchain::multisig::{pack_pubkey_pool_b64, CosignerRole, MultisigCosigner};
+        use scruple_cash_core::multisig_address_hash;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Construct a validated 50-slot rotating 2-of-2 vault with distinct per-slot descriptors
+        // (avoids 100 debug-mode SQIsign keygens while exercising full sync/gap/propose logic).
+        let pool_len = 50usize;
+        let pool_a: Vec<[u8; 83]> = (0..pool_len)
+            .map(|i| {
+                let mut pk = [0x10u8; 83];
+                pk[1] = i as u8;
+                pk
+            })
+            .collect();
+        let pool_b: Vec<[u8; 83]> = (0..pool_len)
+            .map(|i| {
+                let mut pk = [0x20u8; 83];
+                pk[1] = i as u8;
+                pk
+            })
+            .collect();
+        let id = hex::encode(multisig_address_hash(2, &[pool_a[0], pool_b[0]]).unwrap());
+        let vault = MultisigVault {
+            id,
+            name: "Rotating Vault".into(),
+            threshold: 2,
+            cosigners: vec![
+                MultisigCosigner {
+                    label: "Desktop".into(),
+                    role: CosignerRole::Desktop,
+                    pubkey_hex: hex::encode(pool_a[0]),
+                    pubkey_pool_b64: Some(pack_pubkey_pool_b64(&pool_a)),
+                    backup_reserve_b64: None,
+                },
+                MultisigCosigner {
+                    label: "Phone".into(),
+                    role: CosignerRole::Phone,
+                    pubkey_hex: hex::encode(pool_b[0]),
+                    pubkey_pool_b64: Some(pack_pubkey_pool_b64(&pool_b)),
+                    backup_reserve_b64: None,
+                },
+            ],
+            created_at: 1_796_500_000,
+            account: 0,
+            next_receive_index: 0,
+            next_change_index: 1,
+        };
+        vault.validate().unwrap();
+        let vault_id = vault.id.clone();
+
+        // Mark even index 0 & 2 as spent in history, even index 44 as active UTXO (beyond initial
+        // 41-slot gap window to test gap expansion!), and odd index 1 as spent in history!
+        let hash_0 = hex::encode(vault.addr_hash_at(0).unwrap());
+        let hash_1 = hex::encode(vault.addr_hash_at(1).unwrap());
+        let hash_2 = hex::encode(vault.addr_hash_at(2).unwrap());
+        let hash_38 = hex::encode(vault.addr_hash_at(38).unwrap());
+        let hash_44 = hex::encode(vault.addr_hash_at(44).unwrap());
+        let expected_chg_3 = vault.addr_hash_at(3).unwrap();
+        let expected_chg_5 = vault.addr_hash_at(5).unwrap();
+
+        struct RotatingVaultTransport {
+            seen_hashes: BTreeSet<String>,
+            utxo_hash: String,
+        }
+        #[async_trait(?Send)]
+        impl ScrupleTransport for RotatingVaultTransport {
+            async fn get(&self, _url: &str) -> Result<HttpResponse, TransportError> {
+                Ok(HttpResponse { status: 404, body: vec![] })
+            }
+            async fn post_json(&self, _url: &str, body_json: &str) -> Result<HttpResponse, TransportError> {
+                let v: serde_json::Value = serde_json::from_str(body_json).unwrap();
+                let arr = v.as_array().expect("batched RPC expected");
+                let responses: Vec<serde_json::Value> = arr
+                    .iter()
+                    .map(|req| {
+                        let id = req["id"].as_u64().unwrap();
+                        let method = req["method"].as_str().unwrap();
+                        let addr = req["params"][0].as_str().unwrap().to_ascii_lowercase();
+                        let res = match method {
+                            "blockchain.address.get_history" => {
+                                if self.seen_hashes.contains(&addr) {
+                                    json!({"total": 1, "items": [{"tx_hash": "aa".repeat(32), "height": 90, "net_delta": 500_000}]})
+                                } else {
+                                    json!({"total": 0, "items": []})
+                                }
+                            }
+                            "blockchain.address.listunspent" => {
+                                if addr == self.utxo_hash {
+                                    json!([{
+                                        "tx_hash": "bb".repeat(32),
+                                        "height": 100,
+                                        "tx_index": 0,
+                                        "out_index": 0,
+                                        "value": 500_000,
+                                        "addr_version": 2,
+                                        "is_coinbase": false,
+                                        "mature": true,
+                                        "spent_in_mempool": false
+                                    }])
+                                } else {
+                                    json!([])
+                                }
+                            }
+                            _ => serde_json::Value::Null,
+                        };
+                        json!({"jsonrpc": "2.0", "id": id, "result": res})
+                    })
+                    .collect();
+                Ok(HttpResponse {
+                    status: 200,
+                    body: serde_json::to_vec(&responses).unwrap(),
+                })
+            }
+        }
+
+        struct FailToggleStorage {
+            inner: MemStorage,
+            /// When non-zero, decrements on each `save_blob` and fails when it hits `1`.
+            fail_on_nth_save: AtomicUsize,
+        }
+        #[async_trait(?Send)]
+        impl ScrupleStorage for FailToggleStorage {
+            async fn load_blob(&self, key: &str) -> ScrupleResult<Option<Vec<u8>>> {
+                self.inner.load_blob(key).await
+            }
+            async fn save_blob(&self, key: &str, data: &[u8]) -> ScrupleResult<()> {
+                let prev = self.fail_on_nth_save.load(Ordering::SeqCst);
+                if prev > 0 {
+                    self.fail_on_nth_save.store(prev - 1, Ordering::SeqCst);
+                    if prev == 1 {
+                        return Err(ScrupleError::Storage("simulated save failure".into()));
+                    }
+                }
+                self.inner.save_blob(key, data).await
+            }
+            async fn delete_blob(&self, key: &str) -> ScrupleResult<()> {
+                self.inner.delete_blob(key).await
+            }
+        }
+
+        let transport = Arc::new(RotatingVaultTransport {
+            seen_hashes: [hash_0, hash_1, hash_2, hash_38, hash_44.clone()]
+                .into_iter()
+                .collect(),
+            utxo_hash: hash_44,
+        });
+        let storage = Arc::new(FailToggleStorage {
+            inner: MemStorage::default(),
+            fail_on_nth_save: AtomicUsize::new(0),
+        });
+
+        let mut engine = ScrupleOnChainEngine::open_from_mnemonic(
+            GOLDEN_24W,
+            Network::Mainnet,
+            "test_rotating_ms",
+            Some("https://electrum.scruple.money"),
+            transport,
+            Arc::clone(&storage),
+            Arc::new(FixedClock(1_796_500_000)),
+        )
+        .await
+        .unwrap();
+        engine.state.multisig_vaults.push(vault.clone());
+
+        // 1. sync_multisig_vault expands past initial 41-slot gap window, discovers index 44 UTXO
+        //    and index 1 history, advancing next_receive_index -> 46 and next_change_index -> 3!
+        let (bal, utxos) = engine.sync_multisig_vault(&vault_id).await.unwrap();
+        assert_eq!(bal, 500_000);
+        assert_eq!(utxos.len(), 1);
+        assert_eq!(utxos[0].hd_index, 44);
+        assert_eq!(engine.state.multisig_vaults[0].next_receive_index, 46);
+        assert_eq!(engine.state.multisig_vaults[0].next_change_index, 3);
+        let summary = &engine.multisig_vault_summaries()[0];
+        assert_eq!(
+            summary.bech32m_address,
+            vault.address_bech32m_at(Network::Mainnet, 46).unwrap(),
+            "rotating vault summary must display next unused receive address"
+        );
+
+        let dst = engine.current_receive_address().address;
+
+        // 2. First propose_multisig_partial_tx uses change index 3 and advances cursor to 5.
+        let (json1, insp1) = engine
+            .propose_multisig_partial_tx(&vault_id, &dst, 100_000, Some(1))
+            .await
+            .unwrap();
+        let ptx1 = PartialTx::from_json(&json1).unwrap();
+        assert!(insp1.outputs.iter().any(|o| o.is_vault_change));
+        assert!(
+            ptx1.outputs.iter().any(|o| o.addr_hash == expected_chg_3),
+            "first proposal must route change to unused odd index 3"
+        );
+        assert_eq!(engine.state.multisig_vaults[0].next_change_index, 5);
+
+        // 3. Consecutive second proposal MUST use change index 5 (never reusing index 3) and advance to 7.
+        let (json2, _) = engine
+            .propose_multisig_partial_tx(&vault_id, &dst, 100_000, Some(1))
+            .await
+            .unwrap();
+        let ptx2 = PartialTx::from_json(&json2).unwrap();
+        assert!(
+            ptx2.outputs.iter().any(|o| o.addr_hash == expected_chg_5),
+            "second consecutive proposal must route change to fresh odd index 5"
+        );
+        assert_eq!(engine.state.multisig_vaults[0].next_change_index, 7);
+
+        // 4. Error before broadcast/finalization (insufficient funds) MUST NOT advance next_change_index.
+        assert!(
+            engine
+                .propose_multisig_partial_tx(&vault_id, &dst, 900_000, Some(1))
+                .await
+                .is_err()
+        );
+        assert_eq!(engine.state.multisig_vaults[0].next_change_index, 7);
+
+        // 5. Persistence failure on the 2nd save (the post-change-bump save after sync_multisig_vault's
+        //    1st save succeeds) MUST roll back next_change_index cleanly!
+        let prev_before_err = engine.state.multisig_vaults[0].next_change_index;
+        storage.fail_on_nth_save.store(2, Ordering::SeqCst);
+        assert!(
+            engine
+                .propose_multisig_partial_tx(&vault_id, &dst, 100_000, Some(1))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            engine.state.multisig_vaults[0].next_change_index, prev_before_err,
+            "failed post-bump proposal save must roll back next_change_index"
+        );
     }
 }

@@ -7,9 +7,14 @@
 
 use url::form_urlencoded;
 
+use crate::nips::scruple_multisig_qr::{classify_xslms_qr, MultisigQrKind};
 use crate::nips::scruple_tips::{
     format_xsl_number, parse_scruple_l1_address, parse_xsl_to_grains,
-    strip_scash_uri_prefix, DEFAULT_SCRUPLE_EXPLORER_URL,
+    DEFAULT_SCRUPLE_EXPLORER_URL,
+};
+use crate::scruple_types::{
+    inspect_sub_seed_token_offline, strip_token_uri_prefix, truncate_utf8_bytes, MAX_MEMO_LEN,
+    SUBSEED_TOKEN_PREFIX,
 };
 
 /// Result of classifying a scanned QR code, pasted string, or deep-link URI.
@@ -40,6 +45,56 @@ pub enum ParsedScrupleInput {
     MintGatewayUrl { url: String },
 }
 
+/// Extended Scruple QR/paste classifier covering payment inputs, `xslms1:` multisig QR
+/// payloads, and SIP-0003 `xslsubA...` sub-seed envelopes without altering [`ParsedScrupleInput`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ParsedScrupleQrInput {
+    /// Standard payment / checkout / mint URL input.
+    Payment(ParsedScrupleInput),
+    /// Scruple L1 multisig ceremony or cosign QR (`xslms1:{i,r,v,k,p,c,l}:...`).
+    MultisigQr {
+        raw_payload: String,
+        kind: MultisigQrKind,
+    },
+    /// SIP-0003 portable sub-seed compartment envelope (`xslsubA...`, strictly validated offline).
+    SubSeedToken {
+        raw_token: String,
+        subseed_index: u32,
+        fingerprint_hex: String,
+    },
+}
+
+/// Classify a Scruple QR code or pasted payload across `xslms1:` multisig messages,
+/// SIP-0003 `xslsubA...` sub-seed tokens, and standard [`ParsedScrupleInput`] items.
+pub fn parse_scruple_qr_input(raw: &str) -> Result<ParsedScrupleQrInput, String> {
+    if raw.starts_with(SUBSEED_TOKEN_PREFIX) {
+        let inspected = inspect_sub_seed_token_offline(raw)?;
+        return Ok(ParsedScrupleQrInput::SubSeedToken {
+            raw_token: raw.to_string(),
+            subseed_index: inspected.subseed_index,
+            fingerprint_hex: inspected.fingerprint_hex,
+        });
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Empty Scruple input".to_string());
+    }
+    if trimmed.starts_with(SUBSEED_TOKEN_PREFIX) {
+        // SIP-0003 §3.4 strictly forbids surrounding whitespace; reject with an explicit hint.
+        return Err(
+            "SIP-0003 xslsubA... token contains leading or trailing whitespace; strip whitespace before importing."
+                .to_string(),
+        );
+    }
+    if let Some(kind) = classify_xslms_qr(trimmed) {
+        return Ok(ParsedScrupleQrInput::MultisigQr {
+            raw_payload: trimmed.to_string(),
+            kind,
+        });
+    }
+    parse_scruple_input(trimmed).map(ParsedScrupleQrInput::Payment)
+}
+
 fn is_64_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -51,8 +106,8 @@ pub fn parse_scruple_input(raw: &str) -> Result<ParsedScrupleInput, String> {
         return Err("Empty Scruple input".to_string());
     }
 
-    // 1. SIP-0002 bearer/P2PK token (`scashA...` or `scash:scashA...`).
-    let stripped_scash = strip_scash_uri_prefix(trimmed);
+    // 1. SIP-0002 bearer/P2PK/HTLC token (`scashA...`, `scash://`, `scruple://ecash/`, etc.).
+    let stripped_scash = strip_token_uri_prefix(trimmed);
     if stripped_scash.starts_with("scashA") {
         return Ok(ParsedScrupleInput::EcashToken {
             raw_token: stripped_scash.to_string(),
@@ -64,8 +119,11 @@ pub fn parse_scruple_input(raw: &str) -> Result<ParsedScrupleInput, String> {
         return parse_ecash_payment_uri(rest);
     }
 
-    // 3. Scruple L1 payment URI (`scruple:<bech32m_addr>?amount=<xsl>&memo=<text>`).
-    if let Some(rest) = strip_prefix_ascii_ci(trimmed, "scruple:") {
+    // 3. Scruple L1 payment URI (`scruple:`, `scruples:`, or `xsl:` — never matching legacy `xsl1:`/`xsl2:`).
+    if let Some(rest) = strip_prefix_ascii_ci(trimmed, "scruple:")
+        .or_else(|| strip_prefix_ascii_ci(trimmed, "scruples:"))
+        .or_else(|| strip_prefix_ascii_ci(trimmed, "xsl:"))
+    {
         return parse_l1_payment_uri(rest);
     }
 
@@ -137,6 +195,31 @@ fn strip_prefix_ascii_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     crate::wallet_uri::strip_ascii_prefix_ci(s, prefix)
 }
 
+/// Parse URL query parameters (`application/x-www-form-urlencoded`, percent-decoding keys and values).
+pub fn parse_scruple_uri_query_pairs(query: &str) -> Vec<(String, String)> {
+    form_urlencoded::parse(query.as_bytes())
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect()
+}
+
+/// Sanitize a URI `memo` / `label` / `message` parameter: strip all control characters
+/// (ASCII C0/DEL and Unicode control chars) and cap on a UTF-8 char boundary at [`MAX_MEMO_LEN`]
+/// (256 bytes) so untrusted payment URIs can never overflow `TokenV1.memo` or inject control bytes.
+pub fn sanitize_uri_memo(raw: &str) -> Option<String> {
+    let stripped: String = raw.chars().filter(|c| !c.is_control()).collect();
+    let trimmed = stripped.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let bounded = truncate_utf8_bytes(trimmed, MAX_MEMO_LEN);
+    let final_trimmed = bounded.trim();
+    if final_trimmed.is_empty() {
+        None
+    } else {
+        Some(final_trimmed.to_string())
+    }
+}
+
 fn parse_ecash_payment_uri(body: &str) -> Result<ParsedScrupleInput, String> {
     let body = body.strip_prefix("//").unwrap_or(body);
     let (fed_part, query_part) = match body.split_once('?') {
@@ -158,7 +241,7 @@ fn parse_ecash_payment_uri(body: &str) -> Result<ParsedScrupleInput, String> {
             if val.is_empty() {
                 continue;
             }
-            match k.as_ref() {
+            match k.to_ascii_lowercase().as_str() {
                 "amount" => {
                     let g = val
                         .parse::<u64>()
@@ -183,7 +266,7 @@ fn parse_ecash_payment_uri(body: &str) -> Result<ParsedScrupleInput, String> {
                     mint_url = Some(val.trim_end_matches('/').to_string());
                 }
                 "memo" | "message" | "label" if memo.is_none() => {
-                    memo = Some(val.to_string());
+                    memo = sanitize_uri_memo(&v);
                 }
                 _ => {}
             }
@@ -221,7 +304,7 @@ fn parse_l1_payment_uri(body: &str) -> Result<ParsedScrupleInput, String> {
             if val.is_empty() {
                 continue;
             }
-            match k.as_ref() {
+            match k.to_ascii_lowercase().as_str() {
                 "amount" => {
                     let g = parse_xsl_to_grains(val)?;
                     if g == 0 {
@@ -230,7 +313,7 @@ fn parse_l1_payment_uri(body: &str) -> Result<ParsedScrupleInput, String> {
                     amount_grains = Some(g);
                 }
                 "memo" | "message" | "label" if memo.is_none() => {
-                    memo = Some(val.to_string());
+                    memo = sanitize_uri_memo(&v);
                 }
                 _ => {}
             }
@@ -476,5 +559,104 @@ mod tests {
             ))
             .is_err()
         );
+    }
+
+    #[test]
+    fn hardens_uri_prefixes_case_insensitive_params_control_chars_and_memo_cap() {
+        let addr = sample_mainnet_addr();
+        let fed = "cd".repeat(32);
+
+        // Looping case-insensitive token URI prefixes (including scruple://ecash/, scruple:ecash:, SCASH://).
+        for raw in [
+            "scruple://ecash/scashAabc123",
+            "SCRUPLE://ECASH/scashAabc123",
+            "scruple:ecash:scashAabc123",
+            "SCASH://scashAabc123",
+            "scruple:scash:scashAabc123",
+        ] {
+            assert!(
+                matches!(
+                    parse_scruple_input(raw).unwrap(),
+                    ParsedScrupleInput::EcashToken { raw_token } if raw_token == "scashAabc123"
+                ),
+                "expected EcashToken for {raw}"
+            );
+        }
+
+        // L1 schemes: scruple:, scruples:, xsl: (case-insensitive) + uppercase query keys.
+        for scheme in ["SCRUPLE:", "scruples:", "ScRuPlEs:", "xsl:", "XSL:"] {
+            let uri = format!("{scheme}{addr}?AMOUNT=2.5&MEMO=Coffee%0D%0A%00Order");
+            match parse_scruple_input(&uri).unwrap() {
+                ParsedScrupleInput::L1PaymentRequest {
+                    address,
+                    amount_grains,
+                    memo,
+                } => {
+                    assert_eq!(address, addr);
+                    assert_eq!(amount_grains, Some(250_000_000));
+                    assert_eq!(memo.as_deref(), Some("CoffeeOrder"));
+                }
+                other => panic!("unexpected parse result for {uri}: {other:?}"),
+            }
+        }
+
+        // Legacy unchecksummed xsl1:/xsl2: MUST still be rejected.
+        assert!(parse_scruple_input(&format!("xsl1:{}", "11".repeat(32))).is_err());
+        assert!(parse_scruple_input(&format!("xsl2:{}", "22".repeat(32))).is_err());
+
+        // eCash URI case-insensitive keys, control-char stripping, and 256-byte UTF-8 memo cap.
+        let long_memo = "🦀".repeat(70); // 280 UTF-8 bytes
+        let ecash_uri = format!(
+            "SCRUPLE-ECASH:{fed}?AMOUNT=50000&MINT=https%3A%2F%2Fscruple.grownostr.org%2F&MEMO=%0A{long_memo}%07"
+        );
+        match parse_scruple_input(&ecash_uri).unwrap() {
+            ParsedScrupleInput::EcashPaymentRequest {
+                fed_id,
+                amount_grains,
+                mint_url,
+                memo,
+            } => {
+                assert_eq!(fed_id, fed);
+                assert_eq!(amount_grains, Some(50_000));
+                assert_eq!(mint_url.as_deref(), Some("https://scruple.grownostr.org"));
+                let m = memo.expect("sanitized memo present");
+                assert_eq!(m.len(), MAX_MEMO_LEN);
+                assert!(!m.chars().any(char::is_control));
+            }
+            other => panic!("unexpected parse result: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn classifies_xslms1_multisig_and_sip0003_subseed_qr_inputs() {
+        const A1_TOKEN: &str = "xslsubAAQEAAABWn92CGnkCjd5NnzggqBeK-VCu4gHnmEUoxdy41lWLnFqzkd39vEQDiKW2KiwXiFR9dQGTaC92OHe0ypmtXupYToe9lA";
+        match parse_scruple_qr_input(A1_TOKEN).unwrap() {
+            ParsedScrupleQrInput::SubSeedToken {
+                subseed_index,
+                fingerprint_hex,
+                ..
+            } => {
+                assert_eq!(subseed_index, 1);
+                assert_eq!(fingerprint_hex.len(), 8);
+            }
+            other => panic!("expected SubSeedToken, got {other:?}"),
+        }
+        // Surrounding whitespace on xslsubA... MUST be rejected per SIP-0003 §3.4.
+        assert!(parse_scruple_qr_input(&format!(" {A1_TOKEN} ")).is_err());
+
+        for (sample, expected) in [
+            ("xslms1:i:AAAA", MultisigQrKind::Invite),
+            ("xslms1:r:AAAA", MultisigQrKind::Response),
+            ("xslms1:v:AAAA", MultisigQrKind::FinalVault),
+            ("xslms1:k:AAAA", MultisigQrKind::KeyShare),
+            ("xslms1:p:AAAA", MultisigQrKind::CosignRequest),
+            ("xslms1:c:beef:1/2:AAAA", MultisigQrKind::Chunk),
+            ("xslms1:l:0102030405060708@192.168.1.5:18334", MultisigQrKind::LanHandoff),
+        ] {
+            match parse_scruple_qr_input(sample).unwrap() {
+                ParsedScrupleQrInput::MultisigQr { kind, .. } => assert_eq!(kind, expected),
+                other => panic!("expected MultisigQr({expected:?}) for {sample}, got {other:?}"),
+            }
+        }
     }
 }

@@ -10,29 +10,46 @@
 //! - **QR Scanner** (`qr_scan_modal.rs`): universal camera/image/paste Scruple router
 
 mod activity_tab;
+mod animated_xslms_qr;
 mod balance_hero;
 mod home_tab;
+mod htlc_create_panel;
+mod htlc_invoice_modal;
 mod inflight_strip;
 mod move_tab;
+mod multisig_cosign_qr_modal;
+mod multisig_wizard_modal;
 mod qr_scan_modal;
 mod saving_tab;
 mod scruplepay_modal;
 mod settings_tab;
 mod setup_card;
 mod spending_tab;
+mod subseed_banner;
+mod subseed_modals;
 mod workspace;
 
 pub use activity_tab::ScrupleActivityTab;
+pub use animated_xslms_qr::AnimatedXslmsQr;
 pub use balance_hero::ScrupleBalanceHero;
 pub use home_tab::ScrupleHomeTab;
+pub use htlc_create_panel::HtlcCreatePanel;
+pub use htlc_invoice_modal::HtlcInvoiceModal;
 pub use inflight_strip::ScrupleInFlightStrip;
 pub use move_tab::ScrupleMoveTab;
+pub use multisig_cosign_qr_modal::{
+    CosignQrModalMode, JoinQrModalMode, MultisigCosignQrModal, MultisigJoinQrModal,
+    MultisigVaultQrModal,
+};
+pub use multisig_wizard_modal::MultisigVaultWizardModal;
 pub use qr_scan_modal::ScrupleQrScanModal;
 pub use saving_tab::ScrupleSavingTab;
 pub use scruplepay_modal::ScruplePayCheckoutModal;
 pub use settings_tab::ScrupleSettingsTab;
 pub use setup_card::ScrupleSetupCard;
 pub use spending_tab::ScrupleSpendingTab;
+pub use subseed_banner::SubSeedBanner;
+pub use subseed_modals::{SubSeedExportModal, SubSeedImportModal};
 pub use workspace::{ScrupleWalletTab, ScrupleWalletWorkspace};
 
 use nostrblue_protocol::nip99_commerce::format_int_commas;
@@ -71,6 +88,13 @@ pub enum ScruplePrefillAction {
         amount_grains: Option<u64>,
     },
     JoinMintUrl(String),
+    HandleMultisigQr {
+        raw_payload: String,
+        kind: nostrblue_protocol::nips::scruple_multisig_qr::MultisigQrKind,
+    },
+    ImportSubSeedToken {
+        raw_token: String,
+    },
 }
 
 /// Parse a user-entered Scruple amount (in whole/decimal `XSL` or integer `grains`) into exact `grains`.

@@ -10,29 +10,53 @@
 //!   maps `/marmot` to `CreateAction::MarmotGroup`, while the empty state
 //!   preserves a clear primary CTA to `/marmot/new`).
 
+use std::collections::{HashMap, HashSet};
+
 use dioxus::prelude::*;
 use nostrblue_core::hooks::use_stale_guard;
 use nostrblue_core::lifecycle::{
-    ACTIVE_MARMOT_WORKSPACE, MARMOT_GROUPS, MARMOT_KEY_PACKAGE_REF, MARMOT_PENDING_WELCOMES,
-    UNIFIED_CHAT_INDEX, UNIFIED_CHAT_ROWS, marmot_ui_port, row_counts_for_badge,
+    MARMOT_GROUPS, MARMOT_KEY_PACKAGE_REF, MARMOT_PENDING_WELCOMES, UNIFIED_CHAT_INDEX,
+    UNIFIED_CHAT_ROWS, marmot_ui_port, row_counts_for_badge,
 };
 use nostrblue_core::route_paths;
-use nostrblue_core::stores::{auth_store, nostr_client, relay};
 use nostrblue_core::stores::entity_store::EntityStoreExt;
+use nostrblue_core::stores::{auth_store, nostr_client, profiles, relay};
 use nostrblue_icons::{
-    LockIcon, PlusIcon, QrCodeIcon, RefreshIcon, SearchIcon, SettingsIcon, ShieldIcon, SpinnerIcon,
-    XIcon,
+    CheckIcon, LockIcon, PlusIcon, QrCodeIcon, RefreshIcon, SearchIcon, SettingsIcon, ShieldIcon,
+    SpinnerIcon, VolumeXIcon, XIcon,
 };
-use nostrblue_protocol::marmot_types::GroupLifecycle;
-use nostrblue_protocol::messaging_types::{ChatFeedType, UnifiedChatBucket, UnifiedChatId};
-use nostrblue_shared_ui::components::ChatListDetailShell;
+use nostrblue_protocol::marmot_types::{GroupLifecycle, MarmotGroupSummary};
+use nostrblue_protocol::messaging_types::{
+    ChatFeedType, ChatNotificationMode, UnifiedChatBucket, UnifiedChatId,
+};
 use nostrblue_shared_ui::MobileMenuAvatarTrigger;
+use nostrblue_shared_ui::components::ChatListDetailShell;
 use nostrblue_ui::toast::{ToastOptions, consume_toast};
 
 use crate::components::group_avatar::MarmotGroupAvatar;
-use crate::components::message_index::{format_retention_label, resolve_group_display_title};
+use crate::components::message_index::{
+    format_message_time, format_retention_label, resolve_group_display_title,
+};
 use crate::components::welcome_card::WelcomeInviteCard;
 use crate::routes::marmot_chat::MarmotChatWorkspace;
+
+fn is_narrow_mobile_viewport() -> bool {
+    #[cfg(all(feature = "web", target_arch = "wasm32"))]
+    {
+        web_sys::window()
+            .and_then(|w| w.inner_width().ok())
+            .and_then(|v| v.as_f64())
+            .is_some_and(|w| w < 768.0)
+    }
+    #[cfg(feature = "mobile_platform")]
+    {
+        true
+    }
+    #[cfg(not(any(all(feature = "web", target_arch = "wasm32"), feature = "mobile_platform")))]
+    {
+        false
+    }
+}
 
 #[component]
 pub fn MarmotHome(#[props(default)] initial_group_id: Option<String>) -> Element {
@@ -46,15 +70,6 @@ pub fn MarmotHome(#[props(default)] initial_group_id: Option<String>) -> Element
     let mut search_query = use_signal(String::new);
     let mut selected_group_id: Signal<Option<String>> = use_signal(|| initial_group_id.clone());
     let mut syncing = use_signal(|| false);
-
-    // Keep live `kind 445` subscriptions active while inside `/marmot/*` even if
-    // the user hid Marmot from the combined `/dms` inbox.
-    use_effect(move || {
-        *ACTIVE_MARMOT_WORKSPACE.write() = true;
-    });
-    use_drop(move || {
-        *ACTIVE_MARMOT_WORKSPACE.write() = false;
-    });
 
     // Hydrate selection when arriving via `/marmot/:group_id` on desktop.
     use_effect(use_reactive(&initial_group_id, move |gid| {
@@ -97,16 +112,60 @@ pub fn MarmotHome(#[props(default)] initial_group_id: Option<String>) -> Element
     ));
 
     // Hoisted selection callback so `MarmotGroupListRow` props memoize cleanly
-    // across tab switches without relying on child-owned `SetCompare` signals.
+    // across tab switches. On mobile (< md), push `/marmot/:group_id` so the
+    // browser/Android Back button returns cleanly to `/marmot`.
+    let has_initial_group = initial_group_id.is_some();
     let on_select_group = use_callback(move |chosen: String| {
-        selected_group_id.set(Some(chosen));
+        if is_narrow_mobile_viewport() && !has_initial_group {
+            let _ = nav.push(route_paths::marmot_group(&chosen));
+        } else {
+            selected_group_id.set(Some(chosen.clone()));
+            if has_initial_group {
+                let _ = nav.replace(route_paths::marmot_group(&chosen));
+            }
+        }
     });
 
-    let groups = MARMOT_GROUPS.read().clone();
+    // Prefetch peer profiles for accepted (non-pending) Marmot groups so row
+    // titles and avatars hydrate promptly while preserving zero-fetch privacy
+    // on unsolicited pending invitations.
+    let prefetch_guard = use_stale_guard();
+    let our_pk_for_prefetch = our_pk.clone();
+    use_effect(move || {
+        let groups_now = MARMOT_GROUPS.read();
+        let mut pks: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for g in groups_now.iter() {
+            if g.is_device_group || g.pending_confirmation {
+                continue;
+            }
+            for member in &g.members {
+                let lower = member.to_ascii_lowercase();
+                if lower != our_pk_for_prefetch && seen.insert(lower.clone()) {
+                    pks.push(lower);
+                }
+            }
+        }
+        drop(groups_now);
+        if pks.is_empty() {
+            return;
+        }
+        let stamp = prefetch_guard.bump();
+        spawn(async move {
+            let _ = stamp;
+            profiles::prefetch_profiles(pks).await;
+        });
+    });
+
+    let groups_by_id: HashMap<String, MarmotGroupSummary> = MARMOT_GROUPS
+        .read()
+        .iter()
+        .map(|g| (g.mls_group_id_hex.to_ascii_lowercase(), g.clone()))
+        .collect();
     let welcomes = MARMOT_PENDING_WELCOMES.read().clone();
 
-    // Memoize tab counts & filtered visible group IDs so unrelated signal
-    // updates never rescan `UNIFIED_CHAT_INDEX` on every render.
+    // Memoize tab counts, total unread & filtered visible group IDs so unrelated
+    // signal updates never rescan `UNIFIED_CHAT_INDEX` on every render.
     let list_view = use_memo(move || {
         let welcomes_len = MARMOT_PENDING_WELCOMES.read().len();
         let index = UNIFIED_CHAT_INDEX.read();
@@ -117,6 +176,7 @@ pub fn MarmotHome(#[props(default)] initial_group_id: Option<String>) -> Element
         let mut known_count = 0usize;
         let mut requests_count = welcomes_len;
         let mut archived_count = 0usize;
+        let mut total_unread = 0u32;
         let mut visible_group_ids: Vec<String> = Vec::new();
 
         for entry in index.iter() {
@@ -129,6 +189,10 @@ pub fn MarmotHome(#[props(default)] initial_group_id: Option<String>) -> Element
             if gid.starts_with("welcome:") {
                 continue;
             }
+            let row_opt = rows_store.get_tracked(&entry.id);
+            if let Some(ref r) = row_opt {
+                total_unread = total_unread.saturating_add(row_counts_for_badge(r));
+            }
             match entry.bucket {
                 UnifiedChatBucket::Known => known_count += 1,
                 UnifiedChatBucket::Requests => requests_count += 1,
@@ -138,7 +202,7 @@ pub fn MarmotHome(#[props(default)] initial_group_id: Option<String>) -> Element
                 continue;
             }
             if !query_lower.is_empty() {
-                let matches_query = rows_store.peek_entry(&entry.id).is_some_and(|r| {
+                let matches_query = row_opt.as_ref().is_some_and(|r| {
                     r.title.to_ascii_lowercase().contains(&query_lower)
                         || r.preview.to_ascii_lowercase().contains(&query_lower)
                 });
@@ -146,12 +210,18 @@ pub fn MarmotHome(#[props(default)] initial_group_id: Option<String>) -> Element
                     continue;
                 }
             }
-            visible_group_ids.push(gid.clone());
+            visible_group_ids.push(gid.to_ascii_lowercase());
         }
-        (known_count, requests_count, archived_count, visible_group_ids)
+        (
+            known_count,
+            requests_count,
+            archived_count,
+            total_unread,
+            visible_group_ids,
+        )
     });
 
-    let (known_count, requests_count, archived_count, visible_group_ids) =
+    let (known_count, requests_count, archived_count, total_unread, visible_group_ids) =
         list_view.read().clone();
     let current_tab = *active_tab.read();
 
@@ -181,6 +251,21 @@ pub fn MarmotHome(#[props(default)] initial_group_id: Option<String>) -> Element
             }
             div { class: "flex items-center gap-1.5 shrink-0",
                 if is_auth {
+                    if total_unread > 0 {
+                        button {
+                            r#type: "button",
+                            title: "Mark all encrypted chats read",
+                            class: "inline-flex items-center gap-1 px-2 py-1.5 rounded-xl hover:bg-accent text-muted-foreground hover:text-foreground text-[11px] font-medium transition cursor-pointer",
+                            onclick: move |_| {
+                                if let Some(port) = marmot_ui_port() {
+                                    port.mark_all_groups_read();
+                                    toast.info("Marked all encrypted chats read".to_string(), ToastOptions::new());
+                                }
+                            },
+                            CheckIcon { class: "w-3.5 h-3.5".to_string() }
+                            span { class: "hidden sm:inline", "Read all" }
+                        }
+                    }
                     button {
                         r#type: "button",
                         title: "Sync encrypted chats",
@@ -310,7 +395,7 @@ pub fn MarmotHome(#[props(default)] initial_group_id: Option<String>) -> Element
             // Scrollable group / invite list
             div { class: "flex-1 min-h-0 overflow-y-auto divide-y divide-border/50 scrollbar-minimal",
                 if current_tab == UnifiedChatBucket::Requests {
-                    if welcomes.is_empty() {
+                    if welcomes.is_empty() && visible_group_ids.is_empty() {
                         div { class: "p-8 text-center space-y-2",
                             p { class: "text-sm font-medium text-foreground", "No pending invitations" }
                             p { class: "text-xs text-muted-foreground",
@@ -318,15 +403,37 @@ pub fn MarmotHome(#[props(default)] initial_group_id: Option<String>) -> Element
                             }
                         }
                     } else {
-                        div { class: "p-3 space-y-2.5",
-                            for w in welcomes {
-                                WelcomeInviteCard {
-                                    key: "welcome-{w.wrap_event_id}",
-                                    welcome: w,
-                                    on_accepted: move |gid: String| {
-                                        active_tab.set(UnifiedChatBucket::Known);
-                                        selected_group_id.set(Some(gid));
-                                    },
+                        if !welcomes.is_empty() {
+                            div { class: "p-3 space-y-2.5",
+                                for w in welcomes {
+                                    WelcomeInviteCard {
+                                        key: "welcome-{w.wrap_event_id}",
+                                        welcome: w,
+                                        on_accepted: move |gid: String| {
+                                            active_tab.set(UnifiedChatBucket::Known);
+                                            selected_group_id.set(Some(gid));
+                                        },
+                                    }
+                                }
+                            }
+                        }
+                        for gid in visible_group_ids {
+                            {
+                                if let Some(group) = groups_by_id.get(&gid).cloned() {
+                                    let is_active = selected
+                                        .as_deref()
+                                        .is_some_and(|s| s.eq_ignore_ascii_case(&gid));
+                                    rsx! {
+                                        MarmotGroupListRow {
+                                            key: "marmot-req-row-{gid}",
+                                            group,
+                                            our_pubkey_hex: our_pk.clone(),
+                                            is_active,
+                                            on_select: on_select_group,
+                                        }
+                                    }
+                                } else {
+                                    rsx! {}
                                 }
                             }
                         }
@@ -360,11 +467,7 @@ pub fn MarmotHome(#[props(default)] initial_group_id: Option<String>) -> Element
                 } else {
                     for gid in visible_group_ids {
                         {
-                            let group_opt = groups
-                                .iter()
-                                .find(|g| g.mls_group_id_hex.eq_ignore_ascii_case(&gid))
-                                .cloned();
-                            if let Some(group) = group_opt {
+                            if let Some(group) = groups_by_id.get(&gid).cloned() {
                                 let is_active = selected
                                     .as_deref()
                                     .is_some_and(|s| s.eq_ignore_ascii_case(&gid));
@@ -467,6 +570,15 @@ fn MarmotGroupListRow(
         .unwrap_or_else(|| "End-to-end encrypted".to_string());
     let badge_count = row.as_ref().map(row_counts_for_badge).unwrap_or(0);
     let is_pinned = row.as_ref().is_some_and(|r| r.is_pinned);
+    let is_muted = row
+        .as_ref()
+        .is_some_and(|r| r.notification_mode == ChatNotificationMode::Muted);
+    let row_time = row
+        .as_ref()
+        .map(|r| r.last_activity_ts)
+        .filter(|&ts| ts > 0)
+        .map(format_message_time)
+        .unwrap_or_default();
     let gid_click = gid.clone();
 
     rsx! {
@@ -487,9 +599,9 @@ fn MarmotGroupListRow(
                 div { class: "flex items-center justify-between gap-2",
                     div { class: "flex items-center gap-1.5 min-w-0",
                         span { class: "text-sm font-semibold text-foreground truncate", "{title}" }
-                        if group.is_post_quantum {
+                        if group.shows_post_quantum_badge() {
                             span {
-                                title: "Post-Quantum MLS (0x0020)",
+                                title: "Post-Quantum MLS (0x0020: MLKEM768-X25519 + ChaCha20-Poly1305 + SHA-384 + ML-DSA-44)",
                                 class: "px-1 py-0.2 rounded bg-emerald-500/12 text-emerald-600 dark:text-emerald-400 text-[9px] font-bold shrink-0",
                                 "PQ"
                             }
@@ -501,13 +613,25 @@ fn MarmotGroupListRow(
                                 "{format_retention_label(group.retention_secs)}"
                             }
                         }
+                        if is_muted {
+                            span {
+                                title: "Muted",
+                                class: "text-muted-foreground shrink-0",
+                                VolumeXIcon { class: "w-3 h-3".to_string() }
+                            }
+                        }
                         if is_pinned {
                             span { class: "text-[10px] text-primary shrink-0", "•" }
                         }
                     }
-                    if badge_count > 0 {
-                        span { class: "min-w-[18px] h-[18px] px-1 rounded-full bg-primary text-primary-foreground text-[10px] font-bold flex items-center justify-center shrink-0",
-                            if badge_count > 99 { "99+" } else { "{badge_count}" }
+                    div { class: "flex items-center gap-1.5 shrink-0",
+                        if !row_time.is_empty() {
+                            span { class: "text-[10px] text-muted-foreground", "{row_time}" }
+                        }
+                        if badge_count > 0 {
+                            span { class: "min-w-[18px] h-[18px] px-1 rounded-full bg-primary text-primary-foreground text-[10px] font-bold flex items-center justify-center shrink-0",
+                                if badge_count > 99 { "99+" } else { "{badge_count}" }
+                            }
                         }
                     }
                 }

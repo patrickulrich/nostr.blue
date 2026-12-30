@@ -2,9 +2,12 @@ use crate::components::icons::{
     ArrowUpIcon, ClockIcon, DownloadArrowIcon, SparklesIcon, TrashIcon, ZapIcon,
 };
 use crate::stores::cashu::{WalletHistoryStoreStoreExt, WALLET_HISTORY};
-use crate::utils::{format_relative_time_or, format_sats_with_separator};
+use crate::utils::format_relative_time_or;
 use dioxus::prelude::*;
 use nostr::nips::nip60::TransactionDirection;
+use nostrblue_protocol::cashu_types::{
+    format_cashu_amount, format_cashu_unit_label, normalize_cashu_unit,
+};
 
 #[component]
 pub fn TransactionHistory() -> Element {
@@ -84,10 +87,12 @@ pub fn TransactionHistory() -> Element {
                                         }
                                     }
                                     div { class: "text-right shrink-0",
-                                        div { class: "font-bold text-base tabular-nums {direction_color}",
-                                            "{amount_prefix}{format_sats_with_separator(item.amount)}"
+                                        div { class: "font-bold text-base font-mono tabular-nums {direction_color}",
+                                            "{amount_prefix}{format_cashu_amount(item.amount, &item.unit)}"
                                         }
-                                        div { class: "text-xs text-muted-foreground", "{item.unit}" }
+                                        div { class: "text-xs text-muted-foreground",
+                                            "{format_cashu_unit_label(&normalize_cashu_unit(&item.unit))}"
+                                        }
                                     }
                                 }
                             }

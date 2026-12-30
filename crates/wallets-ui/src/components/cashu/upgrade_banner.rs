@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use dioxus::prelude::*;
+use nostrblue_protocol::cashu_types::format_cashu_amount;
 use nostrblue_ui::toast::{consume_toast, ToastOptions};
 
 use crate::components::icons::KeyIcon;
@@ -274,9 +275,29 @@ fn LegacyConversionModal(case_kind: LegacyWalletCase, on_close: EventHandler<()>
                             "Auto-swapped on {done.auto_swapped_mints.len()} zero-fee mint(s)."
                         }
                     }
-                    if done.carried_over_sats > 0 {
-                        p { class: "text-xs text-muted-foreground",
-                            "{done.carried_over_sats} sats carried over at zero fee (rolls onto your unified recovery phrase automatically as you spend, or sweep anytime in Wallet Health)."
+                    {
+                        let unswept_other: Vec<(String, u64)> =
+                            migration::unswept_legacy_totals_by_unit()
+                                .into_iter()
+                                .filter(|(u, amt)| u != "sat" && *amt > 0)
+                                .collect();
+                        let unswept_other_str = unswept_other
+                            .iter()
+                            .map(|(u, amt)| format_cashu_amount(*amt, u))
+                            .collect::<Vec<_>>()
+                            .join(" · ");
+                        rsx! {
+                            if done.carried_over_sats > 0 || !unswept_other.is_empty() {
+                                p { class: "text-xs text-muted-foreground font-mono tabular-nums",
+                                    if done.carried_over_sats > 0 && !unswept_other.is_empty() {
+                                        "{format_cashu_amount(done.carried_over_sats, \"sat\")} + {unswept_other_str} carried over at zero fee (rolls onto your unified recovery phrase automatically as you spend, or sweep anytime in Wallet Health)."
+                                    } else if done.carried_over_sats > 0 {
+                                        "{format_cashu_amount(done.carried_over_sats, \"sat\")} carried over at zero fee (rolls onto your unified recovery phrase automatically as you spend, or sweep anytime in Wallet Health)."
+                                    } else {
+                                        "{unswept_other_str} carried over at zero fee (rolls onto your unified recovery phrase automatically as you spend, or sweep anytime in Wallet Health)."
+                                    }
+                                }
+                            }
                         }
                     }
                     div { class: "pt-2 flex justify-end",

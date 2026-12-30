@@ -5,6 +5,8 @@
 //! `use_drop` revocation and base64 data URIs on native), and provides 1-tap
 //! encrypted file download via `nostrblue_platform::download::save_bytes`.
 
+use std::sync::Arc;
+
 use dioxus::prelude::*;
 use nostrblue_core::hooks::use_stale_guard;
 use nostrblue_core::lifecycle::marmot_ui_port;
@@ -16,7 +18,12 @@ use nostrblue_protocol::marmot_media::{
     MarmotMediaAttachment, VerifiedMarmotMediaKind, sanitize_marmot_filename,
     verify_marmot_media_for_inline,
 };
+use nostrblue_shared_ui::components::{Modal, ModalSize};
 use nostrblue_ui::toast::{ToastOptions, consume_toast};
+
+/// Max automatic-decrypt attachment size (10 MiB); larger encrypted files stay
+/// click-to-decrypt so mobile/web RAM never spikes on big video drops.
+const AUTO_DECRYPT_MAX_BYTES: u64 = 10 * 1024 * 1024;
 
 /// Canonical `(scheme, host, port)` origin tuple for a dial-safe public HTTPS URL.
 ///
@@ -68,8 +75,9 @@ pub(crate) fn is_attachment_on_trusted_blossom(
             .all(|url| is_url_on_trusted_blossom_origin(url, trusted_servers))
 }
 
-/// Extract a human-readable host label (`host` or `host:port`) for the first
-/// untrusted locator in `attachment`, used in the explicit click-to-load prompt.
+/// Extract a human-readable, punycode- and BiDi-safe host label (`host` or
+/// `host:port`) for the first untrusted locator in `attachment`, used in the
+/// explicit click-to-load prompt.
 pub(crate) fn attachment_display_host(
     attachment: &MarmotMediaAttachment,
     trusted_servers: &[String],
@@ -79,15 +87,7 @@ pub(crate) fn attachment_display_host(
         .iter()
         .find(|url| !is_url_on_trusted_blossom_origin(url, trusted_servers))
         .or_else(|| urls.first())?;
-    let parsed = parse_http_url(candidate.trim())?;
-    let host = parsed.host_str()?;
-    if host.is_empty() {
-        return None;
-    }
-    match parsed.port() {
-        Some(port) => Some(format!("{host}:{port}")),
-        None => Some(host.to_string()),
-    }
+    super::message_index::format_untrusted_host_display(candidate)
 }
 
 #[derive(Clone, PartialEq)]
@@ -98,7 +98,7 @@ enum MediaState {
         kind: VerifiedMarmotMediaKind,
         src: Option<String>,
         is_object_url: bool,
-        bytes: Vec<u8>,
+        bytes: Arc<Vec<u8>>,
     },
     Failed(String),
 }
@@ -109,18 +109,24 @@ pub fn MarmotMediaAttachmentView(
     attachment: MarmotMediaAttachment,
     #[props(default = true)] auto_decrypt: bool,
     #[props(default = false)] compact_emoji: bool,
+    #[props(default = false)] withhold_remote: bool,
 ) -> Element {
     let toast = consume_toast();
     let mut state = use_signal(|| MediaState::Idle);
+    let mut show_lightbox = use_signal(|| false);
+    let mut last_att_key = use_signal(|| attachment.ciphertext_sha256.clone());
     let stale = use_stale_guard();
 
     use_drop(move || {
-        if let MediaState::Ready {
-            src: Some(src),
-            is_object_url: true,
-            ..
-        } = state.peek().clone()
-        {
+        let old_url = match &*state.peek() {
+            MediaState::Ready {
+                src: Some(src),
+                is_object_url: true,
+                ..
+            } => Some(src.clone()),
+            _ => None,
+        };
+        if let Some(src) = old_url {
             revoke_object_url(Some(&src));
         }
     });
@@ -129,6 +135,9 @@ pub fn MarmotMediaAttachmentView(
         let gid = group_id.clone();
         let att = attachment.clone();
         move || {
+            if withhold_remote {
+                return;
+            }
             let mut state = state;
             if matches!(*state.peek(), MediaState::Loading | MediaState::Ready { .. }) {
                 return;
@@ -170,7 +179,7 @@ pub fn MarmotMediaAttachmentView(
                             kind: verified_kind,
                             src,
                             is_object_url,
-                            bytes,
+                            bytes: Arc::new(bytes),
                         });
                     }
                     Err(e) => {
@@ -185,7 +194,24 @@ pub fn MarmotMediaAttachmentView(
 
     let trusted_servers = blossom_store::get_servers();
     let is_trusted_origin = is_attachment_on_trusted_blossom(&attachment, &trusted_servers);
-    let should_auto_decrypt = auto_decrypt && is_trusted_origin;
+    let pref_auto_decrypt = marmot_ui_port()
+        .map(|p| p.auto_decrypt_known_media())
+        .unwrap_or(true);
+    let size_within_auto_cap = attachment
+        .dim
+        .as_deref()
+        .and_then(|d| d.split_once('x'))
+        .and_then(|(w, h)| {
+            let w: u64 = w.trim().parse().ok()?;
+            let h: u64 = h.trim().parse().ok()?;
+            Some(w.saturating_mul(h).saturating_mul(4) <= AUTO_DECRYPT_MAX_BYTES * 4)
+        })
+        .unwrap_or(true);
+    let should_auto_decrypt = !withhold_remote
+        && auto_decrypt
+        && pref_auto_decrypt
+        && is_trusted_origin
+        && size_within_auto_cap;
     let untrusted_host = (!is_trusted_origin)
         .then(|| attachment_display_host(&attachment, &trusted_servers))
         .flatten();
@@ -194,7 +220,24 @@ pub fn MarmotMediaAttachmentView(
     let trigger_for_effect = trigger_decrypt.clone();
     use_effect(use_reactive(
         (&att_key, &should_auto_decrypt),
-        move |(_, auto)| {
+        move |(cur_key, auto)| {
+            if *last_att_key.peek() != cur_key {
+                last_att_key.set(cur_key);
+                let old_url = match &*state.peek() {
+                    MediaState::Ready {
+                        src: Some(src),
+                        is_object_url: true,
+                        ..
+                    } => Some(src.clone()),
+                    _ => None,
+                };
+                if let Some(src) = old_url {
+                    revoke_object_url(Some(&src));
+                }
+                let _ = stale.bump();
+                show_lightbox.set(false);
+                state.set(MediaState::Idle);
+            }
             if auto && matches!(*state.peek(), MediaState::Idle) {
                 trigger_for_effect();
             }
@@ -202,7 +245,13 @@ pub fn MarmotMediaAttachmentView(
     ));
 
     let filename = sanitize_marmot_filename(&attachment.filename);
-    let idle_label = if !is_trusted_origin {
+    let has_thumbhash = attachment
+        .thumbhash
+        .as_deref()
+        .is_some_and(|t| !t.trim().is_empty());
+    let idle_label = if withhold_remote {
+        "Encrypted attachment withheld (pending or blocked)".to_string()
+    } else if !is_trusted_origin {
         match untrusted_host {
             Some(ref host) => format!("Load encrypted attachment (from {host})"),
             None => "Load encrypted attachment".to_string(),
@@ -211,7 +260,8 @@ pub fn MarmotMediaAttachmentView(
         format!("Decrypt {filename}")
     };
 
-    match state.read().clone() {
+    let state_ref = state.read();
+    match &*state_ref {
         MediaState::Idle => {
             if compact_emoji {
                 rsx! {
@@ -222,7 +272,9 @@ pub fn MarmotMediaAttachmentView(
                         class: "inline-flex items-center justify-center w-6 h-6 rounded bg-muted/60 hover:bg-accent text-muted-foreground transition cursor-pointer",
                         onclick: move |e| {
                             e.stop_propagation();
-                            trigger_decrypt();
+                            if !withhold_remote {
+                                trigger_decrypt();
+                            }
                         },
                         LockIcon { class: "w-3.5 h-3.5 text-emerald-500 shrink-0".to_string() }
                     }
@@ -231,11 +283,21 @@ pub fn MarmotMediaAttachmentView(
                 rsx! {
                     button {
                         r#type: "button",
+                        disabled: withhold_remote,
                         title: "{filename}",
-                        class: "inline-flex items-center gap-2 px-3 py-2 rounded-xl border border-border bg-muted/50 hover:bg-accent text-xs font-medium text-foreground transition cursor-pointer max-w-full",
-                        onclick: move |_| trigger_decrypt(),
+                        class: "inline-flex items-center gap-2 px-3 py-2 rounded-xl border border-border bg-muted/50 hover:bg-accent disabled:opacity-60 disabled:cursor-not-allowed text-xs font-medium text-foreground transition cursor-pointer max-w-full",
+                        onclick: move |_| {
+                            if !withhold_remote {
+                                trigger_decrypt();
+                            }
+                        },
                         LockIcon { class: "w-3.5 h-3.5 text-emerald-500 shrink-0".to_string() }
                         span { class: "truncate", "{idle_label}" }
+                        if has_thumbhash {
+                            span { class: "px-1.5 py-0.5 rounded bg-background/70 text-[10px] text-muted-foreground shrink-0",
+                                "Preview ready"
+                            }
+                        }
                     }
                 }
             }
@@ -252,93 +314,167 @@ pub fn MarmotMediaAttachmentView(
                 }
             }
         },
-        MediaState::Failed(err) => rsx! {
-            div { class: "rounded-xl border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive space-y-1",
-                p { class: "font-medium truncate", "Couldn't decrypt {filename}" }
-                p { class: "text-[11px] opacity-80 break-words", "{err}" }
-                button {
-                    r#type: "button",
-                    class: "underline font-medium cursor-pointer",
-                    onclick: move |_| {
-                        state.set(MediaState::Idle);
-                        trigger_decrypt();
-                    },
-                    "Retry"
+        MediaState::Failed(err) => {
+            let err_msg = err.clone();
+            rsx! {
+                div { class: "rounded-xl border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive space-y-1",
+                    p { class: "font-medium truncate", "Couldn't decrypt {filename}" }
+                    p { class: "text-[11px] opacity-80 break-words", "{err_msg}" }
+                    button {
+                        r#type: "button",
+                        class: "underline font-medium cursor-pointer",
+                        onclick: move |_| {
+                            state.set(MediaState::Idle);
+                            trigger_decrypt();
+                        },
+                        "Retry"
+                    }
                 }
             }
-        },
+        }
         MediaState::Ready {
             kind, src, bytes, ..
-        } => match (kind, src) {
-            (VerifiedMarmotMediaKind::Image(safe_mime), Some(src)) => {
-                if compact_emoji {
-                    return rsx! {
-                        img {
-                            src: "{src}",
-                            alt: "{filename}",
-                            class: "inline-block w-6 h-6 object-contain align-middle",
+        } => {
+            let bytes_arc = Arc::clone(bytes);
+            match (*kind, src.as_deref()) {
+                (VerifiedMarmotMediaKind::Image(safe_mime), Some(src_str)) => {
+                    let src_owned = src_str.to_string();
+                    if compact_emoji {
+                        return rsx! {
+                            img {
+                                src: "{src_owned}",
+                                alt: "{filename}",
+                                class: "inline-block w-6 h-6 object-contain align-middle",
+                            }
+                        };
+                    }
+                    let dl_bytes = Arc::clone(&bytes_arc);
+                    let dl_name = filename.clone();
+                    let lb_src = src_owned.clone();
+                    let lb_name = filename.clone();
+                    let lb_dl_bytes = Arc::clone(&bytes_arc);
+                    rsx! {
+                        div { class: "group relative inline-block max-w-full overflow-hidden rounded-xl border border-border/60 bg-muted/30",
+                            img {
+                                src: "{src_owned}",
+                                alt: "{filename}",
+                                class: "max-h-72 max-w-full object-contain block cursor-zoom-in",
+                                onclick: move |_| show_lightbox.set(true),
+                            }
+                            button {
+                                r#type: "button",
+                                title: "Download",
+                                class: "absolute top-2 right-2 p-1.5 rounded-lg bg-background/85 backdrop-blur-xs border border-border/70 text-foreground opacity-80 sm:opacity-0 sm:group-hover:opacity-100 transition cursor-pointer",
+                                onclick: move |e| {
+                                    e.stop_propagation();
+                                    if let Err(err) = save_bytes(&dl_name, &dl_bytes, safe_mime) {
+                                        toast.error(format!("Download failed: {err}"), ToastOptions::new());
+                                    }
+                                },
+                                DownloadIcon { class: "w-3.5 h-3.5".to_string() }
+                            }
                         }
-                    };
-                }
-                rsx! {
-                    div { class: "group relative inline-block max-w-full overflow-hidden rounded-xl border border-border/60 bg-muted/30",
-                        img {
-                            src: "{src}",
-                            alt: "{filename}",
-                            class: "max-h-72 max-w-full object-contain block",
-                        }
-                        button {
-                            r#type: "button",
-                            title: "Download",
-                            class: "absolute top-2 right-2 p-1.5 rounded-lg bg-background/85 backdrop-blur-xs border border-border/70 text-foreground opacity-0 group-hover:opacity-100 transition cursor-pointer",
-                            onclick: move |_| {
-                                if let Err(e) = save_bytes(&filename, &bytes, safe_mime) {
-                                    toast.error(format!("Download failed: {e}"), ToastOptions::new());
+                        if *show_lightbox.read() {
+                            Modal {
+                                open: show_lightbox,
+                                on_close: move |_| show_lightbox.set(false),
+                                title: Some(lb_name.clone()),
+                                size: Some(ModalSize::Xl),
+                                div { class: "p-3 flex flex-col items-center gap-3",
+                                    img {
+                                        src: "{lb_src}",
+                                        alt: "{lb_name}",
+                                        class: "max-h-[75vh] max-w-full object-contain rounded-lg",
+                                    }
+                                    button {
+                                        r#type: "button",
+                                        class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-border bg-card hover:bg-accent text-xs font-medium text-foreground cursor-pointer",
+                                        onclick: move |_| {
+                                            if let Err(err) = save_bytes(&lb_name, &lb_dl_bytes, safe_mime) {
+                                                toast.error(format!("Download failed: {err}"), ToastOptions::new());
+                                            }
+                                        },
+                                        DownloadIcon { class: "w-3.5 h-3.5".to_string() }
+                                        "Download"
+                                    }
                                 }
-                            },
-                            DownloadIcon { class: "w-3.5 h-3.5".to_string() }
+                            }
+                        }
+                    }
+                }
+                (VerifiedMarmotMediaKind::Video(safe_mime), Some(src_str)) => {
+                    let src_owned = src_str.to_string();
+                    let dl_bytes = Arc::clone(&bytes_arc);
+                    let dl_name = filename.clone();
+                    rsx! {
+                        div { class: "space-y-1 max-w-full",
+                            video {
+                                src: "{src_owned}",
+                                controls: true,
+                                class: "max-h-72 max-w-full rounded-xl border border-border/60 bg-black",
+                            }
+                            button {
+                                r#type: "button",
+                                class: "inline-flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground cursor-pointer",
+                                onclick: move |_| {
+                                    if let Err(err) = save_bytes(&dl_name, &dl_bytes, safe_mime) {
+                                        toast.error(format!("Download failed: {err}"), ToastOptions::new());
+                                    }
+                                },
+                                DownloadIcon { class: "w-3 h-3".to_string() }
+                                "Download {filename}"
+                            }
+                        }
+                    }
+                }
+                (VerifiedMarmotMediaKind::Audio(safe_mime), Some(src_str)) => {
+                    let src_owned = src_str.to_string();
+                    let dl_bytes = Arc::clone(&bytes_arc);
+                    let dl_name = filename.clone();
+                    rsx! {
+                        div { class: "space-y-1 max-w-full",
+                            audio {
+                                src: "{src_owned}",
+                                controls: true,
+                                class: "max-w-full",
+                            }
+                            button {
+                                r#type: "button",
+                                class: "inline-flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground cursor-pointer",
+                                onclick: move |_| {
+                                    if let Err(err) = save_bytes(&dl_name, &dl_bytes, safe_mime) {
+                                        toast.error(format!("Download failed: {err}"), ToastOptions::new());
+                                    }
+                                },
+                                DownloadIcon { class: "w-3 h-3".to_string() }
+                                "Download {filename}"
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    let dl_bytes = Arc::clone(&bytes_arc);
+                    let dl_name = filename.clone();
+                    rsx! {
+                        div { class: "inline-flex items-center gap-2.5 px-3 py-2 rounded-xl border border-border bg-card max-w-xs",
+                            FileIcon { class: "w-4 h-4 text-primary shrink-0".to_string() }
+                            span { class: "text-xs font-medium text-foreground truncate flex-1", "{filename}" }
+                            button {
+                                r#type: "button",
+                                class: "p-1.5 rounded-lg hover:bg-accent text-muted-foreground hover:text-foreground transition cursor-pointer shrink-0",
+                                title: "Save file",
+                                onclick: move |_| {
+                                    if let Err(err) = save_bytes(&dl_name, &dl_bytes, "application/octet-stream") {
+                                        toast.error(format!("Download failed: {err}"), ToastOptions::new());
+                                    }
+                                },
+                                DownloadIcon { class: "w-3.5 h-3.5".to_string() }
+                            }
                         }
                     }
                 }
             }
-            (VerifiedMarmotMediaKind::Video(_), Some(src)) => {
-                rsx! {
-                    video {
-                        src: "{src}",
-                        controls: true,
-                        class: "max-h-72 max-w-full rounded-xl border border-border/60 bg-black",
-                    }
-                }
-            }
-            (VerifiedMarmotMediaKind::Audio(_), Some(src)) => {
-                rsx! {
-                    audio {
-                        src: "{src}",
-                        controls: true,
-                        class: "max-w-full",
-                    }
-                }
-            }
-            _ => {
-                rsx! {
-                    div { class: "inline-flex items-center gap-2.5 px-3 py-2 rounded-xl border border-border bg-card max-w-xs",
-                        FileIcon { class: "w-4 h-4 text-primary shrink-0".to_string() }
-                        span { class: "text-xs font-medium text-foreground truncate flex-1", "{filename}" }
-                        button {
-                            r#type: "button",
-                            class: "p-1.5 rounded-lg hover:bg-accent text-muted-foreground hover:text-foreground transition cursor-pointer shrink-0",
-                            title: "Save file",
-                            onclick: move |_| {
-                                if let Err(e) = save_bytes(&filename, &bytes, "application/octet-stream") {
-                                    toast.error(format!("Download failed: {e}"), ToastOptions::new());
-                                }
-                            },
-                            DownloadIcon { class: "w-3.5 h-3.5".to_string() }
-                        }
-                    }
-                }
-            }
-        },
+        }
     }
 }
 
@@ -435,14 +571,14 @@ mod tests {
         assert!(!is_attachment_on_trusted_blossom(&mixed, &trusted));
         assert_eq!(
             attachment_display_host(&mixed, &trusted).as_deref(),
-            Some("tracker.example.net:9443")
+            Some("\u{2066}tracker.example.net:9443\u{2069}")
         );
 
         let third_party = sample_attachment(&["https://cdn.thirdparty.example/blob"]);
         assert!(!is_attachment_on_trusted_blossom(&third_party, &trusted));
         assert_eq!(
             attachment_display_host(&third_party, &trusted).as_deref(),
-            Some("cdn.thirdparty.example")
+            Some("\u{2066}cdn.thirdparty.example\u{2069}")
         );
 
         let empty = sample_attachment(&[]);

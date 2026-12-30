@@ -1,4 +1,3 @@
-use nostrblue_protocol::CompactSortExt;
 use crate::components::icons::{
     ChevronDownIcon, ChevronRightAltIcon, InfoIcon, RefreshIcon, TrashIcon, WalletIcon, XIcon,
 };
@@ -6,9 +5,13 @@ use crate::stores::cashu;
 use crate::stores::cashu::{
     normalize_mint_url, MintInfoDisplay, ProofState, TokenData, WalletTokensStoreStoreExt,
 };
-use crate::utils::format_sats_with_separator;
 use dioxus::prelude::*;
-use std::collections::HashMap;
+use nostrblue_protocol::cashu_types::{
+    cashu_unit_sort_key, format_cashu_amount, format_cashu_unit_label, is_auth_unit,
+    normalize_cashu_unit,
+};
+use nostrblue_protocol::CompactSortExt;
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
 #[component]
@@ -28,20 +31,58 @@ fn MintRow(
     let mut mint_info_loading = use_signal(|| false);
     let mut mint_info_error = use_signal(|| Option::<String>::None);
 
-    let spendable_balance: u64 = tokens_for_mint
+    let mut per_unit_map: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    for token in tokens_for_mint.iter() {
+        let unit = normalize_cashu_unit(&token.unit);
+        if is_auth_unit(&unit) {
+            continue;
+        }
+        let spendable = token
+            .proofs
+            .iter()
+            .filter(|p| p.state == ProofState::Unspent)
+            .map(|p| p.amount)
+            .fold(0u64, u64::saturating_add);
+        let pending = token
+            .proofs
+            .iter()
+            .filter(|p| p.state.is_pending())
+            .map(|p| p.amount)
+            .fold(0u64, u64::saturating_add);
+        if spendable > 0 || pending > 0 {
+            let entry = per_unit_map.entry(unit).or_insert((0, 0));
+            entry.0 = entry.0.saturating_add(spendable);
+            entry.1 = entry.1.saturating_add(pending);
+        }
+    }
+    let mut unit_balances: Vec<(String, u64, u64)> = per_unit_map
+        .into_iter()
+        .map(|(u, (s, p))| (u, s, p))
+        .collect();
+    unit_balances.sort_compact_by(|a, b| {
+        cashu_unit_sort_key(&a.0)
+            .cmp(&cashu_unit_sort_key(&b.0))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    let funded_spendable: Vec<(String, u64)> = unit_balances
         .iter()
-        .filter(|t| t.unit == "sat")
-        .flat_map(|t| &t.proofs)
-        .filter(|p| p.state == ProofState::Unspent)
-        .map(|p| p.amount)
-        .fold(0u64, u64::saturating_add);
-    let pending_balance: u64 = tokens_for_mint
+        .filter(|(_, s, _)| *s > 0)
+        .map(|(u, s, _)| (u.clone(), *s))
+        .collect();
+    let pending_units: Vec<(String, u64)> = unit_balances
         .iter()
-        .filter(|t| t.unit == "sat")
-        .flat_map(|t| &t.proofs)
-        .filter(|p| p.state.is_pending())
-        .map(|p| p.amount)
-        .fold(0u64, u64::saturating_add);
+        .filter(|(_, _, p)| *p > 0)
+        .map(|(u, _, p)| (u.clone(), *p))
+        .collect();
+    let primary_balance_str = funded_spendable
+        .first()
+        .map(|(u, amt)| format_cashu_amount(*amt, u))
+        .unwrap_or_else(|| format_cashu_amount(0, "sat"));
+    let secondary_balances: Vec<String> = funded_spendable
+        .iter()
+        .skip(1)
+        .map(|(u, amt)| format_cashu_amount(*amt, u))
+        .collect();
     let proof_count: usize = tokens_for_mint
         .iter()
         .flat_map(|t| &t.proofs)
@@ -64,13 +105,26 @@ fn MintRow(
                     div { class: "text-xs text-muted-foreground mt-0.5 tabular-nums", "{proof_count} proofs" }
                 }
                 div { class: "flex items-center gap-3 shrink-0",
-                    div { class: "text-right",
-                        div { class: "font-bold text-sm text-foreground tabular-nums",
-                            "{format_sats_with_separator(spendable_balance)} sats"
+                    div { class: "text-right space-y-0.5",
+                        div { class: "font-bold text-sm text-foreground font-mono tabular-nums",
+                            "{primary_balance_str}"
                         }
-                        if pending_balance > 0 {
-                            div { class: "text-[11px] text-amber-600 dark:text-amber-400 tabular-nums",
-                                "+{format_sats_with_separator(pending_balance)} pending"
+                        if !secondary_balances.is_empty() {
+                            div { class: "flex flex-wrap justify-end gap-1",
+                                for extra in secondary_balances.iter() {
+                                    span {
+                                        key: "mint-bal-{mint_url}-{extra}",
+                                        class: "px-1.5 py-0.5 rounded-full bg-muted text-[10px] font-semibold font-mono tabular-nums text-foreground",
+                                        "+ {extra}"
+                                    }
+                                }
+                            }
+                        }
+                        for (p_unit, p_amt) in pending_units.iter() {
+                            div {
+                                key: "mint-pend-{mint_url}-{p_unit}",
+                                class: "text-[11px] text-amber-600 dark:text-amber-400 font-mono tabular-nums",
+                                "+{format_cashu_amount(*p_amt, p_unit)} pending"
                             }
                         }
                     }
@@ -98,44 +152,44 @@ fn MintRow(
                             key: "{token.event_id}",
                             class: if i > 0 { "border-t border-border/50 px-4 py-3" } else { "px-4 py-3" },
                             div { class: "flex items-start justify-between mb-2",
-                                div { class: "text-xs font-medium text-muted-foreground", "Token Event" }
+                                div { class: "flex items-center gap-1.5 text-xs font-medium text-muted-foreground",
+                                    span { "Token Event" }
+                                    if normalize_cashu_unit(&token.unit) != "sat" {
+                                        span { class: "px-1.5 py-0.5 rounded bg-muted text-foreground font-mono text-[10px] font-semibold",
+                                            "{format_cashu_unit_label(&token.unit)}"
+                                        }
+                                    }
+                                }
                                 div { class: "text-xs font-mono text-muted-foreground",
                                     "{truncate_string(&token.event_id, 12)}…"
                                 }
                             }
                             div { class: "space-y-1.5",
-                                {
-                                    let unit_label = if token.unit == "sat" {
-                                        "sats"
-                                    } else {
-                                        token.unit.as_str()
-                                    };
-                                    rsx! {
-                                        for (proof_idx, proof) in token.proofs.iter().enumerate() {
-                                            div {
-                                                key: "{proof_idx}",
-                                                class: "bg-muted/40 border border-border/50 rounded-xl p-2.5 text-xs",
-                                                div { class: "flex justify-between items-center gap-2",
-                                                    div { class: "font-mono text-muted-foreground flex items-center gap-1.5",
-                                                        span { "Proof #{proof_idx + 1}" }
-                                                        if proof.state != ProofState::Unspent {
-                                                            span { class: "px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-600 dark:text-amber-400 font-sans text-[10px] font-medium",
-                                                                {match proof.state {
-                                                                    ProofState::Unspent => "Unspent",
-                                                                    ProofState::Pending => "Pending",
-                                                                    ProofState::Reserved => "Reserved",
-                                                                    ProofState::PendingSpent => "Pending Spent",
-                                                                    ProofState::Spent => "Spent",
-                                                                }}
-                                                            }
-                                                        }
+                                for (proof_idx, proof) in token.proofs.iter().enumerate() {
+                                    div {
+                                        key: "{proof_idx}",
+                                        class: "bg-muted/40 border border-border/50 rounded-xl p-2.5 text-xs",
+                                        div { class: "flex justify-between items-center gap-2",
+                                            div { class: "font-mono text-muted-foreground flex items-center gap-1.5",
+                                                span { "Proof #{proof_idx + 1}" }
+                                                if proof.state != ProofState::Unspent {
+                                                    span { class: "px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-600 dark:text-amber-400 font-sans text-[10px] font-medium",
+                                                        {match proof.state {
+                                                            ProofState::Unspent => "Unspent",
+                                                            ProofState::Pending => "Pending",
+                                                            ProofState::Reserved => "Reserved",
+                                                            ProofState::PendingSpent => "Pending Spent",
+                                                            ProofState::Spent => "Spent",
+                                                        }}
                                                     }
-                                                    div { class: "font-bold text-foreground tabular-nums", "{proof.amount} {unit_label}" }
-                                                }
-                                                div { class: "mt-1 text-muted-foreground truncate font-mono text-[11px]",
-                                                    "ID: {&proof.id}"
                                                 }
                                             }
+                                            div { class: "font-bold text-foreground font-mono tabular-nums",
+                                                "{format_cashu_amount(proof.amount, &token.unit)}"
+                                            }
+                                        }
+                                        div { class: "mt-1 text-muted-foreground truncate font-mono text-[11px]",
+                                            "ID: {&proof.id}"
                                         }
                                     }
                                 }
@@ -146,14 +200,9 @@ fn MintRow(
                                     .iter()
                                     .map(|p| p.amount)
                                     .fold(0u64, u64::saturating_add);
-                                let unit_label = if token.unit == "sat" {
-                                    "sats"
-                                } else {
-                                    token.unit.as_str()
-                                };
                                 rsx! {
-                                    div { class: "mt-2.5 text-xs text-muted-foreground tabular-nums",
-                                        "Total: {token_total} {unit_label} · {token.proofs.len()} proofs"
+                                    div { class: "mt-2.5 text-xs text-muted-foreground font-mono tabular-nums",
+                                        "Total: {format_cashu_amount(token_total, &token.unit)} · {token.proofs.len()} proofs"
                                     }
                                 }
                             }
@@ -215,6 +264,28 @@ fn MintRow(
                                             span { class: "text-muted-foreground", "NUTs: " }
                                             span { class: "font-mono text-foreground",
                                                 {info.supported_nuts.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(", ")}
+                                            }
+                                        }
+                                    }
+                                    {
+                                        let units: Vec<String> = info
+                                            .supported_units
+                                            .iter()
+                                            .map(|u| normalize_cashu_unit(u))
+                                            .filter(|u| !is_auth_unit(u))
+                                            .collect();
+                                        rsx! {
+                                            if !units.is_empty() {
+                                                div { class: "flex flex-wrap items-center gap-1 text-xs",
+                                                    span { class: "text-muted-foreground", "Units:" }
+                                                    for u in units.iter() {
+                                                        span {
+                                                            key: "info-unit-{mint_url}-{u}",
+                                                            class: "px-1.5 py-0.5 rounded-full border border-border bg-background font-mono text-[11px] font-semibold text-foreground",
+                                                            "{format_cashu_unit_label(u)}"
+                                                        }
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -300,10 +371,16 @@ fn MintRow(
                                             }
                                             match outcome {
                                                 Ok((count, amount)) if count > 0 => {
+                                                    let summary = if amount > 0 {
+                                                        format!(
+                                                            "Cleaned {count} proofs ({})",
+                                                            format_cashu_amount(amount, "sat")
+                                                        )
+                                                    } else {
+                                                        format!("Cleaned {count} spent proof(s)")
+                                                    };
                                                     let _ = cleanup_message.try_write().map(|mut w| {
-                                                        *w = Some(format!(
-                                                            "Cleaned {count} proofs ({amount} sats)"
-                                                        ));
+                                                        *w = Some(summary);
                                                     });
                                                 }
                                                 Ok(_) => {
@@ -444,23 +521,38 @@ pub fn TokenList() -> Element {
             .map(|(mint_url, tokens_vec)| (mint_url, Rc::new(tokens_vec)))
             .collect();
         sorted_mints.sort_compact_by(|a, b| {
-            let balance_a: u64 = a
-                .1
-                .iter()
-                .filter(|t| t.unit == "sat")
-                .flat_map(|t| &t.proofs)
-                .filter(|p| p.state == ProofState::Unspent)
-                .map(|p| p.amount)
-                .fold(0u64, u64::saturating_add);
-            let balance_b: u64 = b
-                .1
-                .iter()
-                .filter(|t| t.unit == "sat")
-                .flat_map(|t| &t.proofs)
-                .filter(|p| p.state == ProofState::Unspent)
-                .map(|p| p.amount)
-                .fold(0u64, u64::saturating_add);
-            balance_b.cmp(&balance_a).then_with(|| a.0.cmp(&b.0))
+            let key = |tokens: &[TokenData]| -> (bool, u64, usize) {
+                let mut sat_balance = 0u64;
+                let mut non_sat_units: std::collections::BTreeSet<String> =
+                    std::collections::BTreeSet::new();
+                for t in tokens {
+                    let u = normalize_cashu_unit(&t.unit);
+                    if is_auth_unit(&u) {
+                        continue;
+                    }
+                    let sum: u64 = t
+                        .proofs
+                        .iter()
+                        .filter(|p| p.state == ProofState::Unspent)
+                        .map(|p| p.amount)
+                        .fold(0u64, u64::saturating_add);
+                    if sum > 0 {
+                        if u == "sat" {
+                            sat_balance = sat_balance.saturating_add(sum);
+                        } else {
+                            non_sat_units.insert(u);
+                        }
+                    }
+                }
+                let has_any = sat_balance > 0 || !non_sat_units.is_empty();
+                (has_any, sat_balance, non_sat_units.len())
+            };
+            let ka = key(&a.1);
+            let kb = key(&b.1);
+            kb.0.cmp(&ka.0)
+                .then_with(|| kb.1.cmp(&ka.1))
+                .then_with(|| kb.2.cmp(&ka.2))
+                .then_with(|| a.0.cmp(&b.0))
         });
         sorted_mints
     });

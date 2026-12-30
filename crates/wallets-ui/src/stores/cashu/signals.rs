@@ -2,9 +2,75 @@
 //!
 //! All Dioxus GlobalSignal definitions for wallet state management.
 use super::types::*;
+use crate::stores::entity_store::{EntityMap, EntityStoreExt, GlobalEntityStore};
 use dioxus::prelude::*;
 use dioxus_stores::GlobalStore;
-use std::collections::{HashMap, HashSet};
+use nostrblue_protocol::cashu_types::{
+    cashu_unit_sort_key, is_auth_unit, normalize_cashu_unit, CashuMintInfoDto,
+};
+use nostrblue_protocol::CompactSortExt;
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+/// Cached per-mint unit & NUT capability summary populated from `FetchMintInfo`
+/// (NUT-04 mint methods, NUT-05 melt methods, NUT-15 MPP methods).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MintCapabilities {
+    pub supported_units: Vec<String>,
+    pub mint_methods: Vec<(String, String)>,
+    pub melt_methods: Vec<(String, String)>,
+    pub mpp_methods: Vec<(String, String)>,
+    pub fetched_at: u64,
+}
+
+impl MintCapabilities {
+    pub fn from_mint_info_dto(info: &CashuMintInfoDto) -> Self {
+        Self {
+            supported_units: info.supported_units.clone(),
+            mint_methods: info.mint_methods.clone(),
+            melt_methods: info.melt_methods.clone(),
+            mpp_methods: info.mpp_methods.clone(),
+            fetched_at: crate::platform::timestamp::now_secs(),
+        }
+    }
+}
+
+/// O(1) per-mint reactive cache of mint unit/method capabilities keyed by
+/// normalized mint URL. Cleared on logout in `reset_wallet_state()`.
+pub static MINT_CAPABILITIES: GlobalEntityStore<String, MintCapabilities> =
+    Global::new(|| EntityMap::new(128));
+
+/// Record fresh mint capabilities into `MINT_CAPABILITIES` (no-op if unchanged
+/// besides `fetched_at` — wait: stamps latest `fetched_at` when data changes).
+pub fn set_mint_capabilities(mint_url: &str, info: &CashuMintInfoDto) {
+    if dioxus::core::Runtime::try_current().is_none() {
+        return;
+    }
+    let key = super::utils::normalize_mint_url(mint_url);
+    let next = MintCapabilities::from_mint_info_dto(info);
+    if let Some(prev) = MINT_CAPABILITIES.resolve().peek_entry(&key)
+        && prev.supported_units == next.supported_units
+        && prev.mint_methods == next.mint_methods
+        && prev.melt_methods == next.melt_methods
+        && prev.mpp_methods == next.mpp_methods
+    {
+        return;
+    }
+    MINT_CAPABILITIES.resolve().insert_entry(key, next);
+}
+
+/// Reactively read cached capabilities for `mint_url` (O(1) per-mint subscription).
+pub fn get_mint_capabilities(mint_url: &str) -> Option<MintCapabilities> {
+    dioxus::core::Runtime::try_current()?;
+    let key = super::utils::normalize_mint_url(mint_url);
+    MINT_CAPABILITIES.resolve().get_tracked(&key)
+}
+
+/// Non-reactively peek cached capabilities for `mint_url` (for async store paths).
+pub fn peek_mint_capabilities(mint_url: &str) -> Option<MintCapabilities> {
+    dioxus::core::Runtime::try_current()?;
+    let key = super::utils::normalize_mint_url(mint_url);
+    MINT_CAPABILITIES.resolve().peek_entry(&key)
+}
 /// Global signal for wallet state (privkey, mints list)
 pub static WALLET_STATE: GlobalSignal<Option<WalletState>> = Signal::global(|| None);
 /// Global store for tokens (NIP-60 token events)
@@ -193,12 +259,13 @@ pub async fn persist_single_in_flight_request(
 }
 /// Compute `(available, pending)` satoshi balances from wallet token events.
 ///
-/// Strictly filters to `token.unit == "sat"` so multi-unit mint tokens (e.g. `msat`,
-/// `usd`) never inflate satoshi balances, and uses saturating addition.
+/// Strictly filters to satoshi tokens (`token.unit.eq_ignore_ascii_case("sat")`) so multi-unit
+/// mint tokens (e.g. `msat`, `usd`) never inflate satoshi balances, and uses saturating addition.
+#[cfg(test)]
 pub(crate) fn compute_sat_balances(tokens: &[super::types::TokenData]) -> (u64, u64) {
     tokens
         .iter()
-        .filter(|t| t.unit == "sat")
+        .filter(|t| normalize_cashu_unit(&t.unit) == "sat")
         .flat_map(|t| &t.proofs)
         .fold((0u64, 0u64), |(avail, pend), proof| {
             if proof.state.is_spendable() {
@@ -210,35 +277,95 @@ pub(crate) fn compute_sat_balances(tokens: &[super::types::TokenData]) -> (u64, 
             }
         })
 }
-/// Atomically update tokens and recalculate balance
+
+/// Compute full multi-unit `WalletBalances` from wallet token events.
 ///
-/// Holds WALLET_TOKENS lock during entire operation and updates
-/// WALLET_BALANCES before releasing, preventing race conditions.
-/// Following CDK pattern: balance is always computed from proof state.
+/// Top-level `total` / `available` / `pending` are strictly `"sat"`. Every non-`auth`
+/// currency unit with a non-zero total is recorded in `by_unit`, deterministically
+/// ordered by `cashu_unit_sort_key`.
+pub(crate) fn compute_all_unit_balances(
+    tokens: &[super::types::TokenData],
+) -> crate::stores::cashu_cdk_bridge::WalletBalances {
+    let mut totals: HashMap<String, (u64, u64)> = HashMap::new();
+    for token in tokens {
+        let unit = normalize_cashu_unit(&token.unit);
+        if is_auth_unit(&unit) {
+            continue;
+        }
+        let entry = totals.entry(unit).or_insert((0, 0));
+        for proof in &token.proofs {
+            if proof.state.is_spendable() {
+                entry.0 = entry.0.saturating_add(proof.amount);
+            } else if proof.state.is_pending() {
+                entry.1 = entry.1.saturating_add(proof.amount);
+            }
+        }
+    }
+    let (sat_avail, sat_pend) = totals.get("sat").copied().unwrap_or((0, 0));
+    let mut by_unit: Vec<crate::stores::cashu_cdk_bridge::UnitBalance> = totals
+        .into_iter()
+        .filter_map(|(unit, (available, pending))| {
+            let total = available.saturating_add(pending);
+            if total == 0 {
+                return None;
+            }
+            Some(crate::stores::cashu_cdk_bridge::UnitBalance {
+                unit,
+                total,
+                available,
+                pending,
+            })
+        })
+        .collect();
+    by_unit.sort_compact_by_key(|b| cashu_unit_sort_key(&b.unit));
+    crate::stores::cashu_cdk_bridge::WalletBalances {
+        total: sat_avail.saturating_add(sat_pend),
+        available: sat_avail,
+        pending: sat_pend,
+        by_unit,
+    }
+}
+
+pub(super) fn non_sat_available_map(
+    balances: &crate::stores::cashu_cdk_bridge::WalletBalances,
+) -> BTreeMap<String, u64> {
+    balances
+        .by_unit
+        .iter()
+        .filter(|b| b.unit != "sat" && !is_auth_unit(&b.unit) && b.available > 0)
+        .map(|b| (b.unit.clone(), b.available))
+        .collect()
+}
+
+/// Atomically update tokens and recalculate multi-unit balances.
+///
+/// Drops the `WALLET_TOKENS` write lock BEFORE updating `WALLET_BALANCES` and
+/// `CACHED_WALLET_BALANCES` to prevent nested signal borrow conflicts.
 ///
 /// Safety: Mutates a copy first; only replaces on success (no partial mutation on error).
 pub fn atomic_token_update<F>(mutate_fn: F) -> Result<u64, String>
 where
     F: FnOnce(&mut Vec<super::types::TokenData>) -> Result<(), String>,
 {
-    let store = WALLET_TOKENS.resolve();
-    let mut data = store.data();
-    let mut tokens_write = data.write();
-    let mut working_copy = tokens_write.clone();
-    mutate_fn(&mut working_copy)?;
-    *tokens_write = working_copy;
-    let (available, pending) = compute_sat_balances(&tokens_write);
-    *crate::stores::cashu_cdk_bridge::WALLET_BALANCES.write() =
-        crate::stores::cashu_cdk_bridge::WalletBalances {
-            total: available.saturating_add(pending),
-            available,
-            pending,
-        };
+    let next_balances = {
+        let store = WALLET_TOKENS.resolve();
+        let mut data = store.data();
+        let mut tokens_write = data.write();
+        let mut working_copy = tokens_write.clone();
+        mutate_fn(&mut working_copy)?;
+        *tokens_write = working_copy;
+        compute_all_unit_balances(&tokens_write)
+    };
+    let available = next_balances.available;
+    if *crate::stores::cashu_cdk_bridge::WALLET_BALANCES.peek() != next_balances {
+        *crate::stores::cashu_cdk_bridge::WALLET_BALANCES.write() = next_balances.clone();
+    }
     if matches!(
         *WALLET_STATUS.peek(),
         WalletStatus::Ready | WalletStatus::Recovering
     ) {
-        nostrblue_core::stores::wallet_balance_cache::update_cashu_sats(available);
+        let other_units = non_sat_available_map(&next_balances);
+        nostrblue_core::stores::wallet_balance_cache::update_cashu_balances(available, other_units);
     }
     Ok(available)
 }
@@ -266,22 +393,22 @@ pub fn atomic_token_replace(
 /// token mutations. Use this function for explicit balance refresh; use
 /// atomic_token_update/atomic_token_replace for transactional token changes.
 pub fn update_wallet_balances() {
-    let store = WALLET_TOKENS.resolve();
-    let data = store.data();
-    let tokens = data.read();
-    let (available, pending) = compute_sat_balances(&tokens);
-    let total = available.saturating_add(pending);
-    *crate::stores::cashu_cdk_bridge::WALLET_BALANCES.write() =
-        crate::stores::cashu_cdk_bridge::WalletBalances {
-            total,
-            available,
-            pending,
-        };
+    let next_balances = {
+        let store = WALLET_TOKENS.resolve();
+        let data = store.data();
+        let tokens = data.peek();
+        compute_all_unit_balances(&tokens)
+    };
+    let available = next_balances.available;
+    if *crate::stores::cashu_cdk_bridge::WALLET_BALANCES.peek() != next_balances {
+        *crate::stores::cashu_cdk_bridge::WALLET_BALANCES.write() = next_balances.clone();
+    }
     if matches!(
         *WALLET_STATUS.peek(),
         WalletStatus::Ready | WalletStatus::Recovering
     ) {
-        nostrblue_core::stores::wallet_balance_cache::update_cashu_sats(available);
+        let other_units = non_sat_available_map(&next_balances);
+        nostrblue_core::stores::wallet_balance_cache::update_cashu_balances(available, other_units);
     }
 }
 /// Load in-flight melt requests from IndexedDB (call on startup)
@@ -542,6 +669,7 @@ pub fn reset_wallet_state() {
     *crate::stores::cashu_cdk_bridge::WALLET_BALANCES.write() =
         crate::stores::cashu_cdk_bridge::WalletBalances::default();
     *TERMS_ACCEPTED.write() = None;
+    MINT_CAPABILITIES.resolve().clear_entries();
     MINT_OPERATION_LOCK.write().clear();
     PROOF_EVENT_MAP
         .write()
@@ -597,7 +725,7 @@ pub fn find_mint_quote(quote_id: &str) -> Option<MintQuoteInfo> {
     PENDING_MINT_QUOTES
         .resolve()
         .data()
-        .read()
+        .peek()
         .iter()
         .find(|q| q.quote_id == quote_id)
         .cloned()
@@ -659,6 +787,19 @@ mod tests {
         ];
 
         assert_eq!(compute_sat_balances(&tokens), (100, 90));
+
+        let multi = super::compute_all_unit_balances(&tokens);
+        assert_eq!(multi.available, 100);
+        assert_eq!(multi.pending, 90);
+        assert_eq!(multi.total, 190);
+        assert_eq!(multi.by_unit.len(), 3);
+        assert_eq!(multi.by_unit[0].unit, "sat");
+        assert_eq!(multi.by_unit[1].unit, "msat");
+        assert_eq!(multi.by_unit[1].available, 50_000);
+        assert_eq!(multi.by_unit[1].pending, 10_000);
+        assert_eq!(multi.by_unit[2].unit, "usd");
+        assert_eq!(multi.by_unit[2].available, 500);
+        assert_eq!(multi.by_unit[2].pending, 0);
     }
 
     #[test]

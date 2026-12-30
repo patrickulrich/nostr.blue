@@ -6,6 +6,7 @@
 //! `tokio::task::spawn_blocking` backed by encrypted workspace SQLite
 //! ([`native_store::NativeMarmotStore`]) on native Desktop & Android targets.
 
+pub mod facade;
 pub mod mdk_facade;
 pub mod mdk_storage;
 #[cfg(not(target_arch = "wasm32"))]

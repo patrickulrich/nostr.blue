@@ -66,8 +66,8 @@ fn snapshot_fingerprint(
     validated_tree_marker: &Option<Vec<u8>>,
     openmls_values: &BTreeMap<Vec<u8>, Vec<u8>>,
     messages: &Option<Vec<MessageRecord>>,
+    message_insert_orders: &Option<Vec<(Vec<u8>, u64)>>,
     queued_outbound_intents: &Option<Vec<QueuedOutboundIntent>>,
-    pending_application_events: &Option<Vec<StoredPendingAppEvent>>,
 ) -> StorageResult<[u8; 32]> {
     let encoded = rmp_serde::to_vec_named(&(
         group,
@@ -75,12 +75,12 @@ fn snapshot_fingerprint(
         validated_tree_marker,
         openmls_values,
         messages,
+        message_insert_orders,
         queued_outbound_intents,
-        pending_application_events,
     ))
     .map_err(|e| StorageError::Serialization(format!("snapshot fingerprint encode failed: {e}")))?;
     let mut hasher = Sha256::new();
-    hasher.update(b"nostrblue-mdk-snapshot-fp-v2");
+    hasher.update(b"nostrblue-mdk-snapshot-fp-v3");
     hasher.update((encoded.len() as u64).to_be_bytes());
     hasher.update(&encoded);
     Ok(hasher.finalize().into())
@@ -639,18 +639,33 @@ impl MessageStorage for MarmotEngineStorage {
         state.ensure_writable()?;
         let gid = record.group_id.as_slice();
         state.save_group_for_tx(gid);
+        let is_new = !state
+            .groups
+            .get(gid)
+            .is_some_and(|p| p.messages.iter().any(|m| m.id == record.id));
+        let allocated_order = if is_new {
+            state.save_account_for_tx();
+            let order = state.account.next_message_insert_order.max(1);
+            state.account.next_message_insert_order = order.saturating_add(1);
+            state.mark_account_dirty();
+            Some(order)
+        } else {
+            None
+        };
         let partition = state.groups.entry(gid.to_vec()).or_default();
         if let Some(existing) = partition.messages.iter_mut().find(|m| m.id == record.id) {
             *existing = record.clone();
         } else {
-            let order = partition.next_message_insert_order;
-            partition.next_message_insert_order = order.saturating_add(1);
+            let order = allocated_order.unwrap_or_else(|| partition.next_message_insert_order.max(1));
+            partition.next_message_insert_order =
+                partition.next_message_insert_order.max(order.saturating_add(1));
             partition
                 .message_insert_orders
                 .insert(record.id.as_slice().to_vec(), order);
             partition.messages.push(record.clone());
         }
         state.mark_group_dirty(gid);
+        state.bump_group_write(gid, false);
         Ok(())
     }
 
@@ -686,6 +701,7 @@ impl MessageStorage for MarmotEngineStorage {
             partition.pending_application_authority.remove(id.as_slice());
         }
         state.mark_group_dirty(&gid);
+        state.bump_group_write(&gid, false);
         Ok(())
     }
 
@@ -1097,11 +1113,17 @@ impl MessageStorage for MarmotEngineStorage {
         group_id: &GroupId,
     ) -> StorageResult<Vec<GroupStateCheckpointRef>> {
         let state = self.lock()?;
-        Ok(state
+        let mut list: Vec<GroupStateCheckpointRef> = state
             .group_anchors
             .get(group_id.as_slice())
             .map(|a| a.checkpoints.values().map(|c| c.meta.clone()).collect())
-            .unwrap_or_default())
+            .unwrap_or_default();
+        list.sort_by(|a, b| {
+            a.resulting_epoch
+                .cmp(&b.resulting_epoch)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(list)
     }
 
     fn release_group_state_checkpoint(
@@ -1112,18 +1134,19 @@ impl MessageStorage for MarmotEngineStorage {
         let mut state = self.lock()?;
         state.ensure_writable()?;
         let gid = group_id.as_slice();
-        if state
+        if !state
             .group_anchors
             .get(gid)
             .is_some_and(|a| a.checkpoints.contains_key(checkpoint_id))
         {
-            state.save_group_anchors_for_tx(gid);
-            if let Some(anchors) = state.group_anchors.get_mut(gid) {
-                anchors.checkpoints.remove(checkpoint_id);
-            }
-            state.mark_group_anchors_dirty(gid);
-            state.bump_past_peel_gen();
+            return Err(StorageError::SnapshotMissing(checkpoint_id.to_owned()));
         }
+        state.save_group_anchors_for_tx(gid);
+        if let Some(anchors) = state.group_anchors.get_mut(gid) {
+            anchors.checkpoints.remove(checkpoint_id);
+        }
+        state.mark_group_anchors_dirty(gid);
+        state.bump_past_peel_gen();
         Ok(())
     }
 }
@@ -1145,16 +1168,30 @@ impl MarmotEngineStorage {
             return Err(StorageError::NotFound);
         };
         let messages = full.then(|| partition.messages.clone());
+        let message_insert_orders = full.then(|| {
+            partition
+                .messages
+                .iter()
+                .enumerate()
+                .map(|(idx, msg)| {
+                    let order = partition
+                        .message_insert_orders
+                        .get(msg.id.as_slice())
+                        .copied()
+                        .unwrap_or(idx as u64 + 1);
+                    (msg.id.as_slice().to_vec(), order)
+                })
+                .collect::<Vec<_>>()
+        });
         let queued_outbound_intents = full.then(|| partition.queued_outbound_intents.clone());
-        let pending_application_events = full.then(|| partition.pending_application_events.clone());
         let fp = snapshot_fingerprint(
             &group,
             &partition.convergence_policy,
             &partition.validated_tree_marker,
             &partition.openmls_group_values,
             &messages,
+            &message_insert_orders,
             &queued_outbound_intents,
-            &pending_application_events,
         )?;
         // Match `storage-sqlite`: skip rewrite & dirtying when identical bytes
         // are already stored under `name`.
@@ -1172,8 +1209,9 @@ impl MarmotEngineStorage {
             validated_tree_marker: partition.validated_tree_marker.clone(),
             openmls_group_values: partition.openmls_group_values.clone(),
             messages,
+            message_insert_orders,
             queued_outbound_intents,
-            pending_application_events,
+            pending_application_events: None,
             fingerprint: fp,
         };
         state.save_group_anchors_for_tx(gid);
@@ -1204,6 +1242,21 @@ impl MarmotEngineStorage {
             .cloned()
             .ok_or_else(|| StorageError::SnapshotMissing(name.to_owned()))?;
         state.save_group_for_tx(gid);
+        let mut max_restored_order = 0u64;
+        let mut allocated_legacy_orders: Vec<(Vec<u8>, u64)> = Vec::new();
+        if include_work_rows
+            && let Some(ref messages) = snap.messages
+            && snap.message_insert_orders.is_none()
+            && !messages.is_empty()
+        {
+            state.save_account_for_tx();
+            for msg in messages {
+                let order = state.account.next_message_insert_order.max(1);
+                state.account.next_message_insert_order = order.saturating_add(1);
+                allocated_legacy_orders.push((msg.id.as_slice().to_vec(), order));
+            }
+            state.mark_account_dirty();
+        }
         let partition = state.groups.get_mut(gid).ok_or(StorageError::NotFound)?;
         partition.group = Some(snap.group);
         partition.convergence_policy = snap.convergence_policy;
@@ -1212,20 +1265,47 @@ impl MarmotEngineStorage {
         if include_work_rows {
             if let Some(messages) = snap.messages {
                 partition.message_insert_orders.clear();
-                for (idx, msg) in messages.iter().enumerate() {
-                    partition
-                        .message_insert_orders
-                        .insert(msg.id.as_slice().to_vec(), idx as u64 + 1);
+                if let Some(saved_orders) = snap.message_insert_orders {
+                    for (id_bytes, order) in saved_orders {
+                        max_restored_order = max_restored_order.max(order);
+                        partition.message_insert_orders.insert(id_bytes, order);
+                    }
+                } else {
+                    for (id_bytes, order) in allocated_legacy_orders {
+                        max_restored_order = max_restored_order.max(order);
+                        partition.message_insert_orders.insert(id_bytes, order);
+                    }
                 }
-                partition.next_message_insert_order = messages.len() as u64 + 1;
+                partition.next_message_insert_order = partition
+                    .next_message_insert_order
+                    .max(max_restored_order.saturating_add(1));
                 partition.messages = messages;
+                // MDK full-snapshot restore contract: never resurrect already-
+                // acknowledged outbox deliveries. Preserve surviving live outbox
+                // rows whose source message was restored, and prune rows whose
+                // source message was discarded by the rollback.
+                let restored_ids: BTreeSet<&[u8]> = partition
+                    .messages
+                    .iter()
+                    .map(|m| m.id.as_slice())
+                    .collect();
+                partition
+                    .pending_application_events
+                    .retain(|ev| restored_ids.contains(ev.message_id.as_slice()));
+                partition
+                    .pending_application_authority
+                    .retain(|msg_id, _| restored_ids.contains(msg_id.as_slice()));
             }
             if let Some(queued) = snap.queued_outbound_intents {
                 partition.queued_outbound_intents = queued;
             }
-            if let Some(pending) = snap.pending_application_events {
-                partition.pending_application_events = pending;
-            }
+        }
+        if max_restored_order > 0
+            && state.account.next_message_insert_order <= max_restored_order
+        {
+            state.save_account_for_tx();
+            state.account.next_message_insert_order = max_restored_order.saturating_add(1);
+            state.mark_account_dirty();
         }
         state.mark_group_dirty(gid);
         state.bump_mls_group_write(gid, true);

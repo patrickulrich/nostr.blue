@@ -23,6 +23,7 @@ use crate::stores::{cashu_cdk_bridge, nostr_client};
 use dioxus::prelude::*;
 use nostr::prelude::{Event, Filter, Kind};
 use nostrblue_protocol::cashu_types::{
+    cashu_unit_sort_key, format_cashu_amount, is_auth_unit, normalize_cashu_unit,
     CashuCurrencyUnit, CashuProofDto, CashuProofState, CashuWorkerRequest, CashuWorkerResponse,
 };
 use nostrblue_protocol::CompactSortExt;
@@ -174,16 +175,194 @@ pub fn get_mint_spendable_balance(mint_url: &str) -> u64 {
 }
 
 pub fn get_mint_unit_spendable_balance(mint_url: &str, unit: &str) -> u64 {
+    let norm_unit = normalize_cashu_unit(unit);
+    if is_auth_unit(&norm_unit) {
+        return 0;
+    }
     let store = WALLET_TOKENS.resolve();
     let data = store.data();
     let tokens = data.read();
     tokens
         .iter()
-        .filter(|t| mint_matches(&t.mint, mint_url) && t.unit == unit)
+        .filter(|t| mint_matches(&t.mint, mint_url) && normalize_cashu_unit(&t.unit) == norm_unit)
         .flat_map(|t| t.proofs.iter())
         .filter(|p| p.state == ProofState::Unspent)
         .map(|p| p.amount)
         .fold(0u64, |acc, amt| acc.saturating_add(amt))
+}
+
+/// Spendable balances grouped by normalized unit for a single mint, excluding
+/// NUT-22 `"auth"` and sorted by [`cashu_unit_sort_key`].
+pub fn get_mint_balances_by_unit(mint_url: &str) -> Vec<(String, u64)> {
+    let store = WALLET_TOKENS.resolve();
+    let data = store.data();
+    let tokens = data.read();
+    let mut totals: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
+    for token in tokens.iter().filter(|t| mint_matches(&t.mint, mint_url)) {
+        let unit = normalize_cashu_unit(&token.unit);
+        if is_auth_unit(&unit) {
+            continue;
+        }
+        let sum = token
+            .proofs
+            .iter()
+            .filter(|p| p.state == ProofState::Unspent)
+            .map(|p| p.amount)
+            .fold(0u64, u64::saturating_add);
+        if sum > 0 {
+            let entry = totals.entry(unit).or_insert(0);
+            *entry = entry.saturating_add(sum);
+        }
+    }
+    let mut list: Vec<(String, u64)> = totals.into_iter().collect();
+    list.sort_compact_by(|a, b| {
+        cashu_unit_sort_key(&a.0)
+            .cmp(&cashu_unit_sort_key(&b.0))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    list
+}
+
+/// Number of unspent proofs for a specific `(mint_url, unit)`.
+pub fn get_mint_unit_proof_count(mint_url: &str, unit: &str) -> usize {
+    let norm_unit = normalize_cashu_unit(unit);
+    let store = WALLET_TOKENS.resolve();
+    let data = store.data();
+    let tokens = data.read();
+    tokens
+        .iter()
+        .filter(|t| mint_matches(&t.mint, mint_url) && normalize_cashu_unit(&t.unit) == norm_unit)
+        .flat_map(|t| t.proofs.iter())
+        .filter(|p| p.state == ProofState::Unspent)
+        .count()
+}
+
+/// Unspent proof counts grouped by normalized unit for a single mint.
+pub fn get_mint_proof_counts_by_unit(mint_url: &str) -> Vec<(String, usize)> {
+    let store = WALLET_TOKENS.resolve();
+    let data = store.data();
+    let tokens = data.read();
+    let mut counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for token in tokens.iter().filter(|t| mint_matches(&t.mint, mint_url)) {
+        let unit = normalize_cashu_unit(&token.unit);
+        if is_auth_unit(&unit) {
+            continue;
+        }
+        let n = token
+            .proofs
+            .iter()
+            .filter(|p| p.state == ProofState::Unspent)
+            .count();
+        if n > 0 {
+            *counts.entry(unit).or_insert(0) += n;
+        }
+    }
+    let mut list: Vec<(String, usize)> = counts.into_iter().collect();
+    list.sort_compact_by(|a, b| {
+        cashu_unit_sort_key(&a.0)
+            .cmp(&cashu_unit_sort_key(&b.0))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    list
+}
+
+/// All spendable units known for a mint (union of held token units and cached
+/// `MINT_CAPABILITIES.supported_units`), excluding `"auth"` and sorted by
+/// [`cashu_unit_sort_key`]. Always returns at least `["sat"]`.
+pub fn get_mint_available_units(mint_url: &str) -> Vec<String> {
+    let mut set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    {
+        let store = WALLET_TOKENS.resolve();
+        let data = store.data();
+        let tokens = data.read();
+        for token in tokens.iter().filter(|t| mint_matches(&t.mint, mint_url)) {
+            let u = normalize_cashu_unit(&token.unit);
+            if !is_auth_unit(&u) {
+                set.insert(u);
+            }
+        }
+    }
+    if let Some(caps) = super::signals::get_mint_capabilities(mint_url) {
+        for u in caps.supported_units {
+            let norm = normalize_cashu_unit(&u);
+            if !is_auth_unit(&norm) {
+                set.insert(norm);
+            }
+        }
+    }
+    if set.is_empty() {
+        set.insert("sat".to_string());
+    }
+    let mut units: Vec<String> = set.into_iter().collect();
+    units.sort_compact_by(|a, b| {
+        cashu_unit_sort_key(a)
+            .cmp(&cashu_unit_sort_key(b))
+            .then_with(|| a.cmp(b))
+    });
+    units
+}
+
+/// Units the mint advertises for BOLT11 minting (NUT-04), falling back to
+/// [`get_mint_available_units`] if capabilities are not cached yet.
+pub fn get_mint_mintable_bolt11_units(mint_url: &str) -> Vec<String> {
+    if let Some(caps) = super::signals::get_mint_capabilities(mint_url) {
+        let mut units: Vec<String> = caps
+            .mint_methods
+            .iter()
+            .filter(|(method, _)| method == "bolt11")
+            .map(|(_, u)| normalize_cashu_unit(u))
+            .filter(|u| !is_auth_unit(u))
+            .collect();
+        units.sort_compact_by(|a, b| {
+            cashu_unit_sort_key(a)
+                .cmp(&cashu_unit_sort_key(b))
+                .then_with(|| a.cmp(b))
+        });
+        units.dedup();
+        if !units.is_empty() {
+            return units;
+        }
+    }
+    get_mint_available_units(mint_url)
+}
+
+/// Units spendable for Lightning melt (NUT-05) on `mint_url`: funded units on
+/// the mint (prioritized) intersected/augmented with advertised `melt_methods`.
+pub fn get_mint_meltable_units(mint_url: &str) -> Vec<String> {
+    let funded: Vec<String> = get_mint_balances_by_unit(mint_url)
+        .into_iter()
+        .map(|(u, _)| u)
+        .collect();
+    if let Some(caps) = super::signals::get_mint_capabilities(mint_url) {
+        let meltable: std::collections::BTreeSet<String> = caps
+            .melt_methods
+            .iter()
+            .filter(|(method, _)| method == "bolt11" || method == "bolt12")
+            .map(|(_, u)| normalize_cashu_unit(u))
+            .filter(|u| !is_auth_unit(u))
+            .collect();
+        if !meltable.is_empty() {
+            let mut filtered: Vec<String> = funded
+                .into_iter()
+                .filter(|u| meltable.contains(u))
+                .collect();
+            if filtered.is_empty() {
+                filtered = meltable.into_iter().collect();
+            }
+            filtered.sort_compact_by(|a, b| {
+                cashu_unit_sort_key(a)
+                    .cmp(&cashu_unit_sort_key(b))
+                    .then_with(|| a.cmp(b))
+            });
+            filtered.dedup();
+            return filtered;
+        }
+    }
+    if !funded.is_empty() {
+        funded
+    } else {
+        vec!["sat".to_string()]
+    }
 }
 
 pub fn get_mint_proof_count(mint_url: &str) -> usize {
@@ -219,7 +398,7 @@ pub async fn get_mint_info(mint_url: &str) -> Result<MintInfoDisplay, String> {
     let proxy_url = None;
 
     let mint_info = match engine_client::call_cashu_engine_str(CashuWorkerRequest::FetchMintInfo {
-        mint_url: normalized,
+        mint_url: normalized.clone(),
         read_only: true,
         proxy_url,
     })
@@ -232,6 +411,7 @@ pub async fn get_mint_info(mint_url: &str) -> Result<MintInfoDisplay, String> {
         }
         other => return Err(format!("Unexpected response fetching mint info: {other:?}")),
     };
+    super::signals::set_mint_capabilities(&normalized, &mint_info);
     Ok(MintInfoDisplay {
         name: mint_info.name,
         description: mint_info.description,
@@ -240,6 +420,10 @@ pub async fn get_mint_info(mint_url: &str) -> Result<MintInfoDisplay, String> {
         contact: mint_info.contact,
         motd: mint_info.motd,
         version: mint_info.version,
+        supported_units: mint_info.supported_units,
+        mint_methods: mint_info.mint_methods,
+        melt_methods: mint_info.melt_methods,
+        mpp_methods: mint_info.mpp_methods,
     })
 }
 
@@ -269,18 +453,23 @@ pub async fn backup_mint_counters(mint_url: &str) -> CashuResult<()> {
         log::debug!("No non-zero counters to backup for mint {}", mint_url);
         return Ok(());
     }
+    let normalized_mint = normalize_mint_url(mint_url);
     let backup = CounterBackup {
-        mint_url: mint_url.to_string(),
+        mint_url: normalized_mint.clone(),
         counters,
         created_at: now_secs(),
     };
-    let mut backups = COUNTER_BACKUPS.write();
-    if let Some(existing) = backups.iter_mut().find(|b| b.mint_url == mint_url) {
-        *existing = backup;
-        log::info!("Updated counter backup for mint {}", mint_url);
-    } else {
-        backups.push(backup);
-        log::info!("Created counter backup for mint {}", mint_url);
+    {
+        let mut backups = COUNTER_BACKUPS.write();
+        super::recovery::upsert_counter_backup(&mut backups, backup);
+    }
+    log::info!("Updated counter backup for mint {}", normalized_mint);
+    if let Err(e) = super::recovery::persist_counter_backups().await {
+        log::warn!(
+            "Failed to persist counter backup for {}: {}",
+            normalized_mint,
+            e
+        );
     }
     Ok(())
 }
@@ -288,8 +477,8 @@ pub async fn backup_mint_counters(mint_url: &str) -> CashuResult<()> {
 /// Restore keyset counters after re-adding a mint.
 pub async fn restore_mint_counters(mint_url: &str) -> CashuResult<()> {
     let backup = {
-        let backups = COUNTER_BACKUPS.read();
-        backups.iter().find(|b| b.mint_url == mint_url).cloned()
+        let backups = COUNTER_BACKUPS.peek();
+        super::recovery::find_counter_backup(&backups, mint_url).cloned()
     };
     let Some(backup) = backup else {
         log::debug!("No counter backup found for mint {}", mint_url);
@@ -353,18 +542,17 @@ pub async fn add_mint(mint_url: &str) -> Result<(), String> {
     validate_mint_for_wallet(&mint_url).await?;
     match check_keyset_collision(&mint_url).await {
         Ok(collisions) if !collisions.is_empty() => {
-            log::warn!(
-                "Keyset collision warning for {}: {} collision(s) detected.",
+            let details: Vec<String> = collisions
+                .iter()
+                .map(|c| format!("{} (conflicts with {})", c.keyset_id, c.existing_mint))
+                .collect();
+            let msg = format!(
+                "Cannot add mint {}: NUT-13 keyset ID collision detected with existing wallet mint(s): {}",
                 mint_url,
-                collisions.len()
+                details.join(", ")
             );
-            for collision in &collisions {
-                log::warn!(
-                    "  - Keyset {} already exists on {}",
-                    collision.keyset_id,
-                    collision.existing_mint
-                );
-            }
+            log::error!("{}", msg);
+            return Err(msg);
         }
         Ok(_) => {
             log::debug!("No keyset collisions detected for {}", mint_url);
@@ -525,6 +713,7 @@ pub async fn remove_mint(mint_url: &str) -> Result<(usize, u64), String> {
         let event_ids: Vec<String> = mint_tokens.iter().map(|t| t.event_id.clone()).collect();
         let amount: u64 = mint_tokens
             .iter()
+            .filter(|t| normalize_cashu_unit(&t.unit) == "sat")
             .flat_map(|t| &t.proofs)
             .map(|p| p.amount)
             .fold(0u64, |acc, amt| acc.saturating_add(amt));
@@ -552,10 +741,10 @@ pub async fn remove_mint(mint_url: &str) -> Result<(usize, u64), String> {
     publish_or_queue_wallet_snapshot(wallet_snapshot_event).await?;
     log::info!("Published or queued updated wallet event after mint removal");
     if !event_ids_to_delete.is_empty() {
-        let mut tags = Vec::new();
+        let mut parsed_ids = Vec::new();
         for event_id in &event_ids_to_delete {
             match nostr::event::EventId::parse(event_id) {
-                Ok(parsed) => tags.push(nostr::event::Tag::event(parsed)),
+                Ok(parsed) => parsed_ids.push(parsed),
                 Err(error) => {
                     log::debug!(
                         "Skipping non-Nostr token event ID {} during mint removal deletion tagging: {}",
@@ -565,13 +754,10 @@ pub async fn remove_mint(mint_url: &str) -> Result<(usize, u64), String> {
                 }
             }
         }
-        if !tags.is_empty() {
-            tags.push(nostr::event::Tag::custom("k", ["7375"]));
-            let deletion_builder = nostr::event::EventBuilder::new(
-                Kind::from(5),
-                format!("Removed mint: {}", normalized_mint_url),
-            )
-            .tags(tags);
+        if !parsed_ids.is_empty() {
+            let reason = format!("Removed mint: {}", normalized_mint_url);
+            let deletion_builder =
+                super::events::build_token_deletion_event_builder(&parsed_ids, &reason);
             if let Some(_client) = client.as_ref() {
                 match crate::stores::publish_queue::signing::sign_event_builder(
                     deletion_builder.clone(),
@@ -750,7 +936,8 @@ async fn reconcile_after_consolidation(
         .iter()
         .map(|(id, _)| id.clone())
         .collect();
-    if let Err(e) = super::signals::atomic_token_replace(replacement_tokens, &event_ids_to_replace)
+    if let Err(e) =
+        super::internal::replace_mint_tokens_atomically(replacement_tokens, &event_ids_to_replace)
     {
         log::error!("Failed to update WALLET_TOKENS after consolidation: {}", e);
     } else {
@@ -772,53 +959,46 @@ async fn reconcile_after_consolidation(
     Ok((proofs_after, after_amount))
 }
 
-/// Consolidate proofs for a mint via swap.
-pub async fn consolidate_proofs(mint_url: String) -> Result<ConsolidationResult, String> {
+/// Consolidate proofs for a single `(mint_url, unit)` pair via swap.
+pub async fn consolidate_proofs_unit(
+    mint_url: String,
+    unit: &str,
+) -> Result<ConsolidationResult, String> {
     let mint_url = normalize_mint_url(&mint_url);
-    log::info!("Consolidating proofs for mint: {}", mint_url);
+    let unit_str = normalize_cashu_unit(unit);
+    if is_auth_unit(&unit_str) {
+        return Err("NUT-22 auth proofs cannot be consolidated".to_string());
+    }
+    log::info!(
+        "Consolidating {} proofs for mint: {}",
+        unit_str,
+        mint_url
+    );
     let _lock_guard = try_acquire_mint_lock(&mint_url)
         .ok_or_else(|| format!("Another operation is in progress for mint: {}", mint_url))?;
     if !cashu_cdk_bridge::is_wallet_engine_ready() {
         return Err("Localstore not initialized - cannot safely persist proofs".to_string());
     }
-    let (ui_unspent_dtos, unit_str) = {
+    let ui_unspent_dtos = {
         let store = WALLET_TOKENS.resolve();
         let data = store.data();
-        let tokens = data.read();
-        let mint_tokens: Vec<_> = tokens
-            .iter()
-            .filter(|t| mint_matches(&t.mint, &mint_url))
-            .collect();
-        if mint_tokens.is_empty() {
-            return Err("No tokens found for this mint".to_string());
-        }
+        let tokens = data.peek();
         let mut unspent_dtos = Vec::new();
-        let mut detected_unit: Option<String> = None;
-        for token in &mint_tokens {
-            let token_unspent: Vec<&ProofData> = token
-                .proofs
-                .iter()
-                .filter(|p| p.state == ProofState::Unspent)
-                .collect();
-            if token_unspent.is_empty() {
-                continue;
-            }
-            if let Some(ref existing) = detected_unit {
-                if &token.unit != existing {
-                    return Err(format!(
-                        "Mixed units in mint proofs: '{}' and '{}' - cannot consolidate",
-                        existing, token.unit,
-                    ));
-                }
-            } else {
-                detected_unit = Some(token.unit.clone());
-            }
-            for proof in token_unspent {
+        for token in tokens
+            .iter()
+            .filter(|t| mint_matches(&t.mint, &mint_url) && normalize_cashu_unit(&t.unit) == unit_str)
+        {
+            for proof in token.proofs.iter().filter(|p| p.state == ProofState::Unspent) {
                 unspent_dtos.push(proof_data_to_dto(proof));
             }
         }
-        let unit = detected_unit.ok_or("No spendable proofs found to consolidate")?;
-        (unspent_dtos, unit)
+        if unspent_dtos.is_empty() {
+            return Err(format!(
+                "No spendable {} proofs found to consolidate",
+                unit_str
+            ));
+        }
+        unspent_dtos
     };
     let event_secrets_before = snapshot_mint_event_secrets(&mint_url, &unit_str);
     let currency_unit = CashuCurrencyUnit::from_unit_str(&unit_str);
@@ -827,8 +1007,14 @@ pub async fn consolidate_proofs(mint_url: String) -> Result<ConsolidationResult,
     let all_proofs: Vec<ProofData> = before_non_spent.unspent;
     let proofs_before = all_proofs.len();
     if proofs_before <= 8 {
-        log::info!("Wallet already optimized with {} proofs", proofs_before);
+        log::info!(
+            "Wallet already optimized for {} ({}) with {} proofs",
+            mint_url,
+            unit_str,
+            proofs_before
+        );
         return Ok(ConsolidationResult {
+            unit: unit_str,
             proofs_before,
             proofs_after: proofs_before,
             fee_paid: 0,
@@ -839,9 +1025,9 @@ pub async fn consolidate_proofs(mint_url: String) -> Result<ConsolidationResult,
         .map(|p| p.amount)
         .fold(0u64, |acc, amt| acc.saturating_add(amt));
     log::info!(
-        "Consolidating {} unspent proofs worth {} sats",
+        "Consolidating {} unspent proofs worth {}",
         proofs_before,
-        total_amount
+        format_cashu_amount(total_amount, &unit_str)
     );
     let tx_id = format!("swap_{}", uuid::Uuid::new_v4());
     let proof_secrets: Vec<String> = all_proofs.iter().map(|p| p.secret.clone()).collect();
@@ -850,6 +1036,7 @@ pub async fn consolidate_proofs(mint_url: String) -> Result<ConsolidationResult,
         mint_url: mint_url.clone(),
         proof_secrets,
         amount: total_amount,
+        unit: unit_str.clone(),
         operation_type: OperationType::Swap,
         created_at: now_secs(),
     };
@@ -862,11 +1049,11 @@ pub async fn consolidate_proofs(mint_url: String) -> Result<ConsolidationResult,
             .map(|p| p.amount)
             .fold(0u64, |acc, amt| acc.saturating_add(amt));
         log::debug!(
-            "Swapping batch {}/{} with {} proofs ({} sats)",
+            "Swapping batch {}/{} with {} proofs ({})",
             batch_idx + 1,
             total_batches,
             proof_batch.len(),
-            batch_amount
+            format_cashu_amount(batch_amount, &unit_str)
         );
         let batch_dtos: Vec<CashuProofDto> = proof_batch.iter().map(proof_data_to_dto).collect();
         if let Err(e) = engine_client::call_cashu_engine_str(CashuWorkerRequest::SwapProofs {
@@ -949,39 +1136,59 @@ pub async fn consolidate_proofs(mint_url: String) -> Result<ConsolidationResult,
     .await?;
     let fee_paid = total_amount.saturating_sub(after_amount);
     log::info!(
-        "Consolidation complete: {} -> {} proofs (fee paid: {} sats)",
+        "Consolidation complete ({}): {} -> {} proofs (fee paid: {})",
+        unit_str,
         proofs_before,
         proofs_after,
-        fee_paid
+        format_cashu_amount(fee_paid, &unit_str)
     );
     Ok(ConsolidationResult {
+        unit: unit_str,
         proofs_before,
         proofs_after,
         fee_paid,
     })
 }
 
+/// Consolidate proofs for a mint across its units (returning the primary unit result;
+/// prefer [`consolidate_proofs_unit`] for explicit single-unit consolidation).
+pub async fn consolidate_proofs(mint_url: String) -> Result<ConsolidationResult, String> {
+    let mint_url = normalize_mint_url(&mint_url);
+    let units: Vec<String> = get_mint_proof_counts_by_unit(&mint_url)
+        .into_iter()
+        .map(|(u, _)| u)
+        .collect();
+    if units.is_empty() {
+        return Err("No spendable proofs found to consolidate".to_string());
+    }
+    let mut primary: Option<ConsolidationResult> = None;
+    for unit in units {
+        let res = consolidate_proofs_unit(mint_url.clone(), &unit).await?;
+        if primary.is_none() || unit == "sat" {
+            primary = Some(res);
+        }
+    }
+    primary.ok_or_else(|| "No spendable proofs found to consolidate".to_string())
+}
+
+/// Consolidate all `(mint, unit)` buckets across all configured mints, returning
+/// one `(mint_url, ConsolidationResult)` entry per consolidated unit bucket.
 pub async fn consolidate_all_mints() -> Result<Vec<(String, ConsolidationResult)>, String> {
     let mints = get_mints();
     if mints.is_empty() {
         return Ok(vec![]);
     }
-    let futures: Vec<_> = mints
-        .iter()
-        .map(|mint| {
-            let mint = mint.clone();
-            async move {
-                let result = consolidate_proofs(mint.clone()).await;
-                (mint, result)
-            }
-        })
-        .collect();
-    let results = futures::future::join_all(futures).await;
     let mut output = Vec::new();
-    for (mint, result) in results {
-        match result {
-            Ok(r) => output.push((mint, r)),
-            Err(e) => log::warn!("Failed to consolidate {}: {}", mint, e),
+    for mint in mints {
+        let units: Vec<String> = get_mint_proof_counts_by_unit(&mint)
+            .into_iter()
+            .map(|(u, _)| u)
+            .collect();
+        for unit in units {
+            match consolidate_proofs_unit(mint.clone(), &unit).await {
+                Ok(r) => output.push((mint.clone(), r)),
+                Err(e) => log::warn!("Failed to consolidate {} ({}): {}", mint, unit, e),
+            }
         }
     }
     Ok(output)

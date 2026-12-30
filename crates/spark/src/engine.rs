@@ -1,29 +1,35 @@
 //! Core [`SparkWalletEngine`] facade wrapping `breez_sdk_spark::BreezSdk`
-//! with unified encrypted `SparkStoreEngine`, `EncryptedSessionStore`,
-//! event listener mapping, and proxy hygiene.
+//! with unified encrypted `SparkStoreEngine`, `EncryptedSparkTreeStore`,
+//! `EncryptedSessionStore`, event listener mapping, and proxy hygiene.
 
+use std::future::Future;
 use std::sync::Arc;
 
 use breez_sdk_spark::{
-    AutoOptimizationEvent, BreezSdk, EventListener, FeePolicy, GetInfoRequest, ListPaymentsRequest,
-    Network, OptimizationMode, OptimizeLeavesRequest, SdkBuilder, SdkEvent, Seed,
-    SyncWalletRequest, UpdateUserSettingsRequest,
+    AutoOptimizationEvent, BreezSdk, EventListener, FeePolicy, GetInfoRequest,
+    ImportUnilateralExitStateRequest, Network, OptimizationMode, OptimizeLeavesRequest,
+    PrebuiltBackend, SdkBuilder, SdkEvent, Seed, SyncWalletRequest, UpdateUserSettingsRequest,
 };
+use tokio::sync::Mutex;
 
 use crate::error::{SparkError, SparkResult};
 use crate::lightning_address;
 use crate::models::{
-    SparkEventSummary, SparkInitConfig, SparkLightningAddress, SparkNetwork, SparkOnchainSpeed,
-    SparkParsedInput, SparkPayOutcome, SparkPaymentRow, SparkSendPreview, SparkTokenHolding,
+    SparkCheckRecoverFundsResult, SparkClaimDepositQuote, SparkDepositMaxFee, SparkEventSummary,
+    SparkExitStateExport, SparkExitStateImportResult, SparkInitConfig, SparkLightningAddress,
+    SparkNetwork, SparkOnchainSpeed, SparkParsedInput, SparkPayOutcome, SparkPaymentRow,
+    SparkPaymentsPage, SparkPaymentsPageQuery, SparkPrepareRecoverFundsResult,
+    SparkRecoverFundsResult, SparkRecoverySelection, SparkSendPreview, SparkTokenHolding,
     SparkTransferAuth, SparkUnclaimedDeposit, SparkWalletSnapshot, SparkWithdrawOutcome,
-    SparkWithdrawQuote,
+    SparkWithdrawQuote, SPARK_INITIAL_PAYMENTS_PAGE_SIZE,
 };
-use crate::onchain::{self, deposit_to_ui};
-use crate::payments::{self, payment_to_row};
+use crate::onchain::{self, deposit_to_ui, exit_state_blob_key};
+use crate::payments::{self, payment_to_row, SendQuoteCache};
 pub use crate::seed::{derive_seed_64, spark_seed_fingerprint_8hex};
 use crate::session_crypto::EncryptedSessionStore;
 use crate::storage::{SparkBlobStore, SparkStoreEngine};
 use crate::tokens::format_token_amount;
+use crate::tree_store::{tree_store_blob_key, EncryptedSparkTreeStore};
 
 /// Derive the Spark compressed identity public key hex locally without connecting
 /// to the network (useful for authorizing Lightning Address transfers to a target key).
@@ -112,15 +118,121 @@ impl EventListener for ClosureEventListener {
     }
 }
 
+/// One-time migration from Wave 1's `{storage_key}_exit_state` auto-backup blob
+/// into [`EncryptedSparkTreeStore`].
+///
+/// - Fresh upgrade (`!tree_loaded_from_disk`): decrypt legacy blob (if present) and
+///   run `import_fn` (`sdk.import_unilateral_exit_state`), deleting the legacy blob
+///   ONLY after import succeeds so leaves & ancestor chains are durably saved first.
+/// - Already upgraded (`tree_loaded_from_disk`): best-effort delete any obsolete
+///   `{storage_key}_exit_state` blob without touching the live tree store.
+pub(crate) async fn migrate_legacy_exit_state_blob<P, F, Fut>(
+    seed_64: &[u8; 64],
+    storage_key: &str,
+    blob_store: &P,
+    tree_loaded_from_disk: bool,
+    import_fn: F,
+) where
+    P: SparkBlobStore,
+    F: FnOnce(String) -> Fut,
+    Fut: Future<Output = SparkResult<()>>,
+{
+    let legacy_key = exit_state_blob_key(storage_key);
+    if tree_loaded_from_disk {
+        if let Err(e) = blob_store.delete_blob(&legacy_key).await {
+            log::warn!("spark: failed cleaning up legacy exit state blob {legacy_key}: {e}");
+        }
+        return;
+    }
+
+    match onchain::load_legacy_exit_state_blob(seed_64, &legacy_key, blob_store).await {
+        Ok(Some(exit_state)) => match import_fn(exit_state).await {
+            Ok(()) => {
+                if let Err(e) = blob_store.delete_blob(&legacy_key).await {
+                    log::warn!(
+                        "spark: migrated legacy exit state into TreeStore but failed deleting {legacy_key}: {e}"
+                    );
+                }
+            }
+            Err(e) => {
+                log::warn!(
+                    "spark: failed migrating legacy unilateral exit state into TreeStore (preserving legacy blob): {e}"
+                );
+            }
+        },
+        Ok(None) => {}
+        Err(e) => {
+            log::warn!(
+                "spark: failed decrypting legacy unilateral exit state blob (continuing): {e}"
+            );
+        }
+    }
+}
+
 /// High-level connected Spark wallet engine.
 #[derive(Clone)]
 pub struct SparkWalletEngine {
     sdk: BreezSdk,
+    quote_cache: Arc<Mutex<SendQuoteCache>>,
+}
+
+fn build_sdk_config(init: &SparkInitConfig) -> SparkResult<breez_sdk_spark::Config> {
+    let mut cfg = breez_sdk_spark::default_config(init.network.into());
+    cfg.prefer_spark_over_lightning = false;
+    cfg.private_enabled_default = init.private_enabled_default;
+
+    // NB-M2: Explicit configurable auto-claim ceiling (safe default instead of SDK's 1 sat/vB).
+    cfg.max_deposit_claim_fee = init
+        .max_deposit_claim_fee
+        .unwrap_or_default()
+        .into_sdk_max_fee();
+
+    // NB-M5: Privacy-first default — keep Breez cloud real-time sync disabled unless explicitly opted in.
+    if !init.real_time_sync_enabled {
+        cfg.real_time_sync_server_url = None;
+    }
+
+    let api_key = init
+        .api_key
+        .as_ref()
+        .map(|k| k.trim().to_string())
+        .filter(|k| !k.is_empty());
+    if init.network == SparkNetwork::Mainnet && api_key.is_none() {
+        return Err(SparkError::MissingApiKey);
+    }
+    cfg.api_key = api_key;
+
+    if let Some(domain) = init
+        .lnurl_domain
+        .as_deref()
+        .map(|d| d.trim().to_string())
+        .filter(|d| !d.is_empty())
+    {
+        cfg.lnurl_domain = Some(domain);
+    }
+
+    // SOCKS5 proxy is strictly native-only (`grpc_client_wasm.rs` rejects `Some` on WASM).
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        cfg.proxy = init.proxy.as_ref().map(|p| breez_sdk_spark::ProxyConfig {
+            host: p.host.clone(),
+            port: p.port,
+            username: p.username.clone(),
+            password: p.password.clone(),
+        });
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        cfg.proxy = None;
+    }
+
+    Ok(cfg)
 }
 
 impl SparkWalletEngine {
-    /// Connect to Spark via `SdkBuilder::with_storage_backend(custom_storage(...))`
-    /// and `with_session_store(encrypted_session_store)`.
+    /// Connect to Spark via `SdkBuilder::with_storage_backend(PrebuiltBackend)`
+    /// (persisting both `SparkStoreEngine` and `EncryptedSparkTreeStore`) and
+    /// `with_session_store(encrypted_session_store)`.
     ///
     /// Never calls `breez_sdk_spark::init_logging()` so `nostr.blue`'s `tracing -> log`
     /// bridge remains undisturbed.
@@ -130,53 +242,25 @@ impl SparkWalletEngine {
         blob_store: Arc<P>,
     ) -> SparkResult<Self> {
         let seed_64 = derive_seed_64(&init.mnemonic)?;
-
-        let mut cfg = breez_sdk_spark::default_config(init.network.into());
-        cfg.prefer_spark_over_lightning = false;
-        cfg.private_enabled_default = init.private_enabled_default;
-
-        let api_key = init
-            .api_key
-            .as_ref()
-            .map(|k| k.trim().to_string())
-            .filter(|k| !k.is_empty());
-        if init.network == SparkNetwork::Mainnet && api_key.is_none() {
-            return Err(SparkError::MissingApiKey);
-        }
-        cfg.api_key = api_key;
-
-        if let Some(domain) = init
-            .lnurl_domain
-            .map(|d| d.trim().to_string())
-            .filter(|d| !d.is_empty())
-        {
-            cfg.lnurl_domain = Some(domain);
-        }
-
-        // SOCKS5 proxy is strictly native-only (`grpc_client_wasm.rs` rejects `Some` on WASM).
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            cfg.proxy = init.proxy.map(|p| breez_sdk_spark::ProxyConfig {
-                host: p.host,
-                port: p.port,
-                username: p.username,
-                password: p.password,
-            });
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            cfg.proxy = None;
-        }
+        let cfg = build_sdk_config(&init)?;
 
         let storage = Arc::new(
             SparkStoreEngine::open(seed_64.clone(), storage_key.clone(), blob_store.clone())
                 .await?,
         );
+        let tree_store = Arc::new(
+            EncryptedSparkTreeStore::open(
+                seed_64.clone(),
+                tree_store_blob_key(&storage_key),
+                blob_store.clone(),
+            )
+            .await?,
+        );
         let session_store = Arc::new(
             EncryptedSessionStore::open(
-                seed_64,
+                seed_64.clone(),
                 format!("{storage_key}_sessions"),
-                blob_store,
+                blob_store.clone(),
             )
             .await?,
         );
@@ -186,13 +270,52 @@ impl SparkWalletEngine {
             passphrase: None,
         };
 
+        // Wire encrypted `SparkStoreEngine` + `EncryptedSparkTreeStore` via `PrebuiltBackend`
+        // (keeping `token_output_store = None` to match upstream `SqliteBackend`), while
+        // keeping `.with_session_store(session_store)` untouched (different `SessionStore` trait
+        // adapted automatically by `SdkBuilder::with_session_store`).
+        let tree_store_dyn: Arc<dyn spark_wallet::TreeStore> = tree_store.clone();
+        let backend: Arc<dyn breez_sdk_spark::StorageBackend> = Arc::new(PrebuiltBackend::new(
+            storage,
+            Some(tree_store_dyn),
+            None,
+            None,
+        ));
+
         let sdk = SdkBuilder::new(cfg, seed)
-            .with_storage_backend(breez_sdk_spark::custom_storage(storage))
+            .with_storage_backend(backend)
             .with_session_store(session_store)
             .build()
             .await?;
 
-        Ok(Self { sdk })
+        // One-time migration from Wave 1 `{storage_key}_exit_state` auto-backup into
+        // `EncryptedSparkTreeStore`, followed by cleanup of the legacy blob.
+        let sdk_for_migration = sdk.clone();
+        migrate_legacy_exit_state_blob(
+            &seed_64,
+            &storage_key,
+            blob_store.as_ref(),
+            tree_store.was_loaded_from_disk(),
+            |exit_state| async move {
+                let resp = sdk_for_migration
+                    .import_unilateral_exit_state(ImportUnilateralExitStateRequest { exit_state })
+                    .await?;
+                log::info!(
+                    "spark: migrated legacy unilateral exit state into encrypted TreeStore (imported={}, skipped_foreign={}, skipped_conflicting={}, skipped_chains={})",
+                    resp.imported_leaves,
+                    resp.skipped_foreign_leaves,
+                    resp.skipped_conflicting_leaves,
+                    resp.skipped_chains,
+                );
+                Ok(())
+            },
+        )
+        .await;
+
+        Ok(Self {
+            sdk,
+            quote_cache: Arc::new(Mutex::new(SendQuoteCache::default())),
+        })
     }
 
     /// Access the underlying `BreezSdk` instance.
@@ -215,9 +338,10 @@ impl SparkWalletEngine {
         self.sdk.remove_event_listener(id).await
     }
 
-    /// Gracefully stop all SDK background tasks and clear listeners.
+    /// Gracefully stop all SDK background tasks and clear cached quotes.
     /// MUST be awaited before reconnecting under a new account or seed.
     pub async fn disconnect(&self) -> SparkResult<()> {
+        self.quote_cache.lock().await.clear();
         self.sdk.disconnect().await?;
         Ok(())
     }
@@ -228,7 +352,15 @@ impl SparkWalletEngine {
         Ok(())
     }
 
-    /// Build a complete UI-ready wallet snapshot.
+    /// Fetch one local page of Spark payments using an exact `limit + 1` probe.
+    pub async fn list_payments_page(
+        &self,
+        query: SparkPaymentsPageQuery,
+    ) -> SparkResult<SparkPaymentsPage> {
+        payments::list_payments_page(&self.sdk, query).await
+    }
+
+    /// Build a complete UI-ready wallet snapshot (head 50 payments + exact `payments_has_more`).
     pub async fn snapshot(&self, ensure_synced: bool) -> SparkResult<SparkWalletSnapshot> {
         let info = self
             .sdk
@@ -237,20 +369,13 @@ impl SparkWalletEngine {
             })
             .await?;
 
-        let payments_resp = self
-            .sdk
-            .list_payments(ListPaymentsRequest {
-                offset: Some(0),
-                limit: Some(100),
-                sort_ascending: Some(false),
+        let first_page = self
+            .list_payments_page(SparkPaymentsPageQuery {
+                offset: 0,
+                limit: SPARK_INITIAL_PAYMENTS_PAGE_SIZE,
                 ..Default::default()
             })
             .await?;
-        let payments: Vec<SparkPaymentRow> = payments_resp
-            .payments
-            .iter()
-            .map(payment_to_row)
-            .collect();
 
         let unclaimed_deposits = onchain::list_unclaimed_deposits(&self.sdk)
             .await
@@ -290,7 +415,8 @@ impl SparkWalletEngine {
             spark_address,
             lightning_address,
             tokens,
-            payments,
+            payments: first_page.payments,
+            payments_has_more: first_page.has_more,
             unclaimed_deposits,
             private_mode_enabled,
             last_synced_at: info.last_synced_at,
@@ -333,9 +459,18 @@ impl SparkWalletEngine {
         } else {
             FeePolicy::FeesExcluded
         };
-        payments::preview_send(&self.sdk, input, amount_sats, comment, policy).await
+        payments::preview_send(
+            &self.sdk,
+            &self.quote_cache,
+            input,
+            amount_sats,
+            comment,
+            policy,
+        )
+        .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn execute_send(
         &self,
         input: &str,
@@ -343,13 +478,30 @@ impl SparkWalletEngine {
         comment: Option<String>,
         speed: SparkOnchainSpeed,
         fees_included: bool,
+        quote_id: Option<String>,
+        idempotency_key: Option<String>,
     ) -> SparkResult<SparkPaymentRow> {
         let policy = if fees_included {
             FeePolicy::FeesIncluded
         } else {
             FeePolicy::FeesExcluded
         };
-        payments::execute_send(&self.sdk, input, amount_sats, comment, speed, policy).await
+        payments::execute_send(
+            &self.sdk,
+            &self.quote_cache,
+            input,
+            amount_sats,
+            comment,
+            speed,
+            policy,
+            quote_id,
+            idempotency_key,
+        )
+        .await
+    }
+
+    pub async fn get_payment(&self, payment_id: &str) -> SparkResult<Option<SparkPaymentRow>> {
+        payments::get_payment(&self.sdk, payment_id).await
     }
 
     pub async fn claim_lnurl_withdraw(
@@ -429,13 +581,21 @@ impl SparkWalletEngine {
         onchain::list_unclaimed_deposits(&self.sdk).await
     }
 
+    pub async fn fetch_claim_deposit_quote(
+        &self,
+        txid: &str,
+        vout: u32,
+    ) -> SparkResult<SparkClaimDepositQuote> {
+        onchain::fetch_claim_deposit_quote(&self.sdk, txid, vout).await
+    }
+
     pub async fn claim_deposit(
         &self,
         txid: &str,
         vout: u32,
-        leeway_sat_per_vbyte: u64,
+        max_fee: SparkDepositMaxFee,
     ) -> SparkResult<String> {
-        onchain::claim_deposit(&self.sdk, txid, vout, leeway_sat_per_vbyte).await
+        onchain::claim_deposit(&self.sdk, txid, vout, max_fee).await
     }
 
     pub async fn refund_deposit(
@@ -490,9 +650,40 @@ impl SparkWalletEngine {
         Ok(())
     }
 
-    pub async fn export_unilateral_exit_state(&self) -> SparkResult<String> {
-        let resp = self.sdk.export_unilateral_exit_state().await?;
-        Ok(resp.exit_state)
+    pub async fn export_unilateral_exit_state(&self) -> SparkResult<SparkExitStateExport> {
+        onchain::export_unilateral_exit_state(&self.sdk).await
+    }
+
+    pub async fn import_unilateral_exit_state(
+        &self,
+        exit_state: &str,
+    ) -> SparkResult<SparkExitStateImportResult> {
+        onchain::import_unilateral_exit_state(&self.sdk, exit_state).await
+    }
+
+    pub async fn prepare_recover_funds(
+        &self,
+        destination: &str,
+        fee_rate_sat_per_vbyte: u64,
+        selection: SparkRecoverySelection,
+    ) -> SparkResult<SparkPrepareRecoverFundsResult> {
+        onchain::prepare_recover_funds(&self.sdk, destination, fee_rate_sat_per_vbyte, selection)
+            .await
+    }
+
+    pub async fn recover_funds(
+        &self,
+        prepared_json: &str,
+        cooperative_only: bool,
+    ) -> SparkResult<SparkRecoverFundsResult> {
+        onchain::recover_funds(&self.sdk, prepared_json, cooperative_only).await
+    }
+
+    pub async fn check_recover_funds(
+        &self,
+        recovery_json: &str,
+    ) -> SparkResult<SparkCheckRecoverFundsResult> {
+        onchain::check_recover_funds(&self.sdk, recovery_json).await
     }
 }
 
@@ -528,6 +719,119 @@ mod tests {
                 "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon"
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn sdk_config_defaults_realtime_sync_off_and_applies_deposit_claim_ceiling() {
+        use zeroize::Zeroizing;
+
+        let base_init = SparkInitConfig {
+            mnemonic: Zeroizing::new(TEST_MNEMONIC_12.to_string()),
+            api_key: Some(Zeroizing::new("test-key".to_string())),
+            network: SparkNetwork::Mainnet,
+            lnurl_domain: None,
+            proxy: None,
+            private_enabled_default: true,
+            max_deposit_claim_fee: None,
+            real_time_sync_enabled: false,
+        };
+
+        // Default: real-time sync OFF, auto-claim ceiling uses safe 10 sat/vB default.
+        let cfg_default = build_sdk_config(&base_init).unwrap();
+        assert_eq!(cfg_default.real_time_sync_server_url, None);
+        assert_eq!(
+            cfg_default.max_deposit_claim_fee,
+            Some(breez_sdk_spark::MaxFee {
+                onchain: breez_sdk_spark::MaxOnchainFee::Rate {
+                    sat_per_vbyte: crate::DEFAULT_AUTO_CLAIM_MAX_SAT_PER_VBYTE,
+                },
+                proportional_ppm: Some(crate::DEFAULT_AUTO_CLAIM_PROPORTIONAL_PPM),
+                fixed_sats: None,
+            })
+        );
+
+        // Opt-in real-time sync restores Breez's default sync URL; Disabled turns auto-claim off.
+        let mut opt_in = base_init.clone();
+        opt_in.real_time_sync_enabled = true;
+        opt_in.max_deposit_claim_fee = Some(SparkDepositMaxFee::Disabled);
+        let cfg_opt_in = build_sdk_config(&opt_in).unwrap();
+        assert!(cfg_opt_in.real_time_sync_server_url.is_some());
+        assert_eq!(cfg_opt_in.max_deposit_claim_fee, None);
+
+        // FixedSats ceiling has zero proportional_ppm cap.
+        let mut fixed_cfg = base_init;
+        fixed_cfg.max_deposit_claim_fee = Some(SparkDepositMaxFee::FixedSats { amount: 750 });
+        let cfg_fixed = build_sdk_config(&fixed_cfg).unwrap();
+        assert_eq!(
+            cfg_fixed.max_deposit_claim_fee,
+            Some(breez_sdk_spark::MaxFee {
+                onchain: breez_sdk_spark::MaxOnchainFee::Fixed { amount: 750 },
+                proportional_ppm: None,
+                fixed_sats: None,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn wave1_legacy_exit_state_migration_imports_once_and_cleans_up() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let seed = [0x42u8; 64];
+        let storage_key = "spark_wallet_pk_mig01";
+        let legacy_key = exit_state_blob_key(storage_key);
+        let payload = r#"{"version":2,"pedigrees":[]}"#;
+        let sealed = crate::crypto_envelope::seal_bytes(
+            &seed,
+            onchain::EXIT_STATE_DOMAIN_TAG,
+            payload.as_bytes(),
+        )
+        .unwrap();
+
+        // 1. Fresh upgrade (`tree_loaded_from_disk == false`): imports and deletes legacy blob on Ok.
+        let store = crate::storage::InMemorySparkBlobStore::new();
+        store.save_blob(&legacy_key, &sealed).await.unwrap();
+        let imported = Arc::new(AtomicBool::new(false));
+        let imported_flag = imported.clone();
+        migrate_legacy_exit_state_blob(&seed, storage_key, &store, false, |json| async move {
+            assert_eq!(json, payload);
+            imported_flag.store(true, Ordering::SeqCst);
+            Ok(())
+        })
+        .await;
+        assert!(imported.load(Ordering::SeqCst));
+        assert!(
+            store.raw_blob(&legacy_key).is_none(),
+            "legacy exit blob must be deleted after successful migration"
+        );
+
+        // 2. Import failure preserves legacy blob so recovery data is never lost.
+        let store_fail = crate::storage::InMemorySparkBlobStore::new();
+        store_fail.save_blob(&legacy_key, &sealed).await.unwrap();
+        migrate_legacy_exit_state_blob(&seed, storage_key, &store_fail, false, |_| async {
+            Err(SparkError::Sdk("simulated import failure".into()))
+        })
+        .await;
+        assert!(
+            store_fail.raw_blob(&legacy_key).is_some(),
+            "legacy exit blob must stay intact if migration import fails"
+        );
+
+        // 3. Already upgraded (`tree_loaded_from_disk == true`): cleans up leftover legacy blob
+        //    without calling `import_fn`.
+        let store_done = crate::storage::InMemorySparkBlobStore::new();
+        store_done.save_blob(&legacy_key, &sealed).await.unwrap();
+        let called = Arc::new(AtomicBool::new(false));
+        let called_flag = called.clone();
+        migrate_legacy_exit_state_blob(&seed, storage_key, &store_done, true, |_| async move {
+            called_flag.store(true, Ordering::SeqCst);
+            Ok(())
+        })
+        .await;
+        assert!(!called.load(Ordering::SeqCst));
+        assert!(
+            store_done.raw_blob(&legacy_key).is_none(),
+            "obsolete legacy exit blob must be cleaned up once TreeStore exists on disk"
         );
     }
 }

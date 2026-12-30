@@ -8,7 +8,7 @@ use super::internal::{
     MintNonSpentProofs,
 };
 use super::lightning::{melt_outcome, MeltOutcome};
-use super::mint_mgmt::get_mint_spendable_balance;
+use super::mint_mgmt::get_mint_unit_spendable_balance;
 use super::proofs::{dto_to_proof_data, proof_data_to_dto, register_proofs_in_event_map};
 use super::signals::{
     add_in_flight_melt_request, persist_in_flight_melt_requests, persist_single_in_flight_request,
@@ -21,70 +21,128 @@ use super::types::{
 };
 use super::utils::normalize_mint_url;
 use dioxus::prelude::*;
-use nostrblue_protocol::cashu_types::{CashuProofDto, CashuWorkerRequest, CashuWorkerResponse};
+use nostrblue_protocol::cashu_types::{
+    format_cashu_amount, is_auth_unit, normalize_cashu_unit, CashuProofDto, CashuWorkerRequest,
+    CashuWorkerResponse,
+};
+
+/// Quote preview returned by [`estimate_transfer_fees_unit`], supporting both
+/// same-unit transfers and cross-unit FX transfers (e.g. `sat -> usd`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TransferQuotePreview {
+    pub source_unit: String,
+    pub target_unit: String,
+    pub target_amount: u64,
+    pub source_amount: u64,
+    pub fee_reserve: u64,
+    /// Intermediate Lightning invoice amount in sats (when present in the BOLT11).
+    pub invoice_sats: Option<u64>,
+}
 
 pub async fn transfer_between_mints(
     source_mint: String,
     target_mint: String,
     amount: u64,
 ) -> Result<TransferResult, String> {
+    transfer_between_mints_unit(source_mint, "sat", target_mint, "sat", amount).await
+}
+
+/// Transfer tokens between mints (or between distinct units on the same mint)
+/// via Lightning.
+pub async fn transfer_between_mints_unit(
+    source_mint: String,
+    source_unit: &str,
+    target_mint: String,
+    target_unit: &str,
+    target_amount: u64,
+) -> Result<TransferResult, String> {
     let source_mint = normalize_mint_url(&source_mint);
     let target_mint = normalize_mint_url(&target_mint);
+    let src_unit = normalize_cashu_unit(source_unit);
+    let dst_unit = normalize_cashu_unit(target_unit);
+    if is_auth_unit(&src_unit) || is_auth_unit(&dst_unit) {
+        let error = "NUT-22 auth unit cannot be transferred".to_string();
+        *TRANSFER_PROGRESS.write() = Some(TransferProgress::Failed {
+            error: error.clone(),
+        });
+        return Err(error);
+    }
     log::info!(
-        "Starting cross-mint transfer: {} sats from {} to {}",
-        amount,
+        "Starting cross-mint transfer: {} ({} -> {}) from {} to {}",
+        format_cashu_amount(target_amount, &dst_unit),
+        src_unit,
+        dst_unit,
         source_mint,
         target_mint
     );
     *TRANSFER_PROGRESS.write() = Some(TransferProgress::CreatingMintQuote);
-    if source_mint == target_mint {
+    if source_mint == target_mint && src_unit == dst_unit {
+        let error = "Source and target mints must be different".to_string();
         *TRANSFER_PROGRESS.write() = Some(TransferProgress::Failed {
-            error: "Source and target mints must be different".to_string(),
+            error: error.clone(),
         });
-        return Err("Source and target mints must be different".to_string());
+        return Err(error);
     }
-    if amount == 0 {
+    if target_amount == 0 {
+        let error = "Amount must be greater than 0".to_string();
         *TRANSFER_PROGRESS.write() = Some(TransferProgress::Failed {
-            error: "Amount must be greater than 0".to_string(),
+            error: error.clone(),
         });
-        return Err("Amount must be greater than 0".to_string());
+        return Err(error);
     }
-    let source_balance = get_mint_spendable_balance(&source_mint);
-    if source_balance < amount {
+    let source_balance = get_mint_unit_spendable_balance(&source_mint, &src_unit);
+    if src_unit == dst_unit && source_balance < target_amount {
         let error = format!(
-            "Insufficient spendable balance at source mint. Have: {} sats, need: {} sats",
-            source_balance, amount,
+            "Insufficient spendable balance at source mint. Have: {}, need: {}",
+            format_cashu_amount(source_balance, &src_unit),
+            format_cashu_amount(target_amount, &src_unit),
         );
         *TRANSFER_PROGRESS.write() = Some(TransferProgress::Failed {
             error: error.clone(),
         });
         return Err(error);
     }
-    let (first_mint, second_mint) = if source_mint < target_mint {
-        (&source_mint, &target_mint)
+    let _locks = if source_mint == target_mint {
+        let lock = try_acquire_mint_lock(&source_mint).ok_or_else(|| {
+            let error = format!("Another operation is in progress for mint: {}", source_mint);
+            *TRANSFER_PROGRESS.write() = Some(TransferProgress::Failed {
+                error: error.clone(),
+            });
+            error
+        })?;
+        vec![lock]
     } else {
-        (&target_mint, &source_mint)
+        let (first_mint, second_mint) = if source_mint < target_mint {
+            (&source_mint, &target_mint)
+        } else {
+            (&target_mint, &source_mint)
+        };
+        let first_lock = try_acquire_mint_lock(first_mint).ok_or_else(|| {
+            let error = format!("Another operation is in progress for mint: {}", first_mint);
+            *TRANSFER_PROGRESS.write() = Some(TransferProgress::Failed {
+                error: error.clone(),
+            });
+            error
+        })?;
+        let second_lock = try_acquire_mint_lock(second_mint).ok_or_else(|| {
+            let error = format!("Another operation is in progress for mint: {}", second_mint);
+            *TRANSFER_PROGRESS.write() = Some(TransferProgress::Failed {
+                error: error.clone(),
+            });
+            error
+        })?;
+        vec![first_lock, second_lock]
     };
-    let _first_lock = try_acquire_mint_lock(first_mint).ok_or_else(|| {
-        let error = format!("Another operation is in progress for mint: {}", first_mint);
-        *TRANSFER_PROGRESS.write() = Some(TransferProgress::Failed {
-            error: error.clone(),
-        });
-        error
-    })?;
-    let _second_lock = try_acquire_mint_lock(second_mint).ok_or_else(|| {
-        let error = format!("Another operation is in progress for mint: {}", second_mint);
-        *TRANSFER_PROGRESS.write() = Some(TransferProgress::Failed {
-            error: error.clone(),
-        });
-        error
-    })?;
-    log::info!("Creating mint quote at target mint for {} sats", amount);
+    log::info!(
+        "Creating mint quote at target mint for {}",
+        format_cashu_amount(target_amount, &dst_unit)
+    );
     *TRANSFER_PROGRESS.write() = Some(TransferProgress::CreatingMintQuote);
     ensure_mint_in_engine(&target_mint).await?;
     let mint_quote = match engine_client::call_cashu_engine_str(CashuWorkerRequest::CreateMintQuote {
         mint_url: target_mint.clone(),
-        amount,
+        unit: dst_unit.clone(),
+        amount: target_amount,
         description: None,
     })
     .await
@@ -105,38 +163,71 @@ pub async fn transfer_between_mints(
             return Err(error);
         }
     };
-    let invoice_expectation = crate::utils::bolt11::InvoiceExpectation::for_sats(amount)
-        .inspect_err(|e| {
-            *TRANSFER_PROGRESS.write() = Some(TransferProgress::Failed { error: e.clone() });
+    if dst_unit == "sat" {
+        let invoice_expectation = crate::utils::bolt11::InvoiceExpectation::for_sats(target_amount)
+            .inspect_err(|e| {
+                *TRANSFER_PROGRESS.write() = Some(TransferProgress::Failed { error: e.clone() });
+            })?;
+        if let Err(e) =
+            crate::utils::bolt11::validate_invoice(&mint_quote.invoice, invoice_expectation)
+        {
+            let error = format!("Target mint returned invalid invoice: {}", e);
+            *TRANSFER_PROGRESS.write() = Some(TransferProgress::Failed {
+                error: error.clone(),
+            });
+            return Err(error);
+        }
+    } else {
+        let parsed = crate::utils::bolt11::validate_invoice(
+            &mint_quote.invoice,
+            crate::utils::bolt11::InvoiceExpectation::default(),
+        )
+        .map_err(|e| {
+            let error = format!("Target mint returned invalid invoice: {}", e);
+            *TRANSFER_PROGRESS.write() = Some(TransferProgress::Failed {
+                error: error.clone(),
+            });
+            error
         })?;
-    if let Err(e) =
-        crate::utils::bolt11::validate_invoice(&mint_quote.invoice, invoice_expectation)
-    {
-        let error = format!("Target mint returned invalid invoice: {}", e);
-        *TRANSFER_PROGRESS.write() = Some(TransferProgress::Failed {
-            error: error.clone(),
-        });
-        return Err(error);
+        if parsed.amount_milli_satoshis().is_none_or(|msat| msat == 0) {
+            let error = "Target mint returned an amountless or zero-value Lightning invoice"
+                .to_string();
+            *TRANSFER_PROGRESS.write() = Some(TransferProgress::Failed {
+                error: error.clone(),
+            });
+            return Err(error);
+        }
     }
-    log::info!("Mint quote created: {}", mint_quote.quote_id);
+    log::info!(
+        "Mint quote created: {} ({})",
+        mint_quote.quote_id,
+        dst_unit
+    );
     let pending_mint_quote = MintQuoteInfo::from_dto(&mint_quote);
     super::signals::PENDING_MINT_QUOTES
         .resolve()
         .data()
         .write()
         .push(pending_mint_quote);
-    if let Err(e) = super::events::publish_quote_event(&mint_quote.quote_id, &target_mint, 14).await
+    if let Err(e) = super::events::publish_quote_event_with_unit(
+        &mint_quote.quote_id,
+        &target_mint,
+        &dst_unit,
+        14,
+    )
+    .await
     {
         log::warn!(
             "Failed to publish NIP-60 kind-7374 for transfer target quote: {}",
             e
         );
     }
-    log::info!("Creating melt quote at source mint");
+    log::info!("Creating {} melt quote at source mint", src_unit);
     *TRANSFER_PROGRESS.write() = Some(TransferProgress::CreatingMeltQuote);
     ensure_mint_in_engine(&source_mint).await?;
     let melt_quote = match engine_client::call_cashu_engine_str(CashuWorkerRequest::CreateMeltQuote {
         mint_url: source_mint.clone(),
+        unit: src_unit.clone(),
         invoice: mint_quote.invoice.clone(),
         is_bolt12: false,
         amountless_msat: None,
@@ -160,18 +251,26 @@ pub async fn transfer_between_mints(
             return Err(error);
         }
     };
-    if melt_quote.amount != amount {
+    if src_unit == "sat" && dst_unit == "sat" && melt_quote.amount != target_amount {
         let error = format!(
             "Source mint melt quote amount mismatch: expected {} sats, got {} sats",
-            amount, melt_quote.amount
+            target_amount, melt_quote.amount
         );
         *TRANSFER_PROGRESS.write() = Some(TransferProgress::Failed {
             error: error.clone(),
         });
         return Err(error);
     }
+    let source_amount = melt_quote.amount;
+    if source_amount == 0 {
+        let error = "Source mint returned a zero-amount melt quote".to_string();
+        *TRANSFER_PROGRESS.write() = Some(TransferProgress::Failed {
+            error: error.clone(),
+        });
+        return Err(error);
+    }
     let fee_estimate = melt_quote.fee_reserve;
-    let total_needed = amount.checked_add(fee_estimate).ok_or_else(|| {
+    let total_needed = source_amount.checked_add(fee_estimate).ok_or_else(|| {
         let error = "Transfer amount + fee overflow".to_string();
         *TRANSFER_PROGRESS.write() = Some(TransferProgress::Failed {
             error: error.clone(),
@@ -179,14 +278,18 @@ pub async fn transfer_between_mints(
         error
     })?;
     log::info!(
-        "Melt quote created: {}, fee reserve: {} sats",
+        "Melt quote created: {}, source amount: {}, fee reserve: {}",
         melt_quote.quote_id,
-        fee_estimate
+        format_cashu_amount(source_amount, &src_unit),
+        format_cashu_amount(fee_estimate, &src_unit)
     );
     if source_balance < total_needed {
         let error = format!(
-            "Insufficient balance including fees. Have: {} sats, need: {} sats (amount: {} + fee: {})",
-            source_balance, total_needed, amount, fee_estimate,
+            "Insufficient balance including fees. Have: {}, need: {} (amount: {} + fee: {})",
+            format_cashu_amount(source_balance, &src_unit),
+            format_cashu_amount(total_needed, &src_unit),
+            format_cashu_amount(source_amount, &src_unit),
+            format_cashu_amount(fee_estimate, &src_unit),
         );
         *TRANSFER_PROGRESS.write() = Some(TransferProgress::Failed {
             error: error.clone(),
@@ -194,21 +297,23 @@ pub async fn transfer_between_mints(
         return Err(error);
     }
     *TRANSFER_PROGRESS.write() = Some(TransferProgress::QuotesReady {
-        amount,
+        amount: source_amount,
         fee_estimate,
+        source_unit: src_unit.clone(),
+        target_unit: dst_unit.clone(),
     });
-    log::info!("Preparing proofs for melt");
+    log::info!("Preparing {} proofs for melt", src_unit);
     *TRANSFER_PROGRESS.write() = Some(TransferProgress::Melting);
-    let event_secrets_before = snapshot_mint_event_secrets(&source_mint, "sat");
+    let event_secrets_before = snapshot_mint_event_secrets(&source_mint, &src_unit);
     let (all_proofs, event_ids_to_delete) = {
         let store = WALLET_TOKENS.resolve();
         let data = store.data();
-        let tokens = data.read();
+        let tokens = data.peek();
         let mint_tokens: Vec<_> = tokens
             .iter()
             .filter(|t| {
                 super::utils::mint_matches(&t.mint, &source_mint)
-                    && t.unit.eq_ignore_ascii_case("sat")
+                    && normalize_cashu_unit(&t.unit) == src_unit
             })
             .collect();
         let mut all_proofs = Vec::new();
@@ -229,8 +334,9 @@ pub async fn transfer_between_mints(
         mint_url: source_mint.clone(),
         quote_id: melt_quote.quote_id.clone(),
         proofs_used: all_proofs.clone(),
-        amount,
+        amount: source_amount,
         fee_reserve: fee_estimate,
+        unit: src_unit.clone(),
         created_at: crate::platform::timestamp::now_secs(),
     };
     if let Err(e) = persist_single_in_flight_request(&in_flight).await {
@@ -249,6 +355,7 @@ pub async fn transfer_between_mints(
     let outcome = match engine_client::call_cashu_engine_str(CashuWorkerRequest::ExecuteMelt {
         mint_url: source_mint.clone(),
         quote_id: melt_quote.quote_id.clone(),
+        unit: Some(src_unit.clone()),
         proofs: proof_dtos,
     })
     .await
@@ -275,7 +382,11 @@ pub async fn transfer_between_mints(
     };
     let paid = outcome.state == MeltQuoteState::Paid;
     let fee_paid = outcome.fee_paid;
-    log::info!("Melt result: paid={}, fee_paid={} sats", paid, fee_paid);
+    log::info!(
+        "Melt result: paid={}, fee_paid={}",
+        paid,
+        format_cashu_amount(fee_paid, &src_unit)
+    );
     if !paid {
         if melt_outcome(&source_mint, &melt_quote.quote_id).await == MeltOutcome::Settled {
             remove_in_flight_melt_request(&tx_id);
@@ -306,7 +417,7 @@ pub async fn transfer_between_mints(
         );
         match super::events::publish_token_event(
             &source_mint,
-            "sat",
+            &src_unit,
             &source_unspent_data,
             del_candidates,
             None,
@@ -353,7 +464,7 @@ pub async fn transfer_between_mints(
     {
         let mut replacement_tokens = build_preserved_non_unspent_tokens(
             &source_mint,
-            "sat",
+            &src_unit,
             &event_secrets_before,
             &source_non_spent.non_unspent,
             &source_non_spent.protected_secrets,
@@ -365,7 +476,7 @@ pub async fn transfer_between_mints(
             replacement_tokens.push(TokenData {
                 event_id,
                 mint: source_mint.clone(),
-                unit: "sat".to_string(),
+                unit: src_unit.clone(),
                 proofs: source_unspent_data,
                 created_at: crate::platform::timestamp::now_secs(),
             });
@@ -393,9 +504,10 @@ pub async fn transfer_between_mints(
         .filter(|id| super::events::is_published_nip60_event_id(id))
         .cloned()
         .collect();
-    if let Err(e) = super::lightning::create_history_event_with_type(
+    if let Err(e) = super::lightning::create_history_event_with_type_and_unit(
         "out",
-        amount.saturating_add(fee_paid),
+        source_amount.saturating_add(fee_paid),
+        &src_unit,
         source_created,
         source_destroyed,
         Some("cross_mint_transfer_out"),
@@ -413,6 +525,7 @@ pub async fn transfer_between_mints(
         match engine_client::call_cashu_engine_str(CashuWorkerRequest::CheckMintQuoteStatus {
             mint_url: target_mint.clone(),
             quote_id: mint_quote.quote_id.clone(),
+            unit: Some(dst_unit.clone()),
             key_search_method: None,
         })
         .await
@@ -451,11 +564,12 @@ pub async fn transfer_between_mints(
         });
         return Err(error);
     }
-    log::info!("Minting tokens at target mint");
+    log::info!("Minting {} tokens at target mint", dst_unit);
     *TRANSFER_PROGRESS.write() = Some(TransferProgress::Minting);
     let target_dtos = match engine_client::call_cashu_engine_str(CashuWorkerRequest::MintFromQuote {
         mint_url: target_mint.clone(),
         quote_id: mint_quote.quote_id.clone(),
+        unit: Some(dst_unit.clone()),
     })
     .await
     {
@@ -481,14 +595,14 @@ pub async fn transfer_between_mints(
         .try_fold(0u64, |acc, amt| acc.checked_add(amt))
         .ok_or("Amount overflow")?;
     log::info!(
-        "Minted {} sats at target mint ({} proofs)",
-        amount_received,
+        "Minted {} at target mint ({} proofs)",
+        format_cashu_amount(amount_received, &dst_unit),
         target_dtos.len()
     );
     let target_proof_data: Vec<ProofData> = target_dtos.iter().map(dto_to_proof_data).collect();
     let target_event_id: String = match super::events::publish_token_event(
         &target_mint,
-        "sat",
+        &dst_unit,
         &target_proof_data,
         vec![],
         None,
@@ -501,8 +615,8 @@ pub async fn transfer_between_mints(
         }
         Err(e) => {
             log::warn!(
-                "Failed to publish NIP-60 target token event after transfer mint ({} sats): {}. Recording pending placeholder for orphan sync.",
-                amount_received,
+                "Failed to publish NIP-60 target token event after transfer mint ({}): {}. Recording pending placeholder for orphan sync.",
+                format_cashu_amount(amount_received, &dst_unit),
                 e
             );
             format!("pending_{}", uuid::Uuid::new_v4())
@@ -515,12 +629,12 @@ pub async fn transfer_between_mints(
         tokens.push(TokenData {
             event_id: target_event_id.clone(),
             mint: target_mint.clone(),
-            unit: "sat".to_string(),
+            unit: dst_unit.clone(),
             proofs: target_proof_data.clone(),
             created_at: crate::platform::timestamp::now_secs(),
         });
-        register_proofs_in_event_map(&target_event_id, &target_proof_data);
     }
+    register_proofs_in_event_map(&target_event_id, &target_proof_data);
     let _ = remove_mint_quote_from_db(&mint_quote.quote_id).await;
     super::signals::PENDING_MINT_QUOTES
         .resolve()
@@ -534,9 +648,10 @@ pub async fn transfer_between_mints(
     ])
     .await;
     if super::events::is_published_nip60_event_id(&target_event_id)
-        && let Err(e) = super::lightning::create_history_event_with_type(
+        && let Err(e) = super::lightning::create_history_event_with_type_and_unit(
             "in",
             amount_received,
+            &dst_unit,
             vec![target_event_id],
             vec![],
             Some("cross_mint_transfer_in"),
@@ -546,49 +661,74 @@ pub async fn transfer_between_mints(
     {
         log::warn!("Failed to create transfer-in history event: {}", e);
     }
-    let amount_sent = amount.saturating_add(fee_paid);
+    let amount_sent = source_amount.saturating_add(fee_paid);
     let result = TransferResult {
         amount_sent,
         amount_received,
         fees_paid: fee_paid,
+        source_unit: src_unit.clone(),
+        target_unit: dst_unit.clone(),
     };
     log::info!(
-        "Transfer complete: sent {} sats, received {} sats, fees {} sats",
-        amount_sent,
-        amount_received,
-        fee_paid
+        "Transfer complete: sent {}, received {}, fees {}",
+        format_cashu_amount(amount_sent, &src_unit),
+        format_cashu_amount(amount_received, &dst_unit),
+        format_cashu_amount(fee_paid, &src_unit)
     );
     *TRANSFER_PROGRESS.write() = Some(TransferProgress::Completed {
         amount_received,
         fees_paid: fee_paid,
+        source_unit: src_unit,
+        target_unit: dst_unit,
     });
     Ok(result)
 }
 
-/// Estimate fees for a cross-mint transfer.
+/// Estimate fees for a cross-mint transfer (`"sat"` -> `"sat"`).
 pub async fn estimate_transfer_fees(
     source_mint: String,
     target_mint: String,
     amount: u64,
 ) -> Result<(u64, u64), String> {
+    let preview =
+        estimate_transfer_fees_unit(source_mint, "sat", target_mint, "sat", amount).await?;
+    Ok((preview.fee_reserve, preview.source_amount))
+}
+
+/// Estimate fees and FX quote amounts for a cross-mint or cross-unit transfer.
+pub async fn estimate_transfer_fees_unit(
+    source_mint: String,
+    source_unit: &str,
+    target_mint: String,
+    target_unit: &str,
+    target_amount: u64,
+) -> Result<TransferQuotePreview, String> {
     let source_mint = normalize_mint_url(&source_mint);
     let target_mint = normalize_mint_url(&target_mint);
+    let src_unit = normalize_cashu_unit(source_unit);
+    let dst_unit = normalize_cashu_unit(target_unit);
+    if is_auth_unit(&src_unit) || is_auth_unit(&dst_unit) {
+        return Err("NUT-22 auth unit cannot be transferred".to_string());
+    }
     log::info!(
-        "Estimating transfer fees: {} sats from {} to {}",
-        amount,
+        "Estimating transfer fees: {} ({} -> {}) from {} to {}",
+        format_cashu_amount(target_amount, &dst_unit),
+        src_unit,
+        dst_unit,
         source_mint,
         target_mint
     );
-    if source_mint == target_mint {
+    if source_mint == target_mint && src_unit == dst_unit {
         return Err("Source and target mints must be different".to_string());
     }
-    if amount == 0 {
+    if target_amount == 0 {
         return Err("Amount must be greater than 0".to_string());
     }
     ensure_mint_in_engine(&target_mint).await?;
     let mint_quote = match engine_client::call_cashu_engine_str(CashuWorkerRequest::CreateMintQuote {
         mint_url: target_mint.clone(),
-        amount,
+        unit: dst_unit.clone(),
+        amount: target_amount,
         description: None,
     })
     .await
@@ -597,14 +737,29 @@ pub async fn estimate_transfer_fees(
         CashuWorkerResponse::MintQuote { quote } => quote,
         other => return Err(format!("Unexpected response creating mint quote: {other:?}")),
     };
-    let estimate_res: Result<(u64, u64), String> = async {
-        let invoice_expectation = crate::utils::bolt11::InvoiceExpectation::for_sats(amount)?;
-        crate::utils::bolt11::validate_invoice(&mint_quote.invoice, invoice_expectation)
+    let estimate_res: Result<TransferQuotePreview, String> = async {
+        let invoice_sats = if dst_unit == "sat" {
+            let invoice_expectation =
+                crate::utils::bolt11::InvoiceExpectation::for_sats(target_amount)?;
+            crate::utils::bolt11::validate_invoice(&mint_quote.invoice, invoice_expectation)
+                .map_err(|e| format!("Target mint returned invalid invoice: {}", e))?;
+            Some(target_amount)
+        } else {
+            let parsed = crate::utils::bolt11::validate_invoice(
+                &mint_quote.invoice,
+                crate::utils::bolt11::InvoiceExpectation::default(),
+            )
             .map_err(|e| format!("Target mint returned invalid invoice: {}", e))?;
+            let msats = parsed.amount_milli_satoshis().filter(|&m| m > 0).ok_or_else(|| {
+                "Target mint returned an amountless or zero-value Lightning invoice".to_string()
+            })?;
+            Some(msats / 1000)
+        };
         ensure_mint_in_engine(&source_mint).await?;
         let melt_quote =
             match engine_client::call_cashu_engine_str(CashuWorkerRequest::CreateMeltQuote {
                 mint_url: source_mint.clone(),
+                unit: src_unit.clone(),
                 invoice: mint_quote.invoice.clone(),
                 is_bolt12: false,
                 amountless_msat: None,
@@ -621,21 +776,31 @@ pub async fn estimate_transfer_fees(
         let quote_amount = melt_quote.amount;
         let fee_estimate = melt_quote.fee_reserve;
         let _ = remove_melt_quote_from_db(&melt_quote.quote_id).await;
-        if quote_amount != amount {
+        if src_unit == "sat" && dst_unit == "sat" && quote_amount != target_amount {
             return Err(format!(
                 "Source mint melt quote amount mismatch: expected {} sats, got {} sats",
-                amount, quote_amount
+                target_amount, quote_amount
             ));
         }
-        let total_needed = amount
+        if quote_amount == 0 {
+            return Err("Source mint returned a zero-amount melt quote".to_string());
+        }
+        let total_needed = quote_amount
             .checked_add(fee_estimate)
             .ok_or_else(|| "Transfer fee estimate overflow".to_string())?;
         log::info!(
-            "Transfer fee estimate: {} sats (total needed: {} sats)",
-            fee_estimate,
-            total_needed
+            "Transfer fee estimate: {} (total needed: {})",
+            format_cashu_amount(fee_estimate, &src_unit),
+            format_cashu_amount(total_needed, &src_unit)
         );
-        Ok((fee_estimate, amount))
+        Ok(TransferQuotePreview {
+            source_unit: src_unit.clone(),
+            target_unit: dst_unit.clone(),
+            target_amount,
+            source_amount: quote_amount,
+            fee_reserve: fee_estimate,
+            invoice_sats,
+        })
     }
     .await;
     let _ = remove_mint_quote_from_db(&mint_quote.quote_id).await;

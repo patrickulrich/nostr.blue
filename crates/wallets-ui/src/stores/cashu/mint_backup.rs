@@ -2,8 +2,8 @@
 //!
 //! Publishes the user's mint list as a NIP-78 addressable event (kind
 //! 30078, `d`-tag `mint-list`) encrypted with NIP-44 to self under
-//! deterministic keys derived per NUT-27 — the same scheme as cashu's
-//! `nut27` module and cashu.me's `nostrMintBackup`.
+//! deterministic keys derived per NUT-27 — matching the standard
+//! `cashu::nuts::nut27` backup scheme.
 //!
 //! ## Key derivation
 //! NUT-27 derives its keys from `SHA256(bip39_seed || "cashu-mint-backup")`
@@ -33,8 +33,6 @@ use nostr_sdk::prelude::Filter;
 
 use crate::stores::nostr_client;
 
-/// NIP-78 application-specific addressable kind used by NUT-27.
-const KIND_MINT_BACKUP: u16 = 30078;
 /// NUT-27 `d`-tag identifier (distinct from `nostr.blue/prefs` etc.).
 const MINT_LIST_IDENTIFIER: &str = "mint-list";
 /// NUT-27 key-derivation domain separator.
@@ -113,6 +111,20 @@ pub struct BackupPhraseInfo {
     pub is_master_funding_key: bool,
 }
 
+fn seed_matches_unified_funding_key(
+    schema: u32,
+    active_seed: Option<&[u8; 64]>,
+    unified_seed: Option<&[u8; 64]>,
+) -> bool {
+    if schema < crate::stores::onboarding::FUNDS_SCHEMA_V2 {
+        return false;
+    }
+    match (active_seed, unified_seed) {
+        (Some(active), Some(unified)) => active == unified,
+        _ => false,
+    }
+}
+
 /// Returns `true` only when the account is on schema >= v2 AND a unified
 /// Funding Key mnemonic exists AND the active Cashu wallet seed actually
 /// matches that unified Funding Key (preventing mixed legacy-v1 Cashu + v3
@@ -125,13 +137,9 @@ pub fn cashu_uses_unified_funding_key() -> bool {
     let Some(funds_mnemonic) = crate::stores::onboarding::load_funds_mnemonic() else {
         return false;
     };
-    match (
-        super::internal::cached_wallet_seed(),
-        crate::stores::onboarding::derive_cashu_nut13_seed(&funds_mnemonic).ok(),
-    ) {
-        (Some(active_seed), Some(unified_seed)) => *active_seed == unified_seed,
-        _ => true,
-    }
+    let active_seed = super::internal::cached_wallet_seed();
+    let unified_seed = crate::stores::onboarding::derive_cashu_nut13_seed(&funds_mnemonic).ok();
+    seed_matches_unified_funding_key(schema, active_seed.as_deref(), unified_seed.as_ref())
 }
 
 /// Return the BIP-39 words behind the NUT-27 mint-list backup keys along with
@@ -141,6 +149,10 @@ pub fn cashu_uses_unified_funding_key() -> bool {
 /// - For legacy v1 wallets (including mixed accounts with an unconverted v1
 ///   Cashu wallet): returns the 24-word BIP-39-mediated mint-list phrase.
 pub async fn backup_mnemonic_info() -> Result<BackupPhraseInfo, String> {
+    // Resolve the active wallet seed FIRST so `cached_wallet_seed()` is
+    // populated before checking `cashu_uses_unified_funding_key()` (critical
+    // on mixed legacy-v1 Cashu + v3 accounts before wallet init).
+    let wallet_seed = super::internal::derive_wallet_seed().await?;
     if cashu_uses_unified_funding_key()
         && let Some(funds_mnemonic) = crate::stores::onboarding::load_funds_mnemonic()
     {
@@ -152,7 +164,6 @@ pub async fn backup_mnemonic_info() -> Result<BackupPhraseInfo, String> {
             is_master_funding_key: true,
         });
     }
-    let wallet_seed = super::internal::derive_wallet_seed().await?;
     Ok(BackupPhraseInfo {
         words: nut27_mnemonic(&wallet_seed)?
             .words()
@@ -181,15 +192,58 @@ pub fn build_backup_event(seed: &[u8; 64], mints: Vec<String>) -> Result<Event, 
         nip44::Version::V2,
     )
     .map_err(|e| e.to_string())?;
-    EventBuilder::new(Kind::from(KIND_MINT_BACKUP), content)
+    EventBuilder::new(Kind::ApplicationSpecificData, content)
+        .custom_created_at(nostr::types::Timestamp::from(backup.timestamp))
         .tag(Tag::identifier(MINT_LIST_IDENTIFIER))
         .tag(Tag::custom("client", ["nostr.blue"]))
         .finalize(&keys)
         .map_err(|e| e.to_string())
 }
 
-/// Decrypt and parse a mint backup event's content.
+fn is_valid_backup_event(event: &Event, expected_pubkey: nostr::key::PublicKey) -> bool {
+    event.kind == Kind::ApplicationSpecificData
+        && event.pubkey == expected_pubkey
+        && event.tags.identifier().as_deref() == Some(MINT_LIST_IDENTIFIER)
+        && event.verify().is_ok()
+}
+
+/// Filter fetched NUT-27 candidates to verified events matching kind, author,
+/// and `d`-tag before picking newest per NIP-01 tie-break (`created_at` desc,
+/// `id` asc).
+fn select_newest_backup_event(
+    events: impl IntoIterator<Item = Event>,
+    expected_pubkey: nostr::key::PublicKey,
+) -> Option<Event> {
+    events
+        .into_iter()
+        .filter(|e| is_valid_backup_event(e, expected_pubkey))
+        .max_by_key(|e| (e.created_at, std::cmp::Reverse(e.id)))
+}
+
+/// Verify kind/author/`d`-tag/signature, then decrypt and parse a mint backup event.
 fn parse_backup_event(event: &Event, keys: &Keys) -> Result<MintBackup, String> {
+    if event.kind != Kind::ApplicationSpecificData {
+        return Err(format!(
+            "NUT-27 unexpected event kind: {} (expected {})",
+            event.kind.as_u16(),
+            Kind::ApplicationSpecificData.as_u16()
+        ));
+    }
+    if event.pubkey != keys.public_key() {
+        return Err(format!(
+            "NUT-27 unexpected author pubkey: {} (expected {})",
+            event.pubkey.to_hex(),
+            keys.public_key().to_hex()
+        ));
+    }
+    if event.tags.identifier().as_deref() != Some(MINT_LIST_IDENTIFIER) {
+        return Err(format!(
+            "NUT-27 missing or unexpected d-tag (expected '{MINT_LIST_IDENTIFIER}')"
+        ));
+    }
+    event
+        .verify()
+        .map_err(|e| format!("NUT-27 invalid event signature: {e}"))?;
     let plaintext = nip44::decrypt(
         keys.secret_key(),
         &keys.public_key(),
@@ -232,15 +286,15 @@ pub async fn publish_mint_backup() -> Result<String, String> {
     Ok(event_id)
 }
 
-/// Fetch the latest NUT-27 backup event published under `keys`.
+/// Fetch the latest verified NUT-27 backup event published under `keys`.
 async fn fetch_backup_event(keys: &Keys) -> Result<Option<Event>, String> {
     let filter = Filter::new()
         .author(keys.public_key())
-        .kind(Kind::from(KIND_MINT_BACKUP))
+        .kind(Kind::ApplicationSpecificData)
         .identifier(MINT_LIST_IDENTIFIER)
         .limit(10);
-    let events = nostr_client::fetch(filter, nostr_client::FetchProfile::Std).await?;
-    Ok(events.into_iter().max_by_key(|e| e.created_at))
+    let events = nostr_client::fetch(filter, nostr_client::FetchProfile::Discovery).await?;
+    Ok(select_newest_backup_event(events, keys.public_key()))
 }
 
 /// Fetch and decrypt the latest NUT-27 mint backup for this wallet's seed.
@@ -318,9 +372,9 @@ mod tests {
     fn backup_event_round_trips() {
         let seed = [42u8; 64];
         let event = build_backup_event(&seed, test_mints()).unwrap();
-        assert_eq!(event.kind, Kind::from(30078));
+        assert_eq!(event.kind, Kind::ApplicationSpecificData);
         assert_eq!(
-            event.tags.iter().find(|t| t.kind() == "d").and_then(|t| t.content()),
+            event.tags.identifier().as_deref(),
             Some(MINT_LIST_IDENTIFIER)
         );
         // Decrypt with the same seed's keys and recover the mint list.
@@ -411,5 +465,140 @@ mod tests {
         // both derivations.
         let legacy_keys = derive_backup_keys(&wallet_seed).unwrap();
         assert!(parse_backup_event(&event, &legacy_keys).is_err());
+    }
+
+    #[test]
+    fn parse_backup_event_rejects_wrong_kind_d_tag_author_and_tampered_sig() {
+        let seed = [42u8; 64];
+        let keys = derive_backup_keys(&seed).unwrap();
+        let other_keys = derive_backup_keys(&[43u8; 64]).unwrap();
+        let backup = MintBackup::new(test_mints());
+        let plaintext = serde_json::to_string(&backup).unwrap();
+        let content = nip44::encrypt(
+            keys.secret_key(),
+            &keys.public_key(),
+            plaintext,
+            nip44::Version::V2,
+        )
+        .unwrap();
+
+        // 1. Wrong kind
+        let wrong_kind = EventBuilder::new(Kind::TextNote, content.clone())
+            .tag(Tag::identifier(MINT_LIST_IDENTIFIER))
+            .finalize(&keys)
+            .unwrap();
+        assert!(parse_backup_event(&wrong_kind, &keys).is_err());
+
+        // 2. Missing d-tag
+        let missing_d = EventBuilder::new(Kind::ApplicationSpecificData, content.clone())
+            .finalize(&keys)
+            .unwrap();
+        assert!(parse_backup_event(&missing_d, &keys).is_err());
+
+        // 3. Wrong d-tag
+        let wrong_d = EventBuilder::new(Kind::ApplicationSpecificData, content.clone())
+            .tag(Tag::identifier("nostr.blue/prefs"))
+            .finalize(&keys)
+            .unwrap();
+        assert!(parse_backup_event(&wrong_d, &keys).is_err());
+
+        // 4. Wrong author (signed by other_keys even if content is encrypted to keys)
+        let wrong_author = EventBuilder::new(Kind::ApplicationSpecificData, content)
+            .tag(Tag::identifier(MINT_LIST_IDENTIFIER))
+            .finalize(&other_keys)
+            .unwrap();
+        assert!(parse_backup_event(&wrong_author, &keys).is_err());
+
+        // 5. Tampered signature
+        let mut tampered = build_backup_event(&seed, test_mints()).unwrap();
+        tampered.created_at = nostr::types::Timestamp::from(tampered.created_at.as_secs() + 1);
+        assert!(parse_backup_event(&tampered, &keys).is_err());
+    }
+
+    #[test]
+    fn select_newest_backup_event_ignores_unverified_and_tie_breaks_by_id() {
+        let seed = [55u8; 64];
+        let keys = derive_backup_keys(&seed).unwrap();
+        let attacker = Keys::generate();
+        let content = nip44::encrypt(
+            keys.secret_key(),
+            &keys.public_key(),
+            serde_json::to_string(&MintBackup::new(test_mints())).unwrap(),
+            nip44::Version::V2,
+        )
+        .unwrap();
+
+        let valid_older = EventBuilder::new(Kind::ApplicationSpecificData, content.clone())
+            .custom_created_at(nostr::types::Timestamp::from(1_000))
+            .tag(Tag::identifier(MINT_LIST_IDENTIFIER))
+            .finalize(&keys)
+            .unwrap();
+
+        let mut tampered_newer = EventBuilder::new(Kind::ApplicationSpecificData, content.clone())
+            .custom_created_at(nostr::types::Timestamp::from(2_000))
+            .tag(Tag::identifier(MINT_LIST_IDENTIFIER))
+            .finalize(&keys)
+            .unwrap();
+        tampered_newer.content.push('x');
+
+        let wrong_d_newer = EventBuilder::new(Kind::ApplicationSpecificData, content.clone())
+            .custom_created_at(nostr::types::Timestamp::from(3_000))
+            .tag(Tag::identifier("other-d"))
+            .finalize(&keys)
+            .unwrap();
+
+        let wrong_author_newer = EventBuilder::new(Kind::ApplicationSpecificData, content.clone())
+            .custom_created_at(nostr::types::Timestamp::from(4_000))
+            .tag(Tag::identifier(MINT_LIST_IDENTIFIER))
+            .finalize(&attacker)
+            .unwrap();
+
+        let selected = select_newest_backup_event(
+            vec![
+                tampered_newer,
+                wrong_d_newer,
+                wrong_author_newer,
+                valid_older.clone(),
+            ],
+            keys.public_key(),
+        )
+        .expect("must select valid_older");
+        assert_eq!(selected.id, valid_older.id);
+
+        // NIP-01 tie-break: same `created_at` picks lowest event `id`.
+        let tie_a = EventBuilder::new(Kind::ApplicationSpecificData, content.clone())
+            .custom_created_at(nostr::types::Timestamp::from(5_000))
+            .tag(Tag::identifier(MINT_LIST_IDENTIFIER))
+            .tag(Tag::custom("client", ["a"]))
+            .finalize(&keys)
+            .unwrap();
+        let tie_b = EventBuilder::new(Kind::ApplicationSpecificData, content)
+            .custom_created_at(nostr::types::Timestamp::from(5_000))
+            .tag(Tag::identifier(MINT_LIST_IDENTIFIER))
+            .tag(Tag::custom("client", ["b"]))
+            .finalize(&keys)
+            .unwrap();
+        let expected = tie_a.id.min(tie_b.id);
+        let chosen = select_newest_backup_event(vec![tie_a, tie_b], keys.public_key()).unwrap();
+        assert_eq!(chosen.id, expected);
+    }
+
+    #[test]
+    fn seed_matches_unified_funding_key_fails_closed_on_unknown_or_mismatched_seed() {
+        let seed_a = [1u8; 64];
+        let seed_b = [2u8; 64];
+        let v1 = crate::stores::onboarding::FUNDS_SCHEMA_V2.saturating_sub(1);
+        let v2 = crate::stores::onboarding::FUNDS_SCHEMA_V2;
+
+        // Schema < v2 always false.
+        assert!(!seed_matches_unified_funding_key(v1, Some(&seed_a), Some(&seed_a)));
+        // Unknown active or unified seed must fail closed (`false`), never `true`.
+        assert!(!seed_matches_unified_funding_key(v2, None, Some(&seed_a)));
+        assert!(!seed_matches_unified_funding_key(v2, Some(&seed_a), None));
+        assert!(!seed_matches_unified_funding_key(v2, None, None));
+        // Mismatched seeds (mixed legacy-v1 Cashu + v3 Funding Key) must be `false`.
+        assert!(!seed_matches_unified_funding_key(v2, Some(&seed_a), Some(&seed_b)));
+        // Matching seeds on schema >= v2 returns `true`.
+        assert!(seed_matches_unified_funding_key(v2, Some(&seed_a), Some(&seed_a)));
     }
 }

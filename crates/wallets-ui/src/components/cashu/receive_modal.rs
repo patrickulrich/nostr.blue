@@ -5,6 +5,7 @@ use crate::stores::cashu::{ReceiveTokensOptions, TokenPreview};
 use crate::stores::ui::online_status::ONLINE_STATUS;
 use dioxus::prelude::*;
 use dioxus::core::Task;
+use nostrblue_protocol::cashu_types::format_cashu_amount;
 use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use std::time::Duration;
 use crate::components::modal::DialogTitle;
@@ -84,24 +85,18 @@ pub fn CashuReceiveModal(on_close: EventHandler<()>) -> Element {
             if is_online {
                 let options = ReceiveTokensOptions {
                     preimages: vec![],
+                    require_dleq: false,
                 };
-                let outcome = cashu::receive_tokens_with_options(token, options).await;
+                let outcome = cashu::receive_tokens_with_details(token, options).await;
                 if !crate::stores::auth_store::session_current(session_gen) {
                     return;
                 }
                 match outcome {
-                    Ok(amount) => {
-                        let unit_label = preview_snapshot
-                            .as_ref()
-                            .map(|p| {
-                                if p.unit.eq_ignore_ascii_case("sat") {
-                                    "sats".to_string()
-                                } else {
-                                    p.unit.clone()
-                                }
-                            })
-                            .unwrap_or_else(|| "sats".to_string());
-                        let msg = format!("Successfully received {} {}!", amount, unit_label);
+                    Ok(summary) => {
+                        let msg = format!(
+                            "Successfully received {}!",
+                            format_cashu_amount(summary.amount, &summary.unit)
+                        );
                         let mounted = success_message
                             .try_write()
                             .map(|mut w| *w = Some(msg.clone()))
@@ -141,11 +136,11 @@ pub fn CashuReceiveModal(on_close: EventHandler<()>) -> Element {
                 }
             } else {
                 // Parse the token locally when offline so stored metadata has the
-                // real mint URL and sat value even if the network preview did not run.
-                let (mint_url, value) = match preview_snapshot.as_ref() {
-                    Some(p) => (p.mint_url.clone(), p.value),
+                // real mint URL, amount, and currency unit even if network preview did not run.
+                let (mint_url, value, unit) = match preview_snapshot.as_ref() {
+                    Some(p) => (p.mint_url.clone(), p.value, p.unit.clone()),
                     None => match cashu::parse_token_summary_offline(&token) {
-                        Ok((m, v, _, _)) => (m, v),
+                        Ok((m, v, u, _)) => (m, v, u),
                         Err(e) => {
                             if let Ok(mut w) = error_message.try_write() {
                                 *w = Some(e);
@@ -157,16 +152,21 @@ pub fn CashuReceiveModal(on_close: EventHandler<()>) -> Element {
                         }
                     },
                 };
-                let outcome =
-                    cashu::offline_receive::store_offline_token(token, mint_url, value).await;
+                let outcome = cashu::offline_receive::store_offline_token_unit(
+                    token,
+                    mint_url,
+                    value,
+                    unit.clone(),
+                )
+                .await;
                 if !crate::stores::auth_store::session_current(session_gen) {
                     return;
                 }
                 match outcome {
                     Ok(()) => {
                         let msg = format!(
-                            "Token saved for offline receive. Will be redeemed when back online. ({} sats)",
-                            value
+                            "Token saved for offline receive. Will be redeemed when back online. ({})",
+                            format_cashu_amount(value, &unit)
                         );
                         let mounted = success_message
                             .try_write()
@@ -299,7 +299,9 @@ pub fn CashuReceiveModal(on_close: EventHandler<()>) -> Element {
                     div { class: "bg-gradient-to-r from-blue-500/10 to-purple-500/10 border border-blue-500/30 rounded-lg p-4 space-y-3",
                         div { class: "flex items-center justify-between",
                             span { class: "text-sm text-muted-foreground", "Token Value" }
-                            span { class: "text-2xl font-bold text-blue-500", "{p.value} {p.unit}" }
+                            span { class: "text-2xl font-bold text-blue-500 font-mono tabular-nums",
+                                "{format_cashu_amount(p.value, &p.unit)}"
+                            }
                         }
                         div { class: "space-y-2 text-sm",
                             div { class: "flex items-center justify-between",
@@ -324,8 +326,8 @@ pub fn CashuReceiveModal(on_close: EventHandler<()>) -> Element {
                             if let Some(fee) = p.redeem_fee.filter(|&f| f > 0) {
                                 div { class: "flex items-center justify-between",
                                     span { class: "text-muted-foreground", "Estimated fee" }
-                                    span { class: "font-mono text-xs text-amber-600 dark:text-amber-400",
-                                        "{fee} {p.unit}"
+                                    span { class: "font-mono text-xs text-amber-600 dark:text-amber-400 tabular-nums",
+                                        "{format_cashu_amount(fee, &p.unit)}"
                                     }
                                 }
                             }

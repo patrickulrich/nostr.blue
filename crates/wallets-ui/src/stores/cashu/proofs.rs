@@ -56,21 +56,52 @@ pub fn move_proofs_to_spent(proof_secrets: &[String]) {
     unregister_proofs_from_event_map(proof_secrets);
     log::debug!("Marked {} proofs as Spent", proof_secrets.len());
 }
-/// Revert proofs to Unspent state (failed transaction recovery)
+/// Returns true only for states safe to revert locally to `ProofState::Unspent`
+/// when the mint confirms a proof is unspent.
+///
+/// Safety invariant: `PendingSpent` (external bearer sends) and `Spent` MUST
+/// NEVER be flipped locally back to `Unspent`.
+pub(crate) fn can_locally_revert_to_unspent(state: ProofState) -> bool {
+    matches!(state, ProofState::Reserved | ProofState::Pending)
+}
+
+/// Pure state-transition helper for [`revert_proofs_to_spendable`].
+///
+/// Transitions only `Reserved` and `Pending` proofs whose secret matches
+/// `proof_secrets` back to `Unspent`; leaves `PendingSpent`, `Spent`, and
+/// already-`Unspent` proofs untouched.
+pub(crate) fn revert_token_proofs_to_spendable(
+    tokens: &mut [TokenData],
+    proof_secrets: &[String],
+) -> usize {
+    let mut reverted = 0usize;
+    for token in tokens.iter_mut() {
+        for proof in &mut token.proofs {
+            if proof_secrets.contains(&proof.secret) && can_locally_revert_to_unspent(proof.state) {
+                proof.state = ProofState::Unspent;
+                proof.transaction_id = None;
+                proof.state_set_at = None;
+                reverted += 1;
+            }
+        }
+    }
+    reverted
+}
+
+/// Revert proofs to Unspent state (failed transaction recovery).
+///
+/// Safety invariant: never transitions `PendingSpent` or `Spent` back to
+/// `Unspent` — only `Reserved` and `Pending` proofs may revert locally.
 pub fn revert_proofs_to_spendable(proof_secrets: &[String]) {
     let store = WALLET_TOKENS.resolve();
     let mut data = store.data();
     let mut tokens = data.write();
-    for token in tokens.iter_mut() {
-        for proof in &mut token.proofs {
-            if proof_secrets.contains(&proof.secret) {
-                proof.state = ProofState::Unspent;
-                proof.transaction_id = None;
-                proof.state_set_at = None;
-            }
-        }
-    }
-    log::debug!("Reverted {} proofs to Unspent", proof_secrets.len());
+    let reverted = revert_token_proofs_to_spendable(&mut tokens, proof_secrets);
+    log::debug!(
+        "Reverted {} of {} requested proofs to Unspent",
+        reverted,
+        proof_secrets.len()
+    );
 }
 /// Get all proofs for a mint (regardless of state)
 pub fn get_all_proofs_for_mint(mint_url: &str) -> Vec<ProofData> {
@@ -255,4 +286,71 @@ pub fn proof_info_dto_to_proof_data(
         CashuProofState::Spent => ProofState::Spent,
     };
     data
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_proof(secret: &str, state: ProofState) -> ProofData {
+        ProofData {
+            id: "009a1f293253e41e".to_string(),
+            amount: 100,
+            secret: secret.to_string(),
+            c: format!("02{}", "11".repeat(32)),
+            witness: None,
+            dleq: None,
+            p2pk_e: None,
+            state,
+            transaction_id: Some(7),
+            state_set_at: Some(1_700_000_000),
+        }
+    }
+
+    #[test]
+    fn revert_token_proofs_never_reverts_pending_spent_or_spent() {
+        assert!(can_locally_revert_to_unspent(ProofState::Reserved));
+        assert!(can_locally_revert_to_unspent(ProofState::Pending));
+        assert!(!can_locally_revert_to_unspent(ProofState::PendingSpent));
+        assert!(!can_locally_revert_to_unspent(ProofState::Spent));
+        assert!(!can_locally_revert_to_unspent(ProofState::Unspent));
+
+        let mut tokens = vec![TokenData {
+            event_id: "ev-1".to_string(),
+            mint: "https://mint.example".to_string(),
+            unit: "sat".to_string(),
+            proofs: vec![
+                mk_proof("sec-reserved", ProofState::Reserved),
+                mk_proof("sec-pending", ProofState::Pending),
+                mk_proof("sec-pending-spent", ProofState::PendingSpent),
+                mk_proof("sec-spent", ProofState::Spent),
+                mk_proof("sec-unspent", ProofState::Unspent),
+            ],
+            created_at: 1_700_000_000,
+        }];
+
+        let all_secrets: Vec<String> = tokens[0].proofs.iter().map(|p| p.secret.clone()).collect();
+        let reverted = revert_token_proofs_to_spendable(&mut tokens, &all_secrets);
+
+        assert_eq!(reverted, 2, "only Reserved and Pending proofs may revert");
+        let proofs = &tokens[0].proofs;
+        assert_eq!(proofs[0].state, ProofState::Unspent);
+        assert_eq!(proofs[0].transaction_id, None);
+        assert_eq!(proofs[0].state_set_at, None);
+        assert_eq!(proofs[1].state, ProofState::Unspent);
+        assert_eq!(proofs[1].transaction_id, None);
+        assert_eq!(proofs[1].state_set_at, None);
+        assert_eq!(
+            proofs[2].state,
+            ProofState::PendingSpent,
+            "PendingSpent must never revert to Unspent"
+        );
+        assert_eq!(proofs[2].transaction_id, Some(7));
+        assert_eq!(
+            proofs[3].state,
+            ProofState::Spent,
+            "Spent must never revert to Unspent"
+        );
+        assert_eq!(proofs[4].state, ProofState::Unspent);
+    }
 }

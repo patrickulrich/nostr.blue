@@ -148,41 +148,73 @@ pub fn parse_bch_input(raw: &str) -> Result<ParsedBchInput, String> {
         }
     }
 
-    // 3. BIP-21 `bitcoincash:<payload>[?amount=<bch>&message=<text>&label=<text>]` or bare CashAddr.
-    let (addr_part, query_part) = match trimmed.split_once('?') {
+    // 3. BIP-21 `bitcoincash:<payload>[?amount=<bch>&message=<text>&label=<text>][#fragment]`
+    // or bare CashAddr.
+    // Strip optional RFC 3986 `#fragment` before splitting `?query` so fragments never corrupt
+    // query parameter values (such as `amount=0.01#inv1`).
+    let without_fragment = trimmed
+        .split_once('#')
+        .map_or(trimmed, |(before, _)| before.trim_end());
+    let (addr_part, query_part) = match without_fragment.split_once('?') {
         Some((a, q)) => (a.trim(), Some(q)),
-        None => (trimmed, None),
+        None => (without_fragment, None),
     };
-    let address = normalize_cashaddr(addr_part).map_err(|e| e.to_string())?;
 
     let mut amount_sats: Option<u64> = None;
     let mut message: Option<String> = None;
     let mut label: Option<String> = None;
+    let mut has_bip70_r = false;
 
     if let Some(q) = query_part {
         for (k, v) in form_urlencoded::parse(q.as_bytes()) {
+            let key = k.trim().to_ascii_lowercase();
             let val = v.trim();
-            if val.is_empty() {
+            // BIP-21 MUST reject any unrecognized `req-*` mandatory parameter (case-insensitive).
+            if key.starts_with("req-") {
+                return Err(format!("Unsupported mandatory BIP-21 parameter: {k}"));
+            }
+            if key == "r" {
+                has_bip70_r = true;
                 continue;
             }
-            match k.as_ref() {
+            match key.as_str() {
                 "amount" => {
+                    if amount_sats.is_some() {
+                        return Err("Duplicate 'amount' parameter in Bitcoin Cash URI".to_string());
+                    }
+                    if val.is_empty() {
+                        return Err("Empty 'amount' parameter in Bitcoin Cash URI".to_string());
+                    }
                     let sats = parse_bch_to_sats(val)?;
                     if sats == 0 {
                         return Err("bitcoincash: URI amount must be greater than 0".to_string());
                     }
                     amount_sats = Some(sats);
                 }
-                "message" | "memo" if message.is_none() => {
+                "message" | "memo" if !val.is_empty() && message.is_none() => {
                     message = Some(val.to_string());
                 }
-                "label" if label.is_none() => {
+                "label" if !val.is_empty() && label.is_none() => {
                     label = Some(val.to_string());
                 }
                 _ => {}
             }
         }
     }
+
+    if has_bip70_r {
+        let lower_addr = addr_part.to_ascii_lowercase();
+        if lower_addr.starts_with("bitcoincash:")
+            || addr_part.is_empty()
+            || normalize_cashaddr(addr_part).is_ok()
+        {
+            return Err(
+                "BIP-70/JSON Payment Protocol URIs (r=...) are not supported".to_string(),
+            );
+        }
+    }
+
+    let address = normalize_cashaddr(addr_part).map_err(|e| e.to_string())?;
 
     Ok(ParsedBchInput::PaymentRequest {
         address,
@@ -351,5 +383,63 @@ mod tests {
         assert!(parse_bch_input("bitcoincash:qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqfnhks603?amount=0").is_err());
         assert!(parse_bch_input("ecash:qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqfnhks603").is_err());
         assert!(parse_bch_input("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4").is_err());
+    }
+
+    #[test]
+    fn bip21_compliance_fragments_case_req_duplicate_amount_and_bip70() {
+        let addr = "bitcoincash:qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqfnhks603";
+
+        // Fragment stripped cleanly without corrupting amount or message.
+        let frag_uri = format!("{addr}?amount=0.01&message=Lunch#inv1");
+        assert_eq!(
+            parse_bch_input(&frag_uri).unwrap(),
+            ParsedBchInput::PaymentRequest {
+                address: addr.to_string(),
+                amount_sats: Some(1_000_000),
+                message: Some("Lunch".to_string()),
+                label: None,
+            }
+        );
+
+        // Case-insensitive query parameter keys.
+        let upper_keys = format!("{addr}?AMOUNT=0.025&Message=Coffee&LABEL=Cafe");
+        assert_eq!(
+            parse_bch_input(&upper_keys).unwrap(),
+            ParsedBchInput::PaymentRequest {
+                address: addr.to_string(),
+                amount_sats: Some(2_500_000),
+                message: Some("Coffee".to_string()),
+                label: Some("Cafe".to_string()),
+            }
+        );
+
+        // Unknown mandatory `req-*` parameters MUST be rejected (case-insensitive).
+        let err_req_lower = parse_bch_input(&format!("{addr}?req-expires=1700000000"))
+            .expect_err("req-* must be rejected");
+        assert!(err_req_lower.contains("mandatory BIP-21"));
+        let err_req_upper = parse_bch_input(&format!("{addr}?REQ-TOKEN=1"))
+            .expect_err("REQ-* must be rejected");
+        assert!(err_req_upper.contains("mandatory BIP-21"));
+        assert!(parse_bch_input(&format!("{addr}?req-empty=")).is_err());
+
+        // Duplicate `amount=` parameters MUST be rejected (case-insensitive).
+        let err_dup = parse_bch_input(&format!("{addr}?amount=0.01&AMOUNT=1.0"))
+            .expect_err("duplicate amount must be rejected");
+        assert!(err_dup.contains("Duplicate"));
+
+        // Empty-digit amounts like `.` and `+.` MUST be rejected.
+        assert!(parse_bch_input(&format!("{addr}?amount=.")).is_err());
+        assert!(parse_bch_input(&format!("{addr}?amount=+.")).is_err());
+
+        // BIP-70 / JSON Payment Protocol (`r=`) MUST fail with a clear unsupported error.
+        let err_bip70_empty = parse_bch_input("bitcoincash:?r=https://merchant.example/pay")
+            .expect_err("BIP-70 r= URI must be rejected");
+        assert!(err_bip70_empty.contains("BIP-70"));
+        let err_bip70_fallback = parse_bch_input(&format!("{addr}?r=https://merchant.example/pay"))
+            .expect_err("BIP-70 r= URI with fallback must be rejected");
+        assert!(err_bip70_fallback.contains("BIP-70"));
+        let err_bip70_req = parse_bch_input(&format!("{addr}?req-r=https://merchant.example/pay"))
+            .expect_err("req-r must be rejected");
+        assert!(err_bip70_req.contains("mandatory BIP-21"));
     }
 }

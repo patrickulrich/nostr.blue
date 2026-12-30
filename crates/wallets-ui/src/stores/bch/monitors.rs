@@ -20,19 +20,104 @@ const PUSH_SYNC_DEBOUNCE_MS: u32 = 1_200;
 const SAFETY_SYNC_INTERVAL_MS: u32 = 120_000;
 const RECONNECT_INITIAL_MS: u32 = 3_000;
 const RECONNECT_MAX_MS: u32 = 60_000;
+const HEADER_SYNC_BATCHES_PER_STEP: u32 = 8;
+const HEADER_SYNC_STEP_YIELD_MS: u32 = 50;
+const HEADER_SYNC_MAX_ROUNDS_PER_RUN: usize = 32;
 
 static MONITOR_GENERATION: AtomicU64 = AtomicU64::new(0);
 static SYNC_SCHEDULED: AtomicBool = AtomicBool::new(false);
+static HEADER_SYNC_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 static RECONNECT_SCHEDULED: AtomicBool = AtomicBool::new(false);
 static RECONNECT_ATTEMPTS: AtomicU64 = AtomicU64::new(0);
+
+/// Update reactive SPV header sync progress lenses strictly field-by-field (`!=` guarded).
+pub(crate) fn update_header_sync_signals(verified_height: u64, target_height: u64, synced: bool) {
+    if dioxus::core::Runtime::try_current().is_none() {
+        return;
+    }
+    let store = BCH_WALLET.resolve();
+    if *store.header_sync_height().peek() != verified_height {
+        store.header_sync_height().set(verified_height);
+    }
+    if *store.header_sync_target().peek() != target_height {
+        store.header_sync_target().set(target_height);
+    }
+    if *store.header_sync_verified().peek() != synced {
+        store.header_sync_verified().set(synced);
+    }
+}
 
 /// Stop all BCH background monitors & live tip subscriptions (called on logout).
 pub fn stop_background_monitors() {
     MONITOR_GENERATION.fetch_add(1, Ordering::SeqCst);
     SYNC_SCHEDULED.store(false, Ordering::SeqCst);
+    HEADER_SYNC_IN_FLIGHT.store(false, Ordering::SeqCst);
     RECONNECT_SCHEDULED.store(false, Ordering::SeqCst);
     RECONNECT_ATTEMPTS.store(0, Ordering::SeqCst);
     tips::stop_live_bch_tip_subscription();
+}
+
+/// Run chunked non-blocking background ASERT SPV header-chain catch-up (`8` batches per worker
+/// call so every RPC stays well inside the Web Worker timeout and yields cleanly to wallet actions).
+pub fn trigger_header_sync_catchup() {
+    if HEADER_SYNC_IN_FLIGHT.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let session_gen = auth_store::session_generation();
+    let monitor_gen = MONITOR_GENERATION.load(Ordering::SeqCst);
+    crate::platform::spawn::spawn_forever_catch_unwind("bch_header_sync_catchup", async move {
+        let mut prev_verified = 0u64;
+        for _ in 0..HEADER_SYNC_MAX_ROUNDS_PER_RUN {
+            if !auth_store::session_current(session_gen)
+                || MONITOR_GENERATION.load(Ordering::SeqCst) != monitor_gen
+            {
+                break;
+            }
+            let custom_srv = if dioxus::core::Runtime::try_current().is_some() {
+                BCH_WALLET
+                    .resolve()
+                    .prefs()
+                    .peek()
+                    .custom_server_url
+                    .clone()
+            } else {
+                None
+            };
+            match call_bch_engine(BchWorkerRequest::SyncHeaders {
+                custom_server: custom_srv,
+                max_batches: Some(HEADER_SYNC_BATCHES_PER_STEP),
+            })
+            .await
+            {
+                Ok(BchWorkerResponse::HeaderSyncStatus { status }) => {
+                    if !auth_store::session_current(session_gen)
+                        || MONITOR_GENERATION.load(Ordering::SeqCst) != monitor_gen
+                    {
+                        break;
+                    }
+                    update_header_sync_signals(
+                        status.verified_height,
+                        status.target_height,
+                        status.synced,
+                    );
+                    if status.reorg_fork_height.is_some() {
+                        trigger_debounced_sync();
+                    }
+                    if status.synced || status.verified_height <= prev_verified {
+                        break;
+                    }
+                    prev_verified = status.verified_height;
+                    crate::platform::timer::sleep_ms(HEADER_SYNC_STEP_YIELD_MS).await;
+                }
+                Ok(_) => break,
+                Err(e) => {
+                    log::warn!("BCH SPV header catch-up paused: {e}");
+                    break;
+                }
+            }
+        }
+        HEADER_SYNC_IN_FLIGHT.store(false, Ordering::SeqCst);
+    });
 }
 
 /// Schedule one debounced incremental Fulcrum sync (coalescing rapid push/tip bursts).
@@ -122,11 +207,25 @@ pub fn ensure_background_monitors_started() {
             match evt {
                 BchWorkerPushEvent::NewTipHeight { height } => {
                     if dioxus::core::Runtime::try_current().is_some() {
-                        let prev = *BCH_WALLET.resolve().chain_tip().peek();
+                        let store = BCH_WALLET.resolve();
+                        let prev = *store.chain_tip().peek();
                         if height > prev {
-                            BCH_WALLET.resolve().chain_tip().set(height);
+                            store.chain_tip().set(height);
                             trigger_debounced_sync();
                         }
+                        if height > *store.header_sync_height().peek() {
+                            trigger_header_sync_catchup();
+                        }
+                    }
+                }
+                BchWorkerPushEvent::HeaderSyncProgress {
+                    verified_height,
+                    target_height,
+                    synced,
+                } => {
+                    update_header_sync_signals(verified_height, target_height, synced);
+                    if !synced && target_height > verified_height {
+                        trigger_header_sync_catchup();
                     }
                 }
                 BchWorkerPushEvent::ScripthashChanged { .. }
@@ -140,6 +239,9 @@ pub fn ensure_background_monitors_started() {
             }
         }
     });
+
+    // Kick off non-blocking ASERT SPV header-chain catch-up immediately after wallet boot.
+    trigger_header_sync_catchup();
 
     // 2. 120s safety-net reconciliation & live Nostr tip subscription keeper.
     crate::platform::spawn::spawn_forever_catch_unwind("bch_safety_monitor", async move {
@@ -164,6 +266,11 @@ pub fn ensure_background_monitors_started() {
                 break;
             }
             run_incremental_sync().await;
+            if dioxus::core::Runtime::try_current().is_some()
+                && !*BCH_WALLET.resolve().header_sync_verified().peek()
+            {
+                trigger_header_sync_catchup();
+            }
         }
     });
 }

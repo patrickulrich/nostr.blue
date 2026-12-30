@@ -44,6 +44,9 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
         old_mint_url: MintUrl,
         new_mint_url: MintUrl,
     ) -> Result<(), database::Error> {
+        if old_mint_url == new_mint_url {
+            return Ok(());
+        }
         log::info!(
             "Migrating mint URL from {} to {}",
             old_mint_url,
@@ -457,7 +460,7 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
         }
         let tx = self
             .db
-            .transaction([STORE_KEYSETS, STORE_KEYSET_BY_ID])
+            .transaction([STORE_KEYSETS, STORE_KEYSET_BY_ID, STORE_KEYS])
             .with_mode(TransactionMode::Readwrite)
             .build()
             .map_err(|e| Self::make_error(format!("Transaction error: {:?}", e)))?;
@@ -467,11 +470,15 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
         let keyset_by_id_store = tx
             .object_store(STORE_KEYSET_BY_ID)
             .map_err(|e| Self::make_error(format!("Store error: {:?}", e)))?;
+        let keys_store = tx
+            .object_store(STORE_KEYS)
+            .map_err(|e| Self::make_error(format!("Store error: {:?}", e)))?;
 
         // NUT-13 u32 keyset-ID collision guard (matches CDK's reference WalletDatabase):
         // reject any distinct keyset ID whose truncated 32-bit NUT-13 derivation index
-        // collides with an already-stored or sibling keyset ID.
-        let mut u32_to_id: std::collections::HashMap<u32, Id> = std::collections::HashMap::new();
+        // collides with an already-stored (in STORE_KEYSET_BY_ID or STORE_KEYS) or sibling keyset ID.
+        let mut u32_to_ids: std::collections::HashMap<u32, Vec<Id>> =
+            std::collections::HashMap::new();
         let all_stored_keysets = keyset_by_id_store
             .get_all::<JsValue>()
             .await
@@ -481,13 +488,31 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
                 && let Some(s) = val.as_string()
                 && let Ok(ks) = serde_json::from_str::<KeySetInfo>(&s)
             {
-                u32_to_id.insert(u32::from(ks.id), ks.id);
+                u32_to_ids.entry(u32::from(ks.id)).or_default().push(ks.id);
+            }
+        }
+        let all_stored_key_ids: Vec<JsValue> = keys_store
+            .get_all_keys::<JsValue>()
+            .build()
+            .map_err(|e| Self::make_error(format!("Get all keys error: {:?}", e)))?
+            .await
+            .map_err(|e| Self::make_error(format!("Get all keys await error: {:?}", e)))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| Self::make_error(format!("Key decode error: {:?}", e)))?;
+        for key_val in all_stored_key_ids {
+            if let Some(s) = key_val.as_string()
+                && let Ok(existing_id) = Id::from_str(&s)
+            {
+                u32_to_ids
+                    .entry(u32::from(existing_id))
+                    .or_default()
+                    .push(existing_id);
             }
         }
         for keyset in &keysets {
             let short_id = u32::from(keyset.id);
-            if let Some(&existing_id) = u32_to_id.get(&short_id)
-                && existing_id != keyset.id
+            if let Some(existing_ids) = u32_to_ids.get(&short_id)
+                && let Some(&existing_id) = existing_ids.iter().find(|&&id| id != keyset.id)
             {
                 log::warn!(
                     "NUT-13 u32 keyset ID collision: incoming {} collides with existing {} (u32={})",
@@ -495,13 +520,15 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
                     existing_id,
                     short_id
                 );
+                drop(keys_store);
                 drop(keyset_by_id_store);
                 drop(keysets_store);
                 let _ = tx.abort().await;
                 return Err(database::Error::Duplicate);
             }
-            u32_to_id.insert(short_id, keyset.id);
+            u32_to_ids.entry(short_id).or_default().push(keyset.id);
         }
+        drop(keys_store);
 
         let key = mint_url.to_string();
         let existing_keysets: Vec<KeySetInfo> = match keysets_store
@@ -693,7 +720,105 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
     async fn add_keys(&self, keyset: KeySet) -> Result<(), database::Error> {
         keyset.verify_id()?;
         let key = keyset.id.to_string();
-        self.put_value(STORE_KEYS, &key, &keyset.keys).await
+        let short_id = u32::from(keyset.id);
+        let tx = self
+            .db
+            .transaction([STORE_KEYS, STORE_KEYSET_BY_ID])
+            .with_mode(TransactionMode::Readwrite)
+            .build()
+            .map_err(|e| Self::make_error(format!("Transaction error: {:?}", e)))?;
+        let keys_store = tx
+            .object_store(STORE_KEYS)
+            .map_err(|e| Self::make_error(format!("Store error: {:?}", e)))?;
+        let keyset_by_id_store = tx
+            .object_store(STORE_KEYSET_BY_ID)
+            .map_err(|e| Self::make_error(format!("Store error: {:?}", e)))?;
+
+        // Parity with cdk-redb: reject duplicate entries for the same keyset ID
+        // as well as any distinct ID whose NUT-13 truncated u32 index collides
+        // in STORE_KEYS or STORE_KEYSET_BY_ID.
+        if keys_store
+            .get::<JsValue, _, _>(key.as_str())
+            .await
+            .map_err(|e| Self::make_error(format!("Get error: {:?}", e)))?
+            .is_some()
+        {
+            drop(keyset_by_id_store);
+            drop(keys_store);
+            let _ = tx.abort().await;
+            return Err(database::Error::Duplicate);
+        }
+
+        let existing_key_ids: Vec<JsValue> = keys_store
+            .get_all_keys::<JsValue>()
+            .build()
+            .map_err(|e| Self::make_error(format!("Get all keys error: {:?}", e)))?
+            .await
+            .map_err(|e| Self::make_error(format!("Get all keys await error: {:?}", e)))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| Self::make_error(format!("Key decode error: {:?}", e)))?;
+        for existing_key in existing_key_ids {
+            if let Some(s) = existing_key.as_string()
+                && let Ok(existing_id) = Id::from_str(&s)
+                && u32::from(existing_id) == short_id
+                && existing_id != keyset.id
+            {
+                log::warn!(
+                    "NUT-13 u32 keyset ID collision in add_keys: incoming {} collides with stored key {} (u32={})",
+                    keyset.id,
+                    existing_id,
+                    short_id
+                );
+                drop(keyset_by_id_store);
+                drop(keys_store);
+                let _ = tx.abort().await;
+                return Err(database::Error::Duplicate);
+            }
+        }
+
+        let existing_keyset_ids: Vec<JsValue> = keyset_by_id_store
+            .get_all_keys::<JsValue>()
+            .build()
+            .map_err(|e| Self::make_error(format!("Get all keys error: {:?}", e)))?
+            .await
+            .map_err(|e| Self::make_error(format!("Get all keys await error: {:?}", e)))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| Self::make_error(format!("Key decode error: {:?}", e)))?;
+        for existing_key in existing_keyset_ids {
+            if let Some(s) = existing_key.as_string()
+                && let Ok(existing_id) = Id::from_str(&s)
+                && u32::from(existing_id) == short_id
+                && existing_id != keyset.id
+            {
+                log::warn!(
+                    "NUT-13 u32 keyset ID collision in add_keys: incoming {} collides with stored keyset {} (u32={})",
+                    keyset.id,
+                    existing_id,
+                    short_id
+                );
+                drop(keyset_by_id_store);
+                drop(keys_store);
+                let _ = tx.abort().await;
+                return Err(database::Error::Duplicate);
+            }
+        }
+
+        let json_str = serde_json::to_string(&keyset.keys)
+            .map_err(|e| Self::make_error(format!("JSON serialization error: {}", e)))?;
+        drop(
+            keys_store
+                .put(json_str.as_str())
+                .with_key(key.as_str())
+                .without_key_type()
+                .build()
+                .map_err(|e| Self::make_error(format!("Put error: {:?}", e)))?,
+        );
+        drop(keyset_by_id_store);
+        drop(keys_store);
+        tx.commit()
+            .await
+            .map_err(|e| Self::make_error(format!("Transaction commit error: {:?}", e)))?;
+        Ok(())
     }
     async fn get_keys(&self, id: &Id) -> Result<Option<Keys>, database::Error> {
         let key = id.to_string();
@@ -916,7 +1041,10 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
         state: Option<Vec<State>>,
     ) -> Result<u64, database::Error> {
         let proofs = self.get_proofs(mint_url, unit, state, None).await?;
-        let total: u64 = proofs.iter().map(|p| u64::from(p.proof.amount)).sum();
+        let total = proofs
+            .iter()
+            .try_fold(0u64, |acc, p| acc.checked_add(u64::from(p.proof.amount)))
+            .ok_or(database::Error::AmountOverflow)?;
         Ok(total)
     }
     async fn update_proofs_state(
@@ -1128,7 +1256,14 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
             .object_store(STORE_PROOFS)
             .map_err(|e| Self::make_error(format!("Store error: {:?}", e)))?;
         let mut to_write: Vec<ProofInfo> = Vec::with_capacity(ys.len());
+        let mut seen_ys: std::collections::HashSet<CashuPublicKey> =
+            std::collections::HashSet::with_capacity(ys.len());
         for y in &ys {
+            if !seen_ys.insert(*y) {
+                drop(store);
+                let _ = tx.abort().await;
+                return Err(database::Error::ProofNotUnspent);
+            }
             let key = y.to_string();
             let stored: Option<ProofInfo> = match store
                 .get::<JsValue, _, _>(key.as_str())
@@ -1201,14 +1336,42 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
         let store = tx
             .object_store(STORE_PROOFS)
             .map_err(|e| Self::make_error(format!("Store error: {:?}", e)))?;
-        let all: Vec<ProofInfo> = store
+        let raw_values = store
             .get_all::<JsValue>()
             .await
-            .map_err(|e| Self::make_error(format!("GetAll error: {:?}", e)))?
-            .flatten()
-            .filter_map(|v| v.as_string())
-            .filter_map(|s| serde_json::from_str(&s).ok())
-            .collect();
+            .map_err(|e| Self::make_error(format!("GetAll error: {:?}", e)))?;
+        let mut all: Vec<ProofInfo> = Vec::new();
+        for val_res in raw_values {
+            let val = match val_res {
+                Ok(v) => v,
+                Err(e) => {
+                    drop(store);
+                    let _ = tx.abort().await;
+                    return Err(Self::make_error(format!(
+                        "GetAll item error during release_proofs: {:?}",
+                        e
+                    )));
+                }
+            };
+            let Some(json_str) = val.as_string() else {
+                drop(store);
+                let _ = tx.abort().await;
+                return Err(Self::make_error(
+                    "Corrupt proof row during release_proofs: value is not a string".to_string(),
+                ));
+            };
+            let proof: ProofInfo = match serde_json::from_str(&json_str) {
+                Ok(p) => p,
+                Err(e) => {
+                    drop(store);
+                    let _ = tx.abort().await;
+                    return Err(Self::make_error(format!(
+                        "Corrupt proof JSON during release_proofs: {e}"
+                    )));
+                }
+            };
+            all.push(proof);
+        }
         for mut proof in all {
             if proof.used_by_operation == Some(*operation_id)
                 && matches!(proof.state, State::Reserved | State::Pending)
@@ -1472,14 +1635,42 @@ impl IndexedDbDatabase {
         let store = tx
             .object_store(store_name)
             .map_err(|e| Self::make_error(format!("Store error: {:?}", e)))?;
-        let all: Vec<serde_json::Value> = store
+        let raw_values = store
             .get_all::<JsValue>()
             .await
-            .map_err(|e| Self::make_error(format!("GetAll error: {:?}", e)))?
-            .flatten()
-            .filter_map(|v| v.as_string())
-            .filter_map(|s| serde_json::from_str(&s).ok())
-            .collect();
+            .map_err(|e| Self::make_error(format!("GetAll error: {:?}", e)))?;
+        let mut all: Vec<serde_json::Value> = Vec::new();
+        for val_res in raw_values {
+            let val = match val_res {
+                Ok(v) => v,
+                Err(e) => {
+                    drop(store);
+                    let _ = tx.abort().await;
+                    return Err(Self::make_error(format!(
+                        "GetAll item error during release_quote({store_name}): {:?}",
+                        e
+                    )));
+                }
+            };
+            let Some(json_str) = val.as_string() else {
+                drop(store);
+                let _ = tx.abort().await;
+                return Err(Self::make_error(format!(
+                    "Corrupt quote row during release_quote({store_name}): value is not a string"
+                )));
+            };
+            let quote: serde_json::Value = match serde_json::from_str(&json_str) {
+                Ok(q) => q,
+                Err(e) => {
+                    drop(store);
+                    let _ = tx.abort().await;
+                    return Err(Self::make_error(format!(
+                        "Corrupt quote JSON during release_quote({store_name}): {e}"
+                    )));
+                }
+            };
+            all.push(quote);
+        }
         for mut quote in all {
             let held = quote
                 .get("used_by_operation")
@@ -1510,5 +1701,23 @@ impl IndexedDbDatabase {
             .await
             .map_err(|e| Self::make_error(format!("Transaction commit error: {:?}", e)))?;
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn put_corrupt_json_for_test(
+        &self,
+        store_name: &str,
+        key: &str,
+    ) -> Result<(), database::Error> {
+        self.put_raw_string(store_name, key, "{not valid json").await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn put_raw_keys_entry_for_test(
+        &self,
+        keyset_id: &Id,
+    ) -> Result<(), database::Error> {
+        self.put_raw_string(STORE_KEYS, &keyset_id.to_string(), "{}")
+            .await
     }
 }

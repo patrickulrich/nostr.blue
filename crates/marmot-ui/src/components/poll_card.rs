@@ -22,16 +22,17 @@ pub fn MarmotPollCard(
     votes: HashMap<String, Vec<String>>,
     our_pubkey_hex: String,
     #[props(default = 0)] current_revision: i64,
+    #[props(default = false)] is_disbanded: bool,
 ) -> Element {
     let toast = consume_toast();
     let voting = use_signal(|| false);
-    let mut selected_multi: Signal<Vec<String>> = use_signal(Vec::new);
+    let mut selected_multi: Signal<Option<Vec<String>>> = use_signal(|| None);
     let local_revision = use_signal(|| current_revision);
 
     let poll = parse_poll(&message);
     let valid_option_ids: HashSet<&str> = poll.options.iter().map(|o| o.id.as_str()).collect();
     let now = now_secs();
-    let is_ended = poll.ends_at.is_some_and(|end| end <= now);
+    let is_ended = poll.ends_at.is_some_and(|end| end <= now) || is_disbanded;
 
     // Defensive tally: enforce unique valid options per voter and single-choice limit
     // so ballot stuffing cannot inflate option counts or total voter tallies.
@@ -69,6 +70,7 @@ pub fn MarmotPollCard(
         move |option_ids: Vec<String>| {
             let mut voting = voting;
             let mut local_revision = local_revision;
+            let mut selected_multi = selected_multi;
             if *voting.peek() || is_ended {
                 return;
             }
@@ -102,11 +104,12 @@ pub fn MarmotPollCard(
                 for id in deduped {
                     tags.push(vec!["response".to_string(), id]);
                 }
-                if let Err(e) = port
+                match port
                     .send_group_rumor(gid, KIND_INNER_POLL_RESPONSE, String::new(), tags)
                     .await
                 {
-                    toast.error(format!("Vote failed: {e}"), ToastOptions::new());
+                    Ok(_) => selected_multi.set(None),
+                    Err(e) => toast.error(format!("Vote failed: {e}"), ToastOptions::new()),
                 }
                 voting.set(false);
             });
@@ -154,28 +157,36 @@ pub fn MarmotPollCard(
                             .unwrap_or(0)
                             .min(100);
                         let is_my_vote = my_votes.contains(&opt.id);
-                        let is_multi_checked = selected_multi.read().contains(&opt.id);
+                        let is_multi_checked = selected_multi
+                            .read()
+                            .as_ref()
+                            .map(|sel| sel.contains(&opt.id))
+                            .unwrap_or(is_my_vote);
                         let opt_id_click = opt.id.clone();
+                        let seed_votes = my_votes.clone();
                         let submit_click = submit_vote.clone();
                         rsx! {
                             button {
                                 key: "poll-opt-{opt.id}",
                                 r#type: "button",
                                 disabled: is_ended || *voting.read(),
-                                class: if is_my_vote || is_multi_checked {
+                                class: if is_multi_checked || (!poll.multiple_choice && is_my_vote) {
                                     "relative w-full text-left overflow-hidden rounded-lg border border-primary/60 bg-primary/5 px-3 py-2 text-xs transition cursor-pointer disabled:cursor-default"
                                 } else {
                                     "relative w-full text-left overflow-hidden rounded-lg border border-border bg-background hover:bg-accent/50 px-3 py-2 text-xs transition cursor-pointer disabled:cursor-default"
                                 },
                                 onclick: move |_| {
                                     if poll.multiple_choice {
-                                        let mut next = selected_multi.peek().clone();
+                                        let mut next = selected_multi
+                                            .peek()
+                                            .clone()
+                                            .unwrap_or_else(|| seed_votes.clone());
                                         if let Some(pos) = next.iter().position(|x| x == &opt_id_click) {
                                             next.remove(pos);
                                         } else {
                                             next.push(opt_id_click.clone());
                                         }
-                                        selected_multi.set(next);
+                                        selected_multi.set(Some(next));
                                     } else if is_my_vote {
                                         // Clicking the selected single-choice option withdraws the vote.
                                         submit_click(Vec::new());
@@ -190,7 +201,7 @@ pub fn MarmotPollCard(
                                 }
                                 div { class: "relative flex items-center justify-between gap-2",
                                     span { class: "flex items-center gap-1.5 font-medium text-foreground truncate",
-                                        if is_my_vote || is_multi_checked {
+                                        if is_multi_checked || (!poll.multiple_choice && is_my_vote) {
                                             CheckIcon { class: "w-3.5 h-3.5 text-primary shrink-0".to_string() }
                                         }
                                         span { class: "truncate", "{opt.label}" }
@@ -204,7 +215,7 @@ pub fn MarmotPollCard(
                     }
                 }
             }
-            if poll.multiple_choice && !is_ended && !selected_multi.read().is_empty() {
+            if poll.multiple_choice && !is_ended && selected_multi.read().is_some() {
                 {
                     let submit_multi = submit_vote.clone();
                     rsx! {
@@ -213,9 +224,9 @@ pub fn MarmotPollCard(
                             disabled: *voting.read(),
                             class: "w-full py-1.5 rounded-lg bg-primary text-primary-foreground text-xs font-semibold hover:opacity-90 disabled:opacity-50 transition cursor-pointer",
                             onclick: move |_| {
-                                let chosen = selected_multi.peek().clone();
-                                submit_multi(chosen);
-                                selected_multi.set(Vec::new());
+                                if let Some(chosen) = selected_multi.peek().clone() {
+                                    submit_multi(chosen);
+                                }
                             },
                             "Submit Vote"
                         }
@@ -233,7 +244,6 @@ pub fn MarmotPollCard(
                         disabled: *voting.read(),
                         class: "text-xs font-medium text-muted-foreground hover:text-foreground underline cursor-pointer disabled:opacity-50",
                         onclick: move |_| {
-                            selected_multi.set(Vec::new());
                             submit_vote(Vec::new());
                         },
                         "Withdraw vote"

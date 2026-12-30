@@ -46,7 +46,11 @@ pub const FUNDS_SCHEMA_V3: u32 = 3;
 const KEY_APP_TERMS_PREFIX: &str = "app_terms_accepted";
 const KEY_FUNDS_MNEMONIC: &str = "funds_mnemonic";
 const KEY_SCRUPLE_MNEMONIC: &str = "scruple_mnemonic";
+const KEY_SCRUPLE_IMPORTED_SUBSEED_PREFIX: &str = "scruple_imported_subseed";
 const KEY_SPARK_MNEMONIC: &str = "spark_standalone_mnemonic";
+/// Local `platform::storage` prefix storing non-secret imported SIP-0003 compartment metadata.
+pub const SCRUPLE_IMPORTED_COMPARTMENTS_STORAGE_PREFIX: &str =
+    "nostr_blue_scruple_imported_compartments_";
 const KEY_LEGACY_P2PK_PRIVKEYS: &str = "legacy_cashu_p2pk_privkeys";
 const KEY_LEGACY_SEEDS: &str = "legacy_cashu_seeds";
 const KEY_LEGACY_BCH_MNEMONICS: &str = "legacy_bch_mnemonics";
@@ -317,6 +321,26 @@ pub fn purge_account_funds_storage(pubkey_hex: &str) {
     let _ = secure_storage::delete_secret(&scoped_key(KEY_LEGACY_SEEDS, Some(&pk)));
     let _ = secure_storage::delete_secret(&scoped_key(KEY_LEGACY_BCH_MNEMONICS, Some(&pk)));
     let _ = secure_storage::delete_secret(&scoped_key(KEY_LEGACY_SPARK_MNEMONICS, Some(&pk)));
+    // Delete every imported SIP-0003 `xslsubA...` token from secure_storage by reading the
+    // non-secret imported-compartment manifest FIRST. Intentionally leave manifest deletion to
+    // `scruple::purge_account_blobs` -> `clear_scruple_auxiliary_storage_keys` so the sync-before-
+    // async purge ordering in `lifecycle_wiring.rs` never drops secret IDs before cleanup.
+    let manifest_key = format!("{SCRUPLE_IMPORTED_COMPARTMENTS_STORAGE_PREFIX}{pk}");
+    if let Ok(metas) =
+        storage::get::<Vec<nostrblue_protocol::scruple_types::ScrupleCompartmentMeta>>(
+            &manifest_key,
+        )
+    {
+        for meta in metas {
+            if let nostrblue_protocol::scruple_types::ScrupleCompartmentRef::Imported {
+                compartment_id,
+                ..
+            } = meta.target
+            {
+                delete_imported_scruple_subseed(&pk, &compartment_id);
+            }
+        }
+    }
     let _ = storage::delete(&app_terms_storage_key(Some(&pk)));
     let _ = storage::delete(&scoped_key(KEY_FUNDS_SCHEMA_VERSION, Some(&pk)));
     let _ = storage::delete(&scoped_key(KEY_CONVERSION_STAGE, Some(&pk)));
@@ -387,6 +411,81 @@ pub fn try_load_standalone_scruple_mnemonic() -> Result<Option<ZeroizeString>, S
 #[allow(dead_code)]
 pub fn load_standalone_scruple_mnemonic() -> Option<ZeroizeString> {
     try_load_standalone_scruple_mnemonic().ok().flatten()
+}
+
+fn scruple_imported_subseed_secret_key(pubkey_hex: &str, compartment_id: &str) -> String {
+    format!(
+        "{KEY_SCRUPLE_IMPORTED_SUBSEED_PREFIX}_{}_{}",
+        pubkey_hex.trim().to_ascii_lowercase(),
+        compartment_id.trim().to_ascii_lowercase()
+    )
+}
+
+/// Persist a validated SIP-0003 `xslsubA...` imported sub-seed token in per-account
+/// `platform::secure_storage` (NEVER in plaintext `localStorage`/`settings.json`).
+#[allow(dead_code)]
+pub fn store_imported_scruple_subseed(
+    pubkey_hex: &str,
+    compartment_id: &str,
+    token: &str,
+) -> Result<(), String> {
+    let pk = pubkey_hex.trim().to_ascii_lowercase();
+    if pk.is_empty() {
+        return Err("Account pubkey is required to store imported sub-seed".to_string());
+    }
+    let cid = compartment_id.trim().to_ascii_lowercase();
+    if cid.is_empty()
+        || cid.len() > 64
+        || !cid
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err("Invalid imported sub-seed compartment ID".to_string());
+    }
+    nostrblue_protocol::scruple_types::inspect_sub_seed_token_offline(token)
+        .map_err(|e| format!("Invalid SIP-0003 sub-seed token: {e}"))?;
+    secure_storage::set_secret(&scruple_imported_subseed_secret_key(&pk, &cid), token)
+        .map_err(|e| format!("Failed to persist imported sub-seed token in secure storage: {e}"))
+}
+
+/// Load an imported SIP-0003 `xslsubA...` sub-seed token from `platform::secure_storage`
+/// without trimming (preserving exact SIP-0003 §3.4 strictness).
+#[allow(dead_code)]
+pub fn load_imported_scruple_subseed(
+    pubkey_hex: &str,
+    compartment_id: &str,
+) -> Result<Option<ZeroizeString>, String> {
+    let pk = pubkey_hex.trim().to_ascii_lowercase();
+    let cid = compartment_id.trim().to_ascii_lowercase();
+    if pk.is_empty() || cid.is_empty() {
+        return Ok(None);
+    }
+    match secure_storage::lookup_secret(&scruple_imported_subseed_secret_key(&pk, &cid)) {
+        secure_storage::SecretLookup::Found(s) => Ok((!s.is_empty()).then_some(ZeroizeString(s))),
+        secure_storage::SecretLookup::NotFound => Ok(None),
+        secure_storage::SecretLookup::Error(e) => Err(format!(
+            "Failed reading imported Scruple sub-seed from secure storage: {e}"
+        )),
+    }
+}
+
+/// Delete one imported SIP-0003 `xslsubA...` sub-seed token from `platform::secure_storage`.
+#[allow(dead_code)]
+pub fn delete_imported_scruple_subseed(pubkey_hex: &str, compartment_id: &str) {
+    let pk = pubkey_hex.trim().to_ascii_lowercase();
+    let cid = compartment_id.trim().to_ascii_lowercase();
+    if pk.is_empty() || cid.is_empty() {
+        return;
+    }
+    let _ = secure_storage::delete_secret(&scruple_imported_subseed_secret_key(&pk, &cid));
+}
+
+/// Delete a list of imported SIP-0003 `xslsubA...` sub-seed tokens from `platform::secure_storage`.
+#[allow(dead_code)]
+pub fn purge_all_imported_scruple_subseeds(pubkey_hex: &str, compartment_ids: &[String]) {
+    for cid in compartment_ids {
+        delete_imported_scruple_subseed(pubkey_hex, cid);
+    }
 }
 
 /// Validate and normalize a 12- or 24-word BIP-39 phrase (verifying checksum).

@@ -80,6 +80,39 @@ pub fn save_file(filename: &str, content: &str, mime_type: &str) -> Result<(), S
     }
 }
 
+/// Save sensitive secret-bearing text (such as a SIP-0003 sub-seed token or
+/// ephemeral multisig paper-backup sheet) with owner-only permissions.
+///
+/// - **Desktop**: opens a save dialog and writes via `storage::write_private_file`
+///   (`0o600` atomic temp + `sync_all` + `rename` so the secret never exists with
+///   world/group-readable permissions).
+/// - **Web**: triggers a local browser Blob download (`create_object_url` + delayed revoke).
+/// - **Android (`mobile_platform`)**: intentionally refused — raw secrets must never
+///   be routed through `Intent.ACTION_SEND` / `cacheDir/shared`; use QR or Copy instead.
+pub fn save_private_file(filename: &str, content: &str, mime_type: &str) -> Result<(), String> {
+    #[cfg(feature = "web")]
+    {
+        download_blob(filename, content, mime_type)
+    }
+    #[cfg(feature = "desktop")]
+    {
+        let _ = mime_type;
+        let path = rfd::FileDialog::new()
+            .set_file_name(filename)
+            .save_file()
+            .ok_or_else(|| "Save cancelled".to_string())?;
+        crate::storage::write_private_file(&path, content.as_bytes()).map_err(|e| e.to_string())
+    }
+    #[cfg(feature = "mobile_platform")]
+    {
+        let _ = (filename, content, mime_type);
+        Err(
+            "Raw secret file export is disabled on Android for security; use QR code or Copy instead."
+                .to_string(),
+        )
+    }
+}
+
 /// Save raw bytes to a file (for decrypted attachment downloads). Same
 /// platform dispatch as [`save_file`] but takes `&[u8]` instead of `&str` so
 /// binary content (images, PDFs) is handled correctly.

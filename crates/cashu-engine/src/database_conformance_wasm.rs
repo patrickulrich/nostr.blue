@@ -20,6 +20,27 @@ use wasm_bindgen_test::wasm_bindgen_test;
 
 use crate::idb::IndexedDbDatabase;
 
+mod wasm_test_time {
+    use core::time::Duration;
+    use universal_time::{define_time_provider, Instant, MonotonicClock, SystemTime, WallClock};
+
+    struct TestTimeProvider;
+
+    impl WallClock for TestTimeProvider {
+        fn system_time(&self) -> SystemTime {
+            SystemTime::from_unix_duration(Duration::from_secs_f64(js_sys::Date::now() / 1000.0))
+        }
+    }
+
+    impl MonotonicClock for TestTimeProvider {
+        fn instant(&self) -> Instant {
+            Instant::from_ticks(Duration::from_secs_f64(js_sys::Date::now() / 1000.0))
+        }
+    }
+
+    define_time_provider!(TestTimeProvider);
+}
+
 async fn fresh_db(tag: &str) -> (IndexedDbDatabase, String) {
     let name = format!("cashu-conf-{}-{}", tag, uuid::Uuid::new_v4());
     let db = IndexedDbDatabase::new_with_name(&name)
@@ -338,5 +359,261 @@ async fn indexeddb_parity_regressions() {
     let migrated_saga = db.get_saga(&saga_id).await.unwrap().unwrap();
     assert_eq!(migrated_saga.mint_url, renamed_mint);
 
+    // 8. `update_mint_url` with `old == new` succeeds as a clean no-op
+    db.update_mint_url(renamed_mint.clone(), renamed_mint.clone())
+        .await
+        .expect("self-migration must be a no-op");
+    let saga_after_noop = db.get_saga(&saga_id).await.unwrap().unwrap();
+    assert_eq!(saga_after_noop.mint_url, renamed_mint);
+
     cleanup(db, &name).await;
+}
+
+#[wasm_bindgen_test]
+async fn indexeddb_h2_contract_regressions() {
+    use cdk_common::common::ProofInfo;
+    use cdk_common::database::{self, WalletDatabase};
+    use cdk_common::mint_url::MintUrl;
+    use cdk_common::nuts::{CurrencyUnit, Id, KeySet, KeySetInfo, Keys, Proof, SecretKey, State};
+    use cdk_common::secret::Secret;
+    use cdk_common::Amount;
+    use std::collections::BTreeMap;
+    use std::str::FromStr;
+
+    fn colliding_v1_id(id: Id) -> Id {
+        const MOD: u64 = (1u64 << 31) - 1;
+        let bytes = id.to_bytes();
+        let int = u64::from_be_bytes(bytes[..8].try_into().expect("8-byte v1 id"));
+        let colliding_int = if int >= MOD { int - MOD } else { int + MOD };
+        let colliding = Id::from_bytes(&colliding_int.to_be_bytes()).expect("valid colliding v1 id");
+        assert_ne!(colliding, id);
+        assert_eq!(u32::from(colliding), u32::from(id));
+        colliding
+    }
+
+    fn make_valid_keyset() -> KeySet {
+        let mut key_map = BTreeMap::new();
+        key_map.insert(Amount::from(1), SecretKey::generate().public_key());
+        let keys = Keys::new(key_map);
+        let id = Id::v1_from_keys(&keys);
+        KeySet {
+            id,
+            unit: CurrencyUnit::Sat,
+            active: Some(true),
+            keys,
+            input_fee_ppk: 0,
+            final_expiry: None,
+        }
+    }
+
+    // 1. `add_keys` duplicate exact ID, u32 collision vs STORE_KEYSET_BY_ID & STORE_KEYS,
+    //    and `add_mint_keysets` u32 collision vs STORE_KEYS.
+    {
+        let (db, name) = fresh_db("h2_keys_collision").await;
+        let mint_a: MintUrl = "https://mint-a.example".parse().unwrap();
+        let mint_b: MintUrl = "https://mint-b.example".parse().unwrap();
+
+        let ks1 = make_valid_keyset();
+        let ks1_id = ks1.id;
+        db.add_keys(ks1.clone()).await.expect("initial add_keys");
+        assert!(matches!(
+            db.add_keys(ks1).await,
+            Err(database::Error::Duplicate)
+        ));
+
+        // `add_mint_keysets` must reject a distinct ID colliding on u32 with STORE_KEYS.
+        let ks1_colliding = colliding_v1_id(ks1_id);
+        let ks1_colliding_info = KeySetInfo {
+            id: ks1_colliding,
+            unit: CurrencyUnit::Sat,
+            active: true,
+            input_fee_ppk: 0,
+            final_expiry: None,
+        };
+        assert!(matches!(
+            db.add_mint_keysets(mint_a, vec![ks1_colliding_info])
+                .await,
+            Err(database::Error::Duplicate)
+        ));
+
+        // `add_keys` must reject a distinct ID colliding on u32 with STORE_KEYSET_BY_ID.
+        let ks2 = make_valid_keyset();
+        let ks2_colliding = colliding_v1_id(ks2.id);
+        let ks2_colliding_info = KeySetInfo {
+            id: ks2_colliding,
+            unit: CurrencyUnit::Sat,
+            active: true,
+            input_fee_ppk: 0,
+            final_expiry: None,
+        };
+        db.add_mint_keysets(mint_b, vec![ks2_colliding_info])
+            .await
+            .expect("insert non-colliding keyset info");
+        assert!(matches!(
+            db.add_keys(ks2).await,
+            Err(database::Error::Duplicate)
+        ));
+
+        // `add_keys` must reject a distinct ID colliding on u32 with STORE_KEYS.
+        let ks3 = make_valid_keyset();
+        let ks3_colliding = colliding_v1_id(ks3.id);
+        db.put_raw_keys_entry_for_test(&ks3_colliding)
+            .await
+            .expect("seed STORE_KEYS with colliding id");
+        assert!(matches!(
+            db.add_keys(ks3).await,
+            Err(database::Error::Duplicate)
+        ));
+
+        cleanup(db, &name).await;
+    }
+
+    // 2. `reserve_proofs` rejects duplicate Y entries inside the same slice and rolls back.
+    {
+        let (db, name) = fresh_db("h2_dup_reserve").await;
+        let mint: MintUrl = "https://mint-dup.example".parse().unwrap();
+        let ks_id = Id::from_str("009a1f293253e41e").unwrap();
+        let proof = Proof::new(
+            Amount::from(16),
+            ks_id,
+            Secret::generate(),
+            SecretKey::generate().public_key(),
+        );
+        let info = ProofInfo::new(proof, mint, State::Unspent, CurrencyUnit::Sat).unwrap();
+        db.update_proofs(vec![info.clone()], vec![]).await.unwrap();
+
+        let op_id = uuid::Uuid::new_v4();
+        assert!(matches!(
+            db.reserve_proofs(vec![info.y, info.y], &op_id).await,
+            Err(database::Error::ProofNotUnspent)
+        ));
+        let stored = db.get_proofs_by_ys(vec![info.y]).await.unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].state, State::Unspent);
+        assert_eq!(stored[0].used_by_operation, None);
+
+        cleanup(db, &name).await;
+    }
+
+    // 3. `get_balance` returns `AmountOverflow` instead of wrapping.
+    {
+        let (db, name) = fresh_db("h2_balance_overflow").await;
+        let mint: MintUrl = "https://mint-overflow.example".parse().unwrap();
+        let ks_id = Id::from_str("009a1f293253e41e").unwrap();
+        let p1 = Proof::new(
+            Amount::from(u64::MAX - 5),
+            ks_id,
+            Secret::generate(),
+            SecretKey::generate().public_key(),
+        );
+        let p2 = Proof::new(
+            Amount::from(10),
+            ks_id,
+            Secret::generate(),
+            SecretKey::generate().public_key(),
+        );
+        let i1 = ProofInfo::new(p1, mint.clone(), State::Unspent, CurrencyUnit::Sat).unwrap();
+        let i2 = ProofInfo::new(p2, mint.clone(), State::Unspent, CurrencyUnit::Sat).unwrap();
+        db.update_proofs(vec![i1, i2], vec![]).await.unwrap();
+
+        assert!(matches!(
+            db.get_balance(Some(mint), Some(CurrencyUnit::Sat), Some(vec![State::Unspent]))
+                .await,
+            Err(database::Error::AmountOverflow)
+        ));
+
+        cleanup(db, &name).await;
+    }
+
+    // 4. `release_proofs` and `release_mint_quote`/`release_melt_quote` propagate corrupt JSON errors.
+    {
+        let (db, name) = fresh_db("h2_corrupt_release").await;
+        let op_id = uuid::Uuid::new_v4();
+
+        db.put_corrupt_json_for_test("proofs", "corrupt-y")
+            .await
+            .unwrap();
+        assert!(matches!(
+            db.release_proofs(&op_id).await,
+            Err(database::Error::Database(_))
+        ));
+
+        db.put_corrupt_json_for_test("mint_quotes", "corrupt-mq")
+            .await
+            .unwrap();
+        assert!(matches!(
+            db.release_mint_quote(&op_id).await,
+            Err(database::Error::Database(_))
+        ));
+
+        db.put_corrupt_json_for_test("melt_quotes", "corrupt-meltq")
+            .await
+            .unwrap();
+        assert!(matches!(
+            db.release_melt_quote(&op_id).await,
+            Err(database::Error::Database(_))
+        ));
+
+        cleanup(db, &name).await;
+    }
+}
+
+#[wasm_bindgen_test]
+async fn indexeddb_v10_drops_unused_reservation_stores_and_persists_counter_backups() {
+    use cdk_common::database::WalletDatabase;
+    use cdk_common::mint_url::MintUrl;
+    use indexed_db_futures::prelude::*;
+
+    let name = format!("cashu-v10-upgrade-{}", uuid::Uuid::new_v4());
+
+    // Simulate an existing v9 DB containing the deprecated reservation stores
+    // alongside live stores.
+    let v9_db = Database::open(&name)
+        .with_version(9u32)
+        .with_on_upgrade_needed(|_evt, db| {
+            db.create_object_store("mints").build()?;
+            db.create_object_store("proof_reservations").build()?;
+            db.create_object_store("quote_reservations").build()?;
+            Ok(())
+        })
+        .await
+        .expect("open simulated v9 DB");
+    v9_db.close();
+
+    // Opening via IndexedDbDatabase upgrades to v10, drops deprecated stores,
+    // and keeps live stores operational.
+    let db = IndexedDbDatabase::new_with_name(&name)
+        .await
+        .expect("upgrade v9 -> v10");
+    let mint: MintUrl = "https://mint-v10.example".parse().unwrap();
+    db.add_mint(mint.clone(), None).await.expect("add mint after v10 upgrade");
+    assert!(db.get_mint(mint).await.unwrap().is_none());
+    assert_eq!(db.get_mints().await.unwrap().len(), 1);
+
+    // Extra slot `counter_backups` round-trips cleanly via STORE_KV.
+    assert_eq!(db.load_extra_json("counter_backups").await.unwrap(), None);
+    let sample = r#"[{"mint_url":"https://mint-v10.example","counters":[["009a1f293253e41e",7]],"created_at":1750000000}]"#;
+    db.save_extra_json("counter_backups", sample)
+        .await
+        .expect("save counter_backups");
+    assert_eq!(
+        db.load_extra_json("counter_backups").await.unwrap().as_deref(),
+        Some(sample)
+    );
+    db.close();
+
+    // Re-open raw DB at v10 to verify the two deprecated stores are absent.
+    let raw_v10 = Database::open(&name)
+        .with_version(10u32)
+        .await
+        .expect("reopen upgraded v10 DB");
+    let store_names: Vec<String> = raw_v10.object_store_names().collect();
+    assert!(!store_names.iter().any(|s| s == "proof_reservations"));
+    assert!(!store_names.iter().any(|s| s == "quote_reservations"));
+    assert!(store_names.iter().any(|s| s == "mints"));
+    assert!(store_names.iter().any(|s| s == "kv_store"));
+    raw_v10.close();
+    if let Ok(req) = Database::delete_by_name(&name) {
+        let _ = req.await;
+    }
 }

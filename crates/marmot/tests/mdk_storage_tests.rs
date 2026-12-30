@@ -234,7 +234,7 @@ fn storage_dirty_partition_export_reload_and_tombstone_retention() {
     assert!(
         del_ops.iter().any(|op| matches!(
             op,
-            StoragePartitionOp::DeleteGroup { group_id_hex } if group_id_hex == &hex::encode(g2.as_slice())
+            StoragePartitionOp::DeleteGroup { group_id_hex, .. } if group_id_hex == &hex::encode(g2.as_slice())
         )),
         "delete_group must emit DeleteGroup op"
     );
@@ -1118,11 +1118,21 @@ fn storage_parity_fingerprints_write_gen_isolation_split_anchors_and_unix_perms(
     let mut loaded = LoadedMarmotPartitions::default();
     for op in &all_ops {
         match op {
-            StoragePartitionOp::PutAccount { bytes_b64 } => loaded.account_b64 = Some(bytes_b64.clone()),
-            StoragePartitionOp::PutGroup { group_id_hex, bytes_b64 } => {
+            StoragePartitionOp::PutAccount { bytes_b64, .. } => {
+                loaded.account_b64 = Some(bytes_b64.clone());
+            }
+            StoragePartitionOp::PutGroup {
+                group_id_hex,
+                bytes_b64,
+                ..
+            } => {
                 loaded.groups.push((group_id_hex.clone(), bytes_b64.clone()));
             }
-            StoragePartitionOp::PutGroupAnchors { group_id_hex, bytes_b64 } => {
+            StoragePartitionOp::PutGroupAnchors {
+                group_id_hex,
+                bytes_b64,
+                ..
+            } => {
                 loaded
                     .group_anchors
                     .push((group_id_hex.clone(), bytes_b64.clone()));
@@ -1719,12 +1729,13 @@ fn ops_to_loaded_partitions(ops: &[StoragePartitionOp]) -> LoadedMarmotPartition
     let mut loaded = LoadedMarmotPartitions::default();
     for op in ops {
         match op {
-            StoragePartitionOp::PutAccount { bytes_b64 } => {
+            StoragePartitionOp::PutAccount { bytes_b64, .. } => {
                 loaded.account_b64 = Some(bytes_b64.clone());
             }
             StoragePartitionOp::PutGroup {
                 group_id_hex,
                 bytes_b64,
+                ..
             } => {
                 loaded
                     .groups
@@ -1733,6 +1744,7 @@ fn ops_to_loaded_partitions(ops: &[StoragePartitionOp]) -> LoadedMarmotPartition
             StoragePartitionOp::PutGroupAnchors {
                 group_id_hex,
                 bytes_b64,
+                ..
             } => {
                 loaded
                     .group_anchors
@@ -1953,6 +1965,7 @@ fn p1_62_legacy_anchor_migration_preserves_existing_and_marks_dirty() {
             validated_tree_marker: None,
             openmls_group_values: Default::default(),
             messages: None,
+            message_insert_orders: None,
             queued_outbound_intents: None,
             pending_application_events: None,
             fingerprint: [0x11; 32],
@@ -1966,6 +1979,7 @@ fn p1_62_legacy_anchor_migration_preserves_existing_and_marks_dirty() {
             validated_tree_marker: None,
             openmls_group_values: Default::default(),
             messages: None,
+            message_insert_orders: None,
             queued_outbound_intents: None,
             pending_application_events: None,
             fingerprint: [0x22; 32],
@@ -2005,6 +2019,7 @@ fn p1_62_legacy_anchor_migration_preserves_existing_and_marks_dirty() {
             validated_tree_marker: None,
             openmls_group_values: Default::default(),
             messages: None,
+            message_insert_orders: None,
             queued_outbound_intents: None,
             pending_application_events: None,
             fingerprint: [0x99; 32],
@@ -2142,11 +2157,11 @@ fn p1_51_restore_dirty_from_ops_rearms_failed_commit_for_retry() {
     let retried_del = storage.take_dirty_partition_ops().unwrap();
     assert!(retried_del.iter().any(|op| matches!(
         op,
-        StoragePartitionOp::DeleteGroup { group_id_hex } if group_id_hex == &gid_hex
+        StoragePartitionOp::DeleteGroup { group_id_hex, .. } if group_id_hex == &gid_hex
     )));
     assert!(retried_del.iter().any(|op| matches!(
         op,
-        StoragePartitionOp::DeleteGroupAnchors { group_id_hex } if group_id_hex == &gid_hex
+        StoragePartitionOp::DeleteGroupAnchors { group_id_hex, .. } if group_id_hex == &gid_hex
     )));
 }
 
@@ -2441,7 +2456,7 @@ fn p1_63_outbound_welcomes_bind_list_outstanding_and_settle_on_delivery() {
         } => gift_wrap_event.id.to_hex(),
         other => panic!("expected PQ PreWrapped Welcome, got {other:?}"),
     };
-    let (outstanding_pq, _) = alice
+    let (outstanding_pq, _, _) = alice
         .list_outstanding_sent_welcomes(T0 + 3)
         .expect("list outstanding PQ welcomes");
     assert!(
@@ -2454,7 +2469,7 @@ fn p1_63_outbound_welcomes_bind_list_outstanding_and_settle_on_delivery() {
         .mark_outbound_welcome_delivered(&pq_wrap_id)
         .expect("mark PQ welcome delivered");
     assert!(!settle_pq_ops.is_empty());
-    let (after_pq, _) = alice
+    let (after_pq, _, _) = alice
         .list_outstanding_sent_welcomes(T0 + 4)
         .expect("list after PQ delivery");
     assert!(
@@ -2512,7 +2527,7 @@ fn p1_63_outbound_welcomes_bind_list_outstanding_and_settle_on_delivery() {
         }
     };
 
-    let (outstanding_cl, _) = alice
+    let (outstanding_cl, _, _) = alice
         .list_outstanding_sent_welcomes(T0 + 8)
         .expect("list outstanding classical welcomes");
     assert!(
@@ -2524,7 +2539,7 @@ fn p1_63_outbound_welcomes_bind_list_outstanding_and_settle_on_delivery() {
     let _ = alice
         .mark_outbound_welcome_delivered(&cl_wrap_id)
         .expect("mark classical Welcome delivered");
-    let (after_cl, _) = alice
+    let (after_cl, _, _) = alice
         .list_outstanding_sent_welcomes(T0 + 9)
         .expect("list after classical delivery");
     assert!(
@@ -2603,4 +2618,884 @@ fn p1_66_pairing_new_cleared_on_peer_cancel_and_does_not_hijack_existing_device(
     let handled_st = handled_st.expect("dev_a must produce existing_device status");
     assert_eq!(handled_st.role, "existing_device");
     assert_eq!(handled_st.phase, "requested");
+}
+
+#[test]
+fn phase0_snapshot_restore_preserves_acknowledged_outbox_and_prunes_discarded() {
+    use cgka_traits::engine::GroupEvent;
+    use cgka_traits::message::{MessageRecord, MessageState};
+    use cgka_traits::storage::{MessageStorage, StorageError};
+    use cgka_traits::types::{EpochId, GroupId, MemberId, MessageId};
+
+    let storage = MarmotEngineStorage::new_empty();
+    let gid = GroupId::new(vec![0xAB; 32]);
+    storage
+        .put_group_keeping_roster(&sample_group(gid.as_slice(), "Outbox Test"))
+        .unwrap();
+
+    let m1 = MessageId::new(vec![0x01; 32]);
+    let m2 = MessageId::new(vec![0x02; 32]);
+    let m3 = MessageId::new(vec![0x03; 32]);
+    let make_rec = |id: &MessageId| MessageRecord {
+        id: id.clone(),
+        group_id: gid.clone(),
+        epoch: EpochId(1),
+        state: MessageState::Processed,
+        payload: vec![1, 2, 3],
+        deferred_peel: None,
+    };
+    let make_ev = |id: &MessageId| GroupEvent::MessageReceived {
+        group_id: gid.clone(),
+        message_id: id.clone(),
+        epoch: EpochId(1),
+        sender: MemberId::new(vec![0xAA; 32]),
+        sender_leaf_index: Some(0),
+        payload: b"hello".to_vec(),
+        authority: None,
+        retention: Default::default(),
+        encrypted_media_secret: None,
+    };
+
+    // Put m1 and m2 and enqueue both in the pending application outbox.
+    storage.put_message(&make_rec(&m1)).unwrap();
+    storage.put_message(&make_rec(&m2)).unwrap();
+    storage.put_pending_application_event(&make_ev(&m1)).unwrap();
+    storage.put_pending_application_event(&make_ev(&m2)).unwrap();
+
+    // Capture full snapshot while m1 and m2 are pending.
+    storage.create_group_snapshot(&gid, "snap-1").unwrap();
+
+    // Acknowledge m1 (host delivered it), and add post-snapshot m3.
+    storage
+        .delete_pending_application_events(std::slice::from_ref(&m1))
+        .unwrap();
+    storage.put_message(&make_rec(&m3)).unwrap();
+    storage.put_pending_application_event(&make_ev(&m3)).unwrap();
+
+    // Restore snap-1: m1 MUST stay acknowledged (not resurrected), m2 MUST stay
+    // pending (source message survived), and m3 MUST be pruned (discarded by rollback).
+    storage.rollback_group_to_snapshot(&gid, "snap-1").unwrap();
+    let pending = storage.list_pending_application_events().unwrap();
+    assert_eq!(pending.len(), 1);
+    match &pending[0] {
+        GroupEvent::MessageReceived { message_id, .. } => assert_eq!(message_id, &m2),
+        other => panic!("unexpected pending event: {other:?}"),
+    }
+
+    // Releasing a missing checkpoint MUST return SnapshotMissing (MDK contract).
+    let missing_err = storage
+        .release_group_state_checkpoint(&gid, "does-not-exist")
+        .unwrap_err();
+    assert!(
+        matches!(missing_err, StorageError::SnapshotMissing(ref name) if name == "does-not-exist"),
+        "expected SnapshotMissing, got {missing_err:?}"
+    );
+}
+
+#[test]
+fn phase0_pending_application_events_ordered_globally_across_groups() {
+    use cgka_traits::engine::GroupEvent;
+    use cgka_traits::message::{MessageRecord, MessageState};
+    use cgka_traits::storage::MessageStorage;
+    use cgka_traits::types::{EpochId, GroupId, MemberId, MessageId};
+
+    let storage = MarmotEngineStorage::new_empty();
+    let g1 = GroupId::new(vec![0x11; 32]);
+    let g2 = GroupId::new(vec![0x22; 32]);
+    storage
+        .put_group_keeping_roster(&sample_group(g1.as_slice(), "G1"))
+        .unwrap();
+    storage
+        .put_group_keeping_roster(&sample_group(g2.as_slice(), "G2"))
+        .unwrap();
+
+    // Use reverse-sorted IDs so tie-breaking cannot accidentally pass!
+    let id_first = MessageId::new(vec![0xFF; 32]);
+    let id_second = MessageId::new(vec![0xEE; 32]);
+    let id_third = MessageId::new(vec![0xDD; 32]);
+
+    let put = |gid: &GroupId, id: &MessageId| {
+        storage
+            .put_message(&MessageRecord {
+                id: id.clone(),
+                group_id: gid.clone(),
+                epoch: EpochId(1),
+                state: MessageState::Processed,
+                payload: vec![0],
+                deferred_peel: None,
+            })
+            .unwrap();
+        storage
+            .put_pending_application_event(&GroupEvent::MessageReceived {
+                group_id: gid.clone(),
+                message_id: id.clone(),
+                epoch: EpochId(1),
+                sender: MemberId::new(vec![0xAA; 32]),
+                sender_leaf_index: Some(0),
+                payload: b"p".to_vec(),
+                authority: None,
+                retention: Default::default(),
+                encrypted_media_secret: None,
+            })
+            .unwrap();
+    };
+
+    put(&g1, &id_first);
+    put(&g2, &id_second);
+    put(&g1, &id_third);
+
+    let ordered: Vec<MessageId> = storage
+        .list_pending_application_events()
+        .unwrap()
+        .into_iter()
+        .map(|ev| match ev {
+            GroupEvent::MessageReceived { message_id, .. } => message_id,
+            other => panic!("unexpected event: {other:?}"),
+        })
+        .collect();
+    assert_eq!(ordered, vec![id_first, id_second, id_third]);
+}
+
+#[test]
+fn phase0_native_store_drops_stale_export_seq_and_paginates_history() {
+    use nostrblue_marmot::native_store::NativeMarmotStore;
+    use nostrblue_protocol::marmot_types::{DecryptedMarmotMessage, KIND_INNER_CHAT_RUMOR};
+
+    let mut store = NativeMarmotStore::open_in_memory(&"aa".repeat(32), [0x42; 32]).unwrap();
+    let v1_b64 = BASE64_STD.encode(b"v1-stale-account-payload");
+    let v2_b64 = BASE64_STD.encode(b"v2-newer-account-payload");
+
+    // Commit seq=2 first, then stale seq=1 arrives out-of-order: seq=1 MUST be dropped!
+    store
+        .apply_partition_ops(
+            &[StoragePartitionOp::PutAccount {
+                bytes_b64: v2_b64.clone(),
+                export_seq: 2,
+            }],
+            1_700_000_002,
+        )
+        .unwrap();
+    store
+        .apply_partition_ops(
+            &[StoragePartitionOp::PutAccount {
+                bytes_b64: v1_b64,
+                export_seq: 1,
+            }],
+            1_700_000_003,
+        )
+        .unwrap();
+    let loaded = store.load_all_partitions().unwrap();
+    assert_eq!(
+        loaded.account_b64.as_deref(),
+        Some(v2_b64.as_str()),
+        "stale export_seq=1 must not overwrite committed export_seq=2"
+    );
+
+    // Upsert 620 messages and verify recent window + backward pagination preserve all 620.
+    let gid = "bb".repeat(32);
+    let msgs: Vec<DecryptedMarmotMessage> = (1..=620u64)
+        .map(|i| DecryptedMarmotMessage {
+            event_id: format!("ev-{i:04}"),
+            outer_event_id: format!("outer-{i:04}"),
+            mls_group_id_hex: gid.clone(),
+            nostr_group_id_hex: "cc".repeat(32),
+            sender_pubkey_hex: "dd".repeat(32),
+            kind: KIND_INNER_CHAT_RUMOR,
+            tags: Vec::new(),
+            content: format!("msg {i}"),
+            created_at: 1_700_000_000 + i,
+            epoch: 1,
+            expires_at: None,
+            retention_seconds: 0,
+            moderation_grant: None,
+            invalidated: false,
+            origin_commit_id: None,
+            media_secret_hex: None,
+        })
+        .collect();
+    store.upsert_chat_messages(&msgs).unwrap();
+
+    let recent = store.load_recent_chat_messages(500).unwrap();
+    let (tail, has_older) = recent.get(&gid).expect("group recent window");
+    assert_eq!(tail.len(), 500);
+    assert!(has_older);
+    assert_eq!(tail.first().unwrap().event_id, "ev-0121");
+    assert_eq!(tail.last().unwrap().event_id, "ev-0620");
+
+    let (page1, more1) = store
+        .load_group_chat_messages_before(&gid, tail[0].created_at, &tail[0].event_id, 100)
+        .unwrap();
+    assert_eq!(page1.len(), 100);
+    assert!(more1);
+    assert_eq!(page1.first().unwrap().event_id, "ev-0021");
+    assert_eq!(page1.last().unwrap().event_id, "ev-0120");
+
+    let (page2, more2) = store
+        .load_group_chat_messages_before(&gid, page1[0].created_at, &page1[0].event_id, 100)
+        .unwrap();
+    assert_eq!(page2.len(), 20);
+    assert!(!more2);
+    assert_eq!(page2.first().unwrap().event_id, "ev-0001");
+    assert_eq!(page2.last().unwrap().event_id, "ev-0020");
+}
+
+#[test]
+fn phase1_possibly_exposed_commit_refuses_rollback_and_confirms_via_fanout() {
+    let alice_keys = Keys::generate();
+    let (mut alice, _) = init_ready_session(&alice_keys, T0);
+    let created = alice
+        .create_group(
+            "Exposure Guard".to_string(),
+            String::new(),
+            vec!["wss://relay.example".to_string()],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Some(CIPHERSUITE_CLASSICAL_0X0001),
+            None,
+            Vec::new(),
+            T0 + 1,
+        )
+        .expect("create group");
+    let gid = created.summary.mls_group_id_hex.clone();
+
+    let staged = alice
+        .stage_update_group_metadata(
+            &gid,
+            Some("Renamed Safely".to_string()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            T0 + 2,
+        )
+        .expect("stage metadata commit");
+    let pending_ref = staged.pending_ref.expect("pending_ref");
+    let commit_ev = staged.commit_event.expect("commit_event");
+
+    // Simulate CompletionUnknown: record durable OutboundFanout possible exposure.
+    alice
+        .record_commit_unknown(
+            &gid,
+            pending_ref,
+            &commit_ev,
+            &["wss://relay.example".to_string()],
+            T0 + 3,
+        )
+        .expect("record_commit_unknown succeeds");
+
+    // Rollback MUST be refused once exposure is recorded.
+    let rollback_err = alice
+        .publish_failed(&gid, pending_ref)
+        .expect_err("possibly-exposed commit must refuse publish_failed rollback");
+    assert!(
+        rollback_err.to_ascii_lowercase().contains("possibly-exposed"),
+        "unexpected error: {rollback_err}"
+    );
+
+    // Late relay confirmation reconciles cleanly via confirm_published_fanout.
+    let confirmed = alice
+        .confirm_published(&gid, pending_ref)
+        .expect("confirm_published reconciles exposed fanout");
+    assert_eq!(confirmed.summary.name, "Renamed Safely");
+    assert!(confirmed.summary.epoch > created.summary.epoch);
+}
+
+#[test]
+fn phase1_commit_unbuffering_future_app_message_still_returns_groups_snapshot() {
+    let alice_keys = Keys::generate();
+    let bob_keys = Keys::generate();
+    let (mut alice, _) = init_ready_session(&alice_keys, T0);
+    let (mut bob, _) = init_ready_session(&bob_keys, T0);
+
+    let (bob_kps, _) = bob
+        .generate_key_packages(Some(CIPHERSUITE_CLASSICAL_0X0001), T0 + 1)
+        .expect("bob kp");
+    let bob_kp_ev = bob_kps[0]
+        .clone()
+        .into_event_builder()
+        .unwrap()
+        .finalize(&bob_keys)
+        .unwrap();
+
+    let created = alice
+        .create_group(
+            "Before Rename".to_string(),
+            String::new(),
+            vec!["wss://relay.example".to_string()],
+            Vec::new(),
+            vec![bob_kp_ev],
+            Vec::new(),
+            Some(CIPHERSUITE_CLASSICAL_0X0001),
+            None,
+            Vec::new(),
+            T0 + 2,
+        )
+        .expect("alice creates group with bob");
+    let gid = created.summary.mls_group_id_hex.clone();
+
+    // Deliver founding Welcome to Bob so both are at epoch 0.
+    let welcome = created.welcomes.first().expect("founding welcome").clone();
+    let _ = deliver_welcome_to_session(&alice_keys, &bob_keys, &mut bob, welcome, T0 + 4);
+
+    // Alice stages + confirms a rename commit (epoch 1), then sends an app message at epoch 1.
+    let staged = alice
+        .stage_update_group_metadata(
+            &gid,
+            Some("After Rename".to_string()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            T0 + 5,
+        )
+        .expect("stage rename");
+    let rename_commit = staged.commit_event.expect("rename commit");
+    let _ = alice
+        .confirm_published(&gid, staged.pending_ref.expect("pending_ref"))
+        .expect("confirm rename");
+
+    let app_msg = alice
+        .encrypt_group_app_event(
+            &gid,
+            KIND_INNER_CHAT_RUMOR,
+            "hello at epoch 1".to_string(),
+            Vec::new(),
+            T0 + 6,
+            None,
+            None,
+            None,
+        )
+        .expect("encrypt epoch 1 app message");
+    let outer_app = app_msg.outer_event.expect("outer app event");
+
+    // Out-of-order delivery: Bob receives epoch-1 app message FIRST (buffered),
+    // then the epoch-1 rename commit. If MDK buffers the remote commit for its
+    // convergence window, advance past cutoff and verify `epoch_or_state_changed`
+    // + refreshed groups + unbuffered app message.
+    let buffered = bob.process_group_event(&outer_app).expect("bob buffers future app");
+    assert!(matches!(
+        buffered.outcome,
+        Ok(nostrblue_protocol::marmot_types::MarmotProcessedEvent::PeelDeferred { .. })
+    ));
+
+    let proc_commit = bob
+        .process_group_event(&rename_commit)
+        .expect("bob ingests rename commit");
+    if proc_commit.effects.epoch_or_state_changed {
+        let refreshed_groups = proc_commit.groups.expect(
+            "process_group_event MUST return groups snapshot even when app messages unbuffered",
+        );
+        let bob_group = refreshed_groups
+            .iter()
+            .find(|g| g.mls_group_id_hex == gid)
+            .expect("bob group present");
+        assert_eq!(bob_group.name, "After Rename");
+        assert!(bob_group.epoch >= 1);
+    } else {
+        // Remote commit entered convergence cutoff; also verify a child commit
+        // or convergence advance sets `epoch_or_state_changed` and unbuffers the app message.
+        let (delay_ms, _) = bob
+            .prepare_convergence_delay(&gid)
+            .expect("prepare convergence delay");
+        if let Some(ms) = delay_ms {
+            std::thread::sleep(std::time::Duration::from_millis(ms.saturating_add(50)));
+        }
+        // Ingesting a second epoch-1 app message after cutoff (or advancing convergence)
+        // drains the epoch change AND unbuffers the queued app message.
+        let conv = bob
+            .advance_convergence(Some(&gid))
+            .expect("bob advance convergence");
+        assert!(
+            conv.effects.epoch_or_state_changed,
+            "applying epoch change must set epoch_or_state_changed"
+        );
+        assert!(
+            conv.effects
+                .messages
+                .iter()
+                .any(|m| m.content == "hello at epoch 1"),
+            "buffered epoch-1 app message must drain once epoch 1 applies"
+        );
+        let bob_group = conv
+            .groups
+            .iter()
+            .find(|g| g.mls_group_id_hex == gid)
+            .expect("bob group present");
+        assert_eq!(bob_group.name, "After Rename");
+        assert!(bob_group.epoch >= 1);
+    }
+}
+
+#[test]
+fn phase2_pending_confirmation_state_machine_replay_guard_accept_and_decline() {
+    use nostrblue_marmot::mdk_storage::partitions::{
+        GroupConfirmationProjection, StoredGroupConfirmation,
+    };
+
+    // 1. Unit-test exact MDK `marmot-app` `apply_confirmation_state` transitions:
+    let mut conf = StoredGroupConfirmation::default();
+    assert!(!conf.apply_confirmation_state(GroupConfirmationProjection::Welcome {
+        explicitly_confirmed: false,
+        via_welcome_message_id_hex: "w1".to_string(),
+        welcomer_account_id_hex: Some("alice".to_string()),
+    }));
+    assert!(conf.pending_confirmation);
+    assert_eq!(conf.welcomer_account_id_hex.as_deref(), Some("alice"));
+
+    // Accept clears pending_confirmation without unarchiving.
+    assert!(!conf.apply_confirmation_state(GroupConfirmationProjection::Accepted));
+    assert!(!conf.pending_confirmation);
+
+    // Replay of SAME via_welcome_message_id_hex is short-circuited!
+    assert!(!conf.apply_confirmation_state(GroupConfirmationProjection::Welcome {
+        explicitly_confirmed: false,
+        via_welcome_message_id_hex: "w1".to_string(),
+        welcomer_account_id_hex: Some("alice".to_string()),
+    }));
+    assert!(!conf.pending_confirmation);
+
+    // Genuine re-invite with DIFFERENT via_welcome_message_id_hex re-surfaces pending!
+    assert!(!conf.apply_confirmation_state(GroupConfirmationProjection::Welcome {
+        explicitly_confirmed: false,
+        via_welcome_message_id_hex: "w2".to_string(),
+        welcomer_account_id_hex: Some("carol".to_string()),
+    }));
+    assert!(conf.pending_confirmation);
+    assert_eq!(conf.welcomer_account_id_hex.as_deref(), Some("carol"));
+
+    // ReInitAutoAccepted clears pending_confirmation without unarchiving.
+    assert!(!conf.apply_confirmation_state(GroupConfirmationProjection::ReInitAutoAccepted {
+        via_welcome_message_id_hex: "w3".to_string(),
+        welcomer_account_id_hex: None,
+    }));
+    assert!(!conf.pending_confirmation);
+    assert_eq!(conf.welcomer_account_id_hex.as_deref(), Some("carol"));
+
+    // Consented rejoin (`explicitly_confirmed: true`) with new welcome id returns `true` (unarchive!).
+    assert!(conf.apply_confirmation_state(GroupConfirmationProjection::Welcome {
+        explicitly_confirmed: true,
+        via_welcome_message_id_hex: "w4".to_string(),
+        welcomer_account_id_hex: Some("alice".to_string()),
+    }));
+    assert!(!conf.pending_confirmation);
+
+    // 2. End-to-end session test: Alice creates group with Bob & Carol.
+    //    - Founder Alice has `pending_confirmation == false`.
+    //    - Unsolicited inline Welcome recipient Bob has `pending_confirmation == true` & `welcomer == Alice`.
+    //    - Bob accepts -> `pending_confirmation == false`; subsequent decline MUST fail!
+    //    - Carol declines while `pending_confirmation == true` -> stages Leave & clears `pending_confirmation`.
+    let alice_keys = Keys::generate();
+    let bob_keys = Keys::generate();
+    let carol_keys = Keys::generate();
+    let (mut alice, _) = init_ready_session(&alice_keys, T0);
+    let (mut bob, _) = init_ready_session(&bob_keys, T0);
+    let (mut carol, _) = init_ready_session(&carol_keys, T0);
+
+    let (bob_kps, _) = bob
+        .generate_key_packages(Some(CIPHERSUITE_CLASSICAL_0X0001), T0 + 1)
+        .unwrap();
+    let bob_kp_ev = bob_kps[0]
+        .clone()
+        .into_event_builder()
+        .unwrap()
+        .finalize(&bob_keys)
+        .unwrap();
+    let (carol_kps, _) = carol
+        .generate_key_packages(Some(CIPHERSUITE_CLASSICAL_0X0001), T0 + 1)
+        .unwrap();
+    let carol_kp_ev = carol_kps[0]
+        .clone()
+        .into_event_builder()
+        .unwrap()
+        .finalize(&carol_keys)
+        .unwrap();
+
+    let created = alice
+        .create_group(
+            "Pending Parity".to_string(),
+            String::new(),
+            vec!["wss://relay.example".to_string()],
+            Vec::new(),
+            vec![bob_kp_ev, carol_kp_ev],
+            Vec::new(),
+            Some(CIPHERSUITE_CLASSICAL_0X0001),
+            None,
+            Vec::new(),
+            T0 + 2,
+        )
+        .expect("alice creates group");
+    assert!(
+        !created.summary.pending_confirmation,
+        "group founder must never be pending_confirmation"
+    );
+    let gid = created.summary.mls_group_id_hex.clone();
+    let alice_hex = alice_keys.public_key().to_hex();
+    let bob_hex = bob_keys.public_key().to_hex();
+    let carol_hex = carol_keys.public_key().to_hex();
+
+    let bob_welcome = created
+        .welcomes
+        .iter()
+        .find(|w| w.recipient_pubkey_hex().eq_ignore_ascii_case(&bob_hex))
+        .expect("bob welcome")
+        .clone();
+    let carol_welcome = created
+        .welcomes
+        .iter()
+        .find(|w| w.recipient_pubkey_hex().eq_ignore_ascii_case(&carol_hex))
+        .expect("carol welcome")
+        .clone();
+
+    let bob_ingest = deliver_welcome_to_session(&alice_keys, &bob_keys, &mut bob, bob_welcome, T0 + 3);
+    let bob_joined = bob_ingest
+        .auto_joined_group
+        .expect("inline welcome joins at MLS layer");
+    assert!(
+        bob_joined.pending_confirmation,
+        "unsolicited inline Welcome must project with pending_confirmation=true"
+    );
+    assert_eq!(
+        bob_joined.welcomer_pubkey_hex.as_deref(),
+        Some(alice_hex.as_str())
+    );
+
+    let accepted = bob
+        .accept_pending_group_invitation(&gid, T0 + 4)
+        .expect("bob accepts pending group invitation");
+    assert!(!accepted.summary.pending_confirmation);
+
+    // Guard: declining an already-accepted chat MUST be refused (never leave accepted chat!).
+    assert!(
+        bob.decline_pending_group_invitation(&gid, T0 + 5).is_err(),
+        "declining an already-accepted group must fail"
+    );
+
+    // Carol receives unsolicited inline Welcome and declines -> stages MLS Leave & clears pending!
+    let carol_ingest =
+        deliver_welcome_to_session(&alice_keys, &carol_keys, &mut carol, carol_welcome, T0 + 3);
+    assert!(
+        carol_ingest
+            .auto_joined_group
+            .expect("carol joined at MLS layer")
+            .pending_confirmation
+    );
+    let declined = carol
+        .decline_pending_group_invitation(&gid, T0 + 6)
+        .expect("carol declines pending invitation");
+    assert!(
+        declined.commit_event.is_some()
+            || !declined.effects.auto_proposals.is_empty()
+            || declined.queued_intent_id_hex.is_some(),
+        "declining a pending group invitation should stage MLS Leave"
+    );
+    let carol_after = carol
+        .list_groups()
+        .into_iter()
+        .find(|g| g.mls_group_id_hex == gid)
+        .expect("carol group record");
+    assert!(!carol_after.pending_confirmation);
+}
+
+#[test]
+fn phase3_sas_pairing_new_device_confirms_first_and_existing_confirms_second() {
+    let account_keys = Keys::generate();
+    let (mut existing_dev, _) = init_ready_session(&account_keys, T0);
+    let (mut new_dev, _) = init_ready_session(&account_keys, T0);
+
+    let (new_kps, _) = new_dev
+        .generate_key_packages(Some(CIPHERSUITE_CLASSICAL_0X0001), T0 + 1)
+        .expect("new_dev primary KP");
+    let new_kp_ev = new_kps[0]
+        .clone()
+        .into_event_builder()
+        .unwrap()
+        .finalize(&account_keys)
+        .unwrap();
+    let new_kp_eid = new_kp_ev.id.to_hex();
+    let new_kp_ref = new_kps[0].kp_ref_hex.clone();
+    let new_dev_slot_hex = new_kps[0].slot_id.clone();
+
+    // 1. New device sends Request (452) -> Existing answers (453) -> New reveals (454) -> Both compare SAS.
+    let (_, req_k, req_c, _) = new_dev
+        .pairing_start_new_device(&new_kp_eid, &new_kp_ref, T0 + 2)
+        .expect("new_dev starts pairing");
+    let _ = existing_dev
+        .pairing_handle_message(req_k.unwrap(), &req_c.unwrap(), T0 + 2, T0 + 3)
+        .expect("existing receives request");
+    let (_, ans_k, ans_c, _) = existing_dev
+        .pairing_answer_existing_device(&new_kp_eid, &new_kp_ref, Some(new_kp_ev.clone()), T0 + 4)
+        .expect("existing answers");
+    let (st_new_cmp, rev_k, rev_c, _) = new_dev
+        .pairing_handle_message(ans_k.unwrap(), &ans_c.unwrap(), T0 + 4, T0 + 5)
+        .expect("new receives answer");
+    let (st_ex_cmp, _, _, _) = existing_dev
+        .pairing_handle_message(rev_k.unwrap(), &rev_c.unwrap(), T0 + 5, T0 + 6)
+        .expect("existing receives reveal");
+    assert_eq!(
+        st_new_cmp.unwrap().sas_emojis,
+        st_ex_cmp.unwrap().sas_emojis,
+        "both devices must derive identical 7-emoji SAS codes"
+    );
+
+    // 2. Reverse confirmation order: NEW device confirms FIRST -> enters waiting_for_peer_confirm.
+    let (st_new_wait, new_c_early, _, _) = new_dev
+        .pairing_confirm_sas(None, T0 + 7)
+        .expect("new_dev confirms first");
+    assert_eq!(st_new_wait.unwrap().phase, "waiting_for_peer_confirm");
+    assert!(new_c_early.is_none());
+
+    // 3. EXISTING device confirms SECOND -> sends Confirm(ExistingDevice).
+    let (st_ex_wait, ex_c_k, ex_c_c, _) = existing_dev
+        .pairing_confirm_sas(None, T0 + 8)
+        .expect("existing confirms second");
+    let dg_id = st_ex_wait
+        .unwrap()
+        .device_group_id_hex
+        .expect("device_group_id_hex");
+
+    // 4. NEW device receives Confirm(ExistingDevice) -> immediately transitions to Linked & emits Confirm(NewDevice)!
+    let (st_new_linked, new_c_k, new_c_c, _) = new_dev
+        .pairing_handle_message(ex_c_k.unwrap(), &ex_c_c.unwrap(), T0 + 8, T0 + 9)
+        .expect("new receives existing confirm");
+    assert_eq!(st_new_linked.unwrap().phase, "linked");
+
+    // 5. EXISTING device receives Confirm(NewDevice) -> ready_to_link_group=true -> commits founding Device Group!
+    let (st_ex_linked, _, _, _) = existing_dev
+        .pairing_handle_message(new_c_k.unwrap(), &new_c_c.unwrap(), T0 + 9, T0 + 10)
+        .expect("existing reaches linked");
+    let st_ex_linked = st_ex_linked.expect("linked status");
+    assert!(st_ex_linked.ready_to_link_group);
+
+    let linked_res = existing_dev
+        .pairing_link_device_commit(
+            &dg_id,
+            new_kp_ev,
+            &new_dev_slot_hex,
+            vec!["wss://relay.example".to_string()],
+            T0 + 11,
+        )
+        .expect("founding device group commit succeeds");
+    assert!(linked_res.is_founding);
+    assert_eq!(linked_res.welcomes.len(), 1);
+
+    // Linked device roster lists both primary and newly linked device cleanly.
+    let devices = existing_dev
+        .list_linked_devices()
+        .expect("list_linked_devices");
+    assert_eq!(devices.len(), 2);
+    assert!(devices[0].is_self);
+    assert!(!devices[1].is_self);
+    assert_eq!(devices[1].slot_id_hex, new_dev_slot_hex);
+}
+
+#[test]
+fn phase3_peer_pq_key_pinning_refuses_unconfirmed_conflict_and_allows_after_confirm() {
+    use nostrblue_marmot::mdk_storage::partitions::StoredGroupLeafPqKey;
+
+    let alice_keys = Keys::generate();
+    let bob_keys = Keys::generate();
+    let (mut alice, _) = init_ready_session(&alice_keys, T0);
+    let (mut bob, _) = init_ready_session(&bob_keys, T0);
+
+    let (bob_kps, _) = bob
+        .generate_key_packages(Some(CIPHERSUITE_PQ_0X0020), T0 + 1)
+        .expect("bob PQ KP");
+    let bob_kp_ev = bob_kps[0]
+        .clone()
+        .into_event_builder()
+        .unwrap()
+        .finalize(&bob_keys)
+        .unwrap();
+
+    // Pre-pin a DIFFERENT ML-DSA-44 hash for Alice in Bob's storage before Alice invites Bob!
+    let alice_hex = alice_keys.public_key().to_hex();
+    let bob_hex = bob_keys.public_key().to_hex();
+    let fake_prior_pin = [0x42u8; 32];
+    bob.storage()
+        .record_group_pq_keys(
+            "00".repeat(32).as_str(),
+            &[StoredGroupLeafPqKey {
+                leaf_index: 0,
+                account_id_hex: alice_hex.clone(),
+                pq_key_hash: Some(fake_prior_pin),
+                downgraded: false,
+                incarnation_epoch: 0,
+                held: true,
+                signature_key_hash: [0x11u8; 32],
+            }],
+            true,
+            T0 + 1,
+        )
+        .expect("seed prior pin for Alice");
+
+    // Alice creates a 0x0020 PQ group with Bob -> Bob joins at MLS layer as pending_confirmation.
+    let created = alice
+        .create_group(
+            "PQ Pinned Group".to_string(),
+            String::new(),
+            vec!["wss://relay.example".to_string()],
+            Vec::new(),
+            vec![bob_kp_ev],
+            Vec::new(),
+            Some(CIPHERSUITE_PQ_0X0020),
+            None,
+            Vec::new(),
+            T0 + 2,
+        )
+        .expect("alice creates PQ group");
+    assert!(created.summary.shows_post_quantum_badge());
+    let gid = created.summary.mls_group_id_hex.clone();
+
+    let bob_welcome = created
+        .welcomes
+        .iter()
+        .find(|w| w.recipient_pubkey_hex().eq_ignore_ascii_case(&bob_hex))
+        .expect("bob welcome")
+        .clone();
+    let bob_ingest = deliver_welcome_to_session(&alice_keys, &bob_keys, &mut bob, bob_welcome, T0 + 3);
+    let bob_group = bob_ingest.auto_joined_group.expect("bob joined pending");
+    assert!(bob_group.pending_confirmation);
+    assert!(
+        !bob_group.shows_post_quantum_badge(),
+        "pending_confirmation group must NOT display verified PQ badge until accepted"
+    );
+
+    // Bob's PQ pinning scan detected Alice's real 0x8011 key differs from `fake_prior_pin`!
+    let alerts = bob.list_peer_pq_key_alerts().expect("list PQ alerts");
+    let alice_alert = alerts
+        .iter()
+        .find(|a| a.account_id_hex == alice_hex && a.group_id_hex.as_deref() == Some(gid.as_str()))
+        .expect("conflict alert must be raised for Alice's changed 0x8011 key");
+    let observed_hex = alice_alert.observed_pq_key_hash_hex.clone();
+
+    // Accepting the pending invitation MUST be refused while conflict is unconfirmed!
+    let refuse_err = bob
+        .accept_pending_group_invitation(&gid, T0 + 4)
+        .expect_err("must refuse accepting invitation with unconfirmed peer PQ key conflict");
+    assert!(
+        refuse_err.contains("0x8011"),
+        "expected 0x8011 refusal message, got: {refuse_err}"
+    );
+
+    // After Bob explicitly confirms Alice's observed 0x8011 key, alerts clear and accept succeeds!
+    bob.confirm_peer_pq_key(&alice_hex, observed_hex.as_deref(), T0 + 5)
+        .expect("confirm peer PQ key");
+    assert!(
+        bob.list_peer_pq_key_alerts()
+            .expect("alerts after confirm")
+            .is_empty()
+    );
+    let accepted = bob
+        .accept_pending_group_invitation(&gid, T0 + 6)
+        .expect("accept succeeds after confirming peer PQ key");
+    assert!(!accepted.summary.pending_confirmation);
+    assert!(
+        accepted.summary.shows_post_quantum_badge(),
+        "active accepted 0x0020 group shows PQ badge"
+    );
+
+    // Verify accurate 0x0020 ciphersuite display name in diagnostics!
+    let diag = bob.get_group_diagnostics(&gid).expect("diagnostics");
+    assert!(
+        diag.ciphersuite_name
+            .contains("MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44"),
+        "unexpected 0x0020 ciphersuite name: {}",
+        diag.ciphersuite_name
+    );
+}
+
+#[test]
+fn phase3_maintenance_honors_policy_and_manual_replay_obligations() {
+    use cgka_traits::maintenance::{
+        MaintenanceObligation, MaintenancePhase, MaintenanceTrigger, PeriodicMaintenancePolicy,
+    };
+    use cgka_traits::storage::MaintenanceStorage;
+    use cgka_traits::transport::Timestamp as MdkTimestamp;
+    use cgka_traits::types::{GroupId, MessageId};
+
+    let alice_keys = Keys::generate();
+    let (mut alice, _) = init_ready_session(&alice_keys, T0);
+    let created = alice
+        .create_group(
+            "Maintenance Policy Test".to_string(),
+            String::new(),
+            vec!["wss://relay.example".to_string()],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Some(CIPHERSUITE_CLASSICAL_0X0001),
+            None,
+            Vec::new(),
+            T0 + 2,
+        )
+        .expect("create solo group");
+    let gid_hex = created.summary.mls_group_id_hex.clone();
+    let gid = GroupId::new(hex::decode(&gid_hex).unwrap());
+
+    // 1. Disable periodic maintenance policy -> even 40 days later, periodic rotation is NOT scheduled.
+    alice
+        .storage()
+        .put_periodic_maintenance_policy(PeriodicMaintenancePolicy::Disabled)
+        .expect("disable periodic policy");
+    let plan_disabled = alice
+        .run_maintenance_pass(T0 + 40 * 86_400)
+        .expect("maintenance pass while disabled");
+    assert!(
+        !plan_disabled.due_self_update_groups.contains(&gid_hex),
+        "PeriodicMaintenancePolicy::Disabled must not schedule periodic self-update"
+    );
+
+    // 2. Insert a mandatory `MaintenanceTrigger::Manual` obligation (e.g., checkpoint replay rotation).
+    let ob_id = MessageId::new(vec![0x99; 32]);
+    alice
+        .storage()
+        .put_maintenance_obligation(&MaintenanceObligation {
+            id: ob_id.clone(),
+            group_id: gid.clone(),
+            trigger: MaintenanceTrigger::Manual,
+            phase: MaintenancePhase::Quiet,
+            created_at: MdkTimestamp(T0 + 100),
+            operational_target_at: None,
+            overdue: false,
+            eose_deadline_at: None,
+            grace_until: None,
+            quiet_since: Some(MdkTimestamp(T0 + 100)),
+            own_leaf_baseline_hash: None,
+            sampled_jitter_ms: 0,
+            not_before: Some(MdkTimestamp(T0 + 200)),
+            attempt_count: 0,
+            semantic_rearm_count: 0,
+            last_failure_code: None,
+        })
+        .expect("put manual obligation");
+
+    let plan_due = alice
+        .run_maintenance_pass(T0 + 40 * 86_400 + 500)
+        .expect("maintenance pass with manual obligation");
+    assert!(
+        plan_due.due_self_update_groups.contains(&gid_hex),
+        "open Manual obligation (require_replay_rotation) must schedule self-update even when periodic is Disabled"
+    );
+
+    // 3. Marking group rotated completes the open obligation!
+    alice
+        .mark_group_maintenance_rotated(&gid_hex, T0 + 40 * 86_400 + 600)
+        .expect("mark rotated");
+    let ob_after = alice
+        .storage()
+        .maintenance_obligation(&ob_id)
+        .expect("read obligation")
+        .expect("obligation exists");
+    assert_eq!(ob_after.phase, MaintenancePhase::Complete);
 }

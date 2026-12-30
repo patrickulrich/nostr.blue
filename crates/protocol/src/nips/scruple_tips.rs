@@ -345,9 +345,14 @@ fn normalize_gateway_url(raw: &str) -> Option<String> {
     match parsed.scheme() {
         "https" => Some(trimmed.to_string()),
         "http" => {
-            // Allow Tor `.onion` (including explicit `:port`) or localhost dev gateways over http.
+            // Allow Tor `.onion` (including explicit `:port`) over http.
+            // Plaintext localhost/127.0.0.1 is restricted strictly to unit tests.
             let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
-            if host.ends_with(".onion") || host == "localhost" || host == "127.0.0.1" {
+            #[cfg(test)]
+            if host == "localhost" || host == "127.0.0.1" {
+                return Some(trimmed.to_string());
+            }
+            if host.ends_with(".onion") && host.len() > ".onion".len() {
                 Some(trimmed.to_string())
             } else {
                 None

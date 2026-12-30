@@ -6,6 +6,7 @@
 use crate::components::icons::{AlertTriangleIcon, RefreshIcon};
 use crate::stores::cashu::{migration, proof_recovery};
 use dioxus::prelude::*;
+use nostrblue_protocol::cashu_types::{format_cashu_amount, format_cashu_amount_short};
 /// Inline wallet health indicator shown in the wallet card.
 ///
 /// Shows pending balance, stuck proofs badge (if any), and any remaining
@@ -27,11 +28,37 @@ pub fn WalletHealthIndicator(on_open_modal: EventHandler<()>) -> Element {
         let _ = crate::stores::onboarding::UNSWEPT_LEGACY_SECRETS.read();
         migration::unswept_legacy_stats()
     });
+    let unswept_by_unit = use_memo(move || {
+        let _ = crate::stores::cashu::WALLET_TOKENS.read();
+        let _ = crate::stores::onboarding::UNSWEPT_LEGACY_SECRETS.read();
+        migration::unswept_legacy_totals_by_unit()
+    });
     let health = stats.read().clone();
-    let (_unswept_count, unswept_sats) = *unswept.read();
-    if health.stuck_count == 0 && health.pending_count == 0 && unswept_sats == 0 {
+    let (unswept_count, unswept_sats) = *unswept.read();
+    let unswept_units = unswept_by_unit.read().clone();
+    let has_unswept = unswept_count > 0 || unswept_sats > 0 || !unswept_units.is_empty();
+    if health.stuck_count == 0 && health.pending_count == 0 && !has_unswept {
         return rsx! {};
     }
+    let pending_label = if !health.pending_by_unit.is_empty() {
+        health
+            .pending_by_unit
+            .iter()
+            .map(|(u, amt)| format_cashu_amount_short(*amt, u))
+            .collect::<Vec<_>>()
+            .join(" · ")
+    } else {
+        format_cashu_amount_short(health.pending_balance, "sat")
+    };
+    let unswept_label = if !unswept_units.is_empty() {
+        unswept_units
+            .iter()
+            .map(|(u, amt)| format_cashu_amount(*amt, u))
+            .collect::<Vec<_>>()
+            .join(" · ")
+    } else {
+        format_cashu_amount(unswept_sats, "sat")
+    };
     rsx! {
         div { class: "mt-2 space-y-2",
             div { class: "flex flex-wrap items-center gap-2 text-sm",
@@ -42,8 +69,8 @@ pub fn WalletHealthIndicator(on_open_modal: EventHandler<()>) -> Element {
                         aria_label: "Open wallet health modal for pending proofs",
                         onclick: move |_| on_open_modal.call(()),
                         span { class: "animate-pulse", aria_hidden: "true", "..." }
-                        span { "{health.pending_balance} sats pending" }
-                        span { class: "sr-only", "pending balance: {health.pending_balance} sats" }
+                        span { class: "font-mono tabular-nums", "{pending_label} pending" }
+                        span { class: "sr-only", "pending balance: {pending_label}" }
                     }
                 }
                 if health.stuck_count > 0 {
@@ -56,7 +83,7 @@ pub fn WalletHealthIndicator(on_open_modal: EventHandler<()>) -> Element {
                         span { "{health.stuck_count} stuck" }
                     }
                 }
-                if unswept_sats > 0 {
+                if has_unswept {
                     button {
                         r#type: "button",
                         class: "inline-flex items-center gap-1.5 px-2.5 py-1 bg-white/15 hover:bg-white/25 text-white rounded-full text-xs transition cursor-pointer",
@@ -71,11 +98,11 @@ pub fn WalletHealthIndicator(on_open_modal: EventHandler<()>) -> Element {
                             }
                         },
                         RefreshIcon { class: "w-3.5 h-3.5".to_string() }
-                        span { "{unswept_sats} sats on legacy seed (rolls on spend)" }
+                        span { class: "font-mono tabular-nums", "{unswept_label} on legacy seed (rolls on spend)" }
                     }
                 }
             }
-            if *show_sweep_panel.read() && unswept_sats > 0 {
+            if *show_sweep_panel.read() && has_unswept {
                 div { class: "rounded-lg bg-black/25 border border-white/15 p-3 space-y-2 text-xs text-white",
                     p { class: "text-white/80",
                         "These proofs carry over at 0 fee and automatically move onto your unified recovery phrase as you spend them. You can also sweep any mint now:"

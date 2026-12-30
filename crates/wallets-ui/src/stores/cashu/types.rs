@@ -34,12 +34,17 @@ impl ProofState {
 }
 /// Options for receive operations
 ///
-/// Follows CDK's ReceiveOptions pattern for P2PK/HTLC unlocking.
-#[derive(Debug, Clone, Default)]
+/// Follows CDK's ReceiveOptions pattern for P2PK/HTLC unlocking and DLEQ enforcement.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReceiveOptions {
     /// HTLC preimages for unlocking hash-locked tokens (NUT-14)
     /// Map of hash -> preimage (both as hex strings)
     pub preimages: Vec<String>,
+    /// Require valid DLEQ proofs (NUT-12) on every proof in the token.
+    ///
+    /// When `false` (default), CDK still verifies any DLEQ proof that is
+    /// present without rejecting tokens that omit DLEQ proofs.
+    pub require_dleq: bool,
 }
 /// DLEQ proof data (preserves P2PK verification capability)
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -258,6 +263,9 @@ pub struct MintQuoteInfo {
     pub amount: u64,
     pub expiry: Option<u64>,
     pub mint_url: String,
+    /// Currency unit of the quote (defaults to `"sat"` for legacy persisted records).
+    #[serde(default = "default_unit")]
+    pub unit: String,
 }
 impl MintQuoteInfo {
     /// Create from Cashu engine `CashuMintQuoteDto`.
@@ -268,6 +276,7 @@ impl MintQuoteInfo {
             amount: quote.amount.unwrap_or(0),
             expiry: Some(quote.expiry),
             mint_url: quote.mint_url.clone(),
+            unit: nostrblue_protocol::cashu_types::normalize_cashu_unit(&quote.unit),
         }
     }
 }
@@ -281,6 +290,9 @@ pub struct MeltQuoteInfo {
     pub fee_reserve: u64,
     pub mint_url: String,
     pub expiry: Option<u64>,
+    /// Currency unit of the quote (defaults to `"sat"` for legacy persisted records).
+    #[serde(default = "default_unit")]
+    pub unit: String,
 }
 impl MeltQuoteInfo {
     /// Create from Cashu engine `CashuMeltQuoteDto`.
@@ -292,6 +304,7 @@ impl MeltQuoteInfo {
             fee_reserve: quote.fee_reserve,
             mint_url: quote.mint_url.clone(),
             expiry: Some(quote.expiry),
+            unit: nostrblue_protocol::cashu_types::normalize_cashu_unit(&quote.unit),
         }
     }
 }
@@ -303,6 +316,7 @@ pub enum MeltProgress {
         quote_id: String,
         amount: u64,
         fee_reserve: u64,
+        unit: String,
     },
     PreparingPayment,
     PayingInvoice,
@@ -311,6 +325,7 @@ pub enum MeltProgress {
         total_paid: u64,
         fee_paid: u64,
         preimage: Option<String>,
+        unit: String,
     },
     Failed {
         error: String,
@@ -324,6 +339,8 @@ pub enum TransferProgress {
     QuotesReady {
         amount: u64,
         fee_estimate: u64,
+        source_unit: String,
+        target_unit: String,
     },
     Melting,
     WaitingForPayment,
@@ -331,6 +348,8 @@ pub enum TransferProgress {
     Completed {
         amount_received: u64,
         fees_paid: u64,
+        source_unit: String,
+        target_unit: String,
     },
     Failed {
         error: String,
@@ -342,6 +361,8 @@ pub struct TransferResult {
     pub amount_sent: u64,
     pub amount_received: u64,
     pub fees_paid: u64,
+    pub source_unit: String,
+    pub target_unit: String,
 }
 /// Sync result
 #[derive(Clone, Debug, Default)]
@@ -349,16 +370,20 @@ pub struct SyncResult {
     pub spent_found: usize,
     pub pending_found: usize,
     pub proofs_cleaned: usize,
+    /// Sat-only total cleaned (non-sat totals live in `cleaned_by_unit`).
     pub sats_cleaned: u64,
+    pub cleaned_by_unit: Vec<(String, u64)>,
 }
 /// Result of a proof consolidation operation
 #[derive(Clone, Debug)]
 pub struct ConsolidationResult {
+    /// Currency unit of the consolidated partition (`"sat"`, `"usd"`, ...).
+    pub unit: String,
     /// Number of proofs before consolidation
     pub proofs_before: usize,
     /// Number of proofs after consolidation
     pub proofs_after: usize,
-    /// Fee paid for the swap (usually 0)
+    /// Fee paid for the swap in minor units of [`Self::unit`] (usually 0)
     pub fee_paid: u64,
 }
 /// Mint information for display
@@ -371,6 +396,10 @@ pub struct MintInfoDisplay {
     pub contact: Vec<(String, String)>,
     pub motd: Option<String>,
     pub version: Option<String>,
+    pub supported_units: Vec<String>,
+    pub mint_methods: Vec<(String, String)>,
+    pub melt_methods: Vec<(String, String)>,
+    pub mpp_methods: Vec<(String, String)>,
 }
 /// NIP-87: Discovered Cashu mint from kind:38172 events
 #[derive(Clone, Debug, PartialEq)]
@@ -419,7 +448,7 @@ pub struct NostrPaymentWaitInfo {
     pub expected_amount: Option<u64>,
     /// Normalized mint URLs accepted for this payment request
     pub accepted_mints: Vec<String>,
-    /// Expected currency unit (currently Sat)
+    /// Expected currency unit (supports `sat`, `msat`, `usd`, `eur`, and custom non-`auth` units).
     pub unit: CashuCurrencyUnit,
 }
 /// Payment request progress
@@ -428,7 +457,7 @@ pub enum PaymentRequestProgress {
     /// Waiting for payment
     WaitingForPayment,
     /// Payment received
-    Received { amount: u64 },
+    Received { amount: u64, unit: String },
     /// Timeout or cancelled
     Cancelled,
     /// Error
@@ -504,7 +533,9 @@ pub struct CounterBackup {
 /// Recovery result
 #[derive(Clone, Debug, Default)]
 pub struct RecoveryResult {
+    /// Sat-only recovered amount (per-unit breakdown lives in `recovered_by_unit`).
     pub recovered_amount: u64,
+    pub recovered_by_unit: Vec<(String, u64)>,
     pub message: Option<String>,
 }
 impl RecoveryResult {
@@ -519,8 +550,10 @@ pub struct MeltRecoveryResult {
     pub quotes_checked: usize,
     /// Number of quotes that were paid
     pub quotes_paid: usize,
-    /// Amount of change recovered (sats)
+    /// Amount of change recovered (strictly `"sat"`)
     pub change_recovered: u64,
+    /// Per-unit change recovered across all units (`(unit, amount)`).
+    pub change_by_unit: Vec<(String, u64)>,
     /// Errors encountered during recovery
     pub errors: Vec<String>,
 }
@@ -532,8 +565,10 @@ pub struct MeltRecoveryResult {
 pub struct OrphanSyncResult {
     /// Number of orphaned proofs recovered and published to NIP-60
     pub proofs_recovered: usize,
-    /// Total sats recovered from orphaned proofs
+    /// Total sats recovered from orphaned proofs (strictly `"sat"`).
     pub sats_recovered: u64,
+    /// Per-unit orphaned totals recovered (`(unit, amount)`).
+    pub recovered_by_unit: Vec<(String, u64)>,
     /// Errors encountered during sync
     pub errors: Vec<String>,
 }
@@ -566,6 +601,9 @@ pub struct InFlightMeltRequest {
     pub fee_reserve: u64,
     /// Timestamp when request was created (seconds since epoch)
     pub created_at: u64,
+    /// Currency unit of the melt operation (defaults to `"sat"` for legacy persisted records).
+    #[serde(default = "default_unit")]
+    pub unit: String,
 }
 /// Operation types for in-flight send/swap requests
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -609,6 +647,9 @@ pub struct InFlightSendRequest {
     pub operation_type: OperationType,
     /// Timestamp when request was created (seconds since epoch)
     pub created_at: u64,
+    /// Currency unit of the send/swap operation (defaults to `"sat"` for legacy records).
+    #[serde(default = "default_unit")]
+    pub unit: String,
 }
 /// Manual Debug for ProofData - omits sensitive cryptographic fields
 /// Following rust-nostr Keys pattern: only show non-sensitive fields

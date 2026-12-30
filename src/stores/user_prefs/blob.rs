@@ -708,26 +708,16 @@ impl PrefsBlob for UserPrefsBlob {
         // blob never downgrades a local V3 24-word post-quantum Funding Key.
         if !matches!(source, BlobSource::Cache) {
             let local_schema = *crate::stores::onboarding::FUNDS_SCHEMA_VERSION.peek();
-            if let Some(ref remote_funds) = self.funds_mnemonic {
-                let local_funds = crate::stores::onboarding::load_funds_mnemonic();
-                let local_is_v3_24 = local_schema >= crate::stores::onboarding::FUNDS_SCHEMA_V3
-                    && local_funds
-                        .as_deref()
-                        .is_some_and(crate::stores::onboarding::is_24_word_phrase);
-                let remote_is_24 = crate::stores::onboarding::is_24_word_phrase(remote_funds);
-                let would_regress = local_is_v3_24
-                    && (self.funds_schema_version < crate::stores::onboarding::FUNDS_SCHEMA_V3
-                        || !remote_is_24);
-                if would_regress {
-                    log::info!(
-                        "apply (main): refusing to regress local FUNDS_SCHEMA_V3 24-word phrase with remote v{}",
-                        self.funds_schema_version
-                    );
-                } else if local_funds.as_deref() != Some(remote_funds.as_ref())
-                    && let Err(e) = crate::stores::onboarding::store_funds_mnemonic(remote_funds)
-                {
-                    log::warn!("apply (main): failed to restore funds mnemonic: {e}");
-                }
+            if let Some(ref remote_funds) = self.funds_mnemonic
+                && let Err(e) = apply_remote_funds_mnemonic_with(
+                    remote_funds,
+                    self.funds_schema_version,
+                    local_schema,
+                    crate::stores::onboarding::try_load_funds_mnemonic,
+                    crate::stores::onboarding::store_funds_mnemonic,
+                )
+            {
+                log::warn!("apply (main): refused or failed to restore funds mnemonic: {e}");
             }
             for legacy_pk in &self.legacy_cashu_p2pk_privkeys {
                 let _ = crate::stores::onboarding::archive_legacy_cashu_keys(Some(legacy_pk), None);
@@ -739,16 +729,17 @@ impl PrefsBlob for UserPrefsBlob {
             for legacy_bch in &self.legacy_bch_mnemonics {
                 let _ = crate::stores::onboarding::archive_legacy_bch_mnemonic(legacy_bch);
             }
-            if let Some(ref remote_spark) = self.standalone_spark_mnemonic {
-                let local_spark = crate::stores::onboarding::try_load_standalone_spark_mnemonic()
-                    .ok()
-                    .flatten();
-                if local_spark.as_deref() != Some(remote_spark.as_ref())
-                    && let Err(e) =
-                        crate::stores::onboarding::store_standalone_spark_mnemonic(remote_spark)
-                {
-                    log::warn!("apply (main): failed to restore standalone Spark mnemonic: {e}");
-                }
+            if let Some(ref remote_spark) = self.standalone_spark_mnemonic
+                && let Err(e) = apply_remote_standalone_spark_mnemonic_with(
+                    remote_spark,
+                    crate::stores::onboarding::try_load_standalone_spark_mnemonic,
+                    crate::stores::onboarding::archive_legacy_spark_mnemonic,
+                    crate::stores::onboarding::store_standalone_spark_mnemonic,
+                )
+            {
+                log::warn!(
+                    "apply (main): refused or failed to restore standalone Spark mnemonic: {e}"
+                );
             }
             for legacy_spark in &self.legacy_spark_mnemonics {
                 let _ = crate::stores::onboarding::archive_legacy_spark_mnemonic(legacy_spark);
@@ -1246,6 +1237,72 @@ fn snapshot_shopper_presets() -> Option<ShopperPresetsField> {
     nostrblue_core::lifecycle::snapshot_vertical_prefs_json("shopper_presets")
 }
 
+/// Fail-closed remote `funds_mnemonic` restoration with V3 24-word anti-regression.
+///
+/// - Never treats a secure-storage read error as `Ok(None)` (prevents bypassing
+///   anti-regression or overwriting a local phrase during transient keystore/vault faults).
+/// - Delegates distinct overwrites to `store_funds` (`onboarding::store_funds_mnemonic`),
+///   which atomically archives displaced local Cashu, BCH, Spark, Scruple, and Mostro keys.
+fn apply_remote_funds_mnemonic_with<FLoad, FStore>(
+    remote_funds: &str,
+    remote_schema_version: u32,
+    local_schema_version: u32,
+    try_load_local: FLoad,
+    store_funds: FStore,
+) -> Result<bool, String>
+where
+    FLoad: FnOnce() -> Result<Option<ZeroizeString>, String>,
+    FStore: FnOnce(&str) -> Result<(), String>,
+{
+    let local_funds = try_load_local()?;
+    let local_is_v3_24 = local_schema_version >= crate::stores::onboarding::FUNDS_SCHEMA_V3
+        && local_funds
+            .as_deref()
+            .is_some_and(crate::stores::onboarding::is_24_word_phrase);
+    let remote_is_24 = crate::stores::onboarding::is_24_word_phrase(remote_funds);
+    let would_regress = local_is_v3_24
+        && (remote_schema_version < crate::stores::onboarding::FUNDS_SCHEMA_V3 || !remote_is_24);
+    if would_regress {
+        log::info!(
+            "apply (main): refusing to regress local FUNDS_SCHEMA_V3 24-word phrase with remote v{}",
+            remote_schema_version
+        );
+        return Ok(false);
+    }
+    if local_funds.as_deref().map(str::trim) == Some(remote_funds.trim()) {
+        return Ok(false);
+    }
+    store_funds(remote_funds)?;
+    Ok(true)
+}
+
+/// Fail-closed remote `standalone_spark_mnemonic` restoration with prior-phrase archival.
+///
+/// - Fails closed on any secure-storage read error (never overwrites an unreadable local slot).
+/// - Archives any displaced distinct local standalone Spark mnemonic via `archive_legacy`
+///   BEFORE calling `store_standalone`, aborting overwrite if archival fails.
+fn apply_remote_standalone_spark_mnemonic_with<FLoad, FArchive, FStore>(
+    remote_spark: &str,
+    try_load_local: FLoad,
+    archive_legacy: FArchive,
+    store_standalone: FStore,
+) -> Result<bool, String>
+where
+    FLoad: FnOnce() -> Result<Option<ZeroizeString>, String>,
+    FArchive: FnOnce(&str) -> Result<(), String>,
+    FStore: FnOnce(&str) -> Result<(), String>,
+{
+    let local_spark = try_load_local()?;
+    if local_spark.as_deref().map(str::trim) == Some(remote_spark.trim()) {
+        return Ok(false);
+    }
+    if let Some(prev) = local_spark.as_deref() {
+        archive_legacy(prev)?;
+    }
+    store_standalone(remote_spark)?;
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1373,5 +1430,160 @@ mod tests {
 
             clear_preserved_disabled_fields();
         });
+    }
+
+    #[test]
+    fn standalone_spark_mnemonic_fails_closed_on_read_and_archive_errors_and_archives_displaced() {
+        const LOCAL_PHRASE: &str =
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+        const REMOTE_PHRASE: &str =
+            "legal winner thank year wave sausage worth useful legal winner thank yellow";
+
+        // 1. Storage read error MUST fail closed without archiving or overwriting.
+        let mut archived = Vec::<String>::new();
+        let mut stored = Vec::<String>::new();
+        let err = apply_remote_standalone_spark_mnemonic_with(
+            REMOTE_PHRASE,
+            || Err("vault locked".to_string()),
+            |prev| {
+                archived.push(prev.to_string());
+                Ok(())
+            },
+            |next| {
+                stored.push(next.to_string());
+                Ok(())
+            },
+        );
+        assert!(err.is_err());
+        assert!(archived.is_empty());
+        assert!(stored.is_empty());
+
+        // 2. Archival failure MUST fail closed without overwriting the local phrase.
+        let err = apply_remote_standalone_spark_mnemonic_with(
+            REMOTE_PHRASE,
+            || Ok(Some(ZeroizeString::from(LOCAL_PHRASE))),
+            |_| Err("archive write failed".to_string()),
+            |next| {
+                stored.push(next.to_string());
+                Ok(())
+            },
+        );
+        assert!(err.is_err());
+        assert!(stored.is_empty());
+
+        // 3. Distinct remote phrase archives displaced local phrase BEFORE storing remote phrase.
+        let events = std::cell::RefCell::new(Vec::<(&'static str, String)>::new());
+        let updated = apply_remote_standalone_spark_mnemonic_with(
+            REMOTE_PHRASE,
+            || Ok(Some(ZeroizeString::from(LOCAL_PHRASE))),
+            |prev| {
+                events.borrow_mut().push(("archive", prev.to_string()));
+                Ok(())
+            },
+            |next| {
+                events.borrow_mut().push(("store", next.to_string()));
+                Ok(())
+            },
+        )
+        .expect("archival + restore should succeed");
+        assert!(updated);
+        assert_eq!(
+            *events.borrow(),
+            vec![
+                ("archive", LOCAL_PHRASE.to_string()),
+                ("store", REMOTE_PHRASE.to_string()),
+            ]
+        );
+
+        // 4. Identical phrase (ignoring whitespace) is a no-op.
+        let touched = std::cell::Cell::new(false);
+        let updated = apply_remote_standalone_spark_mnemonic_with(
+            &format!("  {LOCAL_PHRASE}  "),
+            || Ok(Some(ZeroizeString::from(LOCAL_PHRASE))),
+            |_| {
+                touched.set(true);
+                Ok(())
+            },
+            |_| {
+                touched.set(true);
+                Ok(())
+            },
+        )
+        .expect("identical phrase should succeed as no-op");
+        assert!(!updated);
+        assert!(!touched.get());
+
+        // 5. Absent local slot stores directly without archiving.
+        let events_empty = std::cell::RefCell::new(Vec::<(&'static str, String)>::new());
+        let updated = apply_remote_standalone_spark_mnemonic_with(
+            REMOTE_PHRASE,
+            || Ok(None),
+            |prev| {
+                events_empty.borrow_mut().push(("archive", prev.to_string()));
+                Ok(())
+            },
+            |next| {
+                events_empty.borrow_mut().push(("store", next.to_string()));
+                Ok(())
+            },
+        )
+        .expect("fresh restore should succeed");
+        assert!(updated);
+        assert_eq!(*events_empty.borrow(), vec![("store", REMOTE_PHRASE.to_string())]);
+    }
+
+    #[test]
+    fn funds_mnemonic_fails_closed_on_read_error_and_blocks_v3_regression() {
+        const LOCAL_24: &str =
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art";
+        const REMOTE_24: &str =
+            "legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth title";
+        const REMOTE_12: &str =
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+
+        // 1. Storage read error MUST fail closed (never bypass anti-regression or store).
+        let mut stored = Vec::<String>::new();
+        let err = apply_remote_funds_mnemonic_with(
+            REMOTE_12,
+            2,
+            crate::stores::onboarding::FUNDS_SCHEMA_V3,
+            || Err("keyring unavailable".to_string()),
+            |next| {
+                stored.push(next.to_string());
+                Ok(())
+            },
+        );
+        assert!(err.is_err());
+        assert!(stored.is_empty());
+
+        // 2. Local V3 24-word refuses lagging V2 12-word regression.
+        let updated = apply_remote_funds_mnemonic_with(
+            REMOTE_12,
+            2,
+            crate::stores::onboarding::FUNDS_SCHEMA_V3,
+            || Ok(Some(ZeroizeString::from(LOCAL_24))),
+            |next| {
+                stored.push(next.to_string());
+                Ok(())
+            },
+        )
+        .expect("regression refusal returns Ok(false)");
+        assert!(!updated);
+        assert!(stored.is_empty());
+
+        // 3. Distinct V3 24-word replacement delegates cleanly to `store_funds`.
+        let updated = apply_remote_funds_mnemonic_with(
+            REMOTE_24,
+            crate::stores::onboarding::FUNDS_SCHEMA_V3,
+            crate::stores::onboarding::FUNDS_SCHEMA_V3,
+            || Ok(Some(ZeroizeString::from(LOCAL_24))),
+            |next| {
+                stored.push(next.to_string());
+                Ok(())
+            },
+        )
+        .expect("v3 replacement should succeed");
+        assert!(updated);
+        assert_eq!(stored, vec![REMOTE_24.to_string()]);
     }
 }

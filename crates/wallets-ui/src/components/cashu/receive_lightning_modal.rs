@@ -6,9 +6,14 @@ use crate::utils::shorten_url;
 use dioxus::prelude::*;
 use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use std::time::Duration;
+use crate::components::cashu::unit_input::{CashuUnitAmountInput, CashuUnitPills};
 use crate::components::icons::{AlertTriangleIcon, CheckCircleIcon, XIcon, ZapIcon};
 use crate::components::modal::{DialogTitle, ModalSize};
 use crate::components::{Modal, QrCodeSvg};
+use nostrblue_protocol::cashu_types::{
+    format_cashu_amount, normalize_cashu_unit, parse_cashu_amount_input,
+};
+use nostrblue_protocol::nip99_commerce::format_sats_exact;
 
 /// Pre-mint delay for WebSocket path in milliseconds. WebSocket uses shorter delay
 /// because payment confirmation is real-time. HTTP fallback loop uses 2000ms
@@ -17,7 +22,7 @@ const WS_PRE_MINT_DELAY_MS: u32 = 1000;
 
 /// Result of attempting to mint tokens after payment detection
 enum MintResult {
-    Success(u64),
+    Success(u64, String),
     Cancelled,
     Error(String),
 }
@@ -27,6 +32,7 @@ enum MintResult {
 async fn try_mint_tokens(
     mint_url: String,
     quote_id: String,
+    unit_hint: Option<String>,
     delay_ms: u32,
     is_cancelled: impl Fn() -> bool,
 ) -> MintResult {
@@ -39,14 +45,15 @@ async fn try_mint_tokens(
     let (tx, rx) = tokio::sync::oneshot::channel();
     let session_gen = crate::stores::auth_store::session_generation();
     spawn_forever_catch_unwind("cashu_mint_tokens_from_quote", async move {
-        let outcome = cashu::mint_tokens_from_quote(mint_url, quote_id).await;
+        let outcome =
+            cashu::mint_tokens_from_quote_with_unit(mint_url, quote_id, unit_hint).await;
         if !crate::stores::auth_store::session_current(session_gen) {
             return;
         }
         let _ = tx.send(outcome);
     });
     match rx.await {
-        Ok(Ok(amount)) => MintResult::Success(amount),
+        Ok(Ok((amount, unit))) => MintResult::Success(amount, unit),
         Ok(Err(e)) => MintResult::Error(e),
         Err(_) => MintResult::Error("Mint task interrupted".to_string()),
     }
@@ -57,6 +64,7 @@ async fn try_mint_tokens(
 async fn poll_mint_quote_http(
     mint_url: String,
     quote_id: String,
+    unit_hint: Option<String>,
     mut is_polling: Signal<bool>,
     mut quote_info: Signal<Option<cashu::MintQuoteInfo>>,
     mut error_message: Signal<Option<String>>,
@@ -81,7 +89,13 @@ async fn poll_mint_quote_http(
             break;
         }
 
-        match cashu::check_mint_quote_status(mint_url.clone(), quote_id.clone()).await {
+        match cashu::check_mint_quote_status_unit(
+            mint_url.clone(),
+            quote_id.clone(),
+            unit_hint.clone(),
+        )
+        .await
+        {
             Ok(cashu::MintQuoteState::Paid) => {
                 mint_status.set(Some("Payment detected! Minting...".to_string()));
                 crate::platform::timer::sleep_ms(2000).await;
@@ -94,20 +108,24 @@ async fn poll_mint_quote_http(
                 let session_gen = crate::stores::auth_store::session_generation();
                 let m_mint = mint_url.clone();
                 let m_qid = quote_id.clone();
+                let m_unit = unit_hint.clone();
                 spawn_forever_catch_unwind("cashu_mint_tokens_http_poll", async move {
-                    let outcome = cashu::mint_tokens_from_quote(m_mint, m_qid).await;
+                    let outcome =
+                        cashu::mint_tokens_from_quote_with_unit(m_mint, m_qid, m_unit).await;
                     if !crate::stores::auth_store::session_current(session_gen) {
                         return;
                     }
                     let _ = tx.send(outcome);
                 });
                 match rx.await {
-                    Ok(Ok(amount)) => {
+                    Ok(Ok((amount, unit))) => {
                         if !*is_polling.read() || quote_info.read().is_none() {
                             break;
                         }
-                        success_message
-                            .set(Some(format!("Successfully received {} sats!", amount)));
+                        success_message.set(Some(format!(
+                            "Successfully received {}!",
+                            format_cashu_amount(amount, &unit)
+                        )));
                         quote_info.set(None);
                         is_polling.set(false);
                         mint_status.set(None);
@@ -133,8 +151,15 @@ async fn poll_mint_quote_http(
             }
             Ok(cashu::MintQuoteState::Issued) => {
                 // Tokens already minted - show success without minting again
-                let amount = quote_info.read().as_ref().map(|q| q.amount).unwrap_or(0);
-                success_message.set(Some(format!("Received {} sats (already issued)", amount)));
+                let (amount, unit) = quote_info
+                    .read()
+                    .as_ref()
+                    .map(|q| (q.amount, q.unit.clone()))
+                    .unwrap_or_else(|| (0, "sat".to_string()));
+                success_message.set(Some(format!(
+                    "Received {} (already issued)",
+                    format_cashu_amount(amount, &unit)
+                )));
                 quote_info.set(None);
                 is_polling.set(false);
                 mint_status.set(None);
@@ -173,6 +198,7 @@ pub fn CashuReceiveLightningModal(on_close: EventHandler<()>) -> Element {
     let mut amount = use_signal(String::new);
     let mints = cashu::get_mints();
     let mut selected_mint = use_selected_mint();
+    let mut selected_unit = use_signal(|| "sat".to_string());
     let mut is_generating = use_signal(|| false);
     let mut error_message = use_signal(|| Option::<String>::None);
     let mut quote_info = use_signal(|| Option::<cashu::MintQuoteInfo>::None);
@@ -181,17 +207,52 @@ pub fn CashuReceiveLightningModal(on_close: EventHandler<()>) -> Element {
     let mut mint_status = use_signal(|| Option::<String>::None);
     let mut copy_error = use_signal(|| Option::<String>::None);
     let toast = consume_toast();
+    // Warm NUT-04 mint capabilities in background when a mint is selected.
+    use_effect(move || {
+        let mint = selected_mint.read().clone();
+        if mint.is_empty() || cashu::peek_mint_capabilities(&mint).is_some() {
+            return;
+        }
+        spawn(async move {
+            let _ = cashu::get_mint_info(&mint).await;
+        });
+    });
+    let mintable_units = use_memo(move || {
+        let mint = selected_mint.read().clone();
+        if mint.is_empty() {
+            vec!["sat".to_string()]
+        } else {
+            cashu::get_mint_mintable_bolt11_units(&mint)
+        }
+    });
+    use_effect(move || {
+        let units = mintable_units.read().clone();
+        let current = normalize_cashu_unit(&selected_unit.peek());
+        if !units.iter().any(|u| normalize_cashu_unit(u) == current) {
+            let next = if units.iter().any(|u| u == "sat") {
+                "sat".to_string()
+            } else {
+                units
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "sat".to_string())
+            };
+            selected_unit.set(next);
+            amount.set(String::new());
+        }
+    });
     use_effect(move || {
         let quote_target = quote_info
             .read()
             .as_ref()
-            .map(|q| (q.quote_id.clone(), q.mint_url.clone()));
+            .map(|q| (q.quote_id.clone(), q.mint_url.clone(), q.unit.clone()));
         let polling_now = *is_polling.read();
         let has_success = success_message.read().is_some();
-        if let Some((quote_id, mint_url)) = quote_target
+        if let Some((quote_id, mint_url, quote_unit)) = quote_target
             && !polling_now
             && !has_success
         {
+                let unit_hint = Some(quote_unit);
                 is_polling.set(true);
                 mint_status.set(Some("Connecting...".to_string()));
                 let is_polling_clone = is_polling;
@@ -236,11 +297,15 @@ pub fn CashuReceiveLightningModal(on_close: EventHandler<()>) -> Element {
                                                 match try_mint_tokens(
                                                     mint_url.clone(),
                                                     quote_id.clone(),
+                                                    unit_hint.clone(),
                                                     WS_PRE_MINT_DELAY_MS,
                                                     is_cancelled,
                                                 ).await {
-                                                    MintResult::Success(amount) => {
-                                                        success_message.set(Some(format!("Successfully received {} sats!", amount)));
+                                                    MintResult::Success(amount, unit) => {
+                                                        success_message.set(Some(format!(
+                                                            "Successfully received {}!",
+                                                            format_cashu_amount(amount, &unit)
+                                                        )));
                                                         quote_info.set(None);
                                                         is_polling.set(false);
                                                         mint_status.set(None);
@@ -263,8 +328,15 @@ pub fn CashuReceiveLightningModal(on_close: EventHandler<()>) -> Element {
                                             Some(cashu_ws::QuoteStatus::Issued) => {
                                                 // Tokens already minted - show success without minting again
                                                 log::info!("Quote already issued, tokens previously minted");
-                                                let amount = quote_info_clone.read().as_ref().map(|q| q.amount).unwrap_or(0);
-                                                success_message.set(Some(format!("Received {} sats (already issued)", amount)));
+                                                let (amount, unit) = quote_info_clone
+                                                    .read()
+                                                    .as_ref()
+                                                    .map(|q| (q.amount, q.unit.clone()))
+                                                    .unwrap_or_else(|| (0, "sat".to_string()));
+                                                success_message.set(Some(format!(
+                                                    "Received {} (already issued)",
+                                                    format_cashu_amount(amount, &unit)
+                                                )));
                                                 quote_info.set(None);
                                                 is_polling.set(false);
                                                 mint_status.set(None);
@@ -292,6 +364,7 @@ pub fn CashuReceiveLightningModal(on_close: EventHandler<()>) -> Element {
                                                 poll_mint_quote_http(
                                                     mint_url.clone(),
                                                     quote_id.clone(),
+                                                    unit_hint.clone(),
                                                     is_polling_clone,
                                                     quote_info_clone,
                                                     error_message,
@@ -306,7 +379,13 @@ pub fn CashuReceiveLightningModal(on_close: EventHandler<()>) -> Element {
                                     }
 
                                     _ = crate::platform::timer::sleep_ms(5000) => {
-                                        match cashu::check_mint_quote_status(mint_url.clone(), quote_id.clone()).await {
+                                        match cashu::check_mint_quote_status_unit(
+                                            mint_url.clone(),
+                                            quote_id.clone(),
+                                            unit_hint.clone(),
+                                        )
+                                        .await
+                                        {
                                             Ok(cashu::MintQuoteState::Paid) => {
                                                 log::info!("Payment detected via HTTP backup check, minting tokens...");
                                                 mint_status.set(Some("Payment detected! Minting...".to_string()));
@@ -318,11 +397,15 @@ pub fn CashuReceiveLightningModal(on_close: EventHandler<()>) -> Element {
                                                 match try_mint_tokens(
                                                     mint_url.clone(),
                                                     quote_id.clone(),
+                                                    unit_hint.clone(),
                                                     WS_PRE_MINT_DELAY_MS,
                                                     is_cancelled,
                                                 ).await {
-                                                    MintResult::Success(amount) => {
-                                                        success_message.set(Some(format!("Successfully received {} sats!", amount)));
+                                                    MintResult::Success(amount, unit) => {
+                                                        success_message.set(Some(format!(
+                                                            "Successfully received {}!",
+                                                            format_cashu_amount(amount, &unit)
+                                                        )));
                                                         quote_info.set(None);
                                                         is_polling.set(false);
                                                         mint_status.set(None);
@@ -345,8 +428,15 @@ pub fn CashuReceiveLightningModal(on_close: EventHandler<()>) -> Element {
                                             Ok(cashu::MintQuoteState::Issued) => {
                                                 // Tokens already minted - show success without minting again
                                                 log::info!("Quote already issued via HTTP backup check");
-                                                let amount = quote_info_clone.read().as_ref().map(|q| q.amount).unwrap_or(0);
-                                                success_message.set(Some(format!("Received {} sats (already issued)", amount)));
+                                                let (amount, unit) = quote_info_clone
+                                                    .read()
+                                                    .as_ref()
+                                                    .map(|q| (q.amount, q.unit.clone()))
+                                                    .unwrap_or_else(|| (0, "sat".to_string()));
+                                                success_message.set(Some(format!(
+                                                    "Received {} (already issued)",
+                                                    format_cashu_amount(amount, &unit)
+                                                )));
                                                 quote_info.set(None);
                                                 is_polling.set(false);
                                                 mint_status.set(None);
@@ -368,6 +458,7 @@ pub fn CashuReceiveLightningModal(on_close: EventHandler<()>) -> Element {
                             poll_mint_quote_http(
                                 mint_url,
                                 quote_id,
+                                unit_hint,
                                 is_polling_clone,
                                 quote_info_clone,
                                 error_message,
@@ -387,10 +478,15 @@ pub fn CashuReceiveLightningModal(on_close: EventHandler<()>) -> Element {
         }
         let amount_str = amount.read().clone();
         let mint = selected_mint.read().clone();
-        let amount_sats = match amount_str.parse::<u64>() {
+        let unit = selected_unit.read().clone();
+        let amount_minor = match parse_cashu_amount_input(&amount_str, &unit) {
             Ok(a) if a > 0 => a,
-            _ => {
+            Ok(_) => {
                 error_message.set(Some("Please enter a valid amount".to_string()));
+                return;
+            }
+            Err(err) => {
+                error_message.set(Some(err));
                 return;
             }
         };
@@ -404,7 +500,7 @@ pub fn CashuReceiveLightningModal(on_close: EventHandler<()>) -> Element {
         let session_gen = crate::stores::auth_store::session_generation();
         let toast_api = toast;
         spawn_forever_catch_unwind("cashu_create_mint_quote", async move {
-            let outcome = cashu::create_mint_quote(mint, amount_sats, None).await;
+            let outcome = cashu::create_mint_quote_unit(mint, &unit, amount_minor, None).await;
             if !crate::stores::auth_store::session_current(session_gen) {
                 return;
             }
@@ -470,70 +566,85 @@ pub fn CashuReceiveLightningModal(on_close: EventHandler<()>) -> Element {
                     }
                 }
                 if let Some(q) = quote_info.read().as_ref() {
-                    div { class: "space-y-4",
-                        div {
-                            class: "flex justify-center p-4 bg-white rounded-xl border border-border",
-                            QrCodeSvg {
-                                value: q.invoice.clone(),
-                                label: "A QR code with the invoice".to_string(),
-                                class: "w-[200px] h-[200px]".to_string(),
-                            }
-                        }
-                        div {
-                            label { class: "block text-xs font-semibold mb-1", "Lightning Invoice:" }
-                            div { class: "flex gap-2",
-                                textarea {
-                                    id: "lightning-invoice",
-                                    class: "flex-1 px-3 py-2 bg-background border border-border rounded font-mono text-xs min-h-[80px]",
-                                    readonly: true,
-                                    value: q.invoice.clone(),
-onclick: move |_| {
-                                        #[cfg(feature = "web")]
-                                        crate::platform::dom::select_text("lightning-invoice");
-                                    },
-                                }
-                                button {
-                                    class: "px-3 py-2 bg-blue-500 hover:bg-blue-600 text-white text-xs rounded transition",
-                                    onclick: move |_| {
-                                        if let Some(invoice_to_copy) = quote_info.read().as_ref() {
-                                            let invoice = invoice_to_copy.invoice.clone();
-                                            spawn(async move {
-                                                match crate::platform::clipboard::copy_to_clipboard(&invoice).await {
-                                                    Ok(()) => copy_error.set(None),
-                                                    Err(e) => copy_error.set(Some(e)),
-                                                }
-                                            });
+                    {
+                        let norm_q_unit = normalize_cashu_unit(&q.unit);
+                        let invoice_sats = crate::utils::bolt11::validate_invoice(
+                            &q.invoice,
+                            crate::utils::bolt11::InvoiceExpectation::default(),
+                        )
+                        .ok()
+                        .and_then(|parsed| parsed.amount_milli_satoshis())
+                        .map(|msat| msat / 1000)
+                        .filter(|&sats| sats > 0);
+                        rsx! {
+                            div { class: "space-y-4",
+                                div { class: "rounded-xl border border-border bg-muted/40 p-3 space-y-1 text-center",
+                                    p { class: "text-xs text-muted-foreground", "Minting into wallet" }
+                                    p { class: "text-lg font-bold font-mono tabular-nums text-foreground",
+                                        "{format_cashu_amount(q.amount, &norm_q_unit)}"
+                                    }
+                                    if norm_q_unit != "sat" {
+                                        if let Some(sats) = invoice_sats {
+                                            p { class: "text-xs font-semibold text-amber-600 dark:text-amber-400 font-mono tabular-nums",
+                                                "Lightning Invoice FX Quote: Pay {format_sats_exact(sats)}"
+                                            }
                                         }
-                                    },
-                                    "Copy"
+                                    }
                                 }
-                            }
-                            if let Some(copy_err) = copy_error.read().as_ref() {
-                                p { class: "text-xs text-red-500", "{copy_err}" }
-                            }
-                        }
-                        if *is_polling.read() {
-                            div { class: "flex items-center justify-center text-sm text-muted-foreground",
-                                if let Some(status) = mint_status.read().as_ref() {
-                                    span { class: "animate-pulse", "{status}" }
-                                } else {
-                                    span { "Waiting for payment..." }
+                                div {
+                                    class: "flex justify-center p-4 bg-white rounded-xl border border-border",
+                                    QrCodeSvg {
+                                        value: q.invoice.clone(),
+                                        label: "A QR code with the invoice".to_string(),
+                                        class: "w-[200px] h-[200px]".to_string(),
+                                    }
+                                }
+                                div {
+                                    label { class: "block text-xs font-semibold mb-1", "Lightning Invoice:" }
+                                    div { class: "flex gap-2",
+                                        textarea {
+                                            id: "lightning-invoice",
+                                            class: "flex-1 px-3 py-2 bg-background border border-border rounded font-mono text-xs min-h-[80px]",
+                                            readonly: true,
+                                            value: q.invoice.clone(),
+                                            onclick: move |_| {
+                                                #[cfg(feature = "web")]
+                                                crate::platform::dom::select_text("lightning-invoice");
+                                            },
+                                        }
+                                        button {
+                                            class: "px-3 py-2 bg-blue-500 hover:bg-blue-600 text-white text-xs rounded transition",
+                                            onclick: move |_| {
+                                                if let Some(invoice_to_copy) = quote_info.read().as_ref() {
+                                                    let invoice = invoice_to_copy.invoice.clone();
+                                                    spawn(async move {
+                                                        match crate::platform::clipboard::copy_to_clipboard(&invoice).await {
+                                                            Ok(()) => copy_error.set(None),
+                                                            Err(e) => copy_error.set(Some(e)),
+                                                        }
+                                                    });
+                                                }
+                                            },
+                                            "Copy"
+                                        }
+                                    }
+                                    if let Some(copy_err) = copy_error.read().as_ref() {
+                                        p { class: "text-xs text-red-500", "{copy_err}" }
+                                    }
+                                }
+                                if *is_polling.read() {
+                                    div { class: "flex items-center justify-center text-sm text-muted-foreground",
+                                        if let Some(status) = mint_status.read().as_ref() {
+                                            span { class: "animate-pulse", "{status}" }
+                                        } else {
+                                            span { "Waiting for payment..." }
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
                 } else {
-                    div {
-                        label { class: "block text-sm font-semibold mb-2", "Amount (sats)" }
-                        input {
-                            class: "w-full px-4 py-3 bg-background border border-border rounded-lg text-lg",
-                            r#type: "number",
-                            placeholder: "1000",
-                            min: "1",
-                            value: amount.read().clone(),
-                            oninput: move |evt| amount.set(evt.value()),
-                        }
-                    }
                     if !mints.is_empty() {
                         div {
                             label { class: "block text-sm font-semibold mb-2", "Select Mint" }
@@ -546,6 +657,23 @@ onclick: move |_| {
                                 }
                             }
                         }
+                    }
+                    CashuUnitPills {
+                        units: mintable_units.read().clone(),
+                        selected: selected_unit,
+                        label: Some("Mint Currency Unit".to_string()),
+                        disabled: *is_generating.read(),
+                        on_change: move |_| amount.set(String::new()),
+                    }
+                    CashuUnitAmountInput {
+                        unit: selected_unit,
+                        amount: amount,
+                        placeholder: Some(if selected_unit.read().as_str() == "sat" {
+                            "1000".to_string()
+                        } else {
+                            "5.00".to_string()
+                        }),
+                        disabled: *is_generating.read(),
                     }
                 }
             }
@@ -566,14 +694,22 @@ onclick: move |_| {
                     }
                 }
                 if quote_info.read().is_none() {
-                    button {
-                        class: if *is_generating.read() || amount.read().is_empty() { "flex-1 px-4 py-3 bg-blue-500 text-white font-semibold rounded-lg transition opacity-50 cursor-not-allowed" } else { "flex-1 px-4 py-3 bg-blue-500 hover:bg-blue-600 text-white font-semibold rounded-lg transition" },
-                        disabled: *is_generating.read() || amount.read().is_empty(),
-                        onclick: on_generate,
-                        if *is_generating.read() {
-                            "Generating..."
-                        } else {
-                            "Generate Invoice"
+                    {
+                        let gen_disabled = *is_generating.read()
+                            || parse_cashu_amount_input(&amount.read(), &selected_unit.read())
+                                .is_err()
+                            || selected_mint.read().is_empty();
+                        rsx! {
+                            button {
+                                class: if gen_disabled { "flex-1 px-4 py-3 bg-blue-500 text-white font-semibold rounded-lg transition opacity-50 cursor-not-allowed" } else { "flex-1 px-4 py-3 bg-blue-500 hover:bg-blue-600 text-white font-semibold rounded-lg transition" },
+                                disabled: gen_disabled,
+                                onclick: on_generate,
+                                if *is_generating.read() {
+                                    "Generating..."
+                                } else {
+                                    "Generate Invoice"
+                                }
+                            }
                         }
                     }
                 }

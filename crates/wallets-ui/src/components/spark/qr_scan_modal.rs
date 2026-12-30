@@ -52,7 +52,7 @@ pub fn SparkQrScanModal(
             ModalBody {
                 div { class: "space-y-4",
                     p { class: "text-xs text-muted-foreground leading-relaxed",
-                        "Recognizes BOLT11 Lightning invoices (lnbc…), Lightning Addresses (user@domain), LNURL-pay/withdraw, Spark addresses & invoices (sp1…), and Bitcoin on-chain addresses (bc1…)."
+                        "Recognizes BOLT11 Lightning invoices (lnbc…), Lightning Addresses (user@domain), LNURL-pay/withdraw, Spark addresses & invoices (spark1…), and Bitcoin on-chain addresses (bc1…)."
                     }
 
                     button {
@@ -72,7 +72,7 @@ pub fn SparkQrScanModal(
                         }
                         textarea {
                             class: "w-full min-h-[84px] p-2.5 rounded-xl border border-border bg-background text-xs font-mono text-foreground focus:outline-hidden focus:ring-2 focus:ring-orange-500/40",
-                            placeholder: "lnbc…, alice@breez.tips, sp1…, or bc1…",
+                            placeholder: "lnbc…, alice@breez.tips, spark1…, or bc1…",
                             value: "{manual_input.read()}",
                             oninput: move |evt| {
                                 manual_input.set(evt.value());

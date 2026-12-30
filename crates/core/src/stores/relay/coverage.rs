@@ -1865,9 +1865,14 @@ pub async fn ensure_gossip_relays_connected(
                 match maybe_relay {
                     Some(relay) => match relay.status() {
                         RelayStatus::Connected => {}
-                        RelayStatus::Initialized
-                        | RelayStatus::Terminated
-                        | RelayStatus::Sleeping => {
+                        RelayStatus::Terminated => {
+                            let _ = crate::stores::relay::connection::force_reconnect_relay(
+                                &client,
+                                &url,
+                            )
+                            .await;
+                        }
+                        RelayStatus::Initialized | RelayStatus::Sleeping => {
                             let _ = client.try_connect_relay(url, timeout).await;
                         }
                         RelayStatus::Pending

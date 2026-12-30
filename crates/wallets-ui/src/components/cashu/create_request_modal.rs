@@ -1,16 +1,23 @@
+use crate::components::cashu::unit_input::{CashuUnitAmountInput, CashuUnitPills};
+use crate::components::modal::DialogTitle;
+use crate::components::modal::ModalSize;
+use crate::components::Modal;
+use crate::hooks::use_stale_guard::use_stale_guard;
 use crate::stores::cashu;
 use crate::stores::cashu::{PaymentRequestProgress, PAYMENT_CANCELLED_MSG};
 use crate::stores::cashu_cdk_bridge::WALLET_BALANCES;
-use dioxus::prelude::*;
 use dioxus::core::use_drop;
-use crate::hooks::use_stale_guard::use_stale_guard;
-use crate::components::modal::DialogTitle;
-use crate::components::Modal;
-use crate::components::modal::ModalSize;
+use dioxus::prelude::*;
+use nostrblue_protocol::cashu_types::{
+    cashu_unit_sort_key, format_cashu_amount, format_cashu_unit_label, is_auth_unit,
+    normalize_cashu_unit, parse_cashu_amount_input,
+};
+use nostrblue_protocol::CompactSortExt;
 #[component]
 pub fn CashuCreateRequestModal(on_close: EventHandler<()>) -> Element {
     let open = use_signal(|| true);
     let mut amount_input = use_signal(String::new);
+    let selected_unit = use_signal(|| "sat".to_string());
     let mut description_input = use_signal(String::new);
     let mut use_nostr_transport = use_signal(|| true);
     let mut request_string = use_signal(|| Option::<String>::None);
@@ -33,6 +40,29 @@ pub fn CashuCreateRequestModal(on_close: EventHandler<()>) -> Element {
         }
     });
 
+    // Collect all supported spendable units across wallet mints.
+    let available_units = use_memo(move || {
+        let mut units = std::collections::BTreeSet::new();
+        for mint in cashu::get_mints() {
+            for u in cashu::get_mint_available_units(&mint) {
+                let norm = normalize_cashu_unit(&u);
+                if !is_auth_unit(&norm) {
+                    units.insert(norm);
+                }
+            }
+        }
+        if units.is_empty() {
+            units.insert("sat".to_string());
+        }
+        let mut list: Vec<String> = units.into_iter().collect();
+        list.sort_compact_by(|a, b| {
+            cashu_unit_sort_key(a)
+                .cmp(&cashu_unit_sort_key(b))
+                .then_with(|| a.cmp(b))
+        });
+        list
+    });
+
     // Memoize payment_received for reactivity
     let payment_received = use_memo(move || {
         matches!(
@@ -41,11 +71,11 @@ pub fn CashuCreateRequestModal(on_close: EventHandler<()>) -> Element {
         )
     });
 
-    let received_amount = use_memo(move || {
-        if let Some(PaymentRequestProgress::Received { amount }) =
+    let received_payment = use_memo(move || {
+        if let Some(PaymentRequestProgress::Received { amount, unit }) =
             &*cashu::PAYMENT_REQUEST_PROGRESS.read()
         {
-            Some(*amount)
+            Some((*amount, unit.clone()))
         } else {
             None
         }
@@ -59,19 +89,20 @@ pub fn CashuCreateRequestModal(on_close: EventHandler<()>) -> Element {
             return;
         }
         let amount_str = amount_input.read().clone();
+        let unit = normalize_cashu_unit(&selected_unit.read());
         let description = description_input.read().clone();
         let use_nostr = *use_nostr_transport.read();
-        let amount: Option<u64> = if amount_str.is_empty() {
+        let amount: Option<u64> = if amount_str.trim().is_empty() {
             None
         } else {
-            match amount_str.parse::<u64>() {
+            match parse_cashu_amount_input(&amount_str, &unit) {
                 Ok(a) if a > 0 => Some(a),
                 Ok(_) => {
                     error_message.set(Some("Amount must be greater than 0".to_string()));
                     return;
                 }
-                Err(_) => {
-                    error_message.set(Some("Invalid amount".to_string()));
+                Err(err) => {
+                    error_message.set(Some(err));
                     return;
                 }
             }
@@ -84,16 +115,20 @@ pub fn CashuCreateRequestModal(on_close: EventHandler<()>) -> Element {
         error_message.set(None);
         is_creating.set(true);
         spawn(async move {
-            match cashu::create_payment_request(amount, desc, use_nostr).await {
+            match cashu::create_payment_request_unit(amount, &unit, desc, use_nostr).await {
                 Ok((request, nostr_info)) => {
                     request_string.set(Some(request.clone()));
                     if let Some(info) = nostr_info {
                         current_request_id.set(Some(info.request_id.clone()));
                         let request_id = info.request_id.clone();
+                        let unit_for_log = unit.clone();
                         spawn(async move {
                             match cashu::wait_for_nostr_payment(request_id.clone(), 300).await {
                                 Ok(amount) => {
-                                    log::info!("Received payment of {} sats", amount);
+                                    log::info!(
+                                        "Received payment of {}",
+                                        format_cashu_amount(amount, &unit_for_log)
+                                    );
                                     // Only clear if this is still the active request
                                     if current_request_id.peek().as_ref() == Some(&request_id) {
                                         current_request_id.set(None);
@@ -174,8 +209,10 @@ pub fn CashuCreateRequestModal(on_close: EventHandler<()>) -> Element {
                         crate::components::icons::CheckCircleIcon { class: "w-7 h-7".to_string() }
                     }
                     h3 { class: "text-xl font-bold text-emerald-600 dark:text-emerald-400 mb-2", "Payment Received!" }
-                    if let Some(amount) = received_amount() {
-                        p { class: "text-lg", "{amount} sats received" }
+                    if let Some((amount, unit)) = received_payment() {
+                        p { class: "text-lg font-mono tabular-nums",
+                            "{format_cashu_amount(amount, &unit)} received"
+                        }
                     }
                     button {
                         class: "mt-6 w-full py-3 bg-green-500 hover:bg-green-600 text-white rounded-lg font-semibold transition",
@@ -235,20 +272,24 @@ pub fn CashuCreateRequestModal(on_close: EventHandler<()>) -> Element {
                     }
                 }
             } else {
-                div {
-                    div { class: "mb-4",
-                        label { class: "block text-sm font-medium mb-2", "Amount (optional)" }
-                        div { class: "relative",
-                            input {
-                                class: "w-full px-4 py-3 bg-background border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-blue-500",
-                                r#type: "number",
-                                placeholder: "Any amount",
-                                value: "{amount_input}",
-                                oninput: move |e| amount_input.set(e.value()),
-                            }
-                            span { class: "absolute right-4 top-1/2 -translate-y-1/2 text-muted-foreground",
-                                "sats"
-                            }
+                div { class: "space-y-4",
+                    CashuUnitPills {
+                        units: available_units.read().clone(),
+                        selected: selected_unit,
+                        label: Some("Request Currency Unit".to_string()),
+                        disabled: *is_creating.read(),
+                        on_change: move |_| amount_input.set(String::new()),
+                    }
+                    div {
+                        CashuUnitAmountInput {
+                            unit: selected_unit,
+                            amount: amount_input,
+                            label: Some(format!(
+                                "Amount ({}, optional)",
+                                format_cashu_unit_label(&selected_unit.read())
+                            )),
+                            placeholder: Some("Any amount".to_string()),
+                            disabled: *is_creating.read(),
                         }
                         p { class: "text-xs text-muted-foreground mt-1",
                             "Leave empty to accept any amount"
@@ -301,8 +342,8 @@ pub fn CashuCreateRequestModal(on_close: EventHandler<()>) -> Element {
                             "Create Request"
                         }
                     }
-                    p { class: "text-xs text-muted-foreground mt-3 text-center",
-                        "Current balance: {WALLET_BALANCES.read().available} sats"
+                    p { class: "text-xs text-muted-foreground mt-3 text-center font-mono tabular-nums",
+                        "Current balance: {format_cashu_amount(WALLET_BALANCES.read().available_for_unit(&selected_unit.read()), &selected_unit.read())}"
                     }
                 }
             }

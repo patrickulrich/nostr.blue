@@ -6,6 +6,7 @@
 //! - Coins (UTXO Manager): Coinbase `x/24` maturity, Freeze/Unfreeze, and inline UTXO label editor
 
 use dioxus::prelude::*;
+use nostrblue_protocol::nips::scruple_multisig_qr::MultisigQrKind;
 use nostrblue_protocol::scruple_tips::{format_grains_exact, format_xsl_number};
 use nostrblue_protocol::scruple_uri::{
     explorer_address_url, explorer_tx_url, format_l1_payment_uri, parse_scruple_input,
@@ -19,7 +20,8 @@ use nostrblue_ui::{ConfirmModal, Modal, ModalBody, ModalFooter, ModalSize};
 
 use super::{
     format_address_grouped, format_scruple_unit, parse_scruple_input_to_grains, truncate_mid,
-    ScruplePrefillAction,
+    CosignQrModalMode, JoinQrModalMode, MultisigCosignQrModal, MultisigJoinQrModal,
+    MultisigVaultQrModal, MultisigVaultWizardModal, ScruplePrefillAction,
 };
 use crate::components::copy_button::CopyButton;
 use crate::components::icons::{
@@ -137,28 +139,51 @@ pub fn ScrupleSavingTab(
     let mut partial_busy = use_signal(|| false);
     let mut partial_feedback = use_signal(|| Option::<Result<String, String>>::None);
 
-    // Consume cross-tab `PayL1Request` prefill from QR scanner or banners.
+    // Conditionally mounted `xslms1:` Multisig Wizard & QR modals (`4.2b`)
+    let mut wizard_open = use_signal(|| false);
+    let mut join_qr_mode = use_signal(|| Option::<JoinQrModalMode>::None);
+    let mut cosign_qr_mode = use_signal(|| Option::<CosignQrModalMode>::None);
+    let mut vault_qr_target = use_signal(|| Option::<(String, String, String)>::None);
+
+    // Consume cross-tab `PayL1Request` and `HandleMultisigQr` prefills from QR scanner or banners.
     use_effect(move || {
         let action = prefill.read().clone();
-        if let Some(ScruplePrefillAction::PayL1Request {
-            address,
-            amount_grains,
-            memo: _,
-        }) = action
-        {
-            sub_tab.set(SavingSubTab::Send);
-            batch_mode.set(false);
-            to_addr.set(address);
-            if let Some(g) = amount_grains {
-                let cur_unit = SCRUPLE_WALLET.resolve().prefs().peek().display_unit;
-                let formatted = match cur_unit {
-                    ScrupleDisplayUnit::Xsl => format_xsl_number(g).replace(',', ""),
-                    ScrupleDisplayUnit::Grains => g.to_string(),
-                };
-                amount_input.set(formatted);
+        match action {
+            Some(ScruplePrefillAction::PayL1Request {
+                address,
+                amount_grains,
+                memo: _,
+            }) => {
+                sub_tab.set(SavingSubTab::Send);
+                batch_mode.set(false);
+                to_addr.set(address);
+                if let Some(g) = amount_grains {
+                    let cur_unit = SCRUPLE_WALLET.resolve().prefs().peek().display_unit;
+                    let formatted = match cur_unit {
+                        ScrupleDisplayUnit::Xsl => format_xsl_number(g).replace(',', ""),
+                        ScrupleDisplayUnit::Grains => g.to_string(),
+                    };
+                    amount_input.set(formatted);
+                }
+                send_feedback.set(None);
+                prefill.set(None);
             }
-            send_feedback.set(None);
-            prefill.set(None);
+            Some(ScruplePrefillAction::HandleMultisigQr { raw_payload, kind }) => {
+                sub_tab.set(SavingSubTab::Vaults);
+                if kind == MultisigQrKind::CosignRequest {
+                    let has_existing = !partial_tx_json.peek().trim().is_empty();
+                    cosign_qr_mode.set(Some(CosignQrModalMode::Scan {
+                        initial_qr: Some(raw_payload),
+                        has_existing_partial: has_existing,
+                    }));
+                } else {
+                    join_qr_mode.set(Some(JoinQrModalMode::JoinOrRespond {
+                        initial_qr: Some(raw_payload),
+                    }));
+                }
+                prefill.set(None);
+            }
+            _ => {}
         }
     });
 
@@ -980,7 +1005,37 @@ pub fn ScrupleSavingTab(
                                     }
                                 }
                                 span { class: "text-[11px] text-muted-foreground",
-                                    "Post-quantum SQIsign v2 · Watch-only & offline PartialTx"
+                                    "Post-quantum SQIsign v2 · Local M-of-N Wizard & xslms1: QR"
+                                }
+                            }
+
+                            div { class: "flex flex-wrap items-center gap-2",
+                                button {
+                                    r#type: "button",
+                                    class: "inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-semibold transition cursor-pointer",
+                                    onclick: move |_| wizard_open.set(true),
+                                    PlusIcon { class: "w-3.5 h-3.5".to_string() }
+                                    "Create Multisig Vault"
+                                }
+                                button {
+                                    r#type: "button",
+                                    class: "inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-teal-500/40 bg-teal-500/10 hover:bg-teal-500/18 text-teal-800 dark:text-teal-200 text-xs font-semibold transition cursor-pointer",
+                                    onclick: move |_| {
+                                        join_qr_mode.set(Some(JoinQrModalMode::JoinOrRespond {
+                                            initial_qr: None,
+                                        }));
+                                    },
+                                    QrCodeIcon { class: "w-3.5 h-3.5".to_string() }
+                                    "Join / Pair Vault (xslms1:)"
+                                }
+                                button {
+                                    r#type: "button",
+                                    class: "inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-border bg-background hover:bg-accent text-foreground text-xs font-semibold transition cursor-pointer",
+                                    onclick: move |_| {
+                                        join_qr_mode.set(Some(JoinQrModalMode::ShareKey));
+                                    },
+                                    QrCodeIcon { class: "w-3.5 h-3.5".to_string() }
+                                    "Share My Cosigner Key"
                                 }
                             }
 
@@ -1064,6 +1119,9 @@ pub fn ScrupleSavingTab(
                                         {
                                             let vid = v.id.clone();
                                             let vid_sync = vid.clone();
+                                            let vid_qr = vid.clone();
+                                            let vname_qr = v.name.clone();
+                                            let vcode_qr = v.security_code.clone();
                                             let vid_exp = vid.clone();
                                             let vid_prop = vid.clone();
                                             let vid_del = vid.clone();
@@ -1114,6 +1172,19 @@ pub fn ScrupleSavingTab(
                                                                 });
                                                             },
                                                             "Sync Balance"
+                                                        }
+                                                        button {
+                                                            r#type: "button",
+                                                            class: "inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-teal-500/35 bg-teal-500/10 hover:bg-teal-500/18 text-teal-800 dark:text-teal-200 text-[11px] font-semibold cursor-pointer",
+                                                            onclick: move |_| {
+                                                                vault_qr_target.set(Some((
+                                                                    vid_qr.clone(),
+                                                                    vname_qr.clone(),
+                                                                    vcode_qr.clone(),
+                                                                )));
+                                                            },
+                                                            QrCodeIcon { class: "w-3 h-3".to_string() }
+                                                            "Show Vault QR"
                                                         }
                                                         button {
                                                             r#type: "button",
@@ -1300,11 +1371,38 @@ pub fn ScrupleSavingTab(
                                     "Sign Offline"
                                 }
                                 if !partial_tx_json.read().trim().is_empty() {
+                                    button {
+                                        r#type: "button",
+                                        disabled: *partial_busy.read(),
+                                        class: "inline-flex items-center gap-1 px-3 py-1.5 rounded-xl border border-teal-500/40 bg-teal-500/10 hover:bg-teal-500/18 text-teal-800 dark:text-teal-200 font-semibold cursor-pointer disabled:opacity-50",
+                                        onclick: move |_| {
+                                            let json = partial_tx_json.peek().clone();
+                                            cosign_qr_mode.set(Some(CosignQrModalMode::Show {
+                                                partial_tx_json: json,
+                                            }));
+                                        },
+                                        QrCodeIcon { class: "w-3.5 h-3.5".to_string() }
+                                        "Show Cosign QR"
+                                    }
                                     CopyButton {
                                         value: partial_tx_json.read().clone(),
                                         label: Some("Copy PartialTx".to_string()),
                                         icon: true,
                                     }
+                                }
+                                button {
+                                    r#type: "button",
+                                    disabled: *partial_busy.read(),
+                                    class: "inline-flex items-center gap-1 px-3 py-1.5 rounded-xl border border-border bg-background hover:bg-accent font-medium cursor-pointer disabled:opacity-50",
+                                    onclick: move |_| {
+                                        let has_existing = !partial_tx_json.peek().trim().is_empty();
+                                        cosign_qr_mode.set(Some(CosignQrModalMode::Scan {
+                                            initial_qr: None,
+                                            has_existing_partial: has_existing,
+                                        }));
+                                    },
+                                    QrCodeIcon { class: "w-3.5 h-3.5".to_string() }
+                                    "Scan Cosign QR"
                                 }
                             }
 
@@ -1700,6 +1798,72 @@ pub fn ScrupleSavingTab(
                             on_cancel: move |_| clear_pending_txid.set(None),
                         }
                     }
+                }
+            }
+
+            if *wizard_open.read() {
+                MultisigVaultWizardModal {
+                    on_close: move |_| wizard_open.set(false),
+                    on_created: move |vid: String| {
+                        vault_feedback.set(Some(Ok(format!(
+                            "Created & verified multisig vault {}…",
+                            &vid[..vid.len().min(12)]
+                        ))));
+                    },
+                }
+            }
+
+            if let Some(mode) = join_qr_mode.read().clone() {
+                MultisigJoinQrModal {
+                    initial_mode: mode,
+                    on_close: move |_| join_qr_mode.set(None),
+                    on_vault_imported: move |vid: String| {
+                        vault_feedback.set(Some(Ok(format!(
+                            "Imported & verified multisig vault {}…",
+                            &vid[..vid.len().min(12)]
+                        ))));
+                    },
+                }
+            }
+
+            if let Some(mode) = cosign_qr_mode.read().clone() {
+                MultisigCosignQrModal {
+                    mode,
+                    on_loaded: move |(json, insp)| {
+                        partial_tx_json.set(json);
+                        partial_inspection.set(Some(insp));
+                        partial_feedback.set(Some(Ok(
+                            "Loaded PartialTx from xslms1:p: Cosign QR.".to_string(),
+                        )));
+                    },
+                    on_merge_requested: move |other_json: String| {
+                        let base = partial_tx_json.peek().clone();
+                        partial_busy.set(true);
+                        partial_feedback.set(None);
+                        spawn(async move {
+                            match scruple::merge_multisig_partial_txs(&base, &other_json).await {
+                                Ok((merged, added, insp)) => {
+                                    partial_tx_json.set(merged);
+                                    partial_inspection.set(Some(insp));
+                                    partial_feedback.set(Some(Ok(format!(
+                                        "Merged {added} valid cosigner signature(s) from QR."
+                                    ))));
+                                }
+                                Err(e) => partial_feedback.set(Some(Err(e))),
+                            }
+                            partial_busy.set(false);
+                        });
+                    },
+                    on_close: move |_| cosign_qr_mode.set(None),
+                }
+            }
+
+            if let Some((vid, vname, vcode)) = vault_qr_target.read().clone() {
+                MultisigVaultQrModal {
+                    vault_id: vid,
+                    vault_name: vname,
+                    security_code: vcode,
+                    on_close: move |_| vault_qr_target.set(None),
                 }
             }
         }

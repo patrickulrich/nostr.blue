@@ -484,26 +484,25 @@ async fn decode_qr_from_bytes_web(file_bytes: &[u8]) -> Result<String, String> {
 /// Outcome of feeding a decoded payload into the live-scan tracker.
 /// (Only compiled for platforms with a live-scan path: web wasm32 and
 /// the Android WebView bridge — the desktop still-image branch doesn't
-/// use it. Its only caller today is the cashu receive modal, so the
-/// wallet-free Play Store build — `mobile_platform` without `cashu` —
-/// leaves it unused.)
+/// use it. Wallet-free builds without `cashu` or `scruple` leave it unused.)
 #[cfg(any(
     all(feature = "web", target_arch = "wasm32"),
     feature = "mobile_platform"
 ))]
 #[cfg_attr(
-    all(feature = "mobile_platform", not(feature = "cashu")),
+    not(any(feature = "cashu", feature = "scruple")),
     allow(dead_code)
 )]
 enum LiveFeed {
     /// Part of an animated sequence accepted; reassembly ongoing.
     Fragment { resolved: usize, total: Option<usize> },
-    /// A complete payload (reassembled animated token or a plain code).
+    /// A complete payload (reassembled animated token/multisig QR or a plain code).
     Complete(String),
 }
 
 /// Shared live-scan payload state: animated `ur:` sequences (NUT-16
-/// fountain-encoded Cashu tokens) reassemble across frames; anything
+/// fountain-encoded Cashu tokens) and `xslms1:c:` sequences (Scruple
+/// chunked multisig QR transfers) reassemble across frames; anything
 /// else is emitted on first sight. Used by BOTH live paths (web wasm32
 /// and the Android WebView bridge loop).
 #[cfg(any(
@@ -511,12 +510,14 @@ enum LiveFeed {
     feature = "mobile_platform"
 ))]
 #[cfg_attr(
-    all(feature = "mobile_platform", not(feature = "cashu")),
+    not(any(feature = "cashu", feature = "scruple")),
     allow(dead_code)
 )]
 struct LivePayloadTracker {
     #[cfg(feature = "cashu")]
     ur_decoder: nostrblue_protocol::nips::cashu_ur::CashuTokenUrDecoder,
+    #[cfg(feature = "scruple")]
+    xslms_assembler: nostrblue_protocol::nips::scruple_multisig_qr::ChunkedQrAssembler,
 }
 
 #[cfg(any(
@@ -524,7 +525,7 @@ struct LivePayloadTracker {
     feature = "mobile_platform"
 ))]
 #[cfg_attr(
-    all(feature = "mobile_platform", not(feature = "cashu")),
+    not(any(feature = "cashu", feature = "scruple")),
     allow(dead_code)
 )]
 impl LivePayloadTracker {
@@ -532,6 +533,9 @@ impl LivePayloadTracker {
         Self {
             #[cfg(feature = "cashu")]
             ur_decoder: nostrblue_protocol::nips::cashu_ur::CashuTokenUrDecoder::default(),
+            #[cfg(feature = "scruple")]
+            xslms_assembler:
+                nostrblue_protocol::nips::scruple_multisig_qr::ChunkedQrAssembler::new(),
         }
     }
 
@@ -545,16 +549,47 @@ impl LivePayloadTracker {
                     .unwrap_or_default();
                 let total = Some(self.ur_decoder.fragment_count());
                 if self.ur_decoder.complete()
-                    && let Ok(Some(token)) = self.ur_decoder.token_string() {
-                        return LiveFeed::Complete(token);
-                    }
+                    && let Ok(Some(token)) = self.ur_decoder.token_string()
+                {
+                    return LiveFeed::Complete(token);
+                }
                 return LiveFeed::Fragment { resolved, total };
             }
-            return LiveFeed::Fragment { resolved: 0, total: None };
+            return LiveFeed::Fragment {
+                resolved: 0,
+                total: None,
+            };
         }
-        #[cfg(not(feature = "cashu"))]
+        #[cfg(feature = "scruple")]
+        if nostrblue_protocol::nips::scruple_multisig_qr::ChunkedQrAssembler::is_chunk_frame(text) {
+            match self.xslms_assembler.feed(text) {
+                Ok(prog) => {
+                    if let Some(assembled) = prog.completed {
+                        return LiveFeed::Complete(assembled);
+                    }
+                    return LiveFeed::Fragment {
+                        resolved: prog.received,
+                        total: Some(prog.total),
+                    };
+                }
+                Err(e) => {
+                    log::debug!("Ignored malformed xslms1:c: QR frame: {e}");
+                    if let Some((got, tot)) = self.xslms_assembler.progress() {
+                        return LiveFeed::Fragment {
+                            resolved: got,
+                            total: Some(tot),
+                        };
+                    }
+                    return LiveFeed::Fragment {
+                        resolved: 0,
+                        total: None,
+                    };
+                }
+            }
+        }
+        #[cfg(not(any(feature = "cashu", feature = "scruple")))]
         {
-            let _ = text;
+            let _ = self;
         }
         LiveFeed::Complete(text.to_string())
     }
@@ -891,7 +926,7 @@ fn stop_media_stream_tracks(stream: &web_sys::MediaStream) {
 #[cfg(all(feature = "web", target_arch = "wasm32"))]
 async fn run_live_scan(
     status: &mut Signal<String>,
-    #[cfg_attr(not(feature = "cashu"), allow(unused_variables))]
+    #[cfg_attr(not(any(feature = "cashu", feature = "scruple")), allow(unused_variables))]
     progress: &mut Signal<Option<(usize, Option<usize>)>>,
     done: &mut Signal<bool>,
     camera_stream: &mut Signal<Option<web_sys::MediaStream>>,
@@ -996,12 +1031,12 @@ async fn run_live_scan(
         .and_then(|c| c.dyn_into::<web_sys::CanvasRenderingContext2d>().ok())
         .ok_or("no 2d context")?;
 
-    #[cfg(feature = "cashu")]
+    #[cfg(any(feature = "cashu", feature = "scruple"))]
     let mut payload_tracker = LivePayloadTracker::new();
     let mut native_detector = init_native_qr_detector().await;
 
     let result: Result<Option<String>, String> = 'scan: loop {
-        if *done.read() {
+        if *done.peek() {
             break 'scan Ok(None);
         }
         crate::platform::timer::sleep_ms(LIVE_SCAN_INTERVAL_MS).await;
@@ -1046,17 +1081,18 @@ async fn run_live_scan(
             continue;
         }
 
-        #[cfg(feature = "cashu")]
+        #[cfg(any(feature = "cashu", feature = "scruple"))]
         {
             match payload_tracker.feed(&text) {
                 LiveFeed::Fragment { resolved, total } => {
                     progress.set(Some((resolved, total)));
+                    status.set("Reassembling animated QR…".to_string());
                     continue;
                 }
                 LiveFeed::Complete(token) => break 'scan Ok(Some(token)),
             }
         }
-        #[cfg(not(feature = "cashu"))]
+        #[cfg(not(any(feature = "cashu", feature = "scruple")))]
         {
             // Plain payload: emit immediately.
             break 'scan Ok(Some(text));
@@ -1124,7 +1160,10 @@ fn stop_camera() {
 ///   channel (Rust treats `recv` errors as a clean exit).
 #[cfg(feature = "mobile_platform")]
 #[cfg_attr(
-    all(feature = "mobile_platform", not(feature = "cashu")),
+    all(
+        feature = "mobile_platform",
+        not(any(feature = "cashu", feature = "scruple"))
+    ),
     allow(dead_code)
 )]
 const QR_LIVE_CAMERA_JS: &str = r#"
@@ -1177,7 +1216,10 @@ try {
 /// Error report shape from [`QR_LIVE_CAMERA_JS`].
 #[cfg(feature = "mobile_platform")]
 #[cfg_attr(
-    all(feature = "mobile_platform", not(feature = "cashu")),
+    all(
+        feature = "mobile_platform",
+        not(any(feature = "cashu", feature = "scruple"))
+    ),
     allow(dead_code)
 )]
 #[derive(serde::Deserialize)]
@@ -1192,7 +1234,10 @@ struct QrJsError {
 /// channel and `recv` errors, which we treat as a clean exit).
 #[cfg(feature = "mobile_platform")]
 #[cfg_attr(
-    all(feature = "mobile_platform", not(feature = "cashu")),
+    all(
+        feature = "mobile_platform",
+        not(any(feature = "cashu", feature = "scruple"))
+    ),
     allow(dead_code)
 )]
 async fn run_live_scan_mobile(
@@ -1209,6 +1254,10 @@ async fn run_live_scan_mobile(
 
     let mut tracker = LivePayloadTracker::new();
     loop {
+        if *done.peek() {
+            let _ = eval.send("stop");
+            return Ok(());
+        }
         let msg = match eval.recv::<String>().await {
             Ok(m) => m,
             Err(_) => {

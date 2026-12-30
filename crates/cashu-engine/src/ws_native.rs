@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 
+use cdk::amount::Amount;
 use cdk::nuts::{MeltQuoteState, MintQuoteState, NotificationPayload, State};
 use cdk::wallet::{WalletRepository, WalletSubscription};
 use nostrblue_protocol::cashu_types::{
@@ -11,10 +12,22 @@ use nostrblue_protocol::cashu_types::{
 };
 use tokio::sync::{mpsc, oneshot};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NativeQuoteNotification {
     Mint(CashuMintQuoteState),
     Melt(CashuMeltQuoteState),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NativeQuoteSubscriptionKind {
+    Bolt11MintQuote,
+    Bolt11MeltQuote,
+    Bolt12MintQuote,
+    Bolt12MeltQuote,
+    OnchainMintQuote,
+    OnchainMeltQuote,
+    CustomMintQuote(String),
+    CustomMeltQuote(String),
 }
 
 fn map_mint_state(s: MintQuoteState) -> CashuMintQuoteState {
@@ -22,6 +35,19 @@ fn map_mint_state(s: MintQuoteState) -> CashuMintQuoteState {
         MintQuoteState::Unpaid => CashuMintQuoteState::Unpaid,
         MintQuoteState::Paid => CashuMintQuoteState::Paid,
         MintQuoteState::Issued => CashuMintQuoteState::Issued,
+    }
+}
+
+/// Derive quote status for BOLT12, NUT-30 on-chain, and custom mint quote
+/// notifications, which carry `(amount_paid, amount_issued)` instead of a
+/// `state` enum field on the wire.
+fn map_amount_mint_state(amount_paid: Amount, amount_issued: Amount) -> CashuMintQuoteState {
+    if amount_paid > amount_issued {
+        CashuMintQuoteState::Paid
+    } else if amount_issued > Amount::ZERO {
+        CashuMintQuoteState::Issued
+    } else {
+        CashuMintQuoteState::Unpaid
     }
 }
 
@@ -45,6 +71,87 @@ fn map_proof_state(s: State) -> CashuProofState {
     }
 }
 
+fn normalize_custom_method(method: &str, suffix: &str) -> Result<String, String> {
+    let trimmed = method.trim();
+    let base = trimmed.strip_suffix(suffix).unwrap_or(trimmed).trim();
+    if base.is_empty() {
+        return Err("Custom NUT-17 subscription method cannot be empty".to_string());
+    }
+    Ok(base.to_string())
+}
+
+pub fn build_wallet_subscription(
+    kind: NativeQuoteSubscriptionKind,
+    quote_id: String,
+) -> Result<WalletSubscription, String> {
+    match kind {
+        NativeQuoteSubscriptionKind::Bolt11MintQuote => {
+            Ok(WalletSubscription::Bolt11MintQuoteState(vec![quote_id]))
+        }
+        NativeQuoteSubscriptionKind::Bolt11MeltQuote => {
+            Ok(WalletSubscription::Bolt11MeltQuoteState(vec![quote_id]))
+        }
+        NativeQuoteSubscriptionKind::Bolt12MintQuote => {
+            Ok(WalletSubscription::Bolt12MintQuoteState(vec![quote_id]))
+        }
+        NativeQuoteSubscriptionKind::Bolt12MeltQuote => {
+            Ok(WalletSubscription::Bolt12MeltQuoteState(vec![quote_id]))
+        }
+        NativeQuoteSubscriptionKind::OnchainMintQuote => {
+            Ok(WalletSubscription::MintQuoteOnchainState(vec![quote_id]))
+        }
+        NativeQuoteSubscriptionKind::OnchainMeltQuote => {
+            Ok(WalletSubscription::MeltQuoteOnchainState(vec![quote_id]))
+        }
+        NativeQuoteSubscriptionKind::CustomMintQuote(method) => {
+            let method = normalize_custom_method(&method, "_mint_quote")?;
+            Ok(WalletSubscription::MintQuoteCustom(method, vec![quote_id]))
+        }
+        NativeQuoteSubscriptionKind::CustomMeltQuote(method) => {
+            let method = normalize_custom_method(&method, "_melt_quote")?;
+            Ok(WalletSubscription::MeltQuoteCustom(method, vec![quote_id]))
+        }
+    }
+}
+
+fn map_notification_payload(
+    payload: NotificationPayload<String>,
+) -> Option<NativeQuoteNotification> {
+    match payload {
+        NotificationPayload::MintQuoteBolt11Response(resp) => {
+            Some(NativeQuoteNotification::Mint(map_mint_state(resp.state)))
+        }
+        NotificationPayload::MintQuoteBolt12Response(resp) => Some(NativeQuoteNotification::Mint(
+            map_amount_mint_state(resp.amount_paid, resp.amount_issued),
+        )),
+        NotificationPayload::MintQuoteOnchainResponse(resp) => {
+            Some(NativeQuoteNotification::Mint(map_amount_mint_state(
+                resp.amount_paid,
+                resp.amount_issued,
+            )))
+        }
+        NotificationPayload::CustomMintQuoteResponse(_, resp) => {
+            Some(NativeQuoteNotification::Mint(map_amount_mint_state(
+                resp.amount_paid,
+                resp.amount_issued,
+            )))
+        }
+        NotificationPayload::MeltQuoteBolt11Response(resp) => {
+            Some(NativeQuoteNotification::Melt(map_melt_state(resp.state)))
+        }
+        NotificationPayload::MeltQuoteBolt12Response(resp) => {
+            Some(NativeQuoteNotification::Melt(map_melt_state(resp.state)))
+        }
+        NotificationPayload::MeltQuoteOnchainResponse(resp) => {
+            Some(NativeQuoteNotification::Melt(map_melt_state(resp.state)))
+        }
+        NotificationPayload::CustomMeltQuoteResponse(_, resp) => {
+            Some(NativeQuoteNotification::Melt(map_melt_state(resp.state)))
+        }
+        NotificationPayload::ProofState(_) => None,
+    }
+}
+
 async fn find_wallet_for_mint(
     repo: &WalletRepository,
     mint_parsed: &cdk::mint_url::MintUrl,
@@ -60,22 +167,19 @@ async fn find_wallet_for_mint(
         .ok_or_else(|| format!("Mint not found {mint_url}"))
 }
 
-/// Subscribe to a BOLT11 mint or melt quote via CDK's native WebSocket / HTTP fallback.
+/// Subscribe to a BOLT11, BOLT12, NUT-30 on-chain, or custom mint/melt quote
+/// via CDK's native WebSocket / HTTP fallback.
 pub async fn subscribe_quote_native(
     repo: Arc<WalletRepository>,
     mint_url: &str,
     quote_id: String,
-    is_mint_quote: bool,
+    kind: NativeQuoteSubscriptionKind,
 ) -> Result<(mpsc::Receiver<NativeQuoteNotification>, oneshot::Sender<()>), String> {
     let mint_parsed: cdk::mint_url::MintUrl = mint_url
         .parse()
         .map_err(|e| format!("Invalid mint URL '{mint_url}': {e}"))?;
     let wallet = find_wallet_for_mint(&repo, &mint_parsed, mint_url).await?;
-    let params = if is_mint_quote {
-        WalletSubscription::Bolt11MintQuoteState(vec![quote_id])
-    } else {
-        WalletSubscription::Bolt11MeltQuoteState(vec![quote_id])
-    };
+    let params = build_wallet_subscription(kind, quote_id)?;
     let mut active_sub = wallet
         .subscribe(params)
         .await
@@ -89,22 +193,7 @@ pub async fn subscribe_quote_native(
                 _ = &mut cancel_rx => break,
                 maybe_event = active_sub.recv() => {
                     let Some(event) = maybe_event else { break };
-                    let mapped = match event.into_inner() {
-                        NotificationPayload::MintQuoteBolt11Response(resp) => {
-                            Some(NativeQuoteNotification::Mint(map_mint_state(resp.state)))
-                        }
-                        NotificationPayload::MeltQuoteBolt11Response(resp) => {
-                            Some(NativeQuoteNotification::Melt(map_melt_state(resp.state)))
-                        }
-                        NotificationPayload::MeltQuoteBolt12Response(resp) => {
-                            Some(NativeQuoteNotification::Melt(map_melt_state(resp.state)))
-                        }
-                        NotificationPayload::MeltQuoteOnchainResponse(resp) => {
-                            Some(NativeQuoteNotification::Melt(map_melt_state(resp.state)))
-                        }
-                        _ => None,
-                    };
-                    if let Some(note) = mapped
+                    if let Some(note) = map_notification_payload(event.into_inner())
                         && tx.send(note).await.is_err()
                     {
                         break;
@@ -158,4 +247,180 @@ pub async fn subscribe_proof_states_native(
     });
 
     Ok((rx, cancel_tx))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cdk::nuts::{CurrencyUnit, PaymentMethod, SecretKey};
+    use cdk_common::nut00::KnownMethod;
+    use cdk_common::nut25::{MeltQuoteBolt12Response, MintQuoteBolt12Response};
+    use cdk_common::nut30::{
+        MeltQuoteOnchainFeeOption, MeltQuoteOnchainResponse, MintQuoteOnchainResponse,
+    };
+    use cdk_common::subscription::WalletParams;
+
+    #[test]
+    fn build_wallet_subscription_maps_all_nut17_quote_kinds() {
+        let cases = [
+            (
+                NativeQuoteSubscriptionKind::Bolt11MintQuote,
+                "bolt11_mint_quote",
+            ),
+            (
+                NativeQuoteSubscriptionKind::Bolt11MeltQuote,
+                "bolt11_melt_quote",
+            ),
+            (
+                NativeQuoteSubscriptionKind::Bolt12MintQuote,
+                "bolt12_mint_quote",
+            ),
+            (
+                NativeQuoteSubscriptionKind::Bolt12MeltQuote,
+                "bolt12_melt_quote",
+            ),
+            (
+                NativeQuoteSubscriptionKind::OnchainMintQuote,
+                "onchain_mint_quote",
+            ),
+            (
+                NativeQuoteSubscriptionKind::OnchainMeltQuote,
+                "onchain_melt_quote",
+            ),
+            (
+                NativeQuoteSubscriptionKind::CustomMintQuote("voucher".to_string()),
+                "voucher_mint_quote",
+            ),
+            (
+                NativeQuoteSubscriptionKind::CustomMintQuote("voucher_mint_quote".to_string()),
+                "voucher_mint_quote",
+            ),
+            (
+                NativeQuoteSubscriptionKind::CustomMeltQuote("voucher".to_string()),
+                "voucher_melt_quote",
+            ),
+        ];
+
+        for (kind, expected_wire) in cases {
+            let sub = build_wallet_subscription(kind, "q-123".to_string())
+                .expect("valid subscription kind");
+            let params: WalletParams = sub.into();
+            assert_eq!(params.filters, vec!["q-123".to_string()]);
+            assert_eq!(
+                serde_json::to_value(&params.kind).unwrap(),
+                serde_json::Value::String(expected_wire.to_string())
+            );
+        }
+
+        assert!(
+            build_wallet_subscription(
+                NativeQuoteSubscriptionKind::CustomMintQuote("   ".to_string()),
+                "q-123".to_string()
+            )
+            .is_err()
+        );
+        assert!(
+            build_wallet_subscription(
+                NativeQuoteSubscriptionKind::CustomMeltQuote("_melt_quote".to_string()),
+                "q-123".to_string()
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn map_notification_payload_handles_bolt12_and_onchain_mint_and_melt() {
+        let pk = SecretKey::generate().public_key();
+
+        let b12_unpaid = NotificationPayload::MintQuoteBolt12Response(MintQuoteBolt12Response {
+            quote: "b12-1".to_string(),
+            request: "lno1test".to_string(),
+            amount: Some(Amount::from(500)),
+            unit: CurrencyUnit::Sat,
+            method: PaymentMethod::BOLT12,
+            expiry: None,
+            pubkey: pk,
+            amount_paid: Amount::ZERO,
+            amount_issued: Amount::ZERO,
+            updated_at: 0,
+        });
+        assert_eq!(
+            map_notification_payload(b12_unpaid),
+            Some(NativeQuoteNotification::Mint(CashuMintQuoteState::Unpaid))
+        );
+
+        let b12_paid = NotificationPayload::MintQuoteBolt12Response(MintQuoteBolt12Response {
+            quote: "b12-1".to_string(),
+            request: "lno1test".to_string(),
+            amount: Some(Amount::from(500)),
+            unit: CurrencyUnit::Sat,
+            method: PaymentMethod::BOLT12,
+            expiry: None,
+            pubkey: pk,
+            amount_paid: Amount::from(500),
+            amount_issued: Amount::ZERO,
+            updated_at: 0,
+        });
+        assert_eq!(
+            map_notification_payload(b12_paid),
+            Some(NativeQuoteNotification::Mint(CashuMintQuoteState::Paid))
+        );
+
+        let onchain_issued =
+            NotificationPayload::MintQuoteOnchainResponse(MintQuoteOnchainResponse {
+                quote: "oc-1".to_string(),
+                request: "bc1qtest".to_string(),
+                unit: CurrencyUnit::Sat,
+                method: PaymentMethod::Known(KnownMethod::Onchain),
+                expiry: None,
+                pubkey: pk,
+                amount_paid: Amount::from(1000),
+                amount_issued: Amount::from(1000),
+                updated_at: 0,
+            });
+        assert_eq!(
+            map_notification_payload(onchain_issued),
+            Some(NativeQuoteNotification::Mint(CashuMintQuoteState::Issued))
+        );
+
+        let b12_melt = NotificationPayload::MeltQuoteBolt12Response(MeltQuoteBolt12Response {
+            quote: "b12-m".to_string(),
+            amount: Amount::from(200),
+            fee_reserve: Amount::from(5),
+            state: MeltQuoteState::Paid,
+            expiry: 0,
+            payment_preimage: Some("pre".to_string()),
+            change: None,
+            request: None,
+            unit: Some(CurrencyUnit::Sat),
+            method: PaymentMethod::BOLT12,
+        });
+        assert_eq!(
+            map_notification_payload(b12_melt),
+            Some(NativeQuoteNotification::Melt(CashuMeltQuoteState::Paid))
+        );
+
+        let onchain_melt =
+            NotificationPayload::MeltQuoteOnchainResponse(MeltQuoteOnchainResponse {
+                quote: "oc-m".to_string(),
+                amount: Amount::from(50_000),
+                unit: CurrencyUnit::Sat,
+                method: PaymentMethod::Known(KnownMethod::Onchain),
+                state: MeltQuoteState::Pending,
+                expiry: 0,
+                request: "bc1qtest".to_string(),
+                fee_options: vec![MeltQuoteOnchainFeeOption {
+                    fee_index: 0,
+                    fee_reserve: Amount::from(500),
+                    estimated_blocks: 3,
+                }],
+                selected_fee_index: Some(0),
+                outpoint: None,
+                change: None,
+            });
+        assert_eq!(
+            map_notification_payload(onchain_melt),
+            Some(NativeQuoteNotification::Melt(CashuMeltQuoteState::Pending))
+        );
+    }
 }

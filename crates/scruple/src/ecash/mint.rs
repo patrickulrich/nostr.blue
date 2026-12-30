@@ -53,6 +53,21 @@ where
         self.enforce_soft_cap(fed_id, amount_grains)?;
         let rec = self.federation_rec(fed_id)?.clone();
 
+        // Pre-check federation min/max mint limits BEFORE allocating or persisting
+        // a monotonic SQIsign claim key counter so out-of-range requests never burn counters.
+        let min_mint = rec.info.limits.min_mint_grains;
+        let max_mint = rec.info.limits.max_mint_grains;
+        if amount_grains < min_mint {
+            return Err(ScrupleError::InvalidArgument(format!(
+                "deposit amount {amount_grains} grains is below mint minimum ({min_mint} grains)"
+            )));
+        }
+        if max_mint > 0 && amount_grains > max_mint {
+            return Err(ScrupleError::InvalidArgument(format!(
+                "deposit amount {amount_grains} grains exceeds mint maximum ({max_mint} grains)"
+            )));
+        }
+
         let fed_key = hex::encode(fed_id);
         let claim_key_index = {
             let entry = self.state.mint_claim_counters.entry(fed_key).or_insert(0);

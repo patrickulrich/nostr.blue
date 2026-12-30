@@ -311,8 +311,28 @@ impl GroupMessageIndex {
             if m.invalidated || m.expires_at.is_some_and(|exp| exp <= now_secs) {
                 continue;
             }
-            idx.by_id.insert(m.event_id.clone(), m.clone());
+            let id_lower = m.event_id.to_ascii_lowercase();
+            idx.by_id.insert(id_lower, m.clone());
             raw_valid.push(m);
+        }
+
+        // Track retracted reaction event IDs from author-verified `kind 5` deletions
+        // before indexing `kind 7` reactions so toggled-off reactions vanish cleanly.
+        let mut retracted_reaction_ids: HashSet<String> = HashSet::new();
+        for m in &raw_valid {
+            if m.kind == KIND_INNER_DELETE {
+                for target_raw in all_tag_values(&m.tags, "e") {
+                    let target_id = target_raw.to_ascii_lowercase();
+                    if let Some(orig) = idx.by_id.get(&target_id)
+                        && orig.kind == KIND_INNER_REACTION
+                        && orig
+                            .sender_pubkey_hex
+                            .eq_ignore_ascii_case(&m.sender_pubkey_hex)
+                    {
+                        retracted_reaction_ids.insert(target_id);
+                    }
+                }
+            }
         }
 
         // Track dismissed report IDs from verified admin `kind 1985` labels
@@ -338,7 +358,10 @@ impl GroupMessageIndex {
                 if poll.options.len() >= POLL_MIN_OPTIONS {
                     let valid_ids: HashSet<String> =
                         poll.options.iter().map(|o| o.id.clone()).collect();
-                    parsed_polls.insert(m.event_id.clone(), (m.created_at, poll, valid_ids));
+                    parsed_polls.insert(
+                        m.event_id.to_ascii_lowercase(),
+                        (m.created_at, poll, valid_ids),
+                    );
                 }
             }
         }
@@ -350,7 +373,11 @@ impl GroupMessageIndex {
         for m in &raw_valid {
             match m.kind {
                 KIND_INNER_REACTION => {
-                    if let Some(target_id) = first_tag_value(&m.tags, "e") {
+                    if retracted_reaction_ids.contains(&m.event_id.to_ascii_lowercase()) {
+                        continue;
+                    }
+                    if let Some(target_raw) = first_tag_value(&m.tags, "e") {
+                        let target_id = target_raw.to_ascii_lowercase();
                         let emoji = if m.content.trim().is_empty() {
                             "+".to_string()
                         } else {
@@ -380,7 +407,8 @@ impl GroupMessageIndex {
                     }
                 }
                 KIND_INNER_EDIT => {
-                    if let Some(target_id) = first_tag_value(&m.tags, "e") {
+                    if let Some(target_raw) = first_tag_value(&m.tags, "e") {
+                        let target_id = target_raw.to_ascii_lowercase();
                         // Only the original author may edit their message.
                         let author_matches = idx.by_id.get(&target_id).is_none_or(|orig| {
                             orig.sender_pubkey_hex
@@ -396,11 +424,14 @@ impl GroupMessageIndex {
                     }
                 }
                 KIND_INNER_DELETE => {
-                    for target_id in all_tag_values(&m.tags, "e") {
+                    for target_raw in all_tag_values(&m.tags, "e") {
+                        let target_id = target_raw.to_ascii_lowercase();
                         // `kind 5` is strictly author-only retraction.
                         let author_matches = idx.by_id.get(&target_id).is_some_and(|orig| {
-                            orig.sender_pubkey_hex
-                                .eq_ignore_ascii_case(&m.sender_pubkey_hex)
+                            orig.kind != KIND_INNER_REACTION
+                                && orig
+                                    .sender_pubkey_hex
+                                    .eq_ignore_ascii_case(&m.sender_pubkey_hex)
                         });
                         if author_matches {
                             idx.deletions
@@ -419,10 +450,10 @@ impl GroupMessageIndex {
                     // `kind 4891` admin removal verified against source-epoch `moderation_grant == Some(true)`
                     // and strict `cgka_traits::reporting::parse_removal` wire validation.
                     if m.moderation_grant == Some(true)
-                        && let Some(target_id) = parse_removal(&m.tags, &m.content)
+                        && let Some(target_raw) = parse_removal(&m.tags, &m.content)
                     {
                         idx.deletions.insert(
-                            target_id,
+                            target_raw.to_ascii_lowercase(),
                             DeletionRecord {
                                 source: DeletionSource::Admin,
                                 actor_pubkey_hex: m.sender_pubkey_hex.clone(),
@@ -433,51 +464,55 @@ impl GroupMessageIndex {
                     }
                 }
                 KIND_INNER_POLL_RESPONSE => {
-                    if let Some(parsed_resp) = parse_poll_response(m)
-                        && let Some((poll_created_at, poll, valid_option_ids)) =
+                    if let Some(mut parsed_resp) = parse_poll_response(m) {
+                        parsed_resp.poll_id = parsed_resp.poll_id.to_ascii_lowercase();
+                        if let Some((poll_created_at, poll, valid_option_ids)) =
                             parsed_polls.get(&parsed_resp.poll_id)
-                    {
-                        // Reject votes predating poll creation or arriving after deadline.
-                        if m.created_at < *poll_created_at
-                            || poll.ends_at.is_some_and(|deadline| m.created_at > deadline)
                         {
-                            continue;
-                        }
-                        // Non-withdrawal responses must select valid poll options and obey
-                        // single-choice vs multi-choice limits.
-                        if !parsed_resp.responses.is_empty() {
-                            if !poll.multiple_choice && parsed_resp.responses.len() != 1 {
-                                continue;
-                            }
-                            if !parsed_resp
-                                .responses
-                                .iter()
-                                .all(|opt| valid_option_ids.contains(opt))
+                            // Reject votes predating poll creation or arriving after deadline.
+                            if m.created_at < *poll_created_at
+                                || poll.ends_at.is_some_and(|deadline| m.created_at > deadline)
                             {
                                 continue;
                             }
-                        }
-
-                        let voter = m.sender_pubkey_hex.to_ascii_lowercase();
-                        let key = (parsed_resp.poll_id.clone(), voter.clone());
-                        let candidate = (m.created_at, parsed_resp.revision, m.event_id.clone());
-                        let is_newer = vote_watermarks
-                            .get(&key)
-                            .is_none_or(|prev| candidate > *prev);
-                        if is_newer {
-                            vote_watermarks.insert(key.clone(), candidate);
-                            idx.poll_vote_revisions.insert(key, parsed_resp.revision);
-                            if parsed_resp.responses.is_empty() {
-                                // Stamped withdrawal: clear active selection while keeping
-                                // `vote_watermarks` so older votes cannot resurrect it.
-                                if let Some(voters) = idx.poll_votes.get_mut(&parsed_resp.poll_id) {
-                                    voters.remove(&voter);
+                            // Non-withdrawal responses must select valid poll options and obey
+                            // single-choice vs multi-choice limits.
+                            if !parsed_resp.responses.is_empty() {
+                                if !poll.multiple_choice && parsed_resp.responses.len() != 1 {
+                                    continue;
                                 }
-                            } else {
-                                idx.poll_votes
-                                    .entry(parsed_resp.poll_id)
-                                    .or_default()
-                                    .insert(voter, parsed_resp.responses);
+                                if !parsed_resp
+                                    .responses
+                                    .iter()
+                                    .all(|opt| valid_option_ids.contains(opt))
+                                {
+                                    continue;
+                                }
+                            }
+
+                            let voter = m.sender_pubkey_hex.to_ascii_lowercase();
+                            let key = (parsed_resp.poll_id.clone(), voter.clone());
+                            let candidate = (m.created_at, parsed_resp.revision, m.event_id.clone());
+                            let is_newer = vote_watermarks
+                                .get(&key)
+                                .is_none_or(|prev| candidate > *prev);
+                            if is_newer {
+                                vote_watermarks.insert(key.clone(), candidate);
+                                idx.poll_vote_revisions.insert(key, parsed_resp.revision);
+                                if parsed_resp.responses.is_empty() {
+                                    // Stamped withdrawal: clear active selection while keeping
+                                    // `vote_watermarks` so older votes cannot resurrect it.
+                                    if let Some(voters) =
+                                        idx.poll_votes.get_mut(&parsed_resp.poll_id)
+                                    {
+                                        voters.remove(&voter);
+                                    }
+                                } else {
+                                    idx.poll_votes
+                                        .entry(parsed_resp.poll_id)
+                                        .or_default()
+                                        .insert(voter, parsed_resp.responses);
+                                }
                             }
                         }
                     }
@@ -509,7 +544,7 @@ impl GroupMessageIndex {
                     // Track both in the root thread drawer AND visible timeline.
                     if let Some(root_id) = resolve_thread_root_id(m, &idx.by_id) {
                         idx.thread_replies
-                            .entry(root_id)
+                            .entry(root_id.to_ascii_lowercase())
                             .or_default()
                             .push((*m).clone());
                     }
@@ -523,7 +558,7 @@ impl GroupMessageIndex {
         }
 
         for list in idx.edits.values_mut() {
-            list.sort_compact_by_key(|e| e.created_at);
+            list.sort_compact_by_key(|e| (e.created_at, e.event_id.to_ascii_lowercase()));
         }
         for list in idx.thread_replies.values_mut() {
             list.sort_compact_by_key(|m| (m.created_at, m.event_id.clone()));
@@ -535,10 +570,11 @@ impl GroupMessageIndex {
 
     /// Effective text of a message (taking latest author edit or returning `None` if deleted).
     pub fn effective_content<'a>(&'a self, msg: &'a DecryptedMarmotMessage) -> Option<&'a str> {
-        if self.deletions.contains_key(&msg.event_id) {
+        let key = msg.event_id.to_ascii_lowercase();
+        if self.deletions.contains_key(&key) {
             return None;
         }
-        if let Some(edit) = self.edits.get(&msg.event_id).and_then(|v| v.last()) {
+        if let Some(edit) = self.edits.get(&key).and_then(|v| v.last()) {
             Some(edit.content.as_str())
         } else {
             Some(msg.content.as_str())
@@ -548,7 +584,10 @@ impl GroupMessageIndex {
     /// Latest winning `marmot-poll-revision` recorded for `(poll_id, voter_hex)` (0 if none).
     pub fn latest_poll_vote_revision(&self, poll_id: &str, voter_hex: &str) -> i64 {
         self.poll_vote_revisions
-            .get(&(poll_id.to_string(), voter_hex.to_ascii_lowercase()))
+            .get(&(
+                poll_id.to_ascii_lowercase(),
+                voter_hex.to_ascii_lowercase(),
+            ))
             .copied()
             .unwrap_or(0)
     }
@@ -556,14 +595,15 @@ impl GroupMessageIndex {
     /// Safe quote preview for a replied-to or quoted message ID — ALWAYS scrubs
     /// deleted text so tombstoned content never leaks via quotes.
     pub fn safe_quote_preview(&self, target_id: &str) -> (Option<String>, String) {
-        if let Some(del) = self.deletions.get(target_id) {
+        let key = target_id.to_ascii_lowercase();
+        if let Some(del) = self.deletions.get(&key) {
             let label = match del.source {
                 DeletionSource::Author => "Message deleted by author",
                 DeletionSource::Admin => "Message removed by admin",
             };
             return (None, label.to_string());
         }
-        if let Some(orig) = self.by_id.get(target_id) {
+        if let Some(orig) = self.by_id.get(&key) {
             let text = self.effective_content(orig).unwrap_or("");
             let preview = if !text.trim().is_empty() {
                 sanitize_chat_preview(text, 90)
@@ -586,9 +626,9 @@ pub fn resolve_thread_root_id(
     by_id: &HashMap<String, DecryptedMarmotMessage>,
 ) -> Option<String> {
     if let Some(upper_e) = first_tag_value(&msg.tags, "E") {
-        return Some(upper_e);
+        return Some(upper_e.to_ascii_lowercase());
     }
-    let mut cur = first_tag_value(&msg.tags, "e")?;
+    let mut cur = first_tag_value(&msg.tags, "e")?.to_ascii_lowercase();
     let mut visited = HashSet::new();
     for _ in 0..16 {
         if !visited.insert(cur.clone()) {
@@ -601,10 +641,10 @@ pub fn resolve_thread_root_id(
             break;
         }
         if let Some(upper_e) = first_tag_value(&parent.tags, "E") {
-            return Some(upper_e);
+            return Some(upper_e.to_ascii_lowercase());
         }
         if let Some(next_parent) = first_tag_value(&parent.tags, "e") {
-            cur = next_parent;
+            cur = next_parent.to_ascii_lowercase();
         } else {
             break;
         }
@@ -841,16 +881,60 @@ pub fn resolve_group_display_title(group: &MarmotGroupSummary, our_pubkey_hex: &
     "Encrypted Group".to_string()
 }
 
-/// Format disappearing-message retention duration (seconds) into a compact pill label.
-pub fn format_retention_label(secs: u64) -> &'static str {
-    match secs {
-        0 => "Off",
-        1..=3_600 => "1h",
-        3_601..=86_400 => "24h",
-        86_401..=604_800 => "7d",
-        604_801..=2_592_000 => "30d",
-        _ => "90d",
+/// Format disappearing-message retention duration (seconds) into an exact compact pill label.
+pub fn format_retention_label(secs: u64) -> String {
+    if secs == 0 {
+        return "Off".to_string();
     }
+    if secs < 60 {
+        return format!("{secs}s");
+    }
+    if secs < 3_600 {
+        return format!("{}m", secs / 60);
+    }
+    if secs < 86_400 {
+        return format!("{}h", secs / 3_600);
+    }
+    if secs == 86_400 {
+        return "24h".to_string();
+    }
+    if secs >= 365 * 86_400 {
+        return format!("{}y", secs / (365 * 86_400));
+    }
+    format!("{}d", secs / 86_400)
+}
+
+/// Format a Unix timestamp (seconds) into a compact local wall-clock time (`HH:MM`)
+/// for chat message bubbles and modals, using `nostrblue_platform::timezone`.
+pub fn format_message_time(ts_secs: u64) -> String {
+    let tz = nostrblue_platform::timezone::local_iana_timezone().unwrap_or("UTC");
+    let Some(parts) = nostrblue_platform::timezone::zoned_parts_from_utc(ts_secs as i64, tz)
+        .or_else(|| nostrblue_platform::timezone::zoned_parts_from_utc(ts_secs as i64, "UTC"))
+    else {
+        return String::new();
+    };
+    format!("{:02}:{:02}", parts.hour, parts.minute)
+}
+
+/// Format a Unix timestamp (seconds) into a human-readable date + time for edit history modals.
+pub fn format_message_datetime(ts_secs: u64) -> String {
+    let tz = nostrblue_platform::timezone::local_iana_timezone().unwrap_or("UTC");
+    let Some(parts) = nostrblue_platform::timezone::zoned_parts_from_utc(ts_secs as i64, tz)
+        .or_else(|| nostrblue_platform::timezone::zoned_parts_from_utc(ts_secs as i64, "UTC"))
+    else {
+        return format!("{ts_secs}");
+    };
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let mon = MONTHS
+        .get((parts.month as usize).saturating_sub(1))
+        .copied()
+        .unwrap_or("Jan");
+    format!(
+        "{mon} {}, {} {:02}:{:02}",
+        parts.day, parts.year, parts.hour, parts.minute
+    )
 }
 
 /// Validate a `0x8007` group avatar URL against SSRF / non-HTTPS targets before rendering.
@@ -867,29 +951,91 @@ pub fn is_safe_group_avatar_url(raw: &str) -> bool {
     nostrblue_core::utils::validation::is_public_media_url(trimmed)
 }
 
-/// Format a message JSON snapshot for the "View event data" inspector, masking
-/// raw tags on tombstoned messages so deleted metadata never leaks.
+/// Fail-closed UI privacy wall predicate for remote media/avatar fetches inside
+/// Marmot groups. Returns `true` whenever remote HTTP fetches MUST be withheld:
+/// - Group is pending invitation confirmation, removed, or disbanded
+/// - Signed-in user's mute/block list has not finished hydrating yet (`None`)
+/// - Message sender is blocked
+/// - 1:1 DM sole peer is blocked
+pub fn withholds_remote_fetches(
+    group: &MarmotGroupSummary,
+    our_pubkey_hex: &str,
+    sender_pubkey_hex: Option<&str>,
+    blocked_users: Option<&std::collections::HashSet<String>>,
+    is_authenticated: bool,
+) -> bool {
+    if group.pending_confirmation
+        || group.is_removed
+        || group.lifecycle == nostrblue_protocol::marmot_types::GroupLifecycle::Disbanded
+    {
+        return true;
+    }
+    if is_authenticated && blocked_users.is_none() {
+        return true;
+    }
+    if let Some(blocked) = blocked_users {
+        let is_blocked = |pk: &str| {
+            let lower = pk.to_ascii_lowercase();
+            blocked.contains(pk) || blocked.contains(&lower)
+        };
+        if let Some(sender) = sender_pubkey_hex
+            && !sender.is_empty()
+            && is_blocked(sender)
+        {
+            return true;
+        }
+        let others: Vec<&str> = group
+            .members
+            .iter()
+            .map(String::as_str)
+            .filter(|pk| our_pubkey_hex.is_empty() || !pk.eq_ignore_ascii_case(our_pubkey_hex))
+            .collect();
+        if others.len() == 1 && is_blocked(others[0]) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Format an untrusted remote host label (`host` or `host:port`) for explicit
+/// click-to-load prompts, preserving ASCII punycode (`xn--...` — never
+/// decoding homograph IDNs), stripping Unicode BiDi control characters, and
+/// wrapping in LTR isolation marks (`\u{2066}...\u{2069}`).
+pub fn format_untrusted_host_display(raw_url: &str) -> Option<String> {
+    let parsed = nostrblue_core::utils::validation::parse_http_url(raw_url.trim())?;
+    let host_raw = parsed.host_str()?;
+    let sanitized: String = host_raw
+        .chars()
+        .filter(|&c| {
+            !matches!(
+                c,
+                '\u{061C}'
+                    | '\u{200E}'
+                    | '\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+            ) && !c.is_control()
+        })
+        .collect();
+    if sanitized.is_empty() {
+        return None;
+    }
+    let host_port = match parsed.port() {
+        Some(port) => format!("{sanitized}:{port}"),
+        None => sanitized,
+    };
+    Some(format!("\u{2066}{host_port}\u{2069}"))
+}
+
+/// Format a message JSON snapshot for the "View event data" inspector,
+/// unconditionally redacting `media_secret_hex` and masking raw tags/content
+/// on tombstoned messages so deleted metadata or epoch media keys never leak.
 pub fn format_event_inspector_json(
     msg: &DecryptedMarmotMessage,
     is_deleted: bool,
 ) -> String {
-    if is_deleted {
-        serde_json::to_string_pretty(&serde_json::json!({
-            "event_id": msg.event_id,
-            "outer_event_id": msg.outer_event_id,
-            "mls_group_id_hex": msg.mls_group_id_hex,
-            "sender_pubkey_hex": msg.sender_pubkey_hex,
-            "kind": msg.kind,
-            "created_at": msg.created_at,
-            "epoch": msg.epoch,
-            "deleted": true,
-            "content": "[redacted]",
-            "tags": [],
-        }))
+    serde_json::to_string_pretty(&msg.to_redacted_inspector_value(is_deleted))
         .unwrap_or_else(|_| "{}".to_string())
-    } else {
-        serde_json::to_string_pretty(msg).unwrap_or_else(|_| "{}".to_string())
-    }
 }
 
 /// Check if an inner kind is a known Marmot kind rendered with specialized UI.
@@ -1401,5 +1547,169 @@ mod tests {
             Some(&vec!["opt1".to_string(), "opt2".to_string()])
         );
         assert!(!multi_votes.contains_key(&carol));
+    }
+
+    #[test]
+    fn event_inspector_json_redacts_media_secret_hex() {
+        let secret = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let mut m = msg("ev-media", KIND_INNER_CHAT_RUMOR, "alice", "photo", vec![], 100);
+        m.media_secret_hex = Some(secret.to_string());
+        let active = format_event_inspector_json(&m, false);
+        assert!(!active.contains(secret));
+        assert!(!active.contains("media_secret_hex"));
+        assert!(active.contains("\"has_media_secret\": true"));
+        let deleted = format_event_inspector_json(&m, true);
+        assert!(!deleted.contains(secret));
+        assert!(!deleted.contains("media_secret_hex"));
+    }
+
+    #[test]
+    fn phase2_withholds_remote_fetches_fail_closed_and_privacy_wall() {
+        let base_group = |pending: bool, removed: bool, disbanded: bool, members: Vec<&str>| {
+            MarmotGroupSummary {
+                mls_group_id_hex: "aa".repeat(32),
+                nostr_group_id_hex: "bb".repeat(32),
+                past_nostr_group_ids: Vec::new(),
+                name: "Test".to_string(),
+                description: String::new(),
+                admin_pubkeys: vec!["me".to_string()],
+                relays: Vec::new(),
+                epoch: 1,
+                members: members.into_iter().map(String::from).collect(),
+                lifecycle: if disbanded {
+                    nostrblue_protocol::marmot_types::GroupLifecycle::Disbanded
+                } else {
+                    nostrblue_protocol::marmot_types::GroupLifecycle::Active
+                },
+                encrypted_media_v2: true,
+                ciphersuite: 0x0020,
+                is_post_quantum: true,
+                retention_secs: 0,
+                avatar_url: None,
+                avatar_dim: None,
+                avatar_thumbhash: None,
+                encrypted_avatar_hash_hex: None,
+                encrypted_avatar_media_type: None,
+                encrypted_avatar_nonce_hex: None,
+                blossom_endpoints: Vec::new(),
+                can_disband: true,
+                can_reinit_to_pq: false,
+                is_device_group: false,
+                is_removed: removed,
+                is_unrecoverable: false,
+                pending_confirmation: pending,
+                welcomer_pubkey_hex: None,
+                quarantined_reason: None,
+                has_pending_commit: false,
+                reinit_successor_group_id_hex: None,
+                member_device_counts: Vec::new(),
+            }
+        };
+        let empty = std::collections::HashSet::new();
+        let mut blocked = std::collections::HashSet::new();
+        blocked.insert("mallory".to_string());
+
+        let pending_g = base_group(true, false, false, vec!["me", "alice"]);
+        assert!(withholds_remote_fetches(&pending_g, "me", Some("alice"), Some(&empty), true));
+
+        let removed_g = base_group(false, true, false, vec!["me", "alice"]);
+        assert!(withholds_remote_fetches(&removed_g, "me", Some("alice"), Some(&empty), true));
+
+        let disbanded_g = base_group(false, false, true, vec!["me", "alice"]);
+        assert!(withholds_remote_fetches(&disbanded_g, "me", Some("alice"), Some(&empty), true));
+
+        // Fail-closed while signed-in user's mute/block list is still hydrating (`None`).
+        let active_g = base_group(false, false, false, vec!["me", "alice", "bob"]);
+        assert!(withholds_remote_fetches(&active_g, "me", Some("alice"), None, true));
+
+        // Active group with hydrated empty block list allows fetches.
+        assert!(!withholds_remote_fetches(&active_g, "me", Some("alice"), Some(&empty), true));
+
+        // Blocked sender in multi-member group withheld.
+        assert!(withholds_remote_fetches(&active_g, "me", Some("mallory"), Some(&blocked), true));
+
+        // 1:1 DM with blocked peer withheld even for group-level fetches (`sender = None`).
+        let dm_blocked = base_group(false, false, false, vec!["me", "mallory"]);
+        assert!(withholds_remote_fetches(&dm_blocked, "me", None, Some(&blocked), true));
+    }
+
+    #[test]
+    fn phase2_format_untrusted_host_display_punycode_and_bidi_isolated() {
+        // IDN host stays ASCII punycode (never decoded to homograph Unicode) and is LTR-isolated.
+        let puny = format_untrusted_host_display("https://xn--pple-43d.example:8443/blob.png")
+            .expect("punycode host");
+        assert_eq!(puny, "\u{2066}xn--pple-43d.example:8443\u{2069}");
+
+        let plain = format_untrusted_host_display("https://cdn.example.com/a.jpg")
+            .expect("plain host");
+        assert_eq!(plain, "\u{2066}cdn.example.com\u{2069}");
+    }
+
+    #[test]
+    fn phase4_reaction_retraction_case_insensitive_ids_and_retention_labels() {
+        let base_id = "AA".repeat(32);
+        let rxn_id = "BB".repeat(32);
+        let del_id = "CC".repeat(32);
+        let edit_a = "DD".repeat(32);
+        let edit_b = "EE".repeat(32);
+
+        let msgs = vec![
+            msg(&base_id, KIND_INNER_CHAT_RUMOR, "alice", "v0", vec![], 100),
+            msg(
+                &rxn_id,
+                KIND_INNER_REACTION,
+                "bob",
+                "🔥",
+                vec![vec!["e".to_string(), base_id.to_ascii_lowercase()]],
+                101,
+            ),
+            // Same-second edits tie-break deterministically by lowercase event_id ("ee..." > "dd...").
+            msg(
+                &edit_b,
+                KIND_INNER_EDIT,
+                "alice",
+                "v2-winner",
+                vec![vec!["e".to_string(), base_id.clone()]],
+                105,
+            ),
+            msg(
+                &edit_a,
+                KIND_INNER_EDIT,
+                "alice",
+                "v1-earlier-tie",
+                vec![vec!["e".to_string(), base_id.clone()]],
+                105,
+            ),
+            // Bob retracts his own `kind 7` reaction via `kind 5` deletion.
+            msg(
+                &del_id,
+                KIND_INNER_DELETE,
+                "bob",
+                "",
+                vec![vec!["e".to_string(), rxn_id.to_ascii_lowercase()]],
+                106,
+            ),
+        ];
+
+        let idx = GroupMessageIndex::build(&msgs, 200);
+        let base_lower = base_id.to_ascii_lowercase();
+        assert_eq!(
+            idx.effective_content(&msgs[0]),
+            Some("v2-winner"),
+            "mixed-case target IDs and same-second edits must resolve deterministically"
+        );
+        assert!(
+            idx.reactions
+                .get(&base_lower)
+                .is_none_or(|list| list.is_empty()),
+            "author kind-5 deletion targeting a kind-7 reaction must retract the reaction"
+        );
+
+        assert_eq!(format_retention_label(0), "Off");
+        assert_eq!(format_retention_label(60), "1m");
+        assert_eq!(format_retention_label(300), "5m");
+        assert_eq!(format_retention_label(3_600), "1h");
+        assert_eq!(format_retention_label(86_400), "24h");
+        assert_eq!(format_retention_label(365 * 86_400), "1y");
     }
 }

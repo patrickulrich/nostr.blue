@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use scruple_cash_core::{
-    address_hash_from_pubkey, blake3_domain, format_address_bech32m, is_supported_addr_version,
+    address_hash_from_pubkey, format_address_bech32m, is_supported_addr_version,
     multisig_address_hash, validate_public_key_curve, verify_signature, Encoder, Hash32, Network,
     ADDR_VERSION_MULTISIG_SQISIGN_L1, ADDR_VERSION_SQISIGN_L1, MAX_MULTISIG_KEYS, PK_LEN, SIG_LEN,
 };
@@ -47,8 +47,6 @@ pub const MAX_PARTIAL_TX_FILE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_PARTIAL_TX_SIGNATURES: usize = 512;
 /// Maximum UTF-8 byte length of a vault or cosigner label.
 pub const MAX_LABEL_BYTES: usize = 32;
-
-const FINGERPRINT_DOMAIN: &[u8] = b"scruple-ms-fingerprint-v1";
 
 /// Role of a cosigner key inside a multisig vault.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -122,15 +120,12 @@ pub fn vault_security_code(
     total_keys: u8,
     addr_hash: &Hash32,
 ) -> String {
-    let mut data = Vec::with_capacity(3 + 32);
-    data.push(network_to_wire(network));
-    data.push(threshold);
-    data.push(total_keys);
-    data.extend_from_slice(addr_hash);
-    let fp = blake3_domain(FINGERPRINT_DOMAIN, &data);
-    let hi = u32::from_be_bytes([fp[0], fp[1], fp[2], fp[3]]) % 10_000;
-    let lo = u32::from_be_bytes([fp[4], fp[5], fp[6], fp[7]]) % 10_000;
-    format!("{hi:04}-{lo:04}")
+    crate::onchain::multisig_qr::proto_vault_security_code(
+        crate::onchain::multisig_qr::proto_network_from_core(network),
+        threshold,
+        total_keys,
+        addr_hash,
+    )
 }
 
 /// Pack a slice of 83-byte SQIsign public keys into unpadded RFC 4648 §5 base64url.
@@ -653,25 +648,204 @@ impl MultisigVault {
         ))
     }
 
-    /// Derive `(index, addr_hash, MultisigDescriptor)` for every index in `0..limit.min(pool_size)`.
-    pub fn all_descriptors_up_to(
+    /// Maximum valid even receive index within this vault's active pool (`0` for non-rotating).
+    pub fn max_receive_index(&self) -> u32 {
+        let pool = self.pool_size();
+        if pool <= 1 {
+            0
+        } else {
+            (pool - 1) & !1
+        }
+    }
+
+    /// Maximum valid odd change index within this vault's active pool (`0` for non-rotating).
+    pub fn max_change_index(&self) -> u32 {
+        let pool = self.pool_size();
+        if pool <= 1 {
+            0
+        } else if !(pool - 1).is_multiple_of(2) {
+            pool - 1
+        } else {
+            pool - 2
+        }
+    }
+
+    /// Active receive index (`0` for single-address vaults, else clamped even pool index).
+    pub fn current_receive_index(&self) -> u32 {
+        if !self.is_rotating() {
+            0
+        } else {
+            (self.next_receive_index & !1).min(self.max_receive_index())
+        }
+    }
+
+    /// Active change index (`0` for single-address vaults, else clamped odd pool index).
+    pub fn current_change_index(&self) -> u32 {
+        if !self.is_rotating() {
+            0
+        } else {
+            let odd = if !self.next_change_index.is_multiple_of(2) {
+                self.next_change_index
+            } else {
+                self.next_change_index.saturating_add(1)
+            };
+            odd.min(self.max_change_index())
+        }
+    }
+
+    /// Advance `next_receive_index` (even) and `next_change_index` (odd) monotonically past
+    /// the highest used index observed in history or the UTXO set, matching single-sig BIP-44
+    /// gap discovery. Returns `true` if either cursor changed.
+    pub fn advance_indices_past_used(&mut self, used_indices: &BTreeSet<u32>) -> bool {
+        if !self.is_rotating() {
+            return false;
+        }
+        let pool = self.pool_size();
+        let max_recv = self.max_receive_index();
+        let max_chg = self.max_change_index();
+        let prev_recv = self.next_receive_index;
+        let prev_chg = self.next_change_index;
+
+        let mut recv = (self.next_receive_index & !1).min(max_recv);
+        let mut chg = if !self.next_change_index.is_multiple_of(2) {
+            self.next_change_index
+        } else {
+            self.next_change_index.saturating_add(1)
+        }
+        .min(max_chg);
+
+        if let Some(last_rx) = used_indices
+            .iter()
+            .copied()
+            .filter(|&i| i < pool && i.is_multiple_of(2))
+            .max()
+        {
+            let candidate = last_rx.saturating_add(2).min(max_recv);
+            if candidate > recv {
+                recv = candidate;
+            }
+        }
+        if let Some(last_chg) = used_indices
+            .iter()
+            .copied()
+            .filter(|&i| i < pool && !i.is_multiple_of(2))
+            .max()
+        {
+            let candidate = last_chg.saturating_add(2).min(max_chg);
+            if candidate > chg {
+                chg = candidate;
+            }
+        }
+
+        self.next_receive_index = recv;
+        self.next_change_index = chg;
+        self.next_receive_index != prev_recv || self.next_change_index != prev_chg
+    }
+
+    /// Monotonically advance `next_change_index` past `used_change_idx` after generating a
+    /// rotating multisig change output so consecutive proposals never reuse a change address.
+    /// Returns `true` if `next_change_index` changed.
+    pub fn advance_change_index_after_use(&mut self, used_change_idx: u32) -> bool {
+        if !self.is_rotating() {
+            return false;
+        }
+        let max_chg = self.max_change_index();
+        let candidate = if !used_change_idx.is_multiple_of(2) {
+            used_change_idx.saturating_add(2)
+        } else {
+            used_change_idx.saturating_add(1)
+        }
+        .min(max_chg);
+        let next = self.current_change_index().max(candidate);
+        if next != self.next_change_index {
+            self.next_change_index = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Find the lowest unused even receive index (`>= current_receive_index()`) not present in
+    /// `used_hashes`. For single-address vaults (`pool_size == 1`), returns `0`.
+    pub fn next_unused_receive_index(&self, used_hashes: &BTreeSet<Hash32>) -> ScrupleResult<u32> {
+        if !self.is_rotating() {
+            return Ok(0);
+        }
+        let pool = self.pool_size();
+        let pools: Vec<Vec<[u8; PK_LEN]>> = self
+            .cosigners
+            .iter()
+            .map(|c| c.decode_pubkey_pool())
+            .collect::<ScrupleResult<_>>()?;
+        let mut idx = self.current_receive_index();
+        while idx < pool {
+            let pks: Vec<[u8; PK_LEN]> = pools.iter().map(|p| p[idx as usize]).collect();
+            let hash = MultisigDescriptor::new(self.threshold, pks)?.addr_hash()?;
+            if !used_hashes.contains(&hash) {
+                return Ok(idx);
+            }
+            idx = idx.saturating_add(2);
+        }
+        Ok(self.max_receive_index())
+    }
+
+    /// Find the lowest unused odd change index (`>= current_change_index()`) not present in
+    /// `used_hashes`. For single-address vaults (`pool_size == 1`), returns `0`.
+    pub fn next_unused_change_index(&self, used_hashes: &BTreeSet<Hash32>) -> ScrupleResult<u32> {
+        if !self.is_rotating() {
+            return Ok(0);
+        }
+        let pool = self.pool_size();
+        let pools: Vec<Vec<[u8; PK_LEN]>> = self
+            .cosigners
+            .iter()
+            .map(|c| c.decode_pubkey_pool())
+            .collect::<ScrupleResult<_>>()?;
+        let mut idx = self.current_change_index();
+        while idx < pool {
+            let pks: Vec<[u8; PK_LEN]> = pools.iter().map(|p| p[idx as usize]).collect();
+            let hash = MultisigDescriptor::new(self.threshold, pks)?.addr_hash()?;
+            if !used_hashes.contains(&hash) {
+                return Ok(idx);
+            }
+            idx = idx.saturating_add(2);
+        }
+        Ok(self.max_change_index())
+    }
+
+    /// Derive `(index, addr_hash, MultisigDescriptor)` for every index in `start..end.min(pool_size)`.
+    pub fn descriptors_in_range(
         &self,
-        limit: u32,
+        start: u32,
+        end: u32,
     ) -> ScrupleResult<Vec<(u32, Hash32, MultisigDescriptor)>> {
         let pools: Vec<Vec<[u8; PK_LEN]>> = self
             .cosigners
             .iter()
             .map(|c| c.decode_pubkey_pool())
             .collect::<ScrupleResult<_>>()?;
-        let cap = (limit as usize).min(pools.first().map(|p| p.len()).unwrap_or(0));
-        let mut out = Vec::with_capacity(cap);
-        for idx in 0..cap {
+        let pool_len = pools.first().map(|p| p.len()).unwrap_or(0);
+        let lo = (start as usize).min(pool_len);
+        let hi = (end as usize).min(pool_len);
+        if lo >= hi {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::with_capacity(hi - lo);
+        for idx in lo..hi {
             let pks: Vec<[u8; PK_LEN]> = pools.iter().map(|p| p[idx]).collect();
             let desc = MultisigDescriptor::new(self.threshold, pks)?;
             let hash = desc.addr_hash()?;
             out.push((idx as u32, hash, desc));
         }
         Ok(out)
+    }
+
+    /// Derive `(index, addr_hash, MultisigDescriptor)` for every index in `0..limit.min(pool_size)`.
+    pub fn all_descriptors_up_to(
+        &self,
+        limit: u32,
+    ) -> ScrupleResult<Vec<(u32, Hash32, MultisigDescriptor)>> {
+        self.descriptors_in_range(0, limit)
     }
 
     /// Collect every trusted address hash owned by this vault across its active pool.
@@ -2010,5 +2184,68 @@ mod tests {
             sig_hex: "00".repeat(SIG_LEN),
         });
         assert!(p.validate().is_err());
+    }
+
+    #[test]
+    fn rotating_vault_index_advancement_and_odd_pool_bounds() {
+        let seed_a = [0x11u8; 64];
+        let seed_b = [0x22u8; 64];
+        let a0 = derive_multisig_pubkey(&seed_a, 0, 0);
+        let a1 = derive_multisig_pubkey(&seed_a, 0, 1);
+        let b0 = derive_multisig_pubkey(&seed_b, 0, 0);
+        let b1 = derive_multisig_pubkey(&seed_b, 0, 1);
+        let b2 = derive_multisig_pubkey(&seed_b, 0, 2);
+        let pool_a = vec![a0, a1, a0, a1, a0, a1];
+        let pool_b = vec![b0, b0, b1, b1, b2, b2];
+
+        // Pool size 6: valid evens = {0, 2, 4}, valid odds = {1, 3, 5}.
+        let mut vault = MultisigVault::new_with_pools(
+            "Rotating 6".into(),
+            2,
+            0,
+            vec![
+                ("A".into(), CosignerRole::Desktop, pool_a.clone(), None),
+                ("B".into(), CosignerRole::Phone, pool_b.clone(), None),
+            ],
+            1_750_000_000,
+        )
+        .unwrap();
+        assert_eq!(vault.max_receive_index(), 4);
+        assert_eq!(vault.max_change_index(), 5);
+        assert_eq!(vault.current_receive_index(), 0);
+        assert_eq!(vault.current_change_index(), 1);
+
+        let used: BTreeSet<u32> = [0, 1, 2].into_iter().collect();
+        assert!(vault.advance_indices_past_used(&used));
+        assert_eq!(vault.next_receive_index, 4);
+        assert_eq!(vault.next_change_index, 3);
+
+        // Monotonic: stale/lower observations never regress cursors.
+        let earlier: BTreeSet<u32> = [0, 1].into_iter().collect();
+        assert!(!vault.advance_indices_past_used(&earlier));
+        assert_eq!(vault.next_receive_index, 4);
+        assert_eq!(vault.next_change_index, 3);
+
+        // Change proposal advances 3 -> 5, then clamps safely at 5 (pool exhaustion).
+        assert!(vault.advance_change_index_after_use(3));
+        assert_eq!(vault.next_change_index, 5);
+        assert!(!vault.advance_change_index_after_use(5));
+        assert_eq!(vault.next_change_index, 5);
+
+        // Odd pool size 3: valid evens = {0, 2}, valid odd = {1} (NEVER returns even index 2!).
+        let vault_odd = MultisigVault::new_with_pools(
+            "Rotating 3".into(),
+            2,
+            0,
+            vec![
+                ("A".into(), CosignerRole::Desktop, pool_a[..3].to_vec(), None),
+                ("B".into(), CosignerRole::Phone, pool_b[..3].to_vec(), None),
+            ],
+            1_750_000_000,
+        )
+        .unwrap();
+        assert_eq!(vault_odd.max_receive_index(), 2);
+        assert_eq!(vault_odd.max_change_index(), 1);
+        assert_eq!(vault_odd.current_change_index(), 1);
     }
 }

@@ -5,6 +5,7 @@
 //! unified 4-tab layout (`Home | Send & Receive | Activity | Settings`).
 
 use dioxus::prelude::*;
+use nostrblue_protocol::cashu_types::format_cashu_amount;
 use nostrblue_protocol::nip99_commerce::format_sats_exact;
 
 use crate::components::cashu::{
@@ -222,6 +223,8 @@ pub fn CashuWalletWorkspace(
     ) && !should_show_wizard;
 
     let balances = cashu_cdk_bridge::WALLET_BALANCES.read().clone();
+    let non_sat_units: Vec<cashu_cdk_bridge::UnitBalance> =
+        balances.non_sat_units().cloned().collect();
     let mints = cashu::get_mints();
     let proof_count = cashu::get_total_proof_count();
     let hide_balances = is_balance_hidden();
@@ -402,6 +405,26 @@ pub fn CashuWalletWorkspace(
                                     }
                                 }
                             }
+                            if !non_sat_units.is_empty() {
+                                div { class: "flex flex-wrap items-center gap-1.5 pt-1",
+                                    for ub in non_sat_units.iter() {
+                                        span {
+                                            key: "cashu-unit-{ub.unit}",
+                                            class: "inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full border border-border bg-muted/60 text-xs font-semibold font-mono tabular-nums text-foreground",
+                                            if hide_balances {
+                                                "+ ••••"
+                                            } else {
+                                                "+ {format_cashu_amount(ub.available, &ub.unit)}"
+                                            }
+                                            if !hide_balances && ub.pending > 0 {
+                                                span { class: "text-[11px] text-amber-600 dark:text-amber-400",
+                                                    "({format_cashu_amount(ub.pending, &ub.unit)} pending)"
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
 
                         div { class: "flex items-center gap-1.5 shrink-0",
@@ -513,9 +536,19 @@ pub fn CashuWalletWorkspace(
                                             claiming.set(true);
                                             claim_status.set(None);
                                             spawn(async move {
-                                                match cashu::receive_tokens(t).await {
-                                                    Ok(sats) => {
-                                                        claim_status.set(Some(format!("Claimed {sats} sats!")));
+                                                let opts = cashu::ReceiveTokensOptions {
+                                                    preimages: vec![],
+                                                    require_dleq: false,
+                                                };
+                                                match cashu::receive_tokens_with_details(t, opts).await {
+                                                    Ok(summary) => {
+                                                        claim_status.set(Some(format!(
+                                                            "Claimed {}!",
+                                                            format_cashu_amount(
+                                                                summary.amount,
+                                                                &summary.unit,
+                                                            )
+                                                        )));
                                                         claim_banner_token.set(None);
                                                     }
                                                     Err(e) => {

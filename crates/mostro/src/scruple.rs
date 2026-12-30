@@ -240,13 +240,14 @@ pub fn build_payment_uri(address: &ScrupleAddress, amount_xsl: Option<u64>) -> S
     }
 }
 
-/// Parse a `scruple:<addr>[?amount=<xsl>[&memo=...]]` URI.
+/// Parse a `scruple:` / `scruples:` / `xsl:` payment URI (`<scheme><addr>[?amount=<xsl>[&memo=...]]`).
 pub fn parse_payment_uri(input: &str) -> Result<ScruplePaymentUri, String> {
     let trimmed = input.trim();
-    let rest = trimmed
-        .strip_prefix("scruple:")
-        .or_else(|| trimmed.strip_prefix("SCRUPLE:"))
-        .ok_or_else(|| "URI must start with 'scruple:'.".to_string())?;
+    let rest = nostrblue_protocol::wallet_uri::strip_ascii_prefix_ci(trimmed, "scruple:")
+        .or_else(|| nostrblue_protocol::wallet_uri::strip_ascii_prefix_ci(trimmed, "scruples:"))
+        .or_else(|| nostrblue_protocol::wallet_uri::strip_ascii_prefix_ci(trimmed, "xsl:"))
+        .ok_or_else(|| "URI must start with 'scruple:', 'scruples:', or 'xsl:'.".to_string())?;
+    let rest = rest.strip_prefix("//").unwrap_or(rest);
     let (addr_part, query_opt) = match rest.split_once('?') {
         Some((a, q)) => (a, Some(q)),
         None => (rest, None),
@@ -256,15 +257,19 @@ pub fn parse_payment_uri(input: &str) -> Result<ScruplePaymentUri, String> {
     let mut memo: Option<String> = None;
 
     if let Some(query) = query_opt {
-        for pair in query.split('&') {
-            if let Some((k, v)) = pair.split_once('=') {
-                if k.eq_ignore_ascii_case("amount") && !v.trim().is_empty() {
-                    amount_grains = Some(parse_xsl_decimal_to_grains(v.trim())?);
-                } else if (k.eq_ignore_ascii_case("memo") || k.eq_ignore_ascii_case("label"))
-                    && !v.trim().is_empty()
-                {
-                    memo = Some(v.trim().to_string());
-                }
+        for (k, v) in nostrblue_protocol::scruple_uri::parse_scruple_uri_query_pairs(query) {
+            let val = v.trim();
+            if val.is_empty() {
+                continue;
+            }
+            if k.eq_ignore_ascii_case("amount") {
+                amount_grains = Some(parse_xsl_decimal_to_grains(val)?);
+            } else if (k.eq_ignore_ascii_case("memo")
+                || k.eq_ignore_ascii_case("label")
+                || k.eq_ignore_ascii_case("message"))
+                && memo.is_none()
+            {
+                memo = nostrblue_protocol::scruple_uri::sanitize_uri_memo(&v);
             }
         }
     }
@@ -409,15 +414,15 @@ pub fn extract_scruple_chat_hints(messages: &[&str]) -> ScrupleChatHints {
             if tok.is_empty() {
                 continue;
             }
-            if tok.starts_with("scashA") && tok.len() >= 16 {
+            let stripped_tok = nostrblue_protocol::scruple_types::strip_token_uri_prefix(tok);
+            if stripped_tok.starts_with("scashA") && stripped_tok.len() >= 16 {
                 hints.has_ecash_token = true;
                 continue;
             }
-            if tok.len() >= 10
-                && tok
-                    .as_bytes()
-                    .get(..8)
-                    .is_some_and(|head| head.eq_ignore_ascii_case(b"scruple:"))
+            if nostrblue_protocol::wallet_uri::strip_ascii_prefix_ci(tok, "scruple:").is_some()
+                || nostrblue_protocol::wallet_uri::strip_ascii_prefix_ci(tok, "scruples:")
+                    .is_some()
+                || nostrblue_protocol::wallet_uri::strip_ascii_prefix_ci(tok, "xsl:").is_some()
             {
                 if let Ok(uri) = parse_payment_uri(tok) {
                     if !hints
@@ -603,5 +608,38 @@ mod tests {
         assert_eq!(hints.addresses.len(), 1);
         assert_eq!(hints.txids, vec![txid]);
         assert!(hints.has_ecash_token);
+    }
+
+    #[test]
+    fn parse_payment_uri_percent_decodes_memo_and_supports_case_insensitive_schemes() {
+        let addr = ScrupleAddress::from_hash_bytes(
+            ScrupleNetwork::Mainnet,
+            ScrupleAddressKind::SingleKeyV1,
+            &[0x22u8; 32],
+        )
+        .unwrap();
+
+        let uri = format!(
+            "ScRuPlE:{}?AMOUNT=3.25&MEMO=Coffee%20%26%20Tea%0D%0A",
+            addr.bech32m
+        );
+        let parsed = parse_payment_uri(&uri).unwrap();
+        assert_eq!(parsed.amount_grains, Some(325_000_000));
+        assert_eq!(parsed.memo.as_deref(), Some("Coffee & Tea"));
+
+        let label_uri = format!("XSL:{}?LABEL=Mostro+Order+%2342", addr.bech32m);
+        let parsed_label = parse_payment_uri(&label_uri).unwrap();
+        assert_eq!(parsed_label.memo.as_deref(), Some("Mostro Order #42"));
+
+        let scruples_uri = format!(
+            "scruples:{}?memo={}",
+            addr.bech32m,
+            "a".repeat(300)
+        );
+        let parsed_capped = parse_payment_uri(&scruples_uri).unwrap();
+        assert_eq!(
+            parsed_capped.memo.as_deref().map(str::len),
+            Some(nostrblue_protocol::scruple_types::MAX_MEMO_LEN)
+        );
     }
 }

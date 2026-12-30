@@ -8,8 +8,8 @@
 use dioxus::prelude::*;
 use nostr::prelude::PublicKey;
 use nostrblue_protocol::cashu_types::{
-    decode_cashu_token_offline, CashuCurrencyUnit, CashuProofDto, CashuWorkerRequest,
-    CashuWorkerResponse,
+    decode_cashu_token_offline, format_cashu_amount, is_auth_unit, normalize_cashu_unit,
+    CashuCurrencyUnit, CashuProofDto, CashuWorkerRequest, CashuWorkerResponse,
 };
 pub use nostrblue_protocol::nips::cashu_req::{
     CashuPaymentRequest as PaymentRequest, CashuSupportedMethod as SupportedMethod,
@@ -27,7 +27,7 @@ use super::internal::{
     build_preserved_non_unspent_tokens, collect_p2pk_signing_keys_hex, ensure_mint_in_engine,
     get_non_spent_proofs_for_mint, safe_nip09_deletion_event_ids, snapshot_mint_event_secrets,
 };
-use super::mint_mgmt::{get_mint_spendable_balance, get_mints};
+use super::mint_mgmt::{get_mint_unit_spendable_balance, get_mints};
 use super::proofs::{dto_to_proof_data, proof_data_to_dto, register_proofs_in_event_map};
 use crate::stores::subscription_manager::{ReqWatcher, SubTarget, WatchEnd};
 use super::signals::{
@@ -109,7 +109,7 @@ fn parse_incoming_payment_payload(raw: &str) -> Result<IncomingPaymentPayload, S
     Ok(IncomingPaymentPayload::Legacy(legacy))
 }
 
-/// Create a payment request (NUT-18)
+/// Create a payment request (NUT-18, default `"sat"` unit).
 ///
 /// Returns the request string (creqA...) and optionally NostrPaymentWaitInfo
 /// if Nostr transport is enabled.
@@ -118,9 +118,25 @@ pub async fn create_payment_request(
     description: Option<String>,
     use_nostr_transport: bool,
 ) -> Result<(String, Option<NostrPaymentWaitInfo>), String> {
+    create_payment_request_unit(amount, "sat", description, use_nostr_transport).await
+}
+
+/// Create a payment request (NUT-18) for any spendable currency unit
+/// (e.g. `"sat"`, `"usd"`, `"eur"`, `"msat"`).
+pub async fn create_payment_request_unit(
+    amount: Option<u64>,
+    unit: &str,
+    description: Option<String>,
+    use_nostr_transport: bool,
+) -> Result<(String, Option<NostrPaymentWaitInfo>), String> {
     use nostr::nips::nip19::ToBech32;
+    let norm_unit = normalize_cashu_unit(unit);
+    if is_auth_unit(&norm_unit) {
+        return Err("NUT-22 auth unit cannot be requested via NUT-18".to_string());
+    }
     log::info!(
-        "Creating payment request: amount={:?}, nostr={}",
+        "Creating {} payment request: amount={:?}, nostr={}",
+        norm_unit,
         amount,
         use_nostr_transport
     );
@@ -156,7 +172,7 @@ pub async fn create_payment_request(
                 pubkey: keys.public_key(),
                 expected_amount: amount,
                 accepted_mints: mints.iter().map(|m| normalize_mint_url(m)).collect(),
-                unit: CashuCurrencyUnit::Sat,
+                unit: CashuCurrencyUnit::from_unit_str(&norm_unit),
             };
             (vec![transport], Some(wait_info))
         } else {
@@ -166,7 +182,7 @@ pub async fn create_payment_request(
     let request = PaymentRequest {
         payment_id: Some(request_id.clone()),
         amount,
-        unit: Some("sat".to_string()),
+        unit: Some(norm_unit),
         single_use: Some(true),
         mints: mint_urls,
         mint_preferred: None,
@@ -272,12 +288,13 @@ fn validate_incoming_payment_payload(
             .checked_add(amt)
             .ok_or_else(|| "Payment payload amount overflow".to_string())?;
     }
-    if let Some(min_sats) = expected_amount
-        && gross_amount < min_sats
+    if let Some(min_amount) = expected_amount
+        && gross_amount < min_amount
     {
         return Err(format!(
-            "Payment payload amount {} sats is below requested {} sats",
-            gross_amount, min_sats
+            "Payment payload amount {} is below requested {}",
+            format_cashu_amount(gross_amount, expected_unit.as_str()),
+            format_cashu_amount(min_amount, expected_unit.as_str())
         ));
     }
     Ok(gross_amount)
@@ -327,12 +344,13 @@ fn validate_incoming_payment(
                     mint_norm
                 ));
             }
-            if let Some(min_sats) = expected_amount
-                && decoded.total_amount < min_sats
+            if let Some(min_amount) = expected_amount
+                && decoded.total_amount < min_amount
             {
                 return Err(format!(
-                    "Payment payload amount {} sats is below requested {} sats",
-                    decoded.total_amount, min_sats
+                    "Payment payload amount {} is below requested {}",
+                    format_cashu_amount(decoded.total_amount, expected_unit.as_str()),
+                    format_cashu_amount(min_amount, expected_unit.as_str())
                 ));
             }
             Ok(decoded.total_amount)
@@ -360,13 +378,14 @@ fn parse_nostr_transport_target(transport: &Transport) -> Result<(PublicKey, Vec
         ));
     };
     for tag in &transport.tags {
-        if tag.len() >= 2
-            && (tag[0] == "r" || tag[0] == "relay")
-            && let Ok(parsed_url) = nostr::types::url::RelayUrl::parse(tag[1].trim())
-        {
-            let url_str = parsed_url.to_string();
-            if !relays.contains(&url_str) {
-                relays.push(url_str);
+        if tag.len() >= 2 && (tag[0] == "r" || tag[0] == "relay") {
+            for raw_relay in &tag[1..] {
+                if let Ok(parsed_url) = nostr::types::url::RelayUrl::parse(raw_relay.trim()) {
+                    let url_str = parsed_url.to_string();
+                    if !relays.contains(&url_str) {
+                        relays.push(url_str);
+                    }
+                }
             }
         }
     }
@@ -387,8 +406,8 @@ async fn resolve_nostr_transport_relays(
         let filter = nostr::prelude::Filter::new()
             .author(pubkey)
             .kinds([
-                nostr::prelude::Kind::from(10050),
-                nostr::prelude::Kind::from(10002),
+                nostr::prelude::Kind::InboxRelays,
+                nostr::prelude::Kind::RelayList,
             ]);
         if let Ok(events) = crate::stores::relay::nip65::fetch_events_from_indexers(
             &client,
@@ -399,8 +418,12 @@ async fn resolve_nostr_transport_relays(
         {
             if let Some(dm_event) = events
                 .iter()
-                .filter(|e| e.kind == nostr::prelude::Kind::from(10050))
-                .max_by_key(|e| e.created_at)
+                .filter(|e| {
+                    e.kind == nostr::prelude::Kind::InboxRelays
+                        && e.pubkey == pubkey
+                        && e.verify().is_ok()
+                })
+                .max_by_key(|e| (e.created_at, std::cmp::Reverse(e.id)))
             {
                 let dm_relays = crate::stores::relay::nip65::parse_dm_relay_list(dm_event);
                 if !dm_relays.is_empty() {
@@ -409,8 +432,12 @@ async fn resolve_nostr_transport_relays(
             }
             if let Some(nip65_event) = events
                 .iter()
-                .filter(|e| e.kind == nostr::prelude::Kind::from(10002))
-                .max_by_key(|e| e.created_at)
+                .filter(|e| {
+                    e.kind == nostr::prelude::Kind::RelayList
+                        && e.pubkey == pubkey
+                        && e.verify().is_ok()
+                })
+                .max_by_key(|e| (e.created_at, std::cmp::Reverse(e.id)))
             {
                 let read_relays: Vec<String> =
                     crate::stores::relay::nip65::parse_relay_list_event(nip65_event)
@@ -447,9 +474,11 @@ fn select_payment_mint(
     request_mints: &[String],
     mint_preferred: Option<bool>,
     supported_methods: &[SupportedMethod],
-    mint_sat_melt_methods: &HashMap<String, Vec<String>>,
+    mint_unit_melt_methods: &HashMap<String, Vec<String>>,
     base_amount: u64,
+    unit: &str,
 ) -> Result<SelectedPaymentMint, String> {
+    let norm_unit = normalize_cashu_unit(unit);
     let is_strict_mints = !request_mints.is_empty() && mint_preferred != Some(true);
     let mut funded: Vec<(bool, u64, u64, String)> = Vec::new();
     let mut underfunded_best: Option<(bool, u64, u64, String)> = None;
@@ -464,7 +493,7 @@ fn select_payment_mint(
         let method_fee = if supported_methods.is_empty() {
             0u64
         } else {
-            let Some(mint_methods) = mint_sat_melt_methods.get(&mint_norm) else {
+            let Some(mint_methods) = mint_unit_melt_methods.get(&mint_norm) else {
                 continue;
             };
             let matching_fees: Vec<u64> = supported_methods
@@ -519,19 +548,19 @@ fn select_payment_mint(
         let required = base_amount.saturating_add(method_fee);
         if method_fee > 0 {
             return Err(format!(
-                "Insufficient spendable balance at {}. Have: {} sats, need: {} sats ({} + {} method fee)",
+                "Insufficient spendable balance at {}. Have: {}, need: {} ({} + {} method fee)",
                 shorten_url(&mint_url, 30),
-                balance,
-                required,
-                base_amount,
-                method_fee,
+                format_cashu_amount(balance, &norm_unit),
+                format_cashu_amount(required, &norm_unit),
+                format_cashu_amount(base_amount, &norm_unit),
+                format_cashu_amount(method_fee, &norm_unit),
             ));
         }
         return Err(format!(
-            "Insufficient spendable balance at {}. Have: {} sats, need: {} sats",
+            "Insufficient spendable balance at {}. Have: {}, need: {}",
             shorten_url(&mint_url, 30),
-            balance,
-            required,
+            format_cashu_amount(balance, &norm_unit),
+            format_cashu_amount(required, &norm_unit),
         ));
     }
 
@@ -545,8 +574,12 @@ fn select_payment_mint(
     Err("No compatible mint found. You don't have tokens from any of the accepted mints.".to_string())
 }
 
-/// Fetch NUT-05 supported melt method names (for unit `"sat"`) for each candidate mint.
-async fn fetch_mint_sat_melt_methods(mints: &[String]) -> HashMap<String, Vec<String>> {
+/// Fetch NUT-05 supported melt method names for a specific `unit` on each candidate mint.
+async fn fetch_mint_unit_melt_methods(
+    mints: &[String],
+    unit: &str,
+) -> HashMap<String, Vec<String>> {
+    let norm_unit = normalize_cashu_unit(unit);
     let mut map = HashMap::new();
     for mint in mints {
         let norm = normalize_mint_url(mint);
@@ -561,13 +594,14 @@ async fn fetch_mint_sat_melt_methods(mints: &[String]) -> HashMap<String, Vec<St
             })
             .await
         {
+            super::signals::set_mint_capabilities(&norm, &info);
             let mut methods: Vec<String> = info
                 .melt_methods
                 .into_iter()
-                .filter(|(_, unit)| unit == "sat")
+                .filter(|(_, u)| normalize_cashu_unit(u) == norm_unit)
                 .map(|(method, _)| method)
                 .collect();
-            if methods.is_empty() && info.supported_nuts.contains(&5) {
+            if methods.is_empty() && norm_unit == "sat" && info.supported_nuts.contains(&5) {
                 methods.push("bolt11".to_string());
                 if info.supports_bolt12_melt {
                     methods.push("bolt12".to_string());
@@ -583,19 +617,24 @@ async fn fetch_mint_sat_melt_methods(mints: &[String]) -> HashMap<String, Vec<St
     }
     map
 }
-/// Build the kind-14 rumor that carries the payment payload inside a gift wrap.
-///
-/// NIP-59 requires the rumor to be authored by the *sender*: the receiver
-/// checks `rumor.pubkey == seal.pubkey`, and the seal is signed by the
-/// sender's ephemeral key. `sender` must therefore be exactly the key that
-/// signs the gift wrap; authoring it with the recipient's key makes every
-/// conforming client reject the payment.
-fn build_payment_rumor(payload_json: String, sender: PublicKey) -> nostr::event::UnsignedEvent {
-    use nostr::event::FinalizeUnsignedEvent;
-    let mut rumor = nostr::event::EventBuilder::new(nostr::event::Kind::from_u16(14), payload_json)
-        .finalize_unsigned(sender);
-    rumor.ensure_id();
-    rumor
+/// Build a NIP-17 gift-wrapped payment event (`Kind::GiftWrap`) carrying a
+/// `Kind::PrivateDirectMessage` (14) rumor with the receiver's `p` tag,
+/// authored and sealed by the sender's ephemeral keypair.
+fn build_payment_gift_wrap(
+    receiver: PublicKey,
+    payload_json: String,
+    ephemeral_keys: &nostr::key::Keys,
+) -> Result<nostr::event::Event, String> {
+    use nostr::event::FinalizeEvent;
+    nostr::nips::nip17::PrivateDirectMessageBuilder::new(receiver, payload_json)
+        .finalize(ephemeral_keys)
+        .map_err(|e| format!("Failed to build gift wrap: {e}"))
+}
+
+/// Whether an unwrapped NIP-59 rumor carries a NIP-17 private direct message
+/// (`Kind::PrivateDirectMessage`, kind 14).
+fn is_payment_rumor_kind(kind: nostr::event::Kind) -> bool {
+    kind == nostr::event::Kind::PrivateDirectMessage
 }
 /// Pay a payment request
 ///
@@ -606,19 +645,22 @@ pub async fn pay_payment_request(
 ) -> Result<u64, String> {
     log::info!("Paying payment request");
     let request = parse_payment_request(&request_string)?;
-    if let Some(ref unit) = request.unit
-        && !unit.eq_ignore_ascii_case("sat")
-    {
-        return Err(format!(
-            "Unsupported payment request unit '{}': only 'sat' is supported",
-            unit
-        ));
-    }
-    if request.nut10.is_some() {
+    let req_unit = request
+        .unit
+        .as_deref()
+        .map(normalize_cashu_unit)
+        .unwrap_or_else(|| "sat".to_string());
+    if is_auth_unit(&req_unit) {
         return Err(
-            "Payment requests with NUT-10 spending conditions are not supported yet".to_string(),
+            "Unsupported payment request unit 'auth': NUT-22 auth proofs cannot be spent"
+                .to_string(),
         );
     }
+    let spending_conditions = request
+        .nut10
+        .as_ref()
+        .map(nostrblue_protocol::cashu_types::nut10_request_to_spending_conditions)
+        .transpose()?;
     let amount: u64 = match (request.amount, custom_amount) {
         (Some(amt), _) => amt,
         (None, Some(amt)) => amt,
@@ -667,34 +709,35 @@ pub async fn pay_payment_request(
     let our_mints = get_mints();
     let our_mints_with_balances: Vec<(String, u64)> = our_mints
         .iter()
-        .map(|m| (m.clone(), get_mint_spendable_balance(m)))
+        .map(|m| (m.clone(), get_mint_unit_spendable_balance(m, &req_unit)))
         .collect();
-    let mint_sat_melt_methods = if request.supported_methods.is_empty() {
+    let mint_unit_melt_methods = if request.supported_methods.is_empty() {
         HashMap::new()
     } else {
-        fetch_mint_sat_melt_methods(&our_mints).await
+        fetch_mint_unit_melt_methods(&our_mints, &req_unit).await
     };
     let selected = select_payment_mint(
         &our_mints_with_balances,
         &request.mints,
         request.mint_preferred,
         &request.supported_methods,
-        &mint_sat_melt_methods,
+        &mint_unit_melt_methods,
         amount,
+        &req_unit,
     )?;
     let mint_url = selected.mint_url;
     let send_amount = selected.total_amount;
     if selected.method_fee > 0 {
         log::info!(
-            "Applying NUT-18 per-method fee of {} sats on unlisted mint {} (total {} sats)",
-            selected.method_fee,
+            "Applying NUT-18 per-method fee of {} on unlisted mint {} (total {})",
+            format_cashu_amount(selected.method_fee, &req_unit),
             mint_url,
-            send_amount
+            format_cashu_amount(send_amount, &req_unit)
         );
     }
     let _lock = try_acquire_mint_lock(&mint_url)
         .ok_or_else(|| format!("Another operation is in progress for mint: {}", mint_url))?;
-    let event_secrets_before = snapshot_mint_event_secrets(&mint_url, "sat");
+    let event_secrets_before = snapshot_mint_event_secrets(&mint_url, &req_unit);
     let event_ids_to_delete: Vec<String> = event_secrets_before
         .iter()
         .map(|(id, _)| id.clone())
@@ -702,11 +745,11 @@ pub async fn pay_payment_request(
     let all_proofs: Vec<CashuProofDto> = {
         let store = WALLET_TOKENS.resolve();
         let data = store.data();
-        let tokens = data.read();
+        let tokens = data.peek();
         let mut all_proofs = Vec::new();
         for token in tokens
             .iter()
-            .filter(|t| mint_matches(&t.mint, &mint_url) && t.unit == "sat")
+            .filter(|t| mint_matches(&t.mint, &mint_url) && normalize_cashu_unit(&t.unit) == req_unit)
         {
             for proof in &token.proofs {
                 if proof.state == super::types::ProofState::Unspent {
@@ -717,16 +760,18 @@ pub async fn pay_payment_request(
         all_proofs
     };
     ensure_mint_in_engine(&mint_url).await?;
+    let signing_keys_hex = super::internal::collect_p2pk_signing_keys_hex();
+    let exact_amount = spending_conditions.is_some();
     let send_res = match engine_client::call_cashu_engine_str(CashuWorkerRequest::SendTokens {
         mint_url: mint_url.clone(),
-        unit: "sat".to_string(),
+        unit: req_unit.clone(),
         amount: send_amount,
         proofs: all_proofs,
-        conditions: None,
-        signing_keys_hex: vec![],
+        conditions: spending_conditions,
+        signing_keys_hex,
         use_p2bk: false,
         include_fee: true,
-        exact_amount: false,
+        exact_amount,
         memo: None,
         rebind_saga_operation: true,
     })
@@ -734,6 +779,21 @@ pub async fn pay_payment_request(
     {
         CashuWorkerResponse::SendResult { result } => result,
         other => return Err(format!("Unexpected response preparing payment send: {other:?}")),
+    };
+    let actual_sent: u64 = send_res
+        .sent_proofs
+        .iter()
+        .map(|p| p.amount)
+        .fold(0u64, u64::saturating_add);
+    let effective_swap_fee = if send_res.swap_fee_sats > 0 || send_res.send_fee_sats > 0 {
+        send_res.swap_fee_sats
+    } else {
+        send_res.fee_sats
+    };
+    let history_outflow = if actual_sent > 0 {
+        actual_sent.saturating_add(effective_swap_fee)
+    } else {
+        send_amount
     };
     let operation_id = send_res.operation_id;
 
@@ -765,7 +825,7 @@ pub async fn pay_payment_request(
             id: request.payment_id.clone(),
             memo: None,
             mint: mint_url.clone(),
-            unit: "sat".to_string(),
+            unit: req_unit.clone(),
             proofs: payload_proofs,
         };
         let token_proof_secrets: Vec<String> = send_res
@@ -789,14 +849,8 @@ pub async fn pay_payment_request(
                 let send_res: Result<(), String> = async {
                     let payload_json = serde_json::to_string(&payload)
                         .map_err(|e| format!("Failed to serialize payload: {}", e))?;
-                    let rumor = build_payment_rumor(payload_json, ephemeral_keys.public_key());
-                    let gift_wrap = {
-                        use nostr::event::FinalizeEventAsync;
-                        nostr::nips::nip59::GiftWrapBuilder::new(*pubkey, rumor)
-                            .finalize_async(&ephemeral_keys)
-                            .await
-                            .map_err(|e| format!("Failed to send gift wrap: {}", e))?
-                    };
+                    let gift_wrap =
+                        build_payment_gift_wrap(*pubkey, payload_json, &ephemeral_keys)?;
                     #[allow(
                         clippy::disallowed_methods,
                         reason = "ephemeral client with a throwaway key; the publish queue signs with the user's signer"
@@ -817,7 +871,7 @@ pub async fn pay_payment_request(
                     Ok(())
                 }
                 .await;
-                client.disconnect().await;
+                client.shutdown().await;
                 send_res?;
             }
             ValidatedTransport::HttpPost(target_url) => {
@@ -863,10 +917,13 @@ pub async fn pay_payment_request(
             })
             .await
             {
-                Ok(CashuWorkerResponse::U64 { value: reclaimed }) => {
+                Ok(CashuWorkerResponse::RevokedSend {
+                    reclaimed_amount,
+                    unit,
+                }) => {
                     log::info!(
-                        "Reclaimed {} sats via revoke_send after failed payment transport",
-                        reclaimed
+                        "Reclaimed {} via revoke_send after failed payment transport",
+                        format_cashu_amount(reclaimed_amount, &unit)
                     );
                     if !registered_pending_secrets.is_empty() {
                         super::proofs::remove_from_pending_at_mint(&registered_pending_secrets);
@@ -895,7 +952,9 @@ pub async fn pay_payment_request(
     // BOTH success and revoke/failure paths (`SendTokens` created change proofs and
     // `RevokeSend` swaps reclaimed proofs into brand-new unspent secrets), while
     // preserving any non-unspent proofs and never NIP-09 deleting protected events.
-    let non_spent = get_non_spent_proofs_for_mint(&mint_url, CashuCurrencyUnit::Sat).await?;
+    let non_spent =
+        get_non_spent_proofs_for_mint(&mint_url, CashuCurrencyUnit::from_unit_str(&req_unit))
+            .await?;
     let retained_secrets: std::collections::HashSet<String> = non_spent
         .unspent
         .iter()
@@ -913,7 +972,7 @@ pub async fn pay_payment_request(
         );
         match super::events::publish_token_event(
             &mint_url,
-            "sat",
+            &req_unit,
             &keep_proof_data,
             del_candidates,
             None,
@@ -952,7 +1011,7 @@ pub async fn pay_payment_request(
     {
         let mut replacement_tokens = build_preserved_non_unspent_tokens(
             &mint_url,
-            "sat",
+            &req_unit,
             &event_secrets_before,
             &non_spent.non_unspent,
             &non_spent.protected_secrets,
@@ -964,7 +1023,7 @@ pub async fn pay_payment_request(
             replacement_tokens.push(TokenData {
                 event_id,
                 mint: mint_url.clone(),
-                unit: "sat".to_string(),
+                unit: req_unit.clone(),
                 proofs: keep_proof_data,
                 created_at: crate::platform::timestamp::now_secs(),
             });
@@ -993,9 +1052,10 @@ pub async fn pay_payment_request(
         .into_iter()
         .filter(|id| super::events::is_published_nip60_event_id(id))
         .collect();
-    if let Err(e) = super::lightning::create_history_event_with_type(
+    if let Err(e) = super::lightning::create_history_event_with_type_and_unit(
         "out",
-        send_amount,
+        history_outflow,
+        &req_unit,
         created_ids,
         destroyed_ids,
         Some("payment_request_pay"),
@@ -1005,7 +1065,10 @@ pub async fn pay_payment_request(
     {
         log::warn!("Failed to create payment request pay history event: {}", e);
     }
-    log::info!("Payment request paid: {} sats", send_amount);
+    log::info!(
+        "Payment request paid: {}",
+        format_cashu_amount(send_amount, &req_unit)
+    );
     Ok(send_amount)
 }
 /// Wait for a Nostr payment for a created request
@@ -1031,7 +1094,9 @@ pub async fn wait_for_nostr_payment(request_id: String, timeout_secs: u64) -> Re
     )
     .await
     .map_err(|e| format!("Failed to init payment listener: {e}"))?;
-    let filter = Filter::new().pubkey(wait_info.pubkey);
+    // Filter strictly on Kind::GiftWrap; do NOT set `.since(now)` because
+    // NIP-59 randomizes gift-wrap timestamps up to 48 hours into the past.
+    let filter = Filter::new().kind(Kind::GiftWrap).pubkey(wait_info.pubkey);
     // The REQ for the payment, its listener attached before the REQ goes
     // out. Nothing is left open if the subscribe fails.
     let mut payment_watch = match ReqWatcher::open(
@@ -1044,7 +1109,7 @@ pub async fn wait_for_nostr_payment(request_id: String, timeout_secs: u64) -> Re
     {
         Ok(w) => w,
         Err(e) => {
-            client.disconnect().await;
+            client.shutdown().await;
             return Err(format!("Failed to subscribe: {e}"));
         }
     };
@@ -1074,6 +1139,14 @@ pub async fn wait_for_nostr_payment(request_id: String, timeout_secs: u64) -> Re
                     match crate::stores::signer::unwrap_gift_wrap_typed(&keys, &event, true).await {
                         Ok(unwrapped) => {
                             let rumor = unwrapped.rumor;
+                            if !is_payment_rumor_kind(rumor.kind) {
+                                log::debug!(
+                                    "Ignoring gift-wrapped rumor with unexpected kind {} (expected {})",
+                                    rumor.kind.as_u16(),
+                                    Kind::PrivateDirectMessage.as_u16()
+                                );
+                                return None;
+                            }
                             match parse_incoming_payment_payload(&rumor.content) {
                                 Ok(incoming) => {
                                     if let Err(reason) = validate_incoming_payment(
@@ -1089,11 +1162,13 @@ pub async fn wait_for_nostr_payment(request_id: String, timeout_secs: u64) -> Re
                                     match incoming {
                                         IncomingPaymentPayload::Legacy(payload) => {
                                             log::info!(
-                                                "Received legacy payment payload: {} proofs",
-                                                payload.proofs.len()
+                                                "Received legacy payment payload: {} proofs ({})",
+                                                payload.proofs.len(),
+                                                expected_unit.as_str()
                                             );
                                             match receive_payment_proofs(
                                                 &payload.mint,
+                                                expected_unit.as_str(),
                                                 payload.proofs,
                                                 payload.memo,
                                             )
@@ -1141,7 +1216,7 @@ pub async fn wait_for_nostr_payment(request_id: String, timeout_secs: u64) -> Re
         .await;
     // The REQ and ephemeral relay connections are closed here whatever happened.
     payment_watch.close().await;
-    client.disconnect().await;
+    client.shutdown().await;
 
     if !PENDING_PAYMENT_REQUESTS
         .lock()
@@ -1152,8 +1227,10 @@ pub async fn wait_for_nostr_payment(request_id: String, timeout_secs: u64) -> Re
     }
     match (paid, end) {
         (Some(amount), _) => {
-            *PAYMENT_REQUEST_PROGRESS.write() =
-                Some(PaymentRequestProgress::Received { amount });
+            *PAYMENT_REQUEST_PROGRESS.write() = Some(PaymentRequestProgress::Received {
+                amount,
+                unit: normalize_cashu_unit(wait_info.unit.as_str()),
+            });
             PENDING_PAYMENT_REQUESTS
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1188,11 +1265,21 @@ pub async fn wait_for_nostr_payment(request_id: String, timeout_secs: u64) -> Re
 /// pre-injecting them as local `Unspent` proofs.
 async fn receive_payment_proofs(
     mint_url: &str,
+    unit: &str,
     raw_proofs: Vec<serde_json::Value>,
     memo: Option<String>,
 ) -> Result<u64, String> {
     let mint_url = normalize_mint_url(mint_url);
-    log::info!("Receiving {} proofs from {}", raw_proofs.len(), mint_url);
+    let norm_unit = normalize_cashu_unit(unit);
+    if is_auth_unit(&norm_unit) {
+        return Err("NUT-22 auth proofs cannot be received into the spendable wallet".to_string());
+    }
+    log::info!(
+        "Receiving {} {} proofs from {}",
+        raw_proofs.len(),
+        norm_unit,
+        mint_url
+    );
     let _lock = try_acquire_mint_lock(&mint_url)
         .ok_or_else(|| format!("Another operation is in progress for mint: {}", mint_url))?;
     ensure_mint_in_engine(&mint_url).await?;
@@ -1203,7 +1290,7 @@ async fn receive_payment_proofs(
     let signing_keys_hex = collect_p2pk_signing_keys_hex();
     let res = match engine_client::call_cashu_engine_str(CashuWorkerRequest::ReceiveProofsJson {
         mint_url: mint_url.clone(),
-        unit: "sat".to_string(),
+        unit: norm_unit.clone(),
         proofs_json,
         signing_keys_hex,
         preimages: vec![],
@@ -1218,12 +1305,12 @@ async fn receive_payment_proofs(
             ));
         }
     };
-    let net_sats = res.amount;
+    let net_amount = res.amount;
     let new_proofs: Vec<ProofData> = res.new_proofs.iter().map(dto_to_proof_data).collect();
     if !new_proofs.is_empty() {
         let event_id = match super::events::publish_token_event(
             &mint_url,
-            "sat",
+            &norm_unit,
             &new_proofs,
             vec![],
             None,
@@ -1233,8 +1320,8 @@ async fn receive_payment_proofs(
             Ok(id) => id,
             Err(e) => {
                 log::warn!(
-                    "Failed to publish NIP-60 event for received payment request ({} sats): {}. Storing pending placeholder for orphan sync.",
-                    net_sats,
+                    "Failed to publish NIP-60 event for received payment request ({}): {}. Storing pending placeholder for orphan sync.",
+                    format_cashu_amount(net_amount, &norm_unit),
                     e
                 );
                 format!("pending_{}", uuid::Uuid::new_v4())
@@ -1247,15 +1334,16 @@ async fn receive_payment_proofs(
             tokens.push(TokenData {
                 event_id: event_id.clone(),
                 mint: mint_url.clone(),
-                unit: "sat".to_string(),
+                unit: norm_unit.clone(),
                 proofs: new_proofs.clone(),
                 created_at: crate::platform::timestamp::now_secs(),
             });
-            register_proofs_in_event_map(&event_id, &new_proofs);
         }
-        if let Err(e) = super::lightning::create_history_event_with_type(
+        register_proofs_in_event_map(&event_id, &new_proofs);
+        if let Err(e) = super::lightning::create_history_event_with_type_and_unit(
             "in",
-            net_sats,
+            net_amount,
+            &norm_unit,
             if super::events::is_published_nip60_event_id(&event_id) {
                 vec![event_id]
             } else {
@@ -1271,8 +1359,11 @@ async fn receive_payment_proofs(
         }
     }
     super::signals::update_wallet_balances();
-    log::info!("Received {} sats (net) from payment request", net_sats);
-    Ok(net_sats)
+    log::info!(
+        "Received {} (net) from payment request",
+        format_cashu_amount(net_amount, &norm_unit)
+    );
+    Ok(net_amount)
 }
 /// Cancel waiting for a payment request
 pub fn cancel_payment_request(request_id: &str) {
@@ -1285,23 +1376,72 @@ pub fn cancel_payment_request(request_id: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_payment_rumor, payment_transport_url_error};
+    use super::{build_payment_gift_wrap, is_payment_rumor_kind, payment_transport_url_error};
+    use nostr::event::Kind;
     use nostr::key::Keys;
 
     #[test]
-    fn payment_rumor_is_authored_by_the_sender_not_the_recipient() {
+    fn payment_gift_wrap_produces_nip17_rumor_with_sender_and_receiver_p_tag() {
         let sender = Keys::generate();
         let recipient = Keys::generate();
-        let rumor = build_payment_rumor("{\"id\":\"req\"}".to_string(), sender.public_key());
-        // NIP-59: a receiver accepts the rumor only if `rumor.pubkey` equals the
-        // seal's pubkey, and the seal is signed by the sender's ephemeral key.
-        assert_eq!(rumor.pubkey, sender.public_key());
-        assert_ne!(rumor.pubkey, recipient.public_key());
-        assert_eq!(rumor.kind, nostr::event::Kind::from_u16(14));
-        assert_eq!(rumor.content, "{\"id\":\"req\"}");
+        let gift_wrap = build_payment_gift_wrap(
+            recipient.public_key(),
+            "{\"id\":\"req\"}".to_string(),
+            &sender,
+        )
+        .expect("build NIP-17 gift wrap");
+
+        assert_eq!(gift_wrap.kind, Kind::GiftWrap);
+        assert!(gift_wrap.verify().is_ok());
+
+        let unwrapped = nostr::nips::nip59::extract_rumor(&recipient, &gift_wrap)
+            .expect("recipient must unwrap NIP-17 gift wrap");
+        // NIP-59: receiver verifies `rumor.pubkey == seal.pubkey == sender`.
+        assert_eq!(unwrapped.sender, sender.public_key());
+        assert_eq!(unwrapped.rumor.pubkey, sender.public_key());
+        assert_ne!(unwrapped.rumor.pubkey, recipient.public_key());
+        // NIP-17: rumor must be Kind::PrivateDirectMessage (14) and tag receiver `p`.
+        assert_eq!(unwrapped.rumor.kind, Kind::PrivateDirectMessage);
+        assert!(is_payment_rumor_kind(unwrapped.rumor.kind));
+        assert!(!is_payment_rumor_kind(Kind::TextNote));
         assert!(
-            rumor.id.is_some(),
+            unwrapped
+                .rumor
+                .tags
+                .public_keys()
+                .any(|pk| pk == recipient.public_key()),
+            "NIP-17 rumor must contain receiver `p` tag"
+        );
+        assert_eq!(unwrapped.rumor.content, "{\"id\":\"req\"}");
+        assert!(
+            unwrapped.rumor.id.is_some(),
             "rumor id must be computed before wrapping"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn payment_gift_wrap_unwraps_via_runtime_typed_unwrapper() {
+        let sender = Keys::generate();
+        let recipient = Keys::generate();
+        let gift_wrap = build_payment_gift_wrap(
+            recipient.public_key(),
+            "{\"id\":\"req-async\"}".to_string(),
+            &sender,
+        )
+        .expect("build NIP-17 gift wrap");
+
+        let unwrapped = crate::stores::signer::unwrap_gift_wrap_typed(&recipient, &gift_wrap, true)
+            .await
+            .expect("unwrap_gift_wrap_typed must accept NIP-17 payment gift wrap");
+        assert_eq!(unwrapped.rumor.kind, Kind::PrivateDirectMessage);
+        assert_eq!(unwrapped.rumor.pubkey, sender.public_key());
+        assert!(
+            unwrapped
+                .rumor
+                .tags
+                .public_keys()
+                .any(|pk| pk == recipient.public_key())
         );
     }
 
@@ -1491,6 +1631,7 @@ mod tests {
             &[],
             &HashMap::new(),
             200,
+            "sat",
         )
         .is_err());
 
@@ -1502,6 +1643,7 @@ mod tests {
             &[],
             &HashMap::new(),
             50,
+            "sat",
         )
         .expect("prefers listed mint when funded");
         assert_eq!(sel_pref.mint_url, mint_a);
@@ -1515,6 +1657,7 @@ mod tests {
             &[],
             &HashMap::new(),
             200,
+            "sat",
         )
         .expect("falls back to unlisted mint when mp=true");
         assert_eq!(sel_fallback.mint_url, mint_b);
@@ -1543,6 +1686,7 @@ mod tests {
             &sm,
             &melt_methods,
             80,
+            "sat",
         )
         .expect("listed mint owes no mf");
         assert_eq!(sel_listed_sm.mint_url, mint_a);
@@ -1557,6 +1701,7 @@ mod tests {
             &sm,
             &melt_methods,
             200,
+            "sat",
         )
         .expect("unlisted mint applies lowest matching mf");
         assert_eq!(sel_unlisted_sm.mint_url, mint_b);
@@ -1575,7 +1720,77 @@ mod tests {
             &bolt12_only,
             &melt_methods,
             50,
+            "sat",
         )
         .is_err());
+
+        // Non-sat unit ("usd") formats error losslessly in USD instead of "sats"
+        let usd_err = select_payment_mint(
+            &[(mint_a.clone(), 150)],
+            std::slice::from_ref(&mint_a),
+            None,
+            &[],
+            &HashMap::new(),
+            500,
+            "usd",
+        )
+        .unwrap_err();
+        assert!(usd_err.contains("$1.50 USD") && usd_err.contains("$5.00 USD"), "got: {usd_err}");
+    }
+
+    #[test]
+    fn payment_request_p2pk_nut10_converts_and_multi_value_relay_tags_parse() {
+        use super::{parse_nostr_transport_target, parse_payment_request, Transport, TransportType};
+        use nostr::nips::nip19::ToBech32;
+        use nostrblue_protocol::cashu_types::{
+            derive_cashu_compressed_pubkey_hex, nut10_request_to_spending_conditions,
+        };
+        use nostrblue_protocol::nips::cashu_req::{CashuNut10SecretRequest, CashuPaymentRequest};
+
+        let pk1 = derive_cashu_compressed_pubkey_hex(&"11".repeat(32)).unwrap();
+        let pk2 = derive_cashu_compressed_pubkey_hex(&"22".repeat(32)).unwrap();
+        let keys = Keys::generate();
+        let npub = keys.public_key().to_bech32().unwrap();
+
+        let req = CashuPaymentRequest {
+            payment_id: Some("p2pk-req-1".into()),
+            amount: Some(50),
+            unit: Some("sat".into()),
+            mints: vec!["https://mint.example.com".into()],
+            transports: vec![Transport {
+                _type: TransportType::Nostr,
+                target: npub,
+                tags: vec![vec![
+                    "r".into(),
+                    "wss://r1.example.com".into(),
+                    "wss://r2.example.com".into(),
+                ]],
+            }],
+            nut10: Some(CashuNut10SecretRequest {
+                kind: "P2PK".into(),
+                data: pk1.clone(),
+                tags: Some(vec![
+                    vec!["pubkeys".into(), pk2.clone()],
+                    vec!["n_sigs".into(), "2".into()],
+                ]),
+            }),
+            ..Default::default()
+        };
+
+        for encoded in [req.to_creqa_string(), req.to_creqb_string().unwrap()] {
+            let parsed = parse_payment_request(&encoded).expect("parse nut10 payment request");
+            let spec = nut10_request_to_spending_conditions(parsed.nut10.as_ref().unwrap())
+                .expect("P2PK nut10 converts cleanly");
+            assert_eq!(spec.data_pubkey_hex, pk1);
+            assert_eq!(spec.pubkeys_hex, Some(vec![pk2.clone()]));
+            assert_eq!(spec.num_sigs, Some(2));
+
+            let (pk, relays) = parse_nostr_transport_target(&parsed.transports[0]).unwrap();
+            assert_eq!(pk, keys.public_key());
+            assert_eq!(
+                relays,
+                vec!["wss://r1.example.com", "wss://r2.example.com"]
+            );
+        }
     }
 }

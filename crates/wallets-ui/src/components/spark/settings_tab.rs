@@ -9,14 +9,21 @@
 use dioxus::prelude::*;
 use nostrblue_protocol::nip99_commerce::format_sats_exact;
 use nostrblue_protocol::spark_uri::validate_lightning_address_username;
-use zeroize::Zeroize;
+use nostrblue_spark::{
+    SparkExitStateExport, SparkExitStateImportResult, SparkExitTxStatus,
+    SparkPrepareRecoverFundsResult, SparkRecoverFundsResult, SparkRecoveryMethod,
+    SparkRecoverySelection, SparkRecoveryTxKind, SparkRecoveryVerdict,
+};
+use nostrblue_ui::{Modal, ModalAnchor, ModalBody, ModalSize};
+use zeroize::{Zeroize, Zeroizing};
 
+use super::format_relative_ts;
 use crate::components::copy_button::CopyButton;
 use crate::components::icons::{BoltIcon, CheckCircleIcon, KeyIcon, RefreshIcon, ShieldIcon};
 use crate::hooks::use_stale_guard;
 use crate::stores::onboarding;
 use crate::stores::spark::{
-    self, SparkKeySource, SparkWalletStoreStoreExt, SPARK_WALLET,
+    self, SparkBackupSlotInfo, SparkKeySource, SparkWalletStoreStoreExt, SPARK_WALLET,
 };
 
 #[component]
@@ -30,6 +37,8 @@ pub fn SparkSettingsTab() -> Element {
     let has_api_override = *store.has_api_key_override().read();
     let private_mode = *store.private_mode_enabled().read();
     let ln_addr = store.lightning_address().read().clone();
+    let balance_sats = *store.balance_sats().read();
+    let recoverable_sats = *store.recoverable_funds_sats().read();
 
     let has_unified = {
         let _tick = *onboarding::FUNDS_KEY_MODAL_OPEN.read();
@@ -40,7 +49,7 @@ pub fn SparkSettingsTab() -> Element {
     let mut feedback = use_signal(|| Option::<Result<String, String>>::None);
 
     // Key import / migration signals
-    let mut import_words = use_signal(String::new);
+    let mut import_words = use_signal(|| Zeroizing::new(String::new()));
     let mut transfer_ln_on_migrate = use_signal(|| true);
 
     // Lightning Address / domain signals
@@ -48,11 +57,26 @@ pub fn SparkSettingsTab() -> Element {
     let mut username_avail = use_signal(|| Option::<Result<bool, String>>::None);
     let mut domain_input = use_signal(|| prefs.custom_lnurl_domain.clone().unwrap_or_default());
 
-    // Unilateral exit state + API key override
-    let mut exit_state_json = use_signal(|| Option::<String>::None);
-    let mut api_key_input = use_signal(String::new);
+    // Automatic deposit claim ceiling inputs
+    let mut auto_claim_rate_input =
+        use_signal(|| prefs.auto_claim_max_fee_sat_per_vbyte.to_string());
+    let mut auto_claim_fixed_input = use_signal(|| {
+        prefs
+            .auto_claim_max_fee_fixed_sats
+            .map(|v| v.to_string())
+            .unwrap_or_default()
+    });
+
+    // Multi-slot NIP-78 backup discovery
+    let mut backup_slots = use_signal(|| Option::<Vec<SparkBackupSlotInfo>>::None);
+
+    // Unilateral exit state, emergency recovery modal & API key override
+    let mut exit_state_export = use_signal(|| Option::<SparkExitStateExport>::None);
+    let mut show_recovery_modal = use_signal(|| false);
+    let mut api_key_input = use_signal(|| Zeroizing::new(String::new()));
 
     let avail_guard = use_stale_guard();
+    let backup_scan_guard = use_stale_guard();
 
     // Zeroize sensitive buffers on unmount.
     use_drop(move || {
@@ -61,6 +85,12 @@ pub fn SparkSettingsTab() -> Element {
         }
         if let Ok(mut buf) = api_key_input.try_write() {
             buf.zeroize();
+        }
+        if let Ok(mut opt) = exit_state_export.try_write() {
+            if let Some(ref mut exp) = *opt {
+                exp.exit_state.zeroize();
+            }
+            *opt = None;
         }
     });
 
@@ -141,6 +171,138 @@ pub fn SparkSettingsTab() -> Element {
                                     busy.set(None);
                                 });
                             },
+                        }
+                    }
+
+                    label { class: "py-2.5 flex items-start justify-between gap-3 cursor-pointer",
+                        div { class: "space-y-0.5",
+                            p { class: "text-xs font-medium text-foreground",
+                                "Breez Cloud Real-Time Sync (Optional)"
+                            }
+                            p { class: "text-[11px] text-muted-foreground leading-relaxed",
+                                "Off by default for privacy. When enabled, connects to the Breez real-time sync service to keep wallet state synchronized across devices."
+                            }
+                        }
+                        input {
+                            r#type: "checkbox",
+                            class: "mt-0.5 rounded border-border",
+                            checked: prefs.real_time_sync_enabled,
+                            disabled: busy.read().is_some(),
+                            onchange: move |evt| {
+                                let enabled = evt.checked();
+                                busy.set(Some("rt_sync"));
+                                feedback.set(None);
+                                spark::update_spark_prefs(move |p| p.real_time_sync_enabled = enabled);
+                                spawn(async move {
+                                    match spark::reconnect_wallet().await {
+                                        Ok(()) => feedback.set(Some(Ok(if enabled {
+                                            "Enabled Breez cloud real-time sync and reconnected.".to_string()
+                                        } else {
+                                            "Disabled Breez cloud real-time sync and reconnected.".to_string()
+                                        }))),
+                                        Err(e) => feedback.set(Some(Err(e))),
+                                    }
+                                    busy.set(None);
+                                });
+                            },
+                        }
+                    }
+                }
+
+                // Configurable automatic Bitcoin L1 deposit claim fee ceiling
+                div { class: "pt-3 border-t border-border/70 space-y-2.5",
+                    div { class: "space-y-0.5",
+                        p { class: "text-xs font-medium text-foreground",
+                            "Automatic Bitcoin L1 Deposit Claim Ceiling"
+                        }
+                        p { class: "text-[11px] text-muted-foreground leading-relaxed",
+                            "Sets the fee cap for background automatic L1 deposit claims (set rate to 0 for manual approval only). Manual claims always show a live fee preview and let you approve an exact satoshi cap."
+                        }
+                    }
+                    div { class: "grid grid-cols-1 sm:grid-cols-2 gap-2.5",
+                        div { class: "space-y-1",
+                            label { class: "text-[11px] font-medium text-foreground block",
+                                "Max Auto-Claim Rate (sat/vB)"
+                            }
+                            input {
+                                r#type: "number",
+                                min: "0",
+                                class: "w-full px-3 py-1.5 rounded-xl border border-border bg-background text-xs font-mono text-foreground",
+                                placeholder: "10",
+                                value: "{auto_claim_rate_input.read()}",
+                                oninput: move |evt| auto_claim_rate_input.set(evt.value()),
+                            }
+                        }
+                        div { class: "space-y-1",
+                            label { class: "text-[11px] font-medium text-foreground block",
+                                "Optional Flat Cap (sats, overrides rate)"
+                            }
+                            input {
+                                r#type: "number",
+                                min: "1",
+                                class: "w-full px-3 py-1.5 rounded-xl border border-border bg-background text-xs font-mono text-foreground",
+                                placeholder: "Leave empty to use sat/vB rate",
+                                value: "{auto_claim_fixed_input.read()}",
+                                oninput: move |evt| auto_claim_fixed_input.set(evt.value()),
+                            }
+                        }
+                    }
+                    div { class: "flex flex-wrap items-center gap-2",
+                        button {
+                            r#type: "button",
+                            disabled: busy.read().is_some(),
+                            class: "px-3.5 py-1.5 rounded-xl border border-border bg-background hover:bg-accent text-xs font-semibold text-foreground cursor-pointer disabled:opacity-50",
+                            onclick: move |_| {
+                                let raw_rate = auto_claim_rate_input.peek().trim().to_string();
+                                let parsed_rate = match raw_rate.parse::<u64>() {
+                                    Ok(v) => v,
+                                    Err(_) => {
+                                        feedback.set(Some(Err(
+                                            "Enter a valid non-negative integer for sat/vB (0 disables auto-claim)."
+                                                .to_string(),
+                                        )));
+                                        return;
+                                    }
+                                };
+                                let raw_fixed = auto_claim_fixed_input.peek().trim().to_string();
+                                let parsed_fixed = if raw_fixed.is_empty() {
+                                    None
+                                } else {
+                                    match raw_fixed.parse::<u64>() {
+                                        Ok(v) if v > 0 => Some(v),
+                                        _ => {
+                                            feedback.set(Some(Err(
+                                                "Optional flat cap must be a positive satoshi integer, or leave empty."
+                                                    .to_string(),
+                                            )));
+                                            return;
+                                        }
+                                    }
+                                };
+                                busy.set(Some("auto_claim_cap"));
+                                feedback.set(None);
+                                spark::update_spark_prefs(move |p| {
+                                    p.auto_claim_max_fee_sat_per_vbyte = parsed_rate;
+                                    p.auto_claim_max_fee_fixed_sats = parsed_fixed;
+                                });
+                                spawn(async move {
+                                    match spark::reconnect_wallet().await {
+                                        Ok(()) => {
+                                            let summary = if let Some(fixed) = parsed_fixed {
+                                                format!("Saved automatic deposit claim cap ({fixed} sats flat) and applied.")
+                                            } else if parsed_rate == 0 {
+                                                "Disabled automatic deposit claims (manual approval required) and applied.".to_string()
+                                            } else {
+                                                format!("Saved automatic deposit claim cap ({parsed_rate} sat/vB) and applied.")
+                                            };
+                                            feedback.set(Some(Ok(summary)));
+                                        }
+                                        Err(e) => feedback.set(Some(Err(e))),
+                                    }
+                                    busy.set(None);
+                                });
+                            },
+                            if *busy.read() == Some("auto_claim_cap") { "Applying…" } else { "Save & Apply" }
                         }
                     }
                 }
@@ -455,19 +617,19 @@ pub fn SparkSettingsTab() -> Element {
                     textarea {
                         class: "w-full h-20 p-2.5 rounded-xl border border-border bg-background text-xs font-mono text-foreground resize-none",
                         placeholder: "word1 word2 word3 …",
-                        value: "{import_words.read()}",
-                        oninput: move |evt| import_words.set(evt.value()),
+                        value: "{import_words.read().as_str()}",
+                        oninput: move |evt| import_words.set(Zeroizing::new(evt.value())),
                     }
                     button {
                         r#type: "button",
                         disabled: busy.read().is_some() || import_words.read().trim().is_empty(),
                         class: "px-3.5 py-2 rounded-xl border border-border bg-background hover:bg-accent text-xs font-semibold text-foreground cursor-pointer disabled:opacity-50",
                         onclick: move |_| {
-                            let phrase = import_words.peek().clone();
+                            let phrase = Zeroizing::new(import_words.peek().as_str().to_string());
                             busy.set(Some("import_key"));
                             feedback.set(None);
                             spawn(async move {
-                                match spark::import_standalone_mnemonic(&phrase).await {
+                                match spark::import_standalone_mnemonic(phrase.as_str()).await {
                                     Ok(()) => {
                                         if let Ok(mut buf) = import_words.try_write() {
                                             buf.zeroize();
@@ -579,7 +741,154 @@ pub fn SparkSettingsTab() -> Element {
                                 busy.set(None);
                             });
                         },
-                        if *busy.read() == Some("restore_backup") { "Restoring…" } else { "Restore from Backup" }
+                        if *busy.read() == Some("restore_backup") { "Restoring…" } else { "Restore Latest Backup" }
+                    }
+                    button {
+                        r#type: "button",
+                        disabled: busy.read().is_some(),
+                        class: "inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-border bg-background hover:bg-accent text-xs font-medium text-foreground cursor-pointer disabled:opacity-50",
+                        onclick: move |_| {
+                            let stamp = backup_scan_guard.bump();
+                            busy.set(Some("scan_backups"));
+                            feedback.set(None);
+                            spawn(async move {
+                                match spark::list_nip78_backup_slots().await {
+                                    Ok(slots) => {
+                                        if !backup_scan_guard.is_stale(stamp) {
+                                            backup_slots.set(Some(slots));
+                                        }
+                                    }
+                                    Err(e) => {
+                                        if !backup_scan_guard.is_stale(stamp) {
+                                            feedback.set(Some(Err(e)));
+                                        }
+                                    }
+                                }
+                                if !backup_scan_guard.is_stale(stamp) {
+                                    busy.set(None);
+                                }
+                            });
+                        },
+                        RefreshIcon { class: "w-3.5 h-3.5".to_string() }
+                        if *busy.read() == Some("scan_backups") { "Scanning Slots…" } else { "Scan Backup Slots" }
+                    }
+                    if has_nip78_backup {
+                        button {
+                            r#type: "button",
+                            disabled: busy.read().is_some(),
+                            class: "px-3.5 py-2 rounded-xl bg-destructive/10 text-destructive hover:bg-destructive/20 text-xs font-semibold cursor-pointer disabled:opacity-50",
+                            onclick: move |_| {
+                                busy.set(Some("delete_backup"));
+                                feedback.set(None);
+                                spawn(async move {
+                                    match spark::delete_nip78_backup(None).await {
+                                        Ok(()) => {
+                                            backup_slots.set(None);
+                                            feedback.set(Some(Ok(
+                                                "Published deletion tombstone for your primary encrypted Spark backup slot.".to_string()
+                                            )));
+                                        }
+                                        Err(e) => feedback.set(Some(Err(e))),
+                                    }
+                                    busy.set(None);
+                                });
+                            },
+                            if *busy.read() == Some("delete_backup") { "Deleting…" } else { "Delete Primary Backup" }
+                        }
+                    }
+                }
+
+                if let Some(ref slots) = *backup_slots.read() {
+                    if slots.is_empty() {
+                        p { class: "text-[11px] text-muted-foreground",
+                            "No active encrypted Spark backup slots found on your relays."
+                        }
+                    } else {
+                        div { class: "pt-2 border-t border-border/70 space-y-2",
+                            p { class: "text-[11px] font-medium text-muted-foreground",
+                                "Active Encrypted Backup Slots ({slots.len()})"
+                            }
+                            for slot in slots.iter() {
+                                {
+                                    let restore_tag = slot.d_tag.clone();
+                                    let delete_tag = slot.d_tag.clone();
+                                    rsx! {
+                                        div {
+                                            key: "{slot.d_tag}",
+                                            class: "rounded-xl border border-border bg-muted/20 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs",
+                                            div { class: "min-w-0 space-y-0.5",
+                                                div { class: "flex items-center gap-1.5",
+                                                    span { class: "font-mono text-[11px] text-foreground break-all",
+                                                        "{slot.d_tag}"
+                                                    }
+                                                    if slot.is_primary_slot {
+                                                        span { class: "px-1.5 py-0.5 rounded bg-orange-500/12 text-orange-700 dark:text-orange-300 text-[10px] font-semibold shrink-0",
+                                                            "Primary"
+                                                        }
+                                                    } else {
+                                                        span { class: "px-1.5 py-0.5 rounded bg-muted text-muted-foreground text-[10px] font-medium shrink-0",
+                                                            "Legacy Slot"
+                                                        }
+                                                    }
+                                                }
+                                                p { class: "text-[11px] text-muted-foreground",
+                                                    "Updated {format_relative_ts(slot.created_at)}"
+                                                }
+                                            }
+                                            div { class: "flex items-center gap-1.5 shrink-0",
+                                                button {
+                                                    r#type: "button",
+                                                    disabled: busy.read().is_some(),
+                                                    class: "px-2.5 py-1.5 rounded-lg border border-border bg-background hover:bg-accent text-[11px] font-medium text-foreground cursor-pointer disabled:opacity-50",
+                                                    onclick: move |_| {
+                                                        let tag = restore_tag.clone();
+                                                        busy.set(Some("restore_slot"));
+                                                        feedback.set(None);
+                                                        spawn(async move {
+                                                            match spark::restore_from_nip78_backup_slot(Some(&tag)).await {
+                                                                Ok(()) => feedback.set(Some(Ok(format!(
+                                                                    "Restored Spark wallet from backup slot {tag}."
+                                                                )))),
+                                                                Err(e) => feedback.set(Some(Err(e))),
+                                                            }
+                                                            busy.set(None);
+                                                        });
+                                                    },
+                                                    "Restore"
+                                                }
+                                                button {
+                                                    r#type: "button",
+                                                    disabled: busy.read().is_some(),
+                                                    class: "px-2.5 py-1.5 rounded-lg bg-destructive/10 text-destructive hover:bg-destructive/20 text-[11px] font-semibold cursor-pointer disabled:opacity-50",
+                                                    onclick: move |_| {
+                                                        let tag = delete_tag.clone();
+                                                        busy.set(Some("delete_slot"));
+                                                        feedback.set(None);
+                                                        spawn(async move {
+                                                            match spark::delete_nip78_backup(Some(&tag)).await {
+                                                                Ok(()) => {
+                                                                    let existing_slots = backup_slots.peek().clone();
+                                                                    if let Some(mut list) = existing_slots {
+                                                                        list.retain(|s| s.d_tag != tag);
+                                                                        backup_slots.set(Some(list));
+                                                                    }
+                                                                    feedback.set(Some(Ok(format!(
+                                                                        "Deleted encrypted Spark backup slot {tag}."
+                                                                    ))));
+                                                                }
+                                                                Err(e) => feedback.set(Some(Err(e))),
+                                                            }
+                                                            busy.set(None);
+                                                        });
+                                                    },
+                                                    "Delete"
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -621,13 +930,27 @@ pub fn SparkSettingsTab() -> Element {
                             feedback.set(None);
                             spawn(async move {
                                 match spark::export_unilateral_exit_state().await {
-                                    Ok(json) => exit_state_json.set(Some(json)),
+                                    Ok(export) => exit_state_export.set(Some(export)),
                                     Err(e) => feedback.set(Some(Err(e))),
                                 }
                                 busy.set(None);
                             });
                         },
                         if *busy.read() == Some("exit_export") { "Exporting…" } else { "Export Unilateral Exit State" }
+                    }
+
+                    button {
+                        r#type: "button",
+                        disabled: busy.read().is_some(),
+                        class: "inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-orange-500/40 bg-orange-500/10 hover:bg-orange-500/15 text-xs font-semibold text-orange-700 dark:text-orange-300 cursor-pointer disabled:opacity-50",
+                        onclick: move |_| show_recovery_modal.set(true),
+                        ShieldIcon { class: "w-3.5 h-3.5".to_string() }
+                        "Emergency Recovery & Exit"
+                        if recoverable_sats > 0 {
+                            span { class: "px-1.5 py-0.5 rounded-full bg-amber-500/20 text-amber-800 dark:text-amber-200 text-[10px] font-mono tabular-nums",
+                                "{format_sats_exact(recoverable_sats)}"
+                            }
+                        }
                     }
 
                     button {
@@ -645,28 +968,53 @@ pub fn SparkSettingsTab() -> Element {
                     }
                 }
 
-                if let Some(ref json) = *exit_state_json.read() {
+                p { class: "text-[11px] text-muted-foreground leading-relaxed",
+                    "Spark leaves and full unilateral exit pedigrees are durably encrypted on this device in your local TreeStore and survive restarts. Export a manual JSON snapshot after syncing if you want an off-device emergency backup."
+                }
+
+                if let Some(ref exp) = *exit_state_export.read() {
                     div { class: "rounded-xl border border-border bg-muted/25 p-3 space-y-2",
-                        div { class: "flex items-center justify-between gap-2",
-                            span { class: "text-xs font-semibold text-foreground",
-                                "Unilateral Exit State Snapshot"
+                        div { class: "flex flex-wrap items-center justify-between gap-2",
+                            div { class: "space-y-0.5",
+                                span { class: "text-xs font-semibold text-foreground block",
+                                    "Unilateral Exit State Snapshot"
+                                }
+                                span { class: "text-[11px] text-muted-foreground font-mono tabular-nums",
+                                    "{exp.total_leaves} leaf(s) · {exp.complete_chains} complete chain(s) · {format_sats_exact(exp.total_value_sats)}"
+                                }
                             }
                             div { class: "flex items-center gap-1.5",
                                 CopyButton {
-                                    value: json.clone(),
+                                    value: exp.exit_state.clone(),
                                     label: Some("Copy JSON".to_string()),
                                     icon: true,
                                 }
                                 button {
                                     r#type: "button",
                                     class: "text-xs text-muted-foreground hover:text-foreground underline cursor-pointer",
-                                    onclick: move |_| exit_state_json.set(None),
+                                    onclick: move |_| {
+                                        if let Ok(mut opt) = exit_state_export.try_write() {
+                                            if let Some(ref mut e) = *opt {
+                                                e.exit_state.zeroize();
+                                            }
+                                            *opt = None;
+                                        }
+                                    },
                                     "Hide"
                                 }
                             }
                         }
+                        if exp.incomplete_chains > 0 || (exp.total_leaves == 0 && balance_sats > 0) {
+                            div { class: "rounded-lg border border-amber-500/40 bg-amber-500/10 p-2.5 text-[11px] text-amber-800 dark:text-amber-300 leading-relaxed",
+                                if exp.incomplete_chains > 0 {
+                                    "Pedigree completeness warning: {exp.incomplete_chains} of {exp.total_leaves} leaf chain(s) do not reach a root node yet. Sync your wallet so your encrypted TreeStore finishes resolving every ancestor chain, then re-export."
+                                } else {
+                                    "Pedigree completeness warning: 0 leaves were exported while your Spark balance is non-zero. Run Sync Wallet and re-export once synced."
+                                }
+                            }
+                        }
                         pre { class: "max-h-40 overflow-auto scrollbar-styled text-[11px] font-mono text-muted-foreground whitespace-pre-wrap break-all",
-                            "{json}"
+                            "{exp.exit_state}"
                         }
                     }
                 }
@@ -692,19 +1040,19 @@ pub fn SparkSettingsTab() -> Element {
                             autocomplete: "off",
                             class: "flex-1 min-w-[180px] px-3 py-1.5 rounded-xl border border-border bg-background text-xs font-mono text-foreground",
                             placeholder: "Paste Breez API key…",
-                            value: "{api_key_input.read()}",
-                            oninput: move |evt| api_key_input.set(evt.value()),
+                            value: "{api_key_input.read().as_str()}",
+                            oninput: move |evt| api_key_input.set(Zeroizing::new(evt.value())),
                         }
                         button {
                             r#type: "button",
                             disabled: busy.read().is_some() || api_key_input.read().trim().is_empty(),
                             class: "px-3.5 py-1.5 rounded-xl bg-orange-600 hover:bg-orange-700 text-white text-xs font-semibold cursor-pointer disabled:opacity-50",
                             onclick: move |_| {
-                                let key = api_key_input.peek().clone();
+                                let key = Zeroizing::new(api_key_input.peek().as_str().to_string());
                                 busy.set(Some("set_api"));
                                 feedback.set(None);
                                 spawn(async move {
-                                    match spark::set_api_key_override(&key).await {
+                                    match spark::set_api_key_override(key.as_str()).await {
                                         Ok(()) => {
                                             if let Ok(mut buf) = api_key_input.try_write() {
                                                 buf.zeroize();
@@ -735,6 +1083,663 @@ pub fn SparkSettingsTab() -> Element {
                                     });
                                 },
                                 "Clear"
+                            }
+                        }
+                    }
+                }
+            }
+
+            if *show_recovery_modal.read() {
+                SparkEmergencyRecoveryModal {
+                    balance_sats,
+                    recoverable_sats,
+                    on_close: move |_| show_recovery_modal.set(false),
+                }
+            }
+        }
+    }
+}
+
+fn tx_kind_label(kind: SparkRecoveryTxKind) -> &'static str {
+    match kind {
+        SparkRecoveryTxKind::Cooperative => "Cooperative",
+        SparkRecoveryTxKind::FanOut => "CPFP Fan-Out",
+        SparkRecoveryTxKind::Node => "Tree Node",
+        SparkRecoveryTxKind::Refund => "Refund",
+        SparkRecoveryTxKind::Sweep => "Final Sweep",
+    }
+}
+
+fn tx_status_badge(status: &SparkExitTxStatus) -> (&'static str, String) {
+    match status {
+        SparkExitTxStatus::Confirmed {
+            block_height: Some(h),
+        } => (
+            "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300",
+            format!("Confirmed (block {h})"),
+        ),
+        SparkExitTxStatus::Confirmed { block_height: None } => (
+            "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300",
+            "Confirmed".to_string(),
+        ),
+        SparkExitTxStatus::Ready => (
+            "bg-orange-500/15 text-orange-700 dark:text-orange-300",
+            "Ready to Broadcast".to_string(),
+        ),
+        SparkExitTxStatus::WaitingForDependencies => (
+            "bg-amber-500/15 text-amber-800 dark:text-amber-300",
+            "Waiting for Dependencies".to_string(),
+        ),
+        SparkExitTxStatus::WaitingForTimelock {
+            spendable_at_height: Some(h),
+        } => (
+            "bg-amber-500/15 text-amber-800 dark:text-amber-300",
+            format!("Waiting for Timelock (block {h})"),
+        ),
+        SparkExitTxStatus::WaitingForTimelock {
+            spendable_at_height: None,
+        } => (
+            "bg-amber-500/15 text-amber-800 dark:text-amber-300",
+            "Waiting for Timelock".to_string(),
+        ),
+        SparkExitTxStatus::Unverified => (
+            "bg-muted text-muted-foreground",
+            "Unverified On-Chain".to_string(),
+        ),
+    }
+}
+
+#[component]
+fn SparkEmergencyRecoveryModal(
+    balance_sats: u64,
+    recoverable_sats: u64,
+    on_close: EventHandler<()>,
+) -> Element {
+    let mut modal_busy = use_signal(|| Option::<&'static str>::None);
+    let mut modal_feedback = use_signal(|| Option::<Result<String, String>>::None);
+
+    // Export / Import state
+    let mut export_snapshot = use_signal(|| Option::<SparkExitStateExport>::None);
+    let mut import_json_input = use_signal(|| Zeroizing::new(String::new()));
+    let mut import_result = use_signal(|| Option::<SparkExitStateImportResult>::None);
+
+    // Recovery quote / build / check state
+    let mut dest_btc_input = use_signal(String::new);
+    let mut fee_rate_input = use_signal(|| "5".to_string());
+    let mut select_all_leaves = use_signal(|| false);
+    let mut prepared_quote = use_signal(|| Option::<SparkPrepareRecoverFundsResult>::None);
+    let mut built_recovery = use_signal(|| Option::<SparkRecoverFundsResult>::None);
+    let mut check_verdict = use_signal(|| Option::<SparkRecoveryVerdict>::None);
+    let mut saved_recovery_input = use_signal(|| Zeroizing::new(String::new()));
+
+    // Zeroize sensitive exit/recovery buffers on modal unmount.
+    use_drop(move || {
+        if let Ok(mut buf) = import_json_input.try_write() {
+            buf.zeroize();
+        }
+        if let Ok(mut buf) = saved_recovery_input.try_write() {
+            buf.zeroize();
+        }
+        if let Ok(mut opt) = export_snapshot.try_write() {
+            if let Some(ref mut exp) = *opt {
+                exp.exit_state.zeroize();
+            }
+            *opt = None;
+        }
+        if let Ok(mut opt) = prepared_quote.try_write() {
+            if let Some(ref mut q) = *opt {
+                q.prepared_json.zeroize();
+            }
+            *opt = None;
+        }
+        if let Ok(mut opt) = built_recovery.try_write() {
+            if let Some(ref mut r) = *opt {
+                r.recovery_json.zeroize();
+            }
+            *opt = None;
+        }
+    });
+
+    let parsed_fee_rate = fee_rate_input
+        .read()
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|&r| r > 0);
+
+    rsx! {
+        Modal {
+            open: true,
+            title: Some("Emergency Recovery & Unilateral Exit".to_string()),
+            size: ModalSize::Xl,
+            anchor: ModalAnchor::Top,
+            dismissible: modal_busy.read().is_none(),
+            on_close: move |_| {
+                if let Ok(mut buf) = import_json_input.try_write() {
+                    buf.zeroize();
+                }
+                if let Ok(mut buf) = saved_recovery_input.try_write() {
+                    buf.zeroize();
+                }
+                if let Ok(mut opt) = export_snapshot.try_write() {
+                    if let Some(ref mut exp) = *opt {
+                        exp.exit_state.zeroize();
+                    }
+                    *opt = None;
+                }
+                if let Ok(mut opt) = prepared_quote.try_write() {
+                    if let Some(ref mut q) = *opt {
+                        q.prepared_json.zeroize();
+                    }
+                    *opt = None;
+                }
+                if let Ok(mut opt) = built_recovery.try_write() {
+                    if let Some(ref mut r) = *opt {
+                        r.recovery_json.zeroize();
+                    }
+                    *opt = None;
+                }
+                on_close.call(());
+            },
+            ModalBody {
+                div { class: "max-h-[75vh] overflow-y-auto scrollbar-styled space-y-5 pr-1",
+                    if let Some(ref fb) = *modal_feedback.read() {
+                        match fb {
+                            Ok(ok) => rsx! {
+                                div { class: "rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-3 text-xs text-emerald-700 dark:text-emerald-300 break-words",
+                                    "{ok}"
+                                }
+                            },
+                            Err(err) => rsx! {
+                                div { class: "rounded-xl border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive break-words",
+                                    "{err}"
+                                }
+                            },
+                        }
+                    }
+
+                    // ── A. Unilateral Exit Pedigree Backup & Restore ──
+                    div { class: "rounded-xl border border-border bg-muted/20 p-3.5 space-y-3",
+                        div { class: "flex flex-wrap items-center justify-between gap-2",
+                            h3 { class: "text-xs font-semibold text-foreground",
+                                "1. Unilateral Exit State Backup & Import"
+                            }
+                            if recoverable_sats > 0 {
+                                span { class: "px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-800 dark:text-amber-300 text-[11px] font-mono tabular-nums",
+                                    "Recoverable: {format_sats_exact(recoverable_sats)}"
+                                }
+                            }
+                        }
+                        p { class: "text-[11px] text-muted-foreground leading-relaxed",
+                            "Your wallet durably encrypts all Spark leaves and unilateral exit pedigrees on this device in its local TreeStore across restarts. Export a manual JSON snapshot after syncing if you want an off-device cold backup."
+                        }
+                        div { class: "flex flex-wrap gap-2",
+                            button {
+                                r#type: "button",
+                                disabled: modal_busy.read().is_some(),
+                                class: "px-3 py-1.5 rounded-xl border border-border bg-background hover:bg-accent text-xs font-medium text-foreground cursor-pointer disabled:opacity-50",
+                                onclick: move |_| {
+                                    modal_busy.set(Some("export"));
+                                    modal_feedback.set(None);
+                                    spawn(async move {
+                                        match spark::export_unilateral_exit_state().await {
+                                            Ok(exp) => export_snapshot.set(Some(exp)),
+                                            Err(e) => modal_feedback.set(Some(Err(e))),
+                                        }
+                                        modal_busy.set(None);
+                                    });
+                                },
+                                if *modal_busy.read() == Some("export") { "Exporting…" } else { "Export Exit State" }
+                            }
+                        }
+
+                        if let Some(ref exp) = *export_snapshot.read() {
+                            div { class: "rounded-xl border border-border bg-background p-3 space-y-2",
+                                div { class: "flex flex-wrap items-center justify-between gap-2",
+                                    span { class: "text-[11px] font-mono text-foreground tabular-nums",
+                                        "{exp.total_leaves} leaf(s) · {exp.complete_chains} complete · {exp.incomplete_chains} incomplete · {format_sats_exact(exp.total_value_sats)}"
+                                    }
+                                    CopyButton {
+                                        value: exp.exit_state.clone(),
+                                        label: Some("Copy JSON".to_string()),
+                                        icon: true,
+                                    }
+                                }
+                                if exp.incomplete_chains > 0 || (exp.total_leaves == 0 && balance_sats > 0) {
+                                    p { class: "rounded-lg border border-amber-500/40 bg-amber-500/10 p-2 text-[11px] text-amber-800 dark:text-amber-300",
+                                        "Pedigree completeness warning: sync with Spark operators so your encrypted TreeStore finishes resolving every leaf's ancestor chain back to its root, then re-export."
+                                    }
+                                }
+                                pre { class: "max-h-32 overflow-auto scrollbar-styled text-[10px] font-mono text-muted-foreground whitespace-pre-wrap break-all",
+                                    "{exp.exit_state}"
+                                }
+                            }
+                        }
+
+                        div { class: "pt-2 border-t border-border/60 space-y-2",
+                            label { class: "text-[11px] font-medium text-foreground block",
+                                "Import Unilateral Exit State JSON"
+                            }
+                            textarea {
+                                class: "w-full h-20 p-2 rounded-xl border border-border bg-background text-[11px] font-mono text-foreground resize-none",
+                                placeholder: "Paste previously exported unilateral exit state JSON…",
+                                value: "{import_json_input.read().as_str()}",
+                                oninput: move |evt| import_json_input.set(Zeroizing::new(evt.value())),
+                            }
+                            div { class: "flex flex-wrap items-center gap-2",
+                                button {
+                                    r#type: "button",
+                                    disabled: modal_busy.read().is_some() || import_json_input.read().trim().is_empty(),
+                                    class: "px-3 py-1.5 rounded-xl bg-orange-600 hover:bg-orange-700 text-white text-xs font-semibold cursor-pointer disabled:opacity-50",
+                                    onclick: move |_| {
+                                        let payload = Zeroizing::new(import_json_input.peek().as_str().to_string());
+                                        modal_busy.set(Some("import"));
+                                        modal_feedback.set(None);
+                                        spawn(async move {
+                                            match spark::import_unilateral_exit_state(payload.as_str()).await {
+                                                Ok(res) => {
+                                                    if let Ok(mut buf) = import_json_input.try_write() {
+                                                        buf.zeroize();
+                                                    }
+                                                    import_result.set(Some(res));
+                                                    modal_feedback.set(Some(Ok(
+                                                        "Imported unilateral exit state and persisted encrypted locally. Note: an older snapshot may temporarily show spent leaves until the next sync reconciles with operators.".to_string()
+                                                    )));
+                                                }
+                                                Err(e) => modal_feedback.set(Some(Err(e))),
+                                            }
+                                            modal_busy.set(None);
+                                        });
+                                    },
+                                    if *modal_busy.read() == Some("import") { "Importing…" } else { "Import Exit State" }
+                                }
+                            }
+                            if let Some(ref res) = *import_result.read() {
+                                p { class: "text-[11px] font-mono text-muted-foreground tabular-nums",
+                                    "Imported: {res.imported_leaves} · Skipped foreign: {res.skipped_foreign_leaves} · Skipped conflicting: {res.skipped_conflicting_leaves} · Skipped chains: {res.skipped_chains}"
+                                }
+                            }
+                        }
+                    }
+
+                    // ── B. Prepare & Build Recovery Transactions ──
+                    div { class: "rounded-xl border border-border bg-muted/20 p-3.5 space-y-3",
+                        h3 { class: "text-xs font-semibold text-foreground",
+                            "2. Prepare & Build On-Chain Fund Recovery"
+                        }
+                        p { class: "text-[11px] text-muted-foreground leading-relaxed",
+                            "Builds signed Bitcoin transactions for cooperative watchtower recoveries and unilateral leaves that do not require external CPFP funding. Transactions are NOT automatically broadcast — review and broadcast them in the exact order shown below."
+                        }
+
+                        div { class: "grid grid-cols-1 sm:grid-cols-3 gap-2",
+                            div { class: "sm:col-span-2 space-y-1",
+                                label { class: "text-[11px] font-medium text-foreground block",
+                                    "Destination Bitcoin L1 Address"
+                                }
+                                input {
+                                    r#type: "text",
+                                    class: "w-full px-3 py-1.5 rounded-xl border border-border bg-background text-xs font-mono text-foreground",
+                                    placeholder: "bc1q… or bc1p…",
+                                    value: "{dest_btc_input.read()}",
+                                    oninput: move |evt| {
+                                        dest_btc_input.set(evt.value());
+                                        prepared_quote.set(None);
+                                    },
+                                }
+                            }
+                            div { class: "space-y-1",
+                                label { class: "text-[11px] font-medium text-foreground block",
+                                    "Fee Rate (sat/vB)"
+                                }
+                                input {
+                                    r#type: "number",
+                                    min: "1",
+                                    class: "w-full px-3 py-1.5 rounded-xl border border-border bg-background text-xs font-mono text-foreground",
+                                    value: "{fee_rate_input.read()}",
+                                    oninput: move |evt| {
+                                        fee_rate_input.set(evt.value());
+                                        prepared_quote.set(None);
+                                    },
+                                }
+                            }
+                        }
+
+                        div { class: "flex flex-wrap items-center gap-2",
+                            button {
+                                r#type: "button",
+                                class: if !*select_all_leaves.read() {
+                                    "px-2.5 py-1 rounded-lg bg-orange-600 text-white text-[11px] font-semibold cursor-pointer"
+                                } else {
+                                    "px-2.5 py-1 rounded-lg border border-border bg-background text-[11px] text-muted-foreground hover:text-foreground cursor-pointer"
+                                },
+                                onclick: move |_| {
+                                    select_all_leaves.set(false);
+                                    prepared_quote.set(None);
+                                },
+                                "Recoverable Leaves Only"
+                            }
+                            button {
+                                r#type: "button",
+                                class: if *select_all_leaves.read() {
+                                    "px-2.5 py-1 rounded-lg bg-orange-600 text-white text-[11px] font-semibold cursor-pointer"
+                                } else {
+                                    "px-2.5 py-1 rounded-lg border border-border bg-background text-[11px] text-muted-foreground hover:text-foreground cursor-pointer"
+                                },
+                                onclick: move |_| {
+                                    select_all_leaves.set(true);
+                                    prepared_quote.set(None);
+                                },
+                                "All Leaves (Emergency Exit)"
+                            }
+                        }
+
+                        button {
+                            r#type: "button",
+                            disabled: modal_busy.read().is_some()
+                                || dest_btc_input.read().trim().is_empty()
+                                || parsed_fee_rate.is_none(),
+                            class: "px-3.5 py-2 rounded-xl border border-border bg-background hover:bg-accent text-xs font-semibold text-foreground cursor-pointer disabled:opacity-50",
+                            onclick: move |_| {
+                                let dest = dest_btc_input.peek().trim().to_string();
+                                let Some(rate) = parsed_fee_rate else {
+                                    return;
+                                };
+                                let sel = if *select_all_leaves.peek() {
+                                    SparkRecoverySelection::All
+                                } else {
+                                    SparkRecoverySelection::RecoverableOnly
+                                };
+                                modal_busy.set(Some("prepare_recover"));
+                                modal_feedback.set(None);
+                                spawn(async move {
+                                    match spark::prepare_recover_funds(&dest, rate, sel).await {
+                                        Ok(q) => prepared_quote.set(Some(q)),
+                                        Err(e) => modal_feedback.set(Some(Err(e))),
+                                    }
+                                    modal_busy.set(None);
+                                });
+                            },
+                            if *modal_busy.read() == Some("prepare_recover") { "Preparing Recovery Quote…" } else { "Prepare Recovery Quote" }
+                        }
+
+                        if let Some(ref q) = *prepared_quote.read() {
+                            {
+                                let coop_count = q
+                                    .leaves
+                                    .iter()
+                                    .filter(|l| l.method == SparkRecoveryMethod::Cooperative)
+                                    .count();
+                                let unilat_count = q
+                                    .leaves
+                                    .iter()
+                                    .filter(|l| l.method == SparkRecoveryMethod::Unilateral)
+                                    .count();
+                                let needs_ext = q.requires_external_funding;
+                                rsx! {
+                                    div { class: "rounded-xl border border-border bg-background p-3 space-y-2.5 text-xs",
+                                        div { class: "grid grid-cols-2 gap-1.5 text-[11px]",
+                                            span { class: "text-muted-foreground", "Selected Leaves" }
+                                            span { class: "font-mono text-right text-foreground tabular-nums",
+                                                "{q.leaves.len()} ({coop_count} cooperative, {unilat_count} unilateral)"
+                                            }
+                                            span { class: "text-muted-foreground", "Recoverable Value" }
+                                            span { class: "font-mono text-right font-semibold text-foreground tabular-nums",
+                                                "{format_sats_exact(q.recoverable_value_sats)}"
+                                            }
+                                            span { class: "text-muted-foreground", "Total Estimated Fees" }
+                                            span { class: "font-mono text-right text-foreground tabular-nums",
+                                                "{format_sats_exact(q.total_fee_sats)} (@ {q.fee_rate_sat_per_vbyte} sat/vB)"
+                                            }
+                                        }
+                                        if needs_ext {
+                                            div { class: "rounded-lg border border-amber-500/40 bg-amber-500/10 p-2.5 text-[11px] text-amber-800 dark:text-amber-300 leading-relaxed",
+                                                "Unilateral leaves in this quote require external Bitcoin L1 CPFP funding ("
+                                                if let Some(sats) = q.funding_single_utxo_sats {
+                                                    "{format_sats_exact(sats)} single UTXO across {q.funding_branches_count} branch(es)"
+                                                } else {
+                                                    "{q.funding_branches_count} branch(es)"
+                                                }
+                                                ") and an external CPFP signer."
+                                                if coop_count > 0 {
+                                                    " You can still build and sign the {coop_count} cooperative watchtower recovery leaf(s) below without external funding."
+                                                }
+                                            }
+                                        }
+                                        if !q.skipped.is_empty() {
+                                            div { class: "space-y-1 pt-1 border-t border-border/60",
+                                                p { class: "text-[11px] font-medium text-muted-foreground",
+                                                    "Skipped Leaves ({q.skipped.len()})"
+                                                }
+                                                for sk in q.skipped.iter() {
+                                                    p {
+                                                        key: "{sk.leaf_id}",
+                                                        class: "text-[10px] font-mono text-muted-foreground break-words",
+                                                        "{sk.leaf_id} ({format_sats_exact(sk.value_sats)}): {sk.reason}"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if !q.leaves.is_empty() && (!needs_ext || coop_count > 0) {
+                                            {
+                                                let prepared_json_for_build = q.prepared_json.clone();
+                                                rsx! {
+                                                    button {
+                                                        r#type: "button",
+                                                        disabled: modal_busy.read().is_some(),
+                                                        class: "px-3.5 py-2 rounded-xl bg-orange-600 hover:bg-orange-700 text-white text-xs font-semibold cursor-pointer disabled:opacity-50",
+                                                        onclick: move |_| {
+                                                            let pjson = prepared_json_for_build.clone();
+                                                            let coop_only = needs_ext;
+                                                            modal_busy.set(Some("recover"));
+                                                            modal_feedback.set(None);
+                                                            spawn(async move {
+                                                                match spark::recover_funds(&pjson, coop_only).await {
+                                                                    Ok(res) => {
+                                                                        check_verdict.set(None);
+                                                                        built_recovery.set(Some(res));
+                                                                        modal_feedback.set(Some(Ok(
+                                                                            "Built signed recovery transactions. Broadcast them in exact order below — Spark does not auto-broadcast.".to_string()
+                                                                        )));
+                                                                    }
+                                                                    Err(e) => modal_feedback.set(Some(Err(e))),
+                                                                }
+                                                                modal_busy.set(None);
+                                                            });
+                                                        },
+                                                        if *modal_busy.read() == Some("recover") {
+                                                            "Building Signed Transactions…"
+                                                        } else if needs_ext {
+                                                            "Build Cooperative Recovery Transactions"
+                                                        } else {
+                                                            "Build Signed Recovery Transactions"
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        } else if q.leaves.is_empty() {
+                                            p { class: "text-[11px] text-muted-foreground",
+                                                "No recoverable leaves matched this selection."
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // ── C. Built Recovery Transactions & On-Chain Status Verification ──
+                    div { class: "rounded-xl border border-border bg-muted/20 p-3.5 space-y-3",
+                        div { class: "flex flex-wrap items-center justify-between gap-2",
+                            h3 { class: "text-xs font-semibold text-foreground",
+                                "3. Signed Transactions & On-Chain Recovery Status"
+                            }
+                            if let Some(ref verdict) = *check_verdict.read() {
+                                match verdict {
+                                    SparkRecoveryVerdict::Done => rsx! {
+                                        span { class: "px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-[11px] font-semibold",
+                                            "Verdict: Done (Confirmed)"
+                                        }
+                                    },
+                                    SparkRecoveryVerdict::Valid => rsx! {
+                                        span { class: "px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-800 dark:text-amber-300 text-[11px] font-semibold",
+                                            "Verdict: Valid (Broadcast Ready Txs)"
+                                        }
+                                    },
+                                    SparkRecoveryVerdict::Redo { reason } => rsx! {
+                                        span { class: "px-2 py-0.5 rounded-full bg-destructive/15 text-destructive text-[11px] font-semibold",
+                                            "Verdict: Redo ({reason})"
+                                        }
+                                    },
+                                }
+                            }
+                        }
+
+                        if let Some(ref rec) = *built_recovery.read() {
+                            div { class: "rounded-lg border border-amber-500/40 bg-amber-500/10 p-2.5 text-[11px] text-amber-800 dark:text-amber-300 leading-relaxed space-y-1",
+                                p { class: "font-semibold", "Broadcast Instructions (Manual Broadcast Required)" }
+                                p {
+                                    "1. Broadcast transactions in order (#1, #2, …) using your Bitcoin node or a raw transaction push service."
+                                }
+                                p {
+                                    "2. Only broadcast transactions marked Ready. If a transaction lists depends_on txids, wait for those transactions to confirm first."
+                                }
+                                p {
+                                    "3. If csv_timelock_blocks is shown, wait that many confirmations after the parent confirms before broadcasting. If cpfp_tx_hex is present, submit tx_hex and cpfp_tx_hex together as a 1p1c package."
+                                }
+                            }
+
+                            div { class: "flex flex-wrap items-center gap-2",
+                                {
+                                    let rec_json = rec.recovery_json.clone();
+                                    rsx! {
+                                        button {
+                                            r#type: "button",
+                                            disabled: modal_busy.read().is_some(),
+                                            class: "px-3 py-1.5 rounded-xl bg-orange-600 hover:bg-orange-700 text-white text-xs font-semibold cursor-pointer disabled:opacity-50",
+                                            onclick: move |_| {
+                                                let rj = rec_json.clone();
+                                                modal_busy.set(Some("check_recover"));
+                                                modal_feedback.set(None);
+                                                spawn(async move {
+                                                    match spark::check_recover_funds(&rj).await {
+                                                        Ok(checked) => {
+                                                            check_verdict.set(Some(checked.verdict));
+                                                            built_recovery.set(Some(checked.recovery));
+                                                        }
+                                                        Err(e) => modal_feedback.set(Some(Err(e))),
+                                                    }
+                                                    modal_busy.set(None);
+                                                });
+                                            },
+                                            if *modal_busy.read() == Some("check_recover") { "Checking Chain…" } else { "Check On-Chain Status" }
+                                        }
+                                    }
+                                }
+                                CopyButton {
+                                    value: rec.recovery_json.clone(),
+                                    label: Some("Copy Recovery Bundle JSON".to_string()),
+                                    icon: true,
+                                }
+                            }
+
+                            if !rec.failed.is_empty() {
+                                div { class: "rounded-lg border border-destructive/40 bg-destructive/10 p-2.5 space-y-1 text-[11px] text-destructive",
+                                    p { class: "font-semibold", "Failed Cooperative Leaves ({rec.failed.len()})" }
+                                    for f in rec.failed.iter() {
+                                        p {
+                                            key: "{f.leaf_id}",
+                                            class: "font-mono text-[10px] break-all",
+                                            "{f.leaf_id} ({f.output_txid}:{f.output_vout}): {f.error}"
+                                        }
+                                    }
+                                }
+                            }
+
+                            div { class: "space-y-2.5",
+                                for (idx, tx) in rec.transactions.iter().enumerate() {
+                                    div {
+                                        key: "{tx.txid}",
+                                        class: "rounded-xl border border-border bg-background p-3 space-y-2 text-[11px]",
+                                        {
+                                            let (badge_cls, status_text) = tx_status_badge(&tx.status);
+                                            let deps_str = tx.depends_on.join(", ");
+                                            rsx! {
+                                                div { class: "flex flex-wrap items-center justify-between gap-2",
+                                                    span { class: "font-semibold text-foreground",
+                                                        "#{idx + 1} · {tx_kind_label(tx.kind)}"
+                                                    }
+                                                    span { class: "px-2 py-0.5 rounded-full text-[10px] font-semibold {badge_cls}",
+                                                        "{status_text}"
+                                                    }
+                                                }
+                                                p { class: "font-mono text-[10px] text-muted-foreground break-all",
+                                                    "txid: {tx.txid}"
+                                                }
+                                                if let Some(blocks) = tx.csv_timelock_blocks {
+                                                    p { class: "text-[11px] font-medium text-amber-800 dark:text-amber-300",
+                                                        "CSV Timelock: wait {blocks} block(s) after parent confirms"
+                                                    }
+                                                }
+                                                if !deps_str.is_empty() {
+                                                    p { class: "font-mono text-[10px] text-muted-foreground break-all",
+                                                        "depends_on: {deps_str}"
+                                                    }
+                                                }
+                                                div { class: "flex flex-wrap items-center gap-2",
+                                                    CopyButton {
+                                                        value: tx.tx_hex.clone(),
+                                                        label: Some("Copy Raw Tx Hex".to_string()),
+                                                        icon: true,
+                                                    }
+                                                    if let Some(ref cpfp_hex) = tx.cpfp_tx_hex {
+                                                        CopyButton {
+                                                            value: cpfp_hex.clone(),
+                                                            label: Some("Copy CPFP Child Hex".to_string()),
+                                                            icon: true,
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Paste a previously saved Recovery Bundle JSON to re-check on-chain status across restarts
+                        div { class: "pt-2 border-t border-border/60 space-y-2",
+                            label { class: "text-[11px] font-medium text-foreground block",
+                                "Check a Saved Recovery Bundle JSON"
+                            }
+                            textarea {
+                                class: "w-full h-16 p-2 rounded-xl border border-border bg-background text-[11px] font-mono text-foreground resize-none",
+                                placeholder: "Paste saved Recovery Bundle JSON from a previous session…",
+                                value: "{saved_recovery_input.read().as_str()}",
+                                oninput: move |evt| saved_recovery_input.set(Zeroizing::new(evt.value())),
+                            }
+                            button {
+                                r#type: "button",
+                                disabled: modal_busy.read().is_some() || saved_recovery_input.read().trim().is_empty(),
+                                class: "px-3 py-1.5 rounded-xl border border-border bg-background hover:bg-accent text-xs font-medium text-foreground cursor-pointer disabled:opacity-50",
+                                onclick: move |_| {
+                                    let rj = Zeroizing::new(saved_recovery_input.peek().as_str().to_string());
+                                    modal_busy.set(Some("check_saved"));
+                                    modal_feedback.set(None);
+                                    spawn(async move {
+                                        match spark::check_recover_funds(rj.as_str()).await {
+                                            Ok(checked) => {
+                                                if let Ok(mut buf) = saved_recovery_input.try_write() {
+                                                    buf.zeroize();
+                                                }
+                                                check_verdict.set(Some(checked.verdict));
+                                                built_recovery.set(Some(checked.recovery));
+                                            }
+                                            Err(e) => modal_feedback.set(Some(Err(e))),
+                                        }
+                                        modal_busy.set(None);
+                                    });
+                                },
+                                if *modal_busy.read() == Some("check_saved") { "Checking…" } else { "Load & Check Saved Bundle" }
                             }
                         }
                     }

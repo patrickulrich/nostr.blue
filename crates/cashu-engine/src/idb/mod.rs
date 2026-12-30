@@ -173,10 +173,15 @@ impl IndexedDbDatabase {
                 Database::open(&owned)
                     .with_version(DB_VERSION)
                     .with_on_upgrade_needed(|_evt, db| {
-                        log::info!("IndexedDB upgrade needed, creating object stores");
+                        log::info!("IndexedDB upgrade needed (v{DB_VERSION}), reconciling object stores");
                         for store in ALL_STORES {
                             if !db.object_store_names().any(|name| name == *store) {
                                 db.create_object_store(store).build()?;
+                            }
+                        }
+                        for legacy_store in DEPRECATED_STORES {
+                            if db.object_store_names().any(|name| name == *legacy_store) {
+                                db.delete_object_store(legacy_store)?;
                             }
                         }
                         Ok(())
@@ -428,6 +433,9 @@ impl IndexedDbDatabase {
         Ok(results)
     }
 
+    const EXTRAS_PRIMARY_NS: &str = "nostr_blue";
+    const EXTRAS_SECONDARY_NS: &str = "wallet_extras";
+
     fn slot_to_store(slot: &str) -> Result<&'static str, database::Error> {
         match slot {
             "sync_state" => Ok(STORE_SYNC_STATE),
@@ -444,8 +452,19 @@ impl IndexedDbDatabase {
 
     /// Load a nostr.blue-specific JSON persistence slot (`sync_state`,
     /// `pending_mint_secrets`, `in_flight_melt_requests`, `nutzap_settings`,
-    /// `pending_nutzaps`, or `pending_events`).
+    /// `pending_nutzaps`, `pending_events`, or `counter_backups`).
     pub async fn load_extra_json(&self, slot: &str) -> Result<Option<String>, database::Error> {
+        if slot == "counter_backups" {
+            let Some(bytes) = self
+                .kv_read(Self::EXTRAS_PRIMARY_NS, Self::EXTRAS_SECONDARY_NS, slot)
+                .await?
+            else {
+                return Ok(None);
+            };
+            let json = String::from_utf8(bytes)
+                .map_err(|e| Self::make_error(format!("Invalid UTF-8 in extra '{slot}': {e}")))?;
+            return Ok(Some(json));
+        }
         let store_name = Self::slot_to_store(slot)?;
         if store_name == STORE_PENDING_EVENTS {
             let values: Vec<serde_json::Value> = self.get_all_values(STORE_PENDING_EVENTS).await?;
@@ -461,6 +480,16 @@ impl IndexedDbDatabase {
 
     /// Save a nostr.blue-specific JSON persistence slot.
     pub async fn save_extra_json(&self, slot: &str, json: &str) -> Result<(), database::Error> {
+        if slot == "counter_backups" {
+            return self
+                .kv_write(
+                    Self::EXTRAS_PRIMARY_NS,
+                    Self::EXTRAS_SECONDARY_NS,
+                    slot,
+                    json.as_bytes(),
+                )
+                .await;
+        }
         let store_name = Self::slot_to_store(slot)?;
         if store_name == STORE_PENDING_EVENTS {
             return Err(Self::make_error(

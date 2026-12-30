@@ -10,6 +10,7 @@
 
 mod activity_tab;
 mod balance_hero;
+mod deposit_claim_modal;
 mod home_tab;
 mod inflight_strip;
 mod qr_scan_modal;
@@ -20,6 +21,7 @@ mod workspace;
 
 pub use activity_tab::SparkActivityTab;
 pub use balance_hero::SparkBalanceHero;
+pub use deposit_claim_modal::SparkDepositClaimModal;
 pub use home_tab::SparkHomeTab;
 pub use inflight_strip::SparkInFlightStrip;
 pub use qr_scan_modal::SparkQrScanModal;

@@ -7,12 +7,15 @@
 
 use dioxus::prelude::*;
 use nostr::prelude::PublicKey;
-use nostrblue_core::hooks::use_stale_guard;
-use nostrblue_core::lifecycle::{MarmotPeerKpStatus, PeerKpAvailability, marmot_ui_port};
+use nostrblue_core::hooks::{TypeaheadOptions, use_profile_typeahead, use_stale_guard};
+use nostrblue_core::lifecycle::{
+    MARMOT_GROUPS, MarmotPeerKpStatus, PeerKpAvailability, marmot_ui_port,
+};
 use nostrblue_core::route_paths;
-use nostrblue_core::stores::profiles;
+use nostrblue_core::stores::{auth_store, nostr_client, profiles, relay};
 use nostrblue_icons::{CheckCircleIcon, ClockIcon, LockIcon, PlusIcon, ShieldIcon, SpinnerIcon, XIcon};
 use nostrblue_protocol::format::truncate_pubkey;
+use nostrblue_protocol::marmot_types::GroupLifecycle;
 use nostrblue_shared_ui::components::{
     ComposerCard, ComposerField, ComposerSegmentedControl, ComposerShell, ComposerWidth,
     SegmentedOption, UserAvatar,
@@ -38,11 +41,36 @@ struct InvitedPeer {
 pub fn MarmotNew() -> Element {
     let nav = use_navigator();
     let toast = consume_toast();
+    let auth = auth_store::AUTH_STATE.read();
+    let is_auth = auth.is_authenticated;
+    let our_pk = auth.pubkey.clone().unwrap_or_default().to_ascii_lowercase();
+    drop(auth);
+
+    // Ensure Marmot engine is initialized on direct entry to `/marmot/new`.
+    let has_signer = *nostr_client::HAS_SIGNER.read();
+    let relays_applied = *relay::USER_RELAYS_APPLIED.read();
+    let init_guard = use_stale_guard();
+    use_effect(use_reactive(
+        (&is_auth, &has_signer, &relays_applied),
+        move |(authed, signer_ready, relays_ready)| {
+            if !authed || !signer_ready || !relays_ready {
+                return;
+            }
+            let stamp = init_guard.bump();
+            spawn(async move {
+                if let Some(port) = marmot_ui_port() {
+                    let _ = port.ensure_initialized().await;
+                }
+                let _ = init_guard.is_stale(stamp);
+            });
+        },
+    ));
 
     let mut mode = use_signal(|| "direct".to_string()); // "direct" (1:1) | "group"
     let mut group_name = use_signal(String::new);
     let mut description = use_signal(String::new);
     let mut peer_input = use_signal(String::new);
+    let mut peer_input_focused = use_signal(|| false);
     let mut peers: Signal<Vec<InvitedPeer>> = use_signal(Vec::new);
     let mut custom_relays = use_signal(String::new);
     let mut disappearing_secs = use_signal(|| {
@@ -52,69 +80,105 @@ pub fn MarmotNew() -> Element {
     });
     let mut submitting = use_signal(|| false);
     let peer_lookup_guard = use_stale_guard();
+    let empty_participants: Signal<Vec<PublicKey>> = use_signal(Vec::new);
+    let typeahead = use_profile_typeahead(
+        peer_input,
+        peer_input_focused,
+        empty_participants,
+        TypeaheadOptions {
+            limit: 6,
+            ..Default::default()
+        },
+    );
 
     let is_group_mode = *mode.read() == "group";
+    let all_peers_ready = peers.read().iter().all(|p| {
+        matches!(
+            p.kp_status,
+            Some(Ok(ref st)) if st.valid_count > 0 && st.availability == PeerKpAvailability::Ready
+        )
+    });
     let can_submit = !*submitting.read()
+        && all_peers_ready
         && if is_group_mode {
             !group_name.read().trim().is_empty()
         } else {
             !peers.read().is_empty()
         };
 
-    let add_peer = move || {
-        let mut peer_input = peer_input;
-        let mut peers = peers;
-        let raw = peer_input.peek().trim().to_string();
-        if raw.is_empty() {
-            return;
-        }
-        let Ok(pk) = PublicKey::parse(&raw) else {
-            toast.error(
-                "Enter a valid npub1… or 64-char hex public key".to_string(),
-                ToastOptions::new(),
-            );
-            return;
-        };
-        let hex = pk.to_hex();
-        if peers.peek().iter().any(|p| p.pubkey_hex == hex) {
+    let add_peer_hex = {
+        let our_pk = our_pk.clone();
+        move |hex_raw: String| {
+            let mut peer_input = peer_input;
+            let mut peers = peers;
+            let hex = hex_raw.trim().to_ascii_lowercase();
+            if *mode.peek() == "direct" && !our_pk.is_empty() && hex == our_pk {
+                toast.error(
+                    "Cannot start a 1:1 encrypted chat with yourself".to_string(),
+                    ToastOptions::new(),
+                );
+                return;
+            }
+            if peers.peek().iter().any(|p| p.pubkey_hex == hex) {
+                peer_input.set(String::new());
+                return;
+            }
+            let mut next = peers.peek().clone();
+            if *mode.peek() == "direct" {
+                next.clear();
+            }
+            next.push(InvitedPeer {
+                pubkey_hex: hex.clone(),
+                kp_status: None,
+            });
+            peers.set(next);
             peer_input.set(String::new());
-            return;
-        }
-        let mut next = peers.peek().clone();
-        if *mode.peek() == "direct" {
-            next.clear();
-        }
-        next.push(InvitedPeer {
-            pubkey_hex: hex.clone(),
-            kp_status: None,
-        });
-        peers.set(next);
-        peer_input.set(String::new());
 
-        // In 1:1 direct mode replacing the recipient invalidates any prior
-        // lookup; in group mode capture `.current()` so multiple concurrent
-        // peer lookups finish cleanly unless mode changes.
-        let stamp = if *mode.peek() == "direct" {
-            peer_lookup_guard.bump()
-        } else {
-            peer_lookup_guard.current()
-        };
-        spawn(async move {
-            let Some(port) = marmot_ui_port() else {
-                return;
+            // In 1:1 direct mode replacing the recipient invalidates any prior
+            // lookup; in group mode capture `.current()` so multiple concurrent
+            // peer lookups finish cleanly unless mode changes.
+            let stamp = if *mode.peek() == "direct" {
+                peer_lookup_guard.bump()
+            } else {
+                peer_lookup_guard.current()
             };
-            let res = port.fetch_peer_kp_status(hex.clone()).await;
-            if peer_lookup_guard.is_stale(stamp) {
-                return;
-            }
-            let mut list = peers.peek().clone();
-            if let Some(entry) = list.iter_mut().find(|p| p.pubkey_hex == hex) {
-                entry.kp_status = Some(res);
-                peers.set(list);
-            }
-        });
+            spawn(async move {
+                let Some(port) = marmot_ui_port() else {
+                    return;
+                };
+                let res = port.fetch_peer_kp_status(hex.clone()).await;
+                if peer_lookup_guard.is_stale(stamp) {
+                    return;
+                }
+                let mut list = peers.peek().clone();
+                if let Some(entry) = list.iter_mut().find(|p| p.pubkey_hex == hex) {
+                    entry.kp_status = Some(res);
+                    peers.set(list);
+                }
+            });
+        }
     };
 
+    let add_peer = {
+        let add_peer_hex = add_peer_hex.clone();
+        move || {
+            let raw = peer_input.peek().trim().to_string();
+            if raw.is_empty() {
+                return;
+            }
+            let Ok(pk) = PublicKey::parse(&raw) else {
+                toast.error(
+                    "Enter a valid npub1… or 64-char hex public key, or pick a profile from search"
+                        .to_string(),
+                    ToastOptions::new(),
+                );
+                return;
+            };
+            add_peer_hex(pk.to_hex());
+        }
+    };
+
+    let our_pk_for_submit = our_pk.clone();
     let on_submit = use_callback(move |()| {
         if *submitting.peek() {
             return;
@@ -126,15 +190,47 @@ pub fn MarmotNew() -> Element {
             // Unnamed 2-member groups present automatically as 1:1 chats.
             String::new()
         };
-        let desc = description.peek().trim().to_string();
+        let desc = if is_group {
+            description.peek().trim().to_string()
+        } else {
+            String::new()
+        };
         let member_pks: Vec<String> = peers.peek().iter().map(|p| p.pubkey_hex.clone()).collect();
-        let relays: Vec<String> = custom_relays
-            .peek()
-            .split([',', '\n', ' '])
-            .map(str::trim)
-            .filter(|s| s.starts_with("wss://") || s.starts_with("ws://"))
-            .map(str::to_string)
-            .collect();
+        if !is_group && member_pks.len() == 1 {
+            let target_pk = member_pks[0].to_ascii_lowercase();
+            let existing = MARMOT_GROUPS.peek().iter().find(|g| {
+                !g.is_device_group
+                    && !g.is_removed
+                    && !g.pending_confirmation
+                    && g.lifecycle == GroupLifecycle::Active
+                    && g.name.trim().is_empty()
+                    && g.members.len() == 2
+                    && g.members.iter().any(|m| m.eq_ignore_ascii_case(&target_pk))
+                    && (our_pk_for_submit.is_empty()
+                        || g.members
+                            .iter()
+                            .any(|m| m.eq_ignore_ascii_case(&our_pk_for_submit)))
+            }).cloned();
+            if let Some(group) = existing {
+                toast.info(
+                    "Opened existing encrypted chat".to_string(),
+                    ToastOptions::new(),
+                );
+                let _ = nav.replace(route_paths::marmot_group(&group.mls_group_id_hex));
+                return;
+            }
+        }
+        let relays: Vec<String> = if is_group {
+            custom_relays
+                .peek()
+                .split([',', '\n', ' '])
+                .map(str::trim)
+                .filter(|s| s.starts_with("wss://") || s.starts_with("ws://"))
+                .map(str::to_string)
+                .collect()
+        } else {
+            Vec::new()
+        };
         let ttl = *disappearing_secs.peek();
         let toast = toast;
         submitting.set(true);
@@ -151,7 +247,7 @@ pub fn MarmotNew() -> Element {
             {
                 Ok(summary) => {
                     toast.success("Encrypted chat created".to_string(), ToastOptions::new());
-                    nav.replace(route_paths::marmot_group(&summary.mls_group_id_hex));
+                    let _ = nav.replace(route_paths::marmot_group(&summary.mls_group_id_hex));
                 }
                 Err(e) => {
                     toast.error(format!("Creation failed: {e}"), ToastOptions::new());
@@ -186,29 +282,40 @@ pub fn MarmotNew() -> Element {
                     on_change: move |next: String| {
                         peer_lookup_guard.bump();
                         mode.set(next.clone());
-                        if next == "direct" && peers.peek().len() > 1 {
-                            let first = peers.peek().first().cloned().into_iter().collect();
-                            peers.set(first);
+                        if next == "direct" {
+                            description.set(String::new());
+                            custom_relays.set(String::new());
+                            if peers.peek().len() > 1 {
+                                let first = peers.peek().first().cloned().into_iter().collect();
+                                peers.set(first);
+                            }
                         }
                     },
                 }
 
-                // Recipients card with live KeyPackage status
+                // Recipients card with live profile typeahead + KeyPackage status
                 ComposerCard {
                     ComposerField {
-                        label: if is_group_mode { "Invite Members (npub or hex)".to_string() } else { "Recipient (npub or hex)".to_string() },
+                        label: if is_group_mode { "Invite Members (name, NIP-05, npub, or hex)".to_string() } else { "Recipient (name, NIP-05, npub, or hex)".to_string() },
                         helper: Some("Checks the recipient's published kind-30443 KeyPackages for PQ 0x0020 or classical 0x0001 support.".to_string()),
                         div { class: "flex items-center gap-2",
                             input {
                                 r#type: "text",
                                 value: "{peer_input}",
-                                placeholder: "npub1… or 64-char hex pubkey",
+                                placeholder: "Search name, user@domain, npub1… or hex",
                                 class: "flex-1 px-3 py-2 rounded-xl border border-border bg-background text-sm text-foreground placeholder:text-muted-foreground focus:outline-hidden focus:ring-2 focus:ring-primary/40",
-                                oninput: move |e| peer_input.set(e.value()),
-                                onkeydown: move |e: KeyboardEvent| {
-                                    if e.key() == Key::Enter {
-                                        e.prevent_default();
-                                        add_peer();
+                                onfocus: move |_| peer_input_focused.set(true),
+                                oninput: move |e| {
+                                    peer_input_focused.set(true);
+                                    peer_input.set(e.value());
+                                },
+                                onkeydown: {
+                                    let add_peer_enter = add_peer.clone();
+                                    move |e: KeyboardEvent| {
+                                        if e.key() == Key::Enter {
+                                            e.prevent_default();
+                                            add_peer_enter();
+                                        }
                                     }
                                 },
                             }
@@ -218,6 +325,61 @@ pub fn MarmotNew() -> Element {
                                 onclick: move |_| add_peer(),
                                 PlusIcon { class: "w-3.5 h-3.5".to_string() }
                                 "Add"
+                            }
+                        }
+
+                        if *peer_input_focused.read() && !peer_input.read().trim().is_empty() {
+                            {
+                                let suggestions = typeahead.results();
+                                let searching = typeahead.is_searching();
+                                rsx! {
+                                    if !suggestions.is_empty() || searching {
+                                        div { class: "mt-1.5 rounded-xl border border-border bg-card shadow-sm divide-y divide-border/50 max-h-56 overflow-y-auto scrollbar-minimal",
+                                            for hit in suggestions {
+                                                {
+                                                    let hit_hex = hit.pubkey.to_hex();
+                                                    let hit_name = hit.get_display_name();
+                                                    let hit_nip05 = hit.nip05.clone();
+                                                    let hit_pic = hit.picture.clone();
+                                                    let add_hit = add_peer_hex.clone();
+                                                    rsx! {
+                                                        button {
+                                                            key: "ta-{hit_hex}",
+                                                            r#type: "button",
+                                                            class: "w-full text-left px-3 py-2 flex items-center gap-2.5 hover:bg-accent/60 transition cursor-pointer",
+                                                            onclick: move |_| {
+                                                                peer_input_focused.set(false);
+                                                                add_hit(hit_hex.clone());
+                                                            },
+                                                            UserAvatar {
+                                                                picture: hit_pic,
+                                                                name: hit_name.clone(),
+                                                                class: "w-7 h-7 rounded-full shrink-0".to_string(),
+                                                                author_pubkey: Some(hit.pubkey.to_hex()),
+                                                            }
+                                                            div { class: "min-w-0 flex-1",
+                                                                p { class: "text-xs font-semibold text-foreground truncate", "{hit_name}" }
+                                                                p { class: "text-[10px] text-muted-foreground truncate",
+                                                                    if let Some(ref n05) = hit_nip05 {
+                                                                        "{n05}"
+                                                                    } else {
+                                                                        "{truncate_pubkey(&hit.pubkey.to_hex())}"
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            if searching {
+                                                div { class: "px-3 py-2 flex items-center gap-2 text-[11px] text-muted-foreground",
+                                                    SpinnerIcon { class: "w-3 h-3 animate-spin".to_string() }
+                                                    span { "Searching Nostr profiles…" }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
 
@@ -386,7 +548,7 @@ pub fn MarmotNew() -> Element {
                         }
                         div { class: "flex items-center gap-1.5 text-[11px] text-emerald-600 dark:text-emerald-400 pt-1",
                             ShieldIcon { class: "w-3.5 h-3.5 shrink-0".to_string() }
-                            span { "Post-quantum 0x0020 (X-Wing + ML-DSA-44) is selected automatically when all members advertise PQ KeyPackages." }
+                            span { "Post-quantum 0x0020 (MLKEM768-X25519 + ChaCha20-Poly1305 + SHA-384 + ML-DSA-44) is selected automatically when all members advertise PQ KeyPackages." }
                         }
                     }
                 }

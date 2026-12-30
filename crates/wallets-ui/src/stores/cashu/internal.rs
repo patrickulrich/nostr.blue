@@ -9,7 +9,7 @@
 use super::engine_client;
 use super::proofs::{dto_to_proof_data, proof_data_to_dto, proof_info_dto_to_proof_data};
 use super::signals::{WALLET_STATE, WALLET_TOKENS};
-use super::types::{ProofData, WalletTokensStoreStoreExt};
+use super::types::{ProofData, ProofState, WalletTokensStoreStoreExt};
 use super::utils::{mint_matches, normalize_mint_url};
 use crate::stores::{auth_store, cashu_cdk_bridge};
 use crate::utils::format::safe_slice;
@@ -17,9 +17,11 @@ use dioxus::prelude::*;
 use lru::LruCache;
 use nostr::event::EventId;
 use nostrblue_protocol::cashu_types::{
+    cashu_secret_to_y_hex, cashu_unit_sort_key, is_auth_unit, normalize_cashu_unit,
     parse_cashu_p2pk_pubkey_hex, CashuCurrencyUnit, CashuNonSpentPartitionDto, CashuProofDto,
     CashuProofInfoDto, CashuProofState, CashuWorkerRequest, CashuWorkerResponse,
 };
+use nostrblue_protocol::CompactSortExt;
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
@@ -301,17 +303,24 @@ pub(crate) async fn inject_proofs_to_engine(
 ///
 /// Checks proof states with the mint to detect stale proofs that were spent
 /// elsewhere. Cleans up any spent proofs from local storage and returns fresh
-/// unspent `ProofData`.
+/// unspent `ProofData` for `(mint_url, unit)`.
 pub(crate) async fn validate_proofs_with_mint(
     mint_url: &str,
+    unit: &str,
     proofs: Vec<ProofData>,
 ) -> Result<Vec<ProofData>, String> {
     if proofs.is_empty() {
         return Ok(proofs);
     }
-    log::debug!("Validating {} proofs with mint: {}", proofs.len(), mint_url);
+    let norm_unit = normalize_cashu_unit(unit);
+    log::debug!(
+        "Validating {} {} proofs with mint: {}",
+        proofs.len(),
+        norm_unit,
+        mint_url
+    );
     let dtos: Vec<CashuProofDto> = proofs.iter().map(proof_data_to_dto).collect();
-    inject_proofs_to_engine(mint_url, "sat", dtos.clone(), true).await?;
+    inject_proofs_to_engine(mint_url, &norm_unit, dtos.clone(), true).await?;
     let states = match engine_client::call_cashu_engine_str(CashuWorkerRequest::CheckProofsSpent {
         mint_url: normalize_mint_url(mint_url),
         proofs: dtos,
@@ -335,11 +344,11 @@ pub(crate) async fn validate_proofs_with_mint(
         let fresh_proofs = {
             let store = WALLET_TOKENS.resolve();
             let data = store.data();
-            let tokens = data.read();
+            let tokens = data.peek();
             let mut remaining = Vec::new();
             for token in tokens
                 .iter()
-                .filter(|t| mint_matches(&t.mint, mint_url) && t.unit == "sat")
+                .filter(|t| mint_matches(&t.mint, mint_url) && normalize_cashu_unit(&t.unit) == norm_unit)
             {
                 for proof in &token.proofs {
                     if proof.state == super::types::ProofState::Unspent {
@@ -350,8 +359,9 @@ pub(crate) async fn validate_proofs_with_mint(
             remaining
         };
         log::info!(
-            "After cleanup: {} proofs remaining for mint {}",
+            "After cleanup: {} {} proofs remaining for mint {}",
             fresh_proofs.len(),
+            norm_unit,
             mint_url
         );
         return Ok(fresh_proofs);
@@ -481,17 +491,18 @@ pub(crate) fn build_preserved_non_unspent_tokens(
 }
 
 /// Snapshot `(event_id, proof_secrets)` for all token events currently held in
-/// `WALLET_TOKENS` for `(mint_url, unit)` (case-insensitive unit match).
+/// `WALLET_TOKENS` for `(mint_url, unit)` (normalized unit match).
 pub(crate) fn snapshot_mint_event_secrets(
     mint_url: &str,
     unit: &str,
 ) -> Vec<(String, Vec<String>)> {
+    let norm_unit = normalize_cashu_unit(unit);
     let store = WALLET_TOKENS.resolve();
     let data = store.data();
-    let tokens = data.read();
+    let tokens = data.peek();
     tokens
         .iter()
-        .filter(|t| mint_matches(&t.mint, mint_url) && t.unit.eq_ignore_ascii_case(unit))
+        .filter(|t| mint_matches(&t.mint, mint_url) && normalize_cashu_unit(&t.unit) == norm_unit)
         .map(|t| {
             (
                 t.event_id.clone(),
@@ -531,26 +542,131 @@ pub(crate) fn safe_nip09_deletion_event_ids(
         .collect()
 }
 
-/// The original token events a cleanup may ask relays to delete (NIP-09):
-/// exactly those whose every proof the mint confirmed spent.
-fn fully_spent_event_ids(
-    event_secrets: &[(String, Vec<String>)],
-    spent_secrets: &HashSet<String>,
-) -> Vec<String> {
-    event_secrets
-        .iter()
-        .filter(|(_, secrets)| !secrets.is_empty() && secrets.iter().all(|secret| spent_secrets.contains(secret)))
-        .map(|(event_id, _)| event_id.clone())
-        .collect()
+/// Atomically replace `event_ids_to_replace` in `WALLET_TOKENS` with
+/// `tokens_to_add` (removing replaced event IDs before extending so preserved
+/// non-unspent tokens reusing an original event ID are retained cleanly).
+pub(crate) fn replace_mint_tokens_atomically(
+    tokens_to_add: Vec<super::types::TokenData>,
+    event_ids_to_replace: &[String],
+) -> Result<u64, String> {
+    super::signals::atomic_token_update(|tokens| {
+        if !event_ids_to_replace.is_empty() {
+            tokens.retain(|t| !event_ids_to_replace.contains(&t.event_id));
+        }
+        tokens.extend(tokens_to_add);
+        Ok(())
+    })
 }
 
-/// Internal spent proofs cleanup.
+/// Partitioned cleanup output for a single `(mint_url, unit)` during
+/// [`cleanup_spent_proofs_internal`].
+pub(crate) struct CleanupPartition {
+    /// Strictly `Unspent` proofs safe to republish in a replacement NIP-60 `kind:7375`.
+    pub unspent_to_publish: Vec<ProofData>,
+    /// Non-unspent (`Reserved` / `Pending` / `PendingSpent`) proof infos to preserve
+    /// locally under their original NIP-60 event IDs with their true `ProofState`.
+    pub non_unspent_infos: Vec<CashuProofInfoDto>,
+    /// Protected secrets whose owning NIP-60 events MUST NOT appear in `del` or
+    /// receive NIP-09 `kind:5` deletions.
+    pub protected_secrets: HashSet<String>,
+}
+
+/// Partition surviving proofs after NUT-07 spent detection using both CDK
+/// localstore state (`engine_non_spent`) and local `WALLET_TOKENS` state so
+/// `PendingSpent` / `Reserved` / `Pending` proofs are NEVER leaked into a
+/// replacement unspent NIP-60 `kind:7375` event.
+pub(crate) fn partition_cleanup_proofs(
+    mint_url: &str,
+    token_unit: &str,
+    all_mint_proofs: Vec<ProofData>,
+    unavailable_secrets: &HashSet<String>,
+    mint_pending_secrets: &HashSet<String>,
+    engine_non_spent: MintNonSpentProofs,
+) -> CleanupPartition {
+    let mut protected_secrets: HashSet<String> = engine_non_spent
+        .protected_secrets
+        .into_iter()
+        .filter(|s| !unavailable_secrets.contains(s))
+        .collect();
+    let mut non_unspent_by_secret: HashMap<String, CashuProofInfoDto> = engine_non_spent
+        .non_unspent
+        .into_iter()
+        .filter(|info| {
+            info.state != CashuProofState::Spent
+                && !unavailable_secrets.contains(&info.proof.secret)
+        })
+        .map(|info| (info.proof.secret.clone(), info))
+        .collect();
+
+    let mut unspent_to_publish = Vec::new();
+    let mut seen_unspent = HashSet::new();
+    for proof in all_mint_proofs {
+        if unavailable_secrets.contains(&proof.secret) {
+            continue;
+        }
+        let is_pending_at_mint = mint_pending_secrets.contains(&proof.secret);
+        let is_protected = protected_secrets.contains(&proof.secret)
+            || is_pending_at_mint
+            || !proof.state.is_spendable();
+        if is_protected {
+            if proof.state == ProofState::Spent {
+                continue;
+            }
+            protected_secrets.insert(proof.secret.clone());
+            non_unspent_by_secret
+                .entry(proof.secret.clone())
+                .or_insert_with(|| {
+                    let dto_state = if is_pending_at_mint && proof.state.is_spendable() {
+                        CashuProofState::Pending
+                    } else {
+                        match proof.state {
+                            ProofState::Reserved => CashuProofState::Reserved,
+                            ProofState::Pending => CashuProofState::Pending,
+                            ProofState::PendingSpent => CashuProofState::PendingSpent,
+                            ProofState::Unspent => CashuProofState::Pending,
+                            ProofState::Spent => CashuProofState::Spent,
+                        }
+                    };
+                    CashuProofInfoDto {
+                        proof: proof_data_to_dto(&proof),
+                        y_hex: cashu_secret_to_y_hex(&proof.secret).unwrap_or_default(),
+                        mint_url: mint_url.to_string(),
+                        unit: token_unit.to_string(),
+                        state: dto_state,
+                        used_by_operation: None,
+                        has_spending_condition: false,
+                    }
+                });
+        } else if seen_unspent.insert(proof.secret.clone()) {
+            unspent_to_publish.push(proof);
+        }
+    }
+
+    CleanupPartition {
+        unspent_to_publish,
+        non_unspent_infos: non_unspent_by_secret.into_values().collect(),
+        protected_secrets,
+    }
+}
+
+/// Internal spent proofs cleanup returning `(cleaned_count, cleaned_sats)`.
 ///
+/// `cleaned_sats` is strictly the `"sat"` total (never mixes foreign units).
 /// Caller MUST already hold `try_acquire_mint_lock(mint_url)`.
 pub(crate) async fn cleanup_spent_proofs_internal(mint_url: &str) -> Result<(usize, u64), String> {
+    let (count, sats, _by_unit) = cleanup_spent_proofs_detailed(mint_url).await?;
+    Ok((count, sats))
+}
+
+/// Internal spent proofs cleanup returning `(cleaned_count, cleaned_sats, cleaned_by_unit)`.
+///
+/// Caller MUST already hold `try_acquire_mint_lock(mint_url)`.
+pub(crate) async fn cleanup_spent_proofs_detailed(
+    mint_url: &str,
+) -> Result<(usize, u64, Vec<(String, u64)>), String> {
     if !super::signals::is_mint_locked(mint_url) {
         log::warn!(
-            "cleanup_spent_proofs_internal called without mint lock for {}",
+            "cleanup_spent_proofs_detailed called without mint lock for {}",
             mint_url
         );
     }
@@ -562,15 +678,14 @@ pub(crate) async fn cleanup_spent_proofs_internal(mint_url: &str) -> Result<(usi
     let unit_groups: Vec<(String, UnitEventSecrets, Vec<ProofData>)> = {
         let store = WALLET_TOKENS.resolve();
         let data = store.data();
-        let tokens = data.read();
+        let tokens = data.peek();
         let mut by_unit: std::collections::BTreeMap<String, (UnitEventSecrets, Vec<ProofData>)> =
             std::collections::BTreeMap::new();
         for t in tokens.iter().filter(|t| mint_matches(&t.mint, mint_url)) {
-            let unit_key = if t.unit.trim().is_empty() {
-                "sat".to_string()
-            } else {
-                t.unit.trim().to_ascii_lowercase()
-            };
+            let unit_key = normalize_cashu_unit(&t.unit);
+            if is_auth_unit(&unit_key) {
+                continue;
+            }
             let entry = by_unit.entry(unit_key).or_default();
             entry.0.push((
                 t.event_id.clone(),
@@ -585,11 +700,13 @@ pub(crate) async fn cleanup_spent_proofs_internal(mint_url: &str) -> Result<(usi
     };
     if unit_groups.is_empty() {
         log::info!("No proofs to check");
-        return Ok((0, 0));
+        return Ok((0, 0, Vec::new()));
     }
     ensure_mint_in_engine(mint_url).await?;
     let mut total_unavailable_count = 0usize;
-    let mut total_unavailable_amount = 0u64;
+    let mut total_unavailable_sats = 0u64;
+    let mut cleaned_by_unit_map: std::collections::BTreeMap<String, u64> =
+        std::collections::BTreeMap::new();
     for (token_unit, event_secrets, all_mint_proofs) in unit_groups {
         let all_event_ids: Vec<String> = event_secrets.iter().map(|(id, _)| id.clone()).collect();
         let proof_dtos: Vec<CashuProofDto> = all_mint_proofs.iter().map(proof_data_to_dto).collect();
@@ -605,7 +722,7 @@ pub(crate) async fn cleanup_spent_proofs_internal(mint_url: &str) -> Result<(usi
         };
         let mut unavailable_secrets = HashSet::new();
         let mut unavailable_amount = 0u64;
-        let mut spent_secrets = HashSet::new();
+        let mut mint_pending_secrets = HashSet::new();
         let aligned = super::utils::align_proof_states_by_y(
             &all_mint_proofs,
             |p| p.secret.as_str(),
@@ -617,11 +734,11 @@ pub(crate) async fn cleanup_spent_proofs_internal(mint_url: &str) -> Result<(usi
             };
             match state {
                 CashuProofState::Spent => {
-                    spent_secrets.insert(local_proof.secret.clone());
                     unavailable_secrets.insert(local_proof.secret.clone());
                     unavailable_amount = unavailable_amount.saturating_add(local_proof.amount);
                 }
                 CashuProofState::Pending => {
+                    mint_pending_secrets.insert(local_proof.secret.clone());
                     if !super::proofs::is_proof_pending_at_mint(&local_proof.secret) {
                         super::proofs::register_proofs_pending_at_mint(std::slice::from_ref(
                             &local_proof.secret,
@@ -663,36 +780,64 @@ pub(crate) async fn cleanup_spent_proofs_internal(mint_url: &str) -> Result<(usi
             token_unit,
             mint_url
         );
-        let available_proofs: Vec<ProofData> = all_mint_proofs
-            .into_iter()
-            .filter(|p| !unavailable_secrets.contains(&p.secret))
-            .collect();
+        let engine_non_spent = get_non_spent_proofs_for_mint(
+            mint_url,
+            CashuCurrencyUnit::from_unit_str(&token_unit),
+        )
+        .await?;
+        let CleanupPartition {
+            unspent_to_publish,
+            non_unspent_infos,
+            protected_secrets,
+        } = partition_cleanup_proofs(
+            mint_url,
+            &token_unit,
+            all_mint_proofs,
+            &unavailable_secrets,
+            &mint_pending_secrets,
+            engine_non_spent,
+        );
         super::events::wallet_signer().await?;
         let _client = crate::stores::nostr_client::NOSTR_CLIENT
             .read()
             .as_ref()
             .ok_or("Client not initialized")?
             .clone();
+        let retained_secrets: HashSet<String> =
+            unspent_to_publish.iter().map(|p| p.secret.clone()).collect();
+        let del_ids = safe_nip09_deletion_event_ids(
+            &event_secrets,
+            &retained_secrets,
+            &protected_secrets,
+            true,
+        );
         let mut new_event_id: Option<String> = None;
-        let synthetic_pending_id = (!available_proofs.is_empty())
+        let synthetic_pending_id = (!unspent_to_publish.is_empty())
             .then(|| format!("local_pending_{}", uuid::Uuid::new_v4()));
-        if !available_proofs.is_empty() {
+        let mut replacement_published = unspent_to_publish.is_empty();
+        if !unspent_to_publish.is_empty() {
             let real_id = super::events::publish_token_event(
                 mint_url,
                 &token_unit,
-                &available_proofs,
-                all_event_ids.clone(),
+                &unspent_to_publish,
+                del_ids,
                 synthetic_pending_id.clone(),
             )
             .await?;
+            replacement_published =
+                !real_id.starts_with("pending_") && !real_id.starts_with("local_pending_");
             new_event_id = Some(real_id.clone());
             log::info!("Queued cleanup token event: {}", real_id);
         }
-        let event_ids_to_delete = fully_spent_event_ids(&event_secrets, &spent_secrets);
-        let allow_deletion = available_proofs.is_empty() || new_event_id.is_some();
-        let mut deletion_recorded = !allow_deletion || event_ids_to_delete.is_empty();
-        if allow_deletion && !event_ids_to_delete.is_empty() {
-            super::events::publish_token_deletion(&event_ids_to_delete, "Spent proofs cleanup")
+        let nip09_ids = safe_nip09_deletion_event_ids(
+            &event_secrets,
+            &retained_secrets,
+            &protected_secrets,
+            replacement_published,
+        );
+        let mut deletion_recorded = nip09_ids.is_empty();
+        if !nip09_ids.is_empty() {
+            super::events::publish_token_deletion(&nip09_ids, "Spent proofs cleanup")
                 .await
                 .map_err(|queue_err| {
                     format!(
@@ -702,16 +847,23 @@ pub(crate) async fn cleanup_spent_proofs_internal(mint_url: &str) -> Result<(usi
                 })?;
             deletion_recorded = true;
         }
-        let available_proofs_is_empty = available_proofs.is_empty();
-        let tokens_to_add = if let Some(ref event_id) = new_event_id {
-            vec![super::types::TokenData {
+        let unspent_is_empty = unspent_to_publish.is_empty();
+        let mut tokens_to_add = build_preserved_non_unspent_tokens(
+            mint_url,
+            &token_unit,
+            &event_secrets,
+            &non_unspent_infos,
+            &protected_secrets,
+        );
+        if let Some(ref event_id) = new_event_id {
+            tokens_to_add.push(super::types::TokenData {
                 event_id: event_id.clone(),
                 mint: mint_url.to_string(),
                 unit: token_unit.clone(),
-                proofs: available_proofs,
+                proofs: unspent_to_publish,
                 created_at: crate::platform::timestamp::now_secs(),
-            }]
-        } else if !available_proofs.is_empty() {
+            });
+        } else if !unspent_is_empty {
             let synthetic_id = synthetic_pending_id
                 .clone()
                 .ok_or_else(|| "Cleanup token event was not published or queued".to_string())?;
@@ -719,40 +871,86 @@ pub(crate) async fn cleanup_spent_proofs_internal(mint_url: &str) -> Result<(usi
                 "Publish failed, using queued pending event_id: {}",
                 synthetic_id
             );
-            vec![super::types::TokenData {
+            tokens_to_add.push(super::types::TokenData {
                 event_id: synthetic_id,
                 mint: mint_url.to_string(),
                 unit: token_unit.clone(),
-                proofs: available_proofs,
+                proofs: unspent_to_publish,
                 created_at: crate::platform::timestamp::now_secs(),
-            }]
-        } else {
-            vec![]
-        };
+            });
+        }
         let can_replace_locally = new_event_id.is_some()
             || !tokens_to_add.is_empty()
-            || (available_proofs_is_empty && deletion_recorded);
+            || (unspent_is_empty && deletion_recorded);
         if can_replace_locally {
-            if let Err(e) = super::signals::atomic_token_replace(tokens_to_add, &all_event_ids) {
+            if let Err(e) = replace_mint_tokens_atomically(tokens_to_add, &all_event_ids) {
                 log::error!("Failed atomic token replacement during cleanup: {}", e);
             } else {
                 super::proofs::rebuild_proof_event_map();
             }
         }
         total_unavailable_count += unavailable_count;
-        total_unavailable_amount = total_unavailable_amount.saturating_add(unavailable_amount);
+        if unavailable_amount > 0 {
+            let entry = cleaned_by_unit_map.entry(token_unit.clone()).or_insert(0);
+            *entry = entry.saturating_add(unavailable_amount);
+            if token_unit == "sat" {
+                total_unavailable_sats = total_unavailable_sats.saturating_add(unavailable_amount);
+            }
+        }
     }
     if total_unavailable_count == 0 {
         log::info!("No spent/reserved/pending proofs found");
-        return Ok((0, 0));
+        return Ok((0, 0, Vec::new()));
     }
+    let mut cleaned_by_unit: Vec<(String, u64)> = cleaned_by_unit_map.into_iter().collect();
+    cleaned_by_unit.sort_compact_by(|a, b| {
+        cashu_unit_sort_key(&a.0)
+            .cmp(&cashu_unit_sort_key(&b.0))
+            .then_with(|| a.0.cmp(&b.0))
+    });
     log::info!(
-        "Cleanup complete: removed {} proofs worth {} units across mint {}",
+        "Cleanup complete: removed {} proofs ({} sats, {} unit(s)) across mint {}",
         total_unavailable_count,
-        total_unavailable_amount,
+        total_unavailable_sats,
+        cleaned_by_unit.len(),
         mint_url
     );
-    Ok((total_unavailable_count, total_unavailable_amount))
+    Ok((total_unavailable_count, total_unavailable_sats, cleaned_by_unit))
+}
+
+/// Best-effort background warmup of `MINT_CAPABILITIES` for wallet mints so
+/// unit pickers reflect each mint's advertised NUT-04/NUT-05/NUT-15 capabilities.
+pub(crate) async fn warm_mint_capabilities_for_mints(mints: Vec<String>) {
+    if !cashu_cdk_bridge::is_wallet_engine_ready() {
+        return;
+    }
+    let session_gen = auth_store::session_generation();
+    #[cfg(not(target_arch = "wasm32"))]
+    let proxy_url = crate::stores::ui::settings_store::get_proxy_url();
+    #[cfg(target_arch = "wasm32")]
+    let proxy_url: Option<String> = None;
+    for mint in mints {
+        if !auth_store::session_current(session_gen) {
+            return;
+        }
+        let norm = normalize_mint_url(&mint);
+        if super::signals::peek_mint_capabilities(&norm).is_some() {
+            continue;
+        }
+        if let Ok(CashuWorkerResponse::MintInfo { info: Some(info) }) =
+            engine_client::call_cashu_engine_str(CashuWorkerRequest::FetchMintInfo {
+                mint_url: norm.clone(),
+                read_only: true,
+                proxy_url: proxy_url.clone(),
+            })
+            .await
+        {
+            if !auth_store::session_current(session_gen) {
+                return;
+            }
+            super::signals::set_mint_capabilities(&norm, &info);
+        }
+    }
 }
 
 /// Collect all P2PK signing keys (as lowercase 64-char hex strings) that can be
@@ -816,7 +1014,7 @@ pub(crate) async fn inject_nip60_proofs_to_cdk() -> Result<(), String> {
     if !cashu_cdk_bridge::is_wallet_engine_ready() {
         return Err("Cashu localstore not initialized".to_string());
     }
-    let tokens = WALLET_TOKENS.resolve().data().read().clone();
+    let tokens = WALLET_TOKENS.resolve().data().peek().clone();
     if tokens.is_empty() {
         log::debug!("No NIP-60 proofs to inject into Cashu engine");
         return Ok(());
@@ -827,11 +1025,15 @@ pub(crate) async fn inject_nip60_proofs_to_cdk() -> Result<(), String> {
         if token.proofs.is_empty() {
             continue;
         }
+        let norm_unit = normalize_cashu_unit(&token.unit);
+        if is_auth_unit(&norm_unit) {
+            continue;
+        }
         let dtos: Vec<CashuProofDto> = token.proofs.iter().map(proof_data_to_dto).collect();
         let count = dtos.len();
         match engine_client::call_cashu_engine_str(CashuWorkerRequest::InjectProofs {
             mint_url: normalize_mint_url(&token.mint),
-            unit: token.unit.clone(),
+            unit: norm_unit,
             proofs: dtos,
             validate_format: false,
         })
@@ -1031,7 +1233,9 @@ async fn sync_proofs_with_mint_after_failure(
                 super::proofs::register_proofs_pending_at_mint(std::slice::from_ref(&proof.secret));
             }
             CashuProofState::Unspent => {
-                super::proofs::revert_proofs_to_spendable(std::slice::from_ref(&proof.secret));
+                if !matches!(proof.state, ProofState::PendingSpent | ProofState::Spent) {
+                    super::proofs::revert_proofs_to_spendable(std::slice::from_ref(&proof.secret));
+                }
             }
             CashuProofState::PendingSpent => {}
         }
@@ -1168,30 +1372,141 @@ mod cleanup_selection_tests {
         values.iter().map(|s| s.to_string()).collect()
     }
 
+    fn mk_proof(secret: &str, amount: u64, state: ProofState) -> ProofData {
+        ProofData {
+            id: "009a1f293253e41e".to_string(),
+            amount,
+            secret: secret.to_string(),
+            c: format!("02{}", "11".repeat(32)),
+            witness: None,
+            dleq: None,
+            p2pk_e: None,
+            state,
+            transaction_id: None,
+            state_set_at: None,
+        }
+    }
+
     #[test]
-    fn only_fully_spent_originals_are_deleted() {
+    fn cleanup_partition_isolates_pending_spent_and_prevents_del_leak() {
+        let mint = "https://mint.example";
         let events = vec![
-            ("all-spent".to_string(), secrets(&["a", "b"])),
-            ("one-live".to_string(), secrets(&["b", "live"])),
-            ("all-live".to_string(), secrets(&["live", "pending"])),
+            (
+                "ev-mixed-unspent".to_string(),
+                secrets(&["spent-1", "unspent-2"]),
+            ),
+            (
+                "ev-mixed-pending-spent".to_string(),
+                secrets(&["spent-3", "pending-spent-4"]),
+            ),
+            ("ev-fully-spent".to_string(), secrets(&["spent-5"])),
+            ("ev-empty".to_string(), vec![]),
         ];
-        let spent: HashSet<String> = secrets(&["a", "b"]).into_iter().collect();
-        assert_eq!(
-            fully_spent_event_ids(&events, &spent),
-            vec!["all-spent".to_string()]
+        let all_proofs = vec![
+            mk_proof("spent-1", 10, ProofState::Unspent),
+            mk_proof("unspent-2", 20, ProofState::Unspent),
+            mk_proof("spent-3", 30, ProofState::Unspent),
+            mk_proof("pending-spent-4", 40, ProofState::PendingSpent),
+            mk_proof("spent-5", 50, ProofState::PendingSpent),
+        ];
+        let unavailable: HashSet<String> = secrets(&["spent-1", "spent-3", "spent-5"])
+            .into_iter()
+            .collect();
+        let engine_non_spent = MintNonSpentProofs::from_partition(CashuNonSpentPartitionDto {
+            unspent: vec![mk_dto("unspent-2", 20)],
+            non_unspent: vec![
+                mk_info("pending-spent-4", 40, CashuProofState::PendingSpent),
+                // Even if engine still had spent-5 listed before update, unavailable_secrets removes it.
+                mk_info("spent-5", 50, CashuProofState::PendingSpent),
+            ],
+            protected_secrets: vec!["pending-spent-4".into(), "spent-5".into()],
+        });
+
+        let part = partition_cleanup_proofs(
+            mint,
+            "sat",
+            all_proofs,
+            &unavailable,
+            &HashSet::new(),
+            engine_non_spent,
         );
+
+        // Strictly Unspent proofs only — never leaks pending-spent-4 into replacement event!
+        assert_eq!(part.unspent_to_publish.len(), 1);
+        assert_eq!(part.unspent_to_publish[0].secret, "unspent-2");
+        assert!(part.protected_secrets.contains("pending-spent-4"));
+        assert!(!part.protected_secrets.contains("spent-5"));
+
+        // Preserved local tokens retain pending-spent-4 under its original event ID and state.
+        let preserved = build_preserved_non_unspent_tokens(
+            mint,
+            "sat",
+            &events,
+            &part.non_unspent_infos,
+            &part.protected_secrets,
+        );
+        assert_eq!(preserved.len(), 1);
+        assert_eq!(preserved[0].event_id, "ev-mixed-pending-spent");
+        assert_eq!(preserved[0].proofs.len(), 1);
+        assert_eq!(preserved[0].proofs[0].secret, "pending-spent-4");
+        assert_eq!(preserved[0].proofs[0].state, ProofState::PendingSpent);
+
+        // `del` and NIP-09 deletions when replacement published:
+        // includes ev-mixed-unspent & ev-fully-spent, NEVER includes ev-mixed-pending-spent or ev-empty.
+        let retained: HashSet<String> = part
+            .unspent_to_publish
+            .iter()
+            .map(|p| p.secret.clone())
+            .collect();
+        let del_ids = safe_nip09_deletion_event_ids(&events, &retained, &part.protected_secrets, true);
+        assert_eq!(
+            del_ids,
+            vec!["ev-mixed-unspent".to_string(), "ev-fully-spent".to_string()]
+        );
+
+        // If replacement publish fails, ev-mixed-unspent (holding retained unspent-2) is also kept.
+        let failed_pub_ids =
+            safe_nip09_deletion_event_ids(&events, &retained, &part.protected_secrets, false);
+        assert_eq!(failed_pub_ids, vec!["ev-fully-spent".to_string()]);
     }
 
     #[test]
-    fn empty_originals_are_never_selected() {
-        let events = vec![("empty".to_string(), vec![])];
-        assert!(fully_spent_event_ids(&events, &Default::default()).is_empty());
-    }
+    fn cleanup_partition_respects_engine_reserved_even_when_local_state_is_unspent() {
+        let mint = "https://mint.example";
+        let events = vec![(
+            "ev-1".to_string(),
+            secrets(&["spent-a", "reserved-b", "unspent-c"]),
+        )];
+        let all_proofs = vec![
+            mk_proof("spent-a", 10, ProofState::Unspent),
+            // Local ProofData state is stale Unspent, while CDK engine reports Reserved.
+            mk_proof("reserved-b", 20, ProofState::Unspent),
+            mk_proof("unspent-c", 30, ProofState::Unspent),
+        ];
+        let unavailable: HashSet<String> = secrets(&["spent-a"]).into_iter().collect();
+        let engine_non_spent = MintNonSpentProofs::from_partition(CashuNonSpentPartitionDto {
+            unspent: vec![mk_dto("unspent-c", 30)],
+            non_unspent: vec![mk_info("reserved-b", 20, CashuProofState::Reserved)],
+            protected_secrets: vec!["reserved-b".into()],
+        });
 
-    #[test]
-    fn nothing_spent_means_no_deletions() {
-        let events = vec![("e".to_string(), secrets(&["a"]))];
-        assert!(fully_spent_event_ids(&events, &Default::default()).is_empty());
+        let part = partition_cleanup_proofs(
+            mint,
+            "sat",
+            all_proofs,
+            &unavailable,
+            &HashSet::new(),
+            engine_non_spent,
+        );
+
+        assert_eq!(part.unspent_to_publish.len(), 1);
+        assert_eq!(part.unspent_to_publish[0].secret, "unspent-c");
+        assert!(part.protected_secrets.contains("reserved-b"));
+
+        let retained: HashSet<String> = ["unspent-c".to_string()].into_iter().collect();
+        // ev-1 holds reserved-b, so it must NEVER appear in `del` or NIP-09 deletions.
+        let del_ids = safe_nip09_deletion_event_ids(&events, &retained, &part.protected_secrets, true);
+        assert!(del_ids.is_empty());
     }
 
     #[test]

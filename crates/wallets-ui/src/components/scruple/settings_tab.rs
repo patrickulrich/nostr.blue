@@ -1,14 +1,18 @@
 //! Settings View (Federated Mints + Proof-of-Reserves + Soft Cap, Nostr Tips + Key Rotation +
 //! B12 Stranded Recovery, Network / Electrum Live WS, Backup & Full 24-Word Restore Wizard).
 
+use dioxus::core::use_drop;
 use dioxus::prelude::*;
 use nostrblue_protocol::scruple_tips::format_grains_exact;
-use nostrblue_protocol::scruple_types::{FederationStatus, DEFAULT_FEDERATION_URL};
+use nostrblue_protocol::scruple_types::{
+    FederationStatus, ScrupleCompartmentRef, DEFAULT_FEDERATION_URL,
+};
 use nostrblue_ui::{ConfirmModal, Modal, ModalBody, ModalFooter, ModalSize};
+use zeroize::{Zeroize, Zeroizing};
 
 use super::{
     federation_display_name, format_scruple_unit, parse_scruple_input_to_grains, truncate_mid,
-    ScruplePrefillAction,
+    ScruplePrefillAction, SubSeedExportModal, SubSeedImportModal,
 };
 use crate::components::copy_button::CopyButton;
 use crate::components::icons::{
@@ -41,6 +45,13 @@ pub fn ScrupleSettingsTab(prefill: Signal<Option<ScruplePrefillAction>>) -> Elem
     let storage_persisted = *store.storage_persisted().read();
     let l1_pending_count = store.l1_pending_txs().read().len();
     let scruplepay_connector = store.scruplepay_connector().read().clone();
+    let active_compartment = store.active_compartment().read().clone();
+    let active_short_label = active_compartment.short_label();
+    let next_subseed_index = *store.next_subseed_index().read();
+    let needs_slot_confirm = *store.subseed_index_needs_confirmation().read();
+    let imported_compartments = store.imported_compartments().read().clone();
+    let is_sub_seed = active_compartment.is_sub_seed();
+    let has_root_key = scruple::has_root_24word_key();
 
     // Join mint state
     let mut join_url = use_signal(String::new);
@@ -124,6 +135,29 @@ pub fn ScrupleSettingsTab(prefill: Signal<Option<ScruplePrefillAction>>) -> Elem
     let mut sp_busy = use_signal(|| false);
     let mut sp_msg = use_signal(|| Option::<Result<String, String>>::None);
 
+    // SIP-0003 Sub-Seed Compartments state (`4.2a`)
+    let mut subseed_busy = use_signal(|| false);
+    let mut subseed_msg = use_signal(|| Option::<Result<String, String>>::None);
+    let mut derive_label = use_signal(String::new);
+    let mut derive_specific_idx = use_signal(String::new);
+    let mut confirm_slot_input = use_signal(|| next_subseed_index.max(1).to_string());
+    let mut show_archived_slots = use_signal(|| false);
+    let mut renaming_target = use_signal(|| Option::<ScrupleCompartmentRef>::None);
+    let mut rename_input = use_signal(String::new);
+    let mut remove_imported_confirm = use_signal(|| Option::<(String, String)>::None);
+    let mut export_modal_data = use_signal(|| Option::<(u32, String, Zeroizing<String>)>::None);
+    let mut import_modal_open = use_signal(|| false);
+    let mut import_modal_initial_token = use_signal(|| Option::<String>::None);
+
+    use_drop(move || {
+        if let Ok(mut g) = export_modal_data.try_write() {
+            if let Some((_, _, ref mut tok)) = *g {
+                tok.zeroize();
+            }
+            *g = None;
+        }
+    });
+
     // Sync NIP-78 loaded preferences into inputs if user hasn't edited them away from last sync.
     {
         let current_relays_str = prefs.tip_relays.join(", ");
@@ -155,12 +189,20 @@ pub fn ScrupleSettingsTab(prefill: Signal<Option<ScruplePrefillAction>>) -> Elem
         }));
     }
 
-    // Consume `JoinMintUrl` prefill from Scan QR.
+    // Consume `JoinMintUrl` and `ImportSubSeedToken` prefills from Scan QR.
     use_effect(move || {
         let action = prefill.read().clone();
-        if let Some(ScruplePrefillAction::JoinMintUrl(url)) = action {
-            join_url.set(url);
-            prefill.set(None);
+        match action {
+            Some(ScruplePrefillAction::JoinMintUrl(url)) => {
+                join_url.set(url);
+                prefill.set(None);
+            }
+            Some(ScruplePrefillAction::ImportSubSeedToken { raw_token }) => {
+                import_modal_initial_token.set(Some(raw_token));
+                import_modal_open.set(true);
+                prefill.set(None);
+            }
+            _ => {}
         }
     });
 
@@ -552,10 +594,19 @@ pub fn ScrupleSettingsTab(prefill: Signal<Option<ScruplePrefillAction>>) -> Elem
                     }
                     button {
                         r#type: "button",
-                        disabled: *rotating_key.read(),
+                        disabled: *rotating_key.read() || is_sub_seed,
                         class: "px-2.5 py-1 rounded-lg border border-border bg-background hover:bg-accent text-[11px] font-medium cursor-pointer disabled:opacity-50",
                         onclick: move |_| rotate_confirm_open.set(true),
                         "Rotate Tip Key"
+                    }
+                }
+
+                if is_sub_seed {
+                    div { class: "rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 flex items-start gap-2 text-xs text-amber-900 dark:text-amber-100",
+                        AlertTriangleIcon { class: "w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5".to_string() }
+                        span {
+                            "Nostr Tips (kind:10022 / kind:9322) and NIP-A3 publishing are paused on isolated SIP-0003 sub-seed compartments. Switch back to your Root Wallet to advertise tip keys or claim tips."
+                        }
                     }
                 }
 
@@ -1115,6 +1166,580 @@ pub fn ScrupleSettingsTab(prefill: Signal<Option<ScruplePrefillAction>>) -> Elem
             }
 
             // ══════════════════════════════════════════════════════════════
+            // 3c. SIP-0003 Sub-Seed Compartments
+            // ══════════════════════════════════════════════════════════════
+            section { class: "rounded-2xl border border-border bg-card p-5 space-y-4",
+                div { class: "flex flex-wrap items-center justify-between gap-2",
+                    div { class: "flex items-center gap-2",
+                        KeyIcon { class: "w-4 h-4 text-amber-500".to_string() }
+                        h2 { class: "text-sm font-semibold text-foreground",
+                            "Sub-Seed Compartments (SIP-0003)"
+                        }
+                    }
+                    span {
+                        class: if is_sub_seed {
+                            "px-2.5 py-0.5 rounded-full bg-amber-500/15 text-amber-800 dark:text-amber-200 text-[11px] font-semibold font-mono"
+                        } else {
+                            "px-2.5 py-0.5 rounded-full bg-teal-500/12 text-teal-700 dark:text-teal-300 text-[11px] font-semibold"
+                        },
+                        "Active: {active_short_label}"
+                    }
+                }
+                p { class: "text-xs text-muted-foreground leading-relaxed",
+                    "Compartmentalize allowances, hot devices, or travel budgets with deterministic SIP-0003 sub-seeds (xslsubA…). Each compartment has isolated Spending eCash, Saving L1 keys, and local vault storage — compromising a sub-seed never exposes your 24-word Root Wallet or sibling slots."
+                }
+
+                // Active & Saved Compartments Switcher
+                div { class: "space-y-2 text-xs",
+                    // Primary Root Wallet Row
+                    if has_root_key {
+                        div {
+                            class: if active_compartment.is_root() {
+                                "rounded-xl border border-teal-500/45 bg-teal-500/[0.06] p-3 flex flex-wrap items-center justify-between gap-2"
+                            } else {
+                                "rounded-xl border border-border bg-muted/20 p-3 flex flex-wrap items-center justify-between gap-2"
+                            },
+                            div { class: "space-y-0.5",
+                                div { class: "flex items-center gap-1.5",
+                                    span { class: "font-semibold text-foreground", "Primary Root Wallet" }
+                                    span { class: "px-1.5 py-0.5 rounded bg-muted text-muted-foreground text-[10px] font-mono",
+                                        "24-word Root"
+                                    }
+                                }
+                                p { class: "text-[11px] text-muted-foreground",
+                                    "Full Nostr Tips, unified portfolio balance cache, and SIP-0003 child slot derivation."
+                                }
+                            }
+                            if active_compartment.is_root() {
+                                span { class: "px-2.5 py-1 rounded-lg bg-teal-500/15 text-teal-700 dark:text-teal-300 text-[11px] font-semibold",
+                                    "Active"
+                                }
+                            } else {
+                                button {
+                                    r#type: "button",
+                                    disabled: *subseed_busy.read(),
+                                    class: "px-3 py-1.5 rounded-lg bg-primary text-primary-foreground text-[11px] font-semibold hover:bg-primary/90 disabled:opacity-50 cursor-pointer",
+                                    onclick: move |_| {
+                                        subseed_busy.set(true);
+                                        subseed_msg.set(None);
+                                        spawn(async move {
+                                            match scruple::switch_compartment(ScrupleCompartmentRef::Root).await {
+                                                Ok(()) => subseed_msg.set(Some(Ok("Switched to Primary Root Wallet.".to_string()))),
+                                                Err(e) => subseed_msg.set(Some(Err(e))),
+                                            }
+                                            subseed_busy.set(false);
+                                        });
+                                    },
+                                    "Switch"
+                                }
+                            }
+                        }
+                    }
+
+                    // Derived Compartments (secret-free metadata synced in prefs)
+                    {
+                        let show_arch = *show_archived_slots.read();
+                        let archived_count = prefs.derived_compartments.iter().filter(|m| m.archived).count();
+                        let visible_derived: Vec<_> = prefs
+                            .derived_compartments
+                            .iter()
+                            .filter(|m| show_arch || !m.archived || m.target == active_compartment)
+                            .cloned()
+                            .collect();
+                        rsx! {
+                            if !visible_derived.is_empty() || archived_count > 0 {
+                                div { class: "space-y-1.5 pt-1",
+                                    div { class: "flex items-center justify-between gap-2",
+                                        span { class: "text-[11px] font-semibold uppercase tracking-wider text-muted-foreground",
+                                            "Derived Sub-Seed Slots ({prefs.derived_compartments.len()})"
+                                        }
+                                        if archived_count > 0 {
+                                            button {
+                                                r#type: "button",
+                                                class: "text-[11px] text-teal-600 dark:text-teal-400 hover:underline cursor-pointer",
+                                                onclick: move |_| {
+                                                    let next = !*show_archived_slots.peek();
+                                                    show_archived_slots.set(next);
+                                                },
+                                                if show_arch { "Hide Archived" } else { "Show Archived ({archived_count})" }
+                                            }
+                                        }
+                                    }
+                                    for meta in visible_derived.iter() {
+                                        {
+                                            let target = meta.target.clone();
+                                            let target_switch = target.clone();
+                                            let target_rename = target.clone();
+                                            let slot_idx = target.subseed_index().unwrap_or(1);
+                                            let lbl = meta.label.clone();
+                                            let lbl_exp = lbl.clone();
+                                            let lbl_ren = lbl.clone();
+                                            let is_active = active_compartment == target;
+                                            let is_arch = meta.archived;
+                                            let is_renaming = renaming_target.read().as_ref() == Some(&target);
+                                            rsx! {
+                                                div {
+                                                    key: "der-{slot_idx}",
+                                                    class: if is_active {
+                                                        "rounded-xl border border-amber-500/45 bg-amber-500/10 p-3 space-y-2"
+                                                    } else {
+                                                        "rounded-xl border border-border bg-muted/15 p-3 space-y-2"
+                                                    },
+                                                    div { class: "flex flex-wrap items-center justify-between gap-2",
+                                                        div { class: "min-w-0 space-y-0.5",
+                                                            div { class: "flex items-center gap-1.5 flex-wrap",
+                                                                span { class: "font-semibold text-foreground", "{lbl}" }
+                                                                span { class: "px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-800 dark:text-amber-200 text-[10px] font-mono font-semibold",
+                                                                    "Slot #{slot_idx}"
+                                                                }
+                                                                if !meta.fingerprint_hex.is_empty() {
+                                                                    span { class: "font-mono text-[10px] text-muted-foreground",
+                                                                        "fp:{meta.fingerprint_hex}"
+                                                                    }
+                                                                }
+                                                                if is_arch {
+                                                                    span { class: "px-1.5 py-0.5 rounded bg-muted text-muted-foreground text-[10px]",
+                                                                        "Archived"
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                        div { class: "flex flex-wrap items-center gap-1.5",
+                                                            if is_active {
+                                                                span { class: "px-2 py-1 rounded-lg bg-amber-500/20 text-amber-900 dark:text-amber-200 text-[11px] font-semibold",
+                                                                    "Active"
+                                                                }
+                                                            } else if has_root_key {
+                                                                button {
+                                                                    r#type: "button",
+                                                                    disabled: *subseed_busy.read(),
+                                                                    class: "px-2.5 py-1 rounded-lg bg-primary text-primary-foreground text-[11px] font-semibold hover:bg-primary/90 disabled:opacity-50 cursor-pointer",
+                                                                    onclick: move |_| {
+                                                                        let t = target_switch.clone();
+                                                                        subseed_busy.set(true);
+                                                                        subseed_msg.set(None);
+                                                                        spawn(async move {
+                                                                            match scruple::switch_compartment(t).await {
+                                                                                Ok(()) => subseed_msg.set(Some(Ok(format!("Switched to Slot #{slot_idx}.")))),
+                                                                                Err(e) => subseed_msg.set(Some(Err(e))),
+                                                                            }
+                                                                            subseed_busy.set(false);
+                                                                        });
+                                                                    },
+                                                                    "Switch"
+                                                                }
+                                                            }
+                                                            if active_compartment.is_root() {
+                                                                button {
+                                                                    r#type: "button",
+                                                                    disabled: *subseed_busy.read(),
+                                                                    class: "px-2.5 py-1 rounded-lg border border-border bg-background hover:bg-accent text-[11px] font-medium cursor-pointer disabled:opacity-50",
+                                                                    onclick: move |_| {
+                                                                        let l = lbl_exp.clone();
+                                                                        subseed_busy.set(true);
+                                                                        subseed_msg.set(None);
+                                                                        spawn(async move {
+                                                                            match scruple::derive_sub_seed_compartment(slot_idx, l.clone()).await {
+                                                                                Ok((idx, tok)) => {
+                                                                                    export_modal_data.set(Some((idx, l, tok)));
+                                                                                }
+                                                                                Err(e) => subseed_msg.set(Some(Err(e))),
+                                                                            }
+                                                                            subseed_busy.set(false);
+                                                                        });
+                                                                    },
+                                                                    "Export Token"
+                                                                }
+                                                            }
+                                                            button {
+                                                                r#type: "button",
+                                                                class: "px-2 py-1 rounded-lg border border-border bg-background hover:bg-accent text-[11px] font-medium cursor-pointer",
+                                                                onclick: move |_| {
+                                                                    renaming_target.set(Some(target_rename.clone()));
+                                                                    rename_input.set(lbl_ren.clone());
+                                                                },
+                                                                "Rename"
+                                                            }
+                                                            button {
+                                                                r#type: "button",
+                                                                class: "px-2 py-1 rounded-lg border border-border bg-background hover:bg-accent text-[11px] text-muted-foreground hover:text-foreground cursor-pointer",
+                                                                onclick: move |_| {
+                                                                    scruple::set_derived_compartment_archived(slot_idx, !is_arch);
+                                                                },
+                                                                if is_arch { "Restore" } else { "Archive" }
+                                                            }
+                                                        }
+                                                    }
+                                                    if is_renaming {
+                                                        {
+                                                            let t_save = target.clone();
+                                                            rsx! {
+                                                                div { class: "flex items-center gap-2 pt-1",
+                                                                    input {
+                                                                        r#type: "text",
+                                                                        class: "flex-1 px-2.5 py-1.5 rounded-lg border border-border bg-background text-xs text-foreground",
+                                                                        value: "{rename_input.read()}",
+                                                                        oninput: move |evt| rename_input.set(evt.value()),
+                                                                    }
+                                                                    button {
+                                                                        r#type: "button",
+                                                                        class: "px-3 py-1.5 rounded-lg bg-primary text-primary-foreground text-[11px] font-semibold cursor-pointer",
+                                                                        onclick: move |_| {
+                                                                            if let Err(e) = scruple::rename_compartment(&t_save, rename_input.peek().clone()) {
+                                                                                subseed_msg.set(Some(Err(e)));
+                                                                            } else {
+                                                                                renaming_target.set(None);
+                                                                            }
+                                                                        },
+                                                                        "Save"
+                                                                    }
+                                                                    button {
+                                                                        r#type: "button",
+                                                                        class: "px-2 py-1.5 text-[11px] text-muted-foreground cursor-pointer",
+                                                                        onclick: move |_| renaming_target.set(None),
+                                                                        "Cancel"
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Imported Sub-Seed Compartments (local device keychain only)
+                    if !imported_compartments.is_empty() {
+                        div { class: "space-y-1.5 pt-1",
+                            span { class: "text-[11px] font-semibold uppercase tracking-wider text-muted-foreground block",
+                                "Imported Sub-Seeds ({imported_compartments.len()} · Local Keychain Only)"
+                            }
+                            for meta in imported_compartments.iter() {
+                                {
+                                    let target = meta.target.clone();
+                                    let target_switch = target.clone();
+                                    let target_rename = target.clone();
+                                    let cid = match &target {
+                                        ScrupleCompartmentRef::Imported { compartment_id, .. } => {
+                                            compartment_id.clone()
+                                        }
+                                        _ => String::new(),
+                                    };
+                                    let slot_idx = target.subseed_index().unwrap_or(1);
+                                    let lbl = meta.label.clone();
+                                    let lbl_ren = lbl.clone();
+                                    let lbl_rm = lbl.clone();
+                                    let is_active = active_compartment == target;
+                                    let is_renaming = renaming_target.read().as_ref() == Some(&target);
+                                    rsx! {
+                                        div {
+                                            key: "imp-{cid}",
+                                            class: if is_active {
+                                                "rounded-xl border border-amber-500/45 bg-amber-500/10 p-3 space-y-2"
+                                            } else {
+                                                "rounded-xl border border-border bg-muted/15 p-3 space-y-2"
+                                            },
+                                            div { class: "flex flex-wrap items-center justify-between gap-2",
+                                                div { class: "min-w-0 flex items-center gap-1.5 flex-wrap",
+                                                    span { class: "font-semibold text-foreground", "{lbl}" }
+                                                    span { class: "px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-800 dark:text-amber-200 text-[10px] font-mono font-semibold",
+                                                        "Imported #{slot_idx}"
+                                                    }
+                                                    if !meta.fingerprint_hex.is_empty() {
+                                                        span { class: "font-mono text-[10px] text-muted-foreground",
+                                                            "fp:{meta.fingerprint_hex}"
+                                                        }
+                                                    }
+                                                }
+                                                div { class: "flex flex-wrap items-center gap-1.5",
+                                                    if is_active {
+                                                        span { class: "px-2 py-1 rounded-lg bg-amber-500/20 text-amber-900 dark:text-amber-200 text-[11px] font-semibold",
+                                                            "Active"
+                                                        }
+                                                    } else {
+                                                        button {
+                                                            r#type: "button",
+                                                            disabled: *subseed_busy.read(),
+                                                            class: "px-2.5 py-1 rounded-lg bg-primary text-primary-foreground text-[11px] font-semibold hover:bg-primary/90 disabled:opacity-50 cursor-pointer",
+                                                            onclick: move |_| {
+                                                                let t = target_switch.clone();
+                                                                subseed_busy.set(true);
+                                                                subseed_msg.set(None);
+                                                                spawn(async move {
+                                                                    match scruple::switch_compartment(t).await {
+                                                                        Ok(()) => subseed_msg.set(Some(Ok("Switched to imported compartment.".to_string()))),
+                                                                        Err(e) => subseed_msg.set(Some(Err(e))),
+                                                                    }
+                                                                    subseed_busy.set(false);
+                                                                });
+                                                            },
+                                                            "Switch"
+                                                        }
+                                                    }
+                                                    button {
+                                                        r#type: "button",
+                                                        class: "px-2 py-1 rounded-lg border border-border bg-background hover:bg-accent text-[11px] font-medium cursor-pointer",
+                                                        onclick: move |_| {
+                                                            renaming_target.set(Some(target_rename.clone()));
+                                                            rename_input.set(lbl_ren.clone());
+                                                        },
+                                                        "Rename"
+                                                    }
+                                                    button {
+                                                        r#type: "button",
+                                                        class: "px-2 py-1 rounded-lg border border-destructive/40 text-destructive hover:bg-destructive/10 text-[11px] font-medium cursor-pointer",
+                                                        onclick: move |_| {
+                                                            remove_imported_confirm.set(Some((cid.clone(), lbl_rm.clone())));
+                                                        },
+                                                        "Remove"
+                                                    }
+                                                }
+                                            }
+                                            if is_renaming {
+                                                {
+                                                    let t_save = target.clone();
+                                                    rsx! {
+                                                        div { class: "flex items-center gap-2 pt-1",
+                                                            input {
+                                                                r#type: "text",
+                                                                class: "flex-1 px-2.5 py-1.5 rounded-lg border border-border bg-background text-xs text-foreground",
+                                                                value: "{rename_input.read()}",
+                                                                oninput: move |evt| rename_input.set(evt.value()),
+                                                            }
+                                                            button {
+                                                                r#type: "button",
+                                                                class: "px-3 py-1.5 rounded-lg bg-primary text-primary-foreground text-[11px] font-semibold cursor-pointer",
+                                                                onclick: move |_| {
+                                                                    if let Err(e) = scruple::rename_compartment(&t_save, rename_input.peek().clone()) {
+                                                                        subseed_msg.set(Some(Err(e)));
+                                                                    } else {
+                                                                        renaming_target.set(None);
+                                                                    }
+                                                                },
+                                                                "Save"
+                                                            }
+                                                            button {
+                                                                r#type: "button",
+                                                                class: "px-2 py-1.5 text-[11px] text-muted-foreground cursor-pointer",
+                                                                onclick: move |_| renaming_target.set(None),
+                                                                "Cancel"
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // SIP-0003 Actions: Root can Derive/Allocate; Sub-Seed enforces §3.2 flat hierarchy
+                if active_compartment.is_root() {
+                    if needs_slot_confirm {
+                        div { class: "rounded-xl border border-amber-500/45 bg-amber-500/10 p-3.5 space-y-2 text-xs text-amber-950 dark:text-amber-100",
+                            div { class: "flex items-start gap-2",
+                                AlertTriangleIcon { class: "w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5".to_string() }
+                                div { class: "space-y-0.5",
+                                    p { class: "font-semibold",
+                                        "Confirm Next SIP-0003 Slot Index After Restore (§3.5)"
+                                    }
+                                    p { class: "text-[11px] opacity-90",
+                                        "Your Root Wallet was restored from seed. Confirm the next unused slot index (≥ {next_subseed_index}) to avoid accidentally re-issuing a previously allocated compartment."
+                                    }
+                                }
+                            }
+                            div { class: "flex flex-wrap items-center gap-2",
+                                input {
+                                    r#type: "number",
+                                    min: "{next_subseed_index}",
+                                    class: "w-28 px-2.5 py-1.5 rounded-lg border border-border bg-background font-mono text-xs text-foreground",
+                                    value: "{confirm_slot_input.read()}",
+                                    oninput: move |evt| confirm_slot_input.set(evt.value()),
+                                }
+                                button {
+                                    r#type: "button",
+                                    disabled: *subseed_busy.read(),
+                                    class: "px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-semibold disabled:opacity-50 cursor-pointer",
+                                    onclick: move |_| {
+                                        let parsed = confirm_slot_input.peek().trim().parse::<u32>();
+                                        let Ok(idx) = parsed else {
+                                            subseed_msg.set(Some(Err("Enter a valid slot index ≥ 1.".to_string())));
+                                            return;
+                                        };
+                                        subseed_busy.set(true);
+                                        subseed_msg.set(None);
+                                        spawn(async move {
+                                            match scruple::confirm_next_subseed_index(idx).await {
+                                                Ok(()) => subseed_msg.set(Some(Ok(format!(
+                                                    "Confirmed next SIP-0003 slot starting at #{idx}."
+                                                )))),
+                                                Err(e) => subseed_msg.set(Some(Err(e))),
+                                            }
+                                            subseed_busy.set(false);
+                                        });
+                                    },
+                                    "Confirm Next Slot"
+                                }
+                            }
+                        }
+                    }
+
+                    div { class: "rounded-xl border border-border bg-muted/20 p-3.5 space-y-2.5 text-xs",
+                        div { class: "grid grid-cols-1 sm:grid-cols-[1fr_110px] gap-2",
+                            input {
+                                r#type: "text",
+                                class: "px-3 py-2 rounded-xl border border-border bg-background text-xs text-foreground",
+                                placeholder: "Compartment label (e.g. Travel Phone, Allowance…)",
+                                value: "{derive_label.read()}",
+                                oninput: move |evt| derive_label.set(evt.value()),
+                            }
+                            input {
+                                r#type: "number",
+                                min: "1",
+                                class: "px-3 py-2 rounded-xl border border-border bg-background font-mono text-xs text-foreground",
+                                placeholder: "Slot # (opt)",
+                                value: "{derive_specific_idx.read()}",
+                                oninput: move |evt| derive_specific_idx.set(evt.value()),
+                            }
+                        }
+                        div { class: "flex flex-wrap items-center gap-2",
+                            button {
+                                r#type: "button",
+                                disabled: *subseed_busy.read() || needs_slot_confirm,
+                                class: "inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-semibold disabled:opacity-50 cursor-pointer",
+                                onclick: move |_| {
+                                    let lbl = derive_label.peek().clone();
+                                    subseed_busy.set(true);
+                                    subseed_msg.set(None);
+                                    spawn(async move {
+                                        match scruple::allocate_next_sub_seed_compartment(lbl.clone()).await {
+                                            Ok((idx, tok)) => {
+                                                let final_lbl = if lbl.trim().is_empty() {
+                                                    format!("Sub-Seed #{idx}")
+                                                } else {
+                                                    lbl.trim().to_string()
+                                                };
+                                                derive_label.set(String::new());
+                                                export_modal_data.set(Some((idx, final_lbl, tok)));
+                                            }
+                                            Err(e) => subseed_msg.set(Some(Err(e))),
+                                        }
+                                        subseed_busy.set(false);
+                                    });
+                                },
+                                PlusIcon { class: "w-3.5 h-3.5".to_string() }
+                                "Derive Next Sub-Seed (Slot #{next_subseed_index})"
+                            }
+                            if !derive_specific_idx.read().trim().is_empty() {
+                                button {
+                                    r#type: "button",
+                                    disabled: *subseed_busy.read(),
+                                    class: "px-3 py-2 rounded-xl border border-border bg-background hover:bg-accent text-xs font-semibold text-foreground disabled:opacity-50 cursor-pointer",
+                                    onclick: move |_| {
+                                        let Ok(idx) = derive_specific_idx.peek().trim().parse::<u32>() else {
+                                            subseed_msg.set(Some(Err("Slot index must be an integer ≥ 1.".to_string())));
+                                            return;
+                                        };
+                                        if idx == 0 {
+                                            subseed_msg.set(Some(Err("SIP-0003 slot index 0 is reserved; use ≥ 1.".to_string())));
+                                            return;
+                                        }
+                                        let lbl = derive_label.peek().clone();
+                                        subseed_busy.set(true);
+                                        subseed_msg.set(None);
+                                        spawn(async move {
+                                            match scruple::derive_sub_seed_compartment(idx, lbl.clone()).await {
+                                                Ok((i, tok)) => {
+                                                    let final_lbl = if lbl.trim().is_empty() {
+                                                        format!("Sub-Seed #{i}")
+                                                    } else {
+                                                        lbl.trim().to_string()
+                                                    };
+                                                    derive_label.set(String::new());
+                                                    derive_specific_idx.set(String::new());
+                                                    export_modal_data.set(Some((i, final_lbl, tok)));
+                                                }
+                                                Err(e) => subseed_msg.set(Some(Err(e))),
+                                            }
+                                            subseed_busy.set(false);
+                                        });
+                                    },
+                                    "Derive Specific Slot"
+                                }
+                            }
+                            button {
+                                r#type: "button",
+                                disabled: *subseed_busy.read(),
+                                class: "px-3.5 py-2 rounded-xl border border-border bg-background hover:bg-accent text-xs font-semibold text-foreground disabled:opacity-50 cursor-pointer",
+                                onclick: move |_| {
+                                    import_modal_initial_token.set(None);
+                                    import_modal_open.set(true);
+                                },
+                                "Import Sub-Seed Token"
+                            }
+                        }
+                    }
+                } else {
+                    div { class: "rounded-xl border border-border bg-muted/20 p-3.5 space-y-2.5 text-xs",
+                        p { class: "text-[11px] text-muted-foreground leading-relaxed",
+                            "SIP-0003 §3.2 flat hierarchy: child compartments cannot derive sub-seeds. Switch back to your Primary Root Wallet to allocate new slots."
+                        }
+                        div { class: "flex flex-wrap items-center gap-2",
+                            button {
+                                r#type: "button",
+                                disabled: *subseed_busy.read(),
+                                class: "inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold disabled:opacity-50 cursor-pointer",
+                                onclick: move |_| {
+                                    let lbl = active_short_label.clone();
+                                    subseed_busy.set(true);
+                                    subseed_msg.set(None);
+                                    spawn(async move {
+                                        match scruple::export_active_sub_seed_token().await {
+                                            Ok((idx, tok)) => {
+                                                export_modal_data.set(Some((idx, lbl, tok)));
+                                            }
+                                            Err(e) => subseed_msg.set(Some(Err(e))),
+                                        }
+                                        subseed_busy.set(false);
+                                    });
+                                },
+                                KeyIcon { class: "w-3.5 h-3.5".to_string() }
+                                "Backup Active Compartment Token"
+                            }
+                            button {
+                                r#type: "button",
+                                disabled: *subseed_busy.read(),
+                                class: "px-3.5 py-2 rounded-xl border border-border bg-background hover:bg-accent text-xs font-semibold text-foreground disabled:opacity-50 cursor-pointer",
+                                onclick: move |_| {
+                                    import_modal_initial_token.set(None);
+                                    import_modal_open.set(true);
+                                },
+                                "Import Another Sub-Seed"
+                            }
+                        }
+                    }
+                }
+
+                if let Some(ref msg) = *subseed_msg.read() {
+                    match msg {
+                        Ok(ok) => rsx! {
+                            p { class: "text-xs text-emerald-600 dark:text-emerald-400", "{ok}" }
+                        },
+                        Err(err) => rsx! {
+                            p { class: "text-xs text-destructive break-words", "{err}" }
+                        },
+                    }
+                }
+            }
+
+            // ══════════════════════════════════════════════════════════════
             // 4. Backup & Full 24-Word Wallet Restore
             // ══════════════════════════════════════════════════════════════
             section { class: "rounded-2xl border border-border bg-card p-5 space-y-3",
@@ -1417,6 +2042,65 @@ pub fn ScrupleSettingsTab(prefill: Signal<Option<ScruplePrefillAction>>) -> Elem
                         });
                     },
                     on_cancel: move |_| rotate_confirm_open.set(false),
+                }
+            }
+
+            if let Some((idx, ref lbl, ref tok)) = *export_modal_data.read() {
+                SubSeedExportModal {
+                    index: idx,
+                    label: lbl.clone(),
+                    initial_token: tok.clone(),
+                    on_close: move |_| {
+                        if let Ok(mut g) = export_modal_data.try_write() {
+                            if let Some((_, _, ref mut t)) = *g {
+                                t.zeroize();
+                            }
+                            *g = None;
+                        }
+                    },
+                }
+            }
+
+            if *import_modal_open.read() {
+                SubSeedImportModal {
+                    initial_token: import_modal_initial_token.read().clone(),
+                    on_close: move |_| {
+                        import_modal_open.set(false);
+                        import_modal_initial_token.set(None);
+                    },
+                    on_imported: move |_| {
+                        subseed_msg.set(Some(Ok(
+                            "Imported SIP-0003 sub-seed compartment into local keychain.".to_string(),
+                        )));
+                    },
+                }
+            }
+
+            if let Some((ref cid, ref lbl)) = remove_imported_confirm.read().clone() {
+                {
+                    let cid_del = cid.clone();
+                    rsx! {
+                        ConfirmModal {
+                            title: format!("Remove Imported Sub-Seed \"{lbl}\"?"),
+                            message: "Deletes the xslsubA… token from this device's local keychain. Make sure you still have the xslsubA… token or the originating 24-word Root Wallet backed up before removing.".to_string(),
+                            confirm_text: Some("Remove Sub-Seed".to_string()),
+                            cancel_text: Some("Cancel".to_string()),
+                            destructive: true,
+                            on_confirm: move |_| {
+                                let id = cid_del.clone();
+                                remove_imported_confirm.set(None);
+                                subseed_busy.set(true);
+                                spawn(async move {
+                                    match scruple::remove_imported_compartment(&id).await {
+                                        Ok(()) => subseed_msg.set(Some(Ok("Removed imported sub-seed from device keychain.".to_string()))),
+                                        Err(e) => subseed_msg.set(Some(Err(e))),
+                                    }
+                                    subseed_busy.set(false);
+                                });
+                            },
+                            on_cancel: move |_| remove_imported_confirm.set(None),
+                        }
+                    }
                 }
             }
         }

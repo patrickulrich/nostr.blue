@@ -2344,6 +2344,7 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                                     format_grains_exact, format_scruple_auto,
                                     parse_kind0_scruple_fields, SCRUPLE_L1_DUST_GRAINS,
                                 };
+                                use nostrblue_protocol::scruple_types::MAX_MEMO_LEN as SCRUPLE_MAX_MEMO_LEN;
                                 const SCRUPLE_PRESETS: [(u64, &str); 6] = [
                                     (10_000, "10k gr"),
                                     (50_000, "50k gr"),
@@ -2471,6 +2472,7 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                                                         {
                                                             let gw = mint.gateway_url.clone();
                                                             let gw_label = gw.clone();
+                                                            let expected_fid = mint.fed_id.clone();
                                                             rsx! {
                                                                 div { class: "flex flex-wrap items-center justify-between gap-2",
                                                                     span { class: "font-mono text-[11px] text-muted-foreground break-all", "{gw_label}" }
@@ -2480,10 +2482,11 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                                                                         class: "px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-semibold disabled:opacity-50 cursor-pointer shrink-0",
                                                                         onclick: move |_| {
                                                                             let url = gw.clone();
+                                                                            let fid = expected_fid.clone();
                                                                             scruple_joining_mint.set(true);
                                                                             scruple_error.set(None);
                                                                             spawn(async move {
-                                                                                if let Err(e) = scruple::join_federation(&url, None).await {
+                                                                                if let Err(e) = scruple::join_federation_pinned(&[url], None, Some(&fid)).await {
                                                                                     scruple_error.set(Some(e));
                                                                                 }
                                                                                 scruple_joining_mint.set(false);
@@ -2583,21 +2586,43 @@ pub(crate) fn ZapModalInner(props: ZapModalProps) -> Element {
                                         }
 
                                         if use_ecash_rail {
-                                            div { class: "space-y-2",
-                                                input {
-                                                    class: "w-full px-3 py-2 bg-background border border-border rounded text-sm",
-                                                    r#type: "text",
-                                                    placeholder: "Optional tip note…",
-                                                    value: "{zap_message}",
-                                                    oninput: move |e| zap_message.set(e.value()),
-                                                }
-                                                label { class: "flex items-center gap-2 text-xs text-muted-foreground cursor-pointer",
-                                                    input {
-                                                        r#type: "checkbox",
-                                                        checked: *scruple_anonymous.read(),
-                                                        onchange: move |e| scruple_anonymous.set(e.checked()),
+                                            {
+                                                let note_bytes = zap_message.read().len();
+                                                let exceeds_token_memo = note_bytes > SCRUPLE_MAX_MEMO_LEN;
+                                                rsx! {
+                                                    div { class: "space-y-2",
+                                                        div { class: "space-y-1",
+                                                            input {
+                                                                class: "w-full px-3 py-2 bg-background border border-border rounded text-sm",
+                                                                r#type: "text",
+                                                                placeholder: "Optional tip note…",
+                                                                value: "{zap_message}",
+                                                                oninput: move |e| zap_message.set(e.value()),
+                                                            }
+                                                            if note_bytes > 0 {
+                                                                div { class: "flex items-center justify-between gap-2 text-[11px] text-muted-foreground",
+                                                                    if exceeds_token_memo {
+                                                                        span { class: "text-amber-600 dark:text-amber-400",
+                                                                            "Full note is published on Nostr; embedded eCash token memo trims to {SCRUPLE_MAX_MEMO_LEN} UTF-8 bytes."
+                                                                        }
+                                                                    } else {
+                                                                        span { "Included in Nostr tip note & eCash token memo" }
+                                                                    }
+                                                                    span { class: "font-mono tabular-nums shrink-0",
+                                                                        "{note_bytes}/{SCRUPLE_MAX_MEMO_LEN} B"
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                        label { class: "flex items-center gap-2 text-xs text-muted-foreground cursor-pointer",
+                                                            input {
+                                                                r#type: "checkbox",
+                                                                checked: *scruple_anonymous.read(),
+                                                                onchange: move |e| scruple_anonymous.set(e.checked()),
+                                                            }
+                                                            span { "Send anonymously (sign kind:9322 with a fresh ephemeral key)" }
+                                                        }
                                                     }
-                                                    span { "Send anonymously (sign kind:9322 with a fresh ephemeral key)" }
                                                 }
                                             }
                                         }

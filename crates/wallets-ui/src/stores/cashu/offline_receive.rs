@@ -1,5 +1,6 @@
 use crate::platform::{secure_storage, storage};
 use dioxus::prelude::*;
+use nostrblue_protocol::cashu_types::{format_cashu_amount, normalize_cashu_unit};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -8,6 +9,8 @@ pub struct PendingOfflineToken {
     pub token_string: String,
     pub mint_url: String,
     pub value: u64,
+    #[serde(default = "super::types::default_unit")]
+    pub unit: String,
     pub stored_at: u64,
 }
 
@@ -70,12 +73,25 @@ pub async fn store_offline_token(
     mint_url: String,
     value: u64,
 ) -> Result<(), String> {
+    let unit = super::receive::parse_token_summary_offline(&token_string)
+        .map(|(_, _, u, _)| u)
+        .unwrap_or_else(|_| "sat".to_string());
+    store_offline_token_unit(token_string, mint_url, value, unit).await
+}
+
+pub async fn store_offline_token_unit(
+    token_string: String,
+    mint_url: String,
+    value: u64,
+    unit: String,
+) -> Result<(), String> {
     let id = uuid::Uuid::new_v4().to_string();
     let pending = PendingOfflineToken {
         id,
         token_string,
         mint_url,
         value,
+        unit: normalize_cashu_unit(&unit),
         stored_at: crate::platform::timestamp::now_millis(),
     };
     {
@@ -120,11 +136,16 @@ pub async fn redeem_offline_tokens() {
         if !crate::stores::auth_store::session_current(session_gen) {
             return;
         }
-        match super::receive::receive_tokens(token.token_string.clone()).await {
-            Ok(received) => {
+        match super::receive::receive_tokens_with_details(
+            token.token_string.clone(),
+            super::receive::ReceiveTokensOptions::default(),
+        )
+        .await
+        {
+            Ok(summary) => {
                 log::info!(
-                    "Redeemed offline token: {} sats from {}",
-                    received,
+                    "Redeemed offline token: {} from {}",
+                    format_cashu_amount(summary.amount, &summary.unit),
                     token.mint_url
                 );
                 if crate::stores::auth_store::session_current(session_gen) {
@@ -138,8 +159,8 @@ pub async fn redeem_offline_tokens() {
                     && !super::errors::is_token_pending_error_string(&e)
                 {
                     log::info!(
-                        "Pruning permanently spent offline token ({} sats from {}): {}",
-                        token.value,
+                        "Pruning permanently spent offline token ({} from {}): {}",
+                        format_cashu_amount(token.value, &token.unit),
                         token.mint_url,
                         e
                     );
@@ -148,8 +169,8 @@ pub async fn redeem_offline_tokens() {
                     }
                 } else {
                     log::warn!(
-                        "Failed to redeem offline token ({} sats from {}), keeping for retry: {}",
-                        token.value,
+                        "Failed to redeem offline token ({} from {}), keeping for retry: {}",
+                        format_cashu_amount(token.value, &token.unit),
                         token.mint_url,
                         e
                     );

@@ -13,9 +13,9 @@ pub const DEFAULT_BTC_EXPLORER_URL: &str = "https://mempool.space";
 
 /// Known Spark Bech32m HRPs.
 ///
-/// Mainnet uses `sp` (compact) or `spark` (legacy/full). Test networks use
-/// `spt`/`sparkt` (testnet), `sps`/`sparks` (signet), `sprt`/`sparkrt` (regtest),
-/// and `spl`/`sparkl` (local).
+/// Mainnet uses `spark` (current standard) or `sp` (legacy). Test networks use
+/// `sparkt`/`spt` (testnet), `sparks`/`sps` (signet), `sparkrt`/`sprt` (regtest),
+/// and `sparkl`/`spl` (local).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SparkNetworkKind {
     Mainnet,
@@ -29,7 +29,7 @@ pub enum SparkNetworkKind {
 /// relevant to the Spark wallet transfer composer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ParsedSparkInput {
-    /// Bech32m Spark address or Spark invoice (`sp1…` / `spark1…`, optionally via `spark:` URI).
+    /// Bech32m Spark address or Spark invoice (`spark1…` / legacy `sp1…`, optionally via `spark:` URI).
     SparkBech32m {
         raw: String,
         network: SparkNetworkKind,
@@ -81,8 +81,130 @@ pub fn classify_spark_hrp(hrp: &str) -> Option<SparkNetworkKind> {
     }
 }
 
+fn read_protobuf_varint(bytes: &[u8], pos: &mut usize) -> Option<u64> {
+    let mut out = 0u64;
+    let mut shift = 0u32;
+    while *pos < bytes.len() && shift < 64 {
+        let byte = bytes[*pos];
+        *pos += 1;
+        let low = u64::from(byte & 0x7f);
+        if shift == 63 && low > 1 {
+            return None;
+        }
+        out |= low << shift;
+        if (byte & 0x80) == 0 {
+            return Some(out);
+        }
+        shift += 7;
+    }
+    None
+}
+
+/// Validate that `payload` is a structurally valid `ProtoSparkAddress` protobuf:
+/// - Field 1 (`identity_public_key`, tag `0x0a`): required 33-byte compressed secp256k1 pubkey (`0x02`/`0x03`)
+/// - Field 2 (`spark_invoice_fields`, tag `0x12`): optional length-delimited message
+/// - Field 3 (`signature`, tag `0x1a`): optional 64-byte Schnorr signature
+///
+/// Rejects BIP-352 Silent Payment addresses (`sp1qq...`), whose 5-bit version `0`
+/// decodes to 66 naive bytes starting with `0x00` and invalid protobuf structure.
+fn validate_proto_spark_address(payload: &[u8]) -> Result<(), String> {
+    // Minimum valid ProtoSparkAddress: tag 0x0a + len 0x21 + 33-byte compressed pubkey = 35 bytes.
+    if payload.len() < 35 {
+        return Err("Spark Bech32m payload too short".to_string());
+    }
+    if !matches!(payload[0], 0x0a | 0x12 | 0x1a) {
+        return Err(
+            "Invalid Spark address payload (not a valid ProtoSparkAddress; BIP-352 Silent Payment addresses are not Spark addresses)"
+                .to_string(),
+        );
+    }
+
+    let mut pos = 0usize;
+    let mut has_identity_pubkey = false;
+
+    while pos < payload.len() {
+        let tag = read_protobuf_varint(payload, &mut pos)
+            .ok_or_else(|| "Malformed Spark address protobuf tag".to_string())?;
+        let field_num = tag >> 3;
+        let wire_type = (tag & 0x07) as u8;
+        if field_num == 0 {
+            return Err("Invalid Spark address protobuf field number 0".to_string());
+        }
+
+        match wire_type {
+            0 => {
+                // Fields 1..=3 in ProtoSparkAddress are strictly length-delimited (wire type 2).
+                if field_num <= 3 {
+                    return Err("Unexpected varint wire type in Spark address".to_string());
+                }
+                read_protobuf_varint(payload, &mut pos)
+                    .ok_or_else(|| "Truncated Spark address protobuf varint".to_string())?;
+            }
+            1 => {
+                if field_num <= 3 {
+                    return Err("Unexpected 64-bit wire type in Spark address".to_string());
+                }
+                pos = pos
+                    .checked_add(8)
+                    .filter(|&end| end <= payload.len())
+                    .ok_or_else(|| "Truncated Spark address protobuf 64-bit field".to_string())?;
+            }
+            2 => {
+                let len_u64 = read_protobuf_varint(payload, &mut pos)
+                    .ok_or_else(|| "Malformed Spark address protobuf length".to_string())?;
+                let len = usize::try_from(len_u64)
+                    .map_err(|_| "Spark address protobuf length overflow".to_string())?;
+                let end = pos
+                    .checked_add(len)
+                    .filter(|&end| end <= payload.len())
+                    .ok_or_else(|| "Truncated Spark address protobuf field".to_string())?;
+                let value = &payload[pos..end];
+                pos = end;
+
+                match field_num {
+                    1 => {
+                        if value.len() != 33 || !matches!(value[0], 0x02 | 0x03) {
+                            return Err(
+                                "Invalid Spark identity_public_key (expected 33-byte compressed pubkey)"
+                                    .to_string(),
+                            );
+                        }
+                        has_identity_pubkey = true;
+                    }
+                    3 if !value.is_empty() && value.len() != 64 => {
+                        return Err(
+                            "Invalid Spark invoice signature length (expected 64 bytes)"
+                                .to_string(),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            5 => {
+                if field_num <= 3 {
+                    return Err("Unexpected 32-bit wire type in Spark address".to_string());
+                }
+                pos = pos
+                    .checked_add(4)
+                    .filter(|&end| end <= payload.len())
+                    .ok_or_else(|| "Truncated Spark address protobuf 32-bit field".to_string())?;
+            }
+            _ => {
+                return Err("Unsupported protobuf wire type in Spark address".to_string());
+            }
+        }
+    }
+
+    if !has_identity_pubkey {
+        return Err("Spark address protobuf missing identity_public_key".to_string());
+    }
+    Ok(())
+}
+
 /// Validate a Bech32m Spark address or Spark invoice string (with or without `spark:` prefix).
 ///
+/// Validates both Bech32m 5-to-8-bit padding rules and the decoded `ProtoSparkAddress`
+/// protobuf wire layout so BIP-352 Silent Payment addresses (`sp1qq…`) are strictly rejected.
 /// Returns the detected [`SparkNetworkKind`] and canonical lowercase Bech32m payload.
 pub fn validate_spark_bech32m(raw: &str) -> Result<(SparkNetworkKind, String), String> {
     let candidate = strip_spark_uri_prefix(raw);
@@ -96,10 +218,27 @@ pub fn validate_spark_bech32m(raw: &str) -> Result<(SparkNetworkKind, String), S
     let Some(network) = classify_spark_hrp(hrp) else {
         return Err(format!("Unrecognized Spark address prefix '{hrp}'"));
     };
-    let payload: Vec<u8> = checked.byte_iter().collect();
-    if payload.len() < 32 {
-        return Err("Spark Bech32m payload too short".to_string());
+
+    // Enforce canonical 5-bit-to-8-bit Bech32m zero-padding (rejects non-byte-aligned
+    // encodings such as 107-char BIP-352 v0 payloads which leave 7 trailing bits).
+    let fes: Vec<bech32::Fe32> = checked.fe32_iter().collect();
+    if fes.is_empty() {
+        return Err("Spark Bech32m payload is empty".to_string());
     }
+    let rem_bits = (fes.len() * 5) % 8;
+    if rem_bits >= 5 {
+        return Err("Invalid Spark Bech32m padding length".to_string());
+    }
+    if rem_bits > 0 {
+        let last = fes.last().map(|f| f.to_u8()).unwrap_or(0);
+        let pad_mask = (1u8 << rem_bits) - 1;
+        if (last & pad_mask) != 0 {
+            return Err("Non-zero Spark Bech32m padding bits".to_string());
+        }
+    }
+
+    let payload: Vec<u8> = checked.byte_iter().collect();
+    validate_proto_spark_address(&payload)?;
     Ok((network, candidate.to_ascii_lowercase()))
 }
 
@@ -241,28 +380,109 @@ mod tests {
     use bech32::Hrp;
 
     fn sample_spark_addr(hrp: &str) -> String {
-        let payload = [0x2au8; 36];
+        let mut payload = Vec::with_capacity(35);
+        payload.push(0x0a); // field 1 (identity_public_key), wire type 2
+        payload.push(0x21); // length = 33
+        payload.push(0x02); // compressed pubkey prefix
+        payload.extend_from_slice(&[0x2au8; 32]);
+        bech32::encode::<Bech32m>(Hrp::parse(hrp).unwrap(), &payload).unwrap()
+    }
+
+    fn sample_spark_invoice(hrp: &str) -> String {
+        let mut payload = Vec::new();
+        // Field 1: identity_public_key (33 bytes)
+        payload.push(0x0a);
+        payload.push(0x21);
+        payload.push(0x03);
+        payload.extend_from_slice(&[0x42u8; 32]);
+        // Field 2: spark_invoice_fields (minimal nested bytes)
+        payload.push(0x12);
+        payload.push(0x04);
+        payload.extend_from_slice(&[0x08, 0x01, 0x10, 0x00]);
+        // Field 3: 64-byte Schnorr signature
+        payload.push(0x1a);
+        payload.push(0x40);
+        payload.extend_from_slice(&[0x99u8; 64]);
         bech32::encode::<Bech32m>(Hrp::parse(hrp).unwrap(), &payload).unwrap()
     }
 
     #[test]
     fn validates_mainnet_and_regtest_spark_bech32m_addresses() {
-        let main = sample_spark_addr("sp");
-        assert!(is_valid_mainnet_spark_address(&main));
-        assert!(is_valid_mainnet_spark_address(&format!("spark:{main}")));
-        assert_eq!(format_spark_uri(&main).unwrap(), format!("spark:{main}"));
+        let current_main = sample_spark_addr("spark");
+        assert!(current_main.starts_with("spark1p"));
+        assert!(is_valid_mainnet_spark_address(&current_main));
+        assert!(is_valid_mainnet_spark_address(&format!("spark:{current_main}")));
+        assert_eq!(
+            format_spark_uri(&current_main).unwrap(),
+            format!("spark:{current_main}")
+        );
 
-        let regtest = sample_spark_addr("sprt");
+        let legacy_main = sample_spark_addr("sp");
+        assert!(legacy_main.starts_with("sp1p"));
+        assert!(is_valid_mainnet_spark_address(&legacy_main));
+        assert!(is_valid_mainnet_spark_address(&format!("spark:{legacy_main}")));
+
+        let invoice = sample_spark_invoice("spark");
+        assert!(is_valid_mainnet_spark_address(&invoice));
+
+        let regtest = sample_spark_addr("sparkrt");
         assert!(!is_valid_mainnet_spark_address(&regtest));
         let (net, canonical) = validate_spark_bech32m(&regtest).unwrap();
         assert_eq!(net, SparkNetworkKind::Regtest);
         assert_eq!(canonical, regtest);
 
-        // Reject invalid HRP or too-short payload
-        let short = bech32::encode::<Bech32m>(Hrp::parse("sp").unwrap(), &[1u8; 8]).unwrap();
+        let legacy_regtest = sample_spark_addr("sprt");
+        assert_eq!(
+            validate_spark_bech32m(&legacy_regtest).unwrap().0,
+            SparkNetworkKind::Regtest
+        );
+
+        // Reject invalid HRP, too-short payload, non-protobuf garbage, or uncompressed pubkey
+        let short = bech32::encode::<Bech32m>(Hrp::parse("spark").unwrap(), &[1u8; 8]).unwrap();
         assert!(validate_spark_bech32m(&short).is_err());
         let wrong_hrp = sample_spark_addr("bc");
         assert!(validate_spark_bech32m(&wrong_hrp).is_err());
+        let garbage = bech32::encode::<Bech32m>(Hrp::parse("sp").unwrap(), &[0x2au8; 36]).unwrap();
+        assert!(validate_spark_bech32m(&garbage).is_err());
+
+        let mut bad_pubkey_prefix = vec![0x0a, 0x21, 0x04];
+        bad_pubkey_prefix.extend_from_slice(&[0x11u8; 32]);
+        let bad_pk_addr =
+            bech32::encode::<Bech32m>(Hrp::parse("spark").unwrap(), &bad_pubkey_prefix).unwrap();
+        assert!(validate_spark_bech32m(&bad_pk_addr).is_err());
+    }
+
+    #[test]
+    fn rejects_bip352_silent_payment_addresses() {
+        // Official BIP-352 mainnet Silent Payment test vector (sp1qq..., version=0 + 66 bytes).
+        let bip352_official = "sp1qqgste7k9hx0qftg6qmwlkqtwuy6cycyavzmzj85c6qdfhjdpdjtdgqjuexzk6murw56suy3e0rd2cgqvycxttddwsvgxe2usfpxumr70xc9pkqwv";
+        assert!(validate_spark_bech32m(bip352_official).is_err());
+        assert!(!is_valid_mainnet_spark_address(bip352_official));
+        assert!(classify_spark_input(bip352_official).is_err());
+
+        // Synthetic BIP-352 v0 payload encoded explicitly with 5-bit version 0 + 66-byte scan||spend keys.
+        use bech32::{ByteIterExt, Fe32IterExt};
+        let mut bip352_keys = Vec::with_capacity(66);
+        bip352_keys.push(0x02);
+        bip352_keys.extend_from_slice(&[0x11u8; 32]);
+        bip352_keys.push(0x03);
+        bip352_keys.extend_from_slice(&[0x22u8; 32]);
+        let mut fes = vec![bech32::Fe32::Q]; // 5-bit version 0
+        fes.extend(bip352_keys.into_iter().bytes_to_fes());
+        let encoded_bip352: String = fes
+            .into_iter()
+            .with_checksum::<Bech32m>(&Hrp::parse("sp").unwrap())
+            .chars()
+            .collect();
+        assert!(encoded_bip352.starts_with("sp1qq"));
+        assert!(validate_spark_bech32m(&encoded_bip352).is_err());
+        assert!(classify_spark_input(&encoded_bip352).is_err());
+
+        // Also reject naive 66-byte zero-prefixed sp1 payload even when byte-aligned.
+        let mut naive_sp = vec![0x00u8; 66];
+        naive_sp[1] = 0x02;
+        let naive_addr = bech32::encode::<Bech32m>(Hrp::parse("sp").unwrap(), &naive_sp).unwrap();
+        assert!(validate_spark_bech32m(&naive_addr).is_err());
     }
 
     #[test]

@@ -14,8 +14,9 @@ use async_trait::async_trait;
 use futures::FutureExt;
 use js_sys::{Function, Promise, Reflect};
 use nostrblue_bch::{
-    BchError, BchFulcrumTransport, BchNetwork, BchResult, BchRpcRequest, FulcrumClient,
-    FulcrumHandshake, CURATED_FULCRUM_MAINNET_SERVERS,
+    decode_block_header_for_network, max_plausible_chain_tip, BchError, BchFulcrumTransport,
+    BchNetwork, BchResult, BchRpcRequest, BlockHeaderInfo, FulcrumClient, FulcrumHandshake,
+    BCH_CHECKPOINT_HASH, BCH_CHECKPOINT_HEIGHT, CURATED_FULCRUM_MAINNET_SERVERS,
 };
 use nostrblue_protocol::bch_types::BchWorkerPushEvent;
 use serde_json::{json, Value};
@@ -29,6 +30,7 @@ const RPC_TIMEOUT_MS: u32 = 15_000;
 const WS_CONNECT_TIMEOUT_MS: u32 = 10_000;
 const WS_PING_INTERVAL_MS: u32 = 30_000;
 const MAX_SUBSCRIBED_SCRIPTHASHES: usize = 100;
+const MAX_SUBSCRIBED_DSPROOFS: usize = 50;
 const SERVER_COOLDOWN_SECS: u64 = 120;
 
 static NEXT_RPC_ID: AtomicU64 = AtomicU64::new(1);
@@ -171,6 +173,7 @@ enum FulcrumCmd {
         reply: oneshot::Sender<BchResult<Value>>,
     },
     SubscribeScripthashes(Vec<String>),
+    SubscribeDsProofs(Vec<String>),
     Close,
 }
 
@@ -178,6 +181,7 @@ enum FulcrumCmd {
 pub struct WorkerFulcrumTransport {
     ws_id: u64,
     server_url: String,
+    use_curated_pool: bool,
     handshake: Arc<StdMutex<Option<FulcrumHandshake>>>,
     tx: mpsc::UnboundedSender<FulcrumCmd>,
     alive: Arc<AtomicBool>,
@@ -192,6 +196,12 @@ impl WorkerFulcrumTransport {
         let mut capped = scripthashes;
         capped.truncate(MAX_SUBSCRIBED_SCRIPTHASHES);
         let _ = self.tx.send(FulcrumCmd::SubscribeScripthashes(capped));
+    }
+
+    pub fn subscribe_dsproofs(&self, txids: Vec<String>) {
+        let mut capped = txids;
+        capped.truncate(MAX_SUBSCRIBED_DSPROOFS);
+        let _ = self.tx.send(FulcrumCmd::SubscribeDsProofs(capped));
     }
 
     pub fn close(&self) {
@@ -354,8 +364,103 @@ impl BchFulcrumTransport for WorkerFulcrumTransport {
         }
     }
 
+    async fn cross_check_block_header(
+        &self,
+        height: u64,
+        expected_block_hash: &str,
+    ) -> BchResult<bool> {
+        if !self.use_curated_pool {
+            return Ok(true);
+        }
+        let now = now_secs();
+        let peers: Vec<String> = CURATED_FULCRUM_MAINNET_SERVERS
+            .iter()
+            .filter(|srv| !srv.eq_ignore_ascii_case(&self.server_url))
+            .map(|s| (*s).to_string())
+            .collect();
+        let (mut healthy, mut cooled): (Vec<String>, Vec<String>) = peers
+            .into_iter()
+            .partition(|url| !is_server_in_cooldown(url, now));
+        healthy.append(&mut cooled);
+
+        let mut last_err =
+            BchError::Transport("no secondary curated Fulcrum server available".into());
+        for peer_url in healthy {
+            match fetch_single_header_ephemeral(&peer_url, height).await {
+                Ok(other_hdr) => {
+                    mark_server_healthy(&peer_url);
+                    return Ok(other_hdr
+                        .block_hash
+                        .eq_ignore_ascii_case(expected_block_hash));
+                }
+                Err(e) => {
+                    mark_server_unhealthy(&peer_url);
+                    last_err = e;
+                }
+            }
+        }
+        Err(BchError::Transport(format!(
+            "SPV header cross-check failed for height {height}: no secondary curated Fulcrum server corroborated the header ({last_err})"
+        )))
+    }
+
+    async fn cross_check_checkpoint(
+        &self,
+        cp_height: u64,
+        expected_block_hash: &str,
+        expected_merkle_root: &str,
+    ) -> BchResult<bool> {
+        if !self.use_curated_pool {
+            return Ok(false);
+        }
+        let now = now_secs();
+        let peers: Vec<String> = CURATED_FULCRUM_MAINNET_SERVERS
+            .iter()
+            .filter(|srv| !srv.eq_ignore_ascii_case(&self.server_url))
+            .map(|s| (*s).to_string())
+            .collect();
+        let (mut healthy, mut cooled): (Vec<String>, Vec<String>) = peers
+            .into_iter()
+            .partition(|url| !is_server_in_cooldown(url, now));
+        healthy.append(&mut cooled);
+
+        let mut matches = 0usize;
+        for peer_url in healthy {
+            match fetch_checkpoint_ephemeral(&peer_url, cp_height).await {
+                Ok((other_hdr, other_root)) => {
+                    mark_server_healthy(&peer_url);
+                    if !other_hdr
+                        .block_hash
+                        .eq_ignore_ascii_case(expected_block_hash)
+                        || !other_root.eq_ignore_ascii_case(expected_merkle_root)
+                    {
+                        return Err(BchError::CheckpointMismatch(format!(
+                            "secondary Fulcrum server {peer_url} disagreed on checkpoint {cp_height} (hash={} vs {}, root={} vs {})",
+                            other_hdr.block_hash,
+                            expected_block_hash,
+                            other_root,
+                            expected_merkle_root
+                        )));
+                    }
+                    matches += 1;
+                    if matches >= 2 {
+                        return Ok(true);
+                    }
+                }
+                Err(_) => {
+                    mark_server_unhealthy(&peer_url);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     fn server_url(&self) -> &str {
         &self.server_url
+    }
+
+    fn sync_dsproof_subscriptions(&self, txids: Vec<String>) {
+        self.subscribe_dsproofs(txids);
     }
 }
 
@@ -381,18 +486,24 @@ pub async fn disconnect_fulcrum_ws() {
     });
 }
 
+/// Build the candidate Fulcrum server list:
+/// - When a user configures a custom server (including self-hosted LAN or Tor `.onion` nodes),
+///   return ONLY `[custom]` — NEVER silently fail over to public clearnet servers, which would
+///   leak wallet scripthashes and transaction IDs.
+/// - Malformed non-empty custom servers fail closed (empty list) rather than leaking to clearnet.
+/// - When no custom server is configured, return the curated mainnet pool with cooled-down
+///   servers deprioritized behind healthy servers.
 fn candidate_fulcrum_servers(custom_server: Option<&str>) -> Vec<String> {
-    let mut servers = Vec::with_capacity(CURATED_FULCRUM_MAINNET_SERVERS.len() + 1);
-    if let Some(custom) = custom_server.map(str::trim).filter(|s| !s.is_empty())
-        && (custom.starts_with("wss://") || custom.starts_with("ws://"))
-    {
-        servers.push(custom.to_string());
-    }
-    for &srv in CURATED_FULCRUM_MAINNET_SERVERS {
-        if !servers.iter().any(|s| s.eq_ignore_ascii_case(srv)) {
-            servers.push(srv.to_string());
+    if let Some(custom) = custom_server.map(str::trim).filter(|s| !s.is_empty()) {
+        if custom.starts_with("wss://") || custom.starts_with("ws://") {
+            return vec![custom.to_string()];
         }
+        return Vec::new();
     }
+    let servers: Vec<String> = CURATED_FULCRUM_MAINNET_SERVERS
+        .iter()
+        .map(|&srv| srv.to_string())
+        .collect();
     let now = now_secs();
     let (mut healthy, mut cooled): (Vec<String>, Vec<String>) = servers
         .into_iter()
@@ -404,14 +515,34 @@ fn candidate_fulcrum_servers(custom_server: Option<&str>) -> Vec<String> {
 pub async fn get_or_connect_transport(
     custom_server: Option<&str>,
 ) -> BchResult<WorkerFulcrumTransport> {
+    let custom_trimmed = custom_server.map(str::trim).filter(|s| !s.is_empty());
+    let use_curated_pool = custom_trimmed.is_none();
+
     let cell = active_transport_cell();
     let mut guard = cell.lock().await;
     if let Some(existing) = guard.as_ref()
         && existing.is_alive()
+        && existing.use_curated_pool == use_curated_pool
+        && (use_curated_pool
+            || custom_trimmed.is_some_and(|c| existing.server_url.eq_ignore_ascii_case(c)))
     {
         return Ok(existing.clone());
     }
-    *guard = None;
+    if let Some(old) = guard.take() {
+        old.close();
+        close_web_socket(Some(old.ws_id));
+    }
+
+    let servers = candidate_fulcrum_servers(custom_server);
+    if servers.is_empty() {
+        crate::emit_push_event(&BchWorkerPushEvent::TransportState {
+            mode: "offline".to_string(),
+            server_url: None,
+        });
+        return Err(BchError::Transport(
+            "invalid custom Fulcrum server URL (must start with wss:// or ws://)".into(),
+        ));
+    }
 
     crate::emit_push_event(&BchWorkerPushEvent::TransportState {
         mode: "connecting".to_string(),
@@ -419,14 +550,13 @@ pub async fn get_or_connect_transport(
     });
 
     let session_gen = FULCRUM_GEN.fetch_add(1, Ordering::SeqCst) + 1;
-    let servers = candidate_fulcrum_servers(custom_server);
     let mut last_err = BchError::Transport("no Fulcrum servers available".into());
 
     for url in servers {
         if FULCRUM_GEN.load(Ordering::SeqCst) != session_gen {
             return Err(BchError::Transport("Fulcrum connection superseded".into()));
         }
-        match connect_and_verify_server(&url, session_gen).await {
+        match connect_and_verify_server(&url, use_curated_pool, session_gen).await {
             Ok(transport) => {
                 if FULCRUM_GEN.load(Ordering::SeqCst) != session_gen {
                     transport.close();
@@ -455,8 +585,12 @@ pub async fn get_or_connect_transport(
     Err(last_err)
 }
 
-async fn connect_and_verify_server(url: &str, session_gen: u64) -> BchResult<WorkerFulcrumTransport> {
-    let transport = connect_ws(url, session_gen).await?;
+async fn connect_and_verify_server(
+    url: &str,
+    use_curated_pool: bool,
+    session_gen: u64,
+) -> BchResult<WorkerFulcrumTransport> {
+    let transport = connect_ws(url, use_curated_pool, session_gen).await?;
     let client = FulcrumClient::new(&transport);
     match client.ensure_handshake(BchNetwork::Mainnet).await {
         Ok(_hs) => Ok(transport),
@@ -468,10 +602,14 @@ async fn connect_and_verify_server(url: &str, session_gen: u64) -> BchResult<Wor
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dispatch_incoming_frame(
     text: &str,
     pending: &mut HashMap<u64, oneshot::Sender<BchResult<Value>>>,
     sub_pending: &mut HashMap<u64, String>,
+    dsp_sub_pending: &mut HashMap<u64, String>,
+    subscribed_set: &mut HashSet<String>,
+    subscribed_dsproofs: &mut HashSet<String>,
     pending_ping_id: &mut Option<u64>,
     scripthash_statuses: &mut HashMap<String, Option<String>>,
     handshake: &Arc<StdMutex<Option<FulcrumHandshake>>>,
@@ -489,6 +627,20 @@ fn dispatch_incoming_frame(
             if val.get("error").is_none_or(Value::is_null) {
                 let status = val.get("result").and_then(Value::as_str).map(str::to_string);
                 scripthash_statuses.insert(sh, status);
+            } else {
+                subscribed_set.remove(&sh);
+            }
+            return;
+        }
+        if let Some(txid) = dsp_sub_pending.remove(&id) {
+            if val.get("error").is_none_or(Value::is_null) {
+                if let Some(res) = val.get("result")
+                    && !res.is_null()
+                {
+                    crate::emit_push_event(&BchWorkerPushEvent::DsProofAlert);
+                }
+            } else {
+                subscribed_dsproofs.remove(&txid);
             }
             return;
         }
@@ -521,18 +673,23 @@ fn dispatch_incoming_frame(
     let params = val.get("params");
     match method {
         "blockchain.headers.subscribe" => {
-            let height = params
-                .and_then(Value::as_array)
-                .and_then(|arr| arr.first())
-                .and_then(|o| o.get("height"))
-                .and_then(Value::as_u64);
-            if let Some(h) = height {
-                if let Some(ref mut hs) = *handshake.lock().unwrap_or_else(|e| e.into_inner())
-                    && h > hs.tip_height
+            if let Some(obj) = params.and_then(Value::as_array).and_then(|arr| arr.first())
+                && let Some(h) = obj.get("height").and_then(Value::as_u64)
+                && let Some(hdr_hex) = obj.get("hex").and_then(Value::as_str)
+            {
+                let max_tip = max_plausible_chain_tip(now_secs(), BchNetwork::Mainnet);
+                if (BCH_CHECKPOINT_HEIGHT..=max_tip).contains(&h)
+                    && let Ok(info) =
+                        decode_block_header_for_network(BchNetwork::Mainnet, h, hdr_hex)
                 {
-                    hs.tip_height = h;
+                    if let Some(ref mut hs) = *handshake.lock().unwrap_or_else(|e| e.into_inner())
+                        && h >= hs.tip_height
+                    {
+                        hs.tip_height = h;
+                        hs.tip_hash = Some(info.block_hash);
+                    }
+                    crate::on_pushed_header(h, hdr_hex.to_string());
                 }
-                crate::emit_push_event(&BchWorkerPushEvent::NewTipHeight { height: h });
             }
         }
         "blockchain.scripthash.subscribe" => {
@@ -553,32 +710,162 @@ fn dispatch_incoming_frame(
             }
         }
         "blockchain.transaction.dsproof.subscribe" => {
-            crate::emit_push_event(&BchWorkerPushEvent::DsProofAlert);
+            let has_proof = params
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.get(1))
+                .is_none_or(|v| !v.is_null());
+            if has_proof {
+                crate::emit_push_event(&BchWorkerPushEvent::DsProofAlert);
+            }
         }
         _ => {}
     }
 }
 
-fn build_delta_scripthash_sub_payloads(
+fn is_64_ascii_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+struct DeltaScripthashPayloads {
+    unsubscribes: Vec<String>,
+    subscribes: Vec<(u64, String, String)>,
+}
+
+fn build_delta_scripthash_payloads(
     scripthashes: &[String],
     already_subscribed: &mut HashSet<String>,
-) -> Vec<(u64, String, String)> {
-    let mut out = Vec::new();
+    scripthash_statuses: &mut HashMap<String, Option<String>>,
+    supports_unsubscribe: bool,
+) -> DeltaScripthashPayloads {
+    let mut desired_order: Vec<String> = Vec::new();
+    let mut desired_set: HashSet<String> = HashSet::new();
     for sh in scripthashes {
         let norm = sh.trim().to_ascii_lowercase();
-        if norm.len() == 64 && already_subscribed.insert(norm.clone()) {
+        if is_64_ascii_hex(&norm) && desired_set.insert(norm.clone()) {
+            desired_order.push(norm);
+            if desired_order.len() >= MAX_SUBSCRIBED_SCRIPTHASHES {
+                break;
+            }
+        }
+    }
+
+    let mut unsubscribes = Vec::new();
+    if supports_unsubscribe {
+        let mut stale: Vec<String> = already_subscribed
+            .iter()
+            .filter(|sh| !desired_set.contains(*sh))
+            .cloned()
+            .collect();
+        stale.sort();
+        for sh in stale {
+            already_subscribed.remove(&sh);
+            scripthash_statuses.remove(&sh);
             let id = NEXT_RPC_ID.fetch_add(1, Ordering::Relaxed);
             let payload = json!({
                 "jsonrpc": "2.0",
                 "id": id,
-                "method": "blockchain.scripthash.subscribe",
+                "method": "blockchain.scripthash.unsubscribe",
+                "params": [sh]
+            })
+            .to_string();
+            unsubscribes.push(payload);
+        }
+    }
+
+    let mut subscribes = Vec::new();
+    for norm in desired_order {
+        if already_subscribed.contains(&norm) {
+            continue;
+        }
+        if !supports_unsubscribe && already_subscribed.len() >= MAX_SUBSCRIBED_SCRIPTHASHES {
+            break;
+        }
+        already_subscribed.insert(norm.clone());
+        let id = NEXT_RPC_ID.fetch_add(1, Ordering::Relaxed);
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "blockchain.scripthash.subscribe",
+            "params": [norm]
+        })
+        .to_string();
+        subscribes.push((id, norm, payload));
+    }
+
+    DeltaScripthashPayloads {
+        unsubscribes,
+        subscribes,
+    }
+}
+
+struct DeltaDsProofPayloads {
+    unsubscribes: Vec<String>,
+    subscribes: Vec<(u64, String, String)>,
+}
+
+fn build_delta_dsproof_payloads(
+    txids: &[String],
+    already_subscribed: &mut HashSet<String>,
+    supports_dsproof_subs: bool,
+) -> DeltaDsProofPayloads {
+    if !supports_dsproof_subs {
+        return DeltaDsProofPayloads {
+            unsubscribes: Vec::new(),
+            subscribes: Vec::new(),
+        };
+    }
+
+    let mut desired_order: Vec<String> = Vec::new();
+    let mut desired_set: HashSet<String> = HashSet::new();
+    for txid in txids {
+        let norm = txid.trim().to_ascii_lowercase();
+        if is_64_ascii_hex(&norm) && desired_set.insert(norm.clone()) {
+            desired_order.push(norm);
+            if desired_order.len() >= MAX_SUBSCRIBED_DSPROOFS {
+                break;
+            }
+        }
+    }
+
+    let mut stale: Vec<String> = already_subscribed
+        .iter()
+        .filter(|txid| !desired_set.contains(*txid))
+        .cloned()
+        .collect();
+    stale.sort();
+    let mut unsubscribes = Vec::with_capacity(stale.len());
+    for txid in stale {
+        already_subscribed.remove(&txid);
+        let id = NEXT_RPC_ID.fetch_add(1, Ordering::Relaxed);
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "blockchain.transaction.dsproof.unsubscribe",
+            "params": [txid]
+        })
+        .to_string();
+        unsubscribes.push(payload);
+    }
+
+    let mut subscribes = Vec::new();
+    for norm in desired_order {
+        if already_subscribed.insert(norm.clone()) {
+            let id = NEXT_RPC_ID.fetch_add(1, Ordering::Relaxed);
+            let payload = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "blockchain.transaction.dsproof.subscribe",
                 "params": [norm]
             })
             .to_string();
-            out.push((id, norm, payload));
+            subscribes.push((id, norm, payload));
         }
     }
-    out
+
+    DeltaDsProofPayloads {
+        unsubscribes,
+        subscribes,
+    }
 }
 
 fn build_ping_payload() -> (u64, String) {
@@ -593,7 +880,11 @@ fn build_ping_payload() -> (u64, String) {
     (id, payload)
 }
 
-async fn connect_ws(ws_url: &str, session_gen: u64) -> BchResult<WorkerFulcrumTransport> {
+async fn connect_ws(
+    ws_url: &str,
+    use_curated_pool: bool,
+    session_gen: u64,
+) -> BchResult<WorkerFulcrumTransport> {
     // Allocate a unique per-connection monotonic ID BEFORE opening the new WebSocket
     // so an exiting pump from a failed failover server can never close a subsequent healthy server.
     let ws_id = NEXT_WS_ID.fetch_add(1, Ordering::SeqCst);
@@ -674,6 +965,7 @@ async fn connect_ws(ws_url: &str, session_gen: u64) -> BchResult<WorkerFulcrumTr
     let transport = WorkerFulcrumTransport {
         ws_id,
         server_url: ws_url.to_string(),
+        use_curated_pool,
         handshake: handshake.clone(),
         tx: cmd_tx,
         alive: alive.clone(),
@@ -684,7 +976,9 @@ async fn connect_ws(ws_url: &str, session_gen: u64) -> BchResult<WorkerFulcrumTr
     wasm_bindgen_futures::spawn_local(async move {
         let mut pending: HashMap<u64, oneshot::Sender<BchResult<Value>>> = HashMap::new();
         let mut sub_pending: HashMap<u64, String> = HashMap::new();
+        let mut dsp_sub_pending: HashMap<u64, String> = HashMap::new();
         let mut subscribed_set: HashSet<String> = HashSet::new();
+        let mut subscribed_dsproofs: HashSet<String> = HashSet::new();
         let mut pending_ping_id: Option<u64> = None;
         let mut scripthash_statuses: HashMap<String, Option<String>> = HashMap::new();
         let mut deliberate_close = false;
@@ -710,8 +1004,47 @@ async fn connect_ws(ws_url: &str, session_gen: u64) -> BchResult<WorkerFulcrumTr
                             }
                         }
                         Some(FulcrumCmd::SubscribeScripthashes(shs)) => {
-                            for (id, norm_sh, payload) in build_delta_scripthash_sub_payloads(&shs, &mut subscribed_set) {
+                            let supports_unsub = handshake
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .as_ref()
+                                .is_some_and(FulcrumHandshake::supports_scripthash_unsubscribe);
+                            let delta = build_delta_scripthash_payloads(
+                                &shs,
+                                &mut subscribed_set,
+                                &mut scripthash_statuses,
+                                supports_unsub,
+                            );
+                            for payload in delta.unsubscribes {
+                                if ws.send_with_str(&payload).is_err() {
+                                    break 'pump;
+                                }
+                            }
+                            for (id, norm_sh, payload) in delta.subscribes {
                                 sub_pending.insert(id, norm_sh);
+                                if ws.send_with_str(&payload).is_err() {
+                                    break 'pump;
+                                }
+                            }
+                        }
+                        Some(FulcrumCmd::SubscribeDsProofs(txids)) => {
+                            let supports_dsproof = handshake
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .as_ref()
+                                .is_some_and(FulcrumHandshake::supports_dsproof_subscriptions);
+                            let delta = build_delta_dsproof_payloads(
+                                &txids,
+                                &mut subscribed_dsproofs,
+                                supports_dsproof,
+                            );
+                            for payload in delta.unsubscribes {
+                                if ws.send_with_str(&payload).is_err() {
+                                    break 'pump;
+                                }
+                            }
+                            for (id, norm_txid, payload) in delta.subscribes {
+                                dsp_sub_pending.insert(id, norm_txid);
                                 if ws.send_with_str(&payload).is_err() {
                                     break 'pump;
                                 }
@@ -730,6 +1063,9 @@ async fn connect_ws(ws_url: &str, session_gen: u64) -> BchResult<WorkerFulcrumTr
                                 &txt,
                                 &mut pending,
                                 &mut sub_pending,
+                                &mut dsp_sub_pending,
+                                &mut subscribed_set,
+                                &mut subscribed_dsproofs,
                                 &mut pending_ping_id,
                                 &mut scripthash_statuses,
                                 &handshake,
@@ -768,4 +1104,380 @@ async fn connect_ws(ws_url: &str, session_gen: u64) -> BchResult<WorkerFulcrumTr
     });
 
     Ok(transport)
+}
+
+#[allow(dead_code)]
+struct EphemeralWsInner {
+    socket: WebSocket,
+    _onopen: Closure<dyn FnMut(web_sys::Event)>,
+    _onmessage: Closure<dyn FnMut(MessageEvent)>,
+    _onerror: Closure<dyn FnMut(ErrorEvent)>,
+    _onclose: Closure<dyn FnMut(CloseEvent)>,
+}
+
+struct EphemeralWsGuard(Option<EphemeralWsInner>);
+
+impl Drop for EphemeralWsGuard {
+    fn drop(&mut self) {
+        if let Some(inner) = self.0.take() {
+            inner.socket.set_onopen(None);
+            inner.socket.set_onmessage(None);
+            inner.socket.set_onerror(None);
+            inner.socket.set_onclose(None);
+            let _ = inner.socket.close();
+            wasm_bindgen_futures::spawn_local(async move {
+                drop(inner);
+            });
+        }
+    }
+}
+
+/// Ephemeral single-header cross-check over an independent worker WebSocket without
+/// disturbing `ACTIVE_WEB_WS` or `ACTIVE_WS_ID`.
+async fn fetch_single_header_ephemeral(ws_url: &str, height: u64) -> BchResult<BlockHeaderInfo> {
+    let ws = WebSocket::new(ws_url).map_err(|_| {
+        BchError::Transport(format!("Failed to open cross-check WebSocket to {ws_url}"))
+    })?;
+    let (open_tx, open_rx) = oneshot::channel::<Result<(), String>>();
+    let open_tx_cell = Arc::new(StdMutex::new(Some(open_tx)));
+    let (msg_tx, mut msg_rx) = mpsc::unbounded_channel::<Option<String>>();
+
+    let open_tx_ok = open_tx_cell.clone();
+    let onopen = Closure::wrap(Box::new(move |_ev: web_sys::Event| {
+        if let Some(tx) = open_tx_ok.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = tx.send(Ok(()));
+        }
+    }) as Box<dyn FnMut(web_sys::Event)>);
+
+    let msg_tx_in = msg_tx.clone();
+    let onmessage = Closure::wrap(Box::new(move |ev: MessageEvent| {
+        if let Some(txt) = ev.data().as_string() {
+            let _ = msg_tx_in.send(Some(txt));
+        }
+    }) as Box<dyn FnMut(MessageEvent)>);
+
+    let open_tx_err = open_tx_cell.clone();
+    let msg_tx_err = msg_tx.clone();
+    let onerror = Closure::wrap(Box::new(move |_ev: ErrorEvent| {
+        if let Some(tx) = open_tx_err.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = tx.send(Err("Worker cross-check WebSocket error".into()));
+        }
+        let _ = msg_tx_err.send(None);
+    }) as Box<dyn FnMut(ErrorEvent)>);
+
+    let open_tx_close = open_tx_cell;
+    let onclose = Closure::wrap(Box::new(move |_ev: CloseEvent| {
+        if let Some(tx) = open_tx_close.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = tx.send(Err("Worker cross-check WebSocket closed before open".into()));
+        }
+        let _ = msg_tx.send(None);
+    }) as Box<dyn FnMut(CloseEvent)>);
+
+    ws.set_onopen(Some(onopen.as_ref().unchecked_ref()));
+    ws.set_onmessage(Some(onmessage.as_ref().unchecked_ref()));
+    ws.set_onerror(Some(onerror.as_ref().unchecked_ref()));
+    ws.set_onclose(Some(onclose.as_ref().unchecked_ref()));
+
+    let _guard = EphemeralWsGuard(Some(EphemeralWsInner {
+        socket: ws.clone(),
+        _onopen: onopen,
+        _onmessage: onmessage,
+        _onerror: onerror,
+        _onclose: onclose,
+    }));
+
+    match with_timeout_ms(open_rx, WS_CONNECT_TIMEOUT_MS).await {
+        Ok(Ok(Ok(()))) => {}
+        Ok(Ok(Err(e))) => return Err(BchError::Transport(e)),
+        _ => {
+            return Err(BchError::Transport(
+                "Worker cross-check WebSocket open timed out".into(),
+            ));
+        }
+    }
+
+    let rpc = async {
+        let calls: [(u64, &str, Vec<Value>); 3] = [
+            (
+                1,
+                "server.version",
+                vec![json!("nostr.blue"), json!(["1.4", "1.5.2"])],
+            ),
+            (
+                2,
+                "blockchain.block.header",
+                vec![json!(BCH_CHECKPOINT_HEIGHT)],
+            ),
+            (3, "blockchain.block.header", vec![json!(height)]),
+        ];
+        let mut results: HashMap<u64, Value> = HashMap::with_capacity(3);
+        for (id, method, params) in calls {
+            let payload = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": method,
+                "params": params,
+            })
+            .to_string();
+            ws.send_with_str(&payload)
+                .map_err(|_| BchError::Transport("Fulcrum cross-check send failed".into()))?;
+            loop {
+                match msg_rx.recv().await {
+                    Some(Some(txt)) => {
+                        let Ok(val) = serde_json::from_str::<Value>(&txt) else {
+                            continue;
+                        };
+                        if val.get("id").and_then(Value::as_u64) != Some(id) {
+                            continue;
+                        }
+                        if let Some(err) = val.get("error")
+                            && !err.is_null()
+                        {
+                            let code = err.get("code").and_then(Value::as_i64);
+                            let message = err
+                                .get("message")
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
+                                .unwrap_or_else(|| err.to_string());
+                            return Err(BchError::Electrum {
+                                method: method.into(),
+                                code,
+                                message,
+                            });
+                        }
+                        results.insert(id, val.get("result").cloned().unwrap_or(Value::Null));
+                        break;
+                    }
+                    Some(None) | None => {
+                        return Err(BchError::Transport(
+                            "Fulcrum cross-check WebSocket closed unexpectedly".into(),
+                        ));
+                    }
+                }
+            }
+        }
+        let cp_hex = results.get(&2).and_then(Value::as_str).ok_or_else(|| {
+            BchError::CheckpointMismatch(
+                "secondary server returned non-string checkpoint header".into(),
+            )
+        })?;
+        let cp_info = decode_block_header_for_network(
+            BchNetwork::Mainnet,
+            BCH_CHECKPOINT_HEIGHT,
+            cp_hex,
+        )?;
+        if cp_info.block_hash != BCH_CHECKPOINT_HASH {
+            return Err(BchError::CheckpointMismatch(format!(
+                "secondary server height {BCH_CHECKPOINT_HEIGHT} hash {} != expected BCH mainnet {BCH_CHECKPOINT_HASH}",
+                cp_info.block_hash
+            )));
+        }
+        let target_hex = results.get(&3).and_then(Value::as_str).ok_or_else(|| {
+            BchError::Electrum {
+                method: "blockchain.block.header".into(),
+                code: None,
+                message: "secondary server returned non-string block header".into(),
+            }
+        })?;
+        decode_block_header_for_network(BchNetwork::Mainnet, height, target_hex)
+    };
+
+    match with_timeout_ms(rpc, RPC_TIMEOUT_MS).await {
+        Ok(res) => res,
+        Err(_) => Err(BchError::Transport(
+            "Fulcrum SPV header cross-check timed out".into(),
+        )),
+    }
+}
+
+/// Ephemeral Electrum 1.4 checkpoint cross-check (`blockchain.block.header(cp_height, cp_height)`)
+/// over an independent worker WebSocket without disturbing `ACTIVE_WEB_WS` or `ACTIVE_WS_ID`.
+async fn fetch_checkpoint_ephemeral(
+    ws_url: &str,
+    cp_height: u64,
+) -> BchResult<(BlockHeaderInfo, String)> {
+    let ws = WebSocket::new(ws_url).map_err(|_| {
+        BchError::Transport(format!(
+            "Failed to open checkpoint cross-check WebSocket to {ws_url}"
+        ))
+    })?;
+    let (open_tx, open_rx) = oneshot::channel::<Result<(), String>>();
+    let open_tx_cell = Arc::new(StdMutex::new(Some(open_tx)));
+    let (msg_tx, mut msg_rx) = mpsc::unbounded_channel::<Option<String>>();
+
+    let open_tx_ok = open_tx_cell.clone();
+    let onopen = Closure::wrap(Box::new(move |_ev: web_sys::Event| {
+        if let Some(tx) = open_tx_ok.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = tx.send(Ok(()));
+        }
+    }) as Box<dyn FnMut(web_sys::Event)>);
+
+    let msg_tx_in = msg_tx.clone();
+    let onmessage = Closure::wrap(Box::new(move |ev: MessageEvent| {
+        if let Some(txt) = ev.data().as_string() {
+            let _ = msg_tx_in.send(Some(txt));
+        }
+    }) as Box<dyn FnMut(MessageEvent)>);
+
+    let open_tx_err = open_tx_cell.clone();
+    let msg_tx_err = msg_tx.clone();
+    let onerror = Closure::wrap(Box::new(move |_ev: ErrorEvent| {
+        if let Some(tx) = open_tx_err.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = tx.send(Err("Worker checkpoint cross-check WebSocket error".into()));
+        }
+        let _ = msg_tx_err.send(None);
+    }) as Box<dyn FnMut(ErrorEvent)>);
+
+    let open_tx_close = open_tx_cell;
+    let onclose = Closure::wrap(Box::new(move |_ev: CloseEvent| {
+        if let Some(tx) = open_tx_close
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = tx.send(Err(
+                "Worker checkpoint cross-check WebSocket closed before open".into(),
+            ));
+        }
+        let _ = msg_tx.send(None);
+    }) as Box<dyn FnMut(CloseEvent)>);
+
+    ws.set_onopen(Some(onopen.as_ref().unchecked_ref()));
+    ws.set_onmessage(Some(onmessage.as_ref().unchecked_ref()));
+    ws.set_onerror(Some(onerror.as_ref().unchecked_ref()));
+    ws.set_onclose(Some(onclose.as_ref().unchecked_ref()));
+
+    let _guard = EphemeralWsGuard(Some(EphemeralWsInner {
+        socket: ws.clone(),
+        _onopen: onopen,
+        _onmessage: onmessage,
+        _onerror: onerror,
+        _onclose: onclose,
+    }));
+
+    match with_timeout_ms(open_rx, WS_CONNECT_TIMEOUT_MS).await {
+        Ok(Ok(Ok(()))) => {}
+        Ok(Ok(Err(e))) => return Err(BchError::Transport(e)),
+        _ => {
+            return Err(BchError::Transport(
+                "Worker checkpoint cross-check WebSocket open timed out".into(),
+            ));
+        }
+    }
+
+    let rpc = async {
+        let calls: [(u64, &str, Vec<Value>); 3] = [
+            (
+                1,
+                "server.version",
+                vec![json!("nostr.blue"), json!(["1.4", "1.5.2"])],
+            ),
+            (
+                2,
+                "blockchain.block.header",
+                vec![json!(BCH_CHECKPOINT_HEIGHT)],
+            ),
+            (
+                3,
+                "blockchain.block.header",
+                vec![json!(cp_height), json!(cp_height)],
+            ),
+        ];
+        let mut results: HashMap<u64, Value> = HashMap::with_capacity(3);
+        for (id, method, params) in calls {
+            let payload = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": method,
+                "params": params,
+            })
+            .to_string();
+            ws.send_with_str(&payload).map_err(|_| {
+                BchError::Transport("Fulcrum checkpoint cross-check send failed".into())
+            })?;
+            loop {
+                match msg_rx.recv().await {
+                    Some(Some(txt)) => {
+                        let Ok(val) = serde_json::from_str::<Value>(&txt) else {
+                            continue;
+                        };
+                        if val.get("id").and_then(Value::as_u64) != Some(id) {
+                            continue;
+                        }
+                        if let Some(err) = val.get("error")
+                            && !err.is_null()
+                        {
+                            let code = err.get("code").and_then(Value::as_i64);
+                            let message = err
+                                .get("message")
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
+                                .unwrap_or_else(|| err.to_string());
+                            return Err(BchError::Electrum {
+                                method: method.into(),
+                                code,
+                                message,
+                            });
+                        }
+                        results.insert(id, val.get("result").cloned().unwrap_or(Value::Null));
+                        break;
+                    }
+                    Some(None) | None => {
+                        return Err(BchError::Transport(
+                            "Fulcrum checkpoint cross-check WebSocket closed unexpectedly".into(),
+                        ));
+                    }
+                }
+            }
+        }
+        let cp_hex = results.get(&2).and_then(Value::as_str).ok_or_else(|| {
+            BchError::CheckpointMismatch(
+                "secondary server returned non-string checkpoint header".into(),
+            )
+        })?;
+        let cp_info = decode_block_header_for_network(
+            BchNetwork::Mainnet,
+            BCH_CHECKPOINT_HEIGHT,
+            cp_hex,
+        )?;
+        if cp_info.block_hash != BCH_CHECKPOINT_HASH {
+            return Err(BchError::CheckpointMismatch(format!(
+                "secondary server height {BCH_CHECKPOINT_HEIGHT} hash {} != expected BCH mainnet {BCH_CHECKPOINT_HASH}",
+                cp_info.block_hash
+            )));
+        }
+        let obj = results.get(&3).ok_or_else(|| BchError::Electrum {
+            method: "blockchain.block.header".into(),
+            code: None,
+            message: "secondary server returned empty checkpoint object".into(),
+        })?;
+        let header_hex = obj
+            .get("header")
+            .and_then(Value::as_str)
+            .ok_or_else(|| BchError::Electrum {
+                method: "blockchain.block.header".into(),
+                code: None,
+                message: "secondary server missing checkpoint header hex".into(),
+            })?;
+        let root_hex = obj
+            .get("root")
+            .and_then(Value::as_str)
+            .ok_or_else(|| BchError::Electrum {
+                method: "blockchain.block.header".into(),
+                code: None,
+                message: "secondary server missing checkpoint Merkle root".into(),
+            })?
+            .trim()
+            .to_ascii_lowercase();
+        let hdr_info =
+            decode_block_header_for_network(BchNetwork::Mainnet, cp_height, header_hex)?;
+        Ok((hdr_info, root_hex))
+    };
+
+    match with_timeout_ms(rpc, RPC_TIMEOUT_MS).await {
+        Ok(res) => res,
+        Err(_) => Err(BchError::Transport(
+            "Fulcrum SPV checkpoint cross-check timed out".into(),
+        )),
+    }
 }

@@ -7,7 +7,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use dioxus::prelude::*;
-use nostrblue_protocol::cashu_types::{CashuWorkerRequest, CashuWorkerResponse};
+use nostrblue_protocol::cashu_types::{
+    normalize_cashu_unit, CashuWorkerRequest, CashuWorkerResponse,
+};
 use zeroize::Zeroize;
 
 use super::cashu::engine_client;
@@ -30,12 +32,48 @@ pub fn is_wallet_engine_ready() -> bool {
     *WALLET_ENGINE_READY.peek()
 }
 
+/// Per-unit Cashu balance breakdown (amounts are in minor units of [`Self::unit`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UnitBalance {
+    /// Canonical lowercase currency unit (`"sat"`, `"msat"`, `"usd"`, `"eur"`, ...).
+    pub unit: String,
+    pub total: u64,
+    pub available: u64,
+    pub pending: u64,
+}
+
 /// Balance breakdown for UI display.
-#[derive(Clone, Debug, Default, PartialEq)]
+///
+/// Top-level `total` / `available` / `pending` are strictly `"sat"` so Bitcoin
+/// totals, FX conversion, and payment routing can never be polluted by fiat or
+/// custom mint units. All non-`auth` unit balances (including `"sat"` when non-zero)
+/// appear in [`Self::by_unit`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WalletBalances {
     pub total: u64,
     pub available: u64,
     pub pending: u64,
+    pub by_unit: Vec<UnitBalance>,
+}
+
+impl WalletBalances {
+    /// Look up the balance entry for a specific unit (case-insensitive).
+    pub fn unit_balance(&self, unit: &str) -> Option<&UnitBalance> {
+        let norm = normalize_cashu_unit(unit);
+        self.by_unit.iter().find(|b| b.unit == norm)
+    }
+
+    /// Spendable minor units for `unit` (`0` if absent).
+    pub fn available_for_unit(&self, unit: &str) -> u64 {
+        self.unit_balance(unit).map(|b| b.available).unwrap_or(0)
+    }
+
+    /// Iterator over non-sat unit balances with a non-zero total.
+    pub fn non_sat_units(&self) -> impl Iterator<Item = &UnitBalance> {
+        self.by_unit
+            .iter()
+            .filter(|b| b.unit != "sat" && b.total > 0)
+    }
 }
 
 /// Global signal for balance breakdown.
@@ -157,6 +195,7 @@ pub async fn add_mint_without_sync(mint_url: &str) -> Result<(), String> {
     }
     let _ = engine_client::call_cashu_engine_str(CashuWorkerRequest::AddMint {
         mint_url: mint_url.to_string(),
+        units: Vec::new(),
     })
     .await?;
     Ok(())
@@ -238,7 +277,7 @@ async fn sync_wallet_state_inner(allowed_locked_mints: &HashSet<String>) -> Resu
             }
         };
 
-    let existing_tokens = WALLET_TOKENS.resolve().data().read().clone();
+    let existing_tokens = WALLET_TOKENS.resolve().data().peek().clone();
     let mut secret_to_owner: HashMap<String, (String, u64)> = HashMap::new();
     let mut tokens: Vec<TokenData> = Vec::new();
     let mut preserved_locked_mints: HashSet<String> = HashSet::new();
@@ -269,7 +308,10 @@ async fn sync_wallet_state_inner(allowed_locked_mints: &HashSet<String>) -> Resu
         {
             continue;
         }
-        let unit_str = info.unit.clone();
+        let unit_str = normalize_cashu_unit(&info.unit);
+        if nostrblue_protocol::cashu_types::is_auth_unit(&unit_str) {
+            continue;
+        }
         let proof_data = proof_info_dto_to_proof_data(&info);
         if proof_data.state == super::cashu::ProofState::Spent {
             continue;
@@ -330,7 +372,7 @@ async fn sync_wallet_state_inner(allowed_locked_mints: &HashSet<String>) -> Resu
     super::cashu::signals::update_wallet_balances();
     super::cashu::migration::prune_unswept_legacy_secrets_from_wallet();
     *WALLET_STATUS.write() = WalletStatus::Ready;
-    let balance = WALLET_BALANCES.read().available;
+    let balance = WALLET_BALANCES.peek().available;
     log::debug!("Synced wallet state: {} sats available", balance);
     Ok(())
 }

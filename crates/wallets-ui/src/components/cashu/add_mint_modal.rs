@@ -1,6 +1,7 @@
 use crate::stores::cashu;
 use crate::stores::cashu::MintInfoDisplay;
 use dioxus::prelude::*;
+use nostrblue_protocol::cashu_types::{format_cashu_unit_label, is_auth_unit, normalize_cashu_unit};
 use url::Url;
 use crate::components::icons::{CheckCircleIcon, PlusIcon, XCircleIcon, XIcon};
 use crate::components::modal::{DialogTitle, ModalSize};
@@ -162,6 +163,28 @@ pub fn CashuAddMintModal(
                                 span { class: "text-sm text-muted-foreground", "Supported NUTs: " }
                                 span { class: "text-sm font-mono",
                                     {info.supported_nuts.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(", ")}
+                                }
+                            }
+                        }
+                        {
+                            let spendable_units: Vec<String> = info
+                                .supported_units
+                                .iter()
+                                .map(|u| normalize_cashu_unit(u))
+                                .filter(|u| !is_auth_unit(u))
+                                .collect();
+                            rsx! {
+                                if !spendable_units.is_empty() {
+                                    div { class: "flex flex-wrap items-center gap-1.5",
+                                        span { class: "text-sm text-muted-foreground", "Supported Units:" }
+                                        for u in spendable_units.iter() {
+                                            span {
+                                                key: "add-mint-unit-{u}",
+                                                class: "px-2 py-0.5 rounded-full border border-border bg-background text-xs font-semibold font-mono text-foreground",
+                                                "{format_cashu_unit_label(u)}"
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }

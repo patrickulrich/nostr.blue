@@ -1340,7 +1340,7 @@ dependencies = [
  "secp256k1",
  "serde",
  "serde_json",
- "sha2",
+ "sha2 0.11.3",
  "url",
  "urlencoding",
  "zeroize",
@@ -1891,7 +1891,7 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 [[package]]
 name = "scruple-cash-core"
 version = "0.1.0"
-source = "git+https://github.com/scruple-money/scruple-mint.git?rev=e5d110f767152b6f9f623cbc5cfd0d077105ac23#e5d110f767152b6f9f623cbc5cfd0d077105ac23"
+source = "git+https://github.com/scruple-money/scruple-mint.git?rev=70854d04cd29fc0b244f8a9178dc338b339ff6f9#70854d04cd29fc0b244f8a9178dc338b339ff6f9"
 dependencies = [
  "base64 0.22.1",
  "bip39",
@@ -1902,6 +1902,7 @@ dependencies = [
  "rand_chacha",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "sqisign-rs",
  "sqisign-verify",
  "thiserror",
@@ -1911,7 +1912,7 @@ dependencies = [
 [[package]]
 name = "scruple-cash-zk"
 version = "0.1.0"
-source = "git+https://github.com/scruple-money/scruple-mint.git?rev=e5d110f767152b6f9f623cbc5cfd0d077105ac23#e5d110f767152b6f9f623cbc5cfd0d077105ac23"
+source = "git+https://github.com/scruple-money/scruple-mint.git?rev=70854d04cd29fc0b244f8a9178dc338b339ff6f9#70854d04cd29fc0b244f8a9178dc338b339ff6f9"
 dependencies = [
  "blake3",
  "rayon",
@@ -1932,7 +1933,7 @@ dependencies = [
  "cfg-if",
  "pbkdf2",
  "salsa20",
- "sha2",
+ "sha2 0.11.3",
 ]
 
 [[package]]
@@ -2008,6 +2009,17 @@ dependencies = [
  "itoa",
  "ryu",
  "serde",
+]
+
+[[package]]
+name = "sha2"
+version = "0.10.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.2.17",
+ "digest 0.10.7",
 ]
 
 [[package]]

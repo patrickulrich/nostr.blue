@@ -8,7 +8,12 @@ use crate::platform::spawn::spawn_forever_catch_unwind;
 use crate::stores::cashu;
 use crate::utils::{format::format_npub_short, shorten_url};
 use dioxus::prelude::*;
+use nostrblue_protocol::cashu_types::{
+    cashu_unit_sort_key, format_cashu_amount, format_cashu_amount_short, normalize_cashu_unit,
+};
+use nostrblue_protocol::CompactSortExt;
 use nostrblue_ui::toast::{consume_toast, ToastOptions};
+use std::collections::BTreeMap;
 use std::time::Duration;
 #[component]
 pub fn NutzapInbox(on_close: EventHandler<()>) -> Element {
@@ -43,8 +48,9 @@ pub fn NutzapInbox(on_close: EventHandler<()>) -> Element {
             is_refreshing.set(false);
         });
     };
-    let mut on_redeem = move |event_id: String| {
+    let mut on_redeem = move |event_id: String, unit: String| {
         let event_id_clone = event_id.clone();
+        let norm_unit = normalize_cashu_unit(&unit);
         redeeming_ids.write().insert(event_id.clone());
         error_message.set(None);
         success_message.set(None);
@@ -57,7 +63,7 @@ pub fn NutzapInbox(on_close: EventHandler<()>) -> Element {
             }
             match outcome {
                 Ok(result) => {
-                    let msg = format!("Redeemed {} sats!", result.amount);
+                    let msg = format!("Redeemed {}!", format_cashu_amount(result.amount, &norm_unit));
                     let mounted = success_message.try_write().map(|mut w| *w = Some(msg.clone())).is_ok();
                     if !mounted {
                         toast_api.success(msg, ToastOptions::new().duration(Duration::from_secs(4)));
@@ -82,7 +88,7 @@ pub fn NutzapInbox(on_close: EventHandler<()>) -> Element {
         }
         // Include retryable Failed entries alongside Pending entries so users can
         // recover transient network failures in one click.
-        let redeemable: Vec<String> = cashu::PENDING_NUTZAPS
+        let redeemable: Vec<(String, String)> = cashu::PENDING_NUTZAPS
             .read()
             .iter()
             .filter(|n| {
@@ -91,7 +97,7 @@ pub fn NutzapInbox(on_close: EventHandler<()>) -> Element {
                     cashu::NutzapStatus::Pending | cashu::NutzapStatus::Failed(_)
                 )
             })
-            .map(|n| n.event_id.clone())
+            .map(|n| (n.event_id.clone(), normalize_cashu_unit(&n.unit)))
             .collect();
         if redeemable.is_empty() {
             return;
@@ -99,7 +105,7 @@ pub fn NutzapInbox(on_close: EventHandler<()>) -> Element {
         error_message.set(None);
         success_message.set(None);
         is_redeeming_all.set(true);
-        for event_id in &redeemable {
+        for (event_id, _) in &redeemable {
             redeeming_ids.write().insert(event_id.clone());
         }
         let session_gen = crate::stores::auth_store::session_generation();
@@ -107,15 +113,16 @@ pub fn NutzapInbox(on_close: EventHandler<()>) -> Element {
         spawn_forever_catch_unwind("cashu_redeem_all_nutzaps", async move {
             let mut success_count = 0u32;
             let mut error_count = 0u32;
-            let mut total_redeemed = 0u64;
-            for event_id in redeemable {
+            let mut redeemed_by_unit: BTreeMap<String, u64> = BTreeMap::new();
+            for (event_id, unit) in redeemable {
                 if !crate::stores::auth_store::session_current(session_gen) {
                     return;
                 }
                 match cashu::redeem_nutzap(&event_id).await {
                     Ok(result) => {
                         success_count += 1;
-                        total_redeemed = total_redeemed.saturating_add(result.amount);
+                        let entry = redeemed_by_unit.entry(unit).or_insert(0);
+                        *entry = entry.saturating_add(result.amount);
                     }
                     Err(e) => {
                         log::error!("Failed to redeem {}: {}", event_id, e);
@@ -130,10 +137,11 @@ pub fn NutzapInbox(on_close: EventHandler<()>) -> Element {
             if !crate::stores::auth_store::session_current(session_gen) {
                 return;
             }
+            let summary_totals = format_unit_totals(&redeemed_by_unit);
             if error_count == 0 {
                 let msg = format!(
-                    "Redeemed {} nutzaps ({} sats total)",
-                    success_count, total_redeemed,
+                    "Redeemed {} nutzaps ({} total)",
+                    success_count, summary_totals,
                 );
                 let mounted = success_message.try_write().map(|mut w| *w = Some(msg.clone())).is_ok();
                 if !mounted {
@@ -141,10 +149,10 @@ pub fn NutzapInbox(on_close: EventHandler<()>) -> Element {
                 }
             } else {
                 let msg = format!(
-                    "Redeemed {}/{} nutzaps ({} sats). {} failed.",
+                    "Redeemed {}/{} nutzaps ({}). {} failed.",
                     success_count,
                     success_count + error_count,
-                    total_redeemed,
+                    summary_totals,
                     error_count,
                 );
                 let mounted = error_message.try_write().map(|mut w| *w = Some(msg.clone())).is_ok();
@@ -158,11 +166,16 @@ pub fn NutzapInbox(on_close: EventHandler<()>) -> Element {
         });
     };
     let pending_nutzaps = cashu::PENDING_NUTZAPS.read().clone();
-    let total_pending: u64 = pending_nutzaps
-        .iter()
-        .filter(|n| matches!(n.status, cashu::NutzapStatus::Pending))
-        .map(|n| n.amount)
-        .fold(0u64, u64::saturating_add);
+    let pending_totals_by_unit = cashu::pending_nutzap_totals_by_unit();
+    let pending_totals_str = if pending_totals_by_unit.is_empty() {
+        "0 sats".to_string()
+    } else {
+        pending_totals_by_unit
+            .iter()
+            .map(|(u, amt)| format_cashu_amount(*amt, u))
+            .collect::<Vec<_>>()
+            .join(" · ")
+    };
     let pending_count = pending_nutzaps
         .iter()
         .filter(|n| matches!(n.status, cashu::NutzapStatus::Pending))
@@ -188,8 +201,8 @@ pub fn NutzapInbox(on_close: EventHandler<()>) -> Element {
                 div {
                     DialogTitle { class: "text-xl font-bold", "Nutzap Inbox" }
                     if pending_count > 0 {
-                        p { class: "text-sm text-muted-foreground",
-                            "{pending_count} pending ({total_pending} sats)"
+                        p { class: "text-sm text-muted-foreground font-mono tabular-nums",
+                            "{pending_count} pending ({pending_totals_str})"
                         }
                     }
                 }
@@ -253,6 +266,7 @@ pub fn NutzapInbox(on_close: EventHandler<()>) -> Element {
                     {
                         let is_redeeming = redeeming_ids.read().contains(&nutzap.event_id);
                         let event_id = nutzap.event_id.clone();
+                        let nutzap_unit = normalize_cashu_unit(&nutzap.unit);
                         // Redeem is offered for Pending AND Failed entries:
                         // `redeem_nutzap` works on any `PENDING_NUTZAPS`
                         // entry regardless of status, and a Failed nutzap
@@ -267,8 +281,9 @@ pub fn NutzapInbox(on_close: EventHandler<()>) -> Element {
                             div { key: "{nutzap.event_id}", class: "bg-accent/50 rounded-lg p-4 space-y-3",
                                 div { class: "flex items-center justify-between",
                                     div { class: "flex items-center gap-2",
-                                        span { class: "text-2xl font-bold text-orange-500", "{nutzap.amount}" }
-                                        span { class: "text-sm text-muted-foreground", "sats" }
+                                        span { class: "text-2xl font-bold text-orange-500 font-mono tabular-nums",
+                                            "{format_cashu_amount(nutzap.amount, &nutzap_unit)}"
+                                        }
                                     }
                                     match &nutzap.status {
                                         cashu::NutzapStatus::Pending => rsx! {
@@ -317,7 +332,7 @@ pub fn NutzapInbox(on_close: EventHandler<()>) -> Element {
                                     button {
                                         class: if is_redeeming { "w-full px-4 py-2 bg-orange-500 text-white font-semibold rounded-lg transition opacity-50 cursor-not-allowed" } else { "w-full px-4 py-2 bg-orange-500 hover:bg-orange-600 text-white font-semibold rounded-lg transition" },
                                         disabled: is_redeeming,
-                                        onclick: move |_| on_redeem(event_id.clone()),
+                                        onclick: move |_| on_redeem(event_id.clone(), nutzap_unit.clone()),
                                         if is_redeeming {
                                             "Redeeming..."
                                         } else {
@@ -352,6 +367,29 @@ pub fn NutzapInbox(on_close: EventHandler<()>) -> Element {
         }
     }
 }
+/// Format a map of `(unit -> minor_amount)` canonically without cross-unit addition.
+fn format_unit_totals(by_unit: &BTreeMap<String, u64>) -> String {
+    let mut entries: Vec<(String, u64)> = by_unit
+        .iter()
+        .filter(|(_, amt)| **amt > 0)
+        .map(|(u, amt)| (u.clone(), *amt))
+        .collect();
+    entries.sort_compact_by(|a, b| {
+        cashu_unit_sort_key(&a.0)
+            .cmp(&cashu_unit_sort_key(&b.0))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    if entries.is_empty() {
+        "0 sats".to_string()
+    } else {
+        entries
+            .iter()
+            .map(|(u, amt)| format_cashu_amount(*amt, u))
+            .collect::<Vec<_>>()
+            .join(" · ")
+    }
+}
+
 /// Small badge component for showing nutzap count in wallet UI
 ///
 /// Accepts optional pre-fetched count/value to avoid redundant signal reads.
@@ -359,14 +397,27 @@ pub fn NutzapInbox(on_close: EventHandler<()>) -> Element {
 pub fn NutzapBadge(
     /// Pre-fetched nutzap count (if None, fetches from signal)
     count: Option<usize>,
-    /// Pre-fetched nutzap value (if None, fetches from signal)
+    /// Pre-fetched nutzap value (if None, fetches multi-unit totals from signal)
     value: Option<u64>,
 ) -> Element {
     let count = count.unwrap_or_else(cashu::pending_nutzap_count);
-    let value = value.unwrap_or_else(cashu::pending_nutzap_value);
     if count == 0 {
         return rsx! {};
     }
+    let summary_label = if let Some(v) = value {
+        format_cashu_amount_short(v, "sat")
+    } else {
+        let by_unit = cashu::pending_nutzap_totals_by_unit();
+        if by_unit.is_empty() {
+            format_cashu_amount_short(cashu::pending_nutzap_value(), "sat")
+        } else {
+            by_unit
+                .iter()
+                .map(|(u, amt)| format_cashu_amount_short(*amt, u))
+                .collect::<Vec<_>>()
+                .join(" · ")
+        }
+    };
     rsx! {
         div { class: "inline-flex items-center gap-1 px-2 py-0.5 bg-orange-500/12 border border-orange-500/20 text-orange-700 dark:text-orange-300 rounded-full text-xs font-medium",
             span {
@@ -376,7 +427,7 @@ pub fn NutzapBadge(
                     "{count} nutzap"
                 }
             }
-            span { class: "text-orange-500", "({value} sats)" }
+            span { class: "text-orange-500 font-mono tabular-nums", "({summary_label})" }
         }
     }
 }

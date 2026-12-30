@@ -28,9 +28,9 @@ web = [
 
 [dependencies]
 nostrblue-protocol = { path = "../protocol", default-features = false, features = ["cashu"] }
-cdk = { version = "=0.18.8", default-features = false, features = ["wallet"] }
-cdk-common = { version = "=0.18.8", default-features = false, features = ["wallet"] }
-cdk-redb = { version = "=0.18.8", optional = true }
+cdk = { version = "=0.18.9", default-features = false, features = ["wallet"] }
+cdk-common = { version = "=0.18.9", default-features = false, features = ["wallet"] }
+cdk-redb = { version = "=0.18.9", optional = true }
 
 async-trait = "0.1"
 base64 = { workspace = true }
@@ -67,7 +67,7 @@ web-sys = { workspace = true, optional = true, features = [
 ] }
 
 [dev-dependencies]
-cdk-common = { version = "=0.18.8", default-features = false, features = ["wallet", "test"] }
+cdk-common = { version = "=0.18.9", default-features = false, features = ["wallet", "test"] }
 
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
 wasm-bindgen-test = "0.3"

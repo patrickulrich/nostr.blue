@@ -18,10 +18,10 @@ pub use init::{
     apply_bch_terms, check_terms_accepted, clear_error_banner, clear_stranded_receipt,
     consolidate_utxos, dismiss_archived_legacy_bch_mnemonics, estimate_send_fee,
     estimate_send_max_fee, full_rescan_wallet, init_wallet, is_wallet_ready,
-    rebroadcast_pending_bch_tx, release_ambiguous_bch_tx, rotate_and_publish_tip_address,
-    send_bch, send_bch_max, set_custom_server_url, set_tx_memo, set_utxo_frozen, set_utxo_label,
-    sweep_archived_legacy_bch_mnemonics, sweep_external_mnemonic, sweep_legacy_nostr_tip_wallet,
-    sweep_wif, sync_wallet, update_bch_prefs,
+    rebroadcast_pending_bch_tx, release_ambiguous_bch_tx, reset_header_cache,
+    rotate_and_publish_tip_address, send_bch, send_bch_max, set_custom_server_url, set_tx_memo,
+    set_utxo_frozen, set_utxo_label, sweep_archived_legacy_bch_mnemonics, sweep_external_mnemonic,
+    sweep_legacy_nostr_tip_wallet, sweep_wif, sync_headers_now, sync_wallet, update_bch_prefs,
 };
 #[cfg(feature = "marketplace")]
 pub use init::verify_bch_payment;

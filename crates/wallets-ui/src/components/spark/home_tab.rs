@@ -32,6 +32,7 @@ pub fn SparkHomeTab(
     let spark_addr = store.spark_address().read().clone();
     let prefs = store.prefs().read().clone();
     let payments = store.payments().read().clone();
+    let payments_has_more = *store.payments_has_more().read();
 
     let mut username_input = use_signal(String::new);
     let mut check_state = use_signal(|| UsernameCheckState::Idle);
@@ -321,7 +322,11 @@ pub fn SparkHomeTab(
                             r#type: "button",
                             class: "text-xs font-medium text-orange-600 dark:text-orange-400 hover:underline cursor-pointer",
                             onclick: move |_| on_open_activity.call(()),
-                            "View All ({payments.len()}) →"
+                            if payments_has_more {
+                                "View All ({payments.len()}+) →"
+                            } else {
+                                "View All ({payments.len()}) →"
+                            }
                         }
                     }
                 }

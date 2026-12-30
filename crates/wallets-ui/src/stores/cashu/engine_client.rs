@@ -90,7 +90,7 @@ mod imp {
     use std::sync::LazyLock;
 
     use nostrblue_cashu_engine::host::CashuEngineHost;
-    use nostrblue_cashu_engine::ws_native::NativeQuoteNotification;
+    use nostrblue_cashu_engine::ws_native::{NativeQuoteNotification, NativeQuoteSubscriptionKind};
     use nostrblue_protocol::cashu_types::{
         CashuEngineError, CashuErrorKind, CashuProofStateEntry, CashuWorkerOutcome,
         CashuWorkerRequest, CashuWorkerResponse,
@@ -253,7 +253,7 @@ mod imp {
     pub async fn subscribe_quote_native(
         mint_url: &str,
         quote_id: String,
-        is_mint_quote: bool,
+        kind: NativeQuoteSubscriptionKind,
     ) -> Result<(mpsc::Receiver<NativeQuoteNotification>, oneshot::Sender<()>), String> {
         let repo = {
             let mut guard = HOST.lock().await;
@@ -265,13 +265,8 @@ mod imp {
                 .wallet_repo()
                 .ok_or_else(|| "WalletRepository not initialized".to_string())?
         };
-        nostrblue_cashu_engine::ws_native::subscribe_quote_native(
-            repo,
-            mint_url,
-            quote_id,
-            is_mint_quote,
-        )
-        .await
+        nostrblue_cashu_engine::ws_native::subscribe_quote_native(repo, mint_url, quote_id, kind)
+            .await
     }
 
     pub async fn subscribe_proof_states_native(

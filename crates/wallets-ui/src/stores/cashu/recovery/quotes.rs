@@ -1,7 +1,8 @@
 use super::super::engine_client;
 use super::super::errors::CashuResult;
 use super::super::internal::{
-    ensure_mint_in_engine, remove_melt_quote_from_db, remove_mint_quote_from_db,
+    ensure_mint_in_engine, get_non_spent_proofs_for_mint, remove_melt_quote_from_db,
+    remove_mint_quote_from_db, MintNonSpentProofs,
 };
 use super::super::proofs::{
     dto_to_proof_data, move_proofs_to_spent, proof_data_to_dto, remove_from_pending_at_mint,
@@ -14,13 +15,75 @@ use crate::platform::timestamp::now_secs;
 use crate::stores::cashu_cdk_bridge;
 use dioxus::prelude::*;
 use nostrblue_protocol::cashu_types::{
-    cashu_secret_to_y_hex, CashuEngineError, CashuErrorKind, CashuProofDto, CashuProofState,
+    cashu_secret_to_y_hex, cashu_unit_sort_key, format_cashu_amount, is_auth_unit,
+    normalize_cashu_unit, CashuEngineError, CashuErrorKind, CashuProofDto, CashuProofState,
     CashuWorkerRequest, CashuWorkerResponse,
 };
-use std::collections::HashSet;
+use nostrblue_protocol::CompactSortExt;
+use std::collections::{BTreeMap, HashSet};
+
+/// Compute the subset of `proofs_used` that are truly spent after a melt quote
+/// reaches `Paid`, protecting all currently `Unspent` proofs AND all non-unspent
+/// protected proofs (`PendingSpent`, `Reserved`, `Pending`) from ever being
+/// falsely marked `Spent`.
+pub(super) fn select_paid_melt_spent_secrets(
+    proofs_used: &[ProofData],
+    non_spent: &MintNonSpentProofs,
+) -> Vec<String> {
+    let mut live_secrets: HashSet<&str> = non_spent
+        .unspent
+        .iter()
+        .map(|p| p.secret.as_str())
+        .collect();
+    for s in &non_spent.protected_secrets {
+        live_secrets.insert(s.as_str());
+    }
+    for info in &non_spent.non_unspent {
+        live_secrets.insert(info.proof.secret.as_str());
+    }
+    proofs_used
+        .iter()
+        .filter(|p| !live_secrets.contains(p.secret.as_str()))
+        .map(|p| p.secret.clone())
+        .collect()
+}
 
 pub(super) fn is_unknown_quote_error(e: &CashuEngineError) -> bool {
     e.kind == CashuErrorKind::UnknownQuote
+}
+
+/// Returns `true` when an initial `CheckMintQuoteStatus` result should be
+/// retried with NUT-20 key search: either the quote is absent locally
+/// (`UnknownQuote`) OR it exists locally without a NUT-20 `secret_key`.
+pub(super) fn should_retry_with_key_search(
+    result: &Result<CashuMintQuoteDto, CashuEngineError>,
+) -> bool {
+    match result {
+        Ok(quote) => !quote.has_secret_key,
+        Err(e) => is_unknown_quote_error(e),
+    }
+}
+
+/// Returns `true` when a mint quote is safe to delete from local DB and
+/// `PENDING_MINT_QUOTES` after minting `minted_amount` sats:
+/// - Single-use BOLT11 quotes are pruned once all paid funds are issued.
+/// - Reusable non-BOLT11 quotes (BOLT12 offers, NUT-30 on-chain deposit
+///   addresses) are kept while unexpired (`expiry == 0` or `expiry > now`),
+///   and pruned only once expired with no unminted balance remaining.
+pub(super) fn should_prune_mint_quote_after_mint(
+    quote: &CashuMintQuoteDto,
+    minted_amount: u64,
+    now: u64,
+) -> bool {
+    let post_issued = quote.amount_issued.saturating_add(minted_amount);
+    if quote.amount_paid > post_issued {
+        return false;
+    }
+    if quote.is_bolt11() {
+        true
+    } else {
+        quote.is_expired_at(now)
+    }
 }
 
 pub(super) fn payment_method_for_unstored_quote(tracked: Option<&MintQuoteInfo>) -> &'static str {
@@ -56,65 +119,81 @@ pub async fn recover_mint_quote(mint_url: &str, quote_id: &str) -> CashuResult<R
             message: e,
         }
     })?;
-    let quote_state = match engine_client::call_cashu_engine(
-        CashuWorkerRequest::CheckMintQuoteStatus {
+    let unit_hint = super::super::signals::find_mint_quote(quote_id)
+        .map(|q| normalize_cashu_unit(&q.unit));
+    let initial_check: Result<CashuMintQuoteDto, CashuEngineError> =
+        match engine_client::call_cashu_engine(CashuWorkerRequest::CheckMintQuoteStatus {
             mint_url: norm_mint.clone(),
             quote_id: quote_id.to_string(),
+            unit: unit_hint.clone(),
             key_search_method: None,
-        },
-    )
-    .await
-    {
-        Ok(CashuWorkerResponse::MintQuote { quote }) => quote,
-        Ok(other) => {
-            return Err(super::super::errors::CashuWalletError::QuoteFailed {
-                message: format!("Unexpected response checking quote state: {other:?}"),
-            });
-        }
-        Err(e) if is_unknown_quote_error(&e) => {
-            let method = payment_method_for_unstored_quote(
+        })
+        .await
+        {
+            Ok(CashuWorkerResponse::MintQuote { quote }) => Ok(quote),
+            Ok(other) => {
+                return Err(super::super::errors::CashuWalletError::QuoteFailed {
+                    message: format!("Unexpected response checking quote state: {other:?}"),
+                });
+            }
+            Err(e) => Err(e),
+        };
+    let quote_state = if should_retry_with_key_search(&initial_check) {
+        let method = match &initial_check {
+            Ok(quote) if !quote.payment_method.trim().is_empty() => quote.payment_method.clone(),
+            _ => payment_method_for_unstored_quote(
                 super::super::signals::find_mint_quote(quote_id).as_ref(),
-            );
-            log::debug!(
-                "Quote {} not found locally ({}); trying NUT-20 key search as {}",
-                quote_id,
-                e,
-                method
-            );
-            match engine_client::call_cashu_engine_str(CashuWorkerRequest::CheckMintQuoteStatus {
-                mint_url: norm_mint.clone(),
-                quote_id: quote_id.to_string(),
-                key_search_method: Some(method.to_string()),
-            })
-            .await
-            {
-                Ok(CashuWorkerResponse::MintQuote { quote }) => quote,
-                Ok(other) => {
-                    return Err(super::super::errors::CashuWalletError::QuoteFailed {
-                        message: format!("Unexpected response in NUT-20 key search: {other:?}"),
-                    });
-                }
-                Err(err) => {
-                    return Err(super::super::errors::CashuWalletError::QuoteFailed {
-                        message: format!("Failed to check quote state: {}", err),
-                    });
-                }
+            )
+            .to_string(),
+        };
+        log::debug!(
+            "Quote {} missing locally or lacking NUT-20 secret key; trying NUT-20 key search as {}",
+            quote_id,
+            method
+        );
+        match engine_client::call_cashu_engine_str(CashuWorkerRequest::CheckMintQuoteStatus {
+            mint_url: norm_mint.clone(),
+            quote_id: quote_id.to_string(),
+            unit: unit_hint.clone(),
+            key_search_method: Some(method),
+        })
+        .await
+        {
+            Ok(CashuWorkerResponse::MintQuote { quote }) => quote,
+            Ok(other) => {
+                return Err(super::super::errors::CashuWalletError::QuoteFailed {
+                    message: format!("Unexpected response in NUT-20 key search: {other:?}"),
+                });
+            }
+            Err(err) => {
+                return Err(super::super::errors::CashuWalletError::QuoteFailed {
+                    message: format!("Failed to check quote state: {}", err),
+                });
             }
         }
-        Err(e) => {
-            return Err(super::super::errors::CashuWalletError::QuoteFailed {
-                message: format!("Failed to check quote state: {}", e),
-            });
+    } else {
+        match initial_check {
+            Ok(quote) => quote,
+            Err(e) => {
+                return Err(super::super::errors::CashuWalletError::QuoteFailed {
+                    message: format!("Failed to check quote state: {}", e),
+                });
+            }
         }
     };
+    let quote_unit = normalize_cashu_unit(&quote_state.unit);
+    if is_auth_unit(&quote_unit) {
+        return Ok(RecoveryResult::none());
+    }
 
     match quote_state.state {
         MintQuoteState::Paid => {
-            log::info!("Quote {} is paid, minting tokens...", quote_id);
+            log::info!("Quote {} ({}) is paid, minting tokens...", quote_id, quote_unit);
             let proofs = match engine_client::call_cashu_engine_str(
                 CashuWorkerRequest::MintFromQuote {
                     mint_url: norm_mint.clone(),
                     quote_id: quote_id.to_string(),
+                    unit: Some(quote_unit.clone()),
                 },
             )
             .await
@@ -132,11 +211,10 @@ pub async fn recover_mint_quote(mint_url: &str, quote_id: &str) -> CashuResult<R
                 .map(|p| p.amount)
                 .fold(0u64, |acc, amt| acc.saturating_add(amt));
             let proof_data: Vec<ProofData> = proofs.iter().map(dto_to_proof_data).collect();
-            let unit = "sat";
             if !proof_data.is_empty() {
                 match super::super::events::publish_token_event(
                     &norm_mint,
-                    unit,
+                    &quote_unit,
                     &proof_data,
                     vec![],
                     None,
@@ -144,10 +222,11 @@ pub async fn recover_mint_quote(mint_url: &str, quote_id: &str) -> CashuResult<R
                 .await
                 {
                     Ok(event_id) => {
-                        record_recovered_token(&event_id, &norm_mint, unit, &proof_data);
-                        let _ = super::super::events::create_history_event(
+                        record_recovered_token(&event_id, &norm_mint, &quote_unit, &proof_data);
+                        let _ = super::super::events::create_history_event_with_unit(
                             "in",
                             amount,
+                            &quote_unit,
                             vec![event_id],
                             vec![],
                         )
@@ -155,24 +234,36 @@ pub async fn recover_mint_quote(mint_url: &str, quote_id: &str) -> CashuResult<R
                     }
                     Err(e) => {
                         log::warn!(
-                            "Recovered {} sats for quote {} but NIP-60 publish failed ({}); leaving for orphan sync",
-                            amount,
+                            "Recovered {} for quote {} but NIP-60 publish failed ({}); leaving for orphan sync",
+                            format_cashu_amount(amount, &quote_unit),
                             quote_id,
                             e
                         );
                     }
                 }
             }
-            let _ = remove_mint_quote_from_db(quote_id).await;
-            super::super::signals::PENDING_MINT_QUOTES
-                .resolve()
-                .data()
-                .write()
-                .retain(|q| q.quote_id != quote_id);
+            if should_prune_mint_quote_after_mint(&quote_state, amount, now_secs()) {
+                let _ = remove_mint_quote_from_db(quote_id).await;
+                super::super::signals::PENDING_MINT_QUOTES
+                    .resolve()
+                    .data()
+                    .write()
+                    .retain(|q| q.quote_id != quote_id);
+            }
             let _ = cashu_cdk_bridge::sync_wallet_state_for_mint(&norm_mint).await;
+            let recovered_sats = if quote_unit == "sat" { amount } else { 0 };
+            let recovered_by_unit = if amount > 0 {
+                vec![(quote_unit.clone(), amount)]
+            } else {
+                Vec::new()
+            };
             Ok(RecoveryResult {
-                recovered_amount: amount,
-                message: Some(format!("Minted {} sats from paid quote", amount)),
+                recovered_amount: recovered_sats,
+                recovered_by_unit,
+                message: Some(format!(
+                    "Minted {} from paid quote",
+                    format_cashu_amount(amount, &quote_unit)
+                )),
             })
         }
         MintQuoteState::Issued => {
@@ -180,11 +271,13 @@ pub async fn recover_mint_quote(mint_url: &str, quote_id: &str) -> CashuResult<R
                 "Quote {} already issued, checking for unrecorded proofs...",
                 quote_id
             );
-            super::super::signals::PENDING_MINT_QUOTES
-                .resolve()
-                .data()
-                .write()
-                .retain(|q| q.quote_id != quote_id);
+            if should_prune_mint_quote_after_mint(&quote_state, 0, now_secs()) {
+                super::super::signals::PENDING_MINT_QUOTES
+                    .resolve()
+                    .data()
+                    .write()
+                    .retain(|q| q.quote_id != quote_id);
+            }
             recover_unrecorded_proofs_locked(&norm_mint).await
         }
         MintQuoteState::Unpaid => {
@@ -193,6 +286,7 @@ pub async fn recover_mint_quote(mint_url: &str, quote_id: &str) -> CashuResult<R
                 log::info!("Quote {} expired", quote_id);
                 return Ok(RecoveryResult {
                     recovered_amount: 0,
+                    recovered_by_unit: Vec::new(),
                     message: Some("Quote expired".to_string()),
                 });
             }
@@ -229,6 +323,7 @@ pub async fn recover_melt_quote_change(
         CashuWorkerRequest::CheckMeltQuoteStatus {
             mint_url: norm_mint.clone(),
             quote_id: quote_id.to_string(),
+            unit: None,
         },
     )
     .await
@@ -266,12 +361,22 @@ pub async fn recover_melt_quote_change(
 }
 
 pub async fn recover_all_pending_melt_quotes() -> CashuResult<MeltRecoveryResult> {
+    recover_all_pending_melt_quotes_with_options(true).await
+}
+
+/// Recover in-flight melt requests, optionally skipping redundant
+/// `RecoverIncompleteSagas` + per-mint orphaned quote release when the caller
+/// (e.g. startup recovery in `init.rs`) has already run `recover_cdk_sagas()`.
+pub(crate) async fn recover_all_pending_melt_quotes_with_options(
+    run_saga_recovery: bool,
+) -> CashuResult<MeltRecoveryResult> {
     use super::super::signals::{
         persist_in_flight_melt_requests, remove_in_flight_melt_request, IN_FLIGHT_MELT_REQUESTS,
     };
     log::info!("Recovering in-flight melt requests...");
-    let in_flight = IN_FLIGHT_MELT_REQUESTS.read().clone();
+    let in_flight = IN_FLIGHT_MELT_REQUESTS.peek().clone();
     let mut result = MeltRecoveryResult::default();
+    let mut change_by_unit_map: BTreeMap<String, u64> = BTreeMap::new();
     let mut saga_mints: Vec<String> = super::super::mint_mgmt::get_mints();
     for req in &in_flight {
         if !saga_mints
@@ -300,22 +405,26 @@ pub async fn recover_all_pending_melt_quotes() -> CashuResult<MeltRecoveryResult
                     norm
                 );
             }
-            if let Ok(CashuWorkerResponse::SagaRecovery { result: report }) =
-                engine_client::call_cashu_engine_str(CashuWorkerRequest::RecoverIncompleteSagas {
-                    mint_urls: vec![norm.clone()],
-                })
-                .await
-                && (report.recovered > 0 || report.compensated > 0)
-            {
-                log::info!(
-                    "CDK recover_incomplete_sagas on {}: recovered={}, compensated={}",
-                    norm,
-                    report.recovered,
-                    report.compensated
-                );
+            if run_saga_recovery {
+                if let Ok(CashuWorkerResponse::SagaRecovery { result: report }) =
+                    engine_client::call_cashu_engine_str(
+                        CashuWorkerRequest::RecoverIncompleteSagas {
+                            mint_urls: vec![norm.clone()],
+                        },
+                    )
+                    .await
+                    && (report.recovered > 0 || report.compensated > 0)
+                {
+                    log::info!(
+                        "CDK recover_incomplete_sagas on {}: recovered={}, compensated={}",
+                        norm,
+                        report.recovered,
+                        report.compensated
+                    );
+                }
+                super::counters::release_orphaned_mint_quote_reservations(&norm).await;
             }
         }
-        super::counters::release_orphaned_mint_quote_reservations().await;
     }
     if in_flight.is_empty() {
         log::debug!("No in-flight melt requests to recover");
@@ -393,10 +502,12 @@ pub async fn recover_all_pending_melt_quotes() -> CashuResult<MeltRecoveryResult
                 .push(format!("Wallet error for {}: {}", request.mint_url, e));
             continue;
         }
+        let req_unit = normalize_cashu_unit(&request.unit);
         let quote_status = match engine_client::call_cashu_engine_str(
             CashuWorkerRequest::CheckMeltQuoteStatus {
                 mint_url: norm_mint.clone(),
                 quote_id: request.quote_id.clone(),
+                unit: Some(req_unit.clone()),
             },
         )
         .await
@@ -417,38 +528,60 @@ pub async fn recover_all_pending_melt_quotes() -> CashuResult<MeltRecoveryResult
                 continue;
             }
         };
+        let resolved_unit = normalize_cashu_unit(&quote_status.unit);
         log::info!(
-            "Quote {} status: {:?}",
+            "Quote {} ({}) status: {:?}",
             request.quote_id,
+            resolved_unit,
             quote_status.state
         );
         match quote_status.state {
             MeltQuoteState::Paid => {
                 log::info!(
-                    "Melt quote {} was paid, recovering change proofs...",
-                    request.quote_id
+                    "Melt quote {} ({}) was paid, recovering change proofs...",
+                    request.quote_id,
+                    resolved_unit
                 );
                 match recover_melt_change_deduplicated(&norm_mint, &request).await {
                     Ok(change_amount) => {
-                        let current_unspent_secrets: HashSet<String> =
-                            match engine_client::call_cashu_engine_str(
-                                CashuWorkerRequest::GetUnspentProofs {
-                                    mint_url: norm_mint.clone(),
-                                },
-                            )
-                            .await
-                            {
-                                Ok(CashuWorkerResponse::Proofs { proofs }) => {
-                                    proofs.into_iter().map(|p| p.secret).collect()
-                                }
-                                _ => HashSet::new(),
-                            };
-                        let spent_input_secrets: Vec<String> = request
-                            .proofs_used
-                            .iter()
-                            .map(|p| p.secret.clone())
-                            .filter(|s| !current_unspent_secrets.contains(s))
-                            .collect();
+                        if resolved_unit == "sat" {
+                            result.change_recovered =
+                                result.change_recovered.saturating_add(change_amount);
+                        }
+                        if change_amount > 0 {
+                            let entry = change_by_unit_map
+                                .entry(resolved_unit.clone())
+                                .or_insert(0);
+                            *entry = entry.saturating_add(change_amount);
+                        }
+                        // Fail closed if the engine cannot return the current non-spent
+                        // partition: never fall back to an empty set (which would mark
+                        // every proof in `request.proofs_used` as Spent) and retain
+                        // `InFlightMeltRequest` for retry.
+                        let non_spent = match get_non_spent_proofs_for_mint(
+                            &norm_mint,
+                            CashuCurrencyUnit::from_unit_str(&resolved_unit),
+                        )
+                        .await
+                        {
+                            Ok(partition) => partition,
+                            Err(e) => {
+                                result.quotes_checked += 1;
+                                log::warn!(
+                                    "Failed querying non-spent proofs after paid melt {} on {}; keeping recovery record for retry: {}",
+                                    request.quote_id,
+                                    norm_mint,
+                                    e
+                                );
+                                result.errors.push(format!(
+                                    "Post-melt proof partition failed for {}: {}",
+                                    request.quote_id, e
+                                ));
+                                continue;
+                            }
+                        };
+                        let spent_input_secrets =
+                            select_paid_melt_spent_secrets(&request.proofs_used, &non_spent);
                         if !spent_input_secrets.is_empty() {
                             move_proofs_to_spent(&spent_input_secrets);
                             remove_from_pending_at_mint(&spent_input_secrets);
@@ -459,12 +592,11 @@ pub async fn recover_all_pending_melt_quotes() -> CashuResult<MeltRecoveryResult
                             .data()
                             .write()
                             .retain(|q| q.quote_id != request.quote_id);
-                        result.change_recovered += change_amount;
                         result.quotes_paid += 1;
                         result.quotes_checked += 1;
                         log::info!(
-                            "Recovered {} sats change from quote {}",
-                            change_amount,
+                            "Recovered {} change from quote {}",
+                            format_cashu_amount(change_amount, &resolved_unit),
                             request.quote_id
                         );
                         remove_in_flight_melt_request(&request.transaction_id);
@@ -541,7 +673,12 @@ pub async fn recover_all_pending_melt_quotes() -> CashuResult<MeltRecoveryResult
                 ) {
                     match state_opt {
                         Some(CashuProofState::Unspent) => {
-                            unspent_secrets.push(original_proof.secret.clone())
+                            if !matches!(
+                                original_proof.state,
+                                ProofState::PendingSpent | ProofState::Spent
+                            ) {
+                                unspent_secrets.push(original_proof.secret.clone());
+                            }
                         }
                         Some(CashuProofState::Spent) => {
                             spent_secrets.push(original_proof.secret.clone())
@@ -576,22 +713,33 @@ pub async fn recover_all_pending_melt_quotes() -> CashuResult<MeltRecoveryResult
             }
         }
     }
+    let mut change_by_unit: Vec<(String, u64)> =
+        change_by_unit_map.into_iter().filter(|(_, v)| *v > 0).collect();
+    change_by_unit.sort_compact_by(|a, b| {
+        cashu_unit_sort_key(&a.0)
+            .cmp(&cashu_unit_sort_key(&b.0))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    result.change_by_unit = change_by_unit;
     if let Err(e) = persist_in_flight_melt_requests().await {
         log::warn!(
             "Failed to persist in-flight melt requests after recovery: {}",
             e
         );
     }
-    if (result.change_recovered > 0 || result.quotes_checked > 0)
+    if (result.change_recovered > 0
+        || !result.change_by_unit.is_empty()
+        || result.quotes_checked > 0)
         && let Err(e) = cashu_cdk_bridge::sync_wallet_state().await
     {
         log::warn!("Failed to sync wallet state after melt recovery: {}", e);
     }
     log::info!(
-        "In-flight melt recovery complete: {} checked, {} paid, {} sats recovered, {} errors",
+        "In-flight melt recovery complete: {} checked, {} paid, {} sats recovered ({} unit(s)), {} errors",
         result.quotes_checked,
         result.quotes_paid,
         result.change_recovered,
+        result.change_by_unit.len(),
         result.errors.len()
     );
     Ok(result)
@@ -602,9 +750,11 @@ pub(crate) async fn recover_melt_change_deduplicated(
     request: &InFlightMeltRequest,
 ) -> Result<u64, String> {
     use super::super::signals::WALLET_TOKENS;
+    let req_unit = normalize_cashu_unit(&request.unit);
     let engine_proofs = match engine_client::call_cashu_engine_str(
         CashuWorkerRequest::GetUnspentProofs {
             mint_url: super::super::utils::normalize_mint_url(mint_url),
+            unit: Some(req_unit.clone()),
         },
     )
     .await
@@ -616,7 +766,7 @@ pub(crate) async fn recover_melt_change_deduplicated(
     let existing_ys: HashSet<String> = {
         let store = WALLET_TOKENS.resolve();
         let data = store.data();
-        let tokens = data.read();
+        let tokens = data.peek();
         tokens
             .iter()
             .filter(|t| super::super::events::is_published_nip60_event_id(&t.event_id))
@@ -650,14 +800,18 @@ pub(crate) async fn recover_melt_change_deduplicated(
         .map(|p| p.amount)
         .fold(0, |acc, a| acc.saturating_add(a));
     log::info!(
-        "Found {} new change proofs ({} sats) for quote {}",
+        "Found {} new change proofs ({}) for quote {}",
         new_proofs.len(),
-        recovered_amount,
+        format_cashu_amount(recovered_amount, &req_unit),
         request.quote_id
     );
     let proof_data: Vec<ProofData> = new_proofs.iter().map(|p| dto_to_proof_data(p)).collect();
-    match super::super::events::publish_orphaned_proofs_event(&request.mint_url, &proof_data, "sat")
-        .await
+    match super::super::events::publish_orphaned_proofs_event(
+        &request.mint_url,
+        &proof_data,
+        &req_unit,
+    )
+    .await
     {
         Ok(event_id) => {
             log::info!("Published recovered change proofs to Nostr: {}", event_id);
@@ -711,26 +865,32 @@ pub async fn mint_all_pending_quotes() -> (usize, u64) {
         .await
         {
             Ok(CashuWorkerResponse::MintedQuotes { result: minted }) => {
-                if minted.total_sats > 0 {
+                if !minted.minted_proofs.is_empty() {
                     log::info!(
-                        "Minted {} sats from pending quotes at {}",
+                        "Minted pending quotes at {} ({} sats, {} unit group(s))",
+                        mint_url,
                         minted.total_sats,
-                        mint_url
+                        minted.minted_proofs.len()
                     );
                     for (unit, dtos) in minted.minted_proofs {
+                        let norm_unit = normalize_cashu_unit(&unit);
+                        if is_auth_unit(&norm_unit) {
+                            continue;
+                        }
                         let newly_minted: Vec<ProofData> =
                             dtos.iter().map(dto_to_proof_data).collect();
                         if !newly_minted.is_empty()
                             && let Err(e) = super::super::events::publish_orphaned_proofs_event(
                                 &mint_url_norm,
                                 &newly_minted,
-                                &unit,
+                                &norm_unit,
                             )
                             .await
                         {
                             log::warn!(
-                                "Failed to publish NIP-60 event for recovered pending quote proofs at {}: {}",
+                                "Failed to publish NIP-60 event for recovered pending quote proofs at {} ({}): {}",
                                 mint_url,
+                                norm_unit,
                                 e
                             );
                         }
@@ -773,6 +933,7 @@ mod tests {
             quote_id: "q1".to_string(),
             mint_url: "https://mint.example.com".to_string(),
             amount: 1000,
+            unit: "sat".to_string(),
             invoice: invoice.to_string(),
             expiry: None,
         };
@@ -818,6 +979,7 @@ mod tests {
             quote_id: "topup".to_string(),
             invoice: "lnbcrt100u1p test not an address but starts lnbc".to_string(),
             amount: 100,
+            unit: "sat".to_string(),
             expiry: Some(0),
             mint_url: "https://mint.example.com".to_string(),
         };
@@ -836,5 +998,145 @@ mod tests {
         assert!(is_quote_about_to_expire(Some(1)));
         let far_future = crate::platform::timestamp::now_secs().saturating_add(3600);
         assert!(!is_quote_about_to_expire(Some(far_future)));
+    }
+
+    #[test]
+    fn select_paid_melt_spent_secrets_protects_unspent_pending_spent_and_reserved() {
+        use nostrblue_protocol::cashu_types::{CashuNonSpentPartitionDto, CashuProofInfoDto};
+
+        let mk_proof = |secret: &str, state: ProofState| ProofData {
+            id: "009a1f293253e41e".to_string(),
+            amount: 100,
+            secret: secret.to_string(),
+            c: format!("02{}", "11".repeat(32)),
+            witness: None,
+            dleq: None,
+            p2pk_e: None,
+            state,
+            transaction_id: None,
+            state_set_at: None,
+        };
+        let mk_dto = |secret: &str| CashuProofDto {
+            id: "009a1f293253e41e".to_string(),
+            amount: 100,
+            secret: secret.to_string(),
+            c: format!("02{}", "11".repeat(32)),
+            witness: None,
+            dleq: None,
+            p2pk_e: None,
+            state: CashuProofState::Unspent,
+        };
+        let mk_info = |secret: &str, state: CashuProofState| CashuProofInfoDto {
+            proof: mk_dto(secret),
+            y_hex: cashu_secret_to_y_hex(secret).unwrap(),
+            mint_url: "https://mint.example".to_string(),
+            unit: "sat".to_string(),
+            state,
+            used_by_operation: None,
+            has_spending_condition: false,
+        };
+
+        let proofs_used = vec![
+            mk_proof("sec-actually-spent", ProofState::Unspent),
+            mk_proof("sec-still-unspent", ProofState::Unspent),
+            mk_proof("sec-pending-spent", ProofState::PendingSpent),
+            mk_proof("sec-reserved", ProofState::Reserved),
+            mk_proof("sec-pending", ProofState::Pending),
+        ];
+        let non_spent = MintNonSpentProofs::from_partition(CashuNonSpentPartitionDto {
+            unspent: vec![mk_dto("sec-still-unspent")],
+            non_unspent: vec![
+                mk_info("sec-pending-spent", CashuProofState::PendingSpent),
+                mk_info("sec-reserved", CashuProofState::Reserved),
+                mk_info("sec-pending", CashuProofState::Pending),
+            ],
+            protected_secrets: vec![
+                "sec-pending-spent".to_string(),
+                "sec-reserved".to_string(),
+                "sec-pending".to_string(),
+            ],
+        });
+
+        let spent = select_paid_melt_spent_secrets(&proofs_used, &non_spent);
+        assert_eq!(spent, vec!["sec-actually-spent".to_string()]);
+    }
+
+    #[test]
+    fn should_retry_with_key_search_covers_unknown_quote_and_keyless_local_quote() {
+        let mk_quote = |has_key: bool| CashuMintQuoteDto {
+            quote_id: "q1".into(),
+            invoice: "lnbc1".into(),
+            amount: Some(100),
+            unit: "sat".into(),
+            expiry: 0,
+            state: MintQuoteState::Paid,
+            amount_paid: 100,
+            amount_issued: 0,
+            mint_url: "https://mint.example".into(),
+            has_secret_key: has_key,
+            payment_method: "bolt11".into(),
+        };
+
+        assert!(should_retry_with_key_search(&Ok(mk_quote(false))));
+        assert!(!should_retry_with_key_search(&Ok(mk_quote(true))));
+        assert!(should_retry_with_key_search(&Err(CashuEngineError::new(
+            CashuErrorKind::UnknownQuote,
+            "unknown"
+        ))));
+        assert!(!should_retry_with_key_search(&Err(CashuEngineError::new(
+            CashuErrorKind::MintConnection,
+            "offline"
+        ))));
+    }
+
+    #[test]
+    fn should_prune_mint_quote_after_mint_preserves_unexpired_reusable_quotes() {
+        let now = 1_750_000_000u64;
+        let mk = |method: &str, expiry: u64, paid: u64, issued: u64| CashuMintQuoteDto {
+            quote_id: "q1".into(),
+            invoice: "req".into(),
+            amount: Some(100),
+            unit: "sat".into(),
+            expiry,
+            state: MintQuoteState::Paid,
+            amount_paid: paid,
+            amount_issued: issued,
+            mint_url: "https://mint.example".into(),
+            has_secret_key: true,
+            payment_method: method.into(),
+        };
+
+        // BOLT11: pruned after minting all paid sats
+        assert!(should_prune_mint_quote_after_mint(
+            &mk("bolt11", now + 600, 100, 0),
+            100,
+            now
+        ));
+
+        // BOLT12 & on-chain: never pruned while unexpired or no-expiry (0)
+        for method in ["bolt12", "onchain"] {
+            assert!(!should_prune_mint_quote_after_mint(
+                &mk(method, now + 3600, 100, 0),
+                100,
+                now
+            ));
+            assert!(!should_prune_mint_quote_after_mint(
+                &mk(method, 0, 100, 0),
+                100,
+                now
+            ));
+            // Expired with remaining unminted balance -> kept
+            assert!(!should_prune_mint_quote_after_mint(
+                &mk(method, now - 10, 200, 0),
+                100,
+                now
+            ));
+            // Expired and fully issued -> pruned
+            assert!(should_prune_mint_quote_after_mint(
+                &mk(method, now - 10, 100, 0),
+                100,
+                now
+            ));
+        }
     }
 }

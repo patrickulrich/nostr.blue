@@ -7,7 +7,7 @@
 
 use super::cashu_req::{cbor_decode, cbor_encode, CborValue};
 
-/// Default maximum payload bytes per QR frame (matches CDK / cashu.me).
+/// Default maximum payload bytes per QR frame (per BC-UR `crypto-bytes` / Cashu NUT-16 animated QR standard).
 pub const DEFAULT_MAX_FRAGMENT_LENGTH: usize = 100;
 /// Expected UR type for NUT-16 animated Cashu tokens.
 pub const TOKEN_UR_TYPE: &str = "bytes";
@@ -19,7 +19,7 @@ pub const MAX_UR_FRAGMENT_COUNT: usize = 4 * 1024;
 pub const MAX_UR_MESSAGE_LENGTH: usize = 1024 * 1024;
 
 /// Encode a Cashu token string (`cashuA…` / `cashuB…`) as a CBOR byte string
-/// (matching the de-facto NUT-16 wire encoding used by cashu.me and CDK).
+/// (matching the BC-UR `crypto-bytes` / Cashu NUT-16 animated QR wire encoding).
 fn token_str_to_cbor(token_str: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(token_str.len() + 9);
     cbor_encode(&CborValue::Bytes(token_str.as_bytes().to_vec()), &mut out);

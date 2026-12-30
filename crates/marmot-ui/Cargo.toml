@@ -68,6 +68,7 @@ nostrblue-icons = { path = "../icons" }
 nostrblue-ui = { path = "../ui" }
 
 dioxus = { workspace = true, features = ["router", "lib"] }
+marmot-markdown = { git = "https://github.com/marmot-protocol/mdk.git", rev = "b07a8abc6077cf53b4e8339fb94c34168491ab85" }
 nostr = { workspace = true, features = ["std"] }
 base64 = { workspace = true }
 log = { workspace = true }

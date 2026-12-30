@@ -3,18 +3,22 @@
 //! - Receive (`Input -> Offline Preview & Explicit Unknown-Mint Consent -> Claiming -> Success`)
 //! - Waiting to Be Claimed (outgoing bearer token manager with on-demand QR/Copy & 1-click Reclaim)
 
+use dioxus::core::use_drop;
 use dioxus::prelude::*;
 use nostrblue_protocol::scruple_tips::format_grains_exact;
-use nostrblue_protocol::scruple_types::{decode_token_offline, DecodedLock, OutgoingTokenStatus};
+use nostrblue_protocol::scruple_types::{
+    decode_token_offline, DecodedLock, OutgoingTokenStatus, MAX_MEMO_LEN,
+};
 use nostrblue_ui::{Modal, ModalBody, ModalSize};
+use zeroize::{Zeroize, Zeroizing};
 
 use super::{
     federation_display_name, format_scruple_unit, parse_scruple_input_to_grains, truncate_mid,
-    ScruplePrefillAction,
+    HtlcCreatePanel, HtlcInvoiceModal, ScruplePrefillAction,
 };
 use crate::components::copy_button::CopyButton;
 use crate::components::icons::{
-    AlertTriangleIcon, CheckCircleIcon, ClockIcon, DownloadIcon, QrCodeIcon, SendIcon,
+    AlertTriangleIcon, CheckCircleIcon, ClockIcon, DownloadIcon, LockIcon, QrCodeIcon, SendIcon,
 };
 use crate::components::QrCodeSvg;
 use crate::stores::scruple::{self, ScrupleDisplayUnit, ScrupleWalletStoreStoreExt, SCRUPLE_WALLET};
@@ -27,9 +31,15 @@ enum SpendingSubTab {
     Waiting,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SendMode {
+    Bearer,
+    Htlc,
+}
+
 #[derive(Clone, Debug)]
 struct ReadyOutgoingView {
-    token: String,
+    token: Zeroizing<String>,
     amount_grains: u64,
     fee_grains: u64,
     outgoing_id: Option<String>,
@@ -45,6 +55,7 @@ pub fn ScrupleSpendingTab(
     let feds = store.federations().read().clone();
     let max_quotes = store.max_quotes().read().clone();
     let outgoing_tokens = store.outgoing_tokens().read().clone();
+    let htlc_invoices_count = store.htlc_invoices().read().len();
     let my_tip_pk = store.tip_sqisign_pk().read().clone();
     let all_tip_pks = store.all_tip_sqisign_pks().read().clone();
     let owned_tip_pks: Vec<String> = if !all_tip_pks.is_empty() {
@@ -54,6 +65,8 @@ pub fn ScrupleSpendingTab(
     };
 
     let mut sub_tab = use_signal(|| SpendingSubTab::Send);
+    let mut send_mode = use_signal(|| SendMode::Bearer);
+    let mut htlc_invoice_modal_open = use_signal(|| false);
 
     // Send state
     let mut send_fed = use_signal(String::new);
@@ -70,17 +83,32 @@ pub fn ScrupleSpendingTab(
     // Receive state
     let mut rx_input = use_signal(String::new);
     let mut rx_trust_unknown = use_signal(|| false);
-    let mut rx_htlc_preimage = use_signal(String::new);
+    let mut rx_htlc_preimage = use_signal(|| Zeroizing::new(String::new()));
     let mut rx_busy = use_signal(|| false);
     let mut rx_error = use_signal(|| Option::<String>::None);
     let mut rx_success = use_signal(|| Option::<u64>::None);
 
     // Waiting/Outgoing modal state
     let mut inspect_modal_open = use_signal(|| false);
-    let mut inspect_token_str = use_signal(String::new);
+    let mut inspect_token_str = use_signal(|| Zeroizing::new(String::new()));
     let mut inspect_amount = use_signal(|| 0u64);
     let mut waiting_busy_id = use_signal(|| Option::<String>::None);
     let mut waiting_msg = use_signal(|| Option::<Result<String, String>>::None);
+
+    use_drop(move || {
+        if let Ok(mut g) = rx_htlc_preimage.try_write() {
+            g.zeroize();
+        }
+        if let Ok(mut g) = inspect_token_str.try_write() {
+            g.zeroize();
+        }
+        if let Ok(mut g) = send_ready.try_write() {
+            if let Some(ref mut ready) = *g {
+                ready.token.zeroize();
+            }
+            *g = None;
+        }
+    });
 
     // Consume cross-tab prefill intents reactively.
     use_effect(move || {
@@ -209,10 +237,38 @@ pub fn ScrupleSpendingTab(
             match *sub_tab.read() {
                 SpendingSubTab::Send => rsx! {
                     section { class: "rounded-2xl border border-border bg-card p-5 space-y-4",
-                        if let Some(ref ready) = *send_ready.read() {
+                        if send_ready.read().is_none() {
+                            div { class: "inline-flex items-center p-0.5 rounded-xl bg-muted/60 border border-border/70 gap-1",
+                                button {
+                                    r#type: "button",
+                                    class: if *send_mode.read() == SendMode::Bearer {
+                                        "px-3 py-1 rounded-lg bg-background text-foreground shadow-xs text-[11px] font-semibold cursor-pointer"
+                                    } else {
+                                        "px-3 py-1 rounded-lg text-muted-foreground hover:text-foreground text-[11px] font-medium cursor-pointer"
+                                    },
+                                    onclick: move |_| send_mode.set(SendMode::Bearer),
+                                    "Bearer eCash"
+                                }
+                                button {
+                                    r#type: "button",
+                                    class: if *send_mode.read() == SendMode::Htlc {
+                                        "inline-flex items-center gap-1 px-3 py-1 rounded-lg bg-background text-foreground shadow-xs text-[11px] font-semibold cursor-pointer"
+                                    } else {
+                                        "inline-flex items-center gap-1 px-3 py-1 rounded-lg text-muted-foreground hover:text-foreground text-[11px] font-medium cursor-pointer"
+                                    },
+                                    onclick: move |_| send_mode.set(SendMode::Htlc),
+                                    LockIcon { class: "w-3 h-3 text-teal-500".to_string() }
+                                    "HTLC Atomic Lock"
+                                }
+                            }
+                        }
+
+                        if *send_mode.read() == SendMode::Htlc && send_ready.read().is_none() {
+                            HtlcCreatePanel {}
+                        } else if let Some(ref ready) = *send_ready.read() {
                             // ── State 3: Ready QR + Copy + Cancel & Reclaim ──
                             {
-                                let tok = ready.token.clone();
+                                let tok = ready.token.as_str().to_string();
                                 let out_id = ready.outgoing_id.clone();
                                 rsx! {
                                     div { class: "space-y-4 text-center",
@@ -326,17 +382,9 @@ pub fn ScrupleSpendingTab(
                                                             checkout_joining_mint.set(true);
                                                             send_error.set(None);
                                                             spawn(async move {
-                                                                match scruple::join_federation(&u, None).await {
+                                                                match scruple::join_federation_pinned(&[u], None, Some(&expected)).await {
                                                                     Ok(joined) => {
-                                                                        if !joined.eq_ignore_ascii_case(&expected) {
-                                                                            send_error.set(Some(format!(
-                                                                                "Joined federation ({}) did not match scruple-ecash request ({})",
-                                                                                truncate_mid(&joined, 10, 6),
-                                                                                truncate_mid(&expected, 10, 6)
-                                                                            )));
-                                                                        } else {
-                                                                            send_fed.set(joined);
-                                                                        }
+                                                                        send_fed.set(joined);
                                                                     }
                                                                     Err(e) => send_error.set(Some(e)),
                                                                 }
@@ -462,14 +510,43 @@ pub fn ScrupleSpendingTab(
                                     }
                                 }
 
-                                div { class: "space-y-1",
-                                    label { class: "text-xs font-medium text-foreground", "Memo (optional)" }
-                                    input {
-                                        r#type: "text",
-                                        class: "w-full px-3 py-2 rounded-xl border border-border bg-background text-xs text-foreground",
-                                        placeholder: "Coffee, split bill, invoice #…",
-                                        value: "{send_memo.read()}",
-                                        oninput: move |evt| send_memo.set(evt.value()),
+                                {
+                                    let memo_bytes = send_memo.read().len();
+                                    let memo_too_long = memo_bytes > MAX_MEMO_LEN;
+                                    let overflow_bytes = memo_bytes.saturating_sub(MAX_MEMO_LEN);
+                                    rsx! {
+                                        div { class: "space-y-1",
+                                            div { class: "flex items-center justify-between gap-2",
+                                                label { class: "text-xs font-medium text-foreground", "Memo (optional)" }
+                                                span {
+                                                    class: if memo_too_long {
+                                                        "text-[11px] font-mono tabular-nums text-destructive font-semibold"
+                                                    } else {
+                                                        "text-[11px] font-mono tabular-nums text-muted-foreground"
+                                                    },
+                                                    "{memo_bytes}/{MAX_MEMO_LEN} bytes"
+                                                }
+                                            }
+                                            input {
+                                                r#type: "text",
+                                                class: if memo_too_long {
+                                                    "w-full px-3 py-2 rounded-xl border border-destructive bg-background text-xs text-foreground"
+                                                } else {
+                                                    "w-full px-3 py-2 rounded-xl border border-border bg-background text-xs text-foreground"
+                                                },
+                                                placeholder: "Coffee, split bill, invoice #…",
+                                                value: "{send_memo.read()}",
+                                                oninput: move |evt| {
+                                                    send_memo.set(evt.value());
+                                                    send_error.set(None);
+                                                },
+                                            }
+                                            if memo_too_long {
+                                                p { class: "text-[11px] text-destructive",
+                                                    "Bearer token memos are limited to {MAX_MEMO_LEN} UTF-8 bytes ({overflow_bytes} bytes over)."
+                                                }
+                                            }
+                                        }
                                     }
                                 }
 
@@ -479,12 +556,19 @@ pub fn ScrupleSpendingTab(
 
                                 button {
                                     r#type: "button",
-                                    disabled: *send_busy.read(),
+                                    disabled: *send_busy.read() || send_memo.read().len() > MAX_MEMO_LEN,
                                     class: "w-full py-2.5 rounded-xl bg-primary text-primary-foreground text-xs font-semibold hover:bg-primary/90 disabled:opacity-50 transition cursor-pointer",
                                     onclick: move |_| {
                                         let raw = send_amount.peek().clone();
                                         let fed = send_fed.peek().clone();
                                         let memo = send_memo.peek().clone();
+                                        if memo.len() > MAX_MEMO_LEN {
+                                            send_error.set(Some(format!(
+                                                "Memo is {} UTF-8 bytes (maximum is {MAX_MEMO_LEN} bytes).",
+                                                memo.len()
+                                            )));
+                                            return;
+                                        }
                                         let grains = match parse_scruple_input_to_grains(&raw, in_xsl) {
                                             Ok(g) => g,
                                             Err(e) => {
@@ -498,15 +582,20 @@ pub fn ScrupleSpendingTab(
                                             let fed_opt = if fed.is_empty() { None } else { Some(fed.as_str()) };
                                             match scruple::send_ecash_bearer(fed_opt, grains, &memo).await {
                                                 Ok(res) => {
-                                                    let out_id = SCRUPLE_WALLET
-                                                        .resolve()
-                                                        .outgoing_tokens()
-                                                        .peek()
-                                                        .first()
-                                                        .filter(|t| t.status == OutgoingTokenStatus::Unclaimed)
-                                                        .map(|t| t.id.clone());
+                                                    let out_id = res.outgoing_id.or_else(|| {
+                                                        SCRUPLE_WALLET
+                                                            .resolve()
+                                                            .outgoing_tokens()
+                                                            .peek()
+                                                            .first()
+                                                            .filter(|t| {
+                                                                t.status
+                                                                    == OutgoingTokenStatus::Unclaimed
+                                                            })
+                                                            .map(|t| t.id.clone())
+                                                    });
                                                     send_ready.set(Some(ReadyOutgoingView {
-                                                        token: res.token,
+                                                        token: Zeroizing::new(res.token),
                                                         amount_grains: res.amount_grains,
                                                         fee_grains: res.fee_grains,
                                                         outgoing_id: out_id,
@@ -533,19 +622,33 @@ pub fn ScrupleSpendingTab(
 
                 SpendingSubTab::Receive => rsx! {
                     section { class: "rounded-2xl border border-border bg-card p-5 space-y-4",
-                        div { class: "flex items-center justify-between gap-2",
+                        div { class: "flex flex-wrap items-center justify-between gap-2",
                             div { class: "flex items-center gap-2",
                                 DownloadIcon { class: "w-4 h-4 text-teal-500".to_string() }
                                 h2 { class: "text-sm font-semibold text-foreground",
                                     "Receive & Claim eCash Token"
                                 }
                             }
-                            button {
-                                r#type: "button",
-                                class: "inline-flex items-center gap-1 text-xs font-medium text-teal-600 dark:text-teal-400 hover:underline cursor-pointer",
-                                onclick: move |_| on_open_qr_scanner.call(()),
-                                QrCodeIcon { class: "w-3.5 h-3.5".to_string() }
-                                "Scan QR"
+                            div { class: "flex items-center gap-3",
+                                button {
+                                    r#type: "button",
+                                    class: "inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-teal-500/35 bg-teal-500/10 hover:bg-teal-500/18 text-teal-700 dark:text-teal-300 text-xs font-semibold transition cursor-pointer",
+                                    onclick: move |_| htlc_invoice_modal_open.set(true),
+                                    LockIcon { class: "w-3.5 h-3.5".to_string() }
+                                    "Generate HTLC Invoice"
+                                    if htlc_invoices_count > 0 {
+                                        span { class: "px-1.5 rounded-full bg-teal-600/20 text-[10px] font-bold tabular-nums",
+                                            "{htlc_invoices_count}"
+                                        }
+                                    }
+                                }
+                                button {
+                                    r#type: "button",
+                                    class: "inline-flex items-center gap-1 text-xs font-medium text-teal-600 dark:text-teal-400 hover:underline cursor-pointer",
+                                    onclick: move |_| on_open_qr_scanner.call(()),
+                                    QrCodeIcon { class: "w-3.5 h-3.5".to_string() }
+                                    "Scan QR"
+                                }
                             }
                         }
 
@@ -592,10 +695,23 @@ pub fn ScrupleSpendingTab(
                         if let Some(ref preview_res) = rx_preview {
                             match preview_res {
                                 Ok(tok) => {
-                                    let fed_joined = feds
+                                    let matched_fed = feds
                                         .iter()
-                                        .any(|f| f.federation_id.eq_ignore_ascii_case(&tok.fed_id_hex));
-                                    let is_htlc = tok.notes.iter().any(|n| matches!(n.lock, DecodedLock::Htlc { .. }));
+                                        .find(|f| f.federation_id.eq_ignore_ascii_case(&tok.fed_id_hex));
+                                    let fed_joined = matched_fed.is_some();
+                                    let synced_epoch_ts = matched_fed
+                                        .map(|f| f.synced_epoch_timestamp)
+                                        .filter(|&ts| ts > 0);
+                                    let is_htlc_sha256 = tok
+                                        .notes
+                                        .iter()
+                                        .any(|n| matches!(n.lock, DecodedLock::HtlcSha256 { .. }));
+                                    let is_htlc = tok.notes.iter().any(|n| {
+                                        matches!(
+                                            n.lock,
+                                            DecodedLock::Htlc { .. } | DecodedLock::HtlcSha256 { .. }
+                                        )
+                                    });
                                     let lock_mismatch = !owned_tip_pks.is_empty()
                                         && tok.notes.iter().any(|n| match &n.lock {
                                             DecodedLock::P2pk { receiver_pk_hex, .. } => !owned_tip_pks
@@ -610,6 +726,13 @@ pub fn ScrupleSpendingTab(
                                             locktime,
                                             refund_pk_hex,
                                             ..
+                                        }
+                                        | DecodedLock::HtlcSha256 {
+                                            htlc_digest_hex,
+                                            receiver_pk_hex,
+                                            locktime,
+                                            refund_pk_hex,
+                                            ..
                                         } => Some((
                                             htlc_digest_hex.clone(),
                                             receiver_pk_hex.clone(),
@@ -618,7 +741,9 @@ pub fn ScrupleSpendingTab(
                                         )),
                                         _ => None,
                                     });
-                                    let lock_badge = if is_htlc {
+                                    let lock_badge = if is_htlc_sha256 {
+                                        "HTLC (SHA-256)"
+                                    } else if is_htlc {
                                         "HTLC Atomic Lock"
                                     } else if tok.notes.iter().any(|n| matches!(n.lock, DecodedLock::P2pk { .. })) {
                                         if lock_mismatch {
@@ -630,6 +755,7 @@ pub fn ScrupleSpendingTab(
                                         "Bearer eCash"
                                     };
                                     let gw_url = tok.gateway_url.clone();
+                                    let expected_fed_id = tok.fed_id_hex.clone();
                                     rsx! {
                                         div { class: "rounded-xl border border-teal-500/30 bg-teal-500/[0.06] p-4 space-y-2.5 text-xs",
                                             div { class: "flex items-center justify-between gap-2",
@@ -671,7 +797,9 @@ pub fn ScrupleSpendingTab(
                                             }
                                             if let Some((ref digest_hex, ref rx_pk, lt, ref ref_pk)) = htlc_info {
                                                 {
-                                                    let now_s = crate::platform::timestamp::now_secs();
+                                                    let now_s = synced_epoch_ts.unwrap_or_else(
+                                                        crate::platform::timestamp::now_secs,
+                                                    );
                                                     let expired = lt > 0 && now_s >= lt;
                                                     let can_claim = owned_tip_pks
                                                         .iter()
@@ -703,8 +831,10 @@ pub fn ScrupleSpendingTab(
                                                                         r#type: "text",
                                                                         class: "w-full px-2.5 py-1.5 rounded-lg border border-border bg-background font-mono text-[11px]",
                                                                         placeholder: "64-hex preimage…",
-                                                                        value: "{rx_htlc_preimage}",
-                                                                        oninput: move |e| rx_htlc_preimage.set(e.value()),
+                                                                        value: "{rx_htlc_preimage.read().as_str()}",
+                                                                        oninput: move |e| {
+                                                                            rx_htlc_preimage.set(Zeroizing::new(e.value()));
+                                                                        },
                                                                     }
                                                                     button {
                                                                         r#type: "button",
@@ -712,16 +842,18 @@ pub fn ScrupleSpendingTab(
                                                                         class: "w-full py-2 rounded-lg bg-teal-600 hover:bg-teal-700 text-white font-semibold disabled:opacity-50 cursor-pointer",
                                                                         onclick: {
                                                                             let gw = gw_url.clone();
+                                                                            let expected_fid = expected_fed_id.clone();
                                                                             move |_| {
                                                                                 let raw = rx_input.peek().clone();
                                                                                 let pre = rx_htlc_preimage.peek().clone();
                                                                                 let need_join = !fed_joined;
                                                                                 let gw_c = gw.clone();
+                                                                                let fid_c = expected_fid.clone();
                                                                                 rx_busy.set(true);
                                                                                 rx_error.set(None);
                                                                                 spawn(async move {
                                                                                     if need_join
-                                                                                        && let Err(e) = scruple::join_federation(&gw_c, None).await
+                                                                                        && let Err(e) = scruple::join_federation_pinned(&[gw_c], None, Some(&fid_c)).await
                                                                                     {
                                                                                         rx_error.set(Some(e));
                                                                                         rx_busy.set(false);
@@ -732,7 +864,9 @@ pub fn ScrupleSpendingTab(
                                                                                         Ok(note) => {
                                                                                             rx_success.set(Some(note.amount));
                                                                                             rx_input.set(String::new());
-                                                                                            rx_htlc_preimage.set(String::new());
+                                                                                            if let Ok(mut g) = rx_htlc_preimage.try_write() {
+                                                                                                g.zeroize();
+                                                                                            }
                                                                                             rx_trust_unknown.set(false);
                                                                                         }
                                                                                         Err(e) => rx_error.set(Some(e)),
@@ -752,15 +886,17 @@ pub fn ScrupleSpendingTab(
                                                                     class: "w-full py-2 rounded-lg border border-amber-500/45 bg-amber-500/10 hover:bg-amber-500/20 text-amber-800 dark:text-amber-200 font-semibold disabled:opacity-50 cursor-pointer",
                                                                     onclick: {
                                                                         let gw = gw_url.clone();
+                                                                        let expected_fid = expected_fed_id.clone();
                                                                         move |_| {
                                                                             let raw = rx_input.peek().clone();
                                                                             let need_join = !fed_joined;
                                                                             let gw_c = gw.clone();
+                                                                            let fid_c = expected_fid.clone();
                                                                             rx_busy.set(true);
                                                                             rx_error.set(None);
                                                                             spawn(async move {
                                                                                 if need_join
-                                                                                    && let Err(e) = scruple::join_federation(&gw_c, None).await
+                                                                                    && let Err(e) = scruple::join_federation_pinned(&[gw_c], None, Some(&fid_c)).await
                                                                                 {
                                                                                     rx_error.set(Some(e));
                                                                                     rx_busy.set(false);
@@ -797,12 +933,13 @@ pub fn ScrupleSpendingTab(
                                                         let raw = rx_input.peek().clone();
                                                         let need_join = !fed_joined;
                                                         let gw = gw_url.clone();
+                                                        let fid = expected_fed_id.clone();
                                                         rx_busy.set(true);
                                                         rx_error.set(None);
                                                         spawn(async move {
                                                             if need_join
                                                                 && let Err(e) =
-                                                                    scruple::join_federation(&gw, None)
+                                                                    scruple::join_federation_pinned(&[gw], None, Some(&fid))
                                                                         .await
                                                             {
                                                                 rx_error.set(Some(e));
@@ -846,7 +983,7 @@ pub fn ScrupleSpendingTab(
                             div { class: "flex items-center gap-2",
                                 ClockIcon { class: "w-4 h-4 text-teal-500".to_string() }
                                 h2 { class: "text-sm font-semibold text-foreground",
-                                    "Outgoing Bearer Tokens"
+                                    "Outgoing eCash & HTLC Tokens"
                                 }
                             }
                             span { class: "text-[11px] text-muted-foreground tabular-nums",
@@ -854,7 +991,7 @@ pub fn ScrupleSpendingTab(
                             }
                         }
                         p { class: "text-xs text-muted-foreground",
-                            "Re-display a QR code or cancel & reclaim any bearer token that the recipient has not claimed yet."
+                            "Re-display QR codes, cancel unclaimed bearer tokens, or refund expired HTLC atomic locks."
                         }
                         if let Some(ref fb) = *waiting_msg.read() {
                             match fb {
@@ -876,8 +1013,23 @@ pub fn ScrupleSpendingTab(
                                     {
                                         let tid = tok.id.clone();
                                         let tid_qr = tok.id.clone();
+                                        let tid_refund = tok.id.clone();
+                                        let tid_dismiss = tok.id.clone();
                                         let amt = tok.amount_grains;
                                         let is_busy = waiting_busy_id.read().as_deref() == Some(tid.as_str());
+                                        let is_htlc_out = tok.has_lock_descriptor;
+                                        let fed_epoch_ts = feds
+                                            .iter()
+                                            .find(|f| f.federation_id.eq_ignore_ascii_case(&tok.fed_id))
+                                            .map(|f| f.synced_epoch_timestamp)
+                                            .filter(|&ts| ts > 0);
+                                        let now_ref = fed_epoch_ts
+                                            .unwrap_or_else(crate::platform::timestamp::now_secs);
+                                        let htlc_locktime = tok.locktime.unwrap_or(0);
+                                        let htlc_expired =
+                                            is_htlc_out && htlc_locktime > 0 && now_ref >= htlc_locktime;
+                                        let htlc_rem_mins =
+                                            htlc_locktime.saturating_sub(now_ref).div_ceil(60);
                                         let (st_label, st_cls) = match tok.status {
                                             OutgoingTokenStatus::Unclaimed => (
                                                 "Waiting",
@@ -897,15 +1049,36 @@ pub fn ScrupleSpendingTab(
                                                 key: "{tid}",
                                                 class: "py-3 flex flex-wrap items-center justify-between gap-2 text-xs",
                                                 div { class: "min-w-0 space-y-0.5",
-                                                    div { class: "flex items-center gap-2",
+                                                    div { class: "flex items-center gap-2 flex-wrap",
                                                         span { class: "font-mono font-semibold text-foreground tabular-nums",
                                                             "{format_scruple_unit(amt, unit)}"
+                                                        }
+                                                        if is_htlc_out {
+                                                            span { class: "px-2 py-0.5 rounded-full bg-teal-500/12 text-teal-700 dark:text-teal-300 text-[10px] font-semibold",
+                                                                if let Some(alg) = tok.htlc_hash_alg {
+                                                                    "HTLC ({alg.short_label()})"
+                                                                } else {
+                                                                    "HTLC"
+                                                                }
+                                                            }
                                                         }
                                                         span { class: "px-2 py-0.5 rounded-full text-[10px] font-medium {st_cls}",
                                                             "{st_label}"
                                                         }
                                                         span { class: "text-[10px] text-muted-foreground tabular-nums",
                                                             "{format_relative_time_or(tok.created_at, \"just now\")}"
+                                                        }
+                                                    }
+                                                    if is_htlc_out && htlc_locktime > 0 && tok.status == OutgoingTokenStatus::Unclaimed {
+                                                        p { class: "text-[11px] font-mono text-muted-foreground",
+                                                            if htlc_expired {
+                                                                "Expired · Refund path open"
+                                                            } else {
+                                                                "Locked · Refund opens in ~{htlc_rem_mins}m"
+                                                            }
+                                                            if let Some(ref dig) = tok.htlc_digest_hex {
+                                                                " · hash {truncate_mid(dig, 10, 6)}"
+                                                            }
                                                         }
                                                     }
                                                     if !tok.memo.trim().is_empty() {
@@ -922,7 +1095,7 @@ pub fn ScrupleSpendingTab(
                                                                 spawn(async move {
                                                                     match scruple::get_outgoing_token_secret(&id).await {
                                                                         Ok(secret_tok) => {
-                                                                            inspect_token_str.set(secret_tok);
+                                                                            inspect_token_str.set(Zeroizing::new(secret_tok));
                                                                             inspect_amount.set(amt);
                                                                             inspect_modal_open.set(true);
                                                                         }
@@ -932,27 +1105,89 @@ pub fn ScrupleSpendingTab(
                                                             },
                                                             "QR / Copy"
                                                         }
-                                                        button {
-                                                            r#type: "button",
-                                                            disabled: is_busy,
-                                                            class: "px-2.5 py-1 rounded-lg bg-primary text-primary-foreground text-[11px] font-semibold hover:bg-primary/90 disabled:opacity-50 cursor-pointer",
-                                                            onclick: move |_| {
-                                                                let id = tid.clone();
-                                                                waiting_busy_id.set(Some(id.clone()));
-                                                                waiting_msg.set(None);
-                                                                spawn(async move {
-                                                                    match scruple::reclaim_outgoing_token(&id).await {
-                                                                        Ok(note) => waiting_msg.set(Some(Ok(format!(
-                                                                            "Reclaimed {} back to Spending!",
-                                                                            format_scruple_unit(note.amount, unit)
-                                                                        )))),
-                                                                        Err(e) => waiting_msg.set(Some(Err(e))),
-                                                                    }
-                                                                    waiting_busy_id.set(None);
-                                                                });
-                                                            },
-                                                            if is_busy { "Reclaiming…" } else { "Cancel & Reclaim" }
+                                                        if is_htlc_out {
+                                                            button {
+                                                                r#type: "button",
+                                                                disabled: is_busy || !htlc_expired,
+                                                                title: if htlc_expired {
+                                                                    "Refund expired HTLC back to Spending"
+                                                                } else {
+                                                                    "Refund becomes available after locktime expires"
+                                                                },
+                                                                class: "px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-semibold disabled:opacity-50 cursor-pointer",
+                                                                onclick: move |_| {
+                                                                    let id = tid_refund.clone();
+                                                                    waiting_busy_id.set(Some(id.clone()));
+                                                                    waiting_msg.set(None);
+                                                                    spawn(async move {
+                                                                        match scruple::get_outgoing_token_secret(&id).await {
+                                                                            Ok(raw_tok) => {
+                                                                                match scruple::refund_htlc_token(&raw_tok).await {
+                                                                                    Ok(note) => waiting_msg.set(Some(Ok(format!(
+                                                                                        "Refunded expired HTLC ({}) back to Spending!",
+                                                                                        format_scruple_unit(note.amount, unit)
+                                                                                    )))),
+                                                                                    Err(e) => waiting_msg.set(Some(Err(e))),
+                                                                                }
+                                                                            }
+                                                                            Err(e) => waiting_msg.set(Some(Err(e))),
+                                                                        }
+                                                                        waiting_busy_id.set(None);
+                                                                    });
+                                                                },
+                                                                if is_busy {
+                                                                    "Refunding…"
+                                                                } else if htlc_expired {
+                                                                    "Refund Expired HTLC"
+                                                                } else {
+                                                                    "Locked ({htlc_rem_mins}m)"
+                                                                }
+                                                            }
+                                                        } else {
+                                                            button {
+                                                                r#type: "button",
+                                                                disabled: is_busy,
+                                                                class: "px-2.5 py-1 rounded-lg bg-primary text-primary-foreground text-[11px] font-semibold hover:bg-primary/90 disabled:opacity-50 cursor-pointer",
+                                                                onclick: move |_| {
+                                                                    let id = tid.clone();
+                                                                    waiting_busy_id.set(Some(id.clone()));
+                                                                    waiting_msg.set(None);
+                                                                    spawn(async move {
+                                                                        match scruple::reclaim_outgoing_token(&id).await {
+                                                                            Ok(note) => waiting_msg.set(Some(Ok(format!(
+                                                                                "Reclaimed {} back to Spending!",
+                                                                                format_scruple_unit(note.amount, unit)
+                                                                            )))),
+                                                                            Err(e) => waiting_msg.set(Some(Err(e))),
+                                                                        }
+                                                                        waiting_busy_id.set(None);
+                                                                    });
+                                                                },
+                                                                if is_busy { "Reclaiming…" } else { "Cancel & Reclaim" }
+                                                            }
                                                         }
+                                                    }
+                                                } else {
+                                                    button {
+                                                        r#type: "button",
+                                                        disabled: is_busy,
+                                                        class: "px-2.5 py-1 rounded-lg border border-border bg-background hover:bg-accent text-[11px] font-medium text-muted-foreground hover:text-foreground disabled:opacity-50 cursor-pointer",
+                                                        onclick: move |_| {
+                                                            let id = tid_dismiss.clone();
+                                                            waiting_busy_id.set(Some(id.clone()));
+                                                            waiting_msg.set(None);
+                                                            spawn(async move {
+                                                                match scruple::dismiss_outgoing_token(&id).await {
+                                                                    Ok(true) => waiting_msg.set(Some(Ok(
+                                                                        "Dismissed settled outgoing token.".to_string(),
+                                                                    ))),
+                                                                    Ok(false) => {}
+                                                                    Err(e) => waiting_msg.set(Some(Err(e))),
+                                                                }
+                                                                waiting_busy_id.set(None);
+                                                            });
+                                                        },
+                                                        if is_busy { "Dismissing…" } else { "Dismiss" }
                                                     }
                                                 }
                                             }
@@ -972,7 +1207,9 @@ pub fn ScrupleSpendingTab(
                 size: ModalSize::Md,
                 on_close: move |_| {
                     inspect_modal_open.set(false);
-                    inspect_token_str.set(String::new());
+                    if let Ok(mut g) = inspect_token_str.try_write() {
+                        g.zeroize();
+                    }
                 },
                 ModalBody {
                     div { class: "space-y-4 text-center",
@@ -983,22 +1220,28 @@ pub fn ScrupleSpendingTab(
                             div { class: "flex justify-center",
                                 div { class: "p-3 rounded-2xl bg-white border border-border",
                                     QrCodeSvg {
-                                        value: inspect_token_str.read().clone(),
+                                        value: inspect_token_str.read().as_str().to_string(),
                                         label: Some("Outgoing Scruple eCash QR".to_string()),
                                         class: Some("w-48 h-48".to_string()),
                                     }
                                 }
                             }
                             div { class: "p-2.5 rounded-xl bg-muted/40 border border-border font-mono text-[11px] break-all text-left max-h-24 overflow-y-auto select-all",
-                                "{inspect_token_str.read()}"
+                                "{inspect_token_str.read().as_str()}"
                             }
                             CopyButton {
-                                value: inspect_token_str.read().clone(),
+                                value: inspect_token_str.read().as_str().to_string(),
                                 label: Some("Copy Token".to_string()),
                                 icon: true,
                             }
                         }
                     }
+                }
+            }
+
+            if *htlc_invoice_modal_open.read() {
+                HtlcInvoiceModal {
+                    on_close: move |_| htlc_invoice_modal_open.set(false),
                 }
             }
         }

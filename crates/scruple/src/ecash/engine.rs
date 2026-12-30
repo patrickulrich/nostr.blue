@@ -8,8 +8,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
 
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use base64::Engine as _;
 use rand::rngs::OsRng;
 use rand::seq::SliceRandom;
 use rand::RngCore;
@@ -51,41 +49,22 @@ pub(crate) const MINT_AUTH_FAILED_CODE: u32 = 1007;
 /// Default BIP-39 gap limit for SIP-0002 privacy-preserving `/v1/restore` scans.
 pub const DEFAULT_RESTORE_GAP_LIMIT: u32 = 200;
 
-/// SIP-0003 normative domain separator for deterministic one-way child sub-seed derivation:
-/// `sub_seed_64 = BLAKE3_XOF("scruple-subseed-v1" || master_seed_64 || u32_le(subseed_index))[0..64]`.
-pub const DOMAIN_SUBSEED: &[u8] = b"scruple-subseed-v1";
-/// SIP-0003 normative domain separator for the 4-byte `xslsubA...` envelope checksum.
-pub const DOMAIN_SUBSEED_TOKEN: &[u8] = b"scruple-subseed-token-v1";
-/// SIP-0003 portable sub-seed envelope prefix.
-pub const SUBSEED_TOKEN_PREFIX: &str = "xslsubA";
-/// SIP-0003 portable sub-seed envelope format version (`0x01`).
-pub const SUBSEED_TOKEN_VERSION_V1: u8 = 0x01;
-/// Exact encoded length of a valid SIP-0003 `xslsubA...` sub-seed envelope (`7 + 98 = 105` chars).
-pub const SUBSEED_TOKEN_LEN: usize = 105;
-
-const SUBSEED_PAYLOAD_BYTES: usize = 1 + 4 + 64;
-const SUBSEED_ENVELOPE_BYTES: usize = SUBSEED_PAYLOAD_BYTES + 4;
+/// SIP-0003 normative constants re-exported from `scruple_cash_core::subseed`.
+pub use scruple_cash_core::{
+    DOMAIN_SUBSEED, DOMAIN_SUBSEED_TOKEN, SUBSEED_TOKEN_LEN, SUBSEED_TOKEN_PREFIX,
+    SUBSEED_TOKEN_VERSION_V1,
+};
 
 /// Derive a deterministic 64-byte SIP-0003 child sub-seed from `master_seed` at `subseed_index >= 1`.
 ///
-/// Uses standard BLAKE3 hash mode (`Hasher::new()` + `finalize_xof()`), matching SIP-0003.
-/// Slot `0` is hard-rejected because primary wallets stay on raw `master_seed_64`.
+/// Delegates directly to `scruple_cash_core::subseed::derive_sub_seed` (`BLAKE3_XOF` over
+/// `"scruple-subseed-v1" || master_seed_64 || u32_le(subseed_index)`). Slot `0` is hard-rejected.
 pub fn derive_sip0003_sub_seed(
     master_seed: &[u8; 64],
     subseed_index: u32,
 ) -> ScrupleResult<Zeroizing<[u8; 64]>> {
-    if subseed_index == 0 {
-        return Err(ScrupleError::InvalidArgument(
-            "SIP-0003 subseed_index must be >= 1 (index 0 is reserved for the primary master seed)"
-                .into(),
-        ));
-    }
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(DOMAIN_SUBSEED);
-    hasher.update(master_seed);
-    hasher.update(&subseed_index.to_le_bytes());
-    let mut out = Zeroizing::new([0u8; 64]);
-    hasher.finalize_xof().fill(out.as_mut());
+    let out = scruple_cash_core::subseed::derive_sub_seed(master_seed, subseed_index)
+        .map_err(|e| ScrupleError::InvalidArgument(e.to_string()))?;
     if out.iter().all(|&b| b == 0) {
         return Err(ScrupleError::InvalidArgument(
             "derived SIP-0003 sub-seed cannot be all zeros".into(),
@@ -94,96 +73,28 @@ pub fn derive_sip0003_sub_seed(
     Ok(out)
 }
 
-/// Encode `(subseed_index, sub_seed)` into the canonical 105-character SIP-0003 `xslsubA...`
+/// Encode `(subseed_index, sub_seed)` into the canonical 105-character SIP-0003 §3.4 `xslsubA...`
 /// portable envelope (`version || u32_le(subseed_index) || sub_seed_64 || blake3_checksum_4`).
+///
+/// Delegates directly to `scruple_cash_core::subseed::encode_sub_seed_token`.
 pub fn encode_sip0003_sub_seed_token(
     subseed_index: u32,
     sub_seed: &[u8; 64],
 ) -> ScrupleResult<Zeroizing<String>> {
-    if subseed_index == 0 {
-        return Err(ScrupleError::InvalidArgument(
-            "SIP-0003 subseed_index must be >= 1".into(),
-        ));
-    }
-    if sub_seed.iter().all(|&b| b == 0) {
-        return Err(ScrupleError::InvalidArgument(
-            "SIP-0003 sub-seed cannot be all zeros".into(),
-        ));
-    }
-    let mut buf = Zeroizing::new([0u8; SUBSEED_ENVELOPE_BYTES]);
-    buf[0] = SUBSEED_TOKEN_VERSION_V1;
-    buf[1..5].copy_from_slice(&subseed_index.to_le_bytes());
-    buf[5..69].copy_from_slice(sub_seed);
-    let mut cksum = blake3::Hasher::new();
-    cksum.update(DOMAIN_SUBSEED_TOKEN);
-    cksum.update(&buf[..SUBSEED_PAYLOAD_BYTES]);
-    let digest = cksum.finalize();
-    buf[69..73].copy_from_slice(&digest.as_bytes()[..4]);
-    let mut token = Zeroizing::new(String::with_capacity(SUBSEED_TOKEN_LEN));
-    token.push_str(SUBSEED_TOKEN_PREFIX);
-    token.push_str(&URL_SAFE_NO_PAD.encode(&buf[..]));
-    Ok(token)
+    scruple_cash_core::subseed::encode_sub_seed_token(subseed_index, sub_seed)
+        .map_err(|e| ScrupleError::InvalidArgument(e.to_string()))
 }
 
-/// Decode and verify a 105-character SIP-0003 `xslsubA...` portable sub-seed envelope,
-/// returning `(subseed_index, sub_seed_64)`.
+/// Strictly decode and verify a 105-character SIP-0003 §3.4 `xslsubA...` portable sub-seed
+/// envelope, returning `(subseed_index, sub_seed_64)`.
+///
+/// Delegates directly to `scruple_cash_core::subseed::decode_sub_seed_token`, which enforces
+/// strict no-whitespace, exact 105-char unpadded canonical base64url, and BLAKE3 checksum
+/// verification strictly BEFORE checking version, index, or seed bytes.
 pub fn decode_sip0003_sub_seed_token(token: &str) -> ScrupleResult<(u32, Zeroizing<[u8; 64]>)> {
-    let trimmed = token.trim();
-    let Some(b64) = trimmed.strip_prefix(SUBSEED_TOKEN_PREFIX) else {
-        return Err(ScrupleError::InvalidArgument(
-            "SIP-0003 sub-seed token must start with 'xslsubA'".into(),
-        ));
-    };
-    if trimmed.len() != SUBSEED_TOKEN_LEN {
-        return Err(ScrupleError::InvalidArgument(format!(
-            "SIP-0003 sub-seed token length {} != expected {SUBSEED_TOKEN_LEN}",
-            trimmed.len()
-        )));
-    }
-    let raw = Zeroizing::new(
-        URL_SAFE_NO_PAD
-            .decode(b64.as_bytes())
-            .map_err(|e| ScrupleError::InvalidArgument(format!("invalid SIP-0003 base64url: {e}")))?,
-    );
-    if raw.len() != SUBSEED_ENVELOPE_BYTES {
-        return Err(ScrupleError::InvalidArgument(format!(
-            "SIP-0003 payload length {} != expected {SUBSEED_ENVELOPE_BYTES}",
-            raw.len()
-        )));
-    }
-    if raw[0] != SUBSEED_TOKEN_VERSION_V1 {
-        return Err(ScrupleError::InvalidArgument(format!(
-            "unsupported SIP-0003 sub-seed token version 0x{:02x}",
-            raw[0]
-        )));
-    }
-    let mut cksum = blake3::Hasher::new();
-    cksum.update(DOMAIN_SUBSEED_TOKEN);
-    cksum.update(&raw[..SUBSEED_PAYLOAD_BYTES]);
-    let expected = cksum.finalize();
-    let mut diff = 0u8;
-    for (a, b) in raw[69..73].iter().zip(&expected.as_bytes()[..4]) {
-        diff |= a ^ b;
-    }
-    if diff != 0 {
-        return Err(ScrupleError::InvalidArgument(
-            "SIP-0003 sub-seed token checksum mismatch".into(),
-        ));
-    }
-    let subseed_index = u32::from_le_bytes(raw[1..5].try_into().unwrap());
-    if subseed_index == 0 {
-        return Err(ScrupleError::InvalidArgument(
-            "SIP-0003 subseed_index 0 is forbidden".into(),
-        ));
-    }
-    let mut seed = Zeroizing::new([0u8; 64]);
-    seed.copy_from_slice(&raw[5..69]);
-    if seed.iter().all(|&b| b == 0) {
-        return Err(ScrupleError::InvalidArgument(
-            "SIP-0003 sub-seed cannot be all zeros".into(),
-        ));
-    }
-    Ok((subseed_index, seed))
+    let decoded = scruple_cash_core::subseed::decode_sub_seed_token(token)
+        .map_err(|e| ScrupleError::InvalidArgument(e.to_string()))?;
+    Ok((decoded.subseed_index, Zeroizing::new(decoded.sub_seed)))
 }
 
 /// Convenience helper deriving `sub_seed_64` at `subseed_index >= 1` and encoding its
@@ -267,6 +178,15 @@ pub struct FederationBalance {
     /// Sum of the top 4 unspent notes on the active tree (single-swap 4-input STARK cap, `P3-4`).
     #[serde(default)]
     pub max_single_send_grains: u64,
+    /// Quorum-agreed supported lock descriptor tags (e.g. `[0x01, 0x02]` or `[0x01, 0x02, 0x03]`).
+    #[serde(default)]
+    pub supported_lock_tags: Vec<u8>,
+    /// Whether a quorum of guardians advertise `htlc_preimage_disclosure` on `/v1/checkstate`.
+    #[serde(default)]
+    pub htlc_preimage_disclosure: bool,
+    /// Latest ML-DSA-65 attested federation epoch timestamp (`0` if not yet synced).
+    #[serde(default)]
+    pub synced_epoch_timestamp: u64,
 }
 
 /// Result of creating an outgoing `scashA...` bearer or P2PK token.
@@ -277,6 +197,9 @@ pub struct SendResult {
     pub fee_grains: u64,
     pub change_grains: u64,
     pub fed_id_hex: String,
+    /// Locally tracked outgoing bearer record ID (`OutgoingTokenRecord.id`), when tracked in Outbox.
+    #[serde(default)]
+    pub outgoing_id: Option<String>,
     pub swap: SwapResponse,
 }
 
@@ -359,6 +282,12 @@ pub struct RestoreSummary {
     pub total_hints_found: usize,
     pub unspent_notes_restored: usize,
     pub restored_balance_grains: u64,
+    /// Number of unclaimed outgoing bearer sends recovered into Outbox (`M-4`).
+    #[serde(default)]
+    pub unclaimed_sent_tokens_restored: usize,
+    /// Total grains across recovered unclaimed outgoing bearer sends (`M-4`).
+    #[serde(default)]
+    pub unclaimed_sent_grains: u64,
     pub next_counters: BTreeMap<u32, u32>,
 }
 
@@ -559,6 +488,11 @@ where
         self.subseed_index
     }
 
+    /// Returns the encrypted vault storage key backing this engine.
+    pub fn storage_key(&self) -> &str {
+        &self.storage_key
+    }
+
     /// Derive a SIP-0003 `xslsubA...` envelope at explicit `index >= 1` from a primary wallet.
     /// Hard-refuses nested sub-seed derivation on sub-seed wallets (SIP-0003 §3.5).
     pub fn derive_sub_seed_token(&self, index: u32) -> ScrupleResult<Zeroizing<String>> {
@@ -568,6 +502,36 @@ where
             ));
         }
         derive_sip0003_sub_seed_token(&self.master_seed, index)
+    }
+
+    /// Derive a SIP-0003 `xslsubA...` envelope at explicit `index >= 1` from a primary wallet,
+    /// advancing and persisting `next_subseed_index` monotonically past `index` so later
+    /// sequential allocations never collide with manually derived slots.
+    pub async fn derive_sub_seed_token_and_advance(
+        &mut self,
+        index: u32,
+    ) -> ScrupleResult<Zeroizing<String>> {
+        let token = self.derive_sub_seed_token(index)?;
+        let next = index.saturating_add(1);
+        if self.state.next_subseed_index < next {
+            self.state.next_subseed_index = next;
+            self.save().await?;
+        }
+        Ok(token)
+    }
+
+    /// Re-export the active SIP-0003 sub-seed compartment's own `xslsubA...` envelope so the
+    /// user can back up an isolated compartment without exposing the 24-word Root Funding Key.
+    /// Refused on the primary Root wallet (use `derive_sub_seed_token` there).
+    pub fn export_active_sub_seed_token(&self) -> ScrupleResult<(u32, Zeroizing<String>)> {
+        let Some(idx) = self.subseed_index else {
+            return Err(ScrupleError::InvalidArgument(
+                "export_active_sub_seed_token is only valid on a SIP-0003 sub-seed compartment; derive a child slot from the Root wallet instead"
+                    .into(),
+            ));
+        };
+        let token = encode_sip0003_sub_seed_token(idx, &self.master_seed)?;
+        Ok((idx, token))
     }
 
     /// Allocate the next sequential SIP-0003 sub-seed slot (`1, 2, ...`) on a primary wallet,
@@ -1036,6 +1000,11 @@ where
                     standard_confirmations: rec.info.l1_policy.standard_confirmations,
                     needs_consolidation,
                     max_single_send_grains,
+                    supported_lock_tags: rec.info.effective_supported_lock_tags(),
+                    htlc_preimage_disclosure: rec.info.htlc_preimage_disclosure,
+                    synced_epoch_timestamp: rec
+                        .last_attested_epoch_timestamp
+                        .max(rec.info.epoch_timestamp),
                 }
             })
             .collect()
@@ -1762,6 +1731,7 @@ pub(crate) mod tests {
                 let resp = CheckStateResponse {
                     tree_id: req.tree_id,
                     states: vec![state; req.nullifiers.len()],
+                    preimages: Vec::new(),
                 };
                 return Ok(HttpResponse {
                     status: 200,
@@ -1837,6 +1807,8 @@ pub(crate) mod tests {
                 melt_timeout_secs: 3600,
                 late_deposit_monitor_secs: 30 * 86_400,
             },
+            supported_lock_tags: Vec::new(),
+            htlc_preimage_disclosure: false,
         }
     }
 
@@ -2063,6 +2035,8 @@ pub(crate) mod tests {
                 melt_timeout_secs: 3600,
                 late_deposit_monitor_secs: 30 * 86_400,
             },
+            supported_lock_tags: Vec::new(),
+            htlc_preimage_disclosure: false,
         };
         (info, sks)
     }
@@ -2171,6 +2145,7 @@ pub(crate) mod tests {
                     let resp = CheckStateResponse {
                         tree_id: req.tree_id,
                         states: vec![NullifierState::Spent; req.nullifiers.len()],
+                        preimages: Vec::new(),
                     };
                     return Ok(HttpResponse {
                         status: 200,
@@ -2231,6 +2206,7 @@ pub(crate) mod tests {
                 let resp = CheckStateResponse {
                     tree_id: req.tree_id,
                     states: vec![NullifierState::Unspent; req.nullifiers.len()],
+                    preimages: Vec::new(),
                 };
                 Ok(HttpResponse {
                     status: 200,
@@ -2491,6 +2467,8 @@ pub(crate) mod tests {
             nullifiers_hex: vec!["aa".repeat(32)],
             created_at: 1_750_000_000,
             status: OutgoingTokenStatus::Unclaimed,
+            send_counter: None,
+            has_lock_descriptor: false,
         });
         assert!(engine.remove_federation(&fed_id).await.is_err());
         engine.state.outgoing_tokens.clear();
@@ -2905,6 +2883,7 @@ pub(crate) mod tests {
                         body: serde_json::to_vec(&CheckStateResponse {
                             tree_id: req.tree_id,
                             states,
+                            preimages: Vec::new(),
                         })
                         .unwrap(),
                     });
@@ -3478,6 +3457,7 @@ pub(crate) mod tests {
                         body: serde_json::to_vec(&CheckStateResponse {
                             tree_id: req.tree_id,
                             states: vec![NullifierState::Unspent; req.nullifiers.len()],
+                            preimages: Vec::new(),
                         })
                         .unwrap(),
                     });
@@ -3641,6 +3621,7 @@ pub(crate) mod tests {
                         body: serde_json::to_vec(&CheckStateResponse {
                             tree_id: req.tree_id,
                             states,
+                            preimages: Vec::new(),
                         })
                         .unwrap(),
                     });
@@ -3824,6 +3805,7 @@ pub(crate) mod tests {
                         body: serde_json::to_vec(&CheckStateResponse {
                             tree_id: req.tree_id,
                             states: vec![NullifierState::Unspent; req.nullifiers.len()],
+                            preimages: Vec::new(),
                         })
                         .unwrap(),
                     });
@@ -3941,6 +3923,10 @@ pub(crate) mod tests {
 
         // 2. Send 20_000 grains (fee = 10, change = 29_990) and verify 1-to-1 recovery hints.
         let send_res = engine.send_bearer(&fed_id, 20_000, "coffee").await.unwrap();
+        assert_eq!(
+            send_res.outgoing_id.as_deref(),
+            Some(engine.state.outgoing_tokens[0].id.as_str())
+        );
         let captured = transport.captured_swap.lock().unwrap().clone().unwrap();
         assert_eq!(captured.out_commitments.len(), 2);
         assert_eq!(
@@ -4015,6 +4001,8 @@ pub(crate) mod tests {
 
         let summary = restored.restore_federation(&fed_id, 16).await.unwrap();
         assert_eq!(summary.unspent_notes_restored, 1);
+        assert_eq!(summary.unclaimed_sent_tokens_restored, 1);
+        assert_eq!(summary.unclaimed_sent_grains, 20_000);
         assert_eq!(restored.state.notes.len(), 1);
         assert_eq!(
             restored.state.notes[0].amount, 29_990,
@@ -4439,6 +4427,7 @@ pub(crate) mod tests {
                         body: serde_json::to_vec(&CheckStateResponse {
                             tree_id: req.tree_id,
                             states,
+                            preimages: Vec::new(),
                         })
                         .unwrap(),
                     });
@@ -4762,6 +4751,7 @@ pub(crate) mod tests {
                         body: serde_json::to_vec(&CheckStateResponse {
                             tree_id: req.tree_id,
                             states: vec![NullifierState::Unspent; req.nullifiers.len()],
+                            preimages: Vec::new(),
                         })
                         .unwrap(),
                     });
@@ -4884,5 +4874,1287 @@ pub(crate) mod tests {
         assert_eq!(sweep.restored_balance_grains, 42_000);
         assert_eq!(dev1_from_tok.state.counters.peek(&fed_id, 1), 0);
         assert_eq!(dev1_from_tok.state.notes[0].hd_counter, None);
+    }
+
+    #[tokio::test]
+    async fn c1_send_rejects_oversized_memo_before_counter_or_swap() {
+        let (info, _sks) = make_test_3of4_with_keys(10);
+        let fed_id = info.federation_id;
+        let urls: Vec<String> = info.custody.guardians.iter().map(|g| g.url.clone()).collect();
+        let get_calls = Arc::new(AtomicUsize::new(0));
+        let post_calls = Arc::new(AtomicUsize::new(0));
+
+        struct CountingTransport {
+            get_calls: Arc<AtomicUsize>,
+            post_calls: Arc<AtomicUsize>,
+        }
+        #[async_trait(?Send)]
+        impl ScrupleTransport for CountingTransport {
+            async fn get(&self, _url: &str) -> Result<HttpResponse, TransportError> {
+                self.get_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(HttpResponse {
+                    status: 500,
+                    body: Vec::new(),
+                })
+            }
+            async fn post_json(
+                &self,
+                _url: &str,
+                _body_json: &str,
+            ) -> Result<HttpResponse, TransportError> {
+                self.post_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(HttpResponse {
+                    status: 500,
+                    body: Vec::new(),
+                })
+            }
+        }
+
+        let mut engine = ScrupleEcashEngine::open_from_mnemonic(
+            GOLDEN_24W,
+            Network::Mainnet,
+            "test_c1_precheck".into(),
+            Arc::new(CountingTransport {
+                get_calls: Arc::clone(&get_calls),
+                post_calls: Arc::clone(&post_calls),
+            }),
+            Arc::new(MemStorage::default()),
+            Arc::new(DummyProver),
+            Arc::new(FixedClock(1_750_000_000)),
+        )
+        .await
+        .unwrap();
+        engine.state.federations.insert(
+            hex::encode(fed_id),
+            FederationRecord {
+                info,
+                guardian_urls: urls,
+                cors_proxy_url: None,
+                soft_balance_cap_grains: 10_000_000_000,
+                cached_subtrees: BTreeMap::new(),
+                last_attested_epoch_id: 0,
+                last_attested_epoch_timestamp: 0,
+            },
+        );
+        engine.state.notes = vec![dummy_note(fed_id, 1, 0, 50_000)];
+
+        // 257-byte ASCII memo rejected BEFORE counter allocation, WAL write, or network calls.
+        let ascii_257 = "a".repeat(scruple_cash_core::MAX_MEMO_LEN + 1);
+        let err = engine
+            .send_bearer(&fed_id, 10_000, &ascii_257)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ScrupleError::InvalidArgument(_)));
+        assert_eq!(engine.state.counters.peek(&fed_id, 1), 0);
+        assert_eq!(engine.state.send_counters.peek(&fed_id, 1), 0);
+        assert!(engine.state.pending_sends.is_empty());
+        assert!(matches!(engine.state.notes[0].state, EcashNoteState::Unspent));
+        assert_eq!(get_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(post_calls.load(Ordering::SeqCst), 0);
+
+        // Multi-byte UTF-8 memo (65 * 4 = 260 bytes > 256) rejected on send_p2pk too.
+        let utf8_260 = "🦀".repeat(65);
+        assert_eq!(utf8_260.len(), 260);
+        let err_p2pk = engine
+            .send_p2pk(&fed_id, 10_000, [0x77u8; PK_LEN], 0, None, &utf8_260)
+            .await
+            .unwrap_err();
+        assert!(matches!(err_p2pk, ScrupleError::InvalidArgument(_)));
+        assert_eq!(engine.state.counters.peek(&fed_id, 1), 0);
+        assert_eq!(engine.state.send_counters.peek(&fed_id, 1), 0);
+        assert!(engine.state.pending_sends.is_empty());
+        assert_eq!(get_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(post_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn c1_resume_legacy_pending_send_with_oversized_memo_recovers_cleanly() {
+        use crate::ecash::state::PendingSendRecord;
+        use scruple_cash_core::{compute_swap_bind_digest, SwapRequest, MAX_MEMO_LEN};
+
+        let (info, sks) = make_test_3of4_with_keys(10);
+        let fed_id = info.federation_id;
+        let urls: Vec<String> = info.custody.guardians.iter().map(|g| g.url.clone()).collect();
+
+        // Probe engine to derive exact HD change commitment for counter 0 on tree 1.
+        let probe = ScrupleEcashEngine::open_from_mnemonic(
+            GOLDEN_24W,
+            Network::Mainnet,
+            "test_c1_resume_probe".into(),
+            Arc::new(BftMockTransport {
+                honest_info: info.clone(),
+                lying_info: info.clone(),
+                lying_url_prefix: "https://none.invalid".into(),
+            }),
+            Arc::new(MemStorage::default()),
+            Arc::new(DummyProver),
+            Arc::new(FixedClock(1_750_000_200)),
+        )
+        .await
+        .unwrap();
+
+        let mut in_note = dummy_note(fed_id, 1, 0, 50_000);
+        let in_cm = compute_commitment(
+            &fed_id,
+            1,
+            in_note.amount,
+            &BEARER_LOCK_HASH,
+            &compute_note_id(&in_note.secret),
+        )
+        .unwrap();
+        let in_nf = in_note.nullifier().unwrap();
+
+        let change_amount = 39_990u64;
+        let recip_amount = 10_000u64;
+        let change_derived = probe.derive_hd_output(&fed_id, 1, 0, change_amount).unwrap();
+        let recip_secret = [0x22u8; 32];
+        let recip_cm = compute_commitment(
+            &fed_id,
+            1,
+            recip_amount,
+            &BEARER_LOCK_HASH,
+            &compute_note_id(&recip_secret),
+        )
+        .unwrap();
+
+        // Leaf 0 = input note, Leaf 1 = change output, Leaf 2 = recipient output.
+        let (root, sub) = build_valid_bucket0_subtree_and_root(
+            &info,
+            &sks,
+            1,
+            20,
+            1_750_000_200,
+            &[(0, in_cm), (1, change_derived.commitment), (2, recip_cm)],
+        );
+
+        struct SwapResumeTransport {
+            info: FederationInfo,
+            root: MerkleRootResponse,
+            sub: MerkleSubtreeResponse,
+        }
+        #[async_trait(?Send)]
+        impl ScrupleTransport for SwapResumeTransport {
+            async fn get(&self, url: &str) -> Result<HttpResponse, TransportError> {
+                if url.ends_with("/v1/info") {
+                    return Ok(HttpResponse {
+                        status: 200,
+                        body: serde_json::to_vec(&self.info).unwrap(),
+                    });
+                }
+                if url.ends_with("/v1/merkle/root/1") {
+                    return Ok(HttpResponse {
+                        status: 200,
+                        body: serde_json::to_vec(&self.root).unwrap(),
+                    });
+                }
+                if url.ends_with("/v1/merkle/subtree/1/0") {
+                    return Ok(HttpResponse {
+                        status: 200,
+                        body: serde_json::to_vec(&self.sub).unwrap(),
+                    });
+                }
+                Ok(HttpResponse {
+                    status: 404,
+                    body: Vec::new(),
+                })
+            }
+            async fn post_json(
+                &self,
+                url: &str,
+                body_json: &str,
+            ) -> Result<HttpResponse, TransportError> {
+                if url.ends_with("/v1/restore") {
+                    return Ok(HttpResponse {
+                        status: 200,
+                        body: serde_json::to_vec(&scruple_cash_core::RestoreResponse {
+                            hints: Vec::new(),
+                        })
+                        .unwrap(),
+                    });
+                }
+                if url.ends_with("/v1/swap") {
+                    let req: SwapRequest = serde_json::from_str(body_json).unwrap();
+                    let resp = SwapResponse {
+                        request_id: req.request_id,
+                        out_tree_id: req.out_tree_id,
+                        leaf_indices: vec![1, 2],
+                        new_root: self.root.anchor_root,
+                        epoch_id: self.root.epoch_id,
+                        epoch_timestamp: self.root.epoch_timestamp,
+                        guardian_sigs: self.root.guardian_sigs.clone(),
+                    };
+                    return Ok(HttpResponse {
+                        status: 200,
+                        body: serde_json::to_vec(&resp).unwrap(),
+                    });
+                }
+                Ok(HttpResponse {
+                    status: 404,
+                    body: Vec::new(),
+                })
+            }
+        }
+
+        let mut engine = ScrupleEcashEngine::open_from_mnemonic(
+            GOLDEN_24W,
+            Network::Mainnet,
+            "test_c1_resume".into(),
+            Arc::new(SwapResumeTransport {
+                info: info.clone(),
+                root,
+                sub,
+            }),
+            Arc::new(MemStorage::default()),
+            Arc::new(DummyProver),
+            Arc::new(FixedClock(1_750_000_200)),
+        )
+        .await
+        .unwrap();
+        engine.state.federations.insert(
+            hex::encode(fed_id),
+            FederationRecord {
+                info: info.clone(),
+                guardian_urls: urls,
+                cors_proxy_url: None,
+                soft_balance_cap_grains: 10_000_000_000,
+                cached_subtrees: BTreeMap::new(),
+                last_attested_epoch_id: 0,
+                last_attested_epoch_timestamp: 0,
+            },
+        );
+
+        let req_id = "legacy_oversized_memo_send".to_string();
+        in_note.state = EcashNoteState::PendingSend {
+            request_id: req_id.clone(),
+        };
+        engine.state.notes = vec![in_note.clone()];
+
+        let legacy_memo = format!("prefix-{}", "🦀".repeat(75)); // 7 + 300 = 307 UTF-8 bytes
+        let legacy_gw = format!("https://g0.mint.example/{}", "x".repeat(260));
+        let bind_digest = compute_swap_bind_digest(&req_id, &[]);
+        engine.state.pending_sends.insert(
+            req_id.clone(),
+            PendingSendRecord {
+                request_id: req_id.clone(),
+                fed_id,
+                suite_id: info.suite_id,
+                gateway_url: legacy_gw,
+                in_tree_id: 1,
+                out_tree_id: 1,
+                input_note_ids: vec![in_note.id.clone()],
+                input_nullifiers: vec![in_nf],
+                change_counter: Some(0),
+                change_amount,
+                send_counter: Some(0),
+                recipient_secret: recip_secret,
+                recipient_amount: recip_amount,
+                recipient_lock_desc: None,
+                out_commitments: vec![change_derived.commitment, recip_cm],
+                bind_digest,
+                recovery_hints: Vec::new(),
+                fee_grains: 10,
+                memo: legacy_memo.clone(),
+                is_migration: false,
+                is_consolidation: false,
+                tx_kind: EcashTxKind::SendBearer,
+            },
+        );
+
+        let res = engine.resume_pending_send(&req_id).await.unwrap();
+        assert_eq!(res.amount_grains, recip_amount);
+        assert_eq!(res.change_grains, change_amount);
+        assert!(engine.state.pending_sends.is_empty());
+        assert_eq!(engine.state.outgoing_tokens.len(), 1);
+        assert_eq!(engine.state.outgoing_tokens[0].memo, legacy_memo);
+
+        let decoded = TokenV1::decode_string(&res.token).unwrap();
+        assert!(decoded.memo.len() <= MAX_MEMO_LEN);
+        assert!(decoded.memo.starts_with("prefix-"));
+        assert!(decoded.gateway_url.is_empty());
+        assert!(matches!(engine.state.notes[0].state, EcashNoteState::Spent));
+        assert!(engine
+            .state
+            .notes
+            .iter()
+            .any(|n| n.amount == change_amount && matches!(n.state, EcashNoteState::Unspent)));
+    }
+
+    #[tokio::test]
+    async fn h2_rolling_upgrade_post_quorum_capability_voting_never_splits_or_spoofs() {
+        use scruple_cash_core::{LOCK_TAG_HTLC, LOCK_TAG_HTLC_SHA256, LOCK_TAG_P2PK};
+
+        let legacy = make_test_3of4_fed_info(100);
+        let urls: Vec<String> = legacy
+            .custody
+            .guardians
+            .iter()
+            .map(|g| g.url.clone())
+            .collect();
+
+        let mut upgraded = legacy.clone();
+        upgraded.supported_lock_tags = vec![LOCK_TAG_P2PK, LOCK_TAG_HTLC, LOCK_TAG_HTLC_SHA256];
+        upgraded.htlc_preimage_disclosure = true;
+
+        let mut byzantine = legacy.clone();
+        byzantine.supported_lock_tags =
+            vec![LOCK_TAG_P2PK, LOCK_TAG_HTLC, LOCK_TAG_HTLC_SHA256, 0x99];
+        byzantine.htlc_preimage_disclosure = true;
+
+        struct PerGuardianInfoTransport {
+            by_prefix: Vec<(String, FederationInfo)>,
+        }
+        #[async_trait(?Send)]
+        impl ScrupleTransport for PerGuardianInfoTransport {
+            async fn get(&self, url: &str) -> Result<HttpResponse, TransportError> {
+                for (prefix, info) in &self.by_prefix {
+                    if url.starts_with(prefix) {
+                        return Ok(HttpResponse {
+                            status: 200,
+                            body: serde_json::to_vec(info).unwrap(),
+                        });
+                    }
+                }
+                Ok(HttpResponse {
+                    status: 503,
+                    body: Vec::new(),
+                })
+            }
+            async fn post_json(&self, _u: &str, _b: &str) -> Result<HttpResponse, TransportError> {
+                Ok(HttpResponse {
+                    status: 404,
+                    body: Vec::new(),
+                })
+            }
+        }
+
+        // Case 1: 2 legacy + 2 upgraded during rolling upgrade -> quorum succeeds without splitting,
+        // `0x03` and `htlc_preimage_disclosure` stay disabled until >= M (3) guardians advertise them.
+        let engine_half = ScrupleEcashEngine::open_from_mnemonic(
+            GOLDEN_24W,
+            Network::Mainnet,
+            "h2_half".into(),
+            Arc::new(PerGuardianInfoTransport {
+                by_prefix: vec![
+                    (urls[0].clone(), legacy.clone()),
+                    (urls[1].clone(), legacy.clone()),
+                    (urls[2].clone(), upgraded.clone()),
+                    (urls[3].clone(), upgraded.clone()),
+                ],
+            }),
+            Arc::new(MemStorage::default()),
+            Arc::new(DummyProver),
+            Arc::new(FixedClock(1_750_000_000)),
+        )
+        .await
+        .unwrap();
+        let half_agreed = engine_half
+            .fetch_quorum_federation_info(&urls, None, Some(&legacy.federation_id))
+            .await
+            .unwrap();
+        assert_eq!(
+            half_agreed.supported_lock_tags,
+            vec![LOCK_TAG_P2PK, LOCK_TAG_HTLC]
+        );
+        assert!(!half_agreed.supports_lock_tag(LOCK_TAG_HTLC_SHA256));
+        assert!(!half_agreed.htlc_preimage_disclosure);
+
+        // Case 2: 1 Byzantine spoofing `0x03`, `0x99`, and `htlc_preimage_disclosure = true` vs
+        // 3 legacy honest guardians -> spoofing rejected.
+        let engine_byz = ScrupleEcashEngine::open_from_mnemonic(
+            GOLDEN_24W,
+            Network::Mainnet,
+            "h2_byz".into(),
+            Arc::new(PerGuardianInfoTransport {
+                by_prefix: vec![
+                    (urls[0].clone(), byzantine),
+                    (urls[1].clone(), legacy.clone()),
+                    (urls[2].clone(), legacy.clone()),
+                    (urls[3].clone(), legacy.clone()),
+                ],
+            }),
+            Arc::new(MemStorage::default()),
+            Arc::new(DummyProver),
+            Arc::new(FixedClock(1_750_000_000)),
+        )
+        .await
+        .unwrap();
+        let byz_agreed = engine_byz
+            .fetch_quorum_federation_info(&urls, None, Some(&legacy.federation_id))
+            .await
+            .unwrap();
+        assert_eq!(
+            byz_agreed.supported_lock_tags,
+            vec![LOCK_TAG_P2PK, LOCK_TAG_HTLC]
+        );
+        assert!(!byz_agreed.htlc_preimage_disclosure);
+
+        // Case 3: 3 upgraded + 1 legacy (>= M threshold) -> `0x03` and `htlc_preimage_disclosure`
+        // become active.
+        let engine_quorum = ScrupleEcashEngine::open_from_mnemonic(
+            GOLDEN_24W,
+            Network::Mainnet,
+            "h2_quorum".into(),
+            Arc::new(PerGuardianInfoTransport {
+                by_prefix: vec![
+                    (urls[0].clone(), upgraded.clone()),
+                    (urls[1].clone(), upgraded.clone()),
+                    (urls[2].clone(), upgraded),
+                    (urls[3].clone(), legacy.clone()),
+                ],
+            }),
+            Arc::new(MemStorage::default()),
+            Arc::new(DummyProver),
+            Arc::new(FixedClock(1_750_000_000)),
+        )
+        .await
+        .unwrap();
+        let quorum_agreed = engine_quorum
+            .fetch_quorum_federation_info(&urls, None, Some(&legacy.federation_id))
+            .await
+            .unwrap();
+        assert_eq!(
+            quorum_agreed.supported_lock_tags,
+            vec![LOCK_TAG_P2PK, LOCK_TAG_HTLC, LOCK_TAG_HTLC_SHA256]
+        );
+        assert!(quorum_agreed.supports_lock_tag(LOCK_TAG_HTLC_SHA256));
+        assert!(quorum_agreed.htlc_preimage_disclosure);
+    }
+
+    #[tokio::test]
+    async fn h3_m7_quorum_source_binding_duplicate_url_and_single_url_guards() {
+        let (honest, sks) = make_test_3of4_with_keys(100);
+        let fed_id = honest.federation_id;
+        let urls: Vec<String> = honest
+            .custody
+            .guardians
+            .iter()
+            .map(|g| g.url.clone())
+            .collect();
+
+        struct StaticInfoTransport {
+            info: FederationInfo,
+        }
+        #[async_trait(?Send)]
+        impl ScrupleTransport for StaticInfoTransport {
+            async fn get(&self, url: &str) -> Result<HttpResponse, TransportError> {
+                if url.ends_with("/v1/info") {
+                    return Ok(HttpResponse {
+                        status: 200,
+                        body: serde_json::to_vec(&self.info).unwrap(),
+                    });
+                }
+                Ok(HttpResponse {
+                    status: 404,
+                    body: Vec::new(),
+                })
+            }
+            async fn post_json(&self, _u: &str, _b: &str) -> Result<HttpResponse, TransportError> {
+                Ok(HttpResponse {
+                    status: 404,
+                    body: Vec::new(),
+                })
+            }
+        }
+
+        let engine = ScrupleEcashEngine::open_from_mnemonic(
+            GOLDEN_24W,
+            Network::Mainnet,
+            "h3_m7".into(),
+            Arc::new(StaticInfoTransport {
+                info: honest.clone(),
+            }),
+            Arc::new(MemStorage::default()),
+            Arc::new(DummyProver),
+            Arc::new(FixedClock(1_750_000_000)),
+        )
+        .await
+        .unwrap();
+
+        // 1. Single URL for N=4 federation MUST be rejected (cannot bypass quorum!).
+        let err_single = engine
+            .fetch_quorum_federation_info(&[urls[0].clone()], None, Some(&fed_id))
+            .await
+            .unwrap_err();
+        assert!(matches!(err_single, ScrupleError::InvalidAttestation(_)));
+
+        // 2. Aliased duplicates of g0 collapse to 1 canonical URL and MUST be rejected.
+        let aliased_g0 = vec![
+            "https://g0.mint.example".to_string(),
+            "https://G0.MINT.EXAMPLE/".to_string(),
+            "https://g0.mint.example:443/".to_string(),
+        ];
+        assert!(engine
+            .fetch_quorum_federation_info(&aliased_g0, None, Some(&fed_id))
+            .await
+            .is_err());
+
+        // 3. 2 honest guardians + 2 aliases of g0 only yield 2 distinct votes (< threshold 3).
+        let inflated_2 = vec![
+            urls[0].clone(),
+            "https://G0.MINT.EXAMPLE:443".to_string(),
+            urls[1].clone(),
+            "https://g1.mint.example/".to_string(),
+        ];
+        assert!(engine
+            .fetch_quorum_federation_info(&inflated_2, None, Some(&fed_id))
+            .await
+            .is_err());
+
+        // 4. Rogue proxy URL not in `info.custody.guardians` cannot contribute a vote!
+        let with_rogue = vec![
+            urls[0].clone(),
+            urls[1].clone(),
+            "https://rogue.attacker.example".to_string(),
+        ];
+        assert!(engine
+            .fetch_quorum_federation_info(&with_rogue, None, Some(&fed_id))
+            .await
+            .is_err());
+
+        // 5. Duplicate canonical guardian URLs inside `/v1/info` MUST be rejected!
+        let mut dup_info = honest.clone();
+        dup_info.custody.guardians[1].url = "https://G0.MINT.EXAMPLE:443/".to_string();
+        let dup_engine = ScrupleEcashEngine::open_from_mnemonic(
+            GOLDEN_24W,
+            Network::Mainnet,
+            "h3_dup".into(),
+            Arc::new(StaticInfoTransport { info: dup_info }),
+            Arc::new(MemStorage::default()),
+            Arc::new(DummyProver),
+            Arc::new(FixedClock(1_750_000_000)),
+        )
+        .await
+        .unwrap();
+        assert!(dup_engine
+            .fetch_quorum_federation_info(&urls, None, Some(&fed_id))
+            .await
+            .is_err());
+
+        // 6. Both `sync_federation` and `sync_federation_and_notes` propagate `resolve_guardian_urls`
+        //    errors instead of silently swallowing them (5 stored URLs > guardians_total 4 when
+        //    info advertises empty descriptor URLs).
+        let mut empty_url_info = honest.clone();
+        for g in &mut empty_url_info.custody.guardians {
+            g.url.clear();
+        }
+        let (root, _) = build_valid_bucket0_subtree_and_root(
+            &empty_url_info,
+            &sks,
+            1,
+            11,
+            1_750_000_100,
+            &[],
+        );
+        struct SyncResolveErrTransport {
+            info: FederationInfo,
+            root: MerkleRootResponse,
+        }
+        #[async_trait(?Send)]
+        impl ScrupleTransport for SyncResolveErrTransport {
+            async fn get(&self, url: &str) -> Result<HttpResponse, TransportError> {
+                if url.ends_with("/v1/info") {
+                    return Ok(HttpResponse {
+                        status: 200,
+                        body: serde_json::to_vec(&self.info).unwrap(),
+                    });
+                }
+                if url.ends_with("/v1/merkle/root/1") {
+                    return Ok(HttpResponse {
+                        status: 200,
+                        body: serde_json::to_vec(&self.root).unwrap(),
+                    });
+                }
+                Ok(HttpResponse {
+                    status: 404,
+                    body: Vec::new(),
+                })
+            }
+            async fn post_json(&self, _u: &str, _b: &str) -> Result<HttpResponse, TransportError> {
+                Ok(HttpResponse {
+                    status: 404,
+                    body: Vec::new(),
+                })
+            }
+        }
+        let mut sync_engine = ScrupleEcashEngine::open_from_mnemonic(
+            GOLDEN_24W,
+            Network::Mainnet,
+            "h3_sync_err".into(),
+            Arc::new(SyncResolveErrTransport {
+                info: empty_url_info.clone(),
+                root,
+            }),
+            Arc::new(MemStorage::default()),
+            Arc::new(DummyProver),
+            Arc::new(FixedClock(1_750_000_100)),
+        )
+        .await
+        .unwrap();
+        let mut five_urls = urls.clone();
+        five_urls.push("https://g4.extra.example".to_string());
+        sync_engine.state.federations.insert(
+            hex::encode(fed_id),
+            FederationRecord {
+                info: empty_url_info,
+                guardian_urls: five_urls,
+                cors_proxy_url: None,
+                soft_balance_cap_grains: 10_000_000_000,
+                cached_subtrees: BTreeMap::new(),
+                last_attested_epoch_id: 0,
+                last_attested_epoch_timestamp: 0,
+            },
+        );
+        let err_sync = sync_engine.sync_federation(&fed_id).await.unwrap_err();
+        assert!(
+            matches!(err_sync, ScrupleError::InvalidFederation(_)),
+            "sync_federation must propagate resolve_guardian_urls error, got {err_sync}"
+        );
+        let err_sync_all = sync_engine
+            .sync_federation_and_notes(&fed_id)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err_sync_all, ScrupleError::InvalidFederation(_)),
+            "sync_federation_and_notes must propagate resolve_guardian_urls error, got {err_sync_all}"
+        );
+    }
+
+    #[tokio::test]
+    async fn m2_reclaim_outgoing_requires_quorum_checkstate_before_marking_claimed() {
+        let (info, sks) = make_test_3of4_with_keys(10);
+        let fed_id = info.federation_id;
+        let urls: Vec<String> = info.custody.guardians.iter().map(|g| g.url.clone()).collect();
+
+        let out_secret = [0x66u8; 32];
+        let out_cm = compute_commitment(
+            &fed_id,
+            1,
+            25_000,
+            &BEARER_LOCK_HASH,
+            &compute_note_id(&out_secret),
+        )
+        .unwrap();
+        let out_nf = compute_nullifier(&fed_id, 1, &out_cm, &out_secret);
+        let (root, sub) =
+            build_valid_bucket0_subtree_and_root(&info, &sks, 1, 12, 1_750_000_100, &[(0, out_cm)]);
+
+        let out_tok = TokenV1 {
+            version: TOKEN_VERSION_V1,
+            suite_id: SUITE_PQ_STARK_BLAKE3,
+            fed_id,
+            gateway_url: urls[0].clone(),
+            memo: "reclaim-test".into(),
+            notes: vec![CompactNote {
+                tree_id: 1,
+                leaf_index: 0,
+                amount: 25_000,
+                secret: out_secret,
+                lock_desc: None,
+            }],
+        }
+        .encode_string()
+        .unwrap();
+
+        #[derive(Clone, Copy)]
+        enum CheckstateMode {
+            SingleRogueSpent, // 1 Spent + 3 Unspent -> quorum says Unspent
+            SplitTwoTwo,      // 2 Spent + 2 Unspent -> no quorum
+            QuorumSpent,      // 3 Spent + 1 Unspent -> quorum says Spent
+        }
+
+        struct ReclaimQuorumTransport {
+            info: FederationInfo,
+            root: MerkleRootResponse,
+            sub: MerkleSubtreeResponse,
+            mode: Mutex<CheckstateMode>,
+        }
+        #[async_trait(?Send)]
+        impl ScrupleTransport for ReclaimQuorumTransport {
+            async fn get(&self, url: &str) -> Result<HttpResponse, TransportError> {
+                if url.ends_with("/v1/info") {
+                    return Ok(HttpResponse {
+                        status: 200,
+                        body: serde_json::to_vec(&self.info).unwrap(),
+                    });
+                }
+                if url.ends_with("/v1/merkle/root/1") {
+                    return Ok(HttpResponse {
+                        status: 200,
+                        body: serde_json::to_vec(&self.root).unwrap(),
+                    });
+                }
+                if url.ends_with("/v1/merkle/subtree/1/0") {
+                    return Ok(HttpResponse {
+                        status: 200,
+                        body: serde_json::to_vec(&self.sub).unwrap(),
+                    });
+                }
+                Ok(HttpResponse {
+                    status: 404,
+                    body: Vec::new(),
+                })
+            }
+            async fn post_json(
+                &self,
+                url: &str,
+                body_json: &str,
+            ) -> Result<HttpResponse, TransportError> {
+                if url.ends_with("/v1/restore") {
+                    return Ok(HttpResponse {
+                        status: 200,
+                        body: serde_json::to_vec(&scruple_cash_core::RestoreResponse {
+                            hints: Vec::new(),
+                        })
+                        .unwrap(),
+                    });
+                }
+                if url.ends_with("/v1/swap") {
+                    // Single rogue guardian returns HTTP 409 / code 4002.
+                    return Ok(HttpResponse {
+                        status: 409,
+                        body: br#"{"code":4002,"detail":"nullifier already spent"}"#.to_vec(),
+                    });
+                }
+                if url.ends_with("/v1/checkstate") {
+                    let req: CheckStateRequest = serde_json::from_str(body_json).unwrap();
+                    let mode = *self.mode.lock().unwrap();
+                    let is_g0 = url.starts_with("https://g0.");
+                    let is_g1 = url.starts_with("https://g1.");
+                    let is_g2 = url.starts_with("https://g2.");
+                    let st = match mode {
+                        CheckstateMode::SingleRogueSpent => {
+                            if is_g0 {
+                                NullifierState::Spent
+                            } else {
+                                NullifierState::Unspent
+                            }
+                        }
+                        CheckstateMode::SplitTwoTwo => {
+                            if is_g0 || is_g1 {
+                                NullifierState::Spent
+                            } else {
+                                NullifierState::Unspent
+                            }
+                        }
+                        CheckstateMode::QuorumSpent => {
+                            if is_g0 || is_g1 || is_g2 {
+                                NullifierState::Spent
+                            } else {
+                                NullifierState::Unspent
+                            }
+                        }
+                    };
+                    return Ok(HttpResponse {
+                        status: 200,
+                        body: serde_json::to_vec(&CheckStateResponse {
+                            tree_id: req.tree_id,
+                            states: vec![st; req.nullifiers.len()],
+                            preimages: Vec::new(),
+                        })
+                        .unwrap(),
+                    });
+                }
+                Ok(HttpResponse {
+                    status: 404,
+                    body: Vec::new(),
+                })
+            }
+        }
+
+        let transport = Arc::new(ReclaimQuorumTransport {
+            info: info.clone(),
+            root,
+            sub,
+            mode: Mutex::new(CheckstateMode::SingleRogueSpent),
+        });
+        let mut engine = ScrupleEcashEngine::open_from_mnemonic(
+            GOLDEN_24W,
+            Network::Mainnet,
+            "m2_reclaim".into(),
+            Arc::clone(&transport),
+            Arc::new(MemStorage::default()),
+            Arc::new(DummyProver),
+            Arc::new(FixedClock(1_750_000_100)),
+        )
+        .await
+        .unwrap();
+        engine.state.federations.insert(
+            hex::encode(fed_id),
+            FederationRecord {
+                info,
+                guardian_urls: urls,
+                cors_proxy_url: None,
+                soft_balance_cap_grains: 10_000_000_000,
+                cached_subtrees: BTreeMap::new(),
+                last_attested_epoch_id: 0,
+                last_attested_epoch_timestamp: 0,
+            },
+        );
+        engine.state.outgoing_tokens.push(OutgoingTokenRecord {
+            id: "out_m2".into(),
+            fed_id,
+            amount_grains: 25_000,
+            fee_grains: 10,
+            memo: "reclaim-test".into(),
+            token: out_tok,
+            tree_id: 1,
+            leaf_indices: vec![0],
+            nullifiers_hex: vec![hex::encode(out_nf)],
+            created_at: 1_750_000_050,
+            status: OutgoingTokenStatus::Unclaimed,
+            send_counter: Some(0),
+            has_lock_descriptor: false,
+        });
+
+        // 1. Rogue 409/4002 while quorum says Unspent -> status MUST stay Unclaimed!
+        let err1 = engine.reclaim_outgoing("out_m2").await.unwrap_err();
+        assert!(matches!(err1, ScrupleError::Api { status: 409, .. }));
+        assert_eq!(
+            engine.state.outgoing_tokens[0].status,
+            OutgoingTokenStatus::Unclaimed
+        );
+
+        // 2. Rogue 409/4002 with 2-vs-2 split (no quorum) -> status MUST stay Unclaimed!
+        *transport.mode.lock().unwrap() = CheckstateMode::SplitTwoTwo;
+        let err2 = engine.reclaim_outgoing("out_m2").await.unwrap_err();
+        assert!(matches!(err2, ScrupleError::Api { status: 409, .. }));
+        assert_eq!(
+            engine.state.outgoing_tokens[0].status,
+            OutgoingTokenStatus::Unclaimed
+        );
+
+        // 3. 409/4002 corroborated by 3-of-4 Spent quorum -> transitions to Claimed!
+        *transport.mode.lock().unwrap() = CheckstateMode::QuorumSpent;
+        let err3 = engine.reclaim_outgoing("out_m2").await.unwrap_err();
+        assert!(
+            err3.to_string().contains("already claimed"),
+            "got: {err3}"
+        );
+        assert_eq!(
+            engine.state.outgoing_tokens[0].status,
+            OutgoingTokenStatus::Claimed
+        );
+    }
+
+    #[tokio::test]
+    async fn m3_mint_and_melt_limits_precheck_and_pre_melt_consolidation() {
+        use scruple_cash_core::{
+            format_address_bech32m, MeltQuote, MeltRequest, MeltResponse, SwapRequest,
+            ADDR_VERSION_MULTISIG_SQISIGN_L1,
+        };
+
+        let (mut info, sks) = make_test_3of4_with_keys(10);
+        info.limits.min_mint_grains = 10_000;
+        info.limits.max_mint_grains = 500_000;
+        info.limits.min_melt_grains = 10_000;
+        info.limits.max_melt_grains = 500_000;
+        let fed_id = info.federation_id;
+        let urls: Vec<String> = info.custody.guardians.iter().map(|g| g.url.clone()).collect();
+        let target_addr = format_address_bech32m(
+            Network::Mainnet,
+            ADDR_VERSION_MULTISIG_SQISIGN_L1,
+            &[0x88u8; 32],
+        );
+
+        // 5 fragmented 10_000-grain notes (total 50_000, top-4 = 40_000 < 44_000 needed for 42_000 melt + 2_000 reserve).
+        let mut init_notes = Vec::new();
+        let mut init_leaves = Vec::new();
+        for i in 0..5u32 {
+            let n = dummy_note(fed_id, 1, i, 10_000);
+            let cm = compute_commitment(
+                &fed_id,
+                1,
+                n.amount,
+                &BEARER_LOCK_HASH,
+                &compute_note_id(&n.secret),
+            )
+            .unwrap();
+            init_leaves.push((i, cm));
+            init_notes.push(n);
+        }
+        let (init_root, init_sub) =
+            build_valid_bucket0_subtree_and_root(&info, &sks, 1, 15, 1_750_000_100, &init_leaves);
+
+        struct M3Transport {
+            info: FederationInfo,
+            sks: Vec<ml_dsa_65::PrivateKey>,
+            target_addr: String,
+            leaves: Mutex<Vec<(u32, Hash32)>>,
+            root: Mutex<MerkleRootResponse>,
+            sub: Mutex<MerkleSubtreeResponse>,
+            post_log: Mutex<Vec<String>>,
+            last_melt_quote: Mutex<Option<MeltQuote>>,
+        }
+        #[async_trait(?Send)]
+        impl ScrupleTransport for M3Transport {
+            async fn get(&self, url: &str) -> Result<HttpResponse, TransportError> {
+                if url.ends_with("/v1/info") {
+                    return Ok(HttpResponse {
+                        status: 200,
+                        body: serde_json::to_vec(&self.info).unwrap(),
+                    });
+                }
+                if url.ends_with("/v1/merkle/root/1") {
+                    return Ok(HttpResponse {
+                        status: 200,
+                        body: serde_json::to_vec(&*self.root.lock().unwrap()).unwrap(),
+                    });
+                }
+                if url.ends_with("/v1/merkle/subtree/1/0") {
+                    return Ok(HttpResponse {
+                        status: 200,
+                        body: serde_json::to_vec(&*self.sub.lock().unwrap()).unwrap(),
+                    });
+                }
+                if url.contains("/v1/melt/quote/xsl/")
+                    && let Some(q) = self.last_melt_quote.lock().unwrap().clone()
+                {
+                    return Ok(HttpResponse {
+                        status: 200,
+                        body: serde_json::to_vec(&q).unwrap(),
+                    });
+                }
+                Ok(HttpResponse {
+                    status: 404,
+                    body: Vec::new(),
+                })
+            }
+            async fn post_json(
+                &self,
+                url: &str,
+                body_json: &str,
+            ) -> Result<HttpResponse, TransportError> {
+                if let Some(path) = url.split(".mint.example").nth(1) {
+                    self.post_log.lock().unwrap().push(path.to_string());
+                }
+                if url.ends_with("/v1/checkstate") {
+                    let req: CheckStateRequest = serde_json::from_str(body_json).unwrap();
+                    return Ok(HttpResponse {
+                        status: 200,
+                        body: serde_json::to_vec(&CheckStateResponse {
+                            tree_id: req.tree_id,
+                            states: vec![NullifierState::Unspent; req.nullifiers.len()],
+                            preimages: Vec::new(),
+                        })
+                        .unwrap(),
+                    });
+                }
+                if url.ends_with("/v1/swap") {
+                    let req: SwapRequest = serde_json::from_str(body_json).unwrap();
+                    let mut leaves = self.leaves.lock().unwrap();
+                    let mut assigned = Vec::new();
+                    for cm in &req.out_commitments {
+                        let idx = leaves.len() as u32;
+                        leaves.push((idx, *cm));
+                        assigned.push(idx);
+                    }
+                    let next_ep = self.root.lock().unwrap().epoch_id + 1;
+                    let (new_root, new_sub) = build_valid_bucket0_subtree_and_root(
+                        &self.info,
+                        &self.sks,
+                        req.out_tree_id,
+                        next_ep,
+                        1_750_000_200,
+                        &leaves,
+                    );
+                    let resp = SwapResponse {
+                        request_id: req.request_id,
+                        out_tree_id: req.out_tree_id,
+                        leaf_indices: assigned,
+                        new_root: new_root.anchor_root,
+                        epoch_id: new_root.epoch_id,
+                        epoch_timestamp: new_root.epoch_timestamp,
+                        guardian_sigs: new_root.guardian_sigs.clone(),
+                    };
+                    *self.root.lock().unwrap() = new_root;
+                    *self.sub.lock().unwrap() = new_sub;
+                    return Ok(HttpResponse {
+                        status: 200,
+                        body: serde_json::to_vec(&resp).unwrap(),
+                    });
+                }
+                if url.ends_with("/v1/melt/quote/xsl") {
+                    let q = MeltQuote {
+                        quote_id: "mq_m3_1".into(),
+                        address: self.target_addr.clone(),
+                        amount_grains: 42_000,
+                        fee_reserve_grains: 2_000,
+                        speed: MeltSpeed::Batched,
+                        state: MeltState::Unpaid,
+                        expiry_unix: 1_750_003_600,
+                        l1_txid: None,
+                        change_leaf_indices: vec![],
+                        refund_leaf_index: None,
+                        confirmations: 0,
+                        required_confirmations: 3,
+                        guardian_sigs: vec![],
+                    };
+                    *self.last_melt_quote.lock().unwrap() = Some(q.clone());
+                    return Ok(HttpResponse {
+                        status: 200,
+                        body: serde_json::to_vec(&q).unwrap(),
+                    });
+                }
+                if url.ends_with("/v1/melt/xsl") {
+                    let req: MeltRequest = serde_json::from_str(body_json).unwrap();
+                    let cur_root = self.root.lock().unwrap().clone();
+                    let resp = MeltResponse {
+                        request_id: req.request_id,
+                        quote_id: req.quote_id,
+                        state: MeltState::Pending,
+                        l1_txid: None,
+                        confirmations: 0,
+                        required_confirmations: 3,
+                        change_leaf_indices: vec![],
+                        refund_leaf_index: None,
+                        epoch_id: cur_root.epoch_id,
+                        epoch_timestamp: cur_root.epoch_timestamp,
+                        guardian_sigs: cur_root.guardian_sigs,
+                    };
+                    return Ok(HttpResponse {
+                        status: 200,
+                        body: serde_json::to_vec(&resp).unwrap(),
+                    });
+                }
+                Ok(HttpResponse {
+                    status: 404,
+                    body: Vec::new(),
+                })
+            }
+        }
+
+        let transport = Arc::new(M3Transport {
+            info: info.clone(),
+            sks,
+            target_addr: target_addr.clone(),
+            leaves: Mutex::new(init_leaves),
+            root: Mutex::new(init_root),
+            sub: Mutex::new(init_sub),
+            post_log: Mutex::new(Vec::new()),
+            last_melt_quote: Mutex::new(None),
+        });
+        let mut engine = ScrupleEcashEngine::open_from_mnemonic(
+            GOLDEN_24W,
+            Network::Mainnet,
+            "m3_limits".into(),
+            Arc::clone(&transport),
+            Arc::new(MemStorage::default()),
+            Arc::new(DummyProver),
+            Arc::new(FixedClock(1_750_000_100)),
+        )
+        .await
+        .unwrap();
+        engine.state.federations.insert(
+            hex::encode(fed_id),
+            FederationRecord {
+                info,
+                guardian_urls: urls,
+                cors_proxy_url: None,
+                soft_balance_cap_grains: 10_000_000_000,
+                cached_subtrees: BTreeMap::new(),
+                last_attested_epoch_id: 0,
+                last_attested_epoch_timestamp: 0,
+            },
+        );
+        engine.state.notes = init_notes;
+
+        // 1. Mint limits pre-checked BEFORE allocating mint_claim_counters or posting /v1/mint/quote/xsl.
+        let mint_low = engine.request_mint_quote(&fed_id, 9_999).await.unwrap_err();
+        assert!(matches!(mint_low, ScrupleError::InvalidArgument(_)));
+        let mint_high = engine
+            .request_mint_quote(&fed_id, 500_001)
+            .await
+            .unwrap_err();
+        assert!(matches!(mint_high, ScrupleError::InvalidArgument(_)));
+        assert!(engine.state.mint_claim_counters.is_empty());
+        assert!(transport.post_log.lock().unwrap().is_empty());
+
+        // 2. Melt limits pre-checked BEFORE posting /v1/melt/quote/xsl.
+        let melt_low = engine
+            .melt_to_l1(&fed_id, &target_addr, 8_000, MeltSpeed::Batched)
+            .await
+            .unwrap_err();
+        assert!(matches!(melt_low, ScrupleError::InvalidArgument(_)));
+        let melt_high = engine
+            .melt_to_l1(&fed_id, &target_addr, 500_001, MeltSpeed::Batched)
+            .await
+            .unwrap_err();
+        assert!(matches!(melt_high, ScrupleError::InvalidArgument(_)));
+        assert!(
+            !transport
+                .post_log
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| p == "/v1/melt/quote/xsl"),
+            "out-of-range melt must never POST /v1/melt/quote/xsl"
+        );
+
+        // 3. Fragmented notes consolidate via `/v1/swap` BEFORE requesting `/v1/melt/quote/xsl`.
+        transport.post_log.lock().unwrap().clear();
+        let sub = engine
+            .melt_to_l1(&fed_id, &target_addr, 42_000, MeltSpeed::Batched)
+            .await
+            .unwrap();
+        assert_eq!(sub.quote.quote_id, "mq_m3_1");
+        let log = transport.post_log.lock().unwrap().clone();
+        let swap_pos = log
+            .iter()
+            .position(|p| p == "/v1/swap")
+            .expect("expected pre-melt consolidation /v1/swap");
+        let quote_pos = log
+            .iter()
+            .position(|p| p == "/v1/melt/quote/xsl")
+            .expect("expected /v1/melt/quote/xsl");
+        assert!(
+            swap_pos < quote_pos,
+            "consolidation /v1/swap (pos {swap_pos}) must happen BEFORE /v1/melt/quote/xsl (pos {quote_pos}): {log:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn m4_outgoing_id_safe_dismiss_and_zeroize_records() {
+        use crate::ecash::state::StoredUnsentTipRecord;
+        use zeroize::Zeroize;
+
+        let info = make_test_3of4_fed_info(10);
+        let fed_id = info.federation_id;
+        let mut engine = ScrupleEcashEngine::open_from_mnemonic(
+            GOLDEN_24W,
+            Network::Mainnet,
+            "m4_dismiss".into(),
+            Arc::new(BftMockTransport {
+                honest_info: info.clone(),
+                lying_info: info.clone(),
+                lying_url_prefix: "https://none.invalid".into(),
+            }),
+            Arc::new(MemStorage::default()),
+            Arc::new(DummyProver),
+            Arc::new(FixedClock(1_750_000_000)),
+        )
+        .await
+        .unwrap();
+
+        let make_rec = |id: &str, status: OutgoingTokenStatus| OutgoingTokenRecord {
+            id: id.into(),
+            fed_id,
+            amount_grains: 10_000,
+            fee_grains: 10,
+            memo: "test".into(),
+            token: "scashA_secret_bearer_token".into(),
+            tree_id: 1,
+            leaf_indices: vec![0],
+            nullifiers_hex: vec!["ab".repeat(32)],
+            created_at: 1_750_000_000,
+            status,
+            send_counter: Some(0),
+            has_lock_descriptor: false,
+        };
+
+        engine.state.outgoing_tokens = vec![
+            make_rec("out_unclaimed", OutgoingTokenStatus::Unclaimed),
+            make_rec("out_claimed", OutgoingTokenStatus::Claimed),
+            make_rec("out_reclaimed", OutgoingTokenStatus::Reclaimed),
+        ];
+
+        // Refuses to dismiss Unclaimed record.
+        let err = engine.dismiss_outgoing("out_unclaimed").await.unwrap_err();
+        assert!(matches!(err, ScrupleError::InvalidArgument(_)));
+        assert_eq!(engine.state.outgoing_tokens.len(), 3);
+
+        // Dismisses Claimed and Reclaimed records cleanly; returns Ok(false) for unknown IDs.
+        assert!(engine.dismiss_outgoing("out_claimed").await.unwrap());
+        assert!(engine.dismiss_outgoing("out_reclaimed").await.unwrap());
+        assert!(!engine.dismiss_outgoing("out_missing").await.unwrap());
+        assert_eq!(engine.state.outgoing_tokens.len(), 1);
+        assert_eq!(engine.state.outgoing_tokens[0].id, "out_unclaimed");
+
+        // Zeroize wipes bearer token & salt secrets.
+        let mut out_rec = make_rec("out_z", OutgoingTokenStatus::Unclaimed);
+        out_rec.zeroize();
+        assert!(out_rec.token.is_empty());
+
+        let mut tip_rec = StoredUnsentTipRecord {
+            id: "tip_z".into(),
+            recipient_pubkey: "00".repeat(32),
+            fed_id: hex::encode(fed_id),
+            amount_grains: 5_000,
+            comment: "hi".into(),
+            token: "scashA_secret_tip".into(),
+            salt_hex: Some("aa".repeat(32)),
+            gateway_url: Some("https://g0.mint.example".into()),
+            locktime: 0,
+            anonymous: false,
+            created_at: 1_750_000_000,
+            last_error: String::new(),
+            target_event_id: None,
+            target_coordinate: None,
+            target_kind: None,
+        };
+        tip_rec.zeroize();
+        assert!(tip_rec.token.is_empty());
+        assert!(tip_rec.salt_hex.as_deref().unwrap_or_default().is_empty());
+    }
+
+    #[test]
+    fn h4_sip0003_token_codec_enforces_no_whitespace_and_checksum_before_version() {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine as _;
+
+        // SIP-0003 §3.6 Vector A (master = [0x11; 64], index = 1)
+        const MASTER_A: [u8; 64] = [0x11; 64];
+        const VECTOR_A1_TOKEN: &str = "xslsubAAQEAAABWn92CGnkCjd5NnzggqBeK-VCu4gHnmEUoxdy41lWLnFqzkd39vEQDiKW2KiwXiFR9dQGTaC92OHe0ypmtXupYToe9lA";
+        const VECTOR_A1_SEED: &str = "569fdd821a79028dde4d9f3820a8178af950aee201e7984528c5dcb8d6558b9c5ab391ddfdbc440388a5b62a2c1788547d750193682f763877b4ca99ad5eea58";
+
+        let derived = derive_sip0003_sub_seed(&MASTER_A, 1).unwrap();
+        assert_eq!(hex::encode(derived.as_ref()), VECTOR_A1_SEED);
+        let encoded = encode_sip0003_sub_seed_token(1, &derived).unwrap();
+        assert_eq!(encoded.as_str(), VECTOR_A1_TOKEN);
+        let (idx, decoded) = decode_sip0003_sub_seed_token(VECTOR_A1_TOKEN).unwrap();
+        assert_eq!(idx, 1);
+        assert_eq!(*decoded, *derived);
+
+        // Strict SIP-0003 §3.4: leading/trailing/embedded whitespace MUST be rejected (no `.trim()`).
+        assert!(decode_sip0003_sub_seed_token(&format!(" {VECTOR_A1_TOKEN}")).is_err());
+        assert!(decode_sip0003_sub_seed_token(&format!("{VECTOR_A1_TOKEN} ")).is_err());
+        assert!(decode_sip0003_sub_seed_token(&format!("{VECTOR_A1_TOKEN}\n")).is_err());
+        assert!(decode_sip0003_sub_seed_token(&format!("\t{VECTOR_A1_TOKEN}\r\n")).is_err());
+
+        // Strict SIP-0003 §3.4: checksum MUST be verified BEFORE inspecting payload version byte!
+        // Flip version byte (raw[0] = 0x02) WITHOUT recomputing checksum -> MUST report checksum mismatch.
+        let mut raw_bad_ver_bad_cksum = URL_SAFE_NO_PAD
+            .decode(&VECTOR_A1_TOKEN[SUBSEED_TOKEN_PREFIX.len()..])
+            .unwrap();
+        raw_bad_ver_bad_cksum[0] = 0x02;
+        let bad_ver_bad_cksum_tok = format!(
+            "{SUBSEED_TOKEN_PREFIX}{}",
+            URL_SAFE_NO_PAD.encode(&raw_bad_ver_bad_cksum)
+        );
+        let err_cksum = decode_sip0003_sub_seed_token(&bad_ver_bad_cksum_tok)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_cksum.contains("checksum"),
+            "corrupted version byte with invalid checksum must fail on checksum BEFORE version, got: {err_cksum}"
+        );
+
+        // Now recompute a VALID checksum for version = 0x02 -> MUST reach version check and reject!
+        let mut raw_bad_ver_good_cksum = raw_bad_ver_bad_cksum;
+        let mut h = blake3::Hasher::new();
+        h.update(DOMAIN_SUBSEED_TOKEN);
+        h.update(&raw_bad_ver_good_cksum[..69]);
+        let cksum = h.finalize();
+        raw_bad_ver_good_cksum[69..73].copy_from_slice(&cksum.as_bytes()[..4]);
+        let bad_ver_good_cksum_tok = format!(
+            "{SUBSEED_TOKEN_PREFIX}{}",
+            URL_SAFE_NO_PAD.encode(&raw_bad_ver_good_cksum)
+        );
+        let err_ver = decode_sip0003_sub_seed_token(&bad_ver_good_cksum_tok)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_ver.contains("version"),
+            "valid checksum with unsupported version must report version error, got: {err_ver}"
+        );
     }
 }

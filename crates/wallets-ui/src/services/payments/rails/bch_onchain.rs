@@ -18,9 +18,7 @@ use dioxus::prelude::ReadableExt;
 #[cfg(feature = "bch")]
 use nostrblue_protocol::bch_types::{estimate_tx_bytes, BchError, DEFAULT_MIN_FEE_PER_BYTE};
 #[cfg(feature = "bch")]
-use nostrblue_protocol::bch_tips::{
-    format_bch_auto, is_valid_cashaddr, parse_cashaddr_mainnet, BCH_DUST_FLOOR_SATS,
-};
+use nostrblue_protocol::bch_tips::{format_bch_auto, parse_cashaddr_mainnet};
 
 pub fn evaluate(
     spec: &PaymentRailSpec,
@@ -38,9 +36,9 @@ pub fn evaluate(
             return None;
         }
         let addr = target.recipient_bch_address.as_ref()?;
-        if !is_valid_cashaddr(addr) {
-            return None;
-        }
+        let decoded = parse_cashaddr_mainnet(addr).ok()?;
+        let dust_floor = decoded.dust_floor_sats();
+        let recipient_script_len = decoded.script_pubkey().len();
 
         let store = BCH_WALLET.resolve();
         if *store.status().read() != BchWalletStatus::Ready {
@@ -57,14 +55,14 @@ pub fn evaluate(
             });
         }
 
-        if required < BCH_DUST_FLOOR_SATS {
+        if required < dust_floor {
             return Some(AvailableRailOption {
                 rail_id: spec.id.to_string(),
                 label: spec.label.to_string(),
                 short_label: spec.short_label.to_string(),
                 readiness: RailReadiness::Incompatible {
                     reason: format!(
-                        "Below BCH dust floor ({BCH_DUST_FLOOR_SATS} sats)."
+                        "Below BCH dust floor ({dust_floor} sats)."
                     ),
                 },
                 selected_mint: None,
@@ -80,10 +78,6 @@ pub fn evaluate(
         let pending_spent = pending_spent_store.read();
         let utxos_store = store.utxos();
         let utxos = utxos_store.read();
-
-        let recipient_script_len = parse_cashaddr_mainnet(addr)
-            .map(|d| d.script_pubkey().len())
-            .unwrap_or(25);
 
         // Estimate exact multi-input fee headroom mirroring `select_coins` eligibility
         // (excluding CashTokens, frozen, pending-spent, and immature coinbase UTXOs;
@@ -163,13 +157,6 @@ pub async fn pay(target: &PaymentTarget) -> CoordinatorPayOutcome {
     #[cfg(feature = "bch")]
     {
         let sats = target.expected_bch_sats();
-        if sats < BCH_DUST_FLOOR_SATS {
-            return CoordinatorPayOutcome::Failed {
-                rail_id: rail_ids::BCH_ONCHAIN.to_string(),
-                before_publish: true,
-                reason: format!("BCH payment amount must be at least {BCH_DUST_FLOOR_SATS} sats."),
-            };
-        }
         let Some(ref addr) = target.recipient_bch_address else {
             return CoordinatorPayOutcome::Failed {
                 rail_id: rail_ids::BCH_ONCHAIN.to_string(),
@@ -177,6 +164,24 @@ pub async fn pay(target: &PaymentTarget) -> CoordinatorPayOutcome {
                 reason: "Missing recipient Bitcoin Cash address.".to_string(),
             };
         };
+        let decoded = match parse_cashaddr_mainnet(addr) {
+            Ok(d) => d,
+            Err(e) => {
+                return CoordinatorPayOutcome::Failed {
+                    rail_id: rail_ids::BCH_ONCHAIN.to_string(),
+                    before_publish: true,
+                    reason: format!("Invalid recipient Bitcoin Cash address: {e}"),
+                };
+            }
+        };
+        let dust_floor = decoded.dust_floor_sats();
+        if sats < dust_floor {
+            return CoordinatorPayOutcome::Failed {
+                rail_id: rail_ids::BCH_ONCHAIN.to_string(),
+                before_publish: true,
+                reason: format!("BCH payment amount must be at least {dust_floor} sats."),
+            };
+        }
         if !bch::is_wallet_ready() {
             return CoordinatorPayOutcome::Failed {
                 rail_id: rail_ids::BCH_ONCHAIN.to_string(),
@@ -225,5 +230,30 @@ mod tests {
             format_bch_auto(10_000)
         );
         assert!(!big.contains("BCH BCH"));
+    }
+
+    #[test]
+    fn rail_dust_floor_tracks_decoded_cashaddr_script_type() {
+        use nostrblue_protocol::bch_tips::{
+            encode_cashaddr_p2pkh, encode_cashaddr_raw, CashAddrNetwork, CashAddrType,
+        };
+        let p2pkh = encode_cashaddr_p2pkh(CashAddrNetwork::Mainnet, &[0u8; 20]);
+        let p2sh20 = encode_cashaddr_raw(
+            CashAddrNetwork::Mainnet,
+            CashAddrType::P2sh20,
+            false,
+            &[0x11u8; 20],
+        )
+        .unwrap();
+        let p2sh32 = encode_cashaddr_raw(
+            CashAddrNetwork::Mainnet,
+            CashAddrType::P2sh32,
+            false,
+            &[0x22u8; 32],
+        )
+        .unwrap();
+        assert_eq!(parse_cashaddr_mainnet(&p2pkh).unwrap().dust_floor_sats(), 546);
+        assert_eq!(parse_cashaddr_mainnet(&p2sh20).unwrap().dust_floor_sats(), 540);
+        assert_eq!(parse_cashaddr_mainnet(&p2sh32).unwrap().dust_floor_sats(), 576);
     }
 }

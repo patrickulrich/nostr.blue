@@ -30,7 +30,9 @@ use super::internal::{
     inject_nip60_proofs_to_cdk, remember_wallet_seed,
 };
 use super::keyset::{fetch_mint_keysets, nut02_fee_from_ppk};
-use nostrblue_protocol::cashu_types::CashuKeysetInfoDto;
+use nostrblue_protocol::cashu_types::{
+    cashu_unit_sort_key, is_auth_unit, normalize_cashu_unit, CashuKeysetInfoDto,
+};
 use super::mint_backup::publish_mint_backup;
 use super::nutzap::{publish_nutzap_info, NutzapMint};
 use super::nutzap_signals::{MY_NUTZAP_INFO, NUTZAP_ENABLED};
@@ -41,9 +43,9 @@ use super::signals::{
     clear_shared_localstore, IN_FLIGHT_MELT_REQUESTS, PENDING_MINT_QUOTES, WALLET_STATE,
     WALLET_TOKENS,
 };
-use super::swap::{swap_refresh, SwapResult};
+use super::swap::{swap_refresh_unit, SwapResult};
 use super::types::{
-    PendingMintQuotesStoreStoreExt, ProofData, WalletState, WalletTokensStoreStoreExt,
+    PendingMintQuotesStoreStoreExt, ProofData, TokenData, WalletState, WalletTokensStoreStoreExt,
 };
 use super::utils::{mint_matches, normalize_mint_url};
 use crate::stores::onboarding::{
@@ -159,21 +161,86 @@ pub async fn promote_mostro_mnemonic_to_funds_key() -> Result<(), String> {
     }
 }
 
-/// Group all currently spendable proofs in `WALLET_TOKENS` by normalized mint URL.
-fn spendable_proofs_by_mint() -> HashMap<String, Vec<ProofData>> {
-    let store = WALLET_TOKENS.resolve();
-    let data = store.data();
-    let tokens = data.read();
-    let mut by_mint: HashMap<String, Vec<ProofData>> = HashMap::new();
-    for token in tokens.iter() {
+fn normalize_migration_unit(unit: &str) -> String {
+    normalize_cashu_unit(unit)
+}
+
+/// Pure grouping of spendable proofs by `(normalized_mint_url, normalized_unit)`
+/// so multi-unit wallets (e.g. `sat` + `usd`) never mix units in fee estimates,
+/// swaps, or balance-invariant checks. Excludes NUT-22 `"auth"` proofs.
+fn group_spendable_proofs_by_mint_unit(
+    tokens: &[TokenData],
+) -> HashMap<(String, String), Vec<ProofData>> {
+    let mut by_mint_unit: HashMap<(String, String), Vec<ProofData>> = HashMap::new();
+    for token in tokens {
         let mint = normalize_mint_url(&token.mint);
+        let unit = normalize_migration_unit(&token.unit);
+        if is_auth_unit(&unit) {
+            continue;
+        }
         for proof in &token.proofs {
             if proof.state.is_spendable() {
-                by_mint.entry(mint.clone()).or_default().push(proof.clone());
+                by_mint_unit
+                    .entry((mint.clone(), unit.clone()))
+                    .or_default()
+                    .push(proof.clone());
             }
         }
     }
-    by_mint
+    by_mint_unit
+}
+
+/// Sum spendable satoshi balance strictly from `"sat"` partitions.
+fn sat_balance_from_partitions(by_mint_unit: &HashMap<(String, String), Vec<ProofData>>) -> u64 {
+    by_mint_unit
+        .iter()
+        .filter(|((_, unit), _)| unit.eq_ignore_ascii_case("sat"))
+        .flat_map(|(_, ps)| ps.iter())
+        .map(|p| p.amount)
+        .fold(0u64, |acc, v| acc.saturating_add(v))
+}
+
+/// Verify `post_total == pre_total - fee` independently for every `(mint_url, unit)`
+/// partition so non-sat proofs never corrupt the satoshi balance invariant.
+fn verify_migration_balance_invariants(
+    pre_by_mint_unit: &HashMap<(String, String), Vec<ProofData>>,
+    post_by_mint_unit: &HashMap<(String, String), Vec<ProofData>>,
+    fees_by_mint_unit: &HashMap<(String, String), u64>,
+) -> Result<(), String> {
+    let mut keys: Vec<&(String, String)> = pre_by_mint_unit
+        .keys()
+        .chain(post_by_mint_unit.keys())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    keys.sort_compact_by(Ord::cmp);
+    for key in keys {
+        let pre_total: u64 = pre_by_mint_unit
+            .get(key)
+            .map(|ps| ps.iter().map(|p| p.amount).fold(0u64, u64::saturating_add))
+            .unwrap_or(0);
+        let post_total: u64 = post_by_mint_unit
+            .get(key)
+            .map(|ps| ps.iter().map(|p| p.amount).fold(0u64, u64::saturating_add))
+            .unwrap_or(0);
+        let fee = fees_by_mint_unit.get(key).copied().unwrap_or(0);
+        let expected = pre_total.saturating_sub(fee);
+        if post_total != expected {
+            return Err(format!(
+                "Balance invariant mismatch after local migration for {} ({}) (expected {}, observed {}). Your legacy database remains untouched.",
+                key.0, key.1, expected, post_total
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Group all currently spendable proofs in `WALLET_TOKENS` by `(normalized_mint_url, normalized_unit)`.
+fn spendable_proofs_by_mint_unit() -> HashMap<(String, String), Vec<ProofData>> {
+    let store = WALLET_TOKENS.resolve();
+    let data = store.data();
+    let tokens = data.read();
+    group_spendable_proofs_by_mint_unit(&tokens)
 }
 
 /// Pure NUT-02 fee computation from a known set of keyset infos.
@@ -215,20 +282,49 @@ async fn compute_mint_swap_fee(mint_url: &str, proofs: &[ProofData]) -> Option<u
 
 /// Estimate per-mint swap fees for all spendable proofs prior to conversion.
 pub async fn estimate_legacy_sweep_fees() -> Vec<MintSweepEstimate> {
-    let by_mint = spendable_proofs_by_mint();
-    let mut estimates = Vec::with_capacity(by_mint.len());
-    for (mint_url, proofs) in by_mint {
-        let balance_sats: u64 = proofs
-            .iter()
-            .map(|p| p.amount)
-            .fold(0u64, |acc, v| acc.saturating_add(v));
-        let estimated_fee_sats = compute_mint_swap_fee(&mint_url, &proofs).await;
+    let by_mint_unit = spendable_proofs_by_mint_unit();
+    let mut mint_units: HashMap<String, Vec<(String, Vec<ProofData>)>> = HashMap::new();
+    for ((mint_url, unit), proofs) in by_mint_unit {
+        mint_units.entry(mint_url).or_default().push((unit, proofs));
+    }
+    let mut estimates = Vec::with_capacity(mint_units.len());
+    for (mint_url, unit_groups) in mint_units {
+        let mut proof_count = 0usize;
+        let mut balance_sats = 0u64;
+        let mut sat_fee: Option<u64> = Some(0);
+        let mut all_units_zero_fee = true;
+        for (unit, proofs) in unit_groups {
+            proof_count += proofs.len();
+            let fee_opt = compute_mint_swap_fee(&mint_url, &proofs).await;
+            if fee_opt != Some(0) {
+                all_units_zero_fee = false;
+            }
+            if unit.eq_ignore_ascii_case("sat") {
+                balance_sats = balance_sats.saturating_add(
+                    proofs
+                        .iter()
+                        .map(|p| p.amount)
+                        .fold(0u64, |acc, v| acc.saturating_add(v)),
+                );
+                sat_fee = match (sat_fee, fee_opt) {
+                    (Some(a), Some(b)) => Some(a.saturating_add(b)),
+                    _ => None,
+                };
+            }
+        }
+        let estimated_fee_sats = if balance_sats > 0 {
+            sat_fee
+        } else if all_units_zero_fee {
+            Some(0)
+        } else {
+            None
+        };
         estimates.push(MintSweepEstimate {
             mint_url,
-            proof_count: proofs.len(),
+            proof_count,
             balance_sats,
             estimated_fee_sats,
-            is_zero_fee: estimated_fee_sats == Some(0),
+            is_zero_fee: all_units_zero_fee,
         });
     }
     estimates.sort_compact_by(|a, b| a.mint_url.cmp(&b.mint_url));
@@ -252,14 +348,49 @@ pub fn unswept_legacy_stats() -> (usize, u64) {
     let mut count = 0usize;
     let mut total_sats = 0u64;
     for token in tokens.iter() {
+        let is_sat = token.unit.eq_ignore_ascii_case("sat");
         for proof in &token.proofs {
             if proof.state.is_spendable() && tracked.contains(&proof.secret) {
                 count += 1;
-                total_sats = total_sats.saturating_add(proof.amount);
+                if is_sat {
+                    total_sats = total_sats.saturating_add(proof.amount);
+                }
             }
         }
     }
     (count, total_sats)
+}
+
+/// Return per-unit totals for remaining unswept legacy-seed proofs, sorted by
+/// [`cashu_unit_sort_key`] and excluding NUT-22 `"auth"`.
+pub fn unswept_legacy_totals_by_unit() -> Vec<(String, u64)> {
+    let tracked = UNSWEPT_LEGACY_SECRETS.read().clone();
+    if tracked.is_empty() {
+        return Vec::new();
+    }
+    let store = WALLET_TOKENS.resolve();
+    let data = store.data();
+    let tokens = data.read();
+    let mut by_unit: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
+    for token in tokens.iter() {
+        let unit = normalize_cashu_unit(&token.unit);
+        if is_auth_unit(&unit) {
+            continue;
+        }
+        for proof in &token.proofs {
+            if proof.state.is_spendable() && tracked.contains(&proof.secret) {
+                let entry = by_unit.entry(unit.clone()).or_insert(0);
+                *entry = entry.saturating_add(proof.amount);
+            }
+        }
+    }
+    let mut out: Vec<(String, u64)> = by_unit.into_iter().filter(|(_, v)| *v > 0).collect();
+    out.sort_compact_by(|a, b| {
+        cashu_unit_sort_key(&a.0)
+            .cmp(&cashu_unit_sort_key(&b.0))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    out
 }
 
 /// Prune any spent or swept secrets from `UNSWEPT_LEGACY_SECRETS` against the
@@ -289,27 +420,58 @@ pub async fn estimate_unswept_mint_fees() -> Vec<MintSweepEstimate> {
     if tracked.is_empty() {
         return Vec::new();
     }
-    let by_mint = spendable_proofs_by_mint();
-    let mut estimates = Vec::new();
-    for (mint_url, proofs) in by_mint {
+    let by_mint_unit = spendable_proofs_by_mint_unit();
+    let mut mint_units: HashMap<String, Vec<(String, Vec<ProofData>)>> = HashMap::new();
+    for ((mint_url, unit), proofs) in by_mint_unit {
         let legacy_proofs: Vec<ProofData> = proofs
             .into_iter()
             .filter(|p| tracked.contains(&p.secret))
             .collect();
-        if legacy_proofs.is_empty() {
-            continue;
+        if !legacy_proofs.is_empty() {
+            mint_units
+                .entry(mint_url)
+                .or_default()
+                .push((unit, legacy_proofs));
         }
-        let balance_sats: u64 = legacy_proofs
-            .iter()
-            .map(|p| p.amount)
-            .fold(0u64, |acc, v| acc.saturating_add(v));
-        let estimated_fee_sats = compute_mint_swap_fee(&mint_url, &legacy_proofs).await;
+    }
+    let mut estimates = Vec::with_capacity(mint_units.len());
+    for (mint_url, unit_groups) in mint_units {
+        let mut proof_count = 0usize;
+        let mut balance_sats = 0u64;
+        let mut sat_fee: Option<u64> = Some(0);
+        let mut all_units_zero_fee = true;
+        for (unit, legacy_proofs) in unit_groups {
+            proof_count += legacy_proofs.len();
+            let fee_opt = compute_mint_swap_fee(&mint_url, &legacy_proofs).await;
+            if fee_opt != Some(0) {
+                all_units_zero_fee = false;
+            }
+            if unit.eq_ignore_ascii_case("sat") {
+                balance_sats = balance_sats.saturating_add(
+                    legacy_proofs
+                        .iter()
+                        .map(|p| p.amount)
+                        .fold(0u64, |acc, v| acc.saturating_add(v)),
+                );
+                sat_fee = match (sat_fee, fee_opt) {
+                    (Some(a), Some(b)) => Some(a.saturating_add(b)),
+                    _ => None,
+                };
+            }
+        }
+        let estimated_fee_sats = if balance_sats > 0 {
+            sat_fee
+        } else if all_units_zero_fee {
+            Some(0)
+        } else {
+            None
+        };
         estimates.push(MintSweepEstimate {
             mint_url,
-            proof_count: legacy_proofs.len(),
+            proof_count,
             balance_sats,
             estimated_fee_sats,
-            is_zero_fee: estimated_fee_sats == Some(0),
+            is_zero_fee: all_units_zero_fee,
         });
     }
     estimates.sort_compact_by(|a, b| a.mint_url.cmp(&b.mint_url));
@@ -317,24 +479,42 @@ pub async fn estimate_unswept_mint_fees() -> Vec<MintSweepEstimate> {
 }
 
 /// Trigger an on-demand per-mint sweep of legacy-seed proofs onto the active
-/// unified BIP-39 seed via `swap_refresh`, clearing swept secrets from the
-/// unswept ledger upon success.
+/// unified BIP-39 seed via `swap_refresh_unit`, clearing swept secrets from the
+/// unswept ledger strictly per successfully swapped `(mint_url, unit)`.
 pub async fn sweep_legacy_mint_now(mint_url: &str) -> Result<SwapResult, String> {
     let normalized = normalize_mint_url(mint_url);
-    let pre_secrets: HashSet<String> = spendable_proofs_by_mint()
-        .remove(&normalized)
-        .unwrap_or_default()
+    let mut unit_groups: Vec<(String, Vec<ProofData>)> = spendable_proofs_by_mint_unit()
         .into_iter()
-        .map(|p| p.secret)
+        .filter_map(|((m, u), ps)| (m == normalized && !ps.is_empty()).then_some((u, ps)))
         .collect();
-    let res = swap_refresh(&normalized).await?;
-    let mut remaining = UNSWEPT_LEGACY_SECRETS.peek().clone();
-    for s in &pre_secrets {
-        remaining.remove(s);
+    if unit_groups.is_empty() {
+        return Err("No spendable proofs found for this mint".to_string());
     }
-    onboarding::set_unswept_legacy_secrets(remaining);
+    unit_groups.sort_compact_by(|a, b| a.0.cmp(&b.0));
+
+    let mut sat_result: Option<SwapResult> = None;
+    let mut fallback_result: Option<SwapResult> = None;
+    for (unit, proofs) in unit_groups {
+        let pre_secrets: HashSet<String> = proofs.into_iter().map(|p| p.secret).collect();
+        let res = swap_refresh_unit(&normalized, &unit).await?;
+        let mut remaining = UNSWEPT_LEGACY_SECRETS.peek().clone();
+        for s in &pre_secrets {
+            remaining.remove(s);
+        }
+        onboarding::set_unswept_legacy_secrets(remaining);
+        if unit.eq_ignore_ascii_case("sat") {
+            sat_result = Some(res);
+        } else if fallback_result.is_none() {
+            fallback_result = Some(res);
+        }
+    }
     let _ = cashu_cdk_bridge::sync_wallet_state().await;
-    Ok(res)
+    Ok(sat_result
+        .or(fallback_result)
+        .unwrap_or(SwapResult {
+            output_amount: 0,
+            fee_paid: 0,
+        }))
 }
 
 /// Run the 4-stage crash-safe conversion from a legacy Cashu wallet onto the
@@ -397,12 +577,8 @@ pub async fn run_legacy_wallet_conversion(
         return Err("Wallet has no configured mints".to_string());
     }
 
-    let pre_by_mint = spendable_proofs_by_mint();
-    let old_balance_sats: u64 = pre_by_mint
-        .values()
-        .flat_map(|ps| ps.iter())
-        .map(|p| p.amount)
-        .fold(0u64, |acc, v| acc.saturating_add(v));
+    let pre_by_mint_unit = spendable_proofs_by_mint_unit();
+    let old_balance_sats = sat_balance_from_partitions(&pre_by_mint_unit);
 
     // ── Stage 1: Archive Legacy Keys First (Never Overwrite Before Archival) ─
     let current_stage = *CONVERSION_STAGE.peek();
@@ -448,10 +624,16 @@ pub async fn run_legacy_wallet_conversion(
         inject_nip60_proofs_to_cdk().await?;
 
         let mut unswept_secrets: HashSet<String> = HashSet::new();
-        for (mint_url, proofs) in &pre_by_mint {
+        let mut fees_by_mint_unit: HashMap<(String, String), u64> = HashMap::new();
+        let mut sorted_partitions: Vec<(&(String, String), &Vec<ProofData>)> =
+            pre_by_mint_unit.iter().collect();
+        sorted_partitions.sort_compact_by(|a, b| a.0.cmp(b.0));
+
+        for ((mint_url, unit), proofs) in sorted_partitions {
             if proofs.is_empty() {
                 continue;
             }
+            let is_sat = unit.eq_ignore_ascii_case("sat");
             let fee_opt = compute_mint_swap_fee(mint_url, proofs).await;
             let is_known_zero_fee = fee_opt == Some(0);
             let should_swap = is_known_zero_fee
@@ -459,60 +641,67 @@ pub async fn run_legacy_wallet_conversion(
                     .iter()
                     .any(|wanted| mint_matches(wanted, mint_url));
             if should_swap {
-                match swap_refresh(mint_url).await {
+                match swap_refresh_unit(mint_url, unit).await {
                     Ok(swap_res) => {
-                        report.total_swap_fees_sats = report
-                            .total_swap_fees_sats
-                            .saturating_add(swap_res.fee_paid);
+                        fees_by_mint_unit
+                            .insert((mint_url.clone(), unit.clone()), swap_res.fee_paid);
+                        if is_sat {
+                            report.total_swap_fees_sats = report
+                                .total_swap_fees_sats
+                                .saturating_add(swap_res.fee_paid);
+                        }
                         if is_known_zero_fee {
-                            report.auto_swapped_mints.push(mint_url.clone());
-                        } else {
+                            if !report.auto_swapped_mints.contains(mint_url) {
+                                report.auto_swapped_mints.push(mint_url.clone());
+                            }
+                        } else if !report.swept_mints.contains(mint_url) {
                             report.swept_mints.push(mint_url.clone());
                         }
                     }
                     Err(e) => {
                         log::warn!(
-                            "Swap during conversion failed for {mint_url} ({e}); falling back to zero-fee carryover"
+                            "Swap during conversion failed for {mint_url} ({unit}) ({e}); falling back to zero-fee carryover"
                         );
-                        report.carried_over_mints.push(mint_url.clone());
+                        if !report.carried_over_mints.contains(mint_url) {
+                            report.carried_over_mints.push(mint_url.clone());
+                        }
                         for p in proofs {
                             unswept_secrets.insert(p.secret.clone());
-                            report.carried_over_sats =
-                                report.carried_over_sats.saturating_add(p.amount);
+                            if is_sat {
+                                report.carried_over_sats =
+                                    report.carried_over_sats.saturating_add(p.amount);
+                            }
                         }
                     }
                 }
             } else {
                 // Zero-fee roll-on-spend carryover on fee-charging mints.
-                report.carried_over_mints.push(mint_url.clone());
+                if !report.carried_over_mints.contains(mint_url) {
+                    report.carried_over_mints.push(mint_url.clone());
+                }
                 for p in proofs {
                     unswept_secrets.insert(p.secret.clone());
-                    report.carried_over_sats = report.carried_over_sats.saturating_add(p.amount);
+                    if is_sat {
+                        report.carried_over_sats =
+                            report.carried_over_sats.saturating_add(p.amount);
+                    }
                 }
             }
         }
         onboarding::set_unswept_legacy_secrets(unswept_secrets);
 
-        // Balance invariant check: new_balance == old_balance - exact_swap_fees
-        let post_balance: u64 = spendable_proofs_by_mint()
-            .values()
-            .flat_map(|ps| ps.iter())
-            .map(|p| p.amount)
-            .fold(0u64, |acc, v| acc.saturating_add(v));
-        report.new_balance_sats = post_balance;
-        let expected_balance = old_balance_sats.saturating_sub(report.total_swap_fees_sats);
-        if post_balance != expected_balance {
-            return Err(format!(
-                "Balance invariant mismatch after local migration (expected {expected_balance} sats, observed {post_balance} sats). Your legacy database remains untouched."
-            ));
-        }
+        // Balance invariant check strictly per `(mint_url, unit)` partition so
+        // non-sat units are verified independently without polluting sat totals.
+        let post_by_mint_unit = spendable_proofs_by_mint_unit();
+        verify_migration_balance_invariants(
+            &pre_by_mint_unit,
+            &post_by_mint_unit,
+            &fees_by_mint_unit,
+        )?;
+        report.new_balance_sats = sat_balance_from_partitions(&post_by_mint_unit);
         onboarding::set_conversion_stage(ConversionStage::LocalMigrated);
     } else {
-        report.new_balance_sats = spendable_proofs_by_mint()
-            .values()
-            .flat_map(|ps| ps.iter())
-            .map(|p| p.amount)
-            .fold(0u64, |acc, v| acc.saturating_add(v));
+        report.new_balance_sats = sat_balance_from_partitions(&spendable_proofs_by_mint_unit());
     }
 
     // ── Stage 3: Ordered Atomic Nostr Event Cutover ────────────────────────
@@ -605,5 +794,70 @@ mod tests {
             final_expiry: None,
         };
         assert_eq!(compute_fee_from_keysets(&[proof], &[ks_fee]), Some(1));
+    }
+
+    #[test]
+    fn migration_partitions_and_balance_invariants_isolate_multi_unit_proofs() {
+        let mk_proof = |secret: &str, amount: u64| ProofData {
+            id: "00deadbeef000001".to_string(),
+            amount,
+            secret: secret.to_string(),
+            c: "c1".to_string(),
+            witness: None,
+            dleq: None,
+            p2pk_e: None,
+            state: super::super::types::ProofState::Unspent,
+            transaction_id: None,
+            state_set_at: None,
+        };
+        let pre_tokens = vec![
+            TokenData {
+                event_id: "ev-sat".into(),
+                mint: "https://mint.example/".into(),
+                unit: "SAT".into(), // case-insensitive sat normalization
+                proofs: vec![mk_proof("sat-1", 1000)],
+                created_at: 1,
+            },
+            TokenData {
+                event_id: "ev-usd".into(),
+                mint: "https://mint.example".into(),
+                unit: "usd".into(),
+                proofs: vec![mk_proof("usd-1", 500)],
+                created_at: 1,
+            },
+        ];
+        let pre = group_spendable_proofs_by_mint_unit(&pre_tokens);
+        assert_eq!(pre.len(), 2);
+        assert_eq!(sat_balance_from_partitions(&pre), 1000);
+
+        // After swapping sat (fee=2) and carrying over usd untouched (fee=0):
+        let post_tokens = vec![
+            TokenData {
+                event_id: "ev-sat-new".into(),
+                mint: "https://mint.example".into(),
+                unit: "sat".into(),
+                proofs: vec![mk_proof("sat-2", 998)],
+                created_at: 2,
+            },
+            TokenData {
+                event_id: "ev-usd".into(),
+                mint: "https://mint.example".into(),
+                unit: "usd".into(),
+                proofs: vec![mk_proof("usd-1", 500)],
+                created_at: 1,
+            },
+        ];
+        let post = group_spendable_proofs_by_mint_unit(&post_tokens);
+        let mut fees = HashMap::new();
+        fees.insert(("https://mint.example".to_string(), "sat".to_string()), 2);
+
+        verify_migration_balance_invariants(&pre, &post, &fees)
+            .expect("multi-unit migration invariant must pass");
+        assert_eq!(sat_balance_from_partitions(&post), 998);
+
+        // Dropping the usd proofs MUST fail the per-unit invariant even if sat matches!
+        let missing_usd = vec![post_tokens[0].clone()];
+        let post_missing_usd = group_spendable_proofs_by_mint_unit(&missing_usd);
+        assert!(verify_migration_balance_invariants(&pre, &post_missing_usd, &fees).is_err());
     }
 }

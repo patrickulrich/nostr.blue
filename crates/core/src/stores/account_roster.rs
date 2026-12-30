@@ -310,7 +310,9 @@ pub fn remove_account(pubkey_hex: &str) {
     let _ = secure_storage::delete_secret(&account_app_keys_key(&pk));
     crate::lifecycle::run_account_purge_sync_hooks(&pk);
     let _ = storage::delete(&format!("nb_dm_last_read_v1:{pk}"));
+    let _ = storage::delete(&format!("nb_dm_prefs_v1:{pk}"));
     let _ = storage::delete(&format!("marmot_kp_ref_{pk}"));
+    let _ = storage::delete(&format!("marmot_kp_slots_{pk}"));
     let _ = storage::delete(&format!("{}{pk}", crate::stores::user_prefs::PREFS_CACHE_PREFIX));
     let _ = storage::delete(&format!(
         "{}{pk}",

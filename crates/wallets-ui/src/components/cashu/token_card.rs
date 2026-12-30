@@ -7,7 +7,7 @@ use crate::stores::nostr_client::HAS_SIGNER;
 use crate::platform::spawn::spawn_forever_catch_unwind;
 use dioxus::prelude::*;
 use nostrblue_protocol::cashu_types::{
-    decode_cashu_token_offline, CashuCurrencyUnit as CurrencyUnit,
+    decode_cashu_token_offline, format_cashu_amount, CashuCurrencyUnit as CurrencyUnit,
 };
 use nostrblue_ui::toast::{consume_toast, ToastOptions};
 use std::time::Duration;
@@ -18,19 +18,6 @@ enum ClaimState {
     Claiming,
     Success(u64, String),
     Failed(String),
-}
-/// Returns pluralized display string for currency unit.
-/// CDK's CurrencyUnit::Display returns lowercase singular (sat, msat, usd, eur)
-/// but nostr.blue uses plural forms for sats/msats.
-fn unit_display(unit: &CurrencyUnit) -> &'static str {
-    match unit {
-        CurrencyUnit::Sat => "sats",
-        CurrencyUnit::Msat => "msats",
-        CurrencyUnit::Usd => "USD",
-        CurrencyUnit::Eur => "EUR",
-        CurrencyUnit::Auth => "auth",
-        CurrencyUnit::Custom(_) => "tokens",
-    }
 }
 
 use crate::platform::clipboard::copy_to_clipboard;
@@ -77,11 +64,6 @@ pub fn CashuTokenCard(token: ReadSignal<String>) -> Element {
     let has_signer = use_memo(move || *HAS_SIGNER.read());
     let parsed = use_memo(move || parse_token(&token.read()));
     let mut execute_claim = {
-        let unit_for_claim = parsed
-            .read()
-            .as_ref()
-            .map(|info| unit_display(&info.unit).to_string())
-            .unwrap_or_else(|| "sats".to_string());
         let toast_api = toast;
         move || {
             if !matches!(
@@ -92,24 +74,31 @@ pub fn CashuTokenCard(token: ReadSignal<String>) -> Element {
             }
             confirm_untrusted_mint.set(false);
             let token = token.peek().clone();
-            let unit = unit_for_claim.clone();
             claim_state.set(ClaimState::Claiming);
             let session_gen = crate::stores::auth_store::session_generation();
             spawn_forever_catch_unwind("cashu_token_card_claim", async move {
-                let outcome = crate::stores::cashu::receive_tokens(token).await;
+                let opts = crate::stores::cashu::ReceiveTokensOptions {
+                    preimages: vec![],
+                    require_dleq: false,
+                };
+                let outcome =
+                    crate::stores::cashu::receive_tokens_with_details(token, opts).await;
                 if !crate::stores::auth_store::session_current(session_gen) {
                     return;
                 }
                 match outcome {
-                    Ok(amount) => {
-                        log::info!("Successfully claimed {} {}", amount, unit);
+                    Ok(summary) => {
+                        let formatted = format_cashu_amount(summary.amount, &summary.unit);
+                        log::info!("Successfully claimed {}", formatted);
                         let mounted = claim_state
                             .try_write()
-                            .map(|mut guard| *guard = ClaimState::Success(amount, unit.clone()))
+                            .map(|mut guard| {
+                                *guard = ClaimState::Success(summary.amount, summary.unit.clone())
+                            })
                             .is_ok();
                         if !mounted {
                             toast_api.success(
-                                format!("Claimed {amount} {unit}"),
+                                format!("Claimed {formatted}"),
                                 ToastOptions::new().duration(Duration::from_secs(4)),
                             );
                         }
@@ -137,7 +126,7 @@ pub fn CashuTokenCard(token: ReadSignal<String>) -> Element {
             .as_ref()
             .map(|info| info.mint_url.clone())
             .unwrap_or_default();
-        let mut execute_claim = execute_claim.clone();
+        let mut execute_claim = execute_claim;
         move |e: MouseEvent| {
             e.stop_propagation();
             if !matches!(
@@ -205,8 +194,7 @@ pub fn CashuTokenCard(token: ReadSignal<String>) -> Element {
     let parsed_info = parsed.read().clone();
     if let Some(info) = parsed_info {
         let mint_display = mint_host(&info.mint_url);
-        let amount_display = crate::utils::format::format_sats_with_separator(info.amount);
-        let unit_str = unit_display(&info.unit);
+        let formatted_amount = format_cashu_amount(info.amount, info.unit.as_str());
         rsx! {
             div {
                 class: "my-2 p-4 bg-amber-500/10 border border-amber-500/25 rounded-2xl",
@@ -220,16 +208,16 @@ pub fn CashuTokenCard(token: ReadSignal<String>) -> Element {
                     }
                 }
                 div { class: "text-center mb-2",
-                    span { class: "text-2xl font-bold text-foreground tabular-nums",
-                        "{amount_display} {unit_str}"
+                    span { class: "text-2xl font-bold text-foreground font-mono tabular-nums",
+                        "{formatted_amount}"
                     }
                 }
                 div { class: "text-center mb-4",
                     span { class: "text-xs text-muted-foreground", "Mint: {mint_display}" }
                 }
                 if let ClaimState::Success(amount, unit) = &*claim_state.read() {
-                    div { class: "mb-3 p-2.5 bg-emerald-500/12 border border-emerald-500/25 text-emerald-700 dark:text-emerald-300 rounded-xl text-center text-sm",
-                        "Claimed {crate::utils::format::format_sats_with_separator(*amount)} {unit}!"
+                    div { class: "mb-3 p-2.5 bg-emerald-500/12 border border-emerald-500/25 text-emerald-700 dark:text-emerald-300 rounded-xl text-center text-sm font-mono tabular-nums",
+                        "Claimed {format_cashu_amount(*amount, unit)}!"
                     }
                 }
                 if let ClaimState::Failed(error_msg) = &*claim_state.read() {

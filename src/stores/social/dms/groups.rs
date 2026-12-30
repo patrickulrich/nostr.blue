@@ -297,7 +297,7 @@ pub(super) fn dm_prefs_storage_key(pubkey_hex: &str) -> String {
 }
 
 pub fn mls_read_key(mls_group_id_hex: &str) -> String {
-    format!("mls:{}", mls_group_id_hex.to_ascii_lowercase())
+    format!("mls:{}", mls_group_id_hex.trim().to_ascii_lowercase())
 }
 
 pub(super) fn persist_read_state(map: &HashMap<String, u64>) {
@@ -421,12 +421,23 @@ pub fn get_dm_draft_tracked(room_key: &str) -> String {
 }
 
 pub fn set_dm_draft(room_key: &str, text: String) {
-    if text.trim().is_empty() {
-        DM_DRAFTS.resolve().remove_entry(room_key);
+    let store = DM_DRAFTS.resolve();
+    let was_empty = store
+        .peek_entry(room_key)
+        .is_none_or(|existing| existing.trim().is_empty());
+    let is_empty = text.trim().is_empty();
+    if is_empty {
+        if !was_empty {
+            store.remove_entry(room_key);
+        }
     } else {
-        DM_DRAFTS.resolve().insert_entry(room_key.to_string(), text);
+        store.insert_entry(room_key.to_string(), text);
     }
-    bump_dm_ui_state_revision();
+    // Only notify the unified inbox projector when the room's `has_draft` badge
+    // transitions between empty and non-empty (zero inbox rebuilds per keystroke!).
+    if was_empty != is_empty {
+        bump_dm_ui_state_revision();
+    }
 }
 
 fn lookup_notification_mode(prefs: &DmPrefsData, room_key: &str) -> ChatNotificationMode {
@@ -654,6 +665,25 @@ pub fn toggle_archive_room(room_key: &str) {
     });
 }
 
+/// Idempotently archive or unarchive a room key (`dm:*`, `mls:*`, `nip29:*`).
+pub fn set_room_archived(room_key: &str, archived: bool) {
+    let key = room_key.to_string();
+    mutate_dm_prefs(|p| {
+        if archived {
+            if !p
+                .archived_rooms
+                .iter()
+                .any(|k| k.eq_ignore_ascii_case(&key))
+            {
+                p.archived_rooms.push(key.clone());
+            }
+            p.pinned_rooms.retain(|k| !k.eq_ignore_ascii_case(&key));
+        } else {
+            p.archived_rooms.retain(|k| !k.eq_ignore_ascii_case(&key));
+        }
+    });
+}
+
 pub fn accept_message_request(room_key: &str) {
     let key = room_key.to_string();
     mutate_dm_prefs(|p| {
@@ -852,12 +882,20 @@ pub fn mark_all_conversations_read() {
 
 /// Mark a Marmot MLS group read up to `max(now, newest_message_ts)`.
 pub fn mark_mls_group_read(mls_group_id_hex: &str) {
-    let newest = crate::stores::social::marmot_store::peek_group_messages(mls_group_id_hex)
-        .last()
+    let normalized = mls_group_id_hex.trim().to_ascii_lowercase();
+    let newest = crate::stores::social::marmot_store::peek_group_messages(&normalized)
+        .iter()
+        .filter(|m| {
+            nostrblue_protocol::marmot_types::is_countable_marmot_unread_message(
+                m,
+                crate::platform::timestamp::now_secs(),
+            )
+        })
         .map(|m| m.created_at)
+        .max()
         .unwrap_or(0);
     let cursor = clamp_read_cursor(crate::platform::timestamp::now_secs(), newest);
-    let key = mls_read_key(mls_group_id_hex);
+    let key = mls_read_key(&normalized);
     let read_store = DM_LAST_READ.resolve();
     let prev = read_store.peek_entry(&key).unwrap_or(0);
     if cursor > prev {
@@ -883,22 +921,24 @@ pub fn mark_room_key_read(room_key: &str, newest_ts: u64) {
 
 /// Unread message count for a single Marmot MLS group (O(1) per-group tracking).
 pub fn mls_group_unread_count(mls_group_id_hex: &str) -> usize {
+    let normalized = mls_group_id_hex.trim().to_ascii_lowercase();
     let our_hex = auth_store::AUTH_STATE
         .read()
         .pubkey
         .clone()
         .unwrap_or_default()
         .to_ascii_lowercase();
-    let key = mls_read_key(mls_group_id_hex);
+    let key = mls_read_key(&normalized);
     let last_read = DM_LAST_READ
         .resolve()
         .get_tracked(&key)
         .unwrap_or(0);
     let now = crate::platform::timestamp::now_secs();
-    crate::stores::social::marmot_store::get_group_messages_tracked(mls_group_id_hex)
+    crate::stores::social::marmot_store::get_group_messages_tracked(&normalized)
         .iter()
         .filter(|m| {
-            !m.sender_pubkey_hex.eq_ignore_ascii_case(&our_hex)
+            nostrblue_protocol::marmot_types::is_countable_marmot_unread_message(m, now)
+                && !m.sender_pubkey_hex.eq_ignore_ascii_case(&our_hex)
                 && is_countable_unread_ts(m.created_at, last_read, now)
         })
         .count()

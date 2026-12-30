@@ -2,7 +2,7 @@
 //!
 //! Functions for mint/melt operations (lightning topup and withdrawal).
 use super::engine_client;
-use super::events::{publish_quote_event, sign_event_builder_with_signer};
+use super::events::{publish_quote_event_with_unit, sign_event_builder_with_signer};
 use super::internal::{
     build_preserved_non_unspent_tokens, cleanup_spent_proofs_internal, ensure_mint_in_engine,
     is_token_spent_error_string, remove_melt_quote_from_db, remove_mint_quote_from_db,
@@ -26,7 +26,8 @@ use dioxus::prelude::*;
 use nostr::prelude::{EventId, Kind, PublicKey};
 use nostr_sdk::client::Client;
 use nostrblue_protocol::cashu_types::{
-    CashuMeltOutcomeDto, CashuProofDto, CashuProofInfoDto, CashuWorkerRequest, CashuWorkerResponse,
+    format_cashu_amount, is_auth_unit, normalize_cashu_unit, CashuMeltOutcomeDto, CashuProofDto,
+    CashuProofInfoDto, CashuWorkerRequest, CashuWorkerResponse,
 };
 use std::collections::HashSet;
 
@@ -43,21 +44,37 @@ async fn send_signed_builder(
     .await)
 }
 
-/// Create a mint quote (request lightning invoice to receive sats)
+/// Create a mint quote (request lightning invoice to receive sats).
 pub async fn create_mint_quote(
     mint_url: String,
     amount_sats: u64,
     description: Option<String>,
 ) -> Result<MintQuoteInfo, String> {
+    create_mint_quote_unit(mint_url, "sat", amount_sats, description).await
+}
+
+/// Create a mint quote for any spendable currency unit supported by the mint
+/// (e.g. `"sat"`, `"usd"`, `"eur"`, `"msat"`).
+pub async fn create_mint_quote_unit(
+    mint_url: String,
+    unit: &str,
+    amount: u64,
+    description: Option<String>,
+) -> Result<MintQuoteInfo, String> {
+    let norm_unit = normalize_cashu_unit(unit);
+    if is_auth_unit(&norm_unit) {
+        return Err("NUT-22 auth unit cannot be minted via Lightning".to_string());
+    }
     log::info!(
-        "Creating mint quote for {} sats at {}",
-        amount_sats,
+        "Creating mint quote for {} at {}",
+        format_cashu_amount(amount, &norm_unit),
         mint_url
     );
     ensure_mint_in_engine(&mint_url).await?;
     let quote = match engine_client::call_cashu_engine_str(CashuWorkerRequest::CreateMintQuote {
         mint_url: normalize_mint_url(&mint_url),
-        amount: amount_sats,
+        unit: norm_unit.clone(),
+        amount,
         description,
     })
     .await
@@ -66,14 +83,14 @@ pub async fn create_mint_quote(
         CashuWorkerResponse::MintQuote { quote } => quote,
         other => return Err(format!("Unexpected response creating mint quote: {other:?}")),
     };
-    log::info!("Mint quote created: {}", quote.quote_id);
+    log::info!("Mint quote created: {} ({})", quote.quote_id, quote.unit);
     let quote_info = MintQuoteInfo::from_dto(&quote);
     PENDING_MINT_QUOTES
         .resolve()
         .data()
         .write()
         .push(quote_info.clone());
-    match publish_quote_event(&quote.quote_id, &mint_url, 14).await {
+    match publish_quote_event_with_unit(&quote.quote_id, &mint_url, &quote_info.unit, 14).await {
         Ok(event_id) => {
             log::info!("Quote event published: {}", event_id);
         }
@@ -84,17 +101,30 @@ pub async fn create_mint_quote(
     Ok(quote_info)
 }
 
-/// Check mint quote payment status
+/// Check mint quote payment status (resolving unit from localstore / pending quote table).
 pub async fn check_mint_quote_status(
     mint_url: String,
     quote_id: String,
 ) -> Result<MintQuoteState, String> {
+    check_mint_quote_status_unit(mint_url, quote_id, None).await
+}
+
+/// Check mint quote payment status with an optional unit hint.
+pub async fn check_mint_quote_status_unit(
+    mint_url: String,
+    quote_id: String,
+    unit_hint: Option<String>,
+) -> Result<MintQuoteState, String> {
     log::info!("Checking mint quote status: {}", quote_id);
     ensure_mint_in_engine(&mint_url).await?;
+    let resolved_unit = unit_hint
+        .or_else(|| super::signals::find_mint_quote(&quote_id).map(|q| q.unit))
+        .map(|u| normalize_cashu_unit(&u));
     let quote =
         match engine_client::call_cashu_engine_str(CashuWorkerRequest::CheckMintQuoteStatus {
             mint_url: normalize_mint_url(&mint_url),
             quote_id: quote_id.clone(),
+            unit: resolved_unit,
             key_search_method: None,
         })
         .await
@@ -111,17 +141,32 @@ pub async fn check_mint_quote_status(
     Ok(quote.state)
 }
 
-/// Mint tokens from a paid quote
+/// Mint tokens from a paid quote (returns minor-unit amount in the quote's unit).
 pub async fn mint_tokens_from_quote(mint_url: String, quote_id: String) -> Result<u64, String> {
+    mint_tokens_from_quote_with_unit(mint_url, quote_id, None)
+        .await
+        .map(|(amount, _)| amount)
+}
+
+/// Mint tokens from a paid quote and return `(amount_minted, normalized_unit)`.
+pub async fn mint_tokens_from_quote_with_unit(
+    mint_url: String,
+    quote_id: String,
+    unit_hint: Option<String>,
+) -> Result<(u64, String), String> {
     let mint_url = normalize_mint_url(&mint_url);
     let _lock_guard = try_acquire_mint_lock(&mint_url)
         .ok_or_else(|| format!("Another operation is in progress for mint: {}", mint_url))?;
     log::info!("Minting tokens from quote: {}", quote_id);
     ensure_mint_in_engine(&mint_url).await?;
+    let resolved_hint = unit_hint
+        .or_else(|| super::signals::find_mint_quote(&quote_id).map(|q| q.unit))
+        .map(|u| normalize_cashu_unit(&u));
     let quote_response =
         match engine_client::call_cashu_engine_str(CashuWorkerRequest::CheckMintQuoteStatus {
             mint_url: mint_url.clone(),
             quote_id: quote_id.clone(),
+            unit: resolved_hint.clone(),
             key_search_method: None,
         })
         .await
@@ -134,10 +179,15 @@ pub async fn mint_tokens_from_quote(mint_url: String, quote_id: String) -> Resul
                 ));
             }
         };
+    let quote_unit = normalize_cashu_unit(&quote_response.unit);
+    if is_auth_unit(&quote_unit) {
+        return Err("NUT-22 auth unit cannot be minted into spendable wallet".to_string());
+    }
     log::info!(
-        "Quote state: {:?}, amount: {:?}, expiry: {:?}",
+        "Quote state: {:?}, amount: {:?}, unit: {}, expiry: {:?}",
         quote_response.state,
         quote_response.amount,
+        quote_unit,
         quote_response.expiry
     );
     match quote_response.state {
@@ -160,10 +210,11 @@ pub async fn mint_tokens_from_quote(mint_url: String, quote_id: String) -> Resul
             );
         }
     }
-    log::info!("Quote is paid, proceeding to mint tokens");
+    log::info!("Quote is paid, proceeding to mint {} tokens", quote_unit);
     let minted_dtos = match engine_client::call_cashu_engine_str(CashuWorkerRequest::MintFromQuote {
         mint_url: mint_url.clone(),
         quote_id: quote_id.clone(),
+        unit: Some(quote_unit.clone()),
     })
     .await
     {
@@ -176,7 +227,12 @@ pub async fn mint_tokens_from_quote(mint_url: String, quote_id: String) -> Resul
         }
         Err(error_msg) => {
             log::error!("Mint failed: {}", error_msg);
-            let drop_record = match check_mint_quote_status(mint_url.clone(), quote_id.clone()).await
+            let drop_record = match check_mint_quote_status_unit(
+                mint_url.clone(),
+                quote_id.clone(),
+                Some(quote_unit.clone()),
+            )
+            .await
             {
                 Ok(MintQuoteState::Unpaid | MintQuoteState::Issued) => true,
                 Ok(MintQuoteState::Paid) => false,
@@ -214,10 +270,13 @@ pub async fn mint_tokens_from_quote(mint_url: String, quote_id: String) -> Resul
         .map(|p| p.amount)
         .try_fold(0u64, |acc, amt| acc.checked_add(amt))
         .ok_or("Minted amount overflow")?;
-    log::info!("Minted {} sats", amount_minted);
+    log::info!(
+        "Minted {}",
+        format_cashu_amount(amount_minted, &quote_unit)
+    );
     let proof_data: Vec<ProofData> = minted_dtos.iter().map(dto_to_proof_data).collect();
     let signed_event =
-        super::events::sign_token_event(&mint_url, "sat", &proof_data, vec![]).await?;
+        super::events::sign_token_event(&mint_url, &quote_unit, &proof_data, vec![]).await?;
     let published_event_id = match nostr_client::get_client() {
         Some(client) => match send_signed_builder(&client, &signed_event).await {
             Ok(event_id) => {
@@ -248,17 +307,18 @@ pub async fn mint_tokens_from_quote(mint_url: String, quote_id: String) -> Resul
         tokens.push(TokenData {
             event_id: stored_event_id.clone(),
             mint: mint_url.clone(),
-            unit: "sat".to_string(),
+            unit: quote_unit.clone(),
             proofs: proof_data.clone(),
             created_at: crate::platform::timestamp::now_secs(),
         });
-        register_proofs_in_event_map(&stored_event_id, &proof_data);
     }
+    register_proofs_in_event_map(&stored_event_id, &proof_data);
     super::signals::update_wallet_balances();
     if let Some(event_id) = published_event_id
-        && let Err(error) = create_history_event_with_type(
+        && let Err(error) = create_history_event_with_type_and_unit(
             "in",
             amount_minted,
+            &quote_unit,
             vec![event_id],
             vec![],
             Some("lightning_mint"),
@@ -267,8 +327,8 @@ pub async fn mint_tokens_from_quote(mint_url: String, quote_id: String) -> Resul
         .await
     {
         log::warn!(
-            "Failed to publish mint history event for {} sats (event {}): {}",
-            amount_minted,
+            "Failed to publish mint history event for {} (event {}): {}",
+            format_cashu_amount(amount_minted, &quote_unit),
             stored_event_id,
             error
         );
@@ -284,17 +344,39 @@ pub async fn mint_tokens_from_quote(mint_url: String, quote_id: String) -> Resul
     if let Err(e) = cashu_cdk_bridge::sync_wallet_state_for_mint(&mint_url).await {
         log::warn!("Failed to sync WalletRepository state after mint: {}", e);
     }
-    log::info!("Mint complete: {} sats", amount_minted);
-    Ok(amount_minted)
+    log::info!(
+        "Mint complete: {}",
+        format_cashu_amount(amount_minted, &quote_unit)
+    );
+    Ok((amount_minted, quote_unit))
 }
 
-/// Create a melt quote (request to pay a lightning invoice)
+/// Create a melt quote (request to pay a lightning invoice using `"sat"` proofs).
 pub async fn create_melt_quote(mint_url: String, invoice: String) -> Result<MeltQuoteInfo, String> {
-    log::info!("Creating melt quote for invoice at {}", mint_url);
+    create_melt_quote_unit(mint_url, "sat", invoice).await
+}
+
+/// Create a melt quote to pay a BOLT11 lightning invoice using proofs of `unit`
+/// (e.g. `"sat"`, `"usd"`, `"eur"` via mint FX conversion).
+pub async fn create_melt_quote_unit(
+    mint_url: String,
+    unit: &str,
+    invoice: String,
+) -> Result<MeltQuoteInfo, String> {
+    let norm_unit = normalize_cashu_unit(unit);
+    if is_auth_unit(&norm_unit) {
+        return Err("NUT-22 auth unit cannot be melted".to_string());
+    }
+    log::info!(
+        "Creating {} melt quote for invoice at {}",
+        norm_unit,
+        mint_url
+    );
     *MELT_PROGRESS.write() = Some(MeltProgress::CreatingQuote);
     ensure_mint_in_engine(&mint_url).await?;
     let quote = match engine_client::call_cashu_engine_str(CashuWorkerRequest::CreateMeltQuote {
         mint_url: normalize_mint_url(&mint_url),
+        unit: norm_unit.clone(),
         invoice,
         is_bolt12: false,
         amountless_msat: None,
@@ -313,13 +395,18 @@ pub async fn create_melt_quote(mint_url: String, invoice: String) -> Result<Melt
             return Err(format!("Failed to create melt quote: {}", e));
         }
     };
-    log::info!("Melt quote created: {}", quote.quote_id);
-    *MELT_PROGRESS.write() = Some(MeltProgress::QuoteCreated {
-        quote_id: quote.quote_id.clone(),
-        amount: quote.amount,
-        fee_reserve: quote.fee_reserve,
-    });
     let quote_info = MeltQuoteInfo::from_dto(&quote);
+    log::info!(
+        "Melt quote created: {} ({})",
+        quote_info.quote_id,
+        quote_info.unit
+    );
+    *MELT_PROGRESS.write() = Some(MeltProgress::QuoteCreated {
+        quote_id: quote_info.quote_id.clone(),
+        amount: quote_info.amount,
+        fee_reserve: quote_info.fee_reserve,
+        unit: quote_info.unit.clone(),
+    });
     PENDING_MELT_QUOTES
         .resolve()
         .data()
@@ -328,18 +415,34 @@ pub async fn create_melt_quote(mint_url: String, invoice: String) -> Result<Melt
     Ok(quote_info)
 }
 
-/// Create a BOLT12 melt quote (pay a `lno1…` offer, NUT-25).
+/// Create a BOLT12 melt quote (pay a `lno1…` offer, NUT-25, `"sat"` unit).
 #[cfg(feature = "cashu")]
 pub async fn create_bolt12_melt_quote(
     mint_url: String,
     offer: String,
     amountless_msat: Option<u64>,
 ) -> Result<MeltQuoteInfo, String> {
-    log::info!("Creating BOLT12 melt quote at {}", mint_url);
+    create_bolt12_melt_quote_unit(mint_url, "sat", offer, amountless_msat).await
+}
+
+/// Create a BOLT12 melt quote (pay a `lno1…` offer, NUT-25) using proofs of `unit`.
+#[cfg(feature = "cashu")]
+pub async fn create_bolt12_melt_quote_unit(
+    mint_url: String,
+    unit: &str,
+    offer: String,
+    amountless_msat: Option<u64>,
+) -> Result<MeltQuoteInfo, String> {
+    let norm_unit = normalize_cashu_unit(unit);
+    if is_auth_unit(&norm_unit) {
+        return Err("NUT-22 auth unit cannot be melted".to_string());
+    }
+    log::info!("Creating {} BOLT12 melt quote at {}", norm_unit, mint_url);
     *MELT_PROGRESS.write() = Some(MeltProgress::CreatingQuote);
     ensure_mint_in_engine(&mint_url).await?;
     let quote = match engine_client::call_cashu_engine_str(CashuWorkerRequest::CreateMeltQuote {
         mint_url: normalize_mint_url(&mint_url),
+        unit: norm_unit.clone(),
         invoice: offer,
         is_bolt12: true,
         amountless_msat,
@@ -358,13 +461,18 @@ pub async fn create_bolt12_melt_quote(
             return Err(format!("Failed to create BOLT12 melt quote: {}", e));
         }
     };
-    log::info!("BOLT12 melt quote created: {}", quote.quote_id);
-    *MELT_PROGRESS.write() = Some(MeltProgress::QuoteCreated {
-        quote_id: quote.quote_id.clone(),
-        amount: quote.amount,
-        fee_reserve: quote.fee_reserve,
-    });
     let quote_info = MeltQuoteInfo::from_dto(&quote);
+    log::info!(
+        "BOLT12 melt quote created: {} ({})",
+        quote_info.quote_id,
+        quote_info.unit
+    );
+    *MELT_PROGRESS.write() = Some(MeltProgress::QuoteCreated {
+        quote_id: quote_info.quote_id.clone(),
+        amount: quote_info.amount,
+        fee_reserve: quote_info.fee_reserve,
+        unit: quote_info.unit.clone(),
+    });
     PENDING_MELT_QUOTES
         .resolve()
         .data()
@@ -380,10 +488,18 @@ pub async fn check_melt_quote_status(
 ) -> Result<MeltQuoteState, String> {
     log::info!("Checking melt quote status: {}", quote_id);
     ensure_mint_in_engine(&mint_url).await?;
+    let unit_hint = PENDING_MELT_QUOTES
+        .resolve()
+        .data()
+        .peek()
+        .iter()
+        .find(|q| q.quote_id == quote_id)
+        .map(|q| normalize_cashu_unit(&q.unit));
     let quote =
         match engine_client::call_cashu_engine_str(CashuWorkerRequest::CheckMeltQuoteStatus {
             mint_url: normalize_mint_url(&mint_url),
             quote_id: quote_id.clone(),
+            unit: unit_hint,
         })
         .await
         .map_err(|e| format!("Failed to check melt quote status: {}", e))?
@@ -436,11 +552,15 @@ pub async fn melt_tokens(
     let quote_info = PENDING_MELT_QUOTES
         .resolve()
         .data()
-        .read()
+        .peek()
         .iter()
         .find(|q| q.quote_id == quote_id)
         .cloned()
         .ok_or("Melt quote not found")?;
+    let quote_unit = normalize_cashu_unit(&quote_info.unit);
+    if is_auth_unit(&quote_unit) {
+        return Err("NUT-22 auth unit cannot be melted".to_string());
+    }
     if is_quote_about_to_expire(quote_info.expiry) {
         let error = format!(
             "Melt quote {} has expired or is expiring soon. Please create a new quote.",
@@ -455,9 +575,10 @@ pub async fn melt_tokens(
         .amount
         .checked_add(quote_info.fee_reserve)
         .ok_or("Amount + fee overflow")?;
-    let (all_proofs, _initial_event_ids) = get_proofs_and_events_for_mint(&mint_url)?;
+    let (all_proofs, _initial_event_ids) =
+        get_proofs_and_events_for_mint_unit(&mint_url, &quote_unit)?;
     if all_proofs.is_empty() {
-        return Err("No tokens found for this mint".to_string());
+        return Err(format!("No {} tokens found for this mint", quote_unit));
     }
     let total_available: u64 = all_proofs
         .iter()
@@ -466,8 +587,11 @@ pub async fn melt_tokens(
         .ok_or("Available balance overflow")?;
     if total_available < amount_needed {
         return Err(format!(
-            "Insufficient funds. Need {} sats (amount: {}, fee: {}), have: {} sats",
-            amount_needed, quote_info.amount, quote_info.fee_reserve, total_available,
+            "Insufficient funds. Need {} (amount: {}, fee: {}), have: {}",
+            format_cashu_amount(amount_needed, &quote_unit),
+            format_cashu_amount(quote_info.amount, &quote_unit),
+            format_cashu_amount(quote_info.fee_reserve, &quote_unit),
+            format_cashu_amount(total_available, &quote_unit),
         ));
     }
     *MELT_PROGRESS.write() = Some(MeltProgress::PayingInvoice);
@@ -479,6 +603,7 @@ pub async fn melt_tokens(
         proofs_used: all_proofs.clone(),
         amount: quote_info.amount,
         fee_reserve: quote_info.fee_reserve,
+        unit: quote_unit.clone(),
         created_at: crate::platform::timestamp::now_secs(),
     };
     if let Err(e) = persist_single_in_flight_request(&in_flight).await {
@@ -494,7 +619,7 @@ pub async fn melt_tokens(
     let outcome = match super::internal::try_operation_or_recover(
         &mint_url,
         all_proofs.clone(),
-        execute_melt_with_retry(&mint_url, &quote_id, all_proofs, amount_needed),
+        execute_melt_with_retry(&mint_url, &quote_unit, &quote_id, all_proofs, amount_needed),
     )
     .await
     {
@@ -529,6 +654,7 @@ pub async fn melt_tokens(
                             CashuWorkerRequest::CheckMeltQuoteStatus {
                                 mint_url: mint_url.clone(),
                                 quote_id: quote_id.clone(),
+                                unit: Some(quote_unit.clone()),
                             },
                         )
                         .await
@@ -579,6 +705,7 @@ pub async fn melt_tokens(
                     *MELT_PROGRESS.write() = Some(MeltProgress::Completed {
                         total_paid: quote_info.amount.saturating_add(quote_info.fee_reserve),
                         fee_paid: quote_info.fee_reserve,
+                        unit: quote_unit.clone(),
                         preimage: recovered_preimage.clone(),
                     });
                     return Ok(MeltExecutionOutcome::Paid {
@@ -616,7 +743,12 @@ pub async fn melt_tokens(
     let paid = outcome.state == MeltQuoteState::Paid;
     let preimage = outcome.preimage;
     let fee_paid = outcome.fee_paid;
-    log::info!("Melt result: paid={}, fee_paid={}", paid, fee_paid);
+    log::info!(
+        "Melt result ({}): paid={}, fee_paid={}",
+        quote_unit,
+        paid,
+        format_cashu_amount(fee_paid, &quote_unit)
+    );
     if !paid {
         *MELT_PROGRESS.write() = Some(MeltProgress::WaitingForConfirmation);
         log::info!(
@@ -631,15 +763,16 @@ pub async fn melt_tokens(
     }
     if fee_paid > quote_info.fee_reserve {
         log::warn!(
-            "Fee overcharge detected: paid {} sats but reserve was {} sats ({}% over)",
-            fee_paid,
-            quote_info.fee_reserve,
-            ((fee_paid as f64 / quote_info.fee_reserve as f64) - 1.0) * 100.0
+            "Fee overcharge detected ({}): paid {} but reserve was {}",
+            quote_unit,
+            format_cashu_amount(fee_paid, &quote_unit),
+            format_cashu_amount(quote_info.fee_reserve, &quote_unit),
         );
     }
     *MELT_PROGRESS.write() = Some(MeltProgress::Completed {
         total_paid: quote_info.amount.saturating_add(fee_paid),
         fee_paid,
+        unit: quote_unit.clone(),
         preimage: preimage.clone(),
     });
     let MintNonSpentProofs {
@@ -647,10 +780,11 @@ pub async fn melt_tokens(
         non_unspent: non_unspent_proofs,
         protected_secrets,
     } = MintNonSpentProofs::from_partition(outcome.non_spent);
-    let event_secrets = snapshot_mint_event_secrets(&mint_url, "sat");
+    let event_secrets = snapshot_mint_event_secrets(&mint_url, &quote_unit);
     let pending_event_id = format!("pending_{}", uuid::Uuid::new_v4());
     update_local_state_after_melt(
         &mint_url,
+        &quote_unit,
         &keep_proofs,
         &non_unspent_proofs,
         &event_secrets,
@@ -659,19 +793,15 @@ pub async fn melt_tokens(
     )?;
     let (new_event_id, deleted_event_ids) = match publish_melt_events(
         &mint_url,
+        &quote_unit,
         &keep_proofs,
         &event_secrets,
         &protected_secrets,
+        &pending_event_id,
     )
     .await
     {
-        Ok((Some(real_event_id), deleted)) => {
-            if !real_event_id.starts_with("pending_") {
-                super::events::update_token_event_id(&pending_event_id, &real_event_id);
-            }
-            (Some(real_event_id), deleted)
-        }
-        Ok((None, deleted)) => (None, deleted),
+        Ok((real_or_none, deleted)) => (real_or_none, deleted),
         Err(e) => {
             log::warn!("Nostr melt publish failed, queued for retry: {}", e);
             (Some(pending_event_id.clone()), Vec::new())
@@ -692,9 +822,10 @@ pub async fn melt_tokens(
         .checked_add(fee_paid)
         .ok_or_else(|| "Overflow adding quote amount and fee".to_string())?;
     if (!valid_created.is_empty() || !valid_destroyed.is_empty())
-        && let Err(e) = create_history_event_with_type(
+        && let Err(e) = create_history_event_with_type_and_unit(
             "out",
             total_amount,
+            &quote_unit,
             valid_created,
             valid_destroyed,
             Some("lightning_melt"),
@@ -726,36 +857,58 @@ pub async fn melt_tokens(
     }
     log::info!(
         "Melt complete: paid=true, amount={}, fee={}",
-        quote_info.amount,
-        fee_paid
+        format_cashu_amount(quote_info.amount, &quote_unit),
+        format_cashu_amount(fee_paid, &quote_unit)
     );
     Ok(MeltExecutionOutcome::Paid { preimage, fee_paid })
 }
 
-fn get_proofs_and_events_for_mint(
+fn collect_spendable_proofs_and_events_for_unit(
+    tokens: &[TokenData],
     mint_url: &str,
+    unit: &str,
+) -> (Vec<ProofData>, Vec<String>) {
+    let norm_unit = normalize_cashu_unit(unit);
+    let mut all_proofs = Vec::new();
+    let mut event_ids_to_delete = Vec::new();
+    for token in tokens
+        .iter()
+        .filter(|t| mint_matches(&t.mint, mint_url) && normalize_cashu_unit(&t.unit) == norm_unit)
+    {
+        event_ids_to_delete.push(token.event_id.clone());
+        for proof in &token.proofs {
+            if proof.state.is_spendable() {
+                all_proofs.push(proof.clone());
+            }
+        }
+    }
+    (all_proofs, event_ids_to_delete)
+}
+
+#[cfg(test)]
+fn collect_spendable_sat_proofs_and_events(
+    tokens: &[TokenData],
+    mint_url: &str,
+) -> (Vec<ProofData>, Vec<String>) {
+    collect_spendable_proofs_and_events_for_unit(tokens, mint_url, "sat")
+}
+
+fn get_proofs_and_events_for_mint_unit(
+    mint_url: &str,
+    unit: &str,
 ) -> Result<(Vec<ProofData>, Vec<String>), String> {
     let store = WALLET_TOKENS.resolve();
     let data = store.data();
-    let tokens = data.read();
-    let mint_tokens: Vec<_> = tokens
-        .iter()
-        .filter(|t| mint_matches(&t.mint, mint_url) && t.unit.eq_ignore_ascii_case("sat"))
-        .collect();
-    let mut all_proofs = Vec::new();
-    let mut event_ids_to_delete = Vec::new();
-    for token in &mint_tokens {
-        event_ids_to_delete.push(token.event_id.clone());
-        for proof in &token.proofs {
-            all_proofs.push(proof.clone());
-        }
-    }
-    Ok((all_proofs, event_ids_to_delete))
+    let tokens = data.peek();
+    Ok(collect_spendable_proofs_and_events_for_unit(
+        &tokens, mint_url, unit,
+    ))
 }
 
 /// Fee breakdown from melt preview for UI display
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MeltFeePreview {
+    pub unit: String,
     pub fee_reserve: u64,
     pub swap_fee: u64,
     pub input_fee: u64,
@@ -771,10 +924,22 @@ pub async fn preview_melt_fees(
     quote_id: String,
 ) -> Result<MeltFeePreview, String> {
     let mint_url = normalize_mint_url(&mint_url);
-    log::info!("Previewing read-only melt fees for quote {}", quote_id);
-    let (all_proofs, _) = get_proofs_and_events_for_mint(&mint_url)?;
+    let quote_unit = PENDING_MELT_QUOTES
+        .resolve()
+        .data()
+        .peek()
+        .iter()
+        .find(|q| q.quote_id == quote_id)
+        .map(|q| normalize_cashu_unit(&q.unit))
+        .unwrap_or_else(|| "sat".to_string());
+    log::info!(
+        "Previewing read-only melt fees for quote {} ({})",
+        quote_id,
+        quote_unit
+    );
+    let (all_proofs, _) = get_proofs_and_events_for_mint_unit(&mint_url, &quote_unit)?;
     if all_proofs.is_empty() {
-        return Err("No tokens found for this mint".to_string());
+        return Err(format!("No {} tokens found for this mint", quote_unit));
     }
     let proof_dtos: Vec<CashuProofDto> = all_proofs.iter().map(proof_data_to_dto).collect();
     let preview = match engine_client::call_cashu_engine_str(CashuWorkerRequest::PreviewMeltFees {
@@ -787,8 +952,10 @@ pub async fn preview_melt_fees(
         CashuWorkerResponse::MeltFeePreview { preview } => preview,
         other => return Err(format!("Unexpected response previewing melt fees: {other:?}")),
     };
+    let preview_unit = normalize_cashu_unit(&preview.unit);
     log::info!(
-        "Melt fee preview (read-only): amount={}, fee_reserve={}, swap_fee={}, input_fee={}, total_max_fee={}",
+        "Melt fee preview (read-only, {}): amount={}, fee_reserve={}, swap_fee={}, input_fee={}, total_max_fee={}",
+        preview_unit,
         preview.quote_amount,
         preview.fee_reserve,
         preview.swap_fee,
@@ -796,6 +963,7 @@ pub async fn preview_melt_fees(
         preview.total_max_fee
     );
     Ok(MeltFeePreview {
+        unit: preview_unit,
         fee_reserve: preview.fee_reserve,
         swap_fee: preview.swap_fee,
         input_fee: preview.input_fee,
@@ -832,6 +1000,7 @@ pub(super) async fn melt_outcome(mint_url: &str, quote_id: &str) -> MeltOutcome 
 
 async fn execute_melt_once(
     mint_url: &str,
+    unit: &str,
     quote_id: &str,
     proofs: &[ProofData],
 ) -> Result<CashuMeltOutcomeDto, String> {
@@ -839,6 +1008,7 @@ async fn execute_melt_once(
     match engine_client::call_cashu_engine_str(CashuWorkerRequest::ExecuteMelt {
         mint_url: normalize_mint_url(mint_url),
         quote_id: quote_id.to_string(),
+        unit: Some(normalize_cashu_unit(unit)),
         proofs: proof_dtos,
     })
     .await?
@@ -850,23 +1020,26 @@ async fn execute_melt_once(
 
 async fn execute_melt_with_retry(
     mint_url: &str,
+    unit: &str,
     quote_id: &str,
     all_proofs: Vec<ProofData>,
     amount_needed: u64,
 ) -> Result<CashuMeltOutcomeDto, String> {
-    match execute_melt_once(mint_url, quote_id, &all_proofs).await {
+    let norm_unit = normalize_cashu_unit(unit);
+    match execute_melt_once(mint_url, &norm_unit, quote_id, &all_proofs).await {
         Ok(outcome) => Ok(outcome),
         Err(e) => {
             if is_token_spent_error_string(&e) {
                 log::warn!("Some proofs already spent, cleaning up and retrying...");
-                let (cleaned_count, cleaned_amount) =
+                let (cleaned_count, cleaned_sats) =
                     cleanup_spent_proofs_internal(mint_url).await?;
                 log::info!(
-                    "Cleaned up {} spent proofs worth {} sats, retrying melt",
+                    "Cleaned up {} spent proofs ({} sats), retrying {} melt",
                     cleaned_count,
-                    cleaned_amount
+                    cleaned_sats,
+                    norm_unit
                 );
-                let (fresh_proofs, _) = get_proofs_and_events_for_mint(mint_url)?;
+                let (fresh_proofs, _) = get_proofs_and_events_for_mint_unit(mint_url, &norm_unit)?;
                 let fresh_total: u64 = fresh_proofs
                     .iter()
                     .map(|p| p.amount)
@@ -874,11 +1047,12 @@ async fn execute_melt_with_retry(
                     .ok_or("Fresh proofs balance overflow")?;
                 if fresh_total < amount_needed {
                     return Err(format!(
-                        "Insufficient funds after cleanup. Need: {} sats, have: {} sats",
-                        amount_needed, fresh_total,
+                        "Insufficient funds after cleanup. Need: {}, have: {}",
+                        format_cashu_amount(amount_needed, &norm_unit),
+                        format_cashu_amount(fresh_total, &norm_unit),
                     ));
                 }
-                let outcome = execute_melt_once(mint_url, quote_id, &fresh_proofs)
+                let outcome = execute_melt_once(mint_url, &norm_unit, quote_id, &fresh_proofs)
                     .await
                     .map_err(|err| format!("Retry failed: {}", err))?;
                 log::info!("Melt succeeded after cleanup and retry");
@@ -890,62 +1064,100 @@ async fn execute_melt_with_retry(
     }
 }
 
+/// Reconcile the publish outcome of a melt's replacement `kind:7375` event and
+/// subsequent NIP-09 `kind:5` deletion so a deletion queue error never discards
+/// the already-queued replacement event's real ID.
+fn finalize_melt_publish_outcome(
+    new_event_id: Option<String>,
+    nip09_ids: Vec<String>,
+    deletion_result: Result<(), String>,
+) -> (Option<String>, Vec<String>) {
+    match deletion_result {
+        Ok(()) => (new_event_id, nip09_ids),
+        Err(e) => {
+            log::warn!(
+                "Failed to queue NIP-09 deletion for {} melted token event(s) after replacement publish: {}",
+                nip09_ids.len(),
+                e
+            );
+            (new_event_id, Vec::new())
+        }
+    }
+}
+
 async fn publish_melt_events(
     mint_url: &str,
+    unit: &str,
     keep_proofs: &[ProofData],
     event_secrets: &[(String, Vec<String>)],
     protected_secrets: &HashSet<String>,
+    pending_event_id: &str,
 ) -> Result<(Option<String>, Vec<String>), String> {
+    let norm_unit = normalize_cashu_unit(unit);
     super::events::wallet_signer().await?;
-    let client = nostr_client::NOSTR_CLIENT.read().as_ref().cloned();
-    let all_event_ids: Vec<String> = event_secrets.iter().map(|(id, _)| id.clone()).collect();
+    let client = nostr_client::NOSTR_CLIENT.peek().as_ref().cloned();
+    let retained_secrets: HashSet<String> = keep_proofs.iter().map(|p| p.secret.clone()).collect();
+    let del_ids = safe_nip09_deletion_event_ids(
+        event_secrets,
+        &retained_secrets,
+        protected_secrets,
+        true,
+    );
     let mut new_event_id: Option<String> = None;
     let mut replacement_published = keep_proofs.is_empty();
     if !keep_proofs.is_empty() {
         let signed_event =
-            super::events::sign_token_event(mint_url, "sat", keep_proofs, all_event_ids).await?;
+            super::events::sign_token_event(mint_url, &norm_unit, keep_proofs, del_ids).await?;
         match client.as_ref() {
             Some(client) => match send_signed_builder(client, &signed_event).await {
                 Ok(event_id) => {
-                    log::info!("Queued melt-change token event: {}", event_id);
+                    let real_id = event_id.to_hex();
+                    super::events::update_token_event_id(pending_event_id, &real_id);
+                    log::info!("Queued melt-change token event: {}", real_id);
                     replacement_published = true;
-                    new_event_id = Some(event_id.to_hex());
+                    new_event_id = Some(real_id);
                 }
                 Err(e) => {
                     log::warn!("Failed to queue melt-change token event: {}", e);
-                    new_event_id = Some(format!("pending_{}", uuid::Uuid::new_v4()));
+                    new_event_id = Some(pending_event_id.to_string());
                 }
             },
             None => {
                 log::warn!("Client not initialized; melt-change token event not queued");
-                new_event_id = Some(format!("pending_{}", uuid::Uuid::new_v4()));
+                new_event_id = Some(pending_event_id.to_string());
             }
         }
     }
-    let retained_secrets: HashSet<String> = keep_proofs.iter().map(|p| p.secret.clone()).collect();
     let nip09_ids = safe_nip09_deletion_event_ids(
         event_secrets,
         &retained_secrets,
         protected_secrets,
         replacement_published,
     );
-    if !nip09_ids.is_empty() {
-        if client.is_none() {
-            log::warn!("Client not initialized, queuing deletion event for retry");
-        }
-        super::events::publish_token_deletion(&nip09_ids, "Melted token").await?;
+    if nip09_ids.is_empty() {
+        return Ok((new_event_id, Vec::new()));
     }
-    Ok((new_event_id, nip09_ids))
+    if client.is_none() {
+        log::warn!("Client not initialized, queuing deletion event for retry");
+    }
+    let deletion_result = super::events::publish_token_deletion(&nip09_ids, "Melted token").await;
+    Ok(finalize_melt_publish_outcome(
+        new_event_id,
+        nip09_ids,
+        deletion_result,
+    ))
 }
 
 fn update_local_state_after_melt(
     mint_url: &str,
+    unit: &str,
     keep_proofs: &[ProofData],
     non_unspent_proofs: &[CashuProofInfoDto],
     event_secrets: &[(String, Vec<String>)],
     protected_secrets: &HashSet<String>,
     new_event_id: &Option<String>,
 ) -> Result<(), String> {
+    let norm_unit = normalize_cashu_unit(unit);
     let mut tokens_to_add = Vec::new();
     if let Some(event_id) = new_event_id
         && !keep_proofs.is_empty()
@@ -953,29 +1165,56 @@ fn update_local_state_after_melt(
         tokens_to_add.push(TokenData {
             event_id: event_id.clone(),
             mint: mint_url.to_string(),
-            unit: "sat".to_string(),
+            unit: norm_unit.clone(),
             proofs: keep_proofs.to_vec(),
             created_at: crate::platform::timestamp::now_secs(),
         });
     }
     tokens_to_add.extend(build_preserved_non_unspent_tokens(
         mint_url,
-        "sat",
+        &norm_unit,
         event_secrets,
         non_unspent_proofs,
         protected_secrets,
     ));
     let all_event_ids: Vec<String> = event_secrets.iter().map(|(id, _)| id.clone()).collect();
-    let new_balance = super::signals::atomic_token_replace(tokens_to_add, &all_event_ids)?;
+    let new_sat_balance =
+        super::internal::replace_mint_tokens_atomically(tokens_to_add, &all_event_ids)?;
     super::proofs::rebuild_proof_event_map();
-    log::info!("Local state updated. New balance: {} sats", new_balance);
+    log::info!(
+        "Local state updated after {} melt. Sat balance: {} sats",
+        norm_unit,
+        new_sat_balance
+    );
     Ok(())
 }
 
-/// Create a history event with operation type metadata.
+/// Create a history event with operation type metadata (default `"sat"` unit).
 pub async fn create_history_event_with_type(
     direction: &str,
     amount: u64,
+    created_tokens: Vec<String>,
+    destroyed_tokens: Vec<String>,
+    operation_type: Option<&str>,
+    invoice: Option<&str>,
+) -> Result<(), String> {
+    create_history_event_with_type_and_unit(
+        direction,
+        amount,
+        "sat",
+        created_tokens,
+        destroyed_tokens,
+        operation_type,
+        invoice,
+    )
+    .await
+}
+
+/// Create a history event with operation type metadata and explicit currency unit.
+pub async fn create_history_event_with_type_and_unit(
+    direction: &str,
+    amount: u64,
+    unit: &str,
     created_tokens: Vec<String>,
     destroyed_tokens: Vec<String>,
     operation_type: Option<&str>,
@@ -985,11 +1224,12 @@ pub async fn create_history_event_with_type(
     let signer = signer_type.as_nostr_signer();
     let pubkey_str = auth_store::get_pubkey().ok_or("Not authenticated")?;
     let pubkey = PublicKey::parse(&pubkey_str).map_err(|e| format!("Invalid pubkey: {}", e))?;
+    let norm_unit = normalize_cashu_unit(unit);
     let mut content_array = vec![
         vec!["direction".to_string(), direction.to_string()],
         vec!["amount".to_string(), amount.to_string()],
+        vec!["unit".to_string(), norm_unit],
     ];
-    content_array.push(vec!["unit".to_string(), "sat".to_string()]);
     if let Some(op_type) = operation_type {
         content_array.push(vec!["type".to_string(), op_type.to_string()]);
     }
@@ -1028,4 +1268,94 @@ pub async fn create_history_event_with_type(
         None => log::warn!("Client not initialized; history event not queued"),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stores::cashu::types::ProofState;
+
+    fn mk_proof(secret: &str, amount: u64, state: ProofState) -> ProofData {
+        ProofData {
+            id: "009a1f293253e41e".to_string(),
+            amount,
+            secret: secret.to_string(),
+            c: format!("02{}", "11".repeat(32)),
+            witness: None,
+            dleq: None,
+            p2pk_e: None,
+            state,
+            transaction_id: None,
+            state_set_at: None,
+        }
+    }
+
+    #[test]
+    fn collect_spendable_sat_proofs_excludes_non_unspent_and_other_units() {
+        let tokens = vec![
+            TokenData {
+                event_id: "ev-mixed".to_string(),
+                mint: "https://mint.example".to_string(),
+                unit: "sat".to_string(),
+                proofs: vec![
+                    mk_proof("sec-unspent", 64, ProofState::Unspent),
+                    mk_proof("sec-pending-spent", 32, ProofState::PendingSpent),
+                    mk_proof("sec-reserved", 16, ProofState::Reserved),
+                    mk_proof("sec-pending", 8, ProofState::Pending),
+                    mk_proof("sec-spent", 4, ProofState::Spent),
+                ],
+                created_at: 1,
+            },
+            TokenData {
+                event_id: "ev-usd".to_string(),
+                mint: "https://mint.example".to_string(),
+                unit: "usd".to_string(),
+                proofs: vec![mk_proof("sec-usd", 100, ProofState::Unspent)],
+                created_at: 2,
+            },
+        ];
+
+        let (proofs, events) =
+            collect_spendable_sat_proofs_and_events(&tokens, "https://mint.example/");
+        assert_eq!(events, vec!["ev-mixed".to_string()]);
+        assert_eq!(proofs.len(), 1);
+        assert_eq!(proofs[0].secret, "sec-unspent");
+        assert_eq!(proofs[0].amount, 64);
+
+        let (usd_proofs, usd_events) = collect_spendable_proofs_and_events_for_unit(
+            &tokens,
+            "https://mint.example/",
+            "USD",
+        );
+        assert_eq!(usd_events, vec!["ev-usd".to_string()]);
+        assert_eq!(usd_proofs.len(), 1);
+        assert_eq!(usd_proofs[0].secret, "sec-usd");
+        assert_eq!(usd_proofs[0].amount, 100);
+    }
+
+    #[test]
+    fn finalize_melt_publish_outcome_preserves_replacement_event_id_on_deletion_error() {
+        let real_id = "ab".repeat(32);
+        let del_ids = vec!["cd".repeat(32)];
+
+        let (kept_id, deleted) = finalize_melt_publish_outcome(
+            Some(real_id.clone()),
+            del_ids.clone(),
+            Err("relay offline".to_string()),
+        );
+        assert_eq!(
+            kept_id.as_deref(),
+            Some(real_id.as_str()),
+            "NIP-09 deletion error must not discard the replacement kind:7375 event ID"
+        );
+        assert!(
+            deleted.is_empty(),
+            "failed deletion should not be reported as destroyed"
+        );
+
+        let (ok_id, ok_deleted) =
+            finalize_melt_publish_outcome(Some(real_id.clone()), del_ids.clone(), Ok(()));
+        assert_eq!(ok_id.as_deref(), Some(real_id.as_str()));
+        assert_eq!(ok_deleted, del_ids);
+    }
 }

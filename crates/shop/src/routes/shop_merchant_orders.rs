@@ -784,12 +784,13 @@ pub fn ShopMerchantOrders() -> Element {
                                                                                                 };
                                                                                                 match verify_res {
                                                                                                     Ok(v) if v.double_spend_detected => bch_verify_status.set(Some(Err("DOUBLE-SPEND DETECTED (DSProof)! Do NOT fulfill.".into()))),
+                                                                                                    Ok(v) if v.confirmed && !v.spv_merkle_verified => bch_verify_status.set(Some(Err("SPV Merkle proof verification failed for confirmed transaction. Do NOT fulfill.".into()))),
                                                                                                     Ok(v) if v.paid_sats < exp_bch => bch_verify_status.set(Some(Err(format!("Underpaid: received {} sats.", v.paid_sats)))),
                                                                                                     Ok(v) => {
                                                                                                         if v.confirmed {
                                                                                                             shop_store::record_consumed_proof_for_order(&fp, &oid_inner).await;
                                                                                                         }
-                                                                                                        bch_verify_status.set(Some(Ok(format!("Verified {} ({} conf).", nostrblue_protocol::bch_tips::format_bch_auto(v.paid_sats), v.confirmations))));
+                                                                                                        bch_verify_status.set(Some(Ok(format!("Verified {} ({} conf{}).", nostrblue_protocol::bch_tips::format_bch_auto(v.paid_sats), v.confirmations, if v.spv_merkle_verified { " · SPV verified" } else { "" }))));
                                                                                                     }
                                                                                                     Err(e) => bch_verify_status.set(Some(Err(e))),
                                                                                                 }

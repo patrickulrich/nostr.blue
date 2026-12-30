@@ -14,7 +14,8 @@ use crate::stores::{cashu_cdk_bridge, nostr_client};
 use dioxus::prelude::ReadableExt;
 use nostr::prelude::EventId;
 use nostrblue_protocol::cashu_types::{
-    CashuProofDto, CashuSpendingConditionsSpec, CashuWorkerRequest, CashuWorkerResponse,
+    normalize_cashu_unit, CashuProofDto, CashuSpendingConditionsSpec, CashuWorkerRequest,
+    CashuWorkerResponse,
 };
 use std::collections::HashSet;
 
@@ -51,8 +52,21 @@ pub struct SwapResult {
     pub fee_paid: u64,
 }
 
+fn normalize_swap_unit(unit: &str) -> String {
+    normalize_cashu_unit(unit)
+}
+
 pub async fn execute_swap_with_nip60(
     mint_url: &str,
+    input_proofs: Vec<ProofData>,
+    options: SwapOptions,
+) -> Result<SwapResult, String> {
+    execute_swap_with_nip60_for_unit(mint_url, "sat", input_proofs, options).await
+}
+
+pub async fn execute_swap_with_nip60_for_unit(
+    mint_url: &str,
+    unit: &str,
     input_proofs: Vec<ProofData>,
     options: SwapOptions,
 ) -> Result<SwapResult, String> {
@@ -66,15 +80,17 @@ pub async fn execute_swap_with_nip60(
         return Err("Spending conditions require an explicit swap amount".to_string());
     }
     let mint_url = normalize_mint_url(mint_url);
+    let norm_unit = normalize_swap_unit(unit);
     let _lock = try_acquire_mint_lock(&mint_url)
         .ok_or_else(|| format!("Another operation in progress for {}", mint_url))?;
-    let all_spendable = get_proofs_for_mint(&mint_url)?;
+    let all_spendable = get_proofs_for_mint_unit(&mint_url, &norm_unit)?;
     if input_proofs.len() != all_spendable.len() {
         return Err(format!(
-            "Incomplete proof set: got {} proofs, wallet has {} spendable proofs for {}. \
-             Use get_proofs_for_mint() or a high-level function like swap_refresh().",
+            "Incomplete proof set: got {} proofs, wallet has {} spendable {} proofs for {}. \
+             Use swap_refresh() / swap_refresh_unit().",
             input_proofs.len(),
             all_spendable.len(),
+            norm_unit,
             mint_url,
         ));
     }
@@ -82,12 +98,11 @@ pub async fn execute_swap_with_nip60(
     let wallet_secrets: HashSet<_> = all_spendable.iter().map(|p| &p.secret).collect();
     if input_secrets_set != wallet_secrets {
         return Err(
-            "Proof set mismatch: input proofs don't match wallet's spendable proofs. \
-             Ensure you're passing the complete set from get_proofs_for_mint()."
+            "Proof set mismatch: input proofs don't match wallet's spendable proofs for this unit."
                 .to_string(),
         );
     }
-    let event_secrets_before = snapshot_mint_event_secrets(&mint_url, "sat");
+    let event_secrets_before = snapshot_mint_event_secrets(&mint_url, &norm_unit);
     let event_ids_to_replace: Vec<String> = event_secrets_before
         .iter()
         .map(|(id, _)| id.clone())
@@ -99,9 +114,10 @@ pub async fn execute_swap_with_nip60(
         .ok_or("Input value overflow")?;
     let input_count = input_proofs.len();
     log::info!(
-        "Executing NIP-60 swap: {} proofs ({} sats) at {}",
+        "Executing NIP-60 swap: {} proofs ({} {}) at {}",
         input_count,
         input_value,
+        norm_unit,
         mint_url
     );
     let tx_id = format!("swap_{}", uuid::Uuid::new_v4());
@@ -111,6 +127,7 @@ pub async fn execute_swap_with_nip60(
         mint_url: mint_url.clone(),
         proof_secrets,
         amount: input_value,
+        unit: norm_unit.clone(),
         operation_type: super::types::OperationType::Swap,
         created_at: now_secs(),
     };
@@ -119,7 +136,7 @@ pub async fn execute_swap_with_nip60(
     let proof_dtos: Vec<CashuProofDto> = input_proofs.iter().map(proof_data_to_dto).collect();
     let partition = match engine_client::call_cashu_engine_str(CashuWorkerRequest::SwapProofs {
         mint_url: mint_url.clone(),
-        unit: "sat".to_string(),
+        unit: norm_unit.clone(),
         proofs: proof_dtos,
         amount: options.amount,
         conditions: options.conditions,
@@ -144,7 +161,7 @@ pub async fn execute_swap_with_nip60(
         output_proofs.iter().map(|p| p.secret.clone()).collect();
     let preserved_non_unspent = build_preserved_non_unspent_tokens(
         &mint_url,
-        "sat",
+        &norm_unit,
         &event_secrets_before,
         &non_spent.non_unspent,
         &non_spent.protected_secrets,
@@ -152,6 +169,7 @@ pub async fn execute_swap_with_nip60(
     let pending_event_id = format!("pending_{}", uuid::Uuid::new_v4());
     update_local_state_after_swap(
         &mint_url,
+        &norm_unit,
         &output_proofs,
         preserved_non_unspent,
         &event_ids_to_replace,
@@ -167,6 +185,7 @@ pub async fn execute_swap_with_nip60(
     );
     let publish_outcome = match publish_swap_events(
         &mint_url,
+        &norm_unit,
         &output_proofs,
         &del_candidates,
         &pending_event_id,
@@ -259,6 +278,7 @@ pub async fn execute_swap_with_nip60(
 
 fn update_local_state_after_swap(
     mint_url: &str,
+    unit: &str,
     output_proofs: &[ProofData],
     mut preserved_tokens: Vec<TokenData>,
     event_ids_to_delete: &[String],
@@ -268,7 +288,7 @@ fn update_local_state_after_swap(
         preserved_tokens.push(TokenData {
             event_id: new_event_id.to_string(),
             mint: normalize_mint_url(mint_url),
-            unit: "sat".to_string(),
+            unit: unit.to_string(),
             proofs: output_proofs.to_vec(),
             created_at: now_secs(),
         });
@@ -294,6 +314,7 @@ fn update_local_state_after_swap(
 
 async fn publish_swap_events(
     mint_url: &str,
+    unit: &str,
     output_proofs: &[ProofData],
     event_ids_to_delete: &[String],
     pending_event_id: &str,
@@ -322,7 +343,7 @@ async fn publish_swap_events(
         .collect();
     let event_id_hex = super::events::publish_token_event(
         mint_url,
-        "sat",
+        unit,
         output_proofs,
         valid_del_ids,
         Some(pending_event_id.to_string()),
@@ -375,22 +396,28 @@ async fn publish_deletion_events(
 }
 
 pub async fn swap_refresh(mint_url: &str) -> Result<SwapResult, String> {
-    let all_proofs = get_proofs_for_mint(mint_url)?;
-    if all_proofs.is_empty() {
-        return Err("No proofs found for this mint".to_string());
-    }
-    let options = SwapOptions::all();
-    execute_swap_with_nip60(mint_url, all_proofs, options).await
+    swap_refresh_unit(mint_url, "sat").await
 }
 
-fn get_proofs_for_mint(mint_url: &str) -> Result<Vec<ProofData>, String> {
+pub async fn swap_refresh_unit(mint_url: &str, unit: &str) -> Result<SwapResult, String> {
+    let norm_unit = normalize_swap_unit(unit);
+    let all_proofs = get_proofs_for_mint_unit(mint_url, &norm_unit)?;
+    if all_proofs.is_empty() {
+        return Err(format!("No {norm_unit} proofs found for this mint"));
+    }
+    let options = SwapOptions::all();
+    execute_swap_with_nip60_for_unit(mint_url, &norm_unit, all_proofs, options).await
+}
+
+fn get_proofs_for_mint_unit(mint_url: &str, unit: &str) -> Result<Vec<ProofData>, String> {
+    let norm_unit = normalize_cashu_unit(unit);
     let store = WALLET_TOKENS.resolve();
     let data = store.data();
-    let tokens = data.read();
+    let tokens = data.peek();
     let normalized_url = normalize_mint_url(mint_url);
     let proofs: Vec<ProofData> = tokens
         .iter()
-        .filter(|t| mint_matches(&t.mint, &normalized_url) && t.unit.eq_ignore_ascii_case("sat"))
+        .filter(|t| mint_matches(&t.mint, &normalized_url) && normalize_cashu_unit(&t.unit) == norm_unit)
         .flat_map(|t| t.proofs.clone())
         .filter(|p| p.state.is_spendable())
         .collect();

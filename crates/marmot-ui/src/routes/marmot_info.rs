@@ -3,19 +3,21 @@
 
 use dioxus::prelude::*;
 use nostr::prelude::PublicKey;
-use nostrblue_core::hooks::{FileSpec, use_file_picker, use_stale_guard};
-use nostrblue_core::lifecycle::{
-    ACTIVE_MARMOT_WORKSPACE, MARMOT_GROUPS, marmot_ui_port,
+use nostrblue_core::hooks::{
+    FileSpec, calculate_multi_hash, use_file_picker, use_stale_guard, use_unsaved_changes,
 };
+use nostrblue_core::lifecycle::{MARMOT_GROUPS, MARMOT_PEER_PQ_ALERTS, marmot_ui_port};
 use nostrblue_core::route_paths;
-use nostrblue_core::stores::{auth_store, profiles};
+use nostrblue_core::stores::{auth_store, nostr_client, profiles, relay};
 use nostrblue_icons::{
     AlertTriangleIcon, ArrowLeftIcon, BellIcon, ClockIcon, CodeBracketIcon, CrownIcon, KeyIcon,
     LogOutIcon, PinIcon, PlusIcon, RotateCwIcon, ShieldIcon, SpinnerIcon, TrashIcon, UploadIcon,
     UsersIcon,
 };
 use nostrblue_protocol::format::truncate_pubkey;
-use nostrblue_protocol::marmot_types::{GroupLifecycle, MarmotDiagnosticsSnapshot};
+use nostrblue_protocol::marmot_types::{
+    GroupLifecycle, MarmotDiagnosticsSnapshot, MarmotReinitReadiness,
+};
 use nostrblue_protocol::messaging_types::ChatNotificationMode;
 use nostrblue_shared_ui::components::{
     ConfirmModal, Sheet, SheetContent, SheetHeader, SheetSide, SheetTitle, UserAvatar,
@@ -45,14 +47,32 @@ pub fn MarmotInfo(group_id: String) -> Element {
     let nav = use_navigator();
     let toast = consume_toast();
     let auth = auth_store::AUTH_STATE.read();
+    let is_auth = auth.is_authenticated;
     let our_pk = auth.pubkey.clone().unwrap_or_default().to_ascii_lowercase();
+    drop(auth);
 
-    use_effect(move || {
-        *ACTIVE_MARMOT_WORKSPACE.write() = true;
-    });
-    use_drop(move || {
-        *ACTIVE_MARMOT_WORKSPACE.write() = false;
-    });
+    // Ensure engine initialization finishes on direct entry to `/marmot/:group_id/info`.
+    let has_signer = *nostr_client::HAS_SIGNER.read();
+    let relays_applied = *relay::USER_RELAYS_APPLIED.read();
+    let mut init_settled = use_signal(|| false);
+    let init_guard = use_stale_guard();
+    use_effect(use_reactive(
+        (&is_auth, &has_signer, &relays_applied),
+        move |(authed, signer_ready, relays_ready)| {
+            if !authed || !signer_ready || !relays_ready {
+                return;
+            }
+            let stamp = init_guard.bump();
+            spawn(async move {
+                if let Some(port) = marmot_ui_port() {
+                    let _ = port.ensure_initialized().await;
+                }
+                if !init_guard.is_stale(stamp) {
+                    init_settled.set(true);
+                }
+            });
+        },
+    ));
 
     let group_opt = MARMOT_GROUPS
         .read()
@@ -80,6 +100,21 @@ pub fn MarmotInfo(group_id: String) -> Element {
             .map(|g| g.relays.join(", "))
             .unwrap_or_default()
     });
+    let mut loaded_gid = use_signal(|| {
+        group_opt
+            .as_ref()
+            .map(|g| g.mls_group_id_hex.clone())
+            .unwrap_or_default()
+    });
+    let form_hash = use_memo(move || {
+        calculate_multi_hash(&[
+            edit_name.read().as_str(),
+            edit_desc.read().as_str(),
+            edit_relays.read().as_str(),
+        ])
+    });
+    let unsaved = use_unsaved_changes(form_hash);
+
     let mut invite_input = use_signal(String::new);
     let mut busy = use_signal(|| false);
 
@@ -93,14 +128,23 @@ pub fn MarmotInfo(group_id: String) -> Element {
     let mut diag_loading = use_signal(|| false);
     let diag_stale = use_stale_guard();
 
-    // Confirmation modals (Disband, PQ Upgrade, Admin Depletion)
+    // Confirmation modals (Disband, PQ Upgrade, Admin Depletion, Remove Member, Leave, Delete Local)
     let mut show_disband_confirm = use_signal(|| false);
     let mut show_pq_upgrade_confirm = use_signal(|| false);
+    let mut show_leave_confirm = use_signal(|| false);
+    let mut show_delete_confirm = use_signal(|| false);
+    let mut pending_remove_member: Signal<Option<(String, String)>> = use_signal(|| None);
     let mut pending_demote_admins: Signal<Option<Vec<String>>> = use_signal(|| None);
+
+    // Live Post-Quantum ReInit readiness (`get_reinit_readiness` / `request_reinit_key_packages`)
+    let mut reinit_readiness: Signal<Option<MarmotReinitReadiness>> = use_signal(|| None);
+    let mut reinit_loading = use_signal(|| false);
+    let reinit_stale = use_stale_guard();
 
     let avatar_picker = use_file_picker();
 
-    // Resync editable metadata fields when switching groups or receiving a new remote epoch.
+    // Resync editable metadata fields on group switch, or on remote epoch update
+    // ONLY when the user has no unsaved edits (never clobbering active typing).
     let sync_gid = group_opt
         .as_ref()
         .map(|g| g.mls_group_id_hex.clone())
@@ -120,21 +164,34 @@ pub fn MarmotInfo(group_id: String) -> Element {
         .unwrap_or_default();
     use_effect(use_reactive(
         (&sync_gid, &sync_epoch, &sync_name, &sync_desc, &sync_relays),
-        move |(_, _, name, desc, relays)| {
-            edit_name.set(name);
-            edit_desc.set(desc);
-            edit_relays.set(relays);
+        move |(gid_now, _, name, desc, relays)| {
+            let group_changed = *loaded_gid.peek() != gid_now;
+            if group_changed || !*unsaved.is_dirty.peek() {
+                loaded_gid.set(gid_now);
+                let next_hash =
+                    calculate_multi_hash(&[name.as_str(), desc.as_str(), relays.as_str()]);
+                edit_name.set(name);
+                edit_desc.set(desc);
+                edit_relays.set(relays);
+                unsaved.mark_saved(next_hash);
+            }
         },
     ));
 
     let Some(group) = group_opt else {
+        let still_loading = is_auth && !*init_settled.read();
         return rsx! {
             div { class: "min-h-screen bg-background p-6 flex flex-col items-center justify-center gap-3",
-                p { class: "text-sm font-semibold text-foreground", "Group not found" }
-                Link {
-                    to: route_paths::marmot(),
-                    class: "px-3.5 py-2 rounded-xl border border-border bg-card text-xs font-medium text-foreground",
-                    "Back to Marmot"
+                if still_loading {
+                    SpinnerIcon { class: "w-7 h-7 animate-spin text-muted-foreground".to_string() }
+                    p { class: "text-sm font-semibold text-foreground", "Loading group details…" }
+                } else {
+                    p { class: "text-sm font-semibold text-foreground", "Group not found" }
+                    Link {
+                        to: route_paths::marmot(),
+                        class: "px-3.5 py-2 rounded-xl border border-border bg-card text-xs font-medium text-foreground",
+                        "Back to Marmot"
+                    }
                 }
             }
         };
@@ -252,10 +309,16 @@ pub fn MarmotInfo(group_id: String) -> Element {
                         div { class: "min-w-0 flex-1 space-y-1",
                             div { class: "flex items-center gap-2 flex-wrap",
                                 h2 { class: "text-lg font-bold truncate", "{display_title}" }
-                                if group.is_post_quantum {
-                                    span { class: "inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/12 text-emerald-600 dark:text-emerald-400 text-[10px] font-semibold",
+                                if group.shows_post_quantum_badge() {
+                                    span {
+                                        title: "MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44",
+                                        class: "inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/12 text-emerald-600 dark:text-emerald-400 text-[10px] font-semibold",
                                         ShieldIcon { class: "w-3 h-3".to_string() }
                                         "PQ 0x0020"
+                                    }
+                                } else if group.is_post_quantum {
+                                    span { class: "px-2 py-0.5 rounded-full bg-muted text-muted-foreground text-[10px] font-semibold",
+                                        "0x0020 (Inactive)"
                                     }
                                 } else {
                                     span { class: "px-2 py-0.5 rounded-full bg-muted text-muted-foreground text-[10px] font-semibold",
@@ -274,13 +337,50 @@ pub fn MarmotInfo(group_id: String) -> Element {
                                     class: "hidden",
                                     onchange: move |_| avatar_picker.take_input(AVATAR_SPEC, on_avatar_picked_input.clone()),
                                 }
-                                button {
-                                    r#type: "button",
-                                    disabled: *busy.read(),
-                                    class: "inline-flex items-center gap-1.5 mt-1 px-2.5 py-1 rounded-lg border border-border bg-background hover:bg-accent text-xs font-medium text-foreground cursor-pointer",
-                                    onclick: move |_| avatar_picker.pick(AVATAR_SPEC, on_avatar_picked.clone()),
-                                    UploadIcon { class: "w-3.5 h-3.5".to_string() }
-                                    "Upload Encrypted Avatar (0x8002)"
+                                div { class: "flex items-center gap-2 flex-wrap mt-1",
+                                    button {
+                                        r#type: "button",
+                                        disabled: *busy.read(),
+                                        class: "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-border bg-background hover:bg-accent text-xs font-medium text-foreground cursor-pointer",
+                                        onclick: move |_| avatar_picker.pick(AVATAR_SPEC, on_avatar_picked.clone()),
+                                        UploadIcon { class: "w-3.5 h-3.5".to_string() }
+                                        "Upload Encrypted Avatar (0x8002)"
+                                    }
+                                    if group.encrypted_avatar_hash_hex.is_some() || group.avatar_url.is_some() {
+                                        button {
+                                            r#type: "button",
+                                            disabled: *busy.read(),
+                                            class: "inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-destructive/40 text-destructive hover:bg-destructive/10 text-xs font-medium disabled:opacity-50 cursor-pointer",
+                                            onclick: {
+                                                let gid_clear = gid.clone();
+                                                move |_| {
+                                                    if *busy.peek() {
+                                                        return;
+                                                    }
+                                                    let gid = gid_clear.clone();
+                                                    let toast = toast;
+                                                    busy.set(true);
+                                                    spawn(async move {
+                                                        if let Some(port) = marmot_ui_port() {
+                                                            match port.clear_group_avatar(gid).await {
+                                                                Ok(_) => toast.success(
+                                                                    "Group avatar cleared".to_string(),
+                                                                    ToastOptions::new(),
+                                                                ),
+                                                                Err(e) => toast.error(
+                                                                    format!("Clear avatar failed: {e}"),
+                                                                    ToastOptions::new(),
+                                                                ),
+                                                            }
+                                                        }
+                                                        busy.set(false);
+                                                    });
+                                                }
+                                            },
+                                            TrashIcon { class: "w-3 h-3".to_string() }
+                                            "Clear Avatar"
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -313,45 +413,97 @@ pub fn MarmotInfo(group_id: String) -> Element {
                                     oninput: move |e| edit_relays.set(e.value()),
                                 }
                             }
-                            button {
-                                r#type: "button",
-                                disabled: *busy.read(),
-                                class: "px-4 py-2 rounded-xl bg-primary text-primary-foreground text-xs font-semibold hover:opacity-90 disabled:opacity-50 cursor-pointer",
-                                onclick: {
-                                    let gid_save = gid.clone();
-                                    move |_| {
-                                        let gid = gid_save.clone();
-                                        let name = edit_name.peek().trim().to_string();
-                                        let desc = edit_desc.peek().trim().to_string();
-                                        let relays: Vec<String> = edit_relays
-                                            .peek()
-                                            .split([',', '\n', ' '])
-                                            .map(str::trim)
-                                            .filter(|s| s.starts_with("wss://") || s.starts_with("ws://"))
-                                            .map(str::to_string)
-                                            .collect();
-                                        let toast = toast;
-                                        busy.set(true);
-                                        spawn(async move {
-                                            if let Some(port) = marmot_ui_port() {
-                                                match port
-                                                    .update_group_metadata(
-                                                        gid,
-                                                        Some(name),
-                                                        Some(desc),
-                                                        (!relays.is_empty()).then_some(relays),
-                                                    )
-                                                    .await
-                                                {
-                                                    Ok(_) => toast.success("Group settings saved".to_string(), ToastOptions::new()),
-                                                    Err(e) => toast.error(format!("Update failed: {e}"), ToastOptions::new()),
+                            div { class: "flex items-center gap-3 flex-wrap",
+                                button {
+                                    r#type: "button",
+                                    disabled: *busy.read(),
+                                    class: "px-4 py-2 rounded-xl bg-primary text-primary-foreground text-xs font-semibold hover:opacity-90 disabled:opacity-50 cursor-pointer",
+                                    onclick: {
+                                        let gid_save = gid.clone();
+                                        move |_| {
+                                            let gid = gid_save.clone();
+                                            let name = edit_name.peek().trim().to_string();
+                                            let desc = edit_desc.peek().trim().to_string();
+                                            let relays: Vec<String> = edit_relays
+                                                .peek()
+                                                .split([',', '\n', ' '])
+                                                .map(str::trim)
+                                                .filter(|s| s.starts_with("wss://") || s.starts_with("ws://"))
+                                                .map(str::to_string)
+                                                .collect();
+                                            let saved_hash = *form_hash.peek();
+                                            let toast = toast;
+                                            busy.set(true);
+                                            spawn(async move {
+                                                if let Some(port) = marmot_ui_port() {
+                                                    match port
+                                                        .update_group_metadata(
+                                                            gid,
+                                                            Some(name),
+                                                            Some(desc),
+                                                            (!relays.is_empty()).then_some(relays),
+                                                        )
+                                                        .await
+                                                    {
+                                                        Ok(_) => {
+                                                            unsaved.mark_saved(saved_hash);
+                                                            toast.success("Group settings saved".to_string(), ToastOptions::new());
+                                                        }
+                                                        Err(e) => toast.error(format!("Update failed: {e}"), ToastOptions::new()),
+                                                    }
+                                                }
+                                                busy.set(false);
+                                            });
+                                        }
+                                    },
+                                    "Save Metadata & Relays"
+                                }
+                                if *unsaved.is_dirty.read() {
+                                    span { class: "text-[11px] font-medium text-amber-600 dark:text-amber-400",
+                                        "Unsaved changes"
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Live Group Relay Health (`RELAY_HEALTH`-backed, zero client.relays() polling)
+                    if !group.relays.is_empty() {
+                        {
+                            let relay_statuses = marmot_ui_port()
+                                .map(|p| p.group_relay_health(&group.relays))
+                                .unwrap_or_default();
+                            rsx! {
+                                div { class: "pt-3 border-t border-border/60 space-y-1.5",
+                                    span { class: "text-[11px] font-semibold text-muted-foreground block",
+                                        "Group Relay Health ({relay_statuses.len()})"
+                                    }
+                                    div { class: "space-y-1",
+                                        for rs in relay_statuses {
+                                            div {
+                                                key: "rh-{rs.url}",
+                                                class: "flex items-center justify-between gap-2 text-[11px] px-2.5 py-1.5 rounded-lg bg-muted/40 border border-border/50",
+                                                code { class: "font-mono truncate text-foreground", "{rs.url}" }
+                                                if rs.connected {
+                                                    span { class: "inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-600 dark:text-emerald-400 shrink-0",
+                                                        span { class: "w-1.5 h-1.5 rounded-full bg-emerald-500" }
+                                                        "Connected"
+                                                    }
+                                                } else if rs.consecutive_failures > 0 || rs.quarantine_count > 0 {
+                                                    span { class: "inline-flex items-center gap-1 text-[10px] font-semibold text-destructive shrink-0",
+                                                        span { class: "w-1.5 h-1.5 rounded-full bg-destructive" }
+                                                        "Degraded ({rs.consecutive_failures})"
+                                                    }
+                                                } else {
+                                                    span { class: "inline-flex items-center gap-1 text-[10px] font-medium text-amber-600 dark:text-amber-400 shrink-0",
+                                                        span { class: "w-1.5 h-1.5 rounded-full bg-amber-500" }
+                                                        "Standby"
+                                                    }
                                                 }
                                             }
-                                            busy.set(false);
-                                        });
+                                        }
                                     }
-                                },
-                                "Save Metadata & Relays"
+                                }
                             }
                         }
                     }
@@ -521,10 +673,13 @@ pub fn MarmotInfo(group_id: String) -> Element {
                                     .map(|(_, c)| *c)
                                     .unwrap_or(1);
                                 let admins_now = group.admin_pubkeys.clone();
+                                let admins_self = group.admin_pubkeys.clone();
                                 let gid_role = gid.clone();
-                                let gid_rm = gid.clone();
+                                let gid_self_step = gid.clone();
                                 let pk_role = member_pk.clone();
                                 let pk_rm = member_pk.clone();
+                                let name_rm = name.clone();
+                                let pk_self = member_pk.clone();
                                 rsx! {
                                     div {
                                         key: "mem-{member_pk}",
@@ -553,6 +708,34 @@ pub fn MarmotInfo(group_id: String) -> Element {
                                                     "{dev_count} "
                                                     if dev_count == 1 { "device" } else { "devices" }
                                                 }
+                                            }
+                                        }
+                                        if is_admin && is_self && !is_disbanded && group.members.len() > 1 {
+                                            button {
+                                                r#type: "button",
+                                                disabled: *busy.read(),
+                                                class: "px-2 py-1 rounded-lg border border-border bg-background hover:bg-accent text-[11px] font-medium text-muted-foreground hover:text-foreground cursor-pointer shrink-0",
+                                                onclick: move |_| {
+                                                    let mut next_admins = admins_self.clone();
+                                                    next_admins.retain(|a| !a.eq_ignore_ascii_case(&pk_self));
+                                                    if next_admins.is_empty() {
+                                                        pending_demote_admins.set(Some(next_admins));
+                                                        return;
+                                                    }
+                                                    let gid = gid_self_step.clone();
+                                                    let toast = toast;
+                                                    busy.set(true);
+                                                    spawn(async move {
+                                                        if let Some(port) = marmot_ui_port() {
+                                                            match port.set_admin_pubkeys(gid, next_admins).await {
+                                                                Ok(_) => toast.success("Stepped down from admin".to_string(), ToastOptions::new()),
+                                                                Err(e) => toast.error(format!("Step down failed: {e}"), ToastOptions::new()),
+                                                            }
+                                                        }
+                                                        busy.set(false);
+                                                    });
+                                                },
+                                                "Step Down"
                                             }
                                         }
                                         if is_admin && !is_self && !is_disbanded {
@@ -593,19 +776,7 @@ pub fn MarmotInfo(group_id: String) -> Element {
                                                     class: "p-1.5 rounded-lg hover:bg-destructive/15 text-muted-foreground hover:text-destructive cursor-pointer",
                                                     title: "Remove member",
                                                     onclick: move |_| {
-                                                        let gid = gid_rm.clone();
-                                                        let pk = pk_rm.clone();
-                                                        let toast = toast;
-                                                        busy.set(true);
-                                                        spawn(async move {
-                                                            if let Some(port) = marmot_ui_port() {
-                                                                match port.remove_member(gid, pk).await {
-                                                                    Ok(_) => toast.success("Member removed".to_string(), ToastOptions::new()),
-                                                                    Err(e) => toast.error(format!("Remove failed: {e}"), ToastOptions::new()),
-                                                                }
-                                                            }
-                                                            busy.set(false);
-                                                        });
+                                                        pending_remove_member.set(Some((pk_rm.clone(), name_rm.clone())));
                                                     },
                                                     TrashIcon { class: "w-3.5 h-3.5".to_string() }
                                                 }
@@ -670,14 +841,194 @@ pub fn MarmotInfo(group_id: String) -> Element {
                         }
                     }
 
+                    // Per-group Peer `0x8011` Post-Quantum Identity Key Alerts
+                    {
+                        let group_pq_alerts: Vec<_> = MARMOT_PEER_PQ_ALERTS
+                            .read()
+                            .iter()
+                            .filter(|a| {
+                                a.group_id_hex
+                                    .as_deref()
+                                    .is_some_and(|g| g.eq_ignore_ascii_case(&gid))
+                            })
+                            .cloned()
+                            .collect();
+                        rsx! {
+                            if !group_pq_alerts.is_empty() {
+                                div { class: "rounded-xl bg-amber-500/12 border border-amber-500/30 p-3 space-y-2 text-xs",
+                                    div { class: "flex items-center gap-2 font-semibold text-amber-700 dark:text-amber-300",
+                                        AlertTriangleIcon { class: "w-4 h-4 shrink-0".to_string() }
+                                        span { "Peer Post-Quantum Identity Key Changed (0x8011)" }
+                                    }
+                                    for (idx, alert) in group_pq_alerts.into_iter().enumerate() {
+                                        {
+                                            let acc = alert.account_id_hex.clone();
+                                            let obs = alert.observed_pq_key_hash_hex.clone();
+                                            let acc_c = acc.clone();
+                                            let obs_c = obs.clone();
+                                            let acc_d = acc.clone();
+                                            let obs_d = obs.clone();
+                                            rsx! {
+                                                div {
+                                                    key: "info-pq-alert-{idx}-{acc}",
+                                                    class: "rounded-lg bg-background/80 border border-border/60 p-2 flex items-center justify-between gap-2 flex-wrap",
+                                                    span { class: "text-[11px] text-foreground",
+                                                        "{truncate_pubkey(&acc)} · "
+                                                        if obs.is_some() { "New 0x8011 key" } else { "Missing 0x8011 key" }
+                                                    }
+                                                    div { class: "flex items-center gap-1.5",
+                                                        button {
+                                                            r#type: "button",
+                                                            disabled: *busy.read(),
+                                                            class: "px-2.5 py-1 rounded-lg bg-primary text-primary-foreground text-[11px] font-semibold disabled:opacity-50 cursor-pointer",
+                                                            onclick: move |_| {
+                                                                if *busy.peek() {
+                                                                    return;
+                                                                }
+                                                                let acc = acc_c.clone();
+                                                                let obs = obs_c.clone();
+                                                                let toast = toast;
+                                                                busy.set(true);
+                                                                spawn(async move {
+                                                                    if let Some(port) = marmot_ui_port() {
+                                                                        match port.confirm_peer_pq_key(acc, obs).await {
+                                                                            Ok(()) => toast.success("Peer key confirmed".to_string(), ToastOptions::new()),
+                                                                            Err(e) => toast.error(format!("Confirm failed: {e}"), ToastOptions::new()),
+                                                                        }
+                                                                    }
+                                                                    busy.set(false);
+                                                                });
+                                                            },
+                                                            "Confirm Key"
+                                                        }
+                                                        button {
+                                                            r#type: "button",
+                                                            disabled: *busy.read(),
+                                                            class: "px-2.5 py-1 rounded-lg border border-border bg-card text-[11px] font-medium text-muted-foreground hover:text-foreground disabled:opacity-50 cursor-pointer",
+                                                            onclick: move |_| {
+                                                                if *busy.peek() {
+                                                                    return;
+                                                                }
+                                                                let acc = acc_d.clone();
+                                                                let obs = obs_d.clone();
+                                                                let toast = toast;
+                                                                busy.set(true);
+                                                                spawn(async move {
+                                                                    if let Some(port) = marmot_ui_port() {
+                                                                        match port.dismiss_peer_pq_key_alert(acc, obs).await {
+                                                                            Ok(()) => toast.info("Alert dismissed".to_string(), ToastOptions::new()),
+                                                                            Err(e) => toast.error(format!("Dismiss failed: {e}"), ToastOptions::new()),
+                                                                        }
+                                                                    }
+                                                                    busy.set(false);
+                                                                });
+                                                            },
+                                                            "Dismiss"
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     if !is_disbanded && is_admin && !group.is_post_quantum && group.reinit_successor_group_id_hex.is_none() {
-                        button {
-                            r#type: "button",
-                            disabled: *busy.read(),
-                            class: "w-full inline-flex items-center justify-center gap-2 py-2 px-3 rounded-xl bg-emerald-600 text-white hover:opacity-90 text-xs font-semibold disabled:opacity-50 cursor-pointer",
-                            onclick: move |_| show_pq_upgrade_confirm.set(true),
-                            ShieldIcon { class: "w-3.5 h-3.5".to_string() }
-                            "Upgrade Group to Post-Quantum (0x0020)"
+                        div { class: "rounded-xl border border-emerald-500/30 bg-emerald-500/5 p-3 space-y-2",
+                            div { class: "flex items-center justify-between gap-2",
+                                span { class: "text-xs font-semibold text-foreground",
+                                    "Post-Quantum ReInit Readiness (0x0020)"
+                                }
+                                button {
+                                    r#type: "button",
+                                    disabled: *reinit_loading.read() || *busy.read(),
+                                    class: "px-2.5 py-1 rounded-lg border border-border bg-background hover:bg-accent text-[11px] font-medium text-foreground disabled:opacity-50 cursor-pointer",
+                                    onclick: {
+                                        let gid_rd = gid.clone();
+                                        move |_| {
+                                            let stamp = reinit_stale.bump();
+                                            reinit_loading.set(true);
+                                            let gid = gid_rd.clone();
+                                            let toast = toast;
+                                            spawn(async move {
+                                                if let Some(port) = marmot_ui_port() {
+                                                    match port.get_reinit_readiness(gid).await {
+                                                        Ok(rd) => {
+                                                            if !reinit_stale.is_stale(stamp) {
+                                                                reinit_readiness.set(Some(rd));
+                                                            }
+                                                        }
+                                                        Err(e) => toast.error(
+                                                            format!("Readiness check failed: {e}"),
+                                                            ToastOptions::new(),
+                                                        ),
+                                                    }
+                                                }
+                                                if !reinit_stale.is_stale(stamp) {
+                                                    reinit_loading.set(false);
+                                                }
+                                            });
+                                        }
+                                    },
+                                    if *reinit_loading.read() { "Checking…" } else { "Check Readiness" }
+                                }
+                            }
+                            if let Some(ref rd) = *reinit_readiness.read() {
+                                div { class: "text-[11px] text-muted-foreground space-y-0.5",
+                                    p {
+                                        "Capabilities: {rd.capability_ready_leaves}/{rd.total_leaves} leaves · Offers (kind 463): {rd.offer_ready_leaves}/{rd.offer_required_leaves}"
+                                    }
+                                }
+                            }
+                            div { class: "flex items-center gap-2 flex-wrap",
+                                button {
+                                    r#type: "button",
+                                    disabled: *busy.read(),
+                                    class: "flex-1 inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl border border-border bg-background hover:bg-accent text-xs font-medium text-foreground disabled:opacity-50 cursor-pointer",
+                                    onclick: {
+                                        let gid_req = gid.clone();
+                                        move |_| {
+                                            if *busy.peek() {
+                                                return;
+                                            }
+                                            let gid = gid_req.clone();
+                                            let toast = toast;
+                                            busy.set(true);
+                                            spawn(async move {
+                                                if let Some(port) = marmot_ui_port() {
+                                                    match port.request_reinit_key_packages(gid.clone()).await {
+                                                        Ok(()) => {
+                                                            toast.success(
+                                                                "Requested 0x0020 PQ keys from members (kind 462)".to_string(),
+                                                                ToastOptions::new(),
+                                                            );
+                                                            if let Ok(rd) = port.get_reinit_readiness(gid).await {
+                                                                reinit_readiness.set(Some(rd));
+                                                            }
+                                                        }
+                                                        Err(e) => toast.error(
+                                                            format!("Key request failed: {e}"),
+                                                            ToastOptions::new(),
+                                                        ),
+                                                    }
+                                                }
+                                                busy.set(false);
+                                            });
+                                        }
+                                    },
+                                    "Request PQ Keys (462)"
+                                }
+                                button {
+                                    r#type: "button",
+                                    disabled: *busy.read(),
+                                    class: "flex-1 inline-flex items-center justify-center gap-2 py-2 px-3 rounded-xl bg-emerald-600 text-white hover:opacity-90 text-xs font-semibold disabled:opacity-50 cursor-pointer",
+                                    onclick: move |_| show_pq_upgrade_confirm.set(true),
+                                    ShieldIcon { class: "w-3.5 h-3.5".to_string() }
+                                    "Upgrade to PQ (0x0020)"
+                                }
+                            }
                         }
                     }
 
@@ -757,26 +1108,7 @@ pub fn MarmotInfo(group_id: String) -> Element {
                                 r#type: "button",
                                 disabled: *busy.read() || is_last_admin,
                                 class: "flex-1 inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl border border-destructive/40 text-destructive hover:bg-destructive/10 text-xs font-semibold disabled:opacity-40 cursor-pointer",
-                                onclick: {
-                                    let gid_leave = gid.clone();
-                                    move |_| {
-                                        let gid = gid_leave.clone();
-                                        let toast = toast;
-                                        busy.set(true);
-                                        spawn(async move {
-                                            if let Some(port) = marmot_ui_port() {
-                                                match port.leave_group(gid).await {
-                                                    Ok(()) => {
-                                                        toast.info("Left encrypted group".to_string(), ToastOptions::new());
-                                                        nav.replace(route_paths::marmot());
-                                                    }
-                                                    Err(e) => toast.error(format!("Leave failed: {e}"), ToastOptions::new()),
-                                                }
-                                            }
-                                            busy.set(false);
-                                        });
-                                    }
-                                },
+                                onclick: move |_| show_leave_confirm.set(true),
                                 LogOutIcon { class: "w-3.5 h-3.5".to_string() }
                                 "Leave Group (SelfRemove)"
                             }
@@ -796,26 +1128,7 @@ pub fn MarmotInfo(group_id: String) -> Element {
                                 r#type: "button",
                                 disabled: *busy.read(),
                                 class: "flex-1 inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl bg-destructive text-destructive-foreground hover:opacity-90 text-xs font-semibold disabled:opacity-50 cursor-pointer",
-                                onclick: {
-                                    let gid_del = gid.clone();
-                                    move |_| {
-                                        let gid = gid_del.clone();
-                                        let toast = toast;
-                                        busy.set(true);
-                                        spawn(async move {
-                                            if let Some(port) = marmot_ui_port() {
-                                                match port.delete_solo_group(gid).await {
-                                                    Ok(()) => {
-                                                        toast.info("Group deleted locally".to_string(), ToastOptions::new());
-                                                        nav.replace(route_paths::marmot());
-                                                    }
-                                                    Err(e) => toast.error(format!("Delete failed: {e}"), ToastOptions::new()),
-                                                }
-                                            }
-                                            busy.set(false);
-                                        });
-                                    }
-                                },
+                                onclick: move |_| show_delete_confirm.set(true),
                                 TrashIcon { class: "w-3.5 h-3.5".to_string() }
                                 "Delete Local Group"
                             }
@@ -859,7 +1172,7 @@ pub fn MarmotInfo(group_id: String) -> Element {
             if *show_pq_upgrade_confirm.read() {
                 ConfirmModal {
                     title: "Upgrade to Post-Quantum (0x0020)?".to_string(),
-                    message: "This initiates an MLS ReInit (0x8010) from classical 0x0001 to X-Wing + ML-DSA-44 (0x0020). If any members have not yet offered post-quantum keys, a key request will be sent first; once all peers respond, a fresh post-quantum successor group opens automatically.".to_string(),
+                    message: "This initiates an MLS ReInit (0x8010) from classical 0x0001 to MLKEM768-X25519 + ChaCha20-Poly1305 + SHA-384 + ML-DSA-44 (0x0020). If any members have not yet offered post-quantum keys, a key request will be sent first; once all peers respond, a fresh post-quantum successor group opens automatically.".to_string(),
                     confirm_text: Some("Start PQ Upgrade".to_string()),
                     destructive: false,
                     busy: *busy.read(),
@@ -878,6 +1191,102 @@ pub fn MarmotInfo(group_id: String) -> Element {
                                             toast.success(msg, ToastOptions::new());
                                         }
                                         Err(e) => toast.error(e, ToastOptions::new()),
+                                    }
+                                }
+                                busy.set(false);
+                            });
+                        }
+                    },
+                }
+            }
+
+            if let Some((rm_pk, rm_name)) = pending_remove_member.read().clone() {
+                ConfirmModal {
+                    title: format!("Remove {rm_name}?"),
+                    message: "Removing this member commits an MLS epoch rotation and revokes their access to future encrypted messages.".to_string(),
+                    confirm_text: Some("Remove Member".to_string()),
+                    destructive: true,
+                    busy: *busy.read(),
+                    on_cancel: move |_| pending_remove_member.set(None),
+                    on_confirm: {
+                        let gid_rm = gid.clone();
+                        move |_| {
+                            let gid = gid_rm.clone();
+                            let pk = rm_pk.clone();
+                            let toast = toast;
+                            busy.set(true);
+                            spawn(async move {
+                                if let Some(port) = marmot_ui_port() {
+                                    match port.remove_member(gid, pk).await {
+                                        Ok(_) => {
+                                            pending_remove_member.set(None);
+                                            toast.success("Member removed".to_string(), ToastOptions::new());
+                                        }
+                                        Err(e) => toast.error(format!("Remove failed: {e}"), ToastOptions::new()),
+                                    }
+                                }
+                                busy.set(false);
+                            });
+                        }
+                    },
+                }
+            }
+
+            if *show_leave_confirm.read() {
+                ConfirmModal {
+                    title: "Leave Encrypted Group?".to_string(),
+                    message: "Leaving publishes an MLS SelfRemove proposal. You will stop receiving future messages until re-invited.".to_string(),
+                    confirm_text: Some("Leave Group".to_string()),
+                    destructive: true,
+                    busy: *busy.read(),
+                    on_cancel: move |_| show_leave_confirm.set(false),
+                    on_confirm: {
+                        let gid_leave = gid.clone();
+                        move |_| {
+                            let gid = gid_leave.clone();
+                            let toast = toast;
+                            busy.set(true);
+                            spawn(async move {
+                                if let Some(port) = marmot_ui_port() {
+                                    match port.leave_group(gid).await {
+                                        Ok(()) => {
+                                            show_leave_confirm.set(false);
+                                            toast.info("Left encrypted group".to_string(), ToastOptions::new());
+                                            let _ = nav.replace(route_paths::marmot());
+                                        }
+                                        Err(e) => toast.error(format!("Leave failed: {e}"), ToastOptions::new()),
+                                    }
+                                }
+                                busy.set(false);
+                            });
+                        }
+                    },
+                }
+            }
+
+            if *show_delete_confirm.read() {
+                ConfirmModal {
+                    title: "Delete Local Group?".to_string(),
+                    message: "This permanently wipes local encrypted history and MLS state for this group on this device.".to_string(),
+                    confirm_text: Some("Delete Locally".to_string()),
+                    destructive: true,
+                    busy: *busy.read(),
+                    on_cancel: move |_| show_delete_confirm.set(false),
+                    on_confirm: {
+                        let gid_del = gid.clone();
+                        move |_| {
+                            let gid = gid_del.clone();
+                            let toast = toast;
+                            busy.set(true);
+                            spawn(async move {
+                                if let Some(port) = marmot_ui_port() {
+                                    match port.delete_solo_group(gid).await {
+                                        Ok(()) => {
+                                            show_delete_confirm.set(false);
+                                            toast.info("Group deleted locally".to_string(), ToastOptions::new());
+                                            let _ = nav.replace(route_paths::marmot());
+                                        }
+                                        Err(e) => toast.error(format!("Delete failed: {e}"), ToastOptions::new()),
                                     }
                                 }
                                 busy.set(false);

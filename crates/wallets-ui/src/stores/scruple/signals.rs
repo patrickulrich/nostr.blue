@@ -10,8 +10,9 @@ use nostrblue_protocol::scruple_tips::{
 };
 use nostrblue_protocol::scruple_types::{
     AddressHistoryEntry, DoubleSpendProofSummary, EcashTxRecord, FederationBalance,
-    FeeRatePresets, MeltState, MintQuoteState, MultisigVaultSummary, OutgoingTokenStatus,
-    PendingBroadcastTx, SpendableUtxo,
+    FeeRatePresets, HtlcHashAlgorithm, HtlcInvoiceSummary, MeltState, MintQuoteState,
+    MultisigVaultSummary, OutgoingTokenStatus, PendingBroadcastTx, ScrupleCompartmentMeta,
+    ScrupleCompartmentRef, SpendableUtxo,
 };
 use serde::{Deserialize, Serialize};
 
@@ -99,6 +100,10 @@ pub struct ScruplePrefsData {
     /// Monotonic cross-device L1 HD change index high-water mark (odd).
     #[serde(default)]
     pub l1_next_change_hwm: u32,
+    /// Secret-free labels/fingerprints for SIP-0003 derived child slots (`index >= 1`).
+    /// Never stores raw `xslsubA...` tokens or imported sub-seed secrets.
+    #[serde(default)]
+    pub derived_compartments: Vec<ScrupleCompartmentMeta>,
 }
 
 impl Default for ScruplePrefsData {
@@ -122,6 +127,7 @@ impl Default for ScruplePrefsData {
             mint_claim_counter_hwm: BTreeMap::new(),
             l1_next_receive_hwm: 0,
             l1_next_change_hwm: 1,
+            derived_compartments: Vec::new(),
         }
     }
 }
@@ -215,8 +221,8 @@ pub struct PendingSendSummary {
     pub is_consolidation: bool,
 }
 
-/// Metadata-only projection of a locally created outgoing bearer `scashA...` token.
-/// Raw bearer token secrets stay inside the encrypted engine and are retrieved on demand
+/// Metadata-only projection of a locally created outgoing bearer or HTLC `scashA...` token.
+/// Raw token secrets stay inside the encrypted engine and are retrieved on demand
 /// via `get_outgoing_token_secret(id)` for Copy / QR display.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutgoingTokenSummary {
@@ -227,6 +233,14 @@ pub struct OutgoingTokenSummary {
     pub memo: String,
     pub created_at: u64,
     pub status: OutgoingTokenStatus,
+    #[serde(default)]
+    pub has_lock_descriptor: bool,
+    #[serde(default)]
+    pub htlc_hash_alg: Option<HtlcHashAlgorithm>,
+    #[serde(default)]
+    pub locktime: Option<u64>,
+    #[serde(default)]
+    pub htlc_digest_hex: Option<String>,
 }
 
 /// Maximum sendable and withdrawable quotes per joined federation, and
@@ -316,6 +330,22 @@ pub struct ScrupleWalletStore {
     pub last_sync_secs: u64,
     /// Web WASM `navigator.storage.persist()` result (`None` on native or unsupported browsers).
     pub storage_persisted: Option<bool>,
+    /// Active SIP-0003 sub-seed slot index (`None` for the primary root compartment).
+    pub subseed_index: Option<u32>,
+    /// Active compartment storage namespace (`None` = root, `Some("sub{idx}")` or `Some("imp_{cid}")`).
+    pub storage_namespace: Option<String>,
+    /// Structured identity of the active compartment (`Root`, `Derived`, or `Imported`).
+    pub active_compartment: ScrupleCompartmentRef,
+    /// `true` when the active compartment was opened from an imported `xslsubA...` envelope.
+    pub is_imported_subseed: bool,
+    /// Next sequential SIP-0003 child slot tracked on the Root wallet (`>= 1`).
+    pub next_subseed_index: u32,
+    /// SIP-0003 §3.5 post-restore slot confirmation gate on the Root wallet.
+    pub subseed_index_needs_confirmation: bool,
+    /// Non-secret metadata for locally imported `xslsubA...` compartments (secrets live in `secure_storage`).
+    pub imported_compartments: Vec<ScrupleCompartmentMeta>,
+    /// Secret-free summaries of locally created HTLC invoices (preimages remain in encrypted vault).
+    pub htlc_invoices: Vec<HtlcInvoiceSummary>,
     pub prefs: ScruplePrefsData,
 }
 

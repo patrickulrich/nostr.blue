@@ -276,21 +276,71 @@ pub fn unsubscribe(mint_url: &str, sub_id: &str) {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SubscriptionKind {
     Bolt11MintQuote,
     Bolt11MeltQuote,
+    Bolt12MintQuote,
+    Bolt12MeltQuote,
+    OnchainMintQuote,
+    OnchainMeltQuote,
+    CustomMintQuote(String),
+    CustomMeltQuote(String),
     ProofState,
 }
 
-#[cfg(all(not(feature = "cashu_native"), target_arch = "wasm32"))]
+#[cfg(any(all(not(feature = "cashu_native"), target_arch = "wasm32"), test))]
 impl SubscriptionKind {
-    fn as_str(&self) -> &'static str {
+    fn wire_kind(&self) -> Result<String, String> {
         match self {
-            SubscriptionKind::Bolt11MintQuote => "bolt11_mint_quote",
-            SubscriptionKind::Bolt11MeltQuote => "bolt11_melt_quote",
-            SubscriptionKind::ProofState => "proof_state",
+            SubscriptionKind::Bolt11MintQuote => Ok("bolt11_mint_quote".to_string()),
+            SubscriptionKind::Bolt11MeltQuote => Ok("bolt11_melt_quote".to_string()),
+            SubscriptionKind::Bolt12MintQuote => Ok("bolt12_mint_quote".to_string()),
+            SubscriptionKind::Bolt12MeltQuote => Ok("bolt12_melt_quote".to_string()),
+            SubscriptionKind::OnchainMintQuote => Ok("onchain_mint_quote".to_string()),
+            SubscriptionKind::OnchainMeltQuote => Ok("onchain_melt_quote".to_string()),
+            SubscriptionKind::CustomMintQuote(method) => {
+                let trimmed = method.trim();
+                let base = trimmed.strip_suffix("_mint_quote").unwrap_or(trimmed).trim();
+                if base.is_empty() {
+                    return Err("Custom NUT-17 subscription method cannot be empty".to_string());
+                }
+                Ok(format!("{base}_mint_quote"))
+            }
+            SubscriptionKind::CustomMeltQuote(method) => {
+                let trimmed = method.trim();
+                let base = trimmed.strip_suffix("_melt_quote").unwrap_or(trimmed).trim();
+                if base.is_empty() {
+                    return Err("Custom NUT-17 subscription method cannot be empty".to_string());
+                }
+                Ok(format!("{base}_melt_quote"))
+            }
+            SubscriptionKind::ProofState => Ok("proof_state".to_string()),
+        }
+    }
+}
+
+#[cfg(feature = "cashu_native")]
+fn to_native_quote_kind(
+    kind: SubscriptionKind,
+) -> Result<nostrblue_cashu_engine::ws_native::NativeQuoteSubscriptionKind, String> {
+    use nostrblue_cashu_engine::ws_native::NativeQuoteSubscriptionKind;
+    match kind {
+        SubscriptionKind::Bolt11MintQuote => Ok(NativeQuoteSubscriptionKind::Bolt11MintQuote),
+        SubscriptionKind::Bolt11MeltQuote => Ok(NativeQuoteSubscriptionKind::Bolt11MeltQuote),
+        SubscriptionKind::Bolt12MintQuote => Ok(NativeQuoteSubscriptionKind::Bolt12MintQuote),
+        SubscriptionKind::Bolt12MeltQuote => Ok(NativeQuoteSubscriptionKind::Bolt12MeltQuote),
+        SubscriptionKind::OnchainMintQuote => Ok(NativeQuoteSubscriptionKind::OnchainMintQuote),
+        SubscriptionKind::OnchainMeltQuote => Ok(NativeQuoteSubscriptionKind::OnchainMeltQuote),
+        SubscriptionKind::CustomMintQuote(method) => {
+            Ok(NativeQuoteSubscriptionKind::CustomMintQuote(method))
+        }
+        SubscriptionKind::CustomMeltQuote(method) => {
+            Ok(NativeQuoteSubscriptionKind::CustomMeltQuote(method))
+        }
+        SubscriptionKind::ProofState => {
+            Err("Use subscribe_to_proof_states for ProofState subscriptions".to_string())
         }
     }
 }
@@ -337,17 +387,45 @@ pub struct QuoteNotification {
     pub payload: QuotePayload,
 }
 
-#[cfg(all(not(feature = "cashu_native"), target_arch = "wasm32"))]
+#[cfg(any(all(not(feature = "cashu_native"), target_arch = "wasm32"), test))]
 #[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
 pub struct QuotePayload {
     #[serde(default)]
     pub quote: Option<String>,
-    pub state: String,
+    #[serde(default)]
+    pub state: Option<String>,
     #[serde(default)]
     pub expiry: Option<u64>,
     #[serde(default)]
     pub paid: Option<bool>,
+    #[serde(default)]
+    pub amount_paid: Option<u64>,
+    #[serde(default)]
+    pub amount_issued: Option<u64>,
+}
+
+#[cfg(any(all(not(feature = "cashu_native"), target_arch = "wasm32"), test))]
+impl QuotePayload {
+    fn to_quote_status(&self) -> QuoteStatus {
+        if let Some(state) = self.state.as_deref() {
+            return QuoteStatus::from(state);
+        }
+        if let (Some(paid), Some(issued)) = (self.amount_paid, self.amount_issued) {
+            return if paid > issued {
+                QuoteStatus::Paid
+            } else if issued > 0 {
+                QuoteStatus::Issued
+            } else {
+                QuoteStatus::Unpaid
+            };
+        }
+        match self.paid {
+            Some(true) => QuoteStatus::Paid,
+            Some(false) => QuoteStatus::Unpaid,
+            None => QuoteStatus::Unknown("MISSING_STATE".to_string()),
+        }
+    }
 }
 
 #[cfg(all(not(feature = "cashu_native"), target_arch = "wasm32"))]
@@ -515,6 +593,10 @@ pub async fn subscribe_to_quote(
     quote_id: String,
     kind: SubscriptionKind,
 ) -> Result<WsSubscription<QuoteStatus>, String> {
+    if matches!(kind, SubscriptionKind::ProofState) {
+        return Err("Use subscribe_to_proof_states for ProofState subscriptions".to_string());
+    }
+    let kind_str = kind.wire_kind()?;
     let (tx, rx) = mpsc::channel(16);
     let ws_url = mint_url_to_ws(&mint_url)?;
     let sub_id = uuid::Uuid::new_v4().to_string();
@@ -524,7 +606,6 @@ pub async fn subscribe_to_quote(
     let sub_id_for_onopen = sub_id.clone();
     let quote_id_for_onopen = quote_id.clone();
     let mint_url_for_onopen = mint_url.clone();
-    let kind_str = kind.as_str().to_string();
     let onopen_callback = Closure::wrap(Box::new(move |_: web_sys::Event| {
         log::info!("WebSocket connected to {}", mint_url_for_onopen);
         with_ws_connections(|connections| {
@@ -562,7 +643,7 @@ pub async fn subscribe_to_quote(
             match serde_json::from_str::<WsMessage>(&text) {
                 Ok(WsMessage::Notification { params, .. }) => {
                     if params.sub_id == sub_id_for_msg {
-                        let status = QuoteStatus::from(params.payload.state.as_str());
+                        let status = params.payload.to_quote_status();
                         if let Err(e) = tx_for_msg.try_send(status) {
                             log::warn!(
                                 "Channel full, dropping quote status update for {}: {:?}",
@@ -639,15 +720,9 @@ pub async fn subscribe_to_quote(
     quote_id: String,
     kind: SubscriptionKind,
 ) -> Result<WsSubscription<QuoteStatus>, String> {
-    let is_mint_quote = match kind {
-        SubscriptionKind::Bolt11MintQuote => true,
-        SubscriptionKind::Bolt11MeltQuote => false,
-        SubscriptionKind::ProofState => {
-            return Err("Use subscribe_to_proof_states for ProofState subscriptions".to_string());
-        }
-    };
+    let native_kind = to_native_quote_kind(kind)?;
     let (mut inner_rx, inner_cancel) =
-        engine_client::subscribe_quote_native(&mint_url, quote_id.clone(), is_mint_quote).await?;
+        engine_client::subscribe_quote_native(&mint_url, quote_id.clone(), native_kind).await?;
 
     let (tx, rx) = mpsc::channel(16);
     let (cancel_tx, mut cancel_rx) = oneshot::channel();
@@ -736,7 +811,9 @@ pub async fn subscribe_to_proof_states(
             jsonrpc: "2.0",
             method: "subscribe",
             params: SubscribeParams {
-                kind: SubscriptionKind::ProofState.as_str().to_string(),
+                kind: SubscriptionKind::ProofState
+                    .wire_kind()
+                    .unwrap_or_else(|_| "proof_state".to_string()),
                 sub_id: sub_id_for_onopen.clone(),
                 filters: y_values_clone.clone(),
             },
@@ -1080,5 +1157,107 @@ mod tests {
         let (detached, empty) = detach_subscription(&mut connections, mint, "sub-a");
         assert!(detached.is_none());
         assert!(empty);
+    }
+
+    #[test]
+    fn subscription_kind_wire_strings_cover_bolt11_bolt12_onchain_and_custom() {
+        assert_eq!(
+            SubscriptionKind::Bolt11MintQuote.wire_kind().unwrap(),
+            "bolt11_mint_quote"
+        );
+        assert_eq!(
+            SubscriptionKind::Bolt11MeltQuote.wire_kind().unwrap(),
+            "bolt11_melt_quote"
+        );
+        assert_eq!(
+            SubscriptionKind::Bolt12MintQuote.wire_kind().unwrap(),
+            "bolt12_mint_quote"
+        );
+        assert_eq!(
+            SubscriptionKind::Bolt12MeltQuote.wire_kind().unwrap(),
+            "bolt12_melt_quote"
+        );
+        assert_eq!(
+            SubscriptionKind::OnchainMintQuote.wire_kind().unwrap(),
+            "onchain_mint_quote"
+        );
+        assert_eq!(
+            SubscriptionKind::OnchainMeltQuote.wire_kind().unwrap(),
+            "onchain_melt_quote"
+        );
+        assert_eq!(
+            SubscriptionKind::CustomMintQuote("voucher".to_string())
+                .wire_kind()
+                .unwrap(),
+            "voucher_mint_quote"
+        );
+        assert_eq!(
+            SubscriptionKind::CustomMeltQuote("voucher_melt_quote".to_string())
+                .wire_kind()
+                .unwrap(),
+            "voucher_melt_quote"
+        );
+        assert_eq!(
+            SubscriptionKind::ProofState.wire_kind().unwrap(),
+            "proof_state"
+        );
+        assert!(
+            SubscriptionKind::CustomMintQuote(" ".to_string())
+                .wire_kind()
+                .is_err()
+        );
+        assert!(
+            SubscriptionKind::CustomMeltQuote("_melt_quote".to_string())
+                .wire_kind()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn quote_payload_maps_bolt11_state_and_bolt12_onchain_amount_progress() {
+        let bolt11: QuotePayload =
+            serde_json::from_str(r#"{"quote":"q1","state":"PAID"}"#).unwrap();
+        assert_eq!(bolt11.to_quote_status(), QuoteStatus::Paid);
+
+        // BOLT12 & NUT-30 on-chain mint notifications omit `state` and report amount_paid / amount_issued.
+        let b12_unpaid: QuotePayload =
+            serde_json::from_str(r#"{"quote":"q2","amount_paid":0,"amount_issued":0}"#).unwrap();
+        assert_eq!(b12_unpaid.to_quote_status(), QuoteStatus::Unpaid);
+
+        let onchain_paid: QuotePayload =
+            serde_json::from_str(r#"{"quote":"q3","amount_paid":5000,"amount_issued":0}"#).unwrap();
+        assert_eq!(onchain_paid.to_quote_status(), QuoteStatus::Paid);
+
+        let onchain_issued: QuotePayload =
+            serde_json::from_str(r#"{"quote":"q4","amount_paid":5000,"amount_issued":5000}"#)
+                .unwrap();
+        assert_eq!(onchain_issued.to_quote_status(), QuoteStatus::Issued);
+    }
+
+    #[cfg(feature = "cashu_native")]
+    #[test]
+    fn native_quote_kind_maps_all_quote_variants_and_rejects_proof_state() {
+        use nostrblue_cashu_engine::ws_native::NativeQuoteSubscriptionKind;
+        assert_eq!(
+            to_native_quote_kind(SubscriptionKind::Bolt12MintQuote).unwrap(),
+            NativeQuoteSubscriptionKind::Bolt12MintQuote
+        );
+        assert_eq!(
+            to_native_quote_kind(SubscriptionKind::Bolt12MeltQuote).unwrap(),
+            NativeQuoteSubscriptionKind::Bolt12MeltQuote
+        );
+        assert_eq!(
+            to_native_quote_kind(SubscriptionKind::OnchainMintQuote).unwrap(),
+            NativeQuoteSubscriptionKind::OnchainMintQuote
+        );
+        assert_eq!(
+            to_native_quote_kind(SubscriptionKind::OnchainMeltQuote).unwrap(),
+            NativeQuoteSubscriptionKind::OnchainMeltQuote
+        );
+        assert_eq!(
+            to_native_quote_kind(SubscriptionKind::CustomMintQuote("custom".to_string())).unwrap(),
+            NativeQuoteSubscriptionKind::CustomMintQuote("custom".to_string())
+        );
+        assert!(to_native_quote_kind(SubscriptionKind::ProofState).is_err());
     }
 }

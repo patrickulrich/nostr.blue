@@ -11,7 +11,10 @@ use nostrblue_protocol::format::truncate_pubkey;
 use nostrblue_protocol::marmot_types::DecryptedMarmotMessage;
 use nostrblue_shared_ui::components::{Modal, ModalSize, UserAvatar};
 
-use super::message_index::{EditEntry, ReactionEntry, format_event_inspector_json};
+use super::media_attachment::MarmotMediaAttachmentView;
+use super::message_index::{
+    EditEntry, ReactionEntry, format_event_inspector_json, format_message_datetime,
+};
 
 #[component]
 pub fn EventInspectorModal(
@@ -83,7 +86,7 @@ pub fn EditHistoryModal(
                 div { class: "rounded-xl border border-border bg-muted/40 p-3 space-y-1",
                     div { class: "flex items-center justify-between text-[11px] text-muted-foreground",
                         span { class: "font-semibold", "Original" }
-                        span { "{original_ts}" }
+                        span { "{format_message_datetime(original_ts)}" }
                     }
                     p { class: "text-sm text-foreground whitespace-pre-wrap break-words",
                         "{original_content}"
@@ -95,7 +98,7 @@ pub fn EditHistoryModal(
                         class: "rounded-xl border border-border bg-card p-3 space-y-1",
                         div { class: "flex items-center justify-between text-[11px] text-muted-foreground",
                             span { class: "font-semibold", "Revision {i + 1}" }
-                            span { "{edit.created_at}" }
+                            span { "{format_message_datetime(edit.created_at)}" }
                         }
                         p { class: "text-sm text-foreground whitespace-pre-wrap break-words",
                             "{edit.content}"
@@ -109,7 +112,9 @@ pub fn EditHistoryModal(
 
 #[component]
 pub fn ReactionDetailsModal(
+    group_id: String,
     reactions: Vec<ReactionEntry>,
+    #[props(default = false)] withhold_remote: bool,
     on_close: EventHandler<()>,
 ) -> Element {
     let open = use_signal(|| true);
@@ -151,7 +156,16 @@ pub fn ReactionDetailsModal(
                                         }
                                         span { class: "text-sm font-medium text-foreground truncate", "{name}" }
                                     }
-                                    span { class: "text-base shrink-0", "{display_emoji}" }
+                                    if let Some(imeta) = rxn.custom_imeta.clone() {
+                                        MarmotMediaAttachmentView {
+                                            group_id: group_id.clone(),
+                                            attachment: imeta,
+                                            compact_emoji: true,
+                                            withhold_remote,
+                                        }
+                                    } else {
+                                        span { class: "text-base shrink-0", "{display_emoji}" }
+                                    }
                                 }
                             }
                         }

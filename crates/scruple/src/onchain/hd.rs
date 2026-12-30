@@ -4,6 +4,8 @@
 //! - Even indices (`0, 2, 4, ...`) = external receive addresses
 //! - Odd indices (`1, 3, 5, ...`) = internal change addresses
 //! - Discovery gap limit = 20 consecutive unused addresses per chain.
+//! - SIP-0003 sub-seeds: a 64-byte `sub_seed` derived via `scruple_cash_core::subseed::derive_sub_seed`
+//!   replaces `master_seed` directly in every L1 receive/change and multisig derivation.
 
 use scruple_cash_core::{
     address_hash_from_pubkey, derive_child_seed, format_address_bech32m, generate_keypair_from_seed,
@@ -132,6 +134,39 @@ mod tests {
             hex::encode(pk_ms12),
             "32e7d19b4d7edfe05b527f2e53238b3b4d1b664c46e116091e582b888e7261fb9a2e59608205a20a2e6004c1980e1bbce36472d990d0bba299c495a2dca593af1a191777deb15083027f1701aba27baae12d05",
             "scruple-ms-hd-v1 (account=1, index=2) golden pubkey drifted!"
+        );
+    }
+
+    #[test]
+    fn sip0003_subseed_l1_derivation_matches_golden_vector_and_isolates_compartments() {
+        use scruple_cash_core::subseed::derive_sub_seed;
+
+        let master = [0x11u8; 64];
+        let sub1 = derive_sub_seed(&master, 1).unwrap();
+        let sub2 = derive_sub_seed(&master, 2).unwrap();
+
+        // SIP-0003 §3.6 Vector A normative L1 child seed at index 0 for subseed slot 1.
+        assert_eq!(
+            hex::encode(derive_child_seed(&sub1, 0)),
+            "49e7a30ec8b397aec61f3fe1cab286ef4e95871d1c8edf98c5d49e0d04bbb44c"
+        );
+
+        let (root_rx0, root_pk0, _, _) = derive_l1_keypair(&master, Network::Mainnet, 0);
+        let (sub1_rx0, sub1_pk0, _, _) = derive_l1_keypair(&sub1, Network::Mainnet, 0);
+        let (sub2_rx0, sub2_pk0, _, _) = derive_l1_keypair(&sub2, Network::Mainnet, 0);
+
+        assert_ne!(root_rx0.address, sub1_rx0.address);
+        assert_ne!(root_rx0.address, sub2_rx0.address);
+        assert_ne!(sub1_rx0.address, sub2_rx0.address);
+        assert_ne!(root_pk0, sub1_pk0);
+        assert_ne!(sub1_pk0, sub2_pk0);
+        assert_ne!(
+            derive_multisig_pubkey(&master, 0, 0),
+            derive_multisig_pubkey(&sub1, 0, 0)
+        );
+        assert_ne!(
+            derive_multisig_pubkey(&sub1, 0, 0),
+            derive_multisig_pubkey(&sub2, 0, 0)
         );
     }
 }

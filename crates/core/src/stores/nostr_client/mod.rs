@@ -116,7 +116,8 @@ pub use fetching::{
     fetch_radio_events_split, fetch_radio_events_targeted_only, fetch_radio_search_events,
     fetch_nest_events,
     fetch_topic_events, parse_metadata_content, query_db, query_db_multi, query_db_with_client,
-    sync_filter_with_relays_deduped, RelayPageOutcome,
+    sync_filter_with_relays_deduped, sync_filter_with_relays_provenance, RelayPageOutcome,
+    RelaySyncProvenance,
 };
 #[cfg(feature = "nests")]
 pub use fetching::query_nest_db_cache;
@@ -145,9 +146,9 @@ pub use reactions::{
     publish_reaction_tracked, publish_reaction_with_target_tracked,
 };
 pub use relay_publishing::{
-    broadcast_presigned_event, publish_vanish_request_scoped, send_presigned_event_confirmed,
-    send_presigned_event_confirmed_classified, send_presigned_event_confirmed_with_timeout,
-    ClassifiedPublishResult, RelayDeliveryOutcome,
+    broadcast_presigned_event, publish_vanish_request_scoped, resolve_effective_relay_urls,
+    send_presigned_event_confirmed, send_presigned_event_confirmed_classified,
+    send_presigned_event_confirmed_with_timeout, ClassifiedPublishResult, RelayDeliveryOutcome,
 };
 pub use reposts::{delete_repost, publish_repost, publish_repost_for_event_tracked};
 pub use signals::{

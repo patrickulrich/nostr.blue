@@ -26,10 +26,26 @@ export function nbChatDistanceFromBottom(elementId) {
     if (!el) return 0;
     return Math.max(0, el.scrollHeight - el.scrollTop - el.clientHeight);
 }
+
+export function nbChatScrollHeight(elementId) {
+    const el = document.getElementById(elementId);
+    return el ? el.scrollHeight : 0;
+}
+
+export function nbChatPreserveScrollOnPrepend(elementId, prevScrollHeight) {
+    const el = document.getElementById(elementId);
+    if (!el || prevScrollHeight <= 0) return;
+    const delta = el.scrollHeight - prevScrollHeight;
+    if (delta > 0) {
+        el.scrollTop = el.scrollTop + delta;
+    }
+}
 "#)]
 extern "C" {
     fn nbChatScrollToBottom(element_id: &str, smooth: bool) -> bool;
     fn nbChatDistanceFromBottom(element_id: &str) -> f64;
+    fn nbChatScrollHeight(element_id: &str) -> f64;
+    fn nbChatPreserveScrollOnPrepend(element_id: &str, prev_scroll_height: f64);
 }
 
 /// Format a unix timestamp (seconds) into a human-friendly chat day divider
@@ -88,6 +104,12 @@ pub fn ChatTimeline(
     room_key: String,
     /// Current rendered message count (used to trigger bottom stickiness & unseen indicator).
     message_count: usize,
+    /// Optional identifier of the newest (bottom-most) message in the timeline.
+    /// When provided, prepending earlier pages (`on_load_older`) keeps `tail_key`
+    /// unchanged so `unseen_below` is never falsely incremented and scroll offset
+    /// stays anchored.
+    #[props(default)]
+    tail_key: Option<String>,
     /// Whether initial history is still loading.
     #[props(default = false)]
     loading: bool,
@@ -116,16 +138,20 @@ pub fn ChatTimeline(
     let mut show_jump_pill = use_signal(|| false);
     let mut unseen_below = use_signal(|| 0usize);
     let mut prev_count = use_signal(|| 0usize);
+    let mut prev_tail_key: Signal<Option<String>> = use_signal(|| tail_key.clone());
+    let mut prepend_scroll_height = use_signal(|| 0.0f64);
     let scroll_guard = use_stale_guard();
 
     let mut last_room_key = use_signal(|| room_key.clone());
 
     // Reset stickiness on room switch and auto-scroll when room, container ID,
-    // or message count changes (ensures switching between rooms that happen to
-    // have the same message count still scrolls cleanly to the latest message).
+    // message count, or tail_key changes (ensures switching between rooms that
+    // happen to have the same message count still scrolls cleanly to latest,
+    // while prepending older history preserves scroll offset without bumping
+    // `unseen_below`).
     use_effect(use_reactive(
-        (&room_key, &container_id, &message_count),
-        move |(rk, cid, count)| {
+        (&room_key, &container_id, &message_count, &tail_key),
+        move |(rk, cid, count, cur_tail)| {
             let room_changed = *last_room_key.peek() != rk;
             if room_changed {
                 last_room_key.set(rk);
@@ -133,11 +159,36 @@ pub fn ChatTimeline(
                 show_jump_pill.set(false);
                 unseen_below.set(0);
                 prev_count.set(0);
+                prev_tail_key.set(None);
+                prepend_scroll_height.set(0.0);
                 let _ = scroll_guard.bump();
             }
             let prev = *prev_count.peek();
+            let prev_tail = prev_tail_key.peek().clone();
             prev_count.set(count);
+            prev_tail_key.set(cur_tail.clone());
             if count == 0 {
+                return;
+            }
+            // Prepend detection: count grew while newest message (`tail_key`)
+            // remained identical to the prior tail (older messages prepended above).
+            let is_prepend = !room_changed
+                && count > prev
+                && cur_tail.is_some()
+                && cur_tail == prev_tail;
+            let saved_height = *prepend_scroll_height.peek();
+            if is_prepend {
+                prepend_scroll_height.set(0.0);
+                let stamp = scroll_guard.bump();
+                spawn(async move {
+                    crate::platform::timer::sleep_ms(20).await;
+                    if scroll_guard.is_stale(stamp) {
+                        return;
+                    }
+                    if saved_height > 0.0 {
+                        preserve_scroll_on_prepend(&cid, saved_height).await;
+                    }
+                });
                 return;
             }
             let stamp = scroll_guard.bump();
@@ -219,16 +270,28 @@ pub fn ChatTimeline(
                     if has_more {
                         div { class: "flex justify-center pb-3 pt-1",
                             if let Some(handler) = on_load_older {
-                                button {
-                                    r#type: "button",
-                                    disabled: loading_more,
-                                    class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border border-border/70 bg-card hover:bg-accent text-xs font-medium text-muted-foreground hover:text-foreground transition cursor-pointer disabled:opacity-50",
-                                    onclick: move |_| handler.call(()),
-                                    if loading_more {
-                                        span { class: "inline-block w-3.5 h-3.5 border-2 border-current border-t-transparent rounded-full animate-spin" }
-                                        span { "Loading earlier messages…" }
-                                    } else {
-                                        span { "Load earlier messages" }
+                                {
+                                    let cid_pre = container_id.clone();
+                                    rsx! {
+                                        button {
+                                            r#type: "button",
+                                            disabled: loading_more,
+                                            class: "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border border-border/70 bg-card hover:bg-accent text-xs font-medium text-muted-foreground hover:text-foreground transition cursor-pointer disabled:opacity-50",
+                                            onclick: move |_| {
+                                                let cid = cid_pre.clone();
+                                                spawn(async move {
+                                                    let h = measure_scroll_height(&cid).await;
+                                                    prepend_scroll_height.set(h);
+                                                    handler.call(());
+                                                });
+                                            },
+                                            if loading_more {
+                                                span { class: "inline-block w-3.5 h-3.5 border-2 border-current border-t-transparent rounded-full animate-spin" }
+                                                span { "Loading earlier messages…" }
+                                            } else {
+                                                span { "Load earlier messages" }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -301,6 +364,40 @@ async fn scroll_to_bottom(element_id: &str, smooth: bool) {
                 "(() => {{ const el = document.getElementById({escaped}); if (el) el.scrollTop = el.scrollHeight; }})()"
             )
         };
+        let _ = document::eval(&script).await;
+    }
+}
+
+async fn measure_scroll_height(element_id: &str) -> f64 {
+    #[cfg(feature = "web")]
+    {
+        nbChatScrollHeight(element_id)
+    }
+    #[cfg(not(feature = "web"))]
+    {
+        let escaped = serde_json::to_string(element_id).unwrap_or_else(|_| "\"\"".to_string());
+        let script = format!(
+            "return (() => {{ const el = document.getElementById({escaped}); return el ? el.scrollHeight : 0; }})()"
+        );
+        document::eval(&script)
+            .await
+            .ok()
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0)
+    }
+}
+
+async fn preserve_scroll_on_prepend(element_id: &str, prev_height: f64) {
+    #[cfg(feature = "web")]
+    {
+        nbChatPreserveScrollOnPrepend(element_id, prev_height);
+    }
+    #[cfg(not(feature = "web"))]
+    {
+        let escaped = serde_json::to_string(element_id).unwrap_or_else(|_| "\"\"".to_string());
+        let script = format!(
+            "(() => {{ const el = document.getElementById({escaped}); if (!el) return; const d = el.scrollHeight - {prev_height}; if (d > 0) el.scrollTop += d; }})()"
+        );
         let _ = document::eval(&script).await;
     }
 }

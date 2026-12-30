@@ -538,6 +538,21 @@ pub fn WalletHub(
             }
             navigate_hub(WalletAssetTab::Scruple, None);
         }
+        #[cfg(feature = "scruple")]
+        UniversalWalletInput::ScrupleMultisigQr { raw_payload, kind } => {
+            scruple_prefill.set(Some(ScruplePrefillAction::HandleMultisigQr {
+                raw_payload,
+                kind,
+            }));
+            navigate_hub(WalletAssetTab::Scruple, None);
+        }
+        #[cfg(feature = "scruple")]
+        UniversalWalletInput::ScrupleSubSeedToken { raw_token, .. } => {
+            scruple_prefill.set(Some(ScruplePrefillAction::ImportSubSeedToken {
+                raw_token,
+            }));
+            navigate_hub(WalletAssetTab::Scruple, None);
+        }
         _ => {}
     });
 

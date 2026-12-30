@@ -9,7 +9,7 @@ use dioxus::prelude::*;
 use super::{
     ScrupleActivityTab, ScrupleBalanceHero, ScrupleHomeTab, ScrupleMoveTab,
     ScruplePayCheckoutModal, ScruplePrefillAction, ScrupleQrScanModal, ScrupleSavingTab,
-    ScrupleSettingsTab, ScrupleSetupCard, ScrupleSpendingTab,
+    ScrupleSettingsTab, ScrupleSetupCard, ScrupleSpendingTab, SubSeedBanner,
 };
 use crate::components::icons::{RefreshIcon, SettingsIcon};
 use crate::stores::scruple::{
@@ -169,10 +169,12 @@ pub fn ScrupleWalletWorkspace(
             | ScruplePrefillAction::OpenSpendingReceive
             | ScruplePrefillAction::ReceiveEcashToken(_)
             | ScruplePrefillAction::PayEcashRequest { .. } => ScrupleWalletTab::Spending,
-            ScruplePrefillAction::PayL1Request { .. } => ScrupleWalletTab::Saving,
+            ScruplePrefillAction::PayL1Request { .. }
+            | ScruplePrefillAction::HandleMultisigQr { .. } => ScrupleWalletTab::Saving,
             ScruplePrefillAction::OpenMoveDeposit
             | ScruplePrefillAction::OpenMoveWithdraw { .. } => ScrupleWalletTab::Move,
-            ScruplePrefillAction::JoinMintUrl(_) => ScrupleWalletTab::Settings,
+            ScruplePrefillAction::JoinMintUrl(_)
+            | ScruplePrefillAction::ImportSubSeedToken { .. } => ScrupleWalletTab::Settings,
             ScruplePrefillAction::OpenScruplePayCheckout { .. } => ScrupleWalletTab::Home,
         };
         prefill_action.set(Some(action));
@@ -204,10 +206,12 @@ pub fn ScrupleWalletWorkspace(
                     | ScruplePrefillAction::OpenSpendingReceive
                     | ScruplePrefillAction::ReceiveEcashToken(_)
                     | ScruplePrefillAction::PayEcashRequest { .. } => ScrupleWalletTab::Spending,
-                    ScruplePrefillAction::PayL1Request { .. } => ScrupleWalletTab::Saving,
+                    ScruplePrefillAction::PayL1Request { .. }
+                    | ScruplePrefillAction::HandleMultisigQr { .. } => ScrupleWalletTab::Saving,
                     ScruplePrefillAction::OpenMoveDeposit
                     | ScruplePrefillAction::OpenMoveWithdraw { .. } => ScrupleWalletTab::Move,
-                    ScruplePrefillAction::JoinMintUrl(_) => ScrupleWalletTab::Settings,
+                    ScruplePrefillAction::JoinMintUrl(_)
+                    | ScruplePrefillAction::ImportSubSeedToken { .. } => ScrupleWalletTab::Settings,
                     ScruplePrefillAction::OpenScruplePayCheckout { .. } => ScrupleWalletTab::Home,
                 };
                 if *local_tab.peek() != dest {
@@ -227,17 +231,19 @@ pub fn ScrupleWalletWorkspace(
             return;
         }
         last_handled_uri.set(Some(raw.clone()));
-        use nostrblue_protocol::scruple_uri::{parse_scruple_input, ParsedScrupleInput};
-        match parse_scruple_input(&raw) {
-            Ok(ParsedScrupleInput::EcashToken { raw_token }) => {
+        use nostrblue_protocol::scruple_uri::{
+            parse_scruple_qr_input, ParsedScrupleInput, ParsedScrupleQrInput,
+        };
+        match parse_scruple_qr_input(&raw) {
+            Ok(ParsedScrupleQrInput::Payment(ParsedScrupleInput::EcashToken { raw_token })) => {
                 route_prefill.call(ScruplePrefillAction::ReceiveEcashToken(raw_token));
             }
-            Ok(ParsedScrupleInput::EcashPaymentRequest {
+            Ok(ParsedScrupleQrInput::Payment(ParsedScrupleInput::EcashPaymentRequest {
                 fed_id,
                 amount_grains,
                 mint_url,
                 memo,
-            }) => {
+            })) => {
                 route_prefill.call(ScruplePrefillAction::PayEcashRequest {
                     fed_id,
                     amount_grains,
@@ -245,30 +251,36 @@ pub fn ScrupleWalletWorkspace(
                     memo,
                 });
             }
-            Ok(ParsedScrupleInput::L1PaymentRequest {
+            Ok(ParsedScrupleQrInput::Payment(ParsedScrupleInput::L1PaymentRequest {
                 address,
                 amount_grains,
                 memo,
-            }) => {
+            })) => {
                 route_prefill.call(ScruplePrefillAction::PayL1Request {
                     address,
                     amount_grains,
                     memo,
                 });
             }
-            Ok(ParsedScrupleInput::ScruplePayCheckoutUrl {
+            Ok(ParsedScrupleQrInput::Payment(ParsedScrupleInput::ScruplePayCheckoutUrl {
                 origin,
                 invoice_id,
                 raw_url,
-            }) => {
+            })) => {
                 route_prefill.call(ScruplePrefillAction::OpenScruplePayCheckout {
                     origin,
                     invoice_id,
                     raw_url,
                 });
             }
-            Ok(ParsedScrupleInput::MintGatewayUrl { url }) => {
+            Ok(ParsedScrupleQrInput::Payment(ParsedScrupleInput::MintGatewayUrl { url })) => {
                 route_prefill.call(ScruplePrefillAction::JoinMintUrl(url));
+            }
+            Ok(ParsedScrupleQrInput::MultisigQr { raw_payload, kind }) => {
+                route_prefill.call(ScruplePrefillAction::HandleMultisigQr { raw_payload, kind });
+            }
+            Ok(ParsedScrupleQrInput::SubSeedToken { raw_token, .. }) => {
+                route_prefill.call(ScruplePrefillAction::ImportSubSeedToken { raw_token });
             }
             Err(e) => {
                 log::warn!("Ignored invalid Scruple deep-link URI: {e}");
@@ -347,6 +359,10 @@ pub fn ScrupleWalletWorkspace(
                             if is_syncing { "Syncing…" } else { "Sync" }
                         }
                     }
+                }
+
+                SubSeedBanner {
+                    on_open_settings: move |_| switch_tab(ScrupleWalletTab::Settings),
                 }
 
                 ScrupleBalanceHero {

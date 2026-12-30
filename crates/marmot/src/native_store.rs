@@ -15,7 +15,8 @@ use nostrblue_protocol::marmot_types::{
     DecryptedMarmotMessage, LoadedMarmotPartitions, StoragePartitionOp,
 };
 use rusqlite::{Connection, TransactionBehavior, params};
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
 const AAD_PREFIX: &str = "nostrblue:marmot-mdk-v1:";
@@ -52,6 +53,8 @@ pub struct NativeMarmotStore {
     conn: Connection,
     account_pubkey_hex: String,
     dek: Zeroizing<[u8; 32]>,
+    db_path: Option<PathBuf>,
+    last_committed_seq: HashMap<String, u64>,
 }
 
 impl NativeMarmotStore {
@@ -124,6 +127,8 @@ impl NativeMarmotStore {
             conn,
             account_pubkey_hex: account_pubkey_hex.to_ascii_lowercase(),
             dek: Zeroizing::new(dek),
+            db_path: Some(path.to_path_buf()),
+            last_committed_seq: HashMap::new(),
         })
     }
 
@@ -148,14 +153,27 @@ impl NativeMarmotStore {
                  nonce BLOB NOT NULL,
                  ciphertext BLOB NOT NULL,
                  PRIMARY KEY (group_id, event_id)
-             );",
+             );
+             CREATE INDEX IF NOT EXISTS idx_chat_messages_group_time
+                 ON chat_messages (group_id, created_at ASC);
+             CREATE INDEX IF NOT EXISTS idx_chat_messages_expires
+                 ON chat_messages (expires_at) WHERE expires_at IS NOT NULL;",
         )
         .map_err(|e| format!("Failed initializing in-memory Marmot SQLite schema: {e}"))?;
         Ok(Self {
             conn,
             account_pubkey_hex: account_pubkey_hex.to_ascii_lowercase(),
             dek: Zeroizing::new(dek),
+            db_path: None,
+            last_committed_seq: HashMap::new(),
         })
+    }
+
+    fn enforce_sidecars_if_file_backed(&self) {
+        #[cfg(unix)]
+        if let Some(ref path) = self.db_path {
+            enforce_sqlite_sidecar_modes(path);
+        }
     }
 
     pub fn account_pubkey_hex(&self) -> &str {
@@ -230,7 +248,9 @@ impl NativeMarmotStore {
         Ok(loaded)
     }
 
-    /// Atomically commit all dirty `StoragePartitionOp`s inside one `BEGIN IMMEDIATE` transaction.
+    /// Atomically commit all dirty `StoragePartitionOp`s inside one `BEGIN IMMEDIATE` transaction,
+    /// dropping any stale full-partition op whose non-zero `export_seq` was superseded by a
+    /// newer committed write for the same partition key.
     pub fn apply_partition_ops(
         &mut self,
         ops: &[StoragePartitionOp],
@@ -241,9 +261,20 @@ impl NativeMarmotStore {
         }
         let mut prepared_puts: Vec<(String, [u8; 12], Vec<u8>)> = Vec::new();
         let mut prepared_deletes: Vec<String> = Vec::new();
+        let mut seq_advances: Vec<(String, u64)> = Vec::new();
         for op in ops {
+            let pkey = op.partition_key();
+            let seq = op.export_seq();
+            if seq > 0
+                && self
+                    .last_committed_seq
+                    .get(&pkey)
+                    .is_some_and(|&prev| seq <= prev)
+            {
+                continue;
+            }
             match op {
-                StoragePartitionOp::PutAccount { bytes_b64 } => {
+                StoragePartitionOp::PutAccount { bytes_b64, .. } => {
                     let raw = BASE64_STANDARD
                         .decode(bytes_b64.as_bytes())
                         .map_err(|e| format!("Invalid account partition base64: {e}"))?;
@@ -253,33 +284,41 @@ impl NativeMarmotStore {
                 StoragePartitionOp::PutGroup {
                     group_id_hex,
                     bytes_b64,
+                    ..
                 } => {
                     let raw = BASE64_STANDARD
                         .decode(bytes_b64.as_bytes())
                         .map_err(|e| format!("Invalid group partition base64: {e}"))?;
-                    let pkey = format!("{GROUP_PARTITION_PREFIX}{group_id_hex}");
-                    let (nonce, ct) = self.seal(&pkey, &raw)?;
-                    prepared_puts.push((pkey, nonce, ct));
+                    let key = format!("{GROUP_PARTITION_PREFIX}{group_id_hex}");
+                    let (nonce, ct) = self.seal(&key, &raw)?;
+                    prepared_puts.push((key, nonce, ct));
                 }
-                StoragePartitionOp::DeleteGroup { group_id_hex } => {
+                StoragePartitionOp::DeleteGroup { group_id_hex, .. } => {
                     prepared_deletes.push(format!("{GROUP_PARTITION_PREFIX}{group_id_hex}"));
                 }
                 StoragePartitionOp::PutGroupAnchors {
                     group_id_hex,
                     bytes_b64,
+                    ..
                 } => {
                     let raw = BASE64_STANDARD
                         .decode(bytes_b64.as_bytes())
                         .map_err(|e| format!("Invalid group anchors partition base64: {e}"))?;
-                    let pkey = format!("{GROUP_ANCHORS_PARTITION_PREFIX}{group_id_hex}");
-                    let (nonce, ct) = self.seal(&pkey, &raw)?;
-                    prepared_puts.push((pkey, nonce, ct));
+                    let key = format!("{GROUP_ANCHORS_PARTITION_PREFIX}{group_id_hex}");
+                    let (nonce, ct) = self.seal(&key, &raw)?;
+                    prepared_puts.push((key, nonce, ct));
                 }
-                StoragePartitionOp::DeleteGroupAnchors { group_id_hex } => {
+                StoragePartitionOp::DeleteGroupAnchors { group_id_hex, .. } => {
                     prepared_deletes
                         .push(format!("{GROUP_ANCHORS_PARTITION_PREFIX}{group_id_hex}"));
                 }
             }
+            if seq > 0 {
+                seq_advances.push((pkey, seq));
+            }
+        }
+        if prepared_puts.is_empty() && prepared_deletes.is_empty() {
+            return Ok(());
         }
 
         let tx = self
@@ -304,6 +343,13 @@ impl NativeMarmotStore {
         }
         tx.commit()
             .map_err(|e| format!("Failed committing Marmot partition tx: {e}"))?;
+        for (pkey, seq) in seq_advances {
+            let entry = self.last_committed_seq.entry(pkey).or_insert(0);
+            if seq > *entry {
+                *entry = seq;
+            }
+        }
+        self.enforce_sidecars_if_file_backed();
         Ok(())
     }
 
@@ -348,7 +394,131 @@ impl NativeMarmotStore {
         }
         tx.commit()
             .map_err(|e| format!("Failed committing Marmot chat messages: {e}"))?;
+        self.enforce_sidecars_if_file_backed();
         Ok(())
+    }
+
+    /// Load at most `per_group_limit` newest decrypted timeline messages per group
+    /// so startup decrypts only recent windows instead of entire multi-year history.
+    /// Returns `(messages_asc, has_older)` keyed by `mls_group_id_hex`.
+    pub fn load_recent_chat_messages(
+        &self,
+        per_group_limit: usize,
+    ) -> Result<HashMap<String, (Vec<DecryptedMarmotMessage>, bool)>, String> {
+        let limit = per_group_limit.max(1);
+        let mut group_stmt = self
+            .conn
+            .prepare("SELECT DISTINCT group_id FROM chat_messages")
+            .map_err(|e| format!("Failed querying Marmot chat groups: {e}"))?;
+        let group_ids: Vec<String> = group_stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|e| format!("Failed mapping Marmot chat groups: {e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Failed collecting Marmot chat groups: {e}"))?;
+
+        let mut row_stmt = self
+            .conn
+            .prepare(
+                "SELECT event_id, nonce, ciphertext
+                 FROM chat_messages
+                 WHERE group_id = ?1
+                 ORDER BY created_at DESC, event_id DESC
+                 LIMIT ?2",
+            )
+            .map_err(|e| format!("Failed preparing recent Marmot message query: {e}"))?;
+
+        let fetch_limit = (limit.saturating_add(1)) as i64;
+        let mut out = HashMap::with_capacity(group_ids.len());
+        for group_id in group_ids {
+            let rows = row_stmt
+                .query_map(params![&group_id, fetch_limit], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Vec<u8>>(1)?,
+                        row.get::<_, Vec<u8>>(2)?,
+                    ))
+                })
+                .map_err(|e| format!("Failed querying recent Marmot messages for `{group_id}`: {e}"))?;
+            let mut raw_rows = Vec::new();
+            for row in rows {
+                raw_rows.push(
+                    row.map_err(|e| format!("Failed reading recent Marmot message row: {e}"))?,
+                );
+            }
+            let has_older = raw_rows.len() > limit;
+            if has_older {
+                raw_rows.truncate(limit);
+            }
+            let mut msgs = Vec::with_capacity(raw_rows.len());
+            for (event_id, nonce, ct) in raw_rows.into_iter().rev() {
+                let aad_key = format!("msg:{group_id}:{event_id}");
+                let plain = self.open_row(&aad_key, &nonce, &ct)?;
+                let msg: DecryptedMarmotMessage = serde_json::from_slice(&plain)
+                    .map_err(|e| format!("Failed decoding Marmot chat message: {e}"))?;
+                msgs.push(msg);
+            }
+            out.insert(group_id, (msgs, has_older));
+        }
+        Ok(out)
+    }
+
+    /// Paginate backwards through persisted group history strictly before
+    /// `(before_created_at, before_event_id)`. Returns `(messages_asc, has_older)`.
+    pub fn load_group_chat_messages_before(
+        &self,
+        group_id_hex: &str,
+        before_created_at: u64,
+        before_event_id: &str,
+        limit: usize,
+    ) -> Result<(Vec<DecryptedMarmotMessage>, bool), String> {
+        let limit = limit.max(1);
+        let fetch_limit = (limit.saturating_add(1)) as i64;
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT event_id, nonce, ciphertext
+                 FROM chat_messages
+                 WHERE group_id = ?1
+                   AND (created_at < ?2 OR (created_at = ?2 AND event_id < ?3))
+                 ORDER BY created_at DESC, event_id DESC
+                 LIMIT ?4",
+            )
+            .map_err(|e| format!("Failed preparing paginated Marmot message query: {e}"))?;
+        let rows = stmt
+            .query_map(
+                params![
+                    group_id_hex,
+                    before_created_at as i64,
+                    before_event_id,
+                    fetch_limit
+                ],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Vec<u8>>(1)?,
+                        row.get::<_, Vec<u8>>(2)?,
+                    ))
+                },
+            )
+            .map_err(|e| format!("Failed querying paginated Marmot messages: {e}"))?;
+        let mut raw_rows = Vec::new();
+        for row in rows {
+            raw_rows
+                .push(row.map_err(|e| format!("Failed reading paginated Marmot message row: {e}"))?);
+        }
+        let has_older = raw_rows.len() > limit;
+        if has_older {
+            raw_rows.truncate(limit);
+        }
+        let mut msgs = Vec::with_capacity(raw_rows.len());
+        for (event_id, nonce, ct) in raw_rows.into_iter().rev() {
+            let aad_key = format!("msg:{group_id_hex}:{event_id}");
+            let plain = self.open_row(&aad_key, &nonce, &ct)?;
+            let msg: DecryptedMarmotMessage = serde_json::from_slice(&plain)
+                .map_err(|e| format!("Failed decoding Marmot chat message: {e}"))?;
+            msgs.push(msg);
+        }
+        Ok((msgs, has_older))
     }
 
     /// Load all persisted decrypted timeline messages grouped by `mls_group_id_hex`.

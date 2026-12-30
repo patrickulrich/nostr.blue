@@ -1778,7 +1778,9 @@ fn BchTipNotification(event: NostrEvent) -> Element {
         crate::services::payments::btc_price::bch_sats_to_fiat(s, cur)
             .map(|v| nostrblue_protocol::nip99_commerce::format_market_price_compact(v, cur))
     });
-    let dsproof = false;
+    let dsproof = parsed_tip.as_ref().is_some_and(|p| {
+        crate::stores::bch::verifier::is_bch_tip_dsproof_flagged_tracked(&p.txid, &my_pk)
+    });
 
     rsx! {
         div { class: "px-4 py-3.5 hover:bg-accent/35 transition-colors",

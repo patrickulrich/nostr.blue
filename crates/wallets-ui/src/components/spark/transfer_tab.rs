@@ -3,7 +3,7 @@
 //! - **Send**: Unified BOLT11, Lightning Address, LNURL-pay/withdraw, Spark Address/Invoice,
 //!   and Bitcoin On-Chain L1 (including quote-locked full-drain cooperative exit with
 //!   explicit re-confirmation on fee/leaf-optimization changes).
-//! - **Receive**: BOLT11 Lightning Invoice (with automatic 5s receive polling while visible),
+//! - **Receive**: BOLT11 Lightning Invoice (with 15s fallback receive polling while visible),
 //!   Hosted Lightning Address QR, Zero-Fee Spark Address / Invoice, and Bitcoin On-Chain L1 Deposit.
 
 use dioxus::prelude::*;
@@ -12,7 +12,8 @@ use nostrblue_protocol::spark_uri::btc_explorer_tx_url;
 #[cfg(feature = "external_payment_uris")]
 use nostrblue_protocol::spark_uri::format_spark_uri;
 use nostrblue_spark::{
-    SparkOnchainSpeed, SparkParsedInput, SparkSendPreview, SparkWithdrawOutcome, SparkWithdrawQuote,
+    SparkError, SparkOnchainSpeed, SparkParsedInput, SparkPaymentStatus, SparkSendPreview,
+    SparkWithdrawOutcome, SparkWithdrawQuote,
 };
 
 use super::{format_btc_fiat, truncate_mid, SparkPrefillAction};
@@ -38,6 +39,19 @@ enum ReceiveMethodTab {
     BitcoinOnchain,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SendFeedback {
+    Completed {
+        message: String,
+        txid: Option<String>,
+    },
+    Pending {
+        message: String,
+        txid: Option<String>,
+    },
+    Error(String),
+}
+
 #[component]
 pub fn SparkTransferTab(
     mut prefill: Signal<Option<SparkPrefillAction>>,
@@ -60,11 +74,12 @@ pub fn SparkTransferTab(
     let mut parsed_dest = use_signal(|| Option::<SparkParsedInput>::None);
     let mut parse_err = use_signal(|| Option::<String>::None);
     let mut send_preview = use_signal(|| Option::<SparkSendPreview>::None);
+    let mut send_idempotency_key = use_signal(|| Option::<String>::None);
     let mut withdraw_quote = use_signal(|| Option::<SparkWithdrawQuote>::None);
     let mut reconfirm_notice = use_signal(|| Option::<String>::None);
     let mut previewing = use_signal(|| false);
     let mut sending = use_signal(|| false);
-    let mut send_feedback = use_signal(|| Option::<Result<(String, Option<String>), String>>::None);
+    let mut send_feedback = use_signal(|| Option::<SendFeedback>::None);
 
     // Receive state
     let mut recv_amount = use_signal(String::new);
@@ -88,6 +103,7 @@ pub fn SparkTransferTab(
                     if let Some(d) = maybe_dest {
                         dest_input.set(d);
                         send_preview.set(None);
+                        send_idempotency_key.set(None);
                         withdraw_quote.set(None);
                         reconfirm_notice.set(None);
                         send_feedback.set(None);
@@ -100,7 +116,7 @@ pub fn SparkTransferTab(
         }
     });
 
-    // Live 5s receive polling while the Receive panel is visible; stopped immediately when leaving.
+    // 15s fallback receive polling while the Receive panel is visible (instant push events handle normal settlement); stopped immediately when leaving.
     use_effect(move || {
         if *sub_tab.read() == TransferSubTab::Receive {
             spark::start_receive_poll();
@@ -120,6 +136,7 @@ pub fn SparkTransferTab(
             parsed_dest.set(None);
             parse_err.set(None);
             send_preview.set(None);
+            send_idempotency_key.set(None);
             withdraw_quote.set(None);
             return;
         }
@@ -258,10 +275,10 @@ pub fn SparkTransferTab(
 
                     if let Some(ref fb) = *send_feedback.read() {
                         match fb {
-                            Ok((msg, maybe_txid)) => rsx! {
+                            SendFeedback::Completed { message, txid } => rsx! {
                                 div { class: "rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-3 text-xs text-emerald-700 dark:text-emerald-300 space-y-1.5",
-                                    p { "{msg}" }
-                                    if let Some(txid) = maybe_txid {
+                                    p { "{message}" }
+                                    if let Some(txid) = txid {
                                         a {
                                             href: "{btc_explorer_tx_url(txid)}",
                                             target: "_blank",
@@ -273,7 +290,22 @@ pub fn SparkTransferTab(
                                     }
                                 }
                             },
-                            Err(err) => rsx! {
+                            SendFeedback::Pending { message, txid } => rsx! {
+                                div { class: "rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-800 dark:text-amber-300 space-y-1.5",
+                                    p { class: "font-medium", "{message}" }
+                                    if let Some(txid) = txid {
+                                        a {
+                                            href: "{btc_explorer_tx_url(txid)}",
+                                            target: "_blank",
+                                            rel: "noopener noreferrer",
+                                            class: "inline-flex items-center gap-1 font-mono underline",
+                                            "View on mempool.space ({truncate_mid(txid, 10, 8)})"
+                                            ExternalLinkIcon { class: "w-3 h-3".to_string() }
+                                        }
+                                    }
+                                }
+                            },
+                            SendFeedback::Error(err) => rsx! {
                                 div { class: "rounded-xl border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive break-words",
                                     "{err}"
                                 }
@@ -288,11 +320,12 @@ pub fn SparkTransferTab(
                         }
                         textarea {
                             class: "w-full min-h-[72px] p-2.5 rounded-xl border border-border bg-background text-xs font-mono text-foreground focus:outline-hidden focus:ring-2 focus:ring-orange-500/40",
-                            placeholder: "lnbc…, alice@breez.tips, lnurl1…, sp1…, or bc1…",
+                            placeholder: "lnbc…, alice@breez.tips, lnurl1…, spark1…, or bc1…",
                             value: "{dest_input.read()}",
                             oninput: move |evt| {
                                 dest_input.set(evt.value());
                                 send_preview.set(None);
+                                send_idempotency_key.set(None);
                                 withdraw_quote.set(None);
                                 reconfirm_notice.set(None);
                                 send_feedback.set(None);
@@ -387,6 +420,7 @@ pub fn SparkTransferTab(
                                                 onchain_speed.set(sp);
                                                 withdraw_quote.set(None);
                                                 send_preview.set(None);
+                                                send_idempotency_key.set(None);
                                             },
                                             "{lbl}"
                                         }
@@ -403,6 +437,7 @@ pub fn SparkTransferTab(
                                         withdraw_quote.set(None);
                                         reconfirm_notice.set(None);
                                         send_preview.set(None);
+                                        send_idempotency_key.set(None);
                                     },
                                 }
                                 span {
@@ -432,6 +467,7 @@ pub fn SparkTransferTab(
                                 oninput: move |evt| {
                                     amount_input.set(evt.value());
                                     send_preview.set(None);
+                                    send_idempotency_key.set(None);
                                 },
                             }
                             if let Some(sats) = parsed_amount_sats
@@ -455,7 +491,11 @@ pub fn SparkTransferTab(
                                 class: "w-full px-3 py-2 rounded-xl border border-border bg-background text-xs text-foreground",
                                 placeholder: "Optional note for recipient…",
                                 value: "{comment_input.read()}",
-                                oninput: move |evt| comment_input.set(evt.value()),
+                                oninput: move |evt| {
+                                    comment_input.set(evt.value());
+                                    send_preview.set(None);
+                                    send_idempotency_key.set(None);
+                                },
                             }
                         }
                     }
@@ -475,15 +515,48 @@ pub fn SparkTransferTab(
                                 send_feedback.set(None);
                                 spawn(async move {
                                     match spark::claim_lnurl_withdraw(&raw, sats).await {
-                                        Ok(_) => {
+                                        Ok(Some(row)) => match row.status {
+                                            SparkPaymentStatus::Completed => {
+                                                dest_input.set(String::new());
+                                                amount_input.set(String::new());
+                                                send_feedback.set(Some(SendFeedback::Completed {
+                                                    message: format!(
+                                                        "Claimed {} via LNURL-withdraw!",
+                                                        format_sats_exact(sats)
+                                                    ),
+                                                    txid: row.txid,
+                                                }));
+                                            }
+                                            SparkPaymentStatus::Pending => {
+                                                dest_input.set(String::new());
+                                                amount_input.set(String::new());
+                                                send_feedback.set(Some(SendFeedback::Pending {
+                                                    message: format!(
+                                                        "LNURL-withdraw of {} submitted and pending settlement. Check Activity before retrying.",
+                                                        format_sats_exact(sats)
+                                                    ),
+                                                    txid: row.txid,
+                                                }));
+                                            }
+                                            SparkPaymentStatus::Failed => {
+                                                send_feedback.set(Some(SendFeedback::Error(format!(
+                                                    "LNURL-withdraw failed (id: {}).",
+                                                    row.id
+                                                ))));
+                                            }
+                                        },
+                                        Ok(None) => {
                                             dest_input.set(String::new());
                                             amount_input.set(String::new());
-                                            send_feedback.set(Some(Ok((
-                                                format!("Claimed {} via LNURL-withdraw!", format_sats_exact(sats)),
-                                                None,
-                                            ))));
+                                            send_feedback.set(Some(SendFeedback::Pending {
+                                                message: format!(
+                                                    "LNURL-withdraw request for {} submitted — crediting shortly.",
+                                                    format_sats_exact(sats)
+                                                ),
+                                                txid: None,
+                                            }));
                                         }
-                                        Err(e) => send_feedback.set(Some(Err(e))),
+                                        Err(e) => send_feedback.set(Some(SendFeedback::Error(e))),
                                     }
                                     sending.set(false);
                                 });
@@ -534,18 +607,39 @@ pub fn SparkTransferTab(
                                                 reconfirm_notice.set(None);
                                                 spawn(async move {
                                                     match spark::execute_quoted_withdraw(&confirmed).await {
-                                                        Ok(SparkWithdrawOutcome::Completed(row)) => {
-                                                            withdraw_quote.set(None);
-                                                            dest_input.set(String::new());
-                                                            full_drain_mode.set(false);
-                                                            send_feedback.set(Some(Ok((
-                                                                format!(
-                                                                    "Full-drain Bitcoin L1 withdrawal submitted ({} net).",
-                                                                    format_sats_exact(confirmed.net_sats)
-                                                                ),
-                                                                row.txid,
-                                                            ))));
-                                                        }
+                                                        Ok(SparkWithdrawOutcome::Completed(row)) => match row.status {
+                                                            SparkPaymentStatus::Completed => {
+                                                                withdraw_quote.set(None);
+                                                                dest_input.set(String::new());
+                                                                full_drain_mode.set(false);
+                                                                send_feedback.set(Some(SendFeedback::Completed {
+                                                                    message: format!(
+                                                                        "Full-drain Bitcoin L1 withdrawal completed ({} net).",
+                                                                        format_sats_exact(confirmed.net_sats)
+                                                                    ),
+                                                                    txid: row.txid,
+                                                                }));
+                                                            }
+                                                            SparkPaymentStatus::Pending => {
+                                                                withdraw_quote.set(None);
+                                                                dest_input.set(String::new());
+                                                                full_drain_mode.set(false);
+                                                                send_feedback.set(Some(SendFeedback::Pending {
+                                                                    message: format!(
+                                                                        "Full-drain Bitcoin L1 withdrawal submitted ({} net · Pending). Do not retry until reconciled in Activity.",
+                                                                        format_sats_exact(confirmed.net_sats)
+                                                                    ),
+                                                                    txid: row.txid,
+                                                                }));
+                                                            }
+                                                            SparkPaymentStatus::Failed => {
+                                                                withdraw_quote.set(None);
+                                                                send_feedback.set(Some(SendFeedback::Error(format!(
+                                                                    "Full-drain Bitcoin L1 withdrawal failed (id: {}).",
+                                                                    row.id
+                                                                ))));
+                                                            }
+                                                        },
                                                         Ok(SparkWithdrawOutcome::ReconfirmRequired {
                                                             updated_quote,
                                                             reason,
@@ -553,7 +647,7 @@ pub fn SparkTransferTab(
                                                             withdraw_quote.set(Some(updated_quote));
                                                             reconfirm_notice.set(Some(reason));
                                                         }
-                                                        Err(e) => send_feedback.set(Some(Err(e))),
+                                                        Err(e) => send_feedback.set(Some(SendFeedback::Error(e))),
                                                     }
                                                     sending.set(false);
                                                 });
@@ -590,7 +684,7 @@ pub fn SparkTransferTab(
                                     spawn(async move {
                                         match spark::quote_full_drain_withdraw(&dest, sp).await {
                                             Ok(q) => withdraw_quote.set(Some(q)),
-                                            Err(e) => send_feedback.set(Some(Err(e))),
+                                            Err(e) => send_feedback.set(Some(SendFeedback::Error(e))),
                                         }
                                         previewing.set(false);
                                     });
@@ -599,41 +693,54 @@ pub fn SparkTransferTab(
                             }
                         }
                     } else {
-                        // Branch C: Standard Send Preview & Execution
+                        // Branch C: Standard Send Preview & Execution (quote-locked + idempotent)
                         if let Some(ref pv) = *send_preview.read() {
-                            div { class: "rounded-xl border border-border/80 bg-muted/25 p-3.5 text-xs space-y-1.5",
-                                div { class: "flex items-center justify-between text-muted-foreground",
-                                    span { "Method" }
-                                    span { class: "font-semibold text-foreground", "{pv.kind_label}" }
-                                }
-                                div { class: "flex items-center justify-between text-muted-foreground",
-                                    span { "Amount" }
-                                    span { class: "font-mono font-semibold text-foreground tabular-nums",
-                                        "{format_sats_exact(pv.amount_sats)}"
+                            {
+                                let displayed_fee = if pv.is_onchain {
+                                    match *onchain_speed.read() {
+                                        SparkOnchainSpeed::Slow => pv.fee_slow_sats.unwrap_or(pv.fee_sats),
+                                        SparkOnchainSpeed::Medium => pv.fee_medium_sats.unwrap_or(pv.fee_sats),
+                                        SparkOnchainSpeed::Fast => pv.fee_fast_sats.unwrap_or(pv.fee_sats),
                                     }
-                                }
-                                div { class: "flex items-center justify-between text-muted-foreground",
-                                    span { "Estimated Fee" }
-                                    if pv.is_spark_zero_fee {
-                                        span { class: "font-semibold text-emerald-600 dark:text-emerald-400",
-                                            "0 sats (Spark)"
+                                } else {
+                                    pv.fee_sats
+                                };
+                                rsx! {
+                                    div { class: "rounded-xl border border-border/80 bg-muted/25 p-3.5 text-xs space-y-1.5",
+                                        div { class: "flex items-center justify-between text-muted-foreground",
+                                            span { "Method" }
+                                            span { class: "font-semibold text-foreground", "{pv.kind_label}" }
                                         }
-                                    } else {
-                                        span { class: "font-mono font-semibold text-foreground tabular-nums",
-                                            "{format_sats_exact(pv.fee_sats)}"
+                                        div { class: "flex items-center justify-between text-muted-foreground",
+                                            span { "Amount" }
+                                            span { class: "font-mono font-semibold text-foreground tabular-nums",
+                                                "{format_sats_exact(pv.amount_sats)}"
+                                            }
                                         }
-                                    }
-                                }
-                                if pv.is_onchain {
-                                    div { class: "flex flex-wrap items-center justify-between gap-2 pt-1 text-[11px] text-muted-foreground border-t border-border/60",
-                                        if let Some(s) = pv.fee_slow_sats {
-                                            span { "Slow: {s} sats" }
+                                        div { class: "flex items-center justify-between text-muted-foreground",
+                                            span { "Quoted Fee" }
+                                            if pv.is_spark_zero_fee {
+                                                span { class: "font-semibold text-emerald-600 dark:text-emerald-400",
+                                                    "0 sats (Spark)"
+                                                }
+                                            } else {
+                                                span { class: "font-mono font-semibold text-foreground tabular-nums",
+                                                    "{format_sats_exact(displayed_fee)}"
+                                                }
+                                            }
                                         }
-                                        if let Some(m) = pv.fee_medium_sats {
-                                            span { "Medium: {m} sats" }
-                                        }
-                                        if let Some(f) = pv.fee_fast_sats {
-                                            span { "Fast: {f} sats" }
+                                        if pv.is_onchain {
+                                            div { class: "flex flex-wrap items-center justify-between gap-2 pt-1 text-[11px] text-muted-foreground border-t border-border/60",
+                                                if let Some(s) = pv.fee_slow_sats {
+                                                    span { "Slow: {s} sats" }
+                                                }
+                                                if let Some(m) = pv.fee_medium_sats {
+                                                    span { "Medium: {m} sats" }
+                                                }
+                                                if let Some(f) = pv.fee_fast_sats {
+                                                    span { "Fast: {f} sats" }
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -656,10 +763,15 @@ pub fn SparkTransferTab(
                                     send_feedback.set(None);
                                     spawn(async move {
                                         match spark::preview_send(&raw, amt, cmt, false).await {
-                                            Ok(pv) => send_preview.set(Some(pv)),
+                                            Ok(pv) => {
+                                                send_preview.set(Some(pv));
+                                                send_idempotency_key
+                                                    .set(Some(uuid::Uuid::new_v4().to_string()));
+                                            }
                                             Err(e) => {
                                                 send_preview.set(None);
-                                                send_feedback.set(Some(Err(e)));
+                                                send_idempotency_key.set(None);
+                                                send_feedback.set(Some(SendFeedback::Error(e)));
                                             }
                                         }
                                         previewing.set(false);
@@ -679,27 +791,101 @@ pub fn SparkTransferTab(
                                         (!s.is_empty()).then_some(s)
                                     };
                                     let sp = *onchain_speed.peek();
+                                    let quote_id = send_preview
+                                        .peek()
+                                        .as_ref()
+                                        .and_then(|pv| pv.quote_id.clone());
+                                    let existing_idem = send_idempotency_key.peek().clone();
+                                    let idem_key = match existing_idem {
+                                        Some(existing) => existing,
+                                        None => {
+                                            let fresh = uuid::Uuid::new_v4().to_string();
+                                            send_idempotency_key.set(Some(fresh.clone()));
+                                            fresh
+                                        }
+                                    };
                                     sending.set(true);
                                     send_feedback.set(None);
                                     spawn(async move {
-                                        match spark::execute_send(&raw, amt, cmt, sp, false).await {
+                                        match spark::execute_send(
+                                            &raw,
+                                            amt,
+                                            cmt,
+                                            sp,
+                                            false,
+                                            quote_id,
+                                            Some(idem_key),
+                                        )
+                                        .await
+                                        {
                                             Ok(row) => {
                                                 let paid_sats = row.amount_sats.unwrap_or(0);
-                                                dest_input.set(String::new());
-                                                amount_input.set(String::new());
-                                                comment_input.set(String::new());
-                                                send_preview.set(None);
-                                                send_feedback.set(Some(Ok((
-                                                    format!(
-                                                        "Sent {} (fee {} sats · {:?})",
-                                                        format_sats_exact(paid_sats),
-                                                        row.fees_sats,
-                                                        row.status
-                                                    ),
-                                                    row.txid,
-                                                ))));
+                                                match row.status {
+                                                    SparkPaymentStatus::Completed => {
+                                                        dest_input.set(String::new());
+                                                        amount_input.set(String::new());
+                                                        comment_input.set(String::new());
+                                                        send_preview.set(None);
+                                                        send_idempotency_key.set(None);
+                                                        send_feedback.set(Some(
+                                                            SendFeedback::Completed {
+                                                                message: format!(
+                                                                    "Sent {} (fee {} sats · Completed)",
+                                                                    format_sats_exact(paid_sats),
+                                                                    row.fees_sats
+                                                                ),
+                                                                txid: row.txid,
+                                                            },
+                                                        ));
+                                                    }
+                                                    SparkPaymentStatus::Pending => {
+                                                        dest_input.set(String::new());
+                                                        amount_input.set(String::new());
+                                                        comment_input.set(String::new());
+                                                        send_preview.set(None);
+                                                        send_idempotency_key.set(None);
+                                                        send_feedback.set(Some(
+                                                            SendFeedback::Pending {
+                                                                message: format!(
+                                                                    "Payment of {} submitted and in flight (fee {} sats · Pending). Do not retry until it settles or fails in Activity.",
+                                                                    format_sats_exact(paid_sats),
+                                                                    row.fees_sats
+                                                                ),
+                                                                txid: row.txid,
+                                                            },
+                                                        ));
+                                                    }
+                                                    SparkPaymentStatus::Failed => {
+                                                        send_preview.set(None);
+                                                        send_idempotency_key.set(None);
+                                                        send_feedback.set(Some(
+                                                            SendFeedback::Error(format!(
+                                                                "Payment failed and funds were returned (id: {}). Preview fees again if you want to retry.",
+                                                                row.id
+                                                            )),
+                                                        ));
+                                                    }
+                                                }
                                             }
-                                            Err(e) => send_feedback.set(Some(Err(e))),
+                                            Err(err) => {
+                                                if matches!(err, SparkError::QuoteExpired(_)) {
+                                                    send_preview.set(None);
+                                                    send_idempotency_key.set(None);
+                                                    send_feedback.set(Some(SendFeedback::Error(
+                                                        err.to_string(),
+                                                    )));
+                                                } else if err.is_definite_pre_send() {
+                                                    send_feedback.set(Some(SendFeedback::Error(
+                                                        err.to_string(),
+                                                    )));
+                                                } else {
+                                                    send_feedback.set(Some(SendFeedback::Error(
+                                                        format!(
+                                                            "{err} — Check Activity before retrying. Retrying this preview reuses the same idempotency key."
+                                                        ),
+                                                    )));
+                                                }
+                                            }
                                         }
                                         sending.set(false);
                                     });

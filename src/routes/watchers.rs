@@ -484,7 +484,7 @@ pub(super) fn LayoutBackgroundWatchers() -> Element {
     let want_nip28_feed = crate::stores::dms::is_feed_enabled(
         nostrblue_protocol::messaging_types::ChatFeedType::Nip28,
     );
-    let any_dm_or_marmot_enabled = want_nip17_feed || want_nip04_feed || want_marmot_feed;
+    let dm_feeds_on = want_nip17_feed || want_nip04_feed;
 
     // Opt-in NIP-29 (`kind 10009`) & NIP-28 (`kind 10005`) unified inbox bridge.
     // Fires ONLY when signed in, user relays are applied, and the user explicitly
@@ -520,10 +520,20 @@ pub(super) fn LayoutBackgroundWatchers() -> Element {
             &*crate::stores::relay::USER_RELAYS_APPLIED.read(),
             &dm_metadata_key,
             &active_auth_pk,
+            &dm_feeds_on,
             &want_marmot_feed,
-            &any_dm_or_marmot_enabled,
         ),
-        move |(client_init, is_auth, has_signer, relays_ready, _dm_meta, _pk, marmot_on, any_enabled)| {
+        move |(
+            client_init,
+            is_auth,
+            has_signer,
+            relays_ready,
+            _dm_meta,
+            _pk,
+            dm_on,
+            marmot_on,
+        )| {
+            let any_enabled = dm_on || marmot_on;
             if !client_init || !is_auth || !has_signer || !any_enabled {
                 if !bg_dm_relays.peek().is_empty() {
                     bg_dm_relays.set(Vec::new());
@@ -563,16 +573,18 @@ pub(super) fn LayoutBackgroundWatchers() -> Element {
 
                     // Run the initial full history sync BEFORE setting `bg_dm_relays`
                     // so `"dms:live"` never writes a live EOSE cursor that truncates
-                    // full history. Even if initial sync errors transiently, STILL
-                    // set `bg_dm_relays` afterward so live DMs stay active.
-                    if !crate::stores::dms::has_synced() {
-                        if let Err(e) = crate::stores::dms::ensure_dms_synced().await {
-                            log::debug!("Background initial DM sync skipped/failed: {e}");
-                        }
-                    } else if had_prior_relays && relays_changed {
-                        // Mid-session kind-10050 change: catch up on newly added DM relays.
-                        if let Err(e) = crate::stores::dms::init_dms().await {
-                            log::debug!("Mid-session DM relay change catch-up failed: {e}");
+                    // full history. Strictly gate DM history sync on NIP-17/NIP-04
+                    // feeds so standalone Marmot never triggers legacy DM fetches.
+                    if dm_on {
+                        if !crate::stores::dms::has_synced() {
+                            if let Err(e) = crate::stores::dms::ensure_dms_synced().await {
+                                log::debug!("Background initial DM sync skipped/failed: {e}");
+                            }
+                        } else if had_prior_relays && relays_changed {
+                            // Mid-session kind-10050 change: catch up on newly added DM relays.
+                            if let Err(e) = crate::stores::dms::init_dms().await {
+                                log::debug!("Mid-session DM relay change catch-up failed: {e}");
+                            }
                         }
                     }
                     if !crate::stores::auth_store::session_current(session_gen) {
@@ -589,15 +601,15 @@ pub(super) fn LayoutBackgroundWatchers() -> Element {
         },
     ));
 
-    // Pinned once per layout mount so incoming events never mutate the filter
-    // and tear down the live subscription.
-    let dm_live_two_days_ago = use_hook(|| {
-        let now = crate::platform::timestamp::now_secs();
-        nostr::types::time::Timestamp::from(now.saturating_sub(2 * 24 * 60 * 60))
-    });
-    let dm_live_mount_now = use_hook(|| {
-        nostr::types::time::Timestamp::from(crate::platform::timestamp::now_secs())
-    });
+    // Pinned per `(active_auth_pk, client_generation)` so live filters stay
+    // stable across renders while refreshing cleanly across account switches
+    // and client rebuilds.
+    let client_gen = crate::stores::nostr_client::client_generation();
+    let dm_live_two_days_ago = crate::hooks::use_pinned_since_with_lookback(
+        (active_auth_pk.clone(), client_gen),
+        2 * 24 * 60 * 60,
+    );
+    let dm_live_mount_now = crate::hooks::use_pinned_since((active_auth_pk.clone(), client_gen));
     let dm_our_pk = if crate::stores::auth_store::AUTH_STATE.read().is_authenticated
         && *crate::stores::nostr_client::HAS_SIGNER.read()
     {
@@ -725,6 +737,7 @@ pub(super) fn LayoutBackgroundWatchers() -> Element {
     ));
 
     rsx! {
+        MarmotRouteScopeSync {}
         MarmotLiveWatcher { want_marmot_feed }
         {
             #[cfg(feature = "nests")]
@@ -743,6 +756,22 @@ pub(super) fn LayoutBackgroundWatchers() -> Element {
     }
 }
 
+/// Zero-DOM route-scope synchronizer that keeps `ACTIVE_MARMOT_WORKSPACE`
+/// aligned with `Route::section() == Section::Marmot` without unmount races
+/// across `/marmot`, `/marmot/new`, `/marmot/:group_id`, `/marmot/:group_id/info`,
+/// and `/marmot/devices`.
+#[component]
+fn MarmotRouteScopeSync() -> Element {
+    let route = use_route::<crate::routes::Route>();
+    let in_marmot = matches!(route.section(), crate::routes::Section::Marmot);
+    use_effect(use_reactive(&in_marmot, move |active| {
+        if *nostrblue_core::lifecycle::ACTIVE_MARMOT_WORKSPACE.peek() != active {
+            *nostrblue_core::lifecycle::ACTIVE_MARMOT_WORKSPACE.write() = active;
+        }
+    }));
+    rsx! {}
+}
+
 /// Isolated live Marmot MLS `kind 445` watcher extracted out of [`AppWatchers`]
 /// so `MARMOT_GROUPS` reactivity never triggers full-shell watcher re-renders.
 /// Strictly gated on `HAS_SIGNER` + `USER_RELAYS_APPLIED` + `use_stale_guard()`.
@@ -751,14 +780,17 @@ fn MarmotLiveWatcher(want_marmot_feed: bool) -> Element {
     let client_init = *crate::stores::nostr_client::CLIENT_INITIALIZED.read();
     let has_signer = *crate::stores::nostr_client::HAS_SIGNER.read();
     let relays_applied = *crate::stores::relay::USER_RELAYS_APPLIED.read();
-    let is_auth = crate::stores::auth_store::AUTH_STATE.read().is_authenticated;
+    let auth_state = crate::stores::auth_store::AUTH_STATE.read();
+    let is_auth = auth_state.is_authenticated;
+    let active_auth_pk = auth_state.pubkey.clone();
+    drop(auth_state);
     let ready = client_init && has_signer && relays_applied && is_auth && want_marmot_feed;
 
-    let mls_live_since = use_hook(|| {
-        nostr::types::time::Timestamp::from(
-            crate::platform::timestamp::now_secs().saturating_sub(24 * 60 * 60),
-        )
-    });
+    let client_gen = crate::stores::nostr_client::client_generation();
+    let mls_live_since = crate::hooks::use_pinned_since_with_lookback(
+        (active_auth_pk, client_gen),
+        24 * 60 * 60,
+    );
     let per_relay_mls_routes = if ready {
         crate::stores::social::marmot_store::active_subscription_targets_by_relay()
     } else {
@@ -770,6 +802,33 @@ fn MarmotLiveWatcher(want_marmot_feed: bool) -> Element {
         .collect();
     let mut bg_mls_relays: Signal<Vec<nostr::types::url::RelayUrl>> = use_signal(Vec::new);
     let connect_guard = crate::hooks::use_stale_guard();
+    let retention_guard = crate::hooks::use_stale_guard();
+
+    // Periodic off-UI disappearing-message retention & maintenance sweep (60s)
+    // so expired messages vanish from open chats and inbox previews live.
+    use_effect(use_reactive(&ready, move |is_ready| {
+        let stamp = retention_guard.bump();
+        if !is_ready {
+            return;
+        }
+        let session_gen = crate::stores::auth_store::session_generation();
+        spawn(async move {
+            loop {
+                crate::platform::timer::sleep_ms(60_000).await;
+                if retention_guard.is_stale(stamp)
+                    || !crate::stores::auth_store::session_current(session_gen)
+                {
+                    break;
+                }
+                let _ = crate::stores::social::marmot_store::sweep_expired_messages().await;
+                crate::stores::social::marmot_store::run_maintenance_pass_if_due(
+                    session_gen,
+                    false,
+                )
+                .await;
+            }
+        });
+    }));
 
     use_effect(use_reactive(
         (&ready, &raw_mls_relays),
@@ -786,6 +845,12 @@ fn MarmotLiveWatcher(want_marmot_feed: bool) -> Element {
                 let Some(client) = crate::stores::nostr_client::get_client() else {
                     return;
                 };
+                for r in &target_urls {
+                    crate::services::admission_policy::record_relay_purpose(
+                        r,
+                        crate::services::admission_policy::AuthRelayPurpose::MarmotGroup,
+                    );
+                }
                 let mut next = crate::stores::relay::coverage::ensure_gossip_relays_connected(
                     &client,
                     &target_urls,
@@ -808,15 +873,31 @@ fn MarmotLiveWatcher(want_marmot_feed: bool) -> Element {
     let connected_mls_set: std::collections::HashSet<nostr::types::url::RelayUrl> =
         bg_mls_relays.read().iter().cloned().collect();
     let bg_mls_targets: Vec<(String, Vec<nostr::filter::Filter>)> = if ready {
-        per_relay_mls_routes
+        // Canonicalize every group relay through `resolve_effective_relay_urls`
+        // (honoring ws→wss upgrades, E2E override, `.onion` proxy gate, and
+        // blocklist) before matching against `connected_mls_set`.
+        let mut canonical_routes: std::collections::BTreeMap<
+            nostr::types::url::RelayUrl,
+            std::collections::BTreeSet<String>,
+        > = std::collections::BTreeMap::new();
+        for (relay_url, h_tags) in per_relay_mls_routes {
+            if h_tags.is_empty() {
+                continue;
+            }
+            for canonical in crate::stores::nostr_client::resolve_effective_relay_urls(&[relay_url])
+            {
+                if connected_mls_set.contains(&canonical) {
+                    canonical_routes
+                        .entry(canonical)
+                        .or_default()
+                        .extend(h_tags.iter().cloned());
+                }
+            }
+        }
+        canonical_routes
             .into_iter()
-            .filter(|(relay_url, h_tags)| {
-                !h_tags.is_empty()
-                    && nostr::types::url::RelayUrl::parse(relay_url)
-                        .ok()
-                        .is_some_and(|parsed| connected_mls_set.contains(&parsed))
-            })
-            .map(|(relay_url, h_tags)| {
+            .map(|(canonical_url, h_set)| {
+                let h_tags: Vec<String> = h_set.into_iter().collect();
                 let filters: Vec<nostr::filter::Filter> = h_tags
                     .chunks(crate::stores::social::marmot_store::GROUP_BATCH_ROUTES)
                     .map(|chunk| {
@@ -829,7 +910,7 @@ fn MarmotLiveWatcher(want_marmot_feed: bool) -> Element {
                             .since(mls_live_since)
                     })
                     .collect();
-                (relay_url, filters)
+                (canonical_url.to_string(), filters)
             })
             .collect()
     } else {

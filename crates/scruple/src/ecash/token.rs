@@ -28,6 +28,13 @@ pub enum DecodedLock {
         refund_pk_hex: String,
         lock_hash_hex: String,
     },
+    HtlcSha256 {
+        htlc_digest_hex: String,
+        receiver_pk_hex: String,
+        locktime: u64,
+        refund_pk_hex: String,
+        lock_hash_hex: String,
+    },
 }
 
 /// Offline-inspected note inside a `scashA...` token.
@@ -55,17 +62,9 @@ pub struct DecodedScrupleToken {
     pub notes: Vec<DecodedScrupleNote>,
 }
 
-/// Strip optional URI prefixes (`scruple://ecash/`, `scruple:ecash:`, `scash:`, etc.).
-pub fn strip_token_uri_prefix(raw: &str) -> &str {
-    let trimmed = raw.trim();
-    trimmed
-        .strip_prefix("scruple://ecash/")
-        .or_else(|| trimmed.strip_prefix("scruple:ecash:"))
-        .or_else(|| trimmed.strip_prefix("scruple:"))
-        .or_else(|| trimmed.strip_prefix("ecash:"))
-        .or_else(|| trimmed.strip_prefix("scash:"))
-        .unwrap_or(trimmed)
-}
+/// Strip optional URI prefixes (`scruple://ecash/`, `scruple:ecash:`, `scash://`, `scash:`, etc.)
+/// case-insensitively in a loop via the canonical `nostrblue-protocol` helper.
+pub use nostrblue_protocol::scruple_types::strip_token_uri_prefix;
 
 /// Strictly decode and inspect a `scashA...` token offline (verifying prefix,
 /// unpadded base64url, trailing 4-byte BLAKE3 checksum, canonical LEB128 varints,
@@ -92,6 +91,13 @@ pub fn decode_token_offline(raw: &str) -> ScrupleResult<DecodedScrupleToken> {
                         lock_hash_hex: hex::encode(lh),
                     },
                     LockDescriptor::Htlc(h) => DecodedLock::Htlc {
+                        htlc_digest_hex: hex::encode(h.htlc_digest),
+                        receiver_pk_hex: hex::encode(h.receiver_pk),
+                        locktime: h.locktime,
+                        refund_pk_hex: hex::encode(h.refund_pk),
+                        lock_hash_hex: hex::encode(lh),
+                    },
+                    LockDescriptor::HtlcSha256(h) => DecodedLock::HtlcSha256 {
                         htlc_digest_hex: hex::encode(h.htlc_digest),
                         receiver_pk_hex: hex::encode(h.receiver_pk),
                         locktime: h.locktime,
@@ -182,5 +188,50 @@ mod tests {
         assert_eq!(decoded.notes.len(), 1);
         assert!(verify_note_context_binding(&ctx_hash, 0, &salt, &secret));
         assert!(!verify_note_context_binding(&ctx_hash, 1, &salt, &secret));
+    }
+
+    #[test]
+    fn offline_decode_supports_htlc_sha256_and_mixed_case_uri_prefixes() {
+        use scruple_cash_core::{compute_htlc_sha256_digest, HtlcSha256Lock};
+
+        let fed_id = [0x12u8; 32];
+        let preimage = [0x7au8; 32];
+        let digest = compute_htlc_sha256_digest(&preimage);
+        let lock = LockDescriptor::HtlcSha256(HtlcSha256Lock {
+            htlc_digest: digest,
+            receiver_pk: [0x55u8; 83],
+            locktime: 1_900_000_000,
+            refund_pk: [0x66u8; 83],
+        });
+        let encoded = TokenV1 {
+            version: TOKEN_VERSION_V1,
+            suite_id: SUITE_PQ_STARK_BLAKE3,
+            fed_id,
+            gateway_url: "https://scruple.grownostr.org".to_string(),
+            memo: "ln-htlc".to_string(),
+            notes: vec![CompactNote {
+                tree_id: 0,
+                leaf_index: 7,
+                amount: 10_000,
+                secret: [0x99u8; 32],
+                lock_desc: Some(lock.to_bytes()),
+            }],
+        }
+        .encode_string()
+        .unwrap();
+
+        let decoded = decode_token_offline(&format!("SCRUPLE://ECASH/SCASH:{encoded}")).unwrap();
+        assert_eq!(decoded.total_grains, 10_000);
+        match &decoded.notes[0].lock {
+            DecodedLock::HtlcSha256 {
+                htlc_digest_hex,
+                locktime,
+                ..
+            } => {
+                assert_eq!(htlc_digest_hex, &hex::encode(digest));
+                assert_eq!(*locktime, 1_900_000_000);
+            }
+            other => panic!("expected HtlcSha256, got {other:?}"),
+        }
     }
 }

@@ -5,7 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use scruple_cash_core::{
     compute_commitment, compute_note_id, compute_nullifier, decrypt_recovery_hint, derive_hint_tag,
     derive_note_secret, CompactNote, Hash32, HintTag, MonotonicCounterTracker, NullifierState,
-    RestoreHintEntry, RestoreRequest, RestoreResponse, TokenV1, BEARER_LOCK_HASH, TOKEN_VERSION_V1,
+    RestoreHintEntry, RestoreRequest, RestoreResponse, TokenV1, BEARER_LOCK_HASH, MAX_MEMO_LEN,
+    MAX_URL_LEN, TOKEN_VERSION_V1,
 };
 
 use super::engine::*;
@@ -13,6 +14,7 @@ use super::state::{
     EcashNote, EcashTxKind, EcashTxRecord, FederationRecord, OutgoingTokenRecord,
     OutgoingTokenStatus,
 };
+use super::swap::truncate_utf8_bytes;
 use crate::error::{ScrupleError, ScrupleResult};
 use crate::traits::{
     ScrupleClock, ScrupleStorage, ScrupleTransport,
@@ -163,6 +165,7 @@ where
         &mut self,
         fed_id: &Hash32,
         tree_id: u32,
+        send_counter: Option<u32>,
         expected_amount: u64,
         fee_grains: u64,
         secret: &Hash32,
@@ -218,12 +221,18 @@ where
             } else {
                 gateway_url.to_string()
             };
+            let safe_gateway_url = if resolved_gw.len() <= MAX_URL_LEN {
+                resolved_gw
+            } else {
+                String::new()
+            };
+            let safe_memo = truncate_utf8_bytes(memo, MAX_MEMO_LEN);
             let encoded = TokenV1 {
                 version: TOKEN_VERSION_V1,
                 suite_id,
                 fed_id: *fed_id,
-                gateway_url: resolved_gw,
-                memo: memo.to_string(),
+                gateway_url: safe_gateway_url,
+                memo: safe_memo,
                 notes: vec![CompactNote {
                     tree_id,
                     leaf_index: entry.leaf_index,
@@ -246,6 +255,8 @@ where
                 nullifiers_hex: vec![nf_hex],
                 created_at: self.clock.now_secs(),
                 status: OutgoingTokenStatus::Unclaimed,
+                send_counter,
+                has_lock_descriptor: false,
             };
             self.state.outgoing_tokens.insert(0, record.clone());
             self.state.prune_outgoing_tokens();
@@ -325,6 +336,8 @@ where
         let mut total_hints_found = 0usize;
         let mut unspent_notes_restored = 0usize;
         let mut restored_balance_grains = 0u64;
+        let mut unclaimed_sent_tokens_restored = 0usize;
+        let mut unclaimed_sent_grains = 0u64;
         let mut next_counters = BTreeMap::new();
 
         for &tree_id in &tree_ids {
@@ -487,7 +500,11 @@ where
                             amount_grains: amount,
                             fee_grains: 0,
                             timestamp: now_secs,
-                            memo: format!("Restored from 24-word key (tree {tree_id})"),
+                            memo: if self.is_sub_seed() {
+                                format!("Restored from sub-seed (tree {tree_id})")
+                            } else {
+                                format!("Restored from 24-word key (tree {tree_id})")
+                            },
                             reference: Some(format!("{tree_id}:{leaf_index}")),
                             counterparty_pubkey: None,
                         });
@@ -520,7 +537,7 @@ where
             let mut send_consecutive_misses = 0u32;
             let mut max_send_discovered: Option<u32> = None;
             let mut seen_send_candidates: BTreeSet<(u32, u32)> = BTreeSet::new();
-            let mut send_candidates: Vec<(Hash32, u32, u64, Hash32)> = Vec::new();
+            let mut send_candidates: Vec<(u32, Hash32, u32, u64, Hash32)> = Vec::new();
 
             while send_consecutive_misses < gap {
                 let window = 64u32.min(gap.saturating_sub(send_consecutive_misses).max(1));
@@ -557,7 +574,7 @@ where
                             // while bearer outgoing notes are checked & reconstructed into Outbox.
                             if pt.lock_hash == BEARER_LOCK_HASH {
                                 let nf = compute_nullifier(fed_id, tree_id, &cm, &secret);
-                                send_candidates.push((secret, entry.leaf_index, pt.amount, nf));
+                                send_candidates.push((counter, secret, entry.leaf_index, pt.amount, nf));
                             }
                         }
                     }
@@ -585,7 +602,7 @@ where
             }
 
             if !send_candidates.is_empty() {
-                let send_nfs: Vec<Hash32> = send_candidates.iter().map(|c| c.3).collect();
+                let send_nfs: Vec<Hash32> = send_candidates.iter().map(|c| c.4).collect();
                 let states = self
                     .checkstate_quorum_agreed(fed_id, tree_id, &send_nfs, None)
                     .await?;
@@ -603,7 +620,7 @@ where
                         .ok();
                 }
                 let mut failed_send_subtrees: Vec<String> = Vec::new();
-                for ((secret, leaf_index, amount, nf), st_opt) in
+                for ((counter, secret, leaf_index, amount, nf), st_opt) in
                     send_candidates.into_iter().zip(states)
                 {
                     if matches!(
@@ -643,12 +660,18 @@ where
                         }
                     }
                     if verified {
+                        let safe_gateway_url = if gateway_url.len() <= MAX_URL_LEN {
+                            gateway_url.clone()
+                        } else {
+                            String::new()
+                        };
+                        let restored_memo = format!("Restored unclaimed send (tree {tree_id})");
                         let encoded = TokenV1 {
                             version: TOKEN_VERSION_V1,
                             suite_id: info.suite_id,
                             fed_id: *fed_id,
-                            gateway_url: gateway_url.clone(),
-                            memo: format!("Restored unclaimed send (tree {tree_id})"),
+                            gateway_url: safe_gateway_url,
+                            memo: truncate_utf8_bytes(&restored_memo, MAX_MEMO_LEN),
                             notes: vec![CompactNote {
                                 tree_id,
                                 leaf_index,
@@ -666,16 +689,24 @@ where
                                 fed_id: *fed_id,
                                 amount_grains: amount,
                                 fee_grains: 0,
-                                memo: format!("Restored unclaimed send (tree {tree_id})"),
+                                memo: restored_memo,
                                 token: encoded,
                                 tree_id,
                                 leaf_indices: vec![leaf_index],
                                 nullifiers_hex: vec![nf_hex.clone()],
                                 created_at: now_secs,
                                 status: OutgoingTokenStatus::Unclaimed,
+                                send_counter: if advance_local_counters {
+                                    Some(counter)
+                                } else {
+                                    None
+                                },
+                                has_lock_descriptor: false,
                             },
                         );
                         existing_outgoing_nfs.insert(nf_hex);
+                        unclaimed_sent_tokens_restored += 1;
+                        unclaimed_sent_grains = unclaimed_sent_grains.saturating_add(amount);
                     } else if st_opt.is_some() {
                         let err_msg = last_sub_err
                             .map(|e| e.to_string())
@@ -723,6 +754,8 @@ where
             total_hints_found,
             unspent_notes_restored,
             restored_balance_grains,
+            unclaimed_sent_tokens_restored,
+            unclaimed_sent_grains,
             next_counters,
         })
     }

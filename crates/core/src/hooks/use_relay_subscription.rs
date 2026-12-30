@@ -103,6 +103,18 @@ pub fn use_relay_subscription(
 /// per-render `Timestamp::now()` `CLOSE`+`REQ` churn while refreshing `since`
 /// cleanly whenever the component navigates to a different target while mounted.
 pub fn use_pinned_since<K: PartialEq + 'static>(key: K) -> Timestamp {
+    use_pinned_since_with_lookback(key, 0)
+}
+
+/// Pin a `since` [`Timestamp`] offset backward by `lookback_secs` until `key`
+/// changes. Useful for subscriptions that need a bounded clock-skew / NIP-59
+/// timestamp-jitter lookback (e.g. 48h for gift-wrapped welcomes or 60s for
+/// MLS group streams) while refreshing cleanly when account or client
+/// generation changes.
+pub fn use_pinned_since_with_lookback<K: PartialEq + 'static>(
+    key: K,
+    lookback_secs: u64,
+) -> Timestamp {
     let state = use_hook(|| {
         std::rc::Rc::new(std::cell::RefCell::new(None::<(K, Timestamp)>))
     });
@@ -110,9 +122,10 @@ pub fn use_pinned_since<K: PartialEq + 'static>(key: K) -> Timestamp {
     match guard.as_ref() {
         Some((prev_key, ts)) if *prev_key == key => *ts,
         _ => {
-            let now = Timestamp::from(crate::platform::timestamp::now_secs());
-            *guard = Some((key, now));
-            now
+            let now = crate::platform::timestamp::now_secs().saturating_sub(lookback_secs);
+            let ts = Timestamp::from(now);
+            *guard = Some((key, ts));
+            ts
         }
     }
 }

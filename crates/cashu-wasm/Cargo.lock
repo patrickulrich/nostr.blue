@@ -441,9 +441,9 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "cashu"
-version = "0.18.8"
+version = "0.18.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "198d904456a6d71e5fd44e366a8455b9ca7686d4ea6bb1f2a43a6b730a36b8f1"
+checksum = "43538c4aa4a71ecccc251ca85e4d853053905ec63c99302bbe301ceaa21d0c33"
 dependencies = [
  "bitcoin",
  "cbor-diag",
@@ -504,9 +504,9 @@ dependencies = [
 
 [[package]]
 name = "cdk"
-version = "0.18.8"
+version = "0.18.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "972e8d5277dd72d11df59d9a0ad0a10be226b2a5ef0889628312bf194a4b939d"
+checksum = "84742b2dbdf4352faa3956307493da48caef5b786d136a3df542084b8760582e"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -537,9 +537,9 @@ dependencies = [
 
 [[package]]
 name = "cdk-common"
-version = "0.18.8"
+version = "0.18.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8ec18ac9ed1895e7e3b099a5a718a1b8e15be9ee0e15537f7e12851271bed055"
+checksum = "89c498f5a9eb179748a3098368067f00a2ef2aa0108cebbfc0622736744e2b6c"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -569,9 +569,9 @@ dependencies = [
 
 [[package]]
 name = "cdk-http-client"
-version = "0.18.8"
+version = "0.18.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6f4c8d40d162eb7dcf6e3a1773f6b661ac2f9c6c088938b9c3daabeeb6f1b0b0"
+checksum = "8fa539b7191e83155e399081b4fbb309aa8ffd86afdfabb3788756a2df64936e"
 dependencies = [
  "async-trait",
  "bitreq",
@@ -598,9 +598,9 @@ dependencies = [
 
 [[package]]
 name = "cdk-signatory"
-version = "0.18.8"
+version = "0.18.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "256974bfca9b7e86e5bc8f5cca3efba5791b4d4a5046f9ae1d73386d154cccb1"
+checksum = "1fe851bfff2f014866577ea226549f81bd37f515adcb0658ea7cc7a2235938f9"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -1936,11 +1936,9 @@ checksum = "5a87cc7a48537badeae96744432de36f4be2b4a34a05a5ef32e9dd8a1c169dde"
 dependencies = [
  "base64 0.22.1",
  "js-sys",
- "pem",
  "ring",
  "serde",
  "serde_json",
- "simple_asn1",
 ]
 
 [[package]]
@@ -2458,16 +2456,6 @@ checksum = "112d82ceb8c5bf524d9af484d4e4970c9fd5a0cc15ba14ad93dccd28873b0629"
 dependencies = [
  "digest 0.11.3",
  "hmac",
-]
-
-[[package]]
-name = "pem"
-version = "3.0.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1d30c53c26bc5b31a98cd02d20f25a7c8567146caf63ed593a9d87b2775291be"
-dependencies = [
- "base64 0.22.1",
- "serde_core",
 ]
 
 [[package]]
@@ -3295,18 +3283,6 @@ checksum = "e8688983a5d291cd2220e0f2823aa7b29a2c221ae7066b5815408ea3a3808a34"
 dependencies = [
  "errno",
  "libc",
-]
-
-[[package]]
-name = "simple_asn1"
-version = "0.6.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0d585997b0ac10be3c5ee635f1bab02d512760d14b7c468801ac8a01d9ae5f1d"
-dependencies = [
- "num-bigint",
- "num-traits",
- "thiserror",
- "time",
 ]
 
 [[package]]

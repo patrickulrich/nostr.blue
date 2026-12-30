@@ -54,8 +54,9 @@ pub use use_paginated_feed::{
 };
 pub use use_profile_typeahead::{use_profile_typeahead, TypeaheadOptions};
 pub use use_relay_subscription::{
-    use_pinned_since, use_relay_subscription, use_relay_subscription_opts,
-    use_relay_subscription_targets, use_relay_subscription_to, use_relay_subscription_to_holder,
+    use_pinned_since, use_pinned_since_with_lookback, use_relay_subscription,
+    use_relay_subscription_opts, use_relay_subscription_targets, use_relay_subscription_to,
+    use_relay_subscription_to_holder,
 };
 pub use use_unsaved_changes::{calculate_multi_hash, use_unsaved_changes, UseUnsavedChanges};
 pub use use_viewer_event::{use_viewer_event, ViewerEventRef, ViewerEventResource};

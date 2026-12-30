@@ -25,8 +25,8 @@ getrandom = { workspace = true }
 hex = { workspace = true }
 nostrblue-protocol = { path = "../protocol", default-features = false }
 rand = { workspace = true }
-scruple-cash-core = { git = "https://github.com/scruple-money/scruple-mint.git", rev = "e5d110f767152b6f9f623cbc5cfd0d077105ac23" }
-scruple-cash-zk = { git = "https://github.com/scruple-money/scruple-mint.git", rev = "e5d110f767152b6f9f623cbc5cfd0d077105ac23", optional = true }
+scruple-cash-core = { git = "https://github.com/scruple-money/scruple-mint.git", rev = "70854d04cd29fc0b244f8a9178dc338b339ff6f9" }
+scruple-cash-zk = { git = "https://github.com/scruple-money/scruple-mint.git", rev = "70854d04cd29fc0b244f8a9178dc338b339ff6f9", optional = true }
 # Pin exact SQIsign Round-3 crate version so ChaCha20Rng-driven BIP-39 HD key derivation
 # (`scruple-hd-v1` & `scruple-ecash-hd-v1`) can never drift on a patch update.
 sqisign-rs = "=0.6.1"

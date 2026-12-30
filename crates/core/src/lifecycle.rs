@@ -332,6 +332,7 @@ type DeletedEventsHook = fn(&[EventId], &PublicKey);
 type VanishedAuthorHook = fn(&PublicKey, u64);
 type GiftWrapOutcomeHook =
     fn(EventId, String, bool, bool, Vec<String>, Option<String>, u64);
+type MarmotGroupSendOutcomeHook = fn(String, String, bool, Option<String>, u64);
 type CashuReclaimHook = fn(BlossomPaymentProof) -> LocalBoxFuture<'static, ()>;
 type CashuBlossomPayHook = fn(
     Vec<String>,
@@ -344,6 +345,8 @@ static DELETED_EVENTS_HOOKS: LazyLock<Mutex<Vec<DeletedEventsHook>>> =
 static VANISHED_AUTHOR_HOOKS: LazyLock<Mutex<Vec<VanishedAuthorHook>>> =
     LazyLock::new(|| Mutex::new(Vec::new()));
 static GIFT_WRAP_OUTCOME_HOOKS: LazyLock<Mutex<Vec<GiftWrapOutcomeHook>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+static MARMOT_GROUP_SEND_OUTCOME_HOOKS: LazyLock<Mutex<Vec<MarmotGroupSendOutcomeHook>>> =
     LazyLock::new(|| Mutex::new(Vec::new()));
 static CASHU_RECLAIM_HOOK: LazyLock<Mutex<Option<CashuReclaimHook>>> =
     LazyLock::new(|| Mutex::new(None));
@@ -390,6 +393,28 @@ pub fn notify_gift_wrap_outcome(
             is_recipient_wrap,
             succeeded,
             accepted_relays.clone(),
+            error.clone(),
+            session_gen,
+        );
+    }
+}
+
+pub fn register_marmot_group_send_outcome_hook(hook: MarmotGroupSendOutcomeHook) {
+    push_unique(&MARMOT_GROUP_SEND_OUTCOME_HOOKS, hook);
+}
+
+pub fn notify_marmot_group_send_outcome(
+    group_id: String,
+    send_id: String,
+    succeeded: bool,
+    error: Option<String>,
+    session_gen: u64,
+) {
+    for hook in snapshot(&MARMOT_GROUP_SEND_OUTCOME_HOOKS) {
+        hook(
+            group_id.clone(),
+            send_id.clone(),
+            succeeded,
             error.clone(),
             session_gen,
         );
@@ -974,6 +999,7 @@ pub struct BchPaymentVerification {
     pub confirmations: u32,
     pub confirmed: bool,
     pub double_spend_detected: bool,
+    pub spv_merkle_verified: bool,
 }
 
 /// Detailed result of verifying an on-chain Scruple L1 payment.
@@ -1023,7 +1049,7 @@ pub trait ShopWalletSettlementPort: Send + Sync {
         addrs: Vec<String>,
         expected_sats: u64,
         min_ts: Option<u64>,
-        check_dsproof: bool,
+        require_spv_if_confirmed: bool,
     ) -> LocalBoxFuture<'static, Result<BchPaymentVerification, String>>;
 
     // Spark
@@ -2205,8 +2231,9 @@ pub fn activate_mostro() {
 use nostrblue_protocol::marmot_media::MarmotMediaAttachment;
 use nostrblue_protocol::marmot_types::{
     DecryptedMarmotMessage, MarmotDiagnosticsSnapshot, MarmotGroupAlert,
-    MarmotGroupSummary as ProtocolMarmotGroupSummary, MarmotPairingStatus,
-    MarmotPendingWelcomeInfo, MarmotReinitReadiness,
+    MarmotGroupSummary as ProtocolMarmotGroupSummary, MarmotLinkedDeviceInfo,
+    MarmotOwnedKeyPackageHealth, MarmotPairingStatus, MarmotPeerPqKeyAlert,
+    MarmotPendingWelcomeInfo, MarmotReinitReadiness, MarmotRelayHealthStatus,
 };
 use nostrblue_protocol::messaging_types::{
     ChatFeedType, ChatNotificationMode, UnifiedChatAvatar, UnifiedChatBucket, UnifiedChatId,
@@ -2314,6 +2341,12 @@ pub static MARMOT_GROUPS: GlobalSignal<Vec<ProtocolMarmotGroupSummary>> = Signal
 pub static MARMOT_MESSAGES: GlobalEntityStore<String, Vec<DecryptedMarmotMessage>> =
     Global::new(|| EntityMap::new(256));
 
+/// O(1) per-group reactive flag indicating whether older persisted history rows
+/// exist in local encrypted storage (SQLite / IndexedDB archive chunks) beyond
+/// the currently hydrated slice in [`MARMOT_MESSAGES`].
+pub static MARMOT_GROUP_HAS_OLDER: GlobalEntityStore<String, bool> =
+    Global::new(|| EntityMap::new(256));
+
 /// Monotonic revision counter bumped whenever [`MARMOT_MESSAGES`] mutates so
 /// the unified inbox projector can re-sync changed rows without scanning on every render.
 pub static MARMOT_MESSAGES_REVISION: GlobalSignal<u64> = Signal::global(|| 0);
@@ -2362,6 +2395,11 @@ pub struct MarmotPendingSend {
 
 /// Live status of any in-flight `marmot-pairing` SAS device-linking session.
 pub static MARMOT_PAIRING_STATUS: GlobalSignal<Option<MarmotPairingStatus>> = Signal::global(|| None);
+
+/// Unconfirmed peer `0x8011` post-quantum ML-DSA-44 identity key conflict or
+/// downgrade alerts for the active account.
+pub static MARMOT_PEER_PQ_ALERTS: GlobalSignal<Vec<MarmotPeerPqKeyAlert>> =
+    Signal::global(Vec::new);
 
 /// O(1) per-group reactive store of actionable MLS alerts (`quarantined`,
 /// `unrecoverable`, `pending_commit_recovered`, `queued_intent_refused`, etc.).
@@ -2432,6 +2470,14 @@ pub trait MarmotUiPort: Send + Sync {
         wrap_event_id: String,
     ) -> LocalBoxFuture<'static, Result<ProtocolMarmotGroupSummary, String>>;
     fn dismiss_welcome(&self, wrap_event_id: String) -> LocalBoxFuture<'static, Result<(), String>>;
+    fn accept_pending_group_invitation(
+        &self,
+        group_id: String,
+    ) -> LocalBoxFuture<'static, Result<ProtocolMarmotGroupSummary, String>>;
+    fn decline_pending_group_invitation(
+        &self,
+        group_id: String,
+    ) -> LocalBoxFuture<'static, Result<(), String>>;
     fn add_members(
         &self,
         group_id: String,
@@ -2532,6 +2578,10 @@ pub trait MarmotUiPort: Send + Sync {
         group_id: String,
         target_id: String,
     ) -> LocalBoxFuture<'static, Result<(), String>>;
+    fn load_older_group_messages(
+        &self,
+        group_id: String,
+    ) -> LocalBoxFuture<'static, Result<usize, String>>;
 
     // Encrypted media & avatars
     fn send_group_media(
@@ -2554,16 +2604,55 @@ pub trait MarmotUiPort: Send + Sync {
         bytes: Vec<u8>,
         mime_type: String,
     ) -> LocalBoxFuture<'static, Result<ProtocolMarmotGroupSummary, String>>;
+    fn clear_group_avatar(
+        &self,
+        group_id: String,
+    ) -> LocalBoxFuture<'static, Result<ProtocolMarmotGroupSummary, String>>;
     fn fetch_and_decrypt_group_avatar(
         &self,
         group_id: String,
     ) -> LocalBoxFuture<'static, Result<Option<DecryptedGroupAvatar>, String>>;
 
-    // Diagnostics & device pairing
+    // Diagnostics, operational visibility, PQ key pinning & device pairing
     fn get_group_diagnostics(
         &self,
         group_id: String,
     ) -> LocalBoxFuture<'static, Result<MarmotDiagnosticsSnapshot, String>>;
+    fn check_own_key_package_health(
+        &self,
+    ) -> LocalBoxFuture<'static, Result<MarmotOwnedKeyPackageHealth, String>>;
+    fn list_linked_devices(
+        &self,
+    ) -> LocalBoxFuture<'static, Result<Vec<MarmotLinkedDeviceInfo>, String>>;
+    #[allow(clippy::too_many_arguments)]
+    fn update_linked_device_entry(
+        &self,
+        device_group_id: String,
+        slot_id: String,
+        label: String,
+        add_to_all_chats: bool,
+        bring_history: bool,
+        keep_while_inactive: bool,
+    ) -> LocalBoxFuture<'static, Result<(), String>>;
+    fn unlink_device(
+        &self,
+        device_group_id: String,
+        slot_id: String,
+    ) -> LocalBoxFuture<'static, Result<(), String>>;
+    fn list_peer_pq_key_alerts(
+        &self,
+    ) -> LocalBoxFuture<'static, Result<Vec<MarmotPeerPqKeyAlert>, String>>;
+    fn confirm_peer_pq_key(
+        &self,
+        account_id_hex: String,
+        observed_pq_key_hash_hex: Option<String>,
+    ) -> LocalBoxFuture<'static, Result<(), String>>;
+    fn dismiss_peer_pq_key_alert(
+        &self,
+        account_id_hex: String,
+        observed_pq_key_hash_hex: Option<String>,
+    ) -> LocalBoxFuture<'static, Result<(), String>>;
+    fn group_relay_health(&self, relays: &[String]) -> Vec<MarmotRelayHealthStatus>;
     fn pairing_start_new_device(
         &self,
     ) -> LocalBoxFuture<'static, Result<Option<MarmotPairingStatus>, String>>;
@@ -2578,6 +2667,7 @@ pub trait MarmotUiPort: Send + Sync {
 
     // Per-room read state, drafts & preferences
     fn mark_group_read(&self, group_id: &str);
+    fn mark_all_groups_read(&self);
     fn group_unread_count(&self, group_id: &str) -> u32;
     fn room_notification_mode(&self, room_key: &str) -> ChatNotificationMode;
     fn set_room_notification_mode(&self, room_key: &str, mode: ChatNotificationMode);
@@ -2589,6 +2679,7 @@ pub trait MarmotUiPort: Send + Sync {
     fn set_draft(&self, room_key: &str, text: String);
     fn default_disappearing_secs(&self) -> u64;
     fn link_previews_enabled(&self) -> bool;
+    fn auto_decrypt_known_media(&self) -> bool;
 }
 
 static MARMOT_UI_PORT: LazyLock<Mutex<Option<Arc<dyn MarmotUiPort>>>> =

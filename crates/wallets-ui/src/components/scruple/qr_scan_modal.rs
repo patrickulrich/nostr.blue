@@ -5,7 +5,9 @@
 //! and federation `https://...` URLs cleanly into the matching `/scruplewallet` tab.
 
 use dioxus::prelude::*;
-use nostrblue_protocol::scruple_uri::{parse_scruple_input, ParsedScrupleInput};
+use nostrblue_protocol::scruple_uri::{
+    parse_scruple_qr_input, ParsedScrupleInput, ParsedScrupleQrInput,
+};
 use nostrblue_ui::{Modal, ModalBody, ModalSize};
 
 use super::ScruplePrefillAction;
@@ -22,20 +24,20 @@ pub fn ScrupleQrScanModal(
     let mut manual_input = use_signal(String::new);
     let mut parse_error = use_signal(|| Option::<String>::None);
 
-    let mut handle_payload = move |raw: String| match parse_scruple_input(&raw) {
-        Ok(ParsedScrupleInput::EcashToken { raw_token }) => {
+    let mut handle_payload = move |raw: String| match parse_scruple_qr_input(&raw) {
+        Ok(ParsedScrupleQrInput::Payment(ParsedScrupleInput::EcashToken { raw_token })) => {
             parse_error.set(None);
             manual_input.set(String::new());
             camera_active.set(false);
             on_routed.call(ScruplePrefillAction::ReceiveEcashToken(raw_token));
             on_close.call(());
         }
-        Ok(ParsedScrupleInput::EcashPaymentRequest {
+        Ok(ParsedScrupleQrInput::Payment(ParsedScrupleInput::EcashPaymentRequest {
             fed_id,
             amount_grains,
             mint_url,
             memo,
-        }) => {
+        })) => {
             parse_error.set(None);
             manual_input.set(String::new());
             camera_active.set(false);
@@ -47,11 +49,11 @@ pub fn ScrupleQrScanModal(
             });
             on_close.call(());
         }
-        Ok(ParsedScrupleInput::L1PaymentRequest {
+        Ok(ParsedScrupleQrInput::Payment(ParsedScrupleInput::L1PaymentRequest {
             address,
             amount_grains,
             memo,
-        }) => {
+        })) => {
             parse_error.set(None);
             manual_input.set(String::new());
             camera_active.set(false);
@@ -62,11 +64,11 @@ pub fn ScrupleQrScanModal(
             });
             on_close.call(());
         }
-        Ok(ParsedScrupleInput::ScruplePayCheckoutUrl {
+        Ok(ParsedScrupleQrInput::Payment(ParsedScrupleInput::ScruplePayCheckoutUrl {
             origin,
             invoice_id,
             raw_url,
-        }) => {
+        })) => {
             parse_error.set(None);
             manual_input.set(String::new());
             camera_active.set(false);
@@ -77,11 +79,25 @@ pub fn ScrupleQrScanModal(
             });
             on_close.call(());
         }
-        Ok(ParsedScrupleInput::MintGatewayUrl { url }) => {
+        Ok(ParsedScrupleQrInput::Payment(ParsedScrupleInput::MintGatewayUrl { url })) => {
             parse_error.set(None);
             manual_input.set(String::new());
             camera_active.set(false);
             on_routed.call(ScruplePrefillAction::JoinMintUrl(url));
+            on_close.call(());
+        }
+        Ok(ParsedScrupleQrInput::MultisigQr { raw_payload, kind }) => {
+            parse_error.set(None);
+            manual_input.set(String::new());
+            camera_active.set(false);
+            on_routed.call(ScruplePrefillAction::HandleMultisigQr { raw_payload, kind });
+            on_close.call(());
+        }
+        Ok(ParsedScrupleQrInput::SubSeedToken { raw_token, .. }) => {
+            parse_error.set(None);
+            manual_input.set(String::new());
+            camera_active.set(false);
+            on_routed.call(ScruplePrefillAction::ImportSubSeedToken { raw_token });
             on_close.call(());
         }
         Err(err) => {
@@ -102,7 +118,7 @@ pub fn ScrupleQrScanModal(
             ModalBody {
                 div { class: "space-y-4",
                     p { class: "text-xs text-muted-foreground leading-relaxed",
-                        "Recognizes eCash tokens (scashA…), ScruplePay checkout links (https://…/i/… or scruple-ecash:…), L1 payment URIs or addresses (xsl1…), and mint URLs."
+                        "Recognizes eCash tokens (scashA…), multisig QR codes (xslms1:…), SIP-0003 sub-seeds (xslsubA…), ScruplePay checkout links, L1 addresses (xsl1…), and mint URLs."
                     }
 
                     button {
@@ -122,7 +138,7 @@ pub fn ScrupleQrScanModal(
                         }
                         textarea {
                             class: "w-full min-h-[84px] p-2.5 rounded-xl border border-border bg-background text-xs font-mono text-foreground focus:outline-hidden focus:ring-2 focus:ring-primary/40",
-                            placeholder: "scashA…, scruple:xsl1…, scruple-ecash:…, xsl1p…, or https://…",
+                            placeholder: "scashA…, xslms1:…, xslsubA…, scruple:xsl1…, xsl1p…, or https://…",
                             value: "{manual_input.read()}",
                             oninput: move |evt| {
                                 manual_input.set(evt.value());
@@ -150,7 +166,7 @@ pub fn ScrupleQrScanModal(
 
         if *camera_active.read() {
             QrLiveScanner {
-                hint: "Point at any Scruple token, L1 address, or payment QR".to_string(),
+                hint: "Point at any Scruple token, xslms1: multisig QR, xslsubA… sub-seed, or L1 address".to_string(),
                 on_scan: move |decoded| {
                     camera_active.set(false);
                     handle_payload(decoded);

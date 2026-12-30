@@ -16,7 +16,7 @@ use secp256k1::{Keypair, Parity, PublicKey, Secp256k1, SecretKey, XOnlyPublicKey
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::nips::cashu_req::{cbor_decode, CborValue};
+use crate::nips::cashu_req::{cbor_decode, CashuNut10SecretRequest, CborValue};
 
 // ============================================================================
 // Core Cashu Enums & Value Types
@@ -71,6 +71,371 @@ impl FromStr for CashuCurrencyUnit {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         Ok(Self::from_unit_str(s))
     }
+}
+
+/// Canonical serde default for legacy Cashu wire payloads omitting `unit`.
+pub fn default_unit_sat() -> String {
+    "sat".to_string()
+}
+
+/// Normalize a Cashu currency unit string (`""` / `"SAT"` -> `"sat"`, `"USD"` -> `"usd"`).
+pub fn normalize_cashu_unit(unit: &str) -> String {
+    let trimmed = unit.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        "sat".to_string()
+    } else {
+        trimmed
+    }
+}
+
+/// Returns `true` for NUT-22 blind-auth token units (`"auth"`), which are
+/// authentication credentials rather than spendable monetary balances.
+pub fn is_auth_unit(unit: &str) -> bool {
+    unit.trim().eq_ignore_ascii_case("auth")
+}
+
+/// Deterministic display ordering key for Cashu currency units (`sat` first, then
+/// `msat`, major fiat units, and remaining custom units alphabetically).
+pub fn cashu_unit_sort_key(unit: &str) -> (u8, String) {
+    let norm = normalize_cashu_unit(unit);
+    let rank = match norm.as_str() {
+        "sat" => 0,
+        "msat" => 1,
+        "usd" => 2,
+        "eur" => 3,
+        "gbp" => 4,
+        "cad" => 5,
+        "aud" => 6,
+        "chf" => 7,
+        "jpy" => 8,
+        "cny" => 9,
+        "brl" => 10,
+        "mxn" => 11,
+        _ => 12,
+    };
+    (rank, norm)
+}
+
+/// Display & precision metadata for a Cashu currency unit (NUT-00).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CashuUnitMeta {
+    /// Number of base-10 fractional digits represented by 1 minor unit (`0` for `sat`/`msat`/`jpy`, `2` for cents).
+    pub decimals: u8,
+    /// Leading currency symbol (`"$"` for `usd`, `"€"` for `eur`, `""` for `sat`/`msat`/custom).
+    pub symbol: &'static str,
+    /// Uppercase currency code for well-known units (`Some("USD")`, `Some("SAT")`, etc.).
+    pub code_upper: Option<&'static str>,
+    /// Singular unit suffix for integer-counted units (`Some("sat")`, `Some("msat")`).
+    pub singular: Option<&'static str>,
+    /// Plural unit suffix for integer-counted units (`Some("sats")`, `Some("msats")`).
+    pub plural: Option<&'static str>,
+}
+
+/// Return lossless precision & formatting metadata for a Cashu unit.
+pub fn cashu_unit_meta(unit: &str) -> CashuUnitMeta {
+    match normalize_cashu_unit(unit).as_str() {
+        "sat" => CashuUnitMeta {
+            decimals: 0,
+            symbol: "",
+            code_upper: Some("SAT"),
+            singular: Some("sat"),
+            plural: Some("sats"),
+        },
+        "msat" => CashuUnitMeta {
+            decimals: 0,
+            symbol: "",
+            code_upper: Some("MSAT"),
+            singular: Some("msat"),
+            plural: Some("msats"),
+        },
+        "usd" => CashuUnitMeta {
+            decimals: 2,
+            symbol: "$",
+            code_upper: Some("USD"),
+            singular: None,
+            plural: None,
+        },
+        "eur" => CashuUnitMeta {
+            decimals: 2,
+            symbol: "€",
+            code_upper: Some("EUR"),
+            singular: None,
+            plural: None,
+        },
+        "gbp" => CashuUnitMeta {
+            decimals: 2,
+            symbol: "£",
+            code_upper: Some("GBP"),
+            singular: None,
+            plural: None,
+        },
+        "cad" => CashuUnitMeta {
+            decimals: 2,
+            symbol: "CA$",
+            code_upper: Some("CAD"),
+            singular: None,
+            plural: None,
+        },
+        "aud" => CashuUnitMeta {
+            decimals: 2,
+            symbol: "A$",
+            code_upper: Some("AUD"),
+            singular: None,
+            plural: None,
+        },
+        "chf" => CashuUnitMeta {
+            decimals: 2,
+            symbol: "",
+            code_upper: Some("CHF"),
+            singular: None,
+            plural: None,
+        },
+        "jpy" => CashuUnitMeta {
+            decimals: 0,
+            symbol: "¥",
+            code_upper: Some("JPY"),
+            singular: None,
+            plural: None,
+        },
+        "cny" => CashuUnitMeta {
+            decimals: 2,
+            symbol: "¥",
+            code_upper: Some("CNY"),
+            singular: None,
+            plural: None,
+        },
+        "brl" => CashuUnitMeta {
+            decimals: 2,
+            symbol: "R$",
+            code_upper: Some("BRL"),
+            singular: None,
+            plural: None,
+        },
+        "mxn" => CashuUnitMeta {
+            decimals: 2,
+            symbol: "MX$",
+            code_upper: Some("MXN"),
+            singular: None,
+            plural: None,
+        },
+        _ => CashuUnitMeta {
+            decimals: 0,
+            symbol: "",
+            code_upper: None,
+            singular: None,
+            plural: None,
+        },
+    }
+}
+
+/// Human-readable unit pill/badge label (`"sats"`, `"msat"`, `"USD"`, `"EUR"`, `"CUSTOM"`).
+pub fn format_cashu_unit_label(unit: &str) -> String {
+    let norm = normalize_cashu_unit(unit);
+    match norm.as_str() {
+        "sat" => "sats".to_string(),
+        "msat" => "msat".to_string(),
+        _ => norm.to_ascii_uppercase(),
+    }
+}
+
+/// Lossless integer formatting for a Cashu minor-unit amount (zero `f64`).
+///
+/// Examples:
+/// - `(1_500, "sat")` -> `"1,500 sats"`
+/// - `(1, "sat")` -> `"1 sat"`
+/// - `(2_000, "msat")` -> `"2,000 msat"`
+/// - `(1_250, "usd")` -> `"$12.50 USD"`
+/// - `(500, "eur")` -> `"€5.00 EUR"`
+/// - `(42, "chf")` -> `"0.42 CHF"`
+/// - `(1_000, "jpy")` -> `"¥1,000 JPY"`
+/// - `(42, "points")` -> `"42 POINTS"`
+pub fn format_cashu_amount(amount: u64, unit: &str) -> String {
+    let norm = normalize_cashu_unit(unit);
+    let meta = cashu_unit_meta(&norm);
+    if norm == "sat" {
+        let suffix = if amount == 1 { "sat" } else { "sats" };
+        return format!("{} {suffix}", crate::nip99_commerce::format_int_commas(amount));
+    }
+    if norm == "msat" {
+        return format!("{} msat", crate::nip99_commerce::format_int_commas(amount));
+    }
+    let code = meta
+        .code_upper
+        .map(str::to_string)
+        .unwrap_or_else(|| norm.to_ascii_uppercase());
+    if meta.decimals == 0 {
+        format!(
+            "{}{} {code}",
+            meta.symbol,
+            crate::nip99_commerce::format_int_commas(amount)
+        )
+    } else {
+        let scale = 10u64.pow(meta.decimals as u32);
+        let whole = amount / scale;
+        let frac = amount % scale;
+        let width = meta.decimals as usize;
+        format!(
+            "{}{}.{:0width$} {code}",
+            meta.symbol,
+            crate::nip99_commerce::format_int_commas(whole),
+            frac,
+            width = width
+        )
+    }
+}
+
+/// Compact lossless Cashu amount string for tight chips/pills (`"$12.50"`, `"€5.00"`, `"1,500 sats"`).
+pub fn format_cashu_amount_short(amount: u64, unit: &str) -> String {
+    let norm = normalize_cashu_unit(unit);
+    let meta = cashu_unit_meta(&norm);
+    if !meta.symbol.is_empty() {
+        if meta.decimals == 0 {
+            return format!(
+                "{}{}",
+                meta.symbol,
+                crate::nip99_commerce::format_int_commas(amount)
+            );
+        }
+        let scale = 10u64.pow(meta.decimals as u32);
+        let whole = amount / scale;
+        let frac = amount % scale;
+        let width = meta.decimals as usize;
+        return format!(
+            "{}{}.{:0width$}",
+            meta.symbol,
+            crate::nip99_commerce::format_int_commas(whole),
+            frac,
+            width = width
+        );
+    }
+    format_cashu_amount(amount, &norm)
+}
+
+/// Plain numeric input string for populating form fields (e.g., 25%/50%/Max buttons)
+/// without thousands separators or currency codes (`525, "usd"` -> `"5.25"`, `1000, "sat"` -> `"1000"`).
+pub fn format_cashu_input_value(amount: u64, unit: &str) -> String {
+    let meta = cashu_unit_meta(unit);
+    if meta.decimals == 0 {
+        amount.to_string()
+    } else {
+        let scale = 10u64.pow(meta.decimals as u32);
+        let whole = amount / scale;
+        let frac = amount % scale;
+        let width = meta.decimals as usize;
+        format!("{whole}.{frac:0width$}")
+    }
+}
+
+/// Strict, lossless integer parser from user decimal input into Cashu minor units (zero `f64`).
+///
+/// Accepts optional leading currency symbols (`$`, `€`, `£`, `¥`) and `,`/`_` thousands
+/// separators; rejects zero, negative values, fractional sats, excess decimal places,
+/// and `u64` overflow.
+pub fn parse_cashu_amount_input(raw: &str, unit: &str) -> Result<u64, String> {
+    let norm = normalize_cashu_unit(unit);
+    let meta = cashu_unit_meta(&norm);
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Enter an amount".to_string());
+    }
+    if trimmed.starts_with('-') {
+        return Err("Amount cannot be negative".to_string());
+    }
+    // Strip optional leading currency symbol prefix if pasted (e.g., "$12.50", "CA$5.00").
+    let mut cleaned = trimmed;
+    if !meta.symbol.is_empty()
+        && let Some(rest) = cleaned.strip_prefix(meta.symbol)
+    {
+        cleaned = rest.trim_start();
+    } else {
+        for sym in ["CA$", "A$", "R$", "MX$", "$", "€", "£", "¥"] {
+            if let Some(rest) = cleaned.strip_prefix(sym) {
+                cleaned = rest.trim_start();
+                break;
+            }
+        }
+    }
+    let stripped: String = cleaned
+        .chars()
+        .filter(|&c| c != ',' && c != '_')
+        .collect();
+    let stripped = stripped.trim();
+    if stripped.is_empty() {
+        return Err("Enter a valid amount".to_string());
+    }
+    if stripped.starts_with('-') || stripped.starts_with('+') {
+        return Err("Enter a positive amount without sign".to_string());
+    }
+
+    if meta.decimals == 0 {
+        if stripped.contains('.') {
+            return Err(format!(
+                "Whole numbers only for {}",
+                format_cashu_unit_label(&norm)
+            ));
+        }
+        if !stripped.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("Enter digits only".to_string());
+        }
+        let value = stripped
+            .parse::<u64>()
+            .map_err(|_| "Amount is too large".to_string())?;
+        if value == 0 {
+            return Err("Amount must be greater than 0".to_string());
+        }
+        return Ok(value);
+    }
+
+    let decimals = meta.decimals as usize;
+    let scale = 10u64.pow(meta.decimals as u32);
+    let mut parts = stripped.split('.');
+    let whole_str = parts.next().unwrap_or("");
+    let frac_str = parts.next();
+    if parts.next().is_some() {
+        return Err("Invalid decimal amount".to_string());
+    }
+    if whole_str.is_empty() && frac_str.is_none_or(str::is_empty) {
+        return Err("Enter a valid amount".to_string());
+    }
+    if !whole_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("Enter a valid numeric amount".to_string());
+    }
+    let whole: u64 = if whole_str.is_empty() {
+        0
+    } else {
+        whole_str
+            .parse::<u64>()
+            .map_err(|_| "Amount is too large".to_string())?
+    };
+    let frac: u64 = match frac_str {
+        None | Some("") => 0,
+        Some(f) => {
+            if !f.bytes().all(|b| b.is_ascii_digit()) {
+                return Err("Enter a valid numeric amount".to_string());
+            }
+            if f.len() > decimals {
+                return Err(format!(
+                    "At most {decimals} decimal places allowed for {}",
+                    format_cashu_unit_label(&norm)
+                ));
+            }
+            let mut padded = f.to_string();
+            while padded.len() < decimals {
+                padded.push('0');
+            }
+            padded
+                .parse::<u64>()
+                .map_err(|_| "Invalid fractional amount".to_string())?
+        }
+    };
+    let total = whole
+        .checked_mul(scale)
+        .and_then(|v| v.checked_add(frac))
+        .ok_or_else(|| "Amount is too large".to_string())?;
+    if total == 0 {
+        return Err("Amount must be greater than 0".to_string());
+    }
+    Ok(total)
 }
 
 /// Proof state enum aligned with CDK's `State`.
@@ -171,6 +536,14 @@ pub struct CashuNonSpentPartitionDto {
     pub protected_secrets: Vec<String>,
 }
 
+fn default_payment_method_bolt11() -> String {
+    "bolt11".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
 /// Mint quote wire DTO.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CashuMintQuoteDto {
@@ -183,6 +556,25 @@ pub struct CashuMintQuoteDto {
     pub amount_issued: u64,
     pub mint_url: String,
     pub has_secret_key: bool,
+    /// Payment method wire name (`"bolt11"`, `"bolt12"`, `"onchain"`, or custom).
+    #[serde(default = "default_payment_method_bolt11")]
+    pub payment_method: String,
+    /// Currency unit of the quote (e.g. `"sat"`, `"usd"`, `"eur"`, `"msat"`).
+    #[serde(default = "default_unit_sat")]
+    pub unit: String,
+}
+
+impl CashuMintQuoteDto {
+    /// Returns `true` when this quote uses single-use BOLT11.
+    pub fn is_bolt11(&self) -> bool {
+        let trimmed = self.payment_method.trim();
+        trimmed.is_empty() || trimmed.eq_ignore_ascii_case("bolt11")
+    }
+
+    /// Returns `true` when the quote carries a non-zero expiry timestamp at or before `now_secs`.
+    pub fn is_expired_at(&self, now_secs: u64) -> bool {
+        self.expiry > 0 && self.expiry <= now_secs
+    }
 }
 
 /// Melt quote wire DTO.
@@ -196,6 +588,9 @@ pub struct CashuMeltQuoteDto {
     pub state: CashuMeltQuoteState,
     pub payment_proof: Option<String>,
     pub mint_url: String,
+    /// Currency unit of the quote (e.g. `"sat"`, `"usd"`, `"eur"`, `"msat"`).
+    #[serde(default = "default_unit_sat")]
+    pub unit: String,
 }
 
 /// Mint info wire DTO.
@@ -213,9 +608,18 @@ pub struct CashuMintInfoDto {
     pub supports_onchain_mint: bool,
     pub supports_onchain_melt: bool,
     pub supports_bolt12_melt: bool,
+    /// NUT-04 supported mint `(method, unit)` pairs (lowercase), empty when minting is disabled.
+    #[serde(default)]
+    pub mint_methods: Vec<(String, String)>,
     /// NUT-05 supported melt `(method, unit)` pairs (lowercase), empty when melting is disabled.
     #[serde(default)]
     pub melt_methods: Vec<(String, String)>,
+    /// NUT-15 supported multi-path payment `(method, unit)` pairs (lowercase).
+    #[serde(default)]
+    pub mpp_methods: Vec<(String, String)>,
+    /// Distinct non-`auth` currency units advertised across NUT-04/05/15 (sorted deterministically).
+    #[serde(default)]
+    pub supported_units: Vec<String>,
 }
 
 /// Keyset info wire DTO.
@@ -252,9 +656,29 @@ pub struct CashuSendResultDto {
     /// and NUT-18 payment-request payloads).
     #[serde(default)]
     pub sent_proofs_json: Vec<String>,
+    /// Total fee (`swap_fee_sats + send_fee_sats`) reported by the send preparation,
+    /// denominated in minor units of [`Self::unit`].
     pub fee_sats: u64,
+    /// Swap input fee paid to the mint during send preparation (0 when no swap occurred).
+    /// Unlike `send_fee_sats` (which is embedded inside `sent_proofs`), this fee is
+    /// burned at the mint and must be added to `sum(sent_proofs)` for outflow & change accounting.
+    #[serde(default)]
+    pub swap_fee_sats: u64,
+    /// Recipient redemption fee embedded inside `sent_proofs` when `include_fee == true`.
+    #[serde(default)]
+    pub send_fee_sats: u64,
     #[serde(default)]
     pub non_spent: CashuNonSpentPartitionDto,
+    /// Currency unit of the sent proofs and fees (e.g. `"sat"`, `"usd"`, `"eur"`).
+    #[serde(default = "default_unit_sat")]
+    pub unit: String,
+}
+
+impl CashuSendResultDto {
+    /// Unit-agnostic accessor for the total send fee (in minor units of `self.unit`).
+    pub fn fee(&self) -> u64 {
+        self.fee_sats
+    }
 }
 
 /// Result of receiving a token or proofs inside the engine.
@@ -297,6 +721,9 @@ pub struct CashuMeltFeePreviewDto {
     pub total_fee: u64,
     pub total_max_fee: u64,
     pub total_deducted: u64,
+    /// Currency unit of the previewed melt quote and fees.
+    #[serde(default = "default_unit_sat")]
+    pub unit: String,
 }
 
 /// Finalized melt outcome from the engine.
@@ -308,6 +735,9 @@ pub struct CashuMeltOutcomeDto {
     pub preimage: Option<String>,
     #[serde(default)]
     pub non_spent: CashuNonSpentPartitionDto,
+    /// Currency unit of the melted quote and change partition.
+    #[serde(default = "default_unit_sat")]
+    pub unit: String,
 }
 
 /// Input leg for concurrent multi-mint MPP melt.
@@ -317,6 +747,9 @@ pub struct CashuMppLegInput {
     pub quote_id: String,
     pub amount: u64,
     pub fee_reserve: u64,
+    /// Currency unit for this MPP melt leg.
+    #[serde(default = "default_unit_sat")]
+    pub unit: String,
 }
 
 /// Per-leg result from concurrent MPP melt.
@@ -331,6 +764,9 @@ pub struct CashuMppLegResult {
     pub error: Option<String>,
     #[serde(default)]
     pub proofs_used: Vec<CashuProofDto>,
+    /// Currency unit for this MPP melt leg.
+    #[serde(default = "default_unit_sat")]
+    pub unit: String,
 }
 
 /// NUT-30 on-chain melt fee option.
@@ -356,10 +792,14 @@ pub struct CashuProofStateEntry {
 pub struct CashuPendingSendSagaDto {
     pub operation_id: String,
     pub mint_url: String,
+    /// Amount in minor units of [`Self::unit`] (field name kept as `amount_sats` for wire compat).
     pub amount_sats: u64,
     pub memo: Option<String>,
     pub created_at: u64,
     pub is_bearer: bool,
+    /// Currency unit of the pending send saga.
+    #[serde(default = "default_unit_sat")]
+    pub unit: String,
 }
 
 /// Native pending transaction entry for `recovery_union`.
@@ -368,6 +808,9 @@ pub struct CashuNativePendingTxDto {
     pub mint_url: String,
     pub quote_id: Option<String>,
     pub direction_incoming: bool,
+    /// Currency unit of the pending native transaction.
+    #[serde(default = "default_unit_sat")]
+    pub unit: String,
 }
 
 /// Saga recovery counts returned by the engine.
@@ -384,15 +827,26 @@ pub struct CashuSagaRecoveryDto {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CashuMintRestoreDto {
     pub restored_by_unit: Vec<(String, Vec<CashuProofDto>)>,
+    /// Newly discovered unspent sats added during this restore (strictly `"sat"` unit).
     pub total_unspent_sats: u64,
+    /// Total unspent sats observed across the mint's full NUT-09 scan (strictly `"sat"` unit).
+    #[serde(default)]
+    pub total_scanned_unspent_sats: u64,
+    /// Newly discovered unspent minor-unit totals per currency unit (sorted deterministically, excludes `"auth"`).
+    #[serde(default)]
+    pub unspent_by_unit: Vec<(String, u64)>,
     pub errors: Vec<String>,
 }
 
 /// Result of minting all unissued quotes for a mint.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CashuMintedQuotesDto {
+    /// Total newly minted `"sat"` proofs (never adds non-sat units).
     pub total_sats: u64,
     pub minted_proofs: Vec<(String, Vec<CashuProofDto>)>,
+    /// Newly minted minor-unit totals per currency unit.
+    #[serde(default)]
+    pub minted_by_unit: Vec<(String, u64)>,
     pub completed_quote_ids: Vec<String>,
 }
 
@@ -400,7 +854,11 @@ pub struct CashuMintedQuotesDto {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CashuFinalizeMeltsDto {
     pub quotes_finalized: usize,
+    /// Sat-only change proofs (legacy field; prefer [`Self::change_by_unit`] for multi-unit).
     pub change_proofs: Vec<CashuProofDto>,
+    /// Change proofs grouped by currency unit (`(unit, proofs)`).
+    #[serde(default)]
+    pub change_by_unit: Vec<(String, Vec<CashuProofDto>)>,
 }
 
 /// Wallet health snapshot data loaded from engine localstore.
@@ -584,6 +1042,288 @@ pub fn derive_nutzap_p2pk_pubkey_hex(privkey_hex: &str) -> Result<String, String
     Ok(format!("02{}", hex::encode(xonly.serialize())))
 }
 
+/// Verify whether a Cashu NUT-28 Pay-to-Blinded-Key (P2BK) locked pubkey
+/// (`blinded_pubkey_hex`) unblinds to `privkey_hex`'s x-only public key under
+/// ephemeral key `ephemeral_pubkey_hex` at `canonical_slot` (`0..=10`).
+///
+/// Mirrors NUT-28 (`ecdh_kdf` + BIP-340 parity-aware unblinding) in pure
+/// `secp256k1` + `sha2` without pulling `cdk` into main WASM targets.
+pub fn verify_cashu_p2bk_lock_hex(
+    privkey_hex: &str,
+    ephemeral_pubkey_hex: &str,
+    blinded_pubkey_hex: &str,
+    canonical_slot: u8,
+) -> bool {
+    if canonical_slot > 10 {
+        return false;
+    }
+    let Ok(sk_bytes) = hex::decode(privkey_hex.trim()).map(zeroize::Zeroizing::new) else {
+        return false;
+    };
+    let Ok(sk) = SecretKey::from_slice(&sk_bytes) else {
+        return false;
+    };
+    let Ok(ephemeral_bytes) = hex::decode(ephemeral_pubkey_hex.trim()) else {
+        return false;
+    };
+    let Ok(ephemeral_pk) = PublicKey::from_slice(&ephemeral_bytes) else {
+        return false;
+    };
+    let Ok(blinded_bytes) = hex::decode(blinded_pubkey_hex.trim()) else {
+        return false;
+    };
+    let Ok(blinded_pk) = PublicKey::from_slice(&blinded_bytes) else {
+        return false;
+    };
+
+    let secp = Secp256k1::new();
+    let Ok(sk_scalar) = secp256k1::Scalar::from_be_bytes(sk.secret_bytes()) else {
+        return false;
+    };
+    // Shared point Z = privkey * E; x_only(Z) is invariant to receiver parity.
+    let Ok(shared) = ephemeral_pk.mul_tweak(&secp, &sk_scalar) else {
+        return false;
+    };
+    let (z_xonly, _) = shared.x_only_public_key();
+    let z_x = z_xonly.serialize();
+
+    // NUT-28 KDF: SHA256("Cashu_P2BK_v1" || x_only(Z) || canonical_slot),
+    // retrying once with a trailing 0xFF byte if the digest is out of scalar range.
+    let mut hasher = Sha256::new();
+    hasher.update(b"Cashu_P2BK_v1");
+    hasher.update(z_x);
+    hasher.update([canonical_slot]);
+    let digest1: [u8; 32] = hasher.clone().finalize().into();
+    let r = match SecretKey::from_slice(&digest1) {
+        Ok(r) => r,
+        Err(_) => {
+            hasher.update([0xFF]);
+            let digest2: [u8; 32] = hasher.finalize().into();
+            let Ok(r) = SecretKey::from_slice(&digest2) else {
+                return false;
+            };
+            r
+        }
+    };
+
+    // Unblind P = P' - r*G and verify x-only coordinates and derivable signing key.
+    let r_pk_neg = PublicKey::from_secret_key(&secp, &r).negate(&secp);
+    let Ok(unblinded) = blinded_pk.combine(&r_pk_neg) else {
+        return false;
+    };
+    let (unblinded_xonly, unblinded_parity) = unblinded.x_only_public_key();
+    let (our_xonly, our_parity) = PublicKey::from_secret_key(&secp, &sk).x_only_public_key();
+    if unblinded_xonly != our_xonly {
+        return false;
+    }
+    let Ok(r_scalar) = secp256k1::Scalar::from_be_bytes(r.secret_bytes()) else {
+        return false;
+    };
+    let base_sk = if our_parity == unblinded_parity {
+        sk
+    } else {
+        sk.negate()
+    };
+    base_sk.add_tweak(&r_scalar).is_ok()
+}
+
+/// Maximum number of locking pubkey slots supported by NUT-10 / NUT-28 (`0x00..=0x0A`).
+pub const CASHU_MAX_LOCKING_SLOTS: usize = 11;
+
+/// Validate and convert a NUT-18 / NUT-26 `CashuNut10SecretRequest` into a
+/// `CashuSpendingConditionsSpec` for P2PK spending conditions.
+///
+/// Enforces NUT-10 / NUT-11 / NUT-28 constraints:
+/// - Rejects non-P2PK kinds, unknown tags, malformed/empty tags, and duplicate tag keys.
+/// - Rejects duplicate x-only pubkeys within `pubkeys` or within `refund`.
+/// - Rejects `refund` or `n_sigs_refund` without a positive `locktime`, and rejects
+///   `n_sigs_refund` without `refund` keys.
+/// - Enforces `1 <= n_sigs <= unique_spend_keys` and `1 <= n_sigs_refund <= unique_refund_keys`.
+/// - Caps total locking slots (`1 + pubkeys.len() + refund_keys.len()`) at `CASHU_MAX_LOCKING_SLOTS`.
+pub fn nut10_request_to_spending_conditions(
+    req: &CashuNut10SecretRequest,
+) -> Result<CashuSpendingConditionsSpec, String> {
+    if !req.kind.trim().eq_ignore_ascii_case("P2PK") {
+        return Err(format!(
+            "Unsupported NUT-10 spending condition kind '{}': only P2PK is supported",
+            req.kind
+        ));
+    }
+    let data_pubkey_hex = parse_cashu_p2pk_pubkey_hex(&req.data)
+        .map_err(|e| format!("Invalid NUT-10 P2PK data pubkey: {e}"))?;
+    let mut locktime: Option<u64> = None;
+    let mut pubkeys_hex: Vec<String> = Vec::new();
+    let mut refund_keys_hex: Vec<String> = Vec::new();
+    let mut num_sigs: Option<u64> = None;
+    let mut num_sigs_refund: Option<u64> = None;
+    let mut sig_all = false;
+    let mut seen_pubkeys = false;
+    let mut seen_refund = false;
+    let mut seen_sigflag = false;
+
+    if let Some(ref tags) = req.tags {
+        for tag in tags {
+            if tag.is_empty() {
+                return Err("Malformed empty NUT-10 P2PK tag".to_string());
+            }
+            match tag[0].as_str() {
+                "pubkeys" => {
+                    if seen_pubkeys {
+                        return Err("Duplicate NUT-10 P2PK 'pubkeys' tag".to_string());
+                    }
+                    if tag.len() < 2 {
+                        return Err(
+                            "NUT-10 P2PK 'pubkeys' tag requires at least one key".to_string()
+                        );
+                    }
+                    seen_pubkeys = true;
+                    let mut seen_xonly = std::collections::HashSet::new();
+                    for raw_pk in &tag[1..] {
+                        let parsed = parse_cashu_p2pk_pubkey_hex(raw_pk)
+                            .map_err(|e| format!("Invalid pubkey in NUT-10 'pubkeys' tag: {e}"))?;
+                        if !seen_xonly.insert(parsed[2..].to_string()) {
+                            return Err(
+                                "Duplicate public key in NUT-10 P2PK 'pubkeys' tag".to_string()
+                            );
+                        }
+                        pubkeys_hex.push(parsed);
+                    }
+                }
+                "refund" => {
+                    if seen_refund {
+                        return Err("Duplicate NUT-10 P2PK 'refund' tag".to_string());
+                    }
+                    if tag.len() < 2 {
+                        return Err(
+                            "NUT-10 P2PK 'refund' tag requires at least one key".to_string()
+                        );
+                    }
+                    seen_refund = true;
+                    let mut seen_xonly = std::collections::HashSet::new();
+                    for raw_pk in &tag[1..] {
+                        let parsed = parse_cashu_p2pk_pubkey_hex(raw_pk)
+                            .map_err(|e| format!("Invalid pubkey in NUT-10 'refund' tag: {e}"))?;
+                        if !seen_xonly.insert(parsed[2..].to_string()) {
+                            return Err(
+                                "Duplicate public key in NUT-10 P2PK 'refund' tag".to_string()
+                            );
+                        }
+                        refund_keys_hex.push(parsed);
+                    }
+                }
+                "locktime" => {
+                    if tag.len() != 2 || locktime.is_some() {
+                        return Err("Invalid or duplicate NUT-10 P2PK 'locktime' tag".to_string());
+                    }
+                    let lt = tag[1]
+                        .trim()
+                        .parse::<u64>()
+                        .map_err(|_| format!("Invalid NUT-10 locktime '{}'", tag[1]))?;
+                    if lt == 0 {
+                        return Err("NUT-10 locktime must be greater than 0".to_string());
+                    }
+                    locktime = Some(lt);
+                }
+                "n_sigs" => {
+                    if tag.len() != 2 || num_sigs.is_some() {
+                        return Err("Invalid or duplicate NUT-10 P2PK 'n_sigs' tag".to_string());
+                    }
+                    let n = tag[1]
+                        .trim()
+                        .parse::<u64>()
+                        .map_err(|_| format!("Invalid NUT-10 n_sigs '{}'", tag[1]))?;
+                    if n == 0 {
+                        return Err("NUT-10 n_sigs must be at least 1".to_string());
+                    }
+                    num_sigs = Some(n);
+                }
+                "n_sigs_refund" => {
+                    if tag.len() != 2 || num_sigs_refund.is_some() {
+                        return Err(
+                            "Invalid or duplicate NUT-10 P2PK 'n_sigs_refund' tag".to_string()
+                        );
+                    }
+                    let n = tag[1]
+                        .trim()
+                        .parse::<u64>()
+                        .map_err(|_| format!("Invalid NUT-10 n_sigs_refund '{}'", tag[1]))?;
+                    if n == 0 {
+                        return Err("NUT-10 n_sigs_refund must be at least 1".to_string());
+                    }
+                    num_sigs_refund = Some(n);
+                }
+                "sigflag" => {
+                    if tag.len() != 2 || seen_sigflag {
+                        return Err("Invalid or duplicate NUT-10 P2PK 'sigflag' tag".to_string());
+                    }
+                    seen_sigflag = true;
+                    match tag[1].trim() {
+                        "SIG_INPUTS" => sig_all = false,
+                        "SIG_ALL" => sig_all = true,
+                        other => {
+                            return Err(format!("Unsupported NUT-10 sigflag '{other}'"));
+                        }
+                    }
+                }
+                unknown => {
+                    return Err(format!("Unsupported NUT-10 P2PK tag '{unknown}'"));
+                }
+            }
+        }
+    }
+
+    if !refund_keys_hex.is_empty() && locktime.is_none() {
+        return Err("NUT-10 P2PK 'refund' tag requires a 'locktime' tag".to_string());
+    }
+    if num_sigs_refund.is_some() && locktime.is_none() {
+        return Err("NUT-10 P2PK 'n_sigs_refund' tag requires a 'locktime' tag".to_string());
+    }
+    if num_sigs_refund.is_some() && refund_keys_hex.is_empty() {
+        return Err("NUT-10 P2PK 'n_sigs_refund' tag requires a 'refund' tag".to_string());
+    }
+
+    let total_slots = 1usize
+        .saturating_add(pubkeys_hex.len())
+        .saturating_add(refund_keys_hex.len());
+    if total_slots > CASHU_MAX_LOCKING_SLOTS {
+        return Err(format!(
+            "NUT-10 P2PK exceeds maximum {CASHU_MAX_LOCKING_SLOTS} locking slots (got {total_slots})"
+        ));
+    }
+
+    let mut spend_xonly = std::collections::HashSet::with_capacity(1 + pubkeys_hex.len());
+    spend_xonly.insert(&data_pubkey_hex[2..]);
+    for pk in &pubkeys_hex {
+        spend_xonly.insert(&pk[2..]);
+    }
+    let unique_spend_keys = spend_xonly.len() as u64;
+    if let Some(n) = num_sigs
+        && n > unique_spend_keys
+    {
+        return Err(format!(
+            "NUT-10 P2PK n_sigs ({n}) exceeds available unique spend pubkeys ({unique_spend_keys})"
+        ));
+    }
+    let unique_refund_keys = refund_keys_hex.len() as u64;
+    if let Some(n) = num_sigs_refund
+        && n > unique_refund_keys
+    {
+        return Err(format!(
+            "NUT-10 P2PK n_sigs_refund ({n}) exceeds available unique refund pubkeys ({unique_refund_keys})"
+        ));
+    }
+
+    Ok(CashuSpendingConditionsSpec {
+        data_pubkey_hex,
+        locktime,
+        pubkeys_hex: (!pubkeys_hex.is_empty()).then_some(pubkeys_hex),
+        refund_keys_hex: (!refund_keys_hex.is_empty()).then_some(refund_keys_hex),
+        num_sigs,
+        sig_all,
+        num_sigs_refund,
+    })
+}
+
 /// Sign a Cashu NUT-11 message (`SHA256(msg)` + BIP-340 Schnorr) matching `cdk::nuts::SecretKey::sign`.
 pub fn sign_cashu_message_schnorr(privkey_hex: &str, msg: &[u8]) -> Result<String, String> {
     let bytes = hex::decode(privkey_hex.trim())
@@ -665,7 +1405,15 @@ pub fn decode_cashu_token_offline(raw: &str) -> Result<DecodedCashuTokenOffline,
                 .get("proofs")
                 .and_then(|v| v.as_array())
                 .ok_or("cashuA entry missing 'proofs'")?;
+            if proofs.is_empty() {
+                return Err("cashuA entry has empty 'proofs' array".into());
+            }
             for p in proofs {
+                let _ks_id = p
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or("cashuA proof missing 'id' (keyset id)")?;
                 let amt = p
                     .get("amount")
                     .and_then(|v| v.as_u64())
@@ -673,7 +1421,13 @@ pub fn decode_cashu_token_offline(raw: &str) -> Result<DecodedCashuTokenOffline,
                 let sec = p
                     .get("secret")
                     .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
                     .ok_or("cashuA proof missing 'secret'")?;
+                let _c_sig = p
+                    .get("C")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or("cashuA proof missing 'C' (signature)")?;
                 if !seen.insert(sec.to_string()) {
                     return Err("Duplicate proof in cashuA token".into());
                 }
@@ -682,6 +1436,9 @@ pub fn decode_cashu_token_offline(raw: &str) -> Result<DecodedCashuTokenOffline,
                     .ok_or("cashuA token amount overflow")?;
                 secrets.push(sec.to_string());
             }
+        }
+        if secrets.is_empty() {
+            return Err("cashuA token contains no proofs".into());
         }
         let unit = json
             .get("unit")
@@ -725,14 +1482,25 @@ pub fn decode_cashu_token_offline(raw: &str) -> Result<DecodedCashuTokenOffline,
             .map_get_str("t")
             .and_then(CborValue::as_array)
             .ok_or("cashuB missing 't' (token groups)")?;
+        if groups.is_empty() {
+            return Err("cashuB token groups array is empty".into());
+        }
         let mut total_amount = 0u64;
         let mut secrets = Vec::new();
         let mut seen = std::collections::HashSet::new();
         for g in groups {
+            let _keyset_id = g
+                .map_get_str("i")
+                .and_then(CborValue::as_bytes)
+                .filter(|b| !b.is_empty())
+                .ok_or("cashuB group missing 'i' (keyset id)")?;
             let proofs = g
                 .map_get_str("p")
                 .and_then(CborValue::as_array)
                 .ok_or("cashuB group missing 'p' (proofs)")?;
+            if proofs.is_empty() {
+                return Err("cashuB group has empty 'p' (proofs)".into());
+            }
             for p in proofs {
                 let amt = p
                     .map_get_str("a")
@@ -741,7 +1509,13 @@ pub fn decode_cashu_token_offline(raw: &str) -> Result<DecodedCashuTokenOffline,
                 let sec = p
                     .map_get_str("s")
                     .and_then(CborValue::as_str)
+                    .filter(|s| !s.is_empty())
                     .ok_or("cashuB proof missing 's' (secret)")?;
+                let _c_sig = p
+                    .map_get_str("c")
+                    .and_then(CborValue::as_bytes)
+                    .filter(|b| b.len() == 33)
+                    .ok_or("cashuB proof missing or invalid 'c' (signature)")?;
                 if !seen.insert(sec.to_string()) {
                     return Err("Duplicate proof in cashuB token".into());
                 }
@@ -750,6 +1524,9 @@ pub fn decode_cashu_token_offline(raw: &str) -> Result<DecodedCashuTokenOffline,
                     .ok_or("cashuB token amount overflow")?;
                 secrets.push(sec.to_string());
             }
+        }
+        if secrets.is_empty() {
+            return Err("cashuB token contains no proofs".into());
         }
         return Ok(DecodedCashuTokenOffline {
             mint_url,
@@ -793,12 +1570,19 @@ pub enum CashuWorkerRequest {
     },
     AddMint {
         mint_url: String,
+        /// Optional explicit list of currency units to register; when empty, the engine
+        /// inspects cached/remote mint info and registers all non-`auth` units (defaulting to `sat`).
+        #[serde(default)]
+        units: Vec<String>,
     },
     RemoveMint {
         mint_url: String,
     },
     ListMints,
+    /// Sat-only unspent balance per mint (preserves legacy Bitcoin-only consumers).
     GetBalances,
+    /// Unspent balances per `(mint_url, unit, amount)` across all non-`auth` units.
+    GetBalancesByUnit,
     ListAllNonSpentProofs,
     GetNonSpentPartition {
         mint_url: String,
@@ -861,8 +1645,12 @@ pub enum CashuWorkerRequest {
     // --- Send, Swap, Build Token ---
     EstimateSendFee {
         mint_url: String,
+        #[serde(default = "default_unit_sat")]
+        unit: String,
         amount: u64,
         proofs: Vec<CashuProofDto>,
+        #[serde(default = "default_true")]
+        include_fee: bool,
     },
     SendTokens {
         mint_url: String,
@@ -948,6 +1736,8 @@ pub enum CashuWorkerRequest {
     // --- Lightning Mint / Melt & MPP ---
     CreateMintQuote {
         mint_url: String,
+        #[serde(default = "default_unit_sat")]
+        unit: String,
         amount: u64,
         description: Option<String>,
     },
@@ -956,13 +1746,21 @@ pub enum CashuWorkerRequest {
         quote_id: String,
         /// Optional method for NUT-20 key search fallback (`"bolt11"` or `"onchain"`).
         key_search_method: Option<String>,
+        /// Optional unit hint (engine resolves authoritatively from localstore when stored).
+        #[serde(default)]
+        unit: Option<String>,
     },
     MintFromQuote {
         mint_url: String,
         quote_id: String,
+        /// Optional unit hint (engine resolves authoritatively from localstore when stored).
+        #[serde(default)]
+        unit: Option<String>,
     },
     CreateMeltQuote {
         mint_url: String,
+        #[serde(default = "default_unit_sat")]
+        unit: String,
         invoice: String,
         is_bolt12: bool,
         amountless_msat: Option<u64>,
@@ -971,6 +1769,9 @@ pub enum CashuWorkerRequest {
     CheckMeltQuoteStatus {
         mint_url: String,
         quote_id: String,
+        /// Optional unit hint (engine resolves authoritatively from localstore when stored).
+        #[serde(default)]
+        unit: Option<String>,
     },
     PreviewMeltFees {
         mint_url: String,
@@ -981,6 +1782,9 @@ pub enum CashuWorkerRequest {
         mint_url: String,
         quote_id: String,
         proofs: Vec<CashuProofDto>,
+        /// Optional unit hint (engine resolves authoritatively from localstore when stored).
+        #[serde(default)]
+        unit: Option<String>,
     },
     ExecuteMppMelt {
         legs: Vec<CashuMppLegInput>,
@@ -989,23 +1793,33 @@ pub enum CashuWorkerRequest {
     // --- NUT-30 On-Chain ---
     CreateOnchainDepositQuote {
         mint_url: String,
+        #[serde(default = "default_unit_sat")]
+        unit: String,
         amount: Option<u64>,
     },
     CheckOnchainDeposit {
         mint_url: String,
         quote_id: String,
+        #[serde(default)]
+        unit: Option<String>,
     },
     MintOnchainDeposit {
         mint_url: String,
         quote_id: String,
+        #[serde(default)]
+        unit: Option<String>,
     },
     GetOnchainMeltFeeOptions {
         mint_url: String,
+        #[serde(default = "default_unit_sat")]
+        unit: String,
         address: String,
         amount_sats: u64,
     },
     SelectOnchainMeltQuote {
         mint_url: String,
+        #[serde(default = "default_unit_sat")]
+        unit: String,
         address: String,
         amount_sats: u64,
         fee_option: CashuOnchainFeeOptionDto,
@@ -1028,7 +1842,10 @@ pub enum CashuWorkerRequest {
     RecoverIncompleteSagas {
         mint_urls: Vec<String>,
     },
-    ReleaseOrphanedMintQuoteReservations,
+    ReleaseOrphanedMintQuoteReservations {
+        #[serde(default)]
+        mint_url: Option<String>,
+    },
     MintAllPendingQuotesForMint {
         mint_url: String,
     },
@@ -1040,6 +1857,8 @@ pub enum CashuWorkerRequest {
     },
     GetUnspentProofs {
         mint_url: String,
+        #[serde(default)]
+        unit: Option<String>,
     },
     GetAllWalletsUnspentProofs,
     LoadWalletHealthSnapshot,
@@ -1073,6 +1892,17 @@ pub enum CashuWorkerResponse {
     StringOpt { value: Option<String> },
     Strings { values: Vec<String> },
     Balances { balances: Vec<(String, u64)> },
+    UnitBalances { balances: Vec<(String, String, u64)> },
+    RevokedSend {
+        reclaimed_amount: u64,
+        #[serde(default = "default_unit_sat")]
+        unit: String,
+    },
+    PendingProofsChecked {
+        total_sats: u64,
+        #[serde(default)]
+        by_unit: Vec<(String, u64)>,
+    },
     ProofInfos { proofs: Vec<CashuProofInfoDto> },
     Proofs { proofs: Vec<CashuProofDto> },
     AllWalletsProofs { wallets: Vec<(String, String, Vec<CashuProofDto>)> },
@@ -1107,6 +1937,7 @@ pub enum CashuWorkerResponse {
 /// Top-level RPC result envelope.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum CashuWorkerOutcome {
     Ok { response: CashuWorkerResponse },
     Err { error: CashuEngineError },
@@ -1255,5 +2086,435 @@ mod tests {
         assert!(parse_cashu_p2pk_pubkey_hex(&format!("04{xonly_hex}")).is_err());
         assert!(parse_cashu_p2pk_pubkey_hex(&"zz".repeat(32)).is_err());
         assert!(parse_cashu_p2pk_pubkey_hex(&"ff".repeat(32)).is_err());
+    }
+
+    #[test]
+    fn verify_cashu_p2bk_lock_hex_handles_even_and_odd_parity_and_rejects_mismatches() {
+        let secp = Secp256k1::new();
+        let base_sk = SecretKey::from_slice(&[0x11u8; 32]).expect("base sk");
+        // Guarantee we test BOTH even (`02`) and odd (`03`) receiver secret keys
+        // locked against the canonical `02<x>` NIP-61 pubkey.
+        let neg_sk = base_sk.negate();
+        let pk_a = PublicKey::from_secret_key(&secp, &base_sk);
+        let pk_b = PublicKey::from_secret_key(&secp, &neg_sk);
+        assert_ne!(pk_a.serialize()[0], pk_b.serialize()[0]);
+
+        let ephemeral_sk = SecretKey::from_slice(&[0x22u8; 32]).expect("ephemeral sk");
+        let ephemeral_pk = PublicKey::from_secret_key(&secp, &ephemeral_sk);
+        let ephemeral_pk_hex = hex::encode(ephemeral_pk.serialize());
+        let wrong_sk_hex = "33".repeat(32);
+
+        let blind_for = |target_pk: &PublicKey, slot: u8| -> String {
+            let e_scalar = secp256k1::Scalar::from_be_bytes(ephemeral_sk.secret_bytes()).unwrap();
+            let shared = target_pk.mul_tweak(&secp, &e_scalar).unwrap();
+            let (z_xonly, _) = shared.x_only_public_key();
+            let mut hasher = Sha256::new();
+            hasher.update(b"Cashu_P2BK_v1");
+            hasher.update(z_xonly.serialize());
+            hasher.update([slot]);
+            let d1: [u8; 32] = hasher.clone().finalize().into();
+            let r = SecretKey::from_slice(&d1).unwrap_or_else(|_| {
+                hasher.update([0xFF]);
+                let d2: [u8; 32] = hasher.finalize().into();
+                SecretKey::from_slice(&d2).unwrap()
+            });
+            let blinded = target_pk
+                .combine(&PublicKey::from_secret_key(&secp, &r))
+                .unwrap();
+            hex::encode(blinded.serialize())
+        };
+
+        for receiver_sk in [base_sk, neg_sk] {
+            let sk_hex = hex::encode(receiver_sk.secret_bytes());
+            // Sender locks to canonical `02<x>` NIP-61 pubkey.
+            let nip61_pk_hex = derive_nutzap_p2pk_pubkey_hex(&sk_hex).unwrap();
+            let nip61_pk = PublicKey::from_slice(&hex::decode(&nip61_pk_hex).unwrap()).unwrap();
+            let blinded_hex = blind_for(&nip61_pk, 0);
+
+            assert!(verify_cashu_p2bk_lock_hex(
+                &sk_hex,
+                &ephemeral_pk_hex,
+                &blinded_hex,
+                0
+            ));
+            // Wrong slot, out-of-range slot, wrong secret key, and malformed hex must fail.
+            assert!(!verify_cashu_p2bk_lock_hex(
+                &sk_hex,
+                &ephemeral_pk_hex,
+                &blinded_hex,
+                1
+            ));
+            assert!(!verify_cashu_p2bk_lock_hex(
+                &sk_hex,
+                &ephemeral_pk_hex,
+                &blinded_hex,
+                11
+            ));
+            assert!(!verify_cashu_p2bk_lock_hex(
+                &wrong_sk_hex,
+                &ephemeral_pk_hex,
+                &blinded_hex,
+                0
+            ));
+            assert!(!verify_cashu_p2bk_lock_hex(
+                &sk_hex,
+                "not-hex",
+                &blinded_hex,
+                0
+            ));
+        }
+    }
+
+    #[test]
+    fn decode_cashu_token_offline_rejects_empty_proofs_and_missing_id_or_c() {
+        use crate::nips::cashu_req::cbor_encode;
+
+        let encode_v3 = |v: serde_json::Value| -> String {
+            format!(
+                "cashuA{}",
+                base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .encode(serde_json::to_vec(&v).unwrap())
+            )
+        };
+        let encode_v4 = |v: CborValue| -> String {
+            let mut raw = Vec::new();
+            cbor_encode(&v, &mut raw);
+            format!(
+                "cashuB{}",
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw)
+            )
+        };
+
+        // V3: empty proofs array rejected
+        let v3_empty = encode_v3(serde_json::json!({
+            "token": [{"mint": "https://mint.example", "proofs": []}],
+            "unit": "sat"
+        }));
+        assert!(decode_cashu_token_offline(&v3_empty).is_err());
+
+        // V3: missing "id" rejected
+        let v3_no_id = encode_v3(serde_json::json!({
+            "token": [{
+                "mint": "https://mint.example",
+                "proofs": [{"amount": 8, "secret": "s1", "C": format!("02{}", "11".repeat(32))}]
+            }]
+        }));
+        assert!(decode_cashu_token_offline(&v3_no_id).is_err());
+
+        // V3: missing "C" rejected
+        let v3_no_c = encode_v3(serde_json::json!({
+            "token": [{
+                "mint": "https://mint.example",
+                "proofs": [{"id": "009a1f293253e41e", "amount": 8, "secret": "s1"}]
+            }]
+        }));
+        assert!(decode_cashu_token_offline(&v3_no_c).is_err());
+
+        // V4: empty "t" groups rejected
+        let v4_empty_t = encode_v4(CborValue::Map(vec![
+            (CborValue::Text("m".into()), CborValue::Text("https://v4.mint".into())),
+            (CborValue::Text("t".into()), CborValue::Array(vec![])),
+        ]));
+        assert!(decode_cashu_token_offline(&v4_empty_t).is_err());
+
+        // V4: empty "p" proofs rejected
+        let v4_empty_p = encode_v4(CborValue::Map(vec![
+            (CborValue::Text("m".into()), CborValue::Text("https://v4.mint".into())),
+            (
+                CborValue::Text("t".into()),
+                CborValue::Array(vec![CborValue::Map(vec![
+                    (CborValue::Text("i".into()), CborValue::Bytes(vec![0; 8])),
+                    (CborValue::Text("p".into()), CborValue::Array(vec![])),
+                ])]),
+            ),
+        ]));
+        assert!(decode_cashu_token_offline(&v4_empty_p).is_err());
+
+        // V4: missing "i" (keyset id) rejected
+        let v4_no_i = encode_v4(CborValue::Map(vec![
+            (CborValue::Text("m".into()), CborValue::Text("https://v4.mint".into())),
+            (
+                CborValue::Text("t".into()),
+                CborValue::Array(vec![CborValue::Map(vec![(
+                    CborValue::Text("p".into()),
+                    CborValue::Array(vec![CborValue::Map(vec![
+                        (CborValue::Text("a".into()), CborValue::Unsigned(4)),
+                        (CborValue::Text("s".into()), CborValue::Text("sec".into())),
+                        (CborValue::Text("c".into()), CborValue::Bytes(vec![2u8; 33])),
+                    ])]),
+                )])]),
+            ),
+        ]));
+        assert!(decode_cashu_token_offline(&v4_no_i).is_err());
+
+        // V4: missing "c" (signature) and short "c" rejected
+        for bad_c in [None, Some(vec![2u8; 16])] {
+            let mut proof_fields = vec![
+                (CborValue::Text("a".into()), CborValue::Unsigned(4)),
+                (CborValue::Text("s".into()), CborValue::Text("sec".into())),
+            ];
+            if let Some(c_bytes) = bad_c {
+                proof_fields.push((CborValue::Text("c".into()), CborValue::Bytes(c_bytes)));
+            }
+            let v4_bad_c = encode_v4(CborValue::Map(vec![
+                (CborValue::Text("m".into()), CborValue::Text("https://v4.mint".into())),
+                (
+                    CborValue::Text("t".into()),
+                    CborValue::Array(vec![CborValue::Map(vec![
+                        (CborValue::Text("i".into()), CborValue::Bytes(vec![0; 8])),
+                        (
+                            CborValue::Text("p".into()),
+                            CborValue::Array(vec![CborValue::Map(proof_fields)]),
+                        ),
+                    ])]),
+                ),
+            ]));
+            assert!(decode_cashu_token_offline(&v4_bad_c).is_err());
+        }
+    }
+
+    #[test]
+    fn nut10_request_to_spending_conditions_enforces_hardened_rules() {
+        let mk_pk = |byte: u8| -> String {
+            derive_cashu_compressed_pubkey_hex(&format!("{byte:02x}{}", "ab".repeat(31))).unwrap()
+        };
+        let pk1 = mk_pk(1);
+        let pk2 = mk_pk(2);
+        let pk3 = mk_pk(3);
+        let rf1 = mk_pk(4);
+        let rf2 = mk_pk(5);
+
+        // 1. Valid multisig + locktime + refund passes
+        let valid = CashuNut10SecretRequest {
+            kind: "P2PK".into(),
+            data: pk1.clone(),
+            tags: Some(vec![
+                vec!["pubkeys".into(), pk2.clone(), pk3.clone()],
+                vec!["n_sigs".into(), "2".into()],
+                vec!["locktime".into(), "1900000000".into()],
+                vec!["refund".into(), rf1.clone(), rf2.clone()],
+                vec!["n_sigs_refund".into(), "2".into()],
+                vec!["sigflag".into(), "SIG_ALL".into()],
+            ]),
+        };
+        let spec = nut10_request_to_spending_conditions(&valid).expect("valid P2PK nut10");
+        assert_eq!(spec.data_pubkey_hex, pk1);
+        assert_eq!(spec.pubkeys_hex.as_ref().unwrap().len(), 2);
+        assert_eq!(spec.refund_keys_hex.as_ref().unwrap().len(), 2);
+        assert_eq!(spec.num_sigs, Some(2));
+        assert_eq!(spec.num_sigs_refund, Some(2));
+        assert!(spec.sig_all);
+
+        // 2. Duplicate "pubkeys" or "refund" tags rejected
+        let dup_pubkeys = CashuNut10SecretRequest {
+            kind: "P2PK".into(),
+            data: pk1.clone(),
+            tags: Some(vec![
+                vec!["pubkeys".into(), pk2.clone()],
+                vec!["pubkeys".into(), pk3.clone()],
+            ]),
+        };
+        assert!(nut10_request_to_spending_conditions(&dup_pubkeys).is_err());
+
+        let dup_refund = CashuNut10SecretRequest {
+            kind: "P2PK".into(),
+            data: pk1.clone(),
+            tags: Some(vec![
+                vec!["locktime".into(), "1900000000".into()],
+                vec!["refund".into(), rf1.clone()],
+                vec!["refund".into(), rf2.clone()],
+            ]),
+        };
+        assert!(nut10_request_to_spending_conditions(&dup_refund).is_err());
+
+        // 3. Refund without locktime rejected
+        let refund_no_locktime = CashuNut10SecretRequest {
+            kind: "P2PK".into(),
+            data: pk1.clone(),
+            tags: Some(vec![vec!["refund".into(), rf1.clone()]]),
+        };
+        assert!(nut10_request_to_spending_conditions(&refund_no_locktime).is_err());
+
+        // 4. n_sigs_refund without refund keys rejected
+        let n_sigs_refund_no_refund = CashuNut10SecretRequest {
+            kind: "P2PK".into(),
+            data: pk1.clone(),
+            tags: Some(vec![
+                vec!["locktime".into(), "1900000000".into()],
+                vec!["n_sigs_refund".into(), "1".into()],
+            ]),
+        };
+        assert!(nut10_request_to_spending_conditions(&n_sigs_refund_no_refund).is_err());
+
+        // 5. Impossible n_sigs (> unique spend keys) and n_sigs_refund (> refund keys) rejected
+        let too_many_sigs = CashuNut10SecretRequest {
+            kind: "P2PK".into(),
+            data: pk1.clone(),
+            tags: Some(vec![
+                vec!["pubkeys".into(), pk2.clone()],
+                vec!["n_sigs".into(), "3".into()],
+            ]),
+        };
+        assert!(nut10_request_to_spending_conditions(&too_many_sigs).is_err());
+
+        // Repeated data pubkey inside pubkeys does not add a second unique signer
+        let repeated_data_key = CashuNut10SecretRequest {
+            kind: "P2PK".into(),
+            data: pk1.clone(),
+            tags: Some(vec![
+                vec!["pubkeys".into(), pk1.clone()],
+                vec!["n_sigs".into(), "2".into()],
+            ]),
+        };
+        assert!(nut10_request_to_spending_conditions(&repeated_data_key).is_err());
+
+        let too_many_refund_sigs = CashuNut10SecretRequest {
+            kind: "P2PK".into(),
+            data: pk1.clone(),
+            tags: Some(vec![
+                vec!["locktime".into(), "1900000000".into()],
+                vec!["refund".into(), rf1.clone()],
+                vec!["n_sigs_refund".into(), "2".into()],
+            ]),
+        };
+        assert!(nut10_request_to_spending_conditions(&too_many_refund_sigs).is_err());
+
+        // 6. Exceeding CASHU_MAX_LOCKING_SLOTS (11 total = 1 data + 11 pubkeys = 12) rejected
+        let mut eleven_pubkeys = vec!["pubkeys".to_string()];
+        for i in 10u8..21u8 {
+            eleven_pubkeys.push(mk_pk(i));
+        }
+        let too_many_slots = CashuNut10SecretRequest {
+            kind: "P2PK".into(),
+            data: pk1.clone(),
+            tags: Some(vec![eleven_pubkeys]),
+        };
+        assert!(nut10_request_to_spending_conditions(&too_many_slots).is_err());
+
+        // 7. Non-P2PK kind (HTLC) rejected
+        let htlc = CashuNut10SecretRequest {
+            kind: "HTLC".into(),
+            data: "11".repeat(32),
+            tags: None,
+        };
+        assert!(nut10_request_to_spending_conditions(&htlc).is_err());
+    }
+
+    #[test]
+    fn worker_request_serde_defaults_remain_backwards_compatible() {
+        // Legacy wire payload without mint_url deserializes cleanly to None
+        let rel: CashuWorkerRequest =
+            serde_json::from_str(r#"{"op":"release_orphaned_mint_quote_reservations"}"#)
+                .expect("legacy release request");
+        assert!(matches!(
+            rel,
+            CashuWorkerRequest::ReleaseOrphanedMintQuoteReservations { mint_url: None }
+        ));
+
+        // Legacy EstimateSendFee without include_fee/unit defaults to include_fee=true, unit="sat"
+        let est: CashuWorkerRequest = serde_json::from_str(
+            r#"{"op":"estimate_send_fee","mint_url":"https://m.example","amount":10,"proofs":[]}"#,
+        )
+        .expect("legacy estimate request");
+        assert!(matches!(
+            est,
+            CashuWorkerRequest::EstimateSendFee {
+                include_fee: true,
+                ref unit,
+                ..
+            } if unit == "sat"
+        ));
+
+        // Legacy AddMint without units defaults to empty vec
+        let add: CashuWorkerRequest =
+            serde_json::from_str(r#"{"op":"add_mint","mint_url":"https://m.example"}"#)
+                .expect("legacy add_mint");
+        assert!(matches!(
+            add,
+            CashuWorkerRequest::AddMint { ref units, .. } if units.is_empty()
+        ));
+
+        // Legacy CreateMintQuote / CreateMeltQuote / GetUnspentProofs default unit cleanly
+        let mq: CashuWorkerRequest = serde_json::from_str(
+            r#"{"op":"create_mint_quote","mint_url":"https://m.example","amount":100,"description":null}"#,
+        )
+        .expect("legacy create_mint_quote");
+        assert!(matches!(
+            mq,
+            CashuWorkerRequest::CreateMintQuote { ref unit, .. } if unit == "sat"
+        ));
+        let uq: CashuWorkerRequest =
+            serde_json::from_str(r#"{"op":"get_unspent_proofs","mint_url":"https://m.example"}"#)
+                .expect("legacy get_unspent_proofs");
+        assert!(matches!(
+            uq,
+            CashuWorkerRequest::GetUnspentProofs { unit: None, .. }
+        ));
+    }
+
+    #[test]
+    fn cashu_unit_normalization_ordering_and_auth_detection() {
+        assert_eq!(normalize_cashu_unit(""), "sat");
+        assert_eq!(normalize_cashu_unit("  SAT "), "sat");
+        assert_eq!(normalize_cashu_unit("USD"), "usd");
+        assert_eq!(normalize_cashu_unit("Eur"), "eur");
+        assert!(is_auth_unit("auth"));
+        assert!(is_auth_unit(" AUTH "));
+        assert!(!is_auth_unit("sat"));
+        assert!(!is_auth_unit("usd"));
+
+        let mut units = vec!["zzz", "eur", "sat", "usd", "msat", "aaa"];
+        units.sort_by_key(|u| cashu_unit_sort_key(u));
+        assert_eq!(units, vec!["sat", "msat", "usd", "eur", "aaa", "zzz"]);
+    }
+
+    #[test]
+    fn cashu_amount_lossless_formatting_and_input_parsing() {
+        assert_eq!(format_cashu_amount(0, "sat"), "0 sats");
+        assert_eq!(format_cashu_amount(1, "sat"), "1 sat");
+        assert_eq!(format_cashu_amount(1_500, "SAT"), "1,500 sats");
+        assert_eq!(format_cashu_amount(2_000, "msat"), "2,000 msat");
+        assert_eq!(format_cashu_amount(1_250, "usd"), "$12.50 USD");
+        assert_eq!(format_cashu_amount(5, "usd"), "$0.05 USD");
+        assert_eq!(format_cashu_amount(100_000, "USD"), "$1,000.00 USD");
+        assert_eq!(format_cashu_amount(1_005, "eur"), "€10.05 EUR");
+        assert_eq!(format_cashu_amount(500, "gbp"), "£5.00 GBP");
+        assert_eq!(format_cashu_amount(42, "chf"), "0.42 CHF");
+        assert_eq!(format_cashu_amount(1_000, "jpy"), "¥1,000 JPY");
+        assert_eq!(format_cashu_amount(42, "points"), "42 POINTS");
+
+        assert_eq!(format_cashu_amount_short(1_250, "usd"), "$12.50");
+        assert_eq!(format_cashu_amount_short(500, "eur"), "€5.00");
+        assert_eq!(format_cashu_amount_short(1_500, "sat"), "1,500 sats");
+
+        assert_eq!(format_cashu_input_value(525, "usd"), "5.25");
+        assert_eq!(format_cashu_input_value(5, "usd"), "0.05");
+        assert_eq!(format_cashu_input_value(1_500, "sat"), "1500");
+
+        // Exact decimal parsing without f64
+        assert_eq!(parse_cashu_amount_input("1000", "sat"), Ok(1_000));
+        assert_eq!(parse_cashu_amount_input("1,000", "sat"), Ok(1_000));
+        assert_eq!(parse_cashu_amount_input("5", "usd"), Ok(500));
+        assert_eq!(parse_cashu_amount_input("5.2", "usd"), Ok(520));
+        assert_eq!(parse_cashu_amount_input("5.25", "usd"), Ok(525));
+        assert_eq!(parse_cashu_amount_input(".05", "usd"), Ok(5));
+        assert_eq!(parse_cashu_amount_input("5.", "usd"), Ok(500));
+        assert_eq!(parse_cashu_amount_input("$1,234.56", "usd"), Ok(123_456));
+        assert_eq!(parse_cashu_amount_input("€19.99", "eur"), Ok(1_999));
+        // Classic IEEE-754 float trap: 19.99 * 100.0 = 1998.9999999999998
+        assert_eq!(parse_cashu_amount_input("19.99", "usd"), Ok(1_999));
+        assert_eq!(parse_cashu_amount_input("0.29", "usd"), Ok(29));
+        assert_eq!(parse_cashu_amount_input("99999999999999.99", "usd"), Ok(9_999_999_999_999_999));
+
+        // Rejections
+        assert!(parse_cashu_amount_input("", "sat").is_err());
+        assert!(parse_cashu_amount_input("0", "sat").is_err());
+        assert!(parse_cashu_amount_input("1.5", "sat").is_err());
+        assert!(parse_cashu_amount_input("0.00", "usd").is_err());
+        assert!(parse_cashu_amount_input("1.234", "usd").is_err());
+        assert!(parse_cashu_amount_input("-5", "usd").is_err());
+        assert!(parse_cashu_amount_input(".", "usd").is_err());
+        assert!(parse_cashu_amount_input("1.2.3", "usd").is_err());
+        assert!(parse_cashu_amount_input("999999999999999999999", "usd").is_err());
     }
 }

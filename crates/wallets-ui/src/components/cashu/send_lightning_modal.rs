@@ -1,9 +1,11 @@
+use crate::components::cashu::unit_input::CashuUnitPills;
 use crate::hooks::use_selected_mint;
 use crate::platform::spawn::spawn_forever_catch_unwind;
 use crate::stores::cashu::{
-    calculate_mpp_split, create_melt_quote, create_mpp_melt_quotes, execute_mpp_melt,
-    get_balances_per_mint, get_mints, melt_tokens, mint_supports_mpp, preview_melt_fees,
-    ws as cashu_ws, MeltFeePreview, MeltProgress, MeltQuoteInfo, MppQuoteInfo, MELT_PROGRESS,
+    self, calculate_mpp_split, create_bolt12_melt_quote_unit, create_melt_quote_unit,
+    create_mpp_melt_quotes, execute_mpp_melt, get_balances_per_mint, get_mints, melt_tokens,
+    mint_supports_mpp, preview_melt_fees, ws as cashu_ws, MeltFeePreview, MeltProgress,
+    MeltQuoteInfo, MppQuoteInfo, MELT_PROGRESS,
 };
 use crate::stores::cashu_cdk_bridge::WALLET_BALANCES;
 use crate::utils::shorten_url;
@@ -11,7 +13,13 @@ use crate::utils::validation::{classify_bolt12_amount, parse_payment_request, Bo
 use dioxus::prelude::*;
 use dioxus::core::use_drop;
 use futures::future::join_all;
+use nostrblue_protocol::cashu_types::{
+    format_cashu_amount, format_cashu_amount_short, normalize_cashu_unit,
+};
+use nostrblue_protocol::nip99_commerce::format_sats_exact;
 use nostrblue_ui::toast::{consume_toast, ToastOptions};
+use std::cell::Cell;
+use std::rc::Rc;
 use std::time::Duration;
 use crate::components::modal::DialogTitle;
 use crate::components::Modal;
@@ -30,15 +38,17 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>, #[props(default)] ini
     let mut invoice = use_signal(|| initial_invoice.unwrap_or_default());
     let mints = get_mints();
     let mut selected_mint = use_selected_mint();
+    let mut selected_unit = use_signal(|| "sat".to_string());
     let mut is_creating_quote = use_signal(|| false);
     let mut is_paying = use_signal(|| false);
     let mut error_message = use_signal(|| Option::<String>::None);
     let mut quote_info = use_signal(|| Option::<MeltQuoteInfo>::None);
-    let mut payment_result = use_signal(|| Option::<(bool, Option<String>, u64)>::None);
+    let mut payment_result = use_signal(|| Option::<(bool, Option<String>, u64, String)>::None);
     let mut melt_status = use_signal(|| Option::<String>::None);
-    let mut mounted = use_signal(|| true);
+    let is_mounted = use_hook(|| Rc::new(Cell::new(true)));
+    let is_mounted_cleanup = is_mounted.clone();
     use_drop(move || {
-        mounted.set(false);
+        is_mounted_cleanup.set(false);
     });
     let mut payment_mode = use_signal(|| PaymentMode::Single);
     let mut mpp_quote = use_signal(|| Option::<MppQuoteInfo>::None);
@@ -110,18 +120,74 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>, #[props(default)] ini
             }
         });
     });
+    // Warm NUT-05 melt capabilities for the active mint in the background.
+    use_effect(move || {
+        let mint = selected_mint.read().clone();
+        if mint.is_empty() || cashu::peek_mint_capabilities(&mint).is_some() {
+            return;
+        }
+        spawn(async move {
+            let _ = cashu::get_mint_info(&mint).await;
+        });
+    });
+    let selected_mint_unit_balances = use_memo(move || {
+        let mint = selected_mint.read().clone();
+        if mint.is_empty() {
+            Vec::new()
+        } else {
+            cashu::get_mint_balances_by_unit(&mint)
+        }
+    });
+    let meltable_units = use_memo(move || {
+        let mint = selected_mint.read().clone();
+        if mint.is_empty() {
+            vec!["sat".to_string()]
+        } else {
+            cashu::get_mint_meltable_units(&mint)
+        }
+    });
+    use_effect(move || {
+        let units = meltable_units.read().clone();
+        let current = normalize_cashu_unit(&selected_unit.peek());
+        if !units.iter().any(|u| normalize_cashu_unit(u) == current) {
+            let funded = selected_mint_unit_balances.read();
+            let next = if units.iter().any(|u| u == "sat")
+                && funded.iter().any(|(u, b)| u == "sat" && *b > 0)
+            {
+                "sat".to_string()
+            } else {
+                funded
+                    .iter()
+                    .find(|(u, b)| *b > 0 && units.iter().any(|mu| mu == u))
+                    .map(|(u, _)| u.clone())
+                    .or_else(|| units.first().cloned())
+                    .unwrap_or_else(|| "sat".to_string())
+            };
+            selected_unit.set(next);
+        }
+    });
     let selected_mint_balance = use_memo(move || {
         let mint = selected_mint.read().clone();
-        mint_balances
-            .read()
-            .iter()
-            .find(|(url, _)| *url == mint)
-            .map(|(_, b)| *b)
-            .unwrap_or(0)
+        let unit = selected_unit.read().clone();
+        if mint.is_empty() {
+            return 0;
+        }
+        let live = cashu::get_mint_unit_spendable_balance(&mint, &unit);
+        if live > 0 || normalize_cashu_unit(&unit) != "sat" {
+            live
+        } else {
+            mint_balances
+                .read()
+                .iter()
+                .find(|(url, _)| *url == mint)
+                .map(|(_, b)| *b)
+                .unwrap_or(0)
+        }
     });
     let on_create_quote = move |_| {
         let invoice_str = invoice.read().clone().trim().to_string();
         let mint = selected_mint.read().clone();
+        let unit = selected_unit.read().clone();
         let mode = payment_mode.read().clone();
         if invoice_str.is_empty() {
             error_message.set(Some("Please enter a lightning invoice or offer".to_string()));
@@ -156,7 +222,7 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>, #[props(default)] ini
                 spawn(async move {
                     let quote_result = match payment_request {
                         crate::utils::validation::PaymentRequestInput::Bolt11(inv) => {
-                            create_melt_quote(mint, inv).await
+                            create_melt_quote_unit(mint, &unit, inv).await
                         }
                         crate::utils::validation::PaymentRequestInput::Bolt12Offer(offer) => {
                             // Fixed-amount offers: pass None — cdk would pay
@@ -181,12 +247,7 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>, #[props(default)] ini
                                     }
                                 }
                             };
-                            crate::stores::cashu::create_bolt12_melt_quote(
-                                mint,
-                                offer,
-                                amountless,
-                            )
-                            .await
+                            create_bolt12_melt_quote_unit(mint, &unit, offer, amountless).await
                         }
                     };
                     match quote_result {
@@ -280,7 +341,9 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>, #[props(default)] ini
             }
         }
     };
-    let on_pay = move |_| {
+    let on_pay = {
+        let is_mounted = is_mounted.clone();
+        move |_| {
         if *is_paying.read() {
             return;
         }
@@ -290,10 +353,13 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>, #[props(default)] ini
                 if let Some(q) = quote_info.read().as_ref() {
                     let quote_id = q.quote_id.clone();
                     let mint = q.mint_url.clone();
+                    let quote_unit = normalize_cashu_unit(&q.unit);
                     is_paying.set(true);
                     error_message.set(None);
                     let mint_for_ws = mint.clone();
                     let quote_id_for_ws = quote_id.clone();
+                    let is_mounted_ws = is_mounted.clone();
+                    let is_mounted_pay = is_mounted.clone();
                     melt_status.set(Some("Connecting...".to_string()));
                     spawn(async move {
                         if let Ok(mut rx) = cashu_ws::subscribe_to_quote(
@@ -303,12 +369,12 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>, #[props(default)] ini
                         )
                         .await
                         {
-                            if !*mounted.peek() {
+                            if !is_mounted_ws.get() {
                                 return;
                             }
                             melt_status.set(Some("Processing payment...".to_string()));
                             while let Some(status) = rx.recv().await {
-                                if !*mounted.peek() {
+                                if !is_mounted_ws.get() {
                                     break;
                                 }
                                 match status {
@@ -326,7 +392,7 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>, #[props(default)] ini
                                     _ => {}
                                 }
                             }
-                        } else if *mounted.peek() {
+                        } else if is_mounted_ws.get() {
                             melt_status.set(Some("Processing...".to_string()));
                         }
                     });
@@ -345,7 +411,9 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>, #[props(default)] ini
                             }) => {
                                 let was_mounted = payment_result
                                     .try_write()
-                                    .map(|mut w| *w = Some((true, preimage, fee_paid)))
+                                    .map(|mut w| {
+                                        *w = Some((true, preimage, fee_paid, quote_unit.clone()))
+                                    })
                                     .is_ok();
                                 if let Ok(mut w) = is_paying.try_write() {
                                     *w = false;
@@ -355,12 +423,15 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>, #[props(default)] ini
                                 }
                                 if was_mounted {
                                     crate::platform::timer::sleep_ms(3000).await;
-                                    if mounted.try_read().map(|m| *m).unwrap_or(false) {
+                                    if is_mounted_pay.get() {
                                         on_close.call(());
                                     }
                                 } else {
                                     toast_api.success(
-                                        format!("Lightning payment paid (fee: {fee_paid} sats)"),
+                                        format!(
+                                            "Lightning payment paid (fee: {})",
+                                            format_cashu_amount(fee_paid, &quote_unit)
+                                        ),
                                         ToastOptions::new().duration(Duration::from_secs(4)),
                                     );
                                 }
@@ -369,9 +440,11 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>, #[props(default)] ini
                                 fee_reserve,
                                 ..
                             }) => {
-                                let mounted = payment_result
+                                let was_mounted = payment_result
                                     .try_write()
-                                    .map(|mut w| *w = Some((false, None, fee_reserve)))
+                                    .map(|mut w| {
+                                        *w = Some((false, None, fee_reserve, quote_unit.clone()))
+                                    })
                                     .is_ok();
                                 if let Ok(mut w) = is_paying.try_write() {
                                     *w = false;
@@ -380,7 +453,7 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>, #[props(default)] ini
                                 if let Ok(mut w) = melt_status.try_write() {
                                     *w = Some(msg.clone());
                                 }
-                                if !mounted {
+                                if !was_mounted {
                                     toast_api.info(
                                         msg,
                                         ToastOptions::new().duration(Duration::from_secs(5)),
@@ -395,7 +468,7 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>, #[props(default)] ini
                                     "Payment status uncertain (do not retry until recovery finishes): {}",
                                     reason
                                 );
-                                let mounted = error_message
+                                let was_mounted = error_message
                                     .try_write()
                                     .map(|mut w| *w = Some(msg.clone()))
                                     .is_ok();
@@ -405,7 +478,7 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>, #[props(default)] ini
                                 if let Ok(mut w) = melt_status.try_write() {
                                     *w = None;
                                 }
-                                if !mounted {
+                                if !was_mounted {
                                     toast_api.warning(
                                         msg,
                                         ToastOptions::new().duration(Duration::from_secs(6)),
@@ -414,7 +487,7 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>, #[props(default)] ini
                             }
                             Ok(crate::stores::cashu::MeltExecutionOutcome::Failed { reason }) => {
                                 let msg = format!("Payment failed: {}", reason);
-                                let mounted = error_message
+                                let was_mounted = error_message
                                     .try_write()
                                     .map(|mut w| *w = Some(msg.clone()))
                                     .is_ok();
@@ -424,7 +497,7 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>, #[props(default)] ini
                                 if let Ok(mut w) = melt_status.try_write() {
                                     *w = None;
                                 }
-                                if !mounted {
+                                if !was_mounted {
                                     toast_api.error(
                                         msg,
                                         ToastOptions::new().duration(Duration::from_secs(5)),
@@ -433,7 +506,7 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>, #[props(default)] ini
                             }
                             Err(e) => {
                                 let msg = format!("Payment failed: {}", e);
-                                let mounted = error_message
+                                let was_mounted = error_message
                                     .try_write()
                                     .map(|mut w| *w = Some(msg.clone()))
                                     .is_ok();
@@ -443,7 +516,7 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>, #[props(default)] ini
                                 if let Ok(mut w) = melt_status.try_write() {
                                     *w = None;
                                 }
-                                if !mounted {
+                                if !was_mounted {
                                     toast_api.error(
                                         msg,
                                         ToastOptions::new().duration(Duration::from_secs(5)),
@@ -457,11 +530,13 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>, #[props(default)] ini
             PaymentMode::Mpp => {
                 if let Some(q) = mpp_quote.read().as_ref() {
                     let contributions = q.contributions.clone();
+                    let mpp_unit = normalize_cashu_unit(&q.unit);
                     is_paying.set(true);
                     error_message.set(None);
                     melt_status.set(Some("Processing MPP payment...".to_string()));
                     let session_gen = crate::stores::auth_store::session_generation();
                     let toast_api = toast;
+                    let is_mounted_mpp = is_mounted.clone();
                     spawn_forever_catch_unwind("cashu_execute_mpp_melt", async move {
                         let outcome = execute_mpp_melt(contributions).await;
                         if !crate::stores::auth_store::session_current(session_gen) {
@@ -474,7 +549,14 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>, #[props(default)] ini
                                 let fee = result.total_fee_paid;
                                 let was_mounted = payment_result
                                     .try_write()
-                                    .map(|mut w| *w = Some((result.paid, result.preimage, result.total_fee_paid)))
+                                    .map(|mut w| {
+                                        *w = Some((
+                                            result.paid,
+                                            result.preimage,
+                                            result.total_fee_paid,
+                                            mpp_unit.clone(),
+                                        ))
+                                    })
                                     .is_ok();
                                 if let Ok(mut w) = is_paying.try_write() {
                                     *w = false;
@@ -485,12 +567,15 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>, #[props(default)] ini
                                 if paid {
                                     if was_mounted {
                                         crate::platform::timer::sleep_ms(3000).await;
-                                        if mounted.try_read().map(|m| *m).unwrap_or(false) {
+                                        if is_mounted_mpp.get() {
                                             on_close.call(());
                                         }
                                     } else {
                                         toast_api.success(
-                                            format!("MPP Lightning payment paid (fee: {fee} sats)"),
+                                            format!(
+                                                "MPP Lightning payment paid (fee: {})",
+                                                format_cashu_amount(fee, &mpp_unit)
+                                            ),
                                             ToastOptions::new().duration(Duration::from_secs(4)),
                                         );
                                     }
@@ -498,7 +583,7 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>, #[props(default)] ini
                             }
                             Err(e) => {
                                 let msg = format!("MPP payment failed: {}", e);
-                                let mounted = error_message
+                                let was_mounted = error_message
                                     .try_write()
                                     .map(|mut w| *w = Some(msg.clone()))
                                     .is_ok();
@@ -508,7 +593,7 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>, #[props(default)] ini
                                 if let Ok(mut w) = melt_status.try_write() {
                                     *w = None;
                                 }
-                                if !mounted {
+                                if !was_mounted {
                                     toast_api.error(
                                         msg,
                                         ToastOptions::new().duration(Duration::from_secs(5)),
@@ -520,6 +605,7 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>, #[props(default)] ini
                 }
             }
         }
+    }
     };
     let mut on_auto_split = move |amount: u64| {
         let mpp_mints: Vec<String> = mpp_mint_balances
@@ -566,7 +652,7 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>, #[props(default)] ini
                 }
             }
             div { class: "p-6 space-y-4",
-                if let Some((paid, preimage, fee)) = payment_result.read().as_ref() {
+                if let Some((paid, preimage, fee, fee_unit)) = payment_result.read().as_ref() {
                     if *paid {
                         div { class: "bg-emerald-500/10 border border-emerald-500/30 rounded-xl p-4 space-y-2",
                             div { class: "flex items-start gap-3",
@@ -584,8 +670,8 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>, #[props(default)] ini
                                             "Preimage: {pre}"
                                         }
                                     }
-                                    p { class: "text-xs text-emerald-700/80 dark:text-emerald-300/80 mt-1",
-                                        "Fee paid: {fee} sats"
+                                    p { class: "text-xs text-emerald-700/80 dark:text-emerald-300/80 mt-1 font-mono tabular-nums",
+                                        "Fee paid: {format_cashu_amount(*fee, fee_unit)}"
                                     }
                                 }
                             }
@@ -616,55 +702,91 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>, #[props(default)] ini
                     }
                 }
                 if let Some(q) = quote_info.read().as_ref() {
-                    div { class: "bg-accent/50 rounded-lg p-4 space-y-2",
-                        h4 { class: "text-sm font-semibold mb-2", "Payment Details" }
-                        div { class: "space-y-2 text-sm",
-                            div { class: "flex justify-between",
-                                span { class: "text-muted-foreground", "Amount:" }
-                                span { class: "font-mono font-semibold", "{q.amount} sats" }
+                    {
+                        let q_unit = normalize_cashu_unit(&q.unit);
+                        let inv_sats = (*bolt11_amount_sats.read()).or_else(|| {
+                            match *bolt12_amount.read() {
+                                Some((msat, true)) if msat >= 1000 => Some(msat / 1000),
+                                Some((_, false)) => bolt12_amount_sats.read().trim().parse::<u64>().ok().filter(|&s| s > 0),
+                                _ => None,
                             }
-                            if let Some(fp) = fee_preview.read().as_ref() {
-                                if fp.fee_reserve > 0 {
-                                    div { class: "flex justify-between",
-                                        span { class: "text-muted-foreground", "Lightning fee reserve:" }
-                                        span { class: "font-mono", "{fp.fee_reserve} sats" }
-                                    }
-                                }
-                                if fp.swap_fee > 0 {
-                                    div { class: "flex justify-between",
-                                        span { class: "text-muted-foreground", "Swap fee:" }
-                                        span { class: "font-mono", "{fp.swap_fee} sats" }
-                                    }
-                                }
-                                if fp.input_fee > 0 {
-                                    div { class: "flex justify-between",
-                                        span { class: "text-muted-foreground", "Mint input fee:" }
-                                        span { class: "font-mono", "{fp.input_fee} sats" }
-                                    }
-                                }
-                                div { class: "flex justify-between",
-                                    span { class: "text-muted-foreground", "Max total fee:" }
-                                    span { class: "font-mono",
-                                        if fp.total_max_fee > 0 {
-                                            "{fp.total_max_fee} sats"
-                                        } else {
-                                            "0 sats (free)"
+                        });
+                        rsx! {
+                            div { class: "bg-accent/50 rounded-lg p-4 space-y-2",
+                                h4 { class: "text-sm font-semibold mb-2", "Payment Details" }
+                                if q_unit != "sat" {
+                                    div { class: "rounded-lg border border-amber-500/30 bg-amber-500/10 p-2.5 text-xs space-y-0.5 mb-2",
+                                        p { class: "font-semibold text-amber-700 dark:text-amber-300",
+                                            "Cross-Currency Lightning FX Quote"
+                                        }
+                                        if let Some(sats) = inv_sats {
+                                            p { class: "text-muted-foreground font-mono tabular-nums",
+                                                "Lightning Invoice: {format_sats_exact(sats)}"
+                                            }
                                         }
                                     }
                                 }
-                            } else {
-                                div { class: "flex justify-between",
-                                    span { class: "text-muted-foreground", "Fee reserve:" }
-                                    span { class: "font-mono", "{q.fee_reserve} sats" }
-                                }
-                            }
-                            div { class: "flex justify-between border-t border-border pt-2",
-                                span { class: "font-semibold", "Max total:" }
-                                span { class: "font-mono font-semibold",
+                                div { class: "space-y-2 text-sm",
+                                    div { class: "flex justify-between",
+                                        span { class: "text-muted-foreground",
+                                            if q_unit != "sat" { "Mint Quote:" } else { "Amount:" }
+                                        }
+                                        span { class: "font-mono font-semibold tabular-nums",
+                                            "{format_cashu_amount(q.amount, &q_unit)}"
+                                        }
+                                    }
                                     if let Some(fp) = fee_preview.read().as_ref() {
-                                        "{fp.total_deducted} sats"
+                                        if fp.fee_reserve > 0 {
+                                            div { class: "flex justify-between",
+                                                span { class: "text-muted-foreground", "Lightning fee reserve:" }
+                                                span { class: "font-mono tabular-nums",
+                                                    "{format_cashu_amount(fp.fee_reserve, &q_unit)}"
+                                                }
+                                            }
+                                        }
+                                        if fp.swap_fee > 0 {
+                                            div { class: "flex justify-between",
+                                                span { class: "text-muted-foreground", "Swap fee:" }
+                                                span { class: "font-mono tabular-nums",
+                                                    "{format_cashu_amount(fp.swap_fee, &q_unit)}"
+                                                }
+                                            }
+                                        }
+                                        if fp.input_fee > 0 {
+                                            div { class: "flex justify-between",
+                                                span { class: "text-muted-foreground", "Mint input fee:" }
+                                                span { class: "font-mono tabular-nums",
+                                                    "{format_cashu_amount(fp.input_fee, &q_unit)}"
+                                                }
+                                            }
+                                        }
+                                        div { class: "flex justify-between",
+                                            span { class: "text-muted-foreground", "Max total fee:" }
+                                            span { class: "font-mono tabular-nums",
+                                                if fp.total_max_fee > 0 {
+                                                    "{format_cashu_amount(fp.total_max_fee, &q_unit)}"
+                                                } else {
+                                                    "{format_cashu_amount(0, &q_unit)} (free)"
+                                                }
+                                            }
+                                        }
                                     } else {
-                                        "{q.amount.saturating_add(q.fee_reserve)} sats"
+                                        div { class: "flex justify-between",
+                                            span { class: "text-muted-foreground", "Fee reserve:" }
+                                            span { class: "font-mono tabular-nums",
+                                                "{format_cashu_amount(q.fee_reserve, &q_unit)}"
+                                            }
+                                        }
+                                    }
+                                    div { class: "flex justify-between border-t border-border pt-2",
+                                        span { class: "font-semibold", "Max total:" }
+                                        span { class: "font-mono font-semibold tabular-nums",
+                                            if let Some(fp) = fee_preview.read().as_ref() {
+                                                "{format_cashu_amount(fp.total_deducted, &q_unit)}"
+                                            } else {
+                                                "{format_cashu_amount(q.amount.saturating_add(q.fee_reserve), &q_unit)}"
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -672,31 +794,36 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>, #[props(default)] ini
                     }
                 }
                 if let Some(q) = mpp_quote.read().as_ref() {
-                    div { class: "bg-accent/50 rounded-lg p-4 space-y-2",
-                        h4 { class: "text-sm font-semibold mb-2", "MPP Payment Details (NUT-15)" }
-                        div { class: "space-y-2 text-sm",
-                            for contrib in &q.contributions {
-                                div { class: "flex justify-between text-xs",
-                                    span { class: "text-muted-foreground truncate max-w-[150px]",
-                                        "{shorten_url(&contrib.mint_url, 30)}"
+                    {
+                        let mpp_u = normalize_cashu_unit(&q.unit);
+                        rsx! {
+                            div { class: "bg-accent/50 rounded-lg p-4 space-y-2",
+                                h4 { class: "text-sm font-semibold mb-2", "MPP Payment Details (NUT-15)" }
+                                div { class: "space-y-2 text-sm",
+                                    for contrib in &q.contributions {
+                                        div { class: "flex justify-between text-xs",
+                                            span { class: "text-muted-foreground truncate max-w-[150px]",
+                                                "{shorten_url(&contrib.mint_url, 30)}"
+                                            }
+                                            span { class: "font-mono tabular-nums",
+                                                "{format_cashu_amount(contrib.amount, &contrib.unit)} + {format_cashu_amount(contrib.fee_reserve, &contrib.unit)}"
+                                            }
+                                        }
                                     }
-                                    span { class: "font-mono",
-                                        "{contrib.amount} + {contrib.fee_reserve} sats"
+                                    div { class: "flex justify-between border-t border-border pt-2",
+                                        span { class: "text-muted-foreground", "Total amount:" }
+                                        span { class: "font-mono font-semibold tabular-nums", "{format_cashu_amount(q.total_amount, &mpp_u)}" }
                                     }
-                                }
-                            }
-                            div { class: "flex justify-between border-t border-border pt-2",
-                                span { class: "text-muted-foreground", "Total amount:" }
-                                span { class: "font-mono font-semibold", "{q.total_amount} sats" }
-                            }
-                            div { class: "flex justify-between",
-                                span { class: "text-muted-foreground", "Total fees:" }
-                                span { class: "font-mono", "{q.total_fee_reserve} sats" }
-                            }
-                            div { class: "flex justify-between border-t border-border pt-2",
-                                span { class: "font-semibold", "Grand Total:" }
-                                span { class: "font-mono font-semibold",
-                                    "{q.total_amount.saturating_add(q.total_fee_reserve)} sats"
+                                    div { class: "flex justify-between",
+                                        span { class: "text-muted-foreground", "Total fees:" }
+                                        span { class: "font-mono tabular-nums", "{format_cashu_amount(q.total_fee_reserve, &mpp_u)}" }
+                                    }
+                                    div { class: "flex justify-between border-t border-border pt-2",
+                                        span { class: "font-semibold", "Grand Total:" }
+                                        span { class: "font-mono font-semibold tabular-nums",
+                                            "{format_cashu_amount(q.total_amount.saturating_add(q.total_fee_reserve), &mpp_u)}"
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -820,25 +947,42 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>, #[props(default)] ini
                         }
                     }
                     if *payment_mode.read() == PaymentMode::Single && !mints.is_empty() {
-                        div {
-                            label { class: "block text-sm font-semibold mb-2", "Pay from Mint" }
-                            select {
-                                class: "w-full px-4 py-3 bg-background border border-border rounded-lg",
-                                value: selected_mint.read().clone(),
-                                onchange: move |evt| selected_mint.set(evt.value()),
-                                {
-                                    let mint_balances_snapshot = mint_balances.read();
-                                    rsx! {
-                                        for mint_url in mints.iter() {
-                                            option { value: mint_url.clone(),
-                                                "{shorten_url(mint_url, 30)} ({get_mint_balance(&mint_balances_snapshot, mint_url)} sats)"
+                        div { class: "space-y-3",
+                            div {
+                                label { class: "block text-sm font-semibold mb-2", "Pay from Mint" }
+                                select {
+                                    class: "w-full px-4 py-3 bg-background border border-border rounded-lg",
+                                    value: selected_mint.read().clone(),
+                                    onchange: move |evt| selected_mint.set(evt.value()),
+                                    {
+                                        let mint_balances_snapshot = mint_balances.read();
+                                        rsx! {
+                                            for mint_url in mints.iter() {
+                                                {
+                                                    let summary = format_mint_dropdown_summary(
+                                                        mint_url,
+                                                        &mint_balances_snapshot,
+                                                    );
+                                                    rsx! {
+                                                        option { value: mint_url.clone(),
+                                                            "{shorten_url(mint_url, 28)} ({summary})"
+                                                        }
+                                                    }
+                                                }
                                             }
                                         }
                                     }
                                 }
+                                p { class: "text-xs text-muted-foreground mt-1 font-mono tabular-nums",
+                                    "Selected mint balance: {format_cashu_amount(selected_mint_balance(), &selected_unit.read())}"
+                                }
                             }
-                            p { class: "text-xs text-muted-foreground mt-1",
-                                "Selected mint balance: {selected_mint_balance()} sats"
+                            CashuUnitPills {
+                                units: meltable_units.read().clone(),
+                                selected: selected_unit,
+                                balances: selected_mint_unit_balances.read().clone(),
+                                label: Some("Pay Using Currency Unit".to_string()),
+                                disabled: *is_creating_quote.read(),
                             }
                         }
                     }
@@ -952,8 +1096,12 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>, #[props(default)] ini
                     }
                     div { class: "text-sm text-muted-foreground",
                         "Total available: "
-                        span { class: "font-mono font-semibold",
-                            "{WALLET_BALANCES.read().available} sats"
+                        span { class: "font-mono font-semibold tabular-nums",
+                            if *payment_mode.read() == PaymentMode::Single {
+                                "{format_cashu_amount(WALLET_BALANCES.read().available_for_unit(&selected_unit.read()), &selected_unit.read())}"
+                            } else {
+                                "{format_sats_exact(WALLET_BALANCES.read().available)}"
+                            }
                         }
                     }
                 }
@@ -1005,13 +1153,22 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>, #[props(default)] ini
         }
     }
 }
-/// Get balance for a specific mint from balances list
-fn get_mint_balance(balances: &[(String, u64)], mint_url: &str) -> u64 {
-    balances
+/// Format a compact multi-unit balance summary for a mint dropdown option.
+fn format_mint_dropdown_summary(mint_url: &str, sat_fallback: &[(String, u64)]) -> String {
+    let by_unit = cashu::get_mint_balances_by_unit(mint_url);
+    if !by_unit.is_empty() {
+        return by_unit
+            .iter()
+            .map(|(u, amt)| format_cashu_amount_short(*amt, u))
+            .collect::<Vec<_>>()
+            .join(" · ");
+    }
+    let sats = sat_fallback
         .iter()
         .find(|(url, _)| url == mint_url)
         .map(|(_, b)| *b)
-        .unwrap_or(0)
+        .unwrap_or(0);
+    format_cashu_amount_short(sats, "sat")
 }
 /// Progress step indicator component
 #[component]

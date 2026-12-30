@@ -11,12 +11,18 @@
 //! - **Move** (`BitcoinMovePanel`)
 
 use dioxus::prelude::*;
+#[cfg(feature = "cashu")]
+use nostrblue_protocol::cashu_types::{
+    cashu_unit_sort_key, format_cashu_amount, format_cashu_amount_short,
+};
 use nostrblue_protocol::clink::{ClinkPointer, ClinkPointerParser};
 use nostrblue_protocol::nip99_commerce::format_sats_exact;
 use nostrblue_protocol::spark_uri::ParsedSparkInput;
 use nostrblue_protocol::wallet_uri::{
     classify_universal_input, ParsedCashuInput, ParsedLightningInput, UniversalWalletInput,
 };
+#[cfg(feature = "cashu")]
+use nostrblue_protocol::CompactSortExt;
 
 use super::move_panel::BitcoinMovePanel;
 #[cfg(feature = "cashu")]
@@ -155,7 +161,12 @@ pub fn BitcoinHub(
     let spark_sats = 0u64;
 
     #[cfg(feature = "cashu")]
-    let (cashu_ready, cashu_loading, cashu_sats) = {
+    let (cashu_ready, cashu_loading, cashu_sats, cashu_other_units): (
+        bool,
+        bool,
+        u64,
+        Vec<(String, u64)>,
+    ) = {
         let status = crate::stores::cashu::WALLET_STATUS.read().clone();
         let has_live = matches!(
             status,
@@ -167,14 +178,30 @@ pub fn BitcoinHub(
             crate::stores::cashu::WalletStatus::Loading
                 | crate::stores::cashu::WalletStatus::Recovering
         );
-        let sats = if has_live {
-            crate::stores::cashu_cdk_bridge::WALLET_BALANCES
-                .read()
-                .available
+        if has_live {
+            let live = crate::stores::cashu_cdk_bridge::WALLET_BALANCES.read();
+            let other: Vec<(String, u64)> = live
+                .non_sat_units()
+                .filter(|b| b.available > 0)
+                .map(|b| (b.unit.clone(), b.available))
+                .collect();
+            (has_live, loading, live.available, other)
         } else {
-            cached.cashu_sats().read().unwrap_or(0)
-        };
-        (has_live, loading, sats)
+            let sats = cached.cashu_sats().read().unwrap_or(0);
+            let mut other: Vec<(String, u64)> = cached
+                .cashu_other_units()
+                .read()
+                .iter()
+                .filter(|(u, amt)| u.as_str() != "sat" && **amt > 0)
+                .map(|(u, amt)| (u.clone(), *amt))
+                .collect();
+            other.sort_compact_by(|a, b| {
+                cashu_unit_sort_key(&a.0)
+                    .cmp(&cashu_unit_sort_key(&b.0))
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+            (has_live, loading, sats, other)
+        }
     };
     #[cfg(not(feature = "cashu"))]
     let cashu_sats = 0u64;
@@ -706,13 +733,42 @@ pub fn BitcoinHub(
                                                 }
                                             }
                                             div { class: "flex items-center gap-1.5 shrink-0",
-                                                span { class: "font-mono text-sm font-semibold tabular-nums text-foreground",
-                                                    if hide_balances {
-                                                        "••••"
-                                                    } else if cashu_loading && cashu_sats == 0 {
-                                                        "Syncing…"
-                                                    } else {
-                                                        "{format_sats_exact(cashu_sats)}"
+                                                div { class: "text-end space-y-0.5",
+                                                    div { class: "font-mono text-sm font-semibold tabular-nums text-foreground",
+                                                        if hide_balances {
+                                                            "••••"
+                                                        } else if cashu_loading
+                                                            && cashu_sats == 0
+                                                            && cashu_other_units.is_empty()
+                                                        {
+                                                            "Syncing…"
+                                                        } else if cashu_sats == 0 && !cashu_other_units.is_empty() {
+                                                            if let Some((first_u, first_amt)) = cashu_other_units.first() {
+                                                                "{format_cashu_amount(*first_amt, first_u)}"
+                                                            }
+                                                        } else {
+                                                            "{format_sats_exact(cashu_sats)}"
+                                                        }
+                                                    }
+                                                    if !hide_balances {
+                                                        {
+                                                            let skip_count = if cashu_sats == 0 { 1 } else { 0 };
+                                                            let badge_units: Vec<&(String, u64)> =
+                                                                cashu_other_units.iter().skip(skip_count).collect();
+                                                            rsx! {
+                                                                if !badge_units.is_empty() {
+                                                                    div { class: "flex flex-wrap justify-end gap-1",
+                                                                        for (u, amt) in badge_units {
+                                                                            span {
+                                                                                key: "btc-hub-cashu-unit-{u}",
+                                                                                class: "px-1.5 py-0.5 rounded-full bg-blue-500/12 text-blue-700 dark:text-blue-300 font-mono text-[10px] font-semibold tabular-nums",
+                                                                                "+ {format_cashu_amount_short(*amt, u)}"
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
                                                     }
                                                 }
                                                 ChevronRightIcon { class: "w-4 h-4 text-muted-foreground".to_string() }

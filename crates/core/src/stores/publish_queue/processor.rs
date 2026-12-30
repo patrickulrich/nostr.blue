@@ -181,7 +181,8 @@ pub(crate) fn is_never_broadcast_publicly(event: &nostr::event::Event) -> bool {
         nostr::event::Kind::GiftWrap
             | nostr::event::Kind::PrivateDirectMessage
             | nostr::event::Kind::EncryptedDirectMessage
-            | nostr::event::Kind::Custom(445)
+            | nostr::event::Kind::MlsGroupMessage
+            | nostr::event::Kind::MlsWelcome
             | nostr::event::Kind::Custom(31234)
     ) || event.tags.iter().any(|t| t.kind() == "h")
 }
@@ -668,7 +669,8 @@ pub async fn process_once() -> Result<(), String> {
                 log::error!("{}", msg);
                 set_status(&event.id, QueueEventStatus::Failed { error: msg.clone() })
                     .await;
-                notify_dm_wrap_outcome(&event, false, Vec::new(), Some(msg), session_gen);
+                notify_dm_wrap_outcome(&event, false, Vec::new(), Some(msg.clone()), session_gen);
+                notify_marmot_group_send_outcome(&event, false, Some(msg), session_gen);
                 continue;
             }
         };
@@ -686,6 +688,7 @@ pub async fn process_once() -> Result<(), String> {
             log::error!("[PQ] {} ({})", msg, event.event_id);
             set_status(&event.id, QueueEventStatus::Failed { error: msg.clone() }).await;
             notify_dm_wrap_outcome(&event, false, Vec::new(), Some(msg.clone()), session_gen);
+            notify_marmot_group_send_outcome(&event, false, Some(msg.clone()), session_gen);
             super::push_notice(super::PublishNotice::Failed {
                 label: "Private event".to_string(),
                 error: msg,
@@ -826,6 +829,7 @@ pub async fn process_once() -> Result<(), String> {
                     set_status(&event.id, final_status).await;
                     crate::stores::event_cache::enqueue_ingested_event(event_obj.clone());
                     notify_dm_wrap_outcome(&event, true, accepted_relays, None, session_gen);
+                    notify_marmot_group_send_outcome(&event, true, None, session_gen);
 
                     if needs_gossip {
                         log::info!(
@@ -915,10 +919,10 @@ fn should_gossip_propagate(event: &nostr::event::Event) -> bool {
     match event.kind.as_u16() {
         // Contacts, mute lists, pin lists, relay lists, bookmarks, private storage
         3 | 10_000 | 10_001 | 10_002 | 10_003 | 10_004 | 10_005 | 10_006 | 10_007 | 10_009
-        | 10_012 | 10_013 | 10_015 | 10_019 | 10_030 | 10_050 | 10_063 | 10_086 | 10_087
-        | 10_088 | 10_089 | 30_000..=30_005 | 30_078 | 31_234 => false,
+        | 10_012 | 10_013 | 10_015 | 10_019 | 10_030 | 10_050 | 10_051 | 10_063 | 10_086
+        | 10_087 | 10_088 | 10_089 | 30_000..=30_005 | 30_078 | 30_443 | 31_234 => false,
         // Private DMs / gift wraps / seals / Cashu wallet & tokens / MLS
-        4 | 13 | 443 | 445 | 1_059 | 7_375 | 7_376 | 17_375 => false,
+        4 | 13 | 443 | 444 | 445 | 1_059 | 7_375 | 7_376 | 17_375 => false,
         _ => true,
     }
 }
@@ -1186,6 +1190,7 @@ async fn handle_failure(
     if kind == PublishFailureKind::Duplicate {
         set_status(&event.id, QueueEventStatus::Success).await;
         notify_dm_wrap_outcome(event, true, Vec::new(), None, session_gen);
+        notify_marmot_group_send_outcome(event, true, None, session_gen);
         schedule_auto_remove(&event.id, 30);
         return;
     }
@@ -1229,6 +1234,7 @@ async fn handle_failure(
         )
         .await;
         notify_dm_wrap_outcome(event, false, Vec::new(), Some(error.to_string()), session_gen);
+        notify_marmot_group_send_outcome(event, false, Some(error.to_string()), session_gen);
         if is_user_facing(&event.event_type) {
             super::push_notice(super::PublishNotice::Failed {
                 label: event_type_label(&event.event_type),
@@ -1273,6 +1279,7 @@ async fn handle_failure(
         )
         .await;
         notify_dm_wrap_outcome(event, false, Vec::new(), Some(error.to_string()), session_gen);
+        notify_marmot_group_send_outcome(event, false, Some(error.to_string()), session_gen);
         // Enqueue-time success hides relay-side failures from the UI, so a
         // terminal failure of a user-facing action is surfaced as a toast.
         if is_user_facing(&event.event_type) {
@@ -1380,6 +1387,27 @@ fn notify_dm_wrap_outcome(
         is_recipient_wrap,
         succeeded,
         accepted_relays,
+        error,
+        session_gen,
+    );
+}
+
+fn notify_marmot_group_send_outcome(
+    event: &QueuedEvent,
+    succeeded: bool,
+    error: Option<String>,
+    session_gen: u64,
+) {
+    let (Some(group_id), Some(send_id)) = (
+        event.metadata.get("marmot_group_id"),
+        event.metadata.get("marmot_send_id"),
+    ) else {
+        return;
+    };
+    crate::lifecycle::notify_marmot_group_send_outcome(
+        group_id.clone(),
+        send_id.clone(),
+        succeeded,
         error,
         session_gen,
     );
@@ -1565,8 +1593,8 @@ mod tests {
 
         // Personal lists, NIP-78 prefs, NIP-37 drafts, private DMs/MLS/Cashu -> MUST NOT propagate.
         for suppressed_kind in [
-            3u16, 4, 13, 443, 445, 1_059, 7_375, 10_000, 10_002, 10_050, 17_375, 30_000, 30_078,
-            31_234,
+            3u16, 4, 13, 443, 444, 445, 1_059, 7_375, 10_000, 10_002, 10_050, 10_051, 17_375,
+            30_000, 30_078, 30_443, 31_234,
         ] {
             let ev = EventBuilder::new(Kind::from(suppressed_kind), "private")
                 .tag(Tag::public_key(bob.public_key()))
@@ -1577,5 +1605,15 @@ mod tests {
                 "kind {suppressed_kind} must never gossip-propagate to tagged users' relays"
             );
         }
+
+        // MLS group messages (445) & Welcomes (444) MUST NEVER broadcast publicly.
+        let mls_msg = EventBuilder::new(Kind::MlsGroupMessage, "ciphertext")
+            .finalize(&alice)
+            .unwrap();
+        assert!(is_never_broadcast_publicly(&mls_msg));
+        let mls_welcome = EventBuilder::new(Kind::MlsWelcome, "welcome")
+            .finalize(&alice)
+            .unwrap();
+        assert!(is_never_broadcast_publicly(&mls_welcome));
     }
 }

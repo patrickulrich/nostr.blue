@@ -4,6 +4,8 @@
 use super::nutzap::{NutzapInfo, PendingNutzap};
 use dioxus::prelude::*;
 use lru::LruCache;
+use nostrblue_protocol::cashu_types::{cashu_unit_sort_key, is_auth_unit, normalize_cashu_unit};
+use nostrblue_protocol::CompactSortExt;
 use std::num::NonZeroUsize;
 use std::sync::{LazyLock, RwLock};
 /// My own nutzap info (kind:10019 data)
@@ -148,12 +150,86 @@ pub fn pending_nutzap_count() -> usize {
         .filter(|n| matches!(n.status, super::nutzap::NutzapStatus::Pending))
         .count()
 }
-/// Get total value of pending nutzaps (only those with Pending status)
+/// Get total satoshi value of pending nutzaps (strictly `"sat"` unit so
+/// non-sat nutzaps never inflate sat totals).
 pub fn pending_nutzap_value() -> u64 {
     PENDING_NUTZAPS
         .read()
         .iter()
-        .filter(|n| matches!(n.status, super::nutzap::NutzapStatus::Pending))
+        .filter(|n| {
+            matches!(n.status, super::nutzap::NutzapStatus::Pending)
+                && normalize_cashu_unit(&n.unit) == "sat"
+        })
         .map(|n| n.amount)
-        .sum()
+        .fold(0u64, u64::saturating_add)
+}
+
+/// Pure helper grouping pending nutzap totals by normalized unit (excluding
+/// `"auth"`), sorted by [`cashu_unit_sort_key`].
+pub(crate) fn compute_pending_nutzap_totals_by_unit(
+    pending: &[PendingNutzap],
+) -> Vec<(String, u64)> {
+    let mut by_unit: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
+    for n in pending
+        .iter()
+        .filter(|n| matches!(n.status, super::nutzap::NutzapStatus::Pending))
+    {
+        let unit = normalize_cashu_unit(&n.unit);
+        if is_auth_unit(&unit) {
+            continue;
+        }
+        let entry = by_unit.entry(unit).or_insert(0);
+        *entry = entry.saturating_add(n.amount);
+    }
+    let mut list: Vec<(String, u64)> = by_unit.into_iter().filter(|(_, v)| *v > 0).collect();
+    list.sort_compact_by(|a, b| {
+        cashu_unit_sort_key(&a.0)
+            .cmp(&cashu_unit_sort_key(&b.0))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    list
+}
+
+/// Get pending nutzap totals grouped per currency unit (sorted by
+/// [`cashu_unit_sort_key`], excluding `"auth"`).
+pub fn pending_nutzap_totals_by_unit() -> Vec<(String, u64)> {
+    compute_pending_nutzap_totals_by_unit(&PENDING_NUTZAPS.read())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stores::cashu::nutzap::NutzapStatus;
+
+    fn mk_pending(id: &str, unit: &str, amount: u64, status: NutzapStatus) -> PendingNutzap {
+        PendingNutzap {
+            event_id: id.into(),
+            sender_pubkey: "aa".repeat(32),
+            amount,
+            mint_url: "https://mint.example".into(),
+            unit: unit.into(),
+            comment: None,
+            target_event_id: None,
+            target_kind: None,
+            proofs_json: vec![],
+            status,
+            received_at: 1,
+        }
+    }
+
+    #[test]
+    fn pending_nutzap_totals_isolate_units_and_exclude_auth() {
+        let list = vec![
+            mk_pending("1", "SAT", 250, NutzapStatus::Pending),
+            mk_pending("2", "usd", 500, NutzapStatus::Pending),
+            mk_pending("3", "USD", 250, NutzapStatus::Pending),
+            mk_pending("4", "eur", 100, NutzapStatus::Redeemed),
+            mk_pending("5", "auth", 10, NutzapStatus::Pending),
+        ];
+        let totals = compute_pending_nutzap_totals_by_unit(&list);
+        assert_eq!(
+            totals,
+            vec![("sat".to_string(), 250), ("usd".to_string(), 750)]
+        );
+    }
 }

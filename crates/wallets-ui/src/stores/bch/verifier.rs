@@ -19,17 +19,18 @@ use std::sync::{LazyLock, Mutex};
 use dioxus::prelude::*;
 use nostr::event::Event;
 use nostrblue_protocol::bch_tips::{
-    compute_bch_tip_op_return, parse_bch_tip_event, BCH_DUST_FLOOR_SATS,
+    compute_bch_tip_op_return, parse_bch_tip_event, parse_cashaddr_mainnet, BCH_DUST_FLOOR_SATS,
 };
 use nostrblue_protocol::wallet_keys::rail_ids;
 use serde::{Deserialize, Serialize};
 
-use super::init::verify_bch_payment;
+use super::init::verify_bch_payment_with_vout;
 use super::signals::{BchWalletStatus, BchWalletStoreStoreExt, BCH_WALLET};
 use crate::stores::{auth_store, settings_store};
 
 const MAX_PENDING_QUEUE: usize = 64;
 const MAX_VERIFIED_RECORDS: usize = 2_048;
+const MAX_DSPROOF_REVOKED: usize = 512;
 const MAX_AWAITING_ADDRESS_EVENTS: usize = 128;
 const NEGATIVE_COOLDOWN_SECS: u64 = 120;
 const UNCONFIRMED_RECHECK_SECS: u64 = 60;
@@ -38,8 +39,11 @@ const DEBOUNCE_MS: u32 = 180;
 const MAX_FUTURE_RECEIPT_SKEW_SECS: u64 = 600;
 /// Maximum age of a confirmed non-`NBT1` transaction relative to its receipt (blocks historical tx replay).
 const NON_NBT1_MAX_TX_AGE_SECS: u64 = 7_200;
-/// Maximum allowed backdating of a non-`NBT1` receipt before block time / verification time.
-const NON_NBT1_MAX_BACKDATE_SECS: u64 = 7_200;
+/// Maximum allowed backdating of a confirmed non-`NBT1` receipt before its block timestamp
+/// (8h: absorbs BCHN's +2h legal header timestamp drift plus slow inter-block confirmation delays).
+const NON_NBT1_MAX_BACKDATE_SECS: u64 = 28_800;
+/// Maximum allowed staleness of a 0-conf tip receipt before verification time (2h).
+const ZERO_CONF_MAX_AGE_SECS: u64 = 7_200;
 /// Maximum allowed backdating of an `NBT1`-bound receipt before its on-chain block time.
 const NBT1_MAX_BACKDATE_SECS: u64 = 86_400;
 
@@ -74,6 +78,7 @@ pub struct VerifiedBchTipRecord {
 #[derive(Clone, Debug)]
 struct QueuedBchTipVerify {
     txid: String,
+    expected_vout: Option<u32>,
     sender_pubkey: String,
     recipient_pubkey: String,
     recipient_addresses: Vec<String>,
@@ -84,17 +89,23 @@ struct QueuedBchTipVerify {
 
 #[derive(Default)]
 struct VerifierState {
-    /// Verified tips keyed by `"{txid}:{recipient_pubkey}"`.
+    /// Verified tips keyed by `"{txid}:{vout}:{recipient_pubkey}"` so multi-output
+    /// transactions paying the same recipient across distinct `vout`s never collide.
     verified: HashMap<String, VerifiedBchTipRecord>,
     verified_order: VecDeque<String>,
+    /// Secondary index mapping `"{txid}:{recipient_pubkey}"` -> list of `verified` keys.
+    verified_by_tx_recipient: HashMap<String, Vec<String>>,
     /// Recipient-scoped single-target binding keyed by `"{txid}:{vout}:{recipient_pubkey}"`
     /// -> `(bound_event_id, op_return_bound, earliest_ts)`.
     outpoint_binding: HashMap<String, (Option<String>, bool, u64)>,
+    /// Bounded cache of `"{txid}:{recipient_pubkey}"` keys where Fulcrum reported a DSProof.
+    dsproof_revoked: HashSet<String>,
+    dsproof_revoked_order: VecDeque<String>,
     /// Tracks `(target_event_id, txid, vout)` already delta-applied to `INTERACTION_REGISTRY`.
     credited_registry_outpoints: HashSet<(String, String, u32)>,
     /// Candidate tip events parked while recipient CashAddr discovery is in flight.
     awaiting_address: HashMap<String, Vec<Event>>,
-    /// Failed/rejected cooldown keyed by `"{txid}:{recipient_pubkey}"` -> `retry_after_secs`.
+    /// Failed/rejected cooldown keyed by `"{txid}:{recipient}:{vout_or_*}:{target_or_*}"` -> `retry_after_secs`.
     failed_until: HashMap<String, u64>,
     pending_queue: VecDeque<QueuedBchTipVerify>,
     in_flight: HashSet<String>,
@@ -118,6 +129,59 @@ fn outpoint_binding_key(txid: &str, vout: u32, recipient_pubkey: &str) -> String
         txid.trim().to_ascii_lowercase(),
         recipient_pubkey.trim().to_ascii_lowercase()
     )
+}
+
+fn request_key(
+    tx_recipient_key: &str,
+    expected_vout: Option<u32>,
+    target_event_id: Option<&str>,
+) -> String {
+    let vout_tag = expected_vout
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "*".to_string());
+    format!(
+        "{tx_recipient_key}:{vout_tag}:{}",
+        target_event_id.unwrap_or("*")
+    )
+}
+
+fn record_dsproof_revoked(st: &mut VerifierState, txid: &str, recipient_pubkey: &str) {
+    let key = cache_key(txid, recipient_pubkey);
+    if st.dsproof_revoked.insert(key.clone()) {
+        st.dsproof_revoked_order.push_back(key);
+        while st.dsproof_revoked_order.len() > MAX_DSPROOF_REVOKED {
+            if let Some(oldest) = st.dsproof_revoked_order.pop_front() {
+                st.dsproof_revoked.remove(&oldest);
+            }
+        }
+    }
+}
+
+fn apply_dsproof_revocation(
+    st: &mut VerifierState,
+    txid: &str,
+    recipient_pubkey: &str,
+) -> Vec<String> {
+    record_dsproof_revoked(st, txid, recipient_pubkey);
+    let key = cache_key(txid, recipient_pubkey);
+    let mut revoked_targets = Vec::new();
+    if let Some(op_keys) = st.verified_by_tx_recipient.remove(&key) {
+        for op_key in op_keys {
+            if let Some(old) = st.verified.remove(&op_key) {
+                st.outpoint_binding.remove(&outpoint_binding_key(
+                    &old.txid,
+                    old.vout,
+                    &old.recipient_pubkey,
+                ));
+                if let Some(eid) = old.bound_target_event_id {
+                    remove_credited_outpoint_if_unused(st, &eid, &old.txid, old.vout);
+                    revoked_targets.push(eid);
+                }
+            }
+        }
+        st.verified_order.retain(|k| st.verified.contains_key(k));
+    }
+    revoked_targets
 }
 
 fn remove_credited_outpoint_if_unused(
@@ -201,20 +265,7 @@ pub fn load_persisted_verified_tips(pubkey: &str) {
     }
     let mut st = VERIFIER_STATE.lock().unwrap_or_else(|e| e.into_inner());
     for rec in records.into_iter().take(MAX_VERIFIED_RECORDS) {
-        let key = cache_key(&rec.txid, &rec.recipient_pubkey);
-        let op_key = outpoint_binding_key(&rec.txid, rec.vout, &rec.recipient_pubkey);
-        st.outpoint_binding.insert(
-            op_key,
-            (
-                rec.bound_target_event_id.clone(),
-                rec.op_return_bound,
-                rec.earliest_receipt_ts,
-            ),
-        );
-        if !st.verified.contains_key(&key) {
-            st.verified_order.push_back(key.clone());
-        }
-        st.verified.insert(key, rec);
+        insert_verified_record(&mut st, rec);
     }
 }
 
@@ -259,12 +310,23 @@ pub(crate) fn evaluate_nbt1_binding(
     }
 }
 
+/// Compute the lowest valid script-accurate dust floor across a recipient's published CashAddrs
+/// (`540` for P2SH20, `546` for P2PKH, `576` for P2SH32), falling back to `546` if none parse.
+fn min_dust_floor_for_addresses(addresses: &[String]) -> u64 {
+    addresses
+        .iter()
+        .filter_map(|a| parse_cashaddr_mainnet(a).ok().map(|d| d.dust_floor_sats()))
+        .min()
+        .unwrap_or(BCH_DUST_FLOOR_SATS)
+}
+
 /// Validate temporal consistency between a Nostr tip receipt's `created_at` and the
 /// on-chain transaction timestamp:
 /// - Rejects future-dated receipts (`created_at > now + 10 min`).
 /// - For non-`NBT1` tips (external wallet transfers lacking target commitment):
-///   - Confirmed transactions MUST have a known `block_time` within `±2h` of `receipt_created_at`,
-///     blocking replay of arbitrary historical transactions and backdated receipts.
+///   - Confirmed transactions MUST have a known `block_time`: receipts cannot be more than
+///     `2h` AFTER `block_time` (blocking historical tx replay), nor more than `8h` BEFORE
+///     `block_time` (absorbing BCHN's +2h legal miner clock drift + slow confirmation variance).
 ///   - Unconfirmed (0-conf) transactions MUST NOT carry a `receipt_created_at` backdated more
 ///     than `2h` before verification time.
 /// - For cryptographically target-bound `NBT1` tips: historical confirmed tips are allowed,
@@ -293,7 +355,7 @@ pub(crate) fn validate_tip_temporal_window(
             if receipt_created_at.saturating_add(NON_NBT1_MAX_BACKDATE_SECS) < bt {
                 return false;
             }
-        } else if receipt_created_at.saturating_add(NON_NBT1_MAX_BACKDATE_SECS) < now_secs {
+        } else if receipt_created_at.saturating_add(ZERO_CONF_MAX_AGE_SECS) < now_secs {
             return false;
         }
     } else if let Some(bt) = block_time {
@@ -301,7 +363,7 @@ pub(crate) fn validate_tip_temporal_window(
             return false;
         }
     } else if !confirmed
-        && receipt_created_at.saturating_add(NON_NBT1_MAX_BACKDATE_SECS) < now_secs
+        && receipt_created_at.saturating_add(ZERO_CONF_MAX_AGE_SECS) < now_secs
     {
         return false;
     }
@@ -377,7 +439,37 @@ pub fn get_verified_bch_tip(
 ) -> Option<VerifiedBchTipRecord> {
     let key = cache_key(txid, recipient_pubkey);
     let st = VERIFIER_STATE.lock().unwrap_or_else(|e| e.into_inner());
-    let rec = st.verified.get(&key)?.clone();
+    let op_keys = st.verified_by_tx_recipient.get(&key)?;
+    if let Some(req_target) = target_event_id {
+        op_keys
+            .iter()
+            .filter_map(|op_k| st.verified.get(op_k))
+            .find(|rec| {
+                rec.bound_target_event_id
+                    .as_deref()
+                    .is_some_and(|bound| bound.eq_ignore_ascii_case(req_target))
+            })
+            .cloned()
+    } else {
+        op_keys
+            .iter()
+            .filter_map(|op_k| st.verified.get(op_k))
+            .find(|rec| rec.bound_target_event_id.is_none())
+            .or_else(|| op_keys.first().and_then(|op_k| st.verified.get(op_k)))
+            .cloned()
+    }
+}
+
+/// Exact-outpoint lookup of a verified BCH tip record for `(txid, vout, recipient_pubkey)`.
+pub fn get_verified_bch_tip_for_vout(
+    txid: &str,
+    vout: u32,
+    recipient_pubkey: &str,
+    target_event_id: Option<&str>,
+) -> Option<VerifiedBchTipRecord> {
+    let op_key = outpoint_binding_key(txid, vout, recipient_pubkey);
+    let st = VERIFIER_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let rec = st.verified.get(&op_key)?.clone();
     if let Some(req_target) = target_event_id {
         match rec.bound_target_event_id {
             Some(ref bound) if bound.eq_ignore_ascii_case(req_target) => {}
@@ -385,6 +477,41 @@ pub fn get_verified_bch_tip(
         }
     }
     Some(rec)
+}
+
+/// Non-reactive check returning `true` when the on-chain verifier recorded a Double-Spend
+/// Proof (DSProof) revocation for `(txid, recipient_pubkey)`.
+pub fn is_bch_tip_dsproof_revoked(txid: &str, recipient_pubkey: &str) -> bool {
+    let key = cache_key(txid, recipient_pubkey);
+    VERIFIER_STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .dsproof_revoked
+        .contains(&key)
+}
+
+/// Reactive Dioxus helper returning `true` if `txid` has a live double-spend proof either
+/// in the active BCH wallet's `BCH_WALLET.dsproofs` stream (direct txid or descendant) or
+/// in the tip verifier's DSProof revocation cache.
+pub fn is_bch_tip_dsproof_flagged_tracked(txid: &str, recipient_pubkey: &str) -> bool {
+    let norm_txid = txid.trim();
+    if norm_txid.is_empty() {
+        return false;
+    }
+    if dioxus::core::Runtime::try_current().is_some() {
+        let _ver = *VERIFIED_BCH_TIPS_VERSION.read();
+        let wallet_hit = BCH_WALLET.resolve().dsproofs().read().iter().any(|dsp| {
+            dsp.txid.eq_ignore_ascii_case(norm_txid)
+                || dsp
+                    .descendants
+                    .iter()
+                    .any(|desc| desc.eq_ignore_ascii_case(norm_txid))
+        });
+        if wallet_hit {
+            return true;
+        }
+    }
+    is_bch_tip_dsproof_revoked(norm_txid, recipient_pubkey)
 }
 
 /// Immediately record a tip that THIS client just broadcast on-chain so the sender sees
@@ -484,20 +611,41 @@ pub fn enqueue_bch_tip_verification(events: &[(Event, Vec<String>)]) {
                 continue;
             };
             let key = cache_key(&parsed.txid, &parsed.recipient_pubkey);
+            let target_norm = parsed
+                .target_event_id
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase());
+            let req_key = request_key(&key, parsed.vout, target_norm.as_deref());
 
-            if let Some(existing) = st.verified.get(&key).cloned() {
+            let existing_opt = if let Some(vout) = parsed.vout {
+                st.verified
+                    .get(&outpoint_binding_key(
+                        &parsed.txid,
+                        vout,
+                        &parsed.recipient_pubkey,
+                    ))
+                    .cloned()
+            } else {
+                st.verified_by_tx_recipient
+                    .get(&key)
+                    .and_then(|ops| {
+                        ops.iter()
+                            .filter_map(|op_k| st.verified.get(op_k))
+                            .find(|r| r.bound_target_event_id == target_norm)
+                            .or_else(|| ops.first().and_then(|op_k| st.verified.get(op_k)))
+                    })
+                    .cloned()
+            };
+
+            if let Some(existing) = existing_opt {
                 // Arbitrate competing receipts locally ONLY when this event provides a valid
                 // cryptographic `NBT1` OP_RETURN match superseding an unbound receipt (never
                 // allowing untrusted backdated `created_at` timestamps to hijack an outpoint).
-                let cand_target = parsed
-                    .target_event_id
-                    .as_deref()
-                    .map(|s| s.trim().to_ascii_lowercase());
-                if cand_target != existing.bound_target_event_id
+                if target_norm != existing.bound_target_event_id
                     && let Some(cand_op_bound) = evaluate_nbt1_binding(
                         existing.on_chain_op_return.as_deref(),
                         &parsed.recipient_pubkey,
-                        cand_target.as_deref(),
+                        target_norm.as_deref(),
                         parsed.target_coordinate.as_deref(),
                     )
                     && validate_tip_temporal_window(
@@ -512,7 +660,7 @@ pub fn enqueue_bch_tip_verification(events: &[(Event, Vec<String>)]) {
                     if new_wins {
                         let old_target = existing.bound_target_event_id.clone();
                         let mut updated = existing.clone();
-                        updated.bound_target_event_id = cand_target.clone();
+                        updated.bound_target_event_id = target_norm.clone();
                         updated.op_return_bound = cand_op_bound;
                         updated.earliest_receipt_ts = parsed.created_at;
                         let is_me = auth_store::get_pubkey().is_some_and(|me| {
@@ -527,7 +675,7 @@ pub fn enqueue_bch_tip_verification(events: &[(Event, Vec<String>)]) {
                                 updated.vout,
                             );
                         }
-                        let should_credit = cand_target.as_ref().is_some_and(|eid| {
+                        let should_credit = target_norm.as_ref().is_some_and(|eid| {
                             st.credited_registry_outpoints.insert((
                                 eid.clone(),
                                 updated.txid.clone(),
@@ -537,7 +685,7 @@ pub fn enqueue_bch_tip_verification(events: &[(Event, Vec<String>)]) {
                         persist_verified_tips_for_active_account(&st);
                         superseded_updates.push((
                             old_target,
-                            cand_target,
+                            target_norm.clone(),
                             should_credit.then_some((updated.paid_sats, is_me)),
                         ));
                     }
@@ -546,27 +694,13 @@ pub fn enqueue_bch_tip_verification(events: &[(Event, Vec<String>)]) {
                 // Re-check unconfirmed 0-conf tips after cooldown to promote to confirmed or catch DSProofs.
                 let needs_recheck = !existing.confirmed
                     && now >= existing.last_checked_secs.saturating_add(UNCONFIRMED_RECHECK_SECS);
-                let target_norm = parsed
-                    .target_event_id
-                    .as_deref()
-                    .map(|s| s.trim().to_ascii_lowercase());
-                let req_key = format!(
-                    "{}:{}",
-                    key,
-                    target_norm.as_deref().unwrap_or("*")
-                );
                 if !needs_recheck || st.in_flight.contains(&req_key) {
                     continue;
                 }
             }
 
-            let target_norm = parsed
-                .target_event_id
-                .as_deref()
-                .map(|s| s.trim().to_ascii_lowercase());
-            // Key in-flight & negative cooldown by `(txid, recipient, target_event_id)` so a
+            // Key in-flight & negative cooldown by `(txid, recipient, vout, target_event_id)` so a
             // spoofed `kind:9323` targeting Note B cannot DoS-block a legitimate NBT1 tip on Note A.
-            let req_key = format!("{}:{}", key, target_norm.as_deref().unwrap_or("*"));
             if st.in_flight.contains(&req_key) {
                 continue;
             }
@@ -583,6 +717,7 @@ pub fn enqueue_bch_tip_verification(events: &[(Event, Vec<String>)]) {
             st.in_flight.insert(req_key);
             st.pending_queue.push_back(QueuedBchTipVerify {
                 txid: parsed.txid,
+                expected_vout: parsed.vout,
                 sender_pubkey: ev.pubkey.to_hex(),
                 recipient_pubkey: parsed.recipient_pubkey,
                 recipient_addresses: addrs.clone(),
@@ -639,18 +774,18 @@ async fn run_verifier_queue(session_gen: u64) {
         };
 
         let key = cache_key(&item.txid, &item.recipient_pubkey);
-        let req_key = format!(
-            "{}:{}",
-            key,
-            item.target_event_id.as_deref().unwrap_or("*")
-        );
-        // Verify on-chain payment >= 546 sats (NEVER gating on untrusted Nostr `amount` tag!).
-        let ver_result = verify_bch_payment(
+        let req_key = request_key(&key, item.expected_vout, item.target_event_id.as_deref());
+        let min_dust_sats = min_dust_floor_for_addresses(&item.recipient_addresses);
+        // Verify on-chain payment >= per-address dust floor (NEVER gating on untrusted Nostr `amount` tag!),
+        // requiring cryptographic SPV proof verification for confirmed transactions (backed by the local
+        // ASERT header chain when synced, falling back cleanly to dual-server SPV while headers catch up).
+        let ver_result = verify_bch_payment_with_vout(
             &item.txid,
             &item.recipient_addresses,
-            BCH_DUST_FLOOR_SATS,
+            item.expected_vout,
+            min_dust_sats,
             None,
-            false,
+            true,
         )
         .await;
 
@@ -663,7 +798,8 @@ async fn run_verifier_queue(session_gen: u64) {
         let mut superseded_prev_target: Option<String> = None;
         let mut delta_to_apply: Option<(u64, bool)> = None;
         let mut newly_verified = false;
-        let mut revoked_target: Option<String> = None;
+        let mut dsproof_flagged = false;
+        let mut revoked_targets: Vec<String> = Vec::new();
 
         {
             let mut st = VERIFIER_STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -671,22 +807,18 @@ async fn run_verifier_queue(session_gen: u64) {
 
             match ver_result {
                 Ok(ver) if ver.double_spend_detected => {
-                    // Fail closed: revoke any previously cached unconfirmed record if a DSProof appeared!
-                    if let Some(old) = st.verified.remove(&key) {
-                        st.outpoint_binding.remove(&outpoint_binding_key(
-                            &old.txid,
-                            old.vout,
-                            &old.recipient_pubkey,
-                        ));
-                        if let Some(ref eid) = old.bound_target_event_id {
-                            remove_credited_outpoint_if_unused(&mut st, eid, &old.txid, old.vout);
-                        }
-                        revoked_target = old.bound_target_event_id;
-                    }
+                    // Fail closed: record DSProof revocation and evict any previously cached
+                    // unconfirmed records for `(txid, recipient_pubkey)` so UI badges warn immediately!
+                    revoked_targets =
+                        apply_dsproof_revocation(&mut st, &item.txid, &item.recipient_pubkey);
+                    dsproof_flagged = true;
                     st.failed_until
                         .insert(req_key, now.saturating_add(NEGATIVE_COOLDOWN_SECS));
                 }
-                Ok(ver) if ver.paid_sats >= BCH_DUST_FLOOR_SATS => {
+                Ok(ver) if ver.paid_sats >= min_dust_sats => {
+                    if ver.confirmed {
+                        st.dsproof_revoked.remove(&key);
+                    }
                     let Some((final_bound_target, prev_superseded, should_credit)) =
                         apply_verified_outpoint_resolution(
                             &mut st,
@@ -729,9 +861,17 @@ async fn run_verifier_queue(session_gen: u64) {
         {
             port.invalidate_interaction_counts(&prev_eid);
         }
-        if let Some(revoked_eid) = revoked_target {
-            if let Some(port) = crate::lifecycle::engagement_port() { port.invalidate_interaction_counts(&revoked_eid); }
-            bump_verified_version_and_update_registry(Some(&revoked_eid), None);
+        if dsproof_flagged {
+            if revoked_targets.is_empty() {
+                bump_verified_version_and_update_registry(None, None);
+            } else {
+                for revoked_eid in revoked_targets {
+                    if let Some(port) = crate::lifecycle::engagement_port() {
+                        port.invalidate_interaction_counts(&revoked_eid);
+                    }
+                    bump_verified_version_and_update_registry(Some(&revoked_eid), None);
+                }
+            }
         }
         if newly_verified {
             bump_verified_version_and_update_registry(
@@ -824,20 +964,24 @@ fn apply_verified_outpoint_resolution(
 }
 
 fn insert_verified_record(st: &mut VerifierState, rec: VerifiedBchTipRecord) {
-    let key = cache_key(&rec.txid, &rec.recipient_pubkey);
+    let tx_rec_key = cache_key(&rec.txid, &rec.recipient_pubkey);
     let op_key = outpoint_binding_key(&rec.txid, rec.vout, &rec.recipient_pubkey);
     st.outpoint_binding.insert(
-        op_key,
+        op_key.clone(),
         (
             rec.bound_target_event_id.clone(),
             rec.op_return_bound,
             rec.earliest_receipt_ts,
         ),
     );
-    if !st.verified.contains_key(&key) {
-        st.verified_order.push_back(key.clone());
+    if !st.verified.contains_key(&op_key) {
+        st.verified_order.push_back(op_key.clone());
+        let bucket = st.verified_by_tx_recipient.entry(tx_rec_key).or_default();
+        if !bucket.contains(&op_key) {
+            bucket.push(op_key.clone());
+        }
     }
-    st.verified.insert(key, rec);
+    st.verified.insert(op_key, rec);
     while st.verified_order.len() > MAX_VERIFIED_RECORDS {
         if let Some(oldest) = st.verified_order.pop_front()
             && let Some(evicted) = st.verified.remove(&oldest)
@@ -847,6 +991,13 @@ fn insert_verified_record(st: &mut VerifierState, rec: VerifiedBchTipRecord) {
                 evicted.vout,
                 &evicted.recipient_pubkey,
             ));
+            let ev_tx_rec = cache_key(&evicted.txid, &evicted.recipient_pubkey);
+            if let Some(bucket) = st.verified_by_tx_recipient.get_mut(&ev_tx_rec) {
+                bucket.retain(|k| k != &oldest);
+                if bucket.is_empty() {
+                    st.verified_by_tx_recipient.remove(&ev_tx_rec);
+                }
+            }
         }
     }
 }
@@ -949,9 +1100,11 @@ mod tests {
         assert!(get_verified_bch_tip(&txid, &recipient, Some(&note_a)).is_none());
         // Clean up static state for other tests
         let mut st = VERIFIER_STATE.lock().unwrap_or_else(|e| e.into_inner());
-        st.verified.remove(&cache_key(&txid, &recipient));
-        st.outpoint_binding
-            .remove(&outpoint_binding_key(&txid, 0, &recipient));
+        let op_key = outpoint_binding_key(&txid, 0, &recipient);
+        st.verified.remove(&op_key);
+        st.verified_by_tx_recipient.remove(&cache_key(&txid, &recipient));
+        st.verified_order.retain(|k| k != &op_key);
+        st.outpoint_binding.remove(&op_key);
     }
 
     #[test]
@@ -966,14 +1119,31 @@ mod tests {
             now,
             now
         ));
+        // Confirmed non-NBT1 tx from 3 hours ago replayed with a fresh receipt -> REJECT (> 2h).
+        assert!(!validate_tip_temporal_window(
+            false,
+            true,
+            Some(now - 10_800),
+            now,
+            now
+        ));
         // Confirmed non-NBT1 tx missing block_time -> fail closed REJECT.
         assert!(!validate_tip_temporal_window(false, true, None, now, now));
-        // Non-NBT1 receipt backdated > 2h before block_time -> REJECT.
+        // Legitimate external non-NBT1 tip confirmed 150 minutes after receipt (slow block + +2h
+        // BCHN header timestamp drift) -> ACCEPT (within 8h NON_NBT1_MAX_BACKDATE_SECS).
+        assert!(validate_tip_temporal_window(
+            false,
+            true,
+            Some(now - 300),
+            now - 9_300,
+            now
+        ));
+        // Non-NBT1 receipt backdated > 8h before block_time -> REJECT.
         assert!(!validate_tip_temporal_window(
             false,
             true,
             Some(now - 300),
-            now - 10_000,
+            now - 30_000,
             now
         ));
         // Non-NBT1 0-conf receipt backdated > 2h before now -> REJECT.
@@ -1085,7 +1255,7 @@ mod tests {
         assert_eq!(res_bob.0.as_deref(), Some(note_c.as_str()));
         assert_eq!(
             st.verified
-                .get(&cache_key(&txid, &alice))
+                .get(&outpoint_binding_key(&txid, 0, &alice))
                 .and_then(|r| r.bound_target_event_id.as_deref()),
             Some(note_a.as_str()),
             "Bob's verification must never alter Alice's bound target"
@@ -1110,7 +1280,12 @@ mod tests {
         .expect("NBT1 match supersedes non-NBT1");
         assert_eq!(res_nbt1.0.as_deref(), Some(note_b.as_str()));
         assert_eq!(res_nbt1.1.as_deref(), Some(note_a.as_str()));
-        assert!(st.verified.get(&cache_key(&txid, &alice)).unwrap().op_return_bound);
+        assert!(
+            st.verified
+                .get(&outpoint_binding_key(&txid, 0, &alice))
+                .unwrap()
+                .op_return_bound
+        );
     }
 
     #[test]
@@ -1152,11 +1327,108 @@ mod tests {
         // Clean up static state for other tests.
         let mut st = VERIFIER_STATE.lock().unwrap_or_else(|e| e.into_inner());
         for t in [&txid_unbound, &txid_bound] {
-            st.verified.remove(&cache_key(t, &recipient));
-            st.outpoint_binding
-                .remove(&outpoint_binding_key(t, 0, &recipient));
+            let op_key = outpoint_binding_key(t, 0, &recipient);
+            st.verified.remove(&op_key);
+            st.verified_by_tx_recipient.remove(&cache_key(t, &recipient));
+            st.verified_order.retain(|k| k != &op_key);
+            st.outpoint_binding.remove(&op_key);
             st.credited_registry_outpoints
                 .remove(&(note_a.clone(), t.clone(), 0));
         }
+    }
+
+    #[test]
+    fn min_dust_floor_for_addresses_respects_p2sh20_p2pkh_and_p2sh32() {
+        use nostrblue_protocol::bch_tips::{
+            encode_cashaddr_p2pkh, encode_cashaddr_raw, CashAddrNetwork, CashAddrType,
+        };
+        let p2pkh = encode_cashaddr_p2pkh(CashAddrNetwork::Mainnet, &[0u8; 20]);
+        let p2sh20 = encode_cashaddr_raw(
+            CashAddrNetwork::Mainnet,
+            CashAddrType::P2sh20,
+            false,
+            &[0x11u8; 20],
+        )
+        .unwrap();
+        let p2sh32 = encode_cashaddr_raw(
+            CashAddrNetwork::Mainnet,
+            CashAddrType::P2sh32,
+            false,
+            &[0x22u8; 32],
+        )
+        .unwrap();
+
+        assert_eq!(min_dust_floor_for_addresses(std::slice::from_ref(&p2pkh)), 546);
+        assert_eq!(min_dust_floor_for_addresses(std::slice::from_ref(&p2sh20)), 540);
+        assert_eq!(min_dust_floor_for_addresses(std::slice::from_ref(&p2sh32)), 576);
+        assert_eq!(min_dust_floor_for_addresses(&[p2pkh, p2sh20, p2sh32]), 540);
+        assert_eq!(min_dust_floor_for_addresses(&[]), BCH_DUST_FLOOR_SATS);
+    }
+
+    #[test]
+    fn dsproof_revocation_evicts_verified_tips_and_flags_live_lookup() {
+        let txid = "f9".repeat(32);
+        let recipient = "a8".repeat(32);
+        let note_a = "b7".repeat(32);
+
+        record_locally_sent_verified_tip(&txid, 0, 5_000, &recipient, Some(&note_a), false);
+        assert!(get_verified_bch_tip(&txid, &recipient, Some(&note_a)).is_some());
+        assert!(!is_bch_tip_dsproof_revoked(&txid, &recipient));
+        assert!(!is_bch_tip_dsproof_flagged_tracked(&txid, &recipient));
+
+        let revoked = {
+            let mut st = VERIFIER_STATE.lock().unwrap_or_else(|e| e.into_inner());
+            apply_dsproof_revocation(&mut st, &txid, &recipient)
+        };
+        assert_eq!(revoked, vec![note_a.clone()]);
+        assert!(get_verified_bch_tip(&txid, &recipient, Some(&note_a)).is_none());
+        assert!(is_bch_tip_dsproof_revoked(&txid, &recipient));
+        assert!(is_bch_tip_dsproof_flagged_tracked(&txid, &recipient));
+
+        // Clean up static state for other tests.
+        let mut st = VERIFIER_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let key = cache_key(&txid, &recipient);
+        st.dsproof_revoked.remove(&key);
+        st.dsproof_revoked_order.retain(|k| k != &key);
+    }
+
+    #[test]
+    fn multi_vout_outputs_to_same_recipient_do_not_collide() {
+        let txid = "e5".repeat(32);
+        let recipient = "55".repeat(32);
+        let note_a = "66".repeat(32);
+        let note_b = "77".repeat(32);
+
+        record_locally_sent_verified_tip(&txid, 0, 3_000, &recipient, Some(&note_a), false);
+        record_locally_sent_verified_tip(&txid, 1, 7_000, &recipient, Some(&note_b), false);
+
+        let rec_a = get_verified_bch_tip(&txid, &recipient, Some(&note_a))
+            .expect("vout 0 bound to note_a");
+        let rec_b = get_verified_bch_tip(&txid, &recipient, Some(&note_b))
+            .expect("vout 1 bound to note_b");
+        assert_eq!(rec_a.vout, 0);
+        assert_eq!(rec_a.paid_sats, 3_000);
+        assert_eq!(rec_b.vout, 1);
+        assert_eq!(rec_b.paid_sats, 7_000);
+
+        // Exact-vout lookup pins the specific output strictly.
+        assert_eq!(
+            get_verified_bch_tip_for_vout(&txid, 0, &recipient, Some(&note_a))
+                .map(|r| r.paid_sats),
+            Some(3_000)
+        );
+        assert!(get_verified_bch_tip_for_vout(&txid, 0, &recipient, Some(&note_b)).is_none());
+        assert_eq!(
+            get_verified_bch_tip_for_vout(&txid, 1, &recipient, Some(&note_b))
+                .map(|r| r.paid_sats),
+            Some(7_000)
+        );
+
+        // Clean up static state for other tests.
+        let mut st = VERIFIER_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = apply_dsproof_revocation(&mut st, &txid, &recipient);
+        let key = cache_key(&txid, &recipient);
+        st.dsproof_revoked.remove(&key);
+        st.dsproof_revoked_order.retain(|k| k != &key);
     }
 }

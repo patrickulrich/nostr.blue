@@ -207,6 +207,38 @@ pub async fn send_presigned_event_to_relays(
     Ok(result)
 }
 
+/// Canonicalize, deduplicate, and filter target relay URLs for outbound sends
+/// and live subscriptions, honoring `active_e2e_relay()`, `ws://` → `wss://`
+/// upgrades, `.onion` proxy gating, and user-blocked relays.
+pub fn resolve_effective_relay_urls(raw_urls: &[String]) -> Vec<nostr::types::url::RelayUrl> {
+    if let Some(e2e_url) = crate::stores::relay::e2e_override::active_e2e_relay() {
+        return nostr::types::url::RelayUrl::parse(&e2e_url)
+            .into_iter()
+            .collect();
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for raw in raw_urls {
+        let upgraded = crate::utils::relay::upgrade_to_secure_relay_url(raw);
+        let Ok(url) = nostr::types::url::RelayUrl::parse(&upgraded) else {
+            log::warn!("Invalid relay URL skipped: {}", raw);
+            continue;
+        };
+        if url.as_str().contains(".onion")
+            && !crate::stores::nostr_client::is_native_proxy_configured()
+        {
+            continue;
+        }
+        if relay::is_relay_blocked(url.as_str()) {
+            continue;
+        }
+        if seen.insert(url.clone()) {
+            out.push(url);
+        }
+    }
+    out
+}
+
 /// Send a pre-signed event directly to specific relays and await per-relay
 /// `OK` / rejection acknowledgments.
 ///
@@ -219,7 +251,10 @@ pub async fn send_presigned_event_confirmed(
 ) -> std::result::Result<PublishResult, String> {
     let client = get_client().ok_or("Client not initialized")?;
     refuse_protected_rebroadcast(&event)?;
-    let urls = parse_relay_urls(&relay_urls)?;
+    let urls = resolve_effective_relay_urls(&relay_urls);
+    if urls.is_empty() {
+        return Err("No unblocked target relay URLs provided".to_string());
+    }
     let event_id = event.id.to_hex();
     let url_strings: Vec<String> = urls.iter().map(ToString::to_string).collect();
     let eph_guard =
@@ -390,18 +425,22 @@ pub async fn send_presigned_event_confirmed_with_timeout(
 /// Typed per-relay outcome returned by [`send_presigned_event_confirmed_classified`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RelayDeliveryOutcome {
-    /// Relay returned `OK true`.
+    /// Relay returned `OK true` (or `OK false` with NIP-01 `duplicate:` prefix).
     Accepted,
-    /// Relay deterministically returned `OK false` (or auth rejection).
+    /// Relay deterministically returned `OK false` (excluding `duplicate:`) or
+    /// auth rejection.
     Rejected {
         reason: String,
         required_pow: Option<u8>,
     },
-    /// Transport/timeout/connection error where relay persistence is unknown
-    /// (`CompletionUnknown`). Callers must NOT assume the event was rejected.
-    Ambiguous {
-        reason: String,
-    },
+    /// Failed before any wire frame could be written (relay missing from pool,
+    /// write capability disabled, not connected prior to send, or
+    /// `ErrorKind::Unsupported`). Safe to treat as unexposed for rollback.
+    UnexposedFailed { reason: String },
+    /// Transport/timeout/disconnect/IO/non-ack error after pre-send checks
+    /// passed (`CompletionUnknown`). Bytes may have reached the relay — callers
+    /// MUST NOT assume rejection or roll back local state.
+    PossiblyExposed { reason: String },
 }
 
 /// Aggregated typed outcome across all target relays for one pre-signed event.
@@ -426,10 +465,30 @@ impl ClassifiedPublishResult {
                 .all(|(_, o)| matches!(o, RelayDeliveryOutcome::Rejected { .. }))
     }
 
-    pub fn any_ambiguous(&self) -> bool {
+    /// True when every target relay either rejected the event deterministically
+    /// or failed locally before any bytes could be written to the socket.
+    /// Rollback is ONLY sound when this returns `true`.
+    pub fn all_unexposed_failed_or_rejected(&self) -> bool {
+        !self.per_relay.is_empty()
+            && self.per_relay.iter().all(|(_, o)| {
+                matches!(
+                    o,
+                    RelayDeliveryOutcome::Rejected { .. }
+                        | RelayDeliveryOutcome::UnexposedFailed { .. }
+                )
+            })
+    }
+
+    /// True when at least one relay may have received the event bytes even
+    /// though no `OK true` was observed (`CompletionUnknown`).
+    pub fn any_possibly_exposed(&self) -> bool {
         self.per_relay
             .iter()
-            .any(|(_, o)| matches!(o, RelayDeliveryOutcome::Ambiguous { .. }))
+            .any(|(_, o)| matches!(o, RelayDeliveryOutcome::PossiblyExposed { .. }))
+    }
+
+    pub fn any_ambiguous(&self) -> bool {
+        self.any_possibly_exposed()
     }
 
     pub fn accepted_relays(&self) -> Vec<String> {
@@ -457,7 +516,9 @@ impl ClassifiedPublishResult {
         self.per_relay
             .iter()
             .filter_map(|(url, o)| match o {
-                RelayDeliveryOutcome::Ambiguous { reason } => Some((url.clone(), reason.clone())),
+                RelayDeliveryOutcome::PossiblyExposed { reason } => {
+                    Some((url.clone(), reason.clone()))
+                }
                 _ => None,
             })
             .collect()
@@ -491,8 +552,11 @@ impl ClassifiedPublishResult {
                 RelayDeliveryOutcome::Rejected { reason, .. } => {
                     parts.push(format!("{url}: rejected ({reason})"));
                 }
-                RelayDeliveryOutcome::Ambiguous { reason } => {
-                    parts.push(format!("{url}: ambiguous ({reason})"));
+                RelayDeliveryOutcome::UnexposedFailed { reason } => {
+                    parts.push(format!("{url}: unreachable ({reason})"));
+                }
+                RelayDeliveryOutcome::PossiblyExposed { reason } => {
+                    parts.push(format!("{url}: delivery uncertain ({reason})"));
                 }
             }
         }
@@ -507,13 +571,15 @@ impl ClassifiedPublishResult {
 /// Send a pre-signed event directly to specific relays using per-relay
 /// `Relay::send_event().wait_for_ok(true)` so `nostr_sdk::error::ErrorKind` is
 /// preserved without string flattening:
-/// - `Ok(out)` with `out.status.is_ack()` → [`RelayDeliveryOutcome::Accepted`]
-/// - `Err(err)` with `ErrorKind::Rejected` → [`RelayDeliveryOutcome::Rejected`]
-/// - Timeout/State/IO/Transport/disconnect → [`RelayDeliveryOutcome::Ambiguous`]
+/// - `Ok(out)` with `out.status.is_ack()` or `duplicate:` rejection → [`RelayDeliveryOutcome::Accepted`]
+/// - `Err(err)` with `ErrorKind::Rejected` (non-duplicate) → [`RelayDeliveryOutcome::Rejected`]
+/// - Pre-send missing/disconnected/non-writable check or `ErrorKind::Unsupported` → [`RelayDeliveryOutcome::UnexposedFailed`]
+/// - Post-send Timeout/State/IO/Transport/disconnect/non-ack → [`RelayDeliveryOutcome::PossiblyExposed`]
 ///
-/// Filters blocked relays, verifies BIP-340 event ID/signature before sending,
-/// feeds refusal hints (including `pow:` requirements) into `relay::refusal`,
-/// and keeps session-persistent group relays connected when `keep_connected` is true.
+/// Canonicalizes URLs via [`resolve_effective_relay_urls`], verifies BIP-340
+/// event ID/signature before sending, feeds refusal hints (including `pow:`
+/// requirements) into `relay::refusal`, and keeps session-persistent group
+/// relays connected when `keep_connected` is true.
 pub async fn send_presigned_event_confirmed_classified(
     event: nostr::event::Event,
     relay_urls: Vec<String>,
@@ -526,10 +592,7 @@ pub async fn send_presigned_event_confirmed_classified(
     event
         .verify()
         .map_err(|e| format!("Refusing to publish invalid event signature/ID: {e}"))?;
-    let urls: Vec<nostr::types::url::RelayUrl> = parse_relay_urls(&relay_urls)?
-        .into_iter()
-        .filter(|relay_url| !relay::is_relay_blocked(relay_url.as_str()))
-        .collect();
+    let urls = resolve_effective_relay_urls(&relay_urls);
     if urls.is_empty() {
         return Err("No unblocked target relay URLs provided".to_string());
     }
@@ -567,11 +630,32 @@ pub async fn send_presigned_event_confirmed_classified(
             let Some(relay_handle) = relay_handle else {
                 return (
                     url_str,
-                    RelayDeliveryOutcome::Ambiguous {
+                    RelayDeliveryOutcome::UnexposedFailed {
                         reason: "Could not connect to target relay".to_string(),
                     },
                 );
             };
+            // Check write capability and socket connectedness *before* calling
+            // `send_event`: in nostr-sdk 0.45, a socket disconnect *after*
+            // writing frames also returns `Error::not_connected()` (`ErrorKind::State`),
+            // so any `ErrorKind::State` from `send_event` itself MUST be
+            // treated as `PossiblyExposed`.
+            if !relay_handle.capabilities().can_write() {
+                return (
+                    url_str,
+                    RelayDeliveryOutcome::UnexposedFailed {
+                        reason: "Relay write actions are disabled".to_string(),
+                    },
+                );
+            }
+            if !relay_handle.status().is_connected() {
+                return (
+                    url_str,
+                    RelayDeliveryOutcome::UnexposedFailed {
+                        reason: format!("Relay not connected ({:?})", relay_handle.status()),
+                    },
+                );
+            }
             #[allow(clippy::disallowed_methods)]
             // Classified publish-before-apply / Welcome PoW delivery requires typed `Relay::send_event` ErrorKind preservation.
             let res = relay_handle
@@ -585,7 +669,7 @@ pub async fn send_presigned_event_confirmed_classified(
                     if out.status().is_ack() {
                         RelayDeliveryOutcome::Accepted
                     } else {
-                        RelayDeliveryOutcome::Ambiguous {
+                        RelayDeliveryOutcome::PossiblyExposed {
                             reason: "Relay did not return OK ack".to_string(),
                         }
                     }
@@ -593,17 +677,28 @@ pub async fn send_presigned_event_confirmed_classified(
                 Err(err) => {
                     let reason = err.to_string();
                     crate::stores::relay::refusal::record_learned_hint_from_message(&url, &reason);
-                    if err.kind() == nostr_sdk::error::ErrorKind::Rejected {
-                        let required_pow =
-                            crate::stores::relay::refusal::parse_pow_difficulty_from_message(
-                                &reason,
-                            );
-                        RelayDeliveryOutcome::Rejected {
-                            reason,
-                            required_pow,
+                    match err.kind() {
+                        nostr_sdk::error::ErrorKind::Rejected => {
+                            if matches!(
+                                nostr::message::relay::MachineReadablePrefix::parse(&reason),
+                                Some(nostr::message::relay::MachineReadablePrefix::Duplicate)
+                            ) {
+                                RelayDeliveryOutcome::Accepted
+                            } else {
+                                let required_pow =
+                                    crate::stores::relay::refusal::parse_pow_difficulty_from_message(
+                                        &reason,
+                                    );
+                                RelayDeliveryOutcome::Rejected {
+                                    reason,
+                                    required_pow,
+                                }
+                            }
                         }
-                    } else {
-                        RelayDeliveryOutcome::Ambiguous { reason }
+                        nostr_sdk::error::ErrorKind::Unsupported => {
+                            RelayDeliveryOutcome::UnexposedFailed { reason }
+                        }
+                        _ => RelayDeliveryOutcome::PossiblyExposed { reason },
                     }
                 }
             };
@@ -664,5 +759,51 @@ mod protected_rebroadcast_tests {
         let open = event(false);
         assert!(!is_protected_rebroadcast(&open, Some(&"00".repeat(32))));
         assert!(!is_protected_rebroadcast(&open, None));
+    }
+
+    #[test]
+    fn classified_publish_result_separates_unexposed_from_possibly_exposed() {
+        let unexposed_only = ClassifiedPublishResult {
+            event_id: "aa".repeat(32),
+            per_relay: vec![
+                (
+                    "wss://r1.example".to_string(),
+                    RelayDeliveryOutcome::Rejected {
+                        reason: "blocked: no".to_string(),
+                        required_pow: None,
+                    },
+                ),
+                (
+                    "wss://r2.example".to_string(),
+                    RelayDeliveryOutcome::UnexposedFailed {
+                        reason: "Relay not connected".to_string(),
+                    },
+                ),
+            ],
+        };
+        assert!(!unexposed_only.any_accepted());
+        assert!(!unexposed_only.any_possibly_exposed());
+        assert!(unexposed_only.all_unexposed_failed_or_rejected());
+
+        let with_exposed = ClassifiedPublishResult {
+            event_id: "bb".repeat(32),
+            per_relay: vec![
+                (
+                    "wss://r1.example".to_string(),
+                    RelayDeliveryOutcome::UnexposedFailed {
+                        reason: "Relay not connected".to_string(),
+                    },
+                ),
+                (
+                    "wss://r2.example".to_string(),
+                    RelayDeliveryOutcome::PossiblyExposed {
+                        reason: "timeout".to_string(),
+                    },
+                ),
+            ],
+        };
+        assert!(!with_exposed.any_accepted());
+        assert!(with_exposed.any_possibly_exposed());
+        assert!(!with_exposed.all_unexposed_failed_or_rejected());
     }
 }

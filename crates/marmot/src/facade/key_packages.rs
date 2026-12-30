@@ -1,0 +1,651 @@
+use super::*;
+
+impl MdkAccountSession {
+    // -----------------------------------------------------------------------
+    // KeyPackage formatting & generation (kind 30443 for [0x0020, 0x0001])
+    // -----------------------------------------------------------------------
+
+    pub(super) fn key_package_to_staged(
+        &self,
+        kp: &KeyPackage,
+        created_at: u64,
+    ) -> Result<StagedKeyPackageData, String> {
+        let meta = key_package_metadata(kp)
+            .map_err(|e| format!("failed reading KeyPackage metadata: {e}"))?;
+        let slot_id = if meta.ciphersuite == CIPHERSUITE_CLASSICAL_0X0001 {
+            hex::encode(self.primary_kp_slot)
+        } else {
+            derive_suite_slot_hex(&self.primary_kp_slot, meta.ciphersuite)
+        };
+
+        let mls_extensions: Vec<String> = meta
+            .mls_extensions
+            .iter()
+            .map(|id| format!("0x{id:04x}"))
+            .collect();
+        let mls_proposals: Vec<String> = meta
+            .mls_proposals
+            .iter()
+            .map(|id| format!("0x{id:04x}"))
+            .collect();
+        let app_components: Vec<String> = meta
+            .app_components
+            .iter()
+            .filter(|id| **id >= PRIVATE_USE_APP_COMPONENT_ID_START)
+            .map(|id| format!("0x{id:04x}"))
+            .collect();
+
+        let mut tags = vec![
+            vec!["d".to_string(), slot_id.clone()],
+            vec!["mls_protocol_version".to_string(), "1.0".to_string()],
+            vec!["i".to_string(), meta.key_package_ref_hex.clone()],
+            vec![
+                "mls_ciphersuite".to_string(),
+                format!("0x{:04x}", meta.ciphersuite),
+            ],
+        ];
+        if !mls_extensions.is_empty() {
+            let mut tag = Vec::with_capacity(mls_extensions.len() + 1);
+            tag.push("mls_extensions".to_string());
+            tag.extend(mls_extensions);
+            tags.push(tag);
+        }
+        if !mls_proposals.is_empty() {
+            let mut tag = Vec::with_capacity(mls_proposals.len() + 1);
+            tag.push("mls_proposals".to_string());
+            tag.extend(mls_proposals);
+            tags.push(tag);
+        }
+        if !app_components.is_empty() {
+            let mut tag = Vec::with_capacity(app_components.len() + 1);
+            tag.push("app_components".to_string());
+            tag.extend(app_components);
+            tags.push(tag);
+        }
+        tags.push(vec![
+            "client".to_string(),
+            KEY_PACKAGE_CLIENT_NAME.to_string(),
+        ]);
+
+        Ok(StagedKeyPackageData {
+            kind: KIND_KEY_PACKAGE,
+            content: BASE64_STANDARD.encode(kp.bytes()),
+            tags,
+            created_at,
+            kp_ref_hex: meta.key_package_ref_hex,
+            identity_pubkey_hex: self.pubkey_hex.clone(),
+            ciphersuite: meta.ciphersuite,
+            slot_id,
+        })
+    }
+
+    pub fn list_owned_key_packages(&self, now_secs: u64) -> Vec<StagedKeyPackageData> {
+        let Ok(engine) = self.engine() else {
+            return Vec::new();
+        };
+        let Ok(owned) = engine.durably_owned_key_packages() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for kp in &owned {
+            if let Ok(staged) = self.key_package_to_staged(kp, now_secs) {
+                out.push(staged);
+            }
+        }
+        // Primary classical slot (0x0001) first, then derived PQ slot (0x0020)
+        // so publishers confirm primary slot availability before secondary slots.
+        out.sort_by_key(|a| a.ciphersuite);
+        out
+    }
+
+    pub fn list_owned_key_package_slots(&self) -> Vec<String> {
+        let mut slots = Vec::new();
+        for suite in OPERATED_CIPHERSUITE_IDS {
+            let slot_id = if suite == CIPHERSUITE_CLASSICAL_0X0001 {
+                hex::encode(self.primary_kp_slot)
+            } else {
+                derive_suite_slot_hex(&self.primary_kp_slot, suite)
+            };
+            if !slots.contains(&slot_id) {
+                slots.push(slot_id);
+            }
+        }
+        for kp in self.list_owned_key_packages(self.last_known_now_secs) {
+            if !kp.slot_id.is_empty() && !slots.contains(&kp.slot_id) {
+                slots.push(kp.slot_id);
+            }
+        }
+        slots
+    }
+
+    /// Inspect durably owned KeyPackage validity + `MaintenanceStorage`
+    /// `KeyPackageLifecycleState` so startup/post-Welcome can reuse/republish
+    /// valid packages and rotate only when expired, missing, consumed, or withdrawn.
+    pub fn check_own_key_package_health(&self, now_secs: u64) -> MarmotOwnedKeyPackageHealth {
+        const REFRESH_LEAD_SECS: u64 = 7 * 24 * 60 * 60;
+        let owned_validity =
+            durably_owned_key_packages_with_validity(&self.storage, ProtocolProfile::Current).ok();
+        let owned_packages = self.list_owned_key_packages(now_secs);
+        let primary_kp_ref_hex = owned_packages
+            .iter()
+            .find(|kp| kp.ciphersuite == CIPHERSUITE_CLASSICAL_0X0001)
+            .map(|kp| kp.kp_ref_hex.clone());
+        let secondary_kp_ref_hex = owned_packages
+            .iter()
+            .find(|kp| kp.ciphersuite == CIPHERSUITE_PQ_0X0020)
+            .map(|kp| kp.kp_ref_hex.clone());
+
+        let mut soonest_expiry_secs = owned_validity
+            .as_ref()
+            .and_then(|v| v.changes_at.map(|ts| ts.0));
+        let mut last_published_at: Option<u64> = None;
+        let mut primary_published_event_id_hex: Option<String> = None;
+        let mut needs_rotation =
+            primary_kp_ref_hex.is_none() || secondary_kp_ref_hex.is_none();
+
+        let check_now = now_secs.max(SystemWallClock.now().0);
+        for suite in OPERATED_CIPHERSUITE_IDS {
+            if let Ok(Some(lifecycle)) = self.storage.key_package_lifecycle(suite) {
+                if suite == CIPHERSUITE_CLASSICAL_0X0001
+                    && let Some(ref eid) = lifecycle.authored_event_id
+                {
+                    primary_published_event_id_hex = Some(hex::encode(eid.as_slice()));
+                }
+                if let Some(ts) = lifecycle.authored_event_created_at {
+                    last_published_at =
+                        Some(last_published_at.map_or(ts.0, |prev| prev.max(ts.0)));
+                }
+                if let Some(na) = lifecycle.current_not_after {
+                    soonest_expiry_secs =
+                        Some(soonest_expiry_secs.map_or(na.0, |prev| prev.min(na.0)));
+                    if check_now.saturating_add(REFRESH_LEAD_SECS) >= na.0 {
+                        needs_rotation = true;
+                    }
+                }
+                if let Some(ref_at) = lifecycle.refresh_at
+                    && check_now >= ref_at.0
+                {
+                    needs_rotation = true;
+                }
+                if lifecycle.slot_withdrawn_at.is_some() {
+                    needs_rotation = true;
+                }
+                if lifecycle.current_key_package_ref.is_some()
+                    && lifecycle.last_consumed_key_package_ref == lifecycle.current_key_package_ref
+                {
+                    needs_rotation = true;
+                }
+            }
+        }
+        if let Some(exp) = soonest_expiry_secs
+            && check_now.saturating_add(REFRESH_LEAD_SECS) >= exp
+        {
+            needs_rotation = true;
+        }
+
+        MarmotOwnedKeyPackageHealth {
+            owned_packages,
+            primary_kp_ref_hex,
+            primary_published_event_id_hex,
+            secondary_kp_ref_hex,
+            needs_rotation,
+            soonest_expiry_secs,
+            last_published_at,
+        }
+    }
+
+    /// Record relay-confirmed publication of one ciphersuite's `kind 30443`
+    /// KeyPackage in MDK `MaintenanceStorage` (`KeyPackageLifecycleState`).
+    pub fn record_key_package_published(
+        &mut self,
+        ciphersuite: u16,
+        event_id_hex: &str,
+        kp_ref_hex: &str,
+        published_at: u64,
+    ) -> Result<Vec<StoragePartitionOp>, String> {
+        const REFRESH_LEAD_SECS: u64 = 7 * 24 * 60 * 60;
+        let normalized_ref = kp_ref_hex.trim().to_ascii_lowercase();
+        let ref_bytes = hex::decode(&normalized_ref)
+            .map_err(|e| format!("invalid kp_ref_hex `{kp_ref_hex}`: {e}"))?;
+        let event_id_bytes = hex::decode(event_id_hex.trim())
+            .map_err(|e| format!("invalid event_id_hex `{event_id_hex}`: {e}"))?;
+        let slot_id = if ciphersuite == CIPHERSUITE_CLASSICAL_0X0001 {
+            hex::encode(self.primary_kp_slot)
+        } else {
+            derive_suite_slot_hex(&self.primary_kp_slot, ciphersuite)
+        };
+
+        let owned = self
+            .engine()?
+            .durably_owned_key_packages()
+            .map_err(|e| format!("failed listing owned KeyPackages: {e}"))?;
+        let matched = owned.into_iter().find_map(|kp| {
+            let meta = key_package_metadata(&kp).ok()?;
+            if meta.key_package_ref_hex.eq_ignore_ascii_case(&normalized_ref) {
+                Some((kp, meta))
+            } else {
+                None
+            }
+        });
+
+        let mut state = self
+            .storage
+            .key_package_lifecycle(ciphersuite)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| KeyPackageLifecycleState::slot_only(slot_id.clone()));
+        state.stable_slot_id = slot_id;
+        state.phase = MaintenancePhase::Complete;
+        state.current_key_package_ref = Some(ref_bytes);
+        state.authored_event_id = Some(MessageId::new(event_id_bytes));
+        state.authored_event_created_at = Some(MdkTimestamp(published_at));
+        state.slot_withdrawn_at = None;
+        state.slot_withdrawal_pending_at = None;
+        if let Some((kp, meta)) = matched {
+            state.current_key_package = Some(kp);
+            state.current_not_before = Some(MdkTimestamp(meta.not_before));
+            state.current_not_after = Some(MdkTimestamp(meta.not_after));
+            state.refresh_at = Some(MdkTimestamp(
+                meta.not_after.saturating_sub(REFRESH_LEAD_SECS),
+            ));
+        }
+
+        self.storage
+            .put_key_package_lifecycle(ciphersuite, &state)
+            .map_err(|e| format!("failed saving KeyPackageLifecycleState: {e}"))?;
+        self.storage
+            .take_dirty_partition_ops()
+            .map_err(|e| format!("failed exporting dirty partitions: {e}"))
+    }
+
+    /// Delete an unexposed private KeyPackage bundle after definite relay
+    /// publication rejection so orphaned HPKE bundles do not accumulate.
+    pub fn delete_key_package(
+        &mut self,
+        kp_ref_hex: &str,
+    ) -> Result<Vec<StoragePartitionOp>, String> {
+        let normalized = kp_ref_hex.trim().to_ascii_lowercase();
+        let owned = self
+            .engine()?
+            .durably_owned_key_packages()
+            .map_err(|e| format!("failed listing owned KeyPackages: {e}"))?;
+        if let Some(kp) = owned.into_iter().find(|kp| {
+            key_package_metadata(kp)
+                .ok()
+                .is_some_and(|m| m.key_package_ref_hex.eq_ignore_ascii_case(&normalized))
+        }) {
+            self.engine_mut()?
+                .delete_key_package(&kp)
+                .map_err(|e| format!("delete_key_package failed: {e}"))?;
+        }
+        self.storage
+            .take_dirty_partition_ops()
+            .map_err(|e| format!("failed exporting dirty partitions: {e}"))
+    }
+
+    pub fn generate_key_packages(
+        &mut self,
+        ciphersuite: Option<u16>,
+        now_secs: u64,
+    ) -> Result<(Vec<StagedKeyPackageData>, Vec<StoragePartitionOp>), String> {
+        self.last_known_now_secs = now_secs;
+        let suites: Vec<Ciphersuite> = match ciphersuite {
+            Some(id) => vec![
+                Ciphersuite::try_from(id)
+                    .map_err(|_| format!("unsupported ciphersuite 0x{id:04x}"))?,
+            ],
+            None => vec![
+                // Publish primary classical 0x0001 slot FIRST, then derived PQ 0x0020 slot.
+                Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519,
+                Ciphersuite::try_from(CIPHERSUITE_PQ_0X0020)
+                    .map_err(|_| "PQ ciphersuite 0x0020 unavailable".to_string())?,
+            ],
+        };
+
+        let mut raw_kps = Vec::with_capacity(suites.len());
+        {
+            let engine = self.engine_mut()?;
+            for suite in suites {
+                let kp = engine
+                    .fresh_key_package_for_ciphersuite(suite)
+                    .map_err(|e| format!("failed generating KeyPackage for {suite:?}: {e}"))?;
+                raw_kps.push(kp);
+            }
+        }
+
+        let mut packages = Vec::with_capacity(raw_kps.len());
+        for kp in &raw_kps {
+            packages.push(self.key_package_to_staged(kp, now_secs)?);
+        }
+        let partition_ops = self
+            .storage
+            .take_dirty_partition_ops()
+            .map_err(|e| format!("failed exporting dirty partitions: {e}"))?;
+        Ok((packages, partition_ops))
+    }
+
+    // -----------------------------------------------------------------------
+    // Peer KeyPackage parsing (kind 30443 / 443 + NIP-09 kind-5 filtering)
+    // -----------------------------------------------------------------------
+
+    /// Filter out peer KeyPackage events deleted by verified same-author NIP-09
+    /// `kind 5` events referencing either `e` (exact event ID), `a`
+    /// (`30443:<author>:<d-slot>`), or a primary slot whose derived secondary
+    /// `0x0020` slot is also invalidated up to the deletion's `created_at`.
+    pub(super) fn filter_deleted_key_package_events<'a>(
+        candidates: &'a [Event],
+        deletion_events: &[Event],
+    ) -> Vec<&'a Event> {
+        let mut deleted_event_ids: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut deleted_slots_until: BTreeMap<(String, String), u64> = BTreeMap::new();
+
+        for del in deletion_events {
+            if del.kind != Kind::EventDeletion || del.verify().is_err() {
+                continue;
+            }
+            let author = del.pubkey.to_hex().to_ascii_lowercase();
+            let del_ts = del.created_at.as_secs();
+            for tag in del.tags.iter() {
+                let s = tag.as_slice();
+                match s.first().map(String::as_str) {
+                    Some("e") => {
+                        if let Some(eid) = s.get(1) {
+                            deleted_event_ids.insert((author.clone(), eid.to_ascii_lowercase()));
+                        }
+                    }
+                    Some("a") => {
+                        if let Some(coord) = s.get(1) {
+                            let mut parts = coord.splitn(3, ':');
+                            let kind_str = parts.next().unwrap_or_default();
+                            let pk_str = parts.next().unwrap_or_default();
+                            let slot = parts.next().unwrap_or_default();
+                            if kind_str == KIND_KEY_PACKAGE.to_string()
+                                && pk_str.eq_ignore_ascii_case(&author)
+                                && !slot.is_empty()
+                            {
+                                let slot_norm = slot.to_string();
+                                deleted_slots_until
+                                    .entry((author.clone(), slot_norm.clone()))
+                                    .and_modify(|prev| *prev = (*prev).max(del_ts))
+                                    .or_insert(del_ts);
+                                if let Ok(slot_bytes) = parse_hex_32("d-slot", &slot_norm) {
+                                    for sec_suite in OPERATED_CIPHERSUITE_IDS
+                                        .into_iter()
+                                        .filter(|&id| id != CIPHERSUITE_CLASSICAL_0X0001)
+                                    {
+                                        let derived = derive_suite_slot_hex(&slot_bytes, sec_suite);
+                                        deleted_slots_until
+                                            .entry((author.clone(), derived))
+                                            .and_modify(|prev| *prev = (*prev).max(del_ts))
+                                            .or_insert(del_ts);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        candidates
+            .iter()
+            .filter(|ev| {
+                let author = ev.pubkey.to_hex().to_ascii_lowercase();
+                if deleted_event_ids.contains(&(author.clone(), ev.id.to_hex())) {
+                    return false;
+                }
+                let d_slot = ev.tags.iter().find_map(|t| {
+                    let s = t.as_slice();
+                    (s.first().map(String::as_str) == Some("d"))
+                        .then(|| s.get(1).cloned())
+                        .flatten()
+                });
+                if let Some(slot) = d_slot
+                    && let Some(&del_ts) = deleted_slots_until.get(&(author, slot))
+                    && ev.created_at.as_secs() <= del_ts
+                {
+                    return false;
+                }
+                true
+            })
+            .collect()
+    }
+
+    /// Deduplicate per `(author, d-slot)` and parse every surviving KeyPackage
+    /// with verified MLS `Lifetime` (`not_before <= check_now < not_after`).
+    pub(super) fn parse_valid_peer_candidates(
+        candidates: &[Event],
+        deletion_events: &[Event],
+        now_secs: u64,
+    ) -> (Vec<ParsedPeerKpCandidate>, usize, usize) {
+        let surviving = Self::filter_deleted_key_package_events(candidates, deletion_events);
+        let mut best_by_slot: BTreeMap<(String, String), &Event> = BTreeMap::new();
+        for ev in surviving {
+            let k = ev.kind.as_u16();
+            if k != KIND_KEY_PACKAGE && k != KIND_LEGACY_KEY_PACKAGE {
+                continue;
+            }
+            if ev.verify().is_err() {
+                continue;
+            }
+            let author = ev.pubkey.to_hex();
+            let d_slot = ev
+                .tags
+                .iter()
+                .find_map(|t| {
+                    let s = t.as_slice();
+                    if s.first().map(String::as_str) == Some("d") {
+                        s.get(1).cloned()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_else(|| ev.id.to_hex());
+            let key = (author, d_slot);
+            let replace = match best_by_slot.get(&key) {
+                None => true,
+                Some(prev) => {
+                    ev.created_at > prev.created_at
+                        || (ev.created_at == prev.created_at && ev.id < prev.id)
+                }
+            };
+            if replace {
+                best_by_slot.insert(key, ev);
+            }
+        }
+
+        // OpenMLS stamps lifetimes with `SystemWallClock`, while tests may pass
+        // a synthetic future timestamp to verify expiry; taking the max aligns both.
+        let check_now = now_secs.max(SystemWallClock.now().0);
+        let mut valid = Vec::new();
+        let mut legacy_or_obsolete_count = 0usize;
+        let mut incompatible_count = 0usize;
+
+        for ((_, d_slot), ev) in best_by_slot {
+            let bytes = match BASE64_STANDARD.decode(ev.content.trim().as_bytes()) {
+                Ok(b) if !b.is_empty() => b,
+                _ => match hex::decode(ev.content.trim()) {
+                    Ok(b) if !b.is_empty() => b,
+                    _ => {
+                        incompatible_count += 1;
+                        continue;
+                    }
+                },
+            };
+            let kp = KeyPackage::with_source_event_id(
+                bytes,
+                MessageId::new(ev.id.to_bytes().to_vec()),
+            )
+            .with_protocol_profile(ProtocolProfile::Current);
+            let Ok(meta) = key_package_metadata(&kp) else {
+                incompatible_count += 1;
+                continue;
+            };
+            if ev.kind.as_u16() == KIND_LEGACY_KEY_PACKAGE
+                || meta.protocol_profile != ProtocolProfile::Current
+            {
+                legacy_or_obsolete_count += 1;
+                continue;
+            }
+            if !meta
+                .credential_identity_hex
+                .eq_ignore_ascii_case(&ev.pubkey.to_hex())
+            {
+                incompatible_count += 1;
+                continue;
+            }
+            if check_now < meta.not_before || check_now >= meta.not_after {
+                legacy_or_obsolete_count += 1;
+                continue;
+            }
+            if !OPERATED_CIPHERSUITE_IDS.contains(&meta.ciphersuite) {
+                incompatible_count += 1;
+                continue;
+            }
+            valid.push((kp, meta, d_slot, ev.created_at.as_secs()));
+        }
+
+        (valid, legacy_or_obsolete_count, incompatible_count)
+    }
+
+    /// Map each valid KeyPackage to a logical device key that links a device's
+    /// classical (`0x0001`) primary slot and PQ (`0x0020`) derived slot (or
+    /// shared `0x8011` ML-DSA-44 pubkey) so multi-device suite selection never
+    /// drops a peer's classical-only device.
+    pub(super) fn assign_logical_device_keys(valid: &[ParsedPeerKpCandidate]) -> Vec<String> {
+        let mut derived_to_primary: BTreeMap<(String, String), String> = BTreeMap::new();
+        for (_, meta, d_slot, _) in valid {
+            if meta.ciphersuite == CIPHERSUITE_CLASSICAL_0X0001
+                && let Ok(slot_bytes) = parse_hex_32("d-slot", d_slot)
+            {
+                let derived = derive_suite_slot_hex(&slot_bytes, CIPHERSUITE_PQ_0X0020);
+                derived_to_primary.insert(
+                    (meta.credential_identity_hex.to_ascii_lowercase(), derived),
+                    d_slot.clone(),
+                );
+            }
+        }
+        valid
+            .iter()
+            .map(|(_, meta, d_slot, _)| {
+                let author = meta.credential_identity_hex.to_ascii_lowercase();
+                if let Some(ref pq_pk) = meta.pq_pubkey {
+                    format!("{author}:pq:{}", hex::encode(pq_pk))
+                } else if let Some(primary) =
+                    derived_to_primary.get(&(author.clone(), d_slot.clone()))
+                {
+                    format!("{author}:slot:{primary}")
+                } else {
+                    format!("{author}:slot:{d_slot}")
+                }
+            })
+            .collect()
+    }
+
+    /// TLS-level inspection of a peer's KeyPackages for composer readiness UI.
+    pub fn inspect_peer_key_packages(
+        candidates: &[Event],
+        deletion_events: &[Event],
+        now_secs: u64,
+    ) -> MarmotInspectedPeerKpSummary {
+        let (valid, legacy_or_obsolete_count, incompatible_count) =
+            Self::parse_valid_peer_candidates(candidates, deletion_events, now_secs);
+        let device_keys = Self::assign_logical_device_keys(&valid);
+        let mut all_devices: BTreeSet<String> = BTreeSet::new();
+        let mut pq_devices: BTreeSet<String> = BTreeSet::new();
+        let mut has_post_quantum = false;
+        let mut has_classical = false;
+        for ((_, meta, _, _), dev_key) in valid.iter().zip(device_keys) {
+            all_devices.insert(dev_key.clone());
+            if meta.ciphersuite == CIPHERSUITE_PQ_0X0020 {
+                has_post_quantum = true;
+                pq_devices.insert(dev_key);
+            } else if meta.ciphersuite == CIPHERSUITE_CLASSICAL_0X0001 {
+                has_classical = true;
+            }
+        }
+        let all_devices_pq = !all_devices.is_empty() && all_devices.is_subset(&pq_devices);
+        MarmotInspectedPeerKpSummary {
+            valid_count: valid.len(),
+            legacy_or_obsolete_count,
+            incompatible_count,
+            has_post_quantum,
+            has_classical,
+            device_count: all_devices.len(),
+            all_devices_pq,
+        }
+    }
+
+    pub(super) fn parse_peer_key_package_events(
+        candidates: &[Event],
+        deletion_events: &[Event],
+        required_ciphersuite: Option<u16>,
+        now_secs: u64,
+    ) -> Result<Vec<KeyPackage>, String> {
+        let (valid, _, _) =
+            Self::parse_valid_peer_candidates(candidates, deletion_events, now_secs);
+        let mut parsed: Vec<(KeyPackage, cgka_engine::KeyPackageMetadata, u64)> = valid
+            .into_iter()
+            .filter(|(_, meta, _, _)| {
+                required_ciphersuite.is_none_or(|req_cs| meta.ciphersuite == req_cs)
+            })
+            .map(|(kp, meta, _, ts)| (kp, meta, ts))
+            .collect();
+
+        if parsed.is_empty() {
+            return Err(match required_ciphersuite {
+                Some(cs) => format!(
+                    "no valid current-profile peer KeyPackages found for ciphersuite 0x{cs:04x}"
+                ),
+                None => "no valid current-profile peer KeyPackages found".to_string(),
+            });
+        }
+
+        // Sort newest first and deduplicate by leaf_signature_key.
+        parsed.sort_by_key(|a| std::cmp::Reverse(a.2));
+        let mut seen_leaf_keys: BTreeSet<Vec<u8>> = BTreeSet::new();
+        let mut out = Vec::new();
+        for (kp, meta, _) in parsed {
+            if seen_leaf_keys.insert(meta.leaf_signature_key) {
+                out.push(kp);
+            }
+        }
+        Ok(out)
+    }
+
+    pub(super) fn choose_founding_ciphersuite(
+        requested: Option<u16>,
+        candidates: &[Event],
+        deletion_events: &[Event],
+        now_secs: u64,
+    ) -> Result<(u16, Vec<KeyPackage>), String> {
+        if candidates.is_empty() {
+            // Solo group uses requested suite or defaults to post-quantum 0x0020.
+            return Ok((requested.unwrap_or(CIPHERSUITE_PQ_0X0020), Vec::new()));
+        }
+
+        // Device-preserving suite selection (matching MDK `pq_creator_selection`):
+        // NEVER silently drop an invited peer or logical device whose KeyPackages
+        // do not support the chosen ciphersuite.
+        let (valid, _, _) =
+            Self::parse_valid_peer_candidates(candidates, deletion_events, now_secs);
+        if valid.is_empty() {
+            return Err("no valid current-profile peer KeyPackages found".to_string());
+        }
+        let device_keys = Self::assign_logical_device_keys(&valid);
+        let mut device_suites: BTreeMap<String, (String, BTreeSet<u16>)> = BTreeMap::new();
+        for ((_, meta, _, _), dev_key) in valid.iter().zip(device_keys) {
+            let entry = device_suites
+                .entry(dev_key)
+                .or_insert_with(|| (meta.credential_identity_hex.to_ascii_lowercase(), BTreeSet::new()));
+            entry.1.insert(meta.ciphersuite);
+        }
+
+        let chosen_cs = select_founding_ciphersuite_for_devices(requested, &device_suites)?;
+        let kps =
+            Self::parse_peer_key_package_events(candidates, deletion_events, Some(chosen_cs), now_secs)?;
+        Ok((chosen_cs, kps))
+    }
+
+}

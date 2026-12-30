@@ -9,16 +9,16 @@ use std::time::Duration;
 
 use dioxus::prelude::*;
 use nostr::event::{EventBuilder, FinalizeEvent, Kind};
-use nostr::filter::{Filter, SingleLetterTag};
+use nostr::filter::Filter;
 use nostr::key::{Keys, PublicKey};
 use nostr::nips::nip01::Metadata;
 use nostr::types::Timestamp;
 use nostrblue_protocol::bch_types::StrandedTipReceipt;
 use nostrblue_protocol::bch_tips::{
     build_bch_tip_tags, build_legacy_bch_address_tags, build_legacy_bch_tip_event_parts,
-    compute_bch_tip_op_return, normalize_cashaddr, parse_bch_tip_event, parse_kind0_bch_address,
-    parse_legacy_30078_bch_address, strip_cashaddr_prefix, BchTipReceiptParams,
-    BCH_DUST_FLOOR_SATS, KIND_BCH_TIP, LEGACY_BCH_ADDRESS_D_TAG, LEGACY_BCH_TIP_TAG,
+    compute_bch_tip_op_return, normalize_cashaddr, parse_bch_tip_event, parse_cashaddr_mainnet,
+    parse_kind0_bch_address, parse_legacy_30078_bch_address, strip_cashaddr_prefix,
+    BchTipReceiptParams, KIND_BCH_TIP, LEGACY_BCH_ADDRESS_D_TAG, LEGACY_BCH_TIP_TAG,
 };
 
 use super::init::{self, clear_stranded_receipt, record_stranded_receipt, update_bch_prefs};
@@ -273,56 +273,8 @@ pub async fn fetch_recipient_bch_info_batch(
         all_events.extend(idx_events);
     }
 
-    // Reduce to newest event per (author, kind) for deterministic precedence resolution.
-    let mut newest_10133: HashMap<String, nostr::event::Event> = HashMap::new();
-    let mut newest_30078: HashMap<String, nostr::event::Event> = HashMap::new();
-    let mut newest_kind0: HashMap<String, nostr::event::Event> = HashMap::new();
-
-    for ev in all_events {
-        let author = ev.pubkey.to_hex();
-        match ev.kind {
-            k if k.as_u16() == KIND_PAYMENT_TARGETS => {
-                newest_10133
-                    .entry(author)
-                    .and_modify(|cur| {
-                        if ev.created_at > cur.created_at {
-                            *cur = ev.clone();
-                        }
-                    })
-                    .or_insert(ev);
-            }
-            Kind::ApplicationSpecificData => {
-                // Reduce ALL events matching `d = "bchnostr/bch-address"` by newest `created_at`
-                // BEFORE parsing content so a newer empty tombstone (`content == ""`) properly
-                // clears deleted addresses instead of resurrecting an older cached event!
-                let matches_d = ev.tags.iter().any(|t| {
-                    let s = t.as_slice();
-                    s.len() >= 2 && s[0] == "d" && s[1] == LEGACY_BCH_ADDRESS_D_TAG
-                });
-                if matches_d {
-                    newest_30078
-                        .entry(author)
-                        .and_modify(|cur| {
-                            if ev.created_at > cur.created_at {
-                                *cur = ev.clone();
-                            }
-                        })
-                        .or_insert(ev);
-                }
-            }
-            Kind::Metadata => {
-                newest_kind0
-                    .entry(author)
-                    .and_modify(|cur| {
-                        if ev.created_at > cur.created_at {
-                            *cur = ev.clone();
-                        }
-                    })
-                    .or_insert(ev);
-            }
-            _ => {}
-        }
-    }
+    // Reduce to newest verified event per (author, kind) for deterministic precedence resolution.
+    let (newest_10133, newest_30078, newest_kind0) = reduce_verified_recipient_events(all_events);
 
     for pk_hex in to_fetch_hex {
         let mut addresses: Vec<String> = Vec::new();
@@ -394,13 +346,82 @@ pub async fn fetch_recipient_bch_info_batch(
     result
 }
 
+type ReducedRecipientEvents = (
+    HashMap<String, nostr::event::Event>,
+    HashMap<String, nostr::event::Event>,
+    HashMap<String, nostr::event::Event>,
+);
+
+/// Verify signatures & IDs (`ev.verify().is_ok()`) BEFORE reducing `kind:10133`,
+/// `kind:30078` (`d = "bchnostr/bch-address"`), and `kind:0` events per author using
+/// canonical NIP-01 tie-breaking (`created_at` desc, `id` asc).
+fn reduce_verified_recipient_events(
+    events: impl IntoIterator<Item = nostr::event::Event>,
+) -> ReducedRecipientEvents {
+    let mut newest_10133: HashMap<String, nostr::event::Event> = HashMap::new();
+    let mut newest_30078: HashMap<String, nostr::event::Event> = HashMap::new();
+    let mut newest_kind0: HashMap<String, nostr::event::Event> = HashMap::new();
+
+    let is_newer = |cand: &nostr::event::Event, cur: &nostr::event::Event| -> bool {
+        (cand.created_at, std::cmp::Reverse(cand.id)) > (cur.created_at, std::cmp::Reverse(cur.id))
+    };
+
+    for ev in events {
+        if ev.verify().is_err() {
+            continue;
+        }
+        let author = ev.pubkey.to_hex();
+        match ev.kind {
+            k if k.as_u16() == KIND_PAYMENT_TARGETS => {
+                newest_10133
+                    .entry(author)
+                    .and_modify(|cur| {
+                        if is_newer(&ev, cur) {
+                            *cur = ev.clone();
+                        }
+                    })
+                    .or_insert(ev);
+            }
+            Kind::ApplicationSpecificData => {
+                // Reduce ALL verified events matching `d = "bchnostr/bch-address"` by newest
+                // `created_at` BEFORE parsing content so a newer empty tombstone (`content == ""`)
+                // properly clears deleted addresses instead of resurrecting an older cached event!
+                if ev.tags.identifier().as_deref() == Some(LEGACY_BCH_ADDRESS_D_TAG) {
+                    newest_30078
+                        .entry(author)
+                        .and_modify(|cur| {
+                            if is_newer(&ev, cur) {
+                                *cur = ev.clone();
+                            }
+                        })
+                        .or_insert(ev);
+                }
+            }
+            Kind::Metadata => {
+                newest_kind0
+                    .entry(author)
+                    .and_modify(|cur| {
+                        if is_newer(&ev, cur) {
+                            *cur = ev.clone();
+                        }
+                    })
+                    .or_insert(ev);
+            }
+            _ => {}
+        }
+    }
+
+    (newest_10133, newest_30078, newest_kind0)
+}
+
 /// Publish the signed-in user's mainnet CashAddr across:
 /// 1. Canonical NIP-A3 `kind:10133` (`["payto", "bitcoincash", "bitcoincash:q..."]`)
 /// 2. When `legacy_interop_writes` is ON:
 ///    - Legacy `kind:30078` (`d = "bchnostr/bch-address"`, content `bitcoincash:q...`)
 ///    - Safe read-modify-write `kind:0` `bch_address` (bare CashAddr payload `q...`) via
-///      native `Metadata.custom` + `nostr_client::publish_metadata` (aborts safely if no
-///      verified existing `kind:0` profile with identity fields exists!).
+///      native `Metadata.custom` + `nostr_client::publish_metadata_with_extra_tags` (preserving
+///      existing `kind:0` tags and aborting safely if no verified existing `kind:0` profile with
+///      identity fields exists!).
 pub async fn publish_my_bch_address(
     cashaddr: &str,
     legacy_interop_override: Option<bool>,
@@ -458,14 +479,16 @@ pub async fn publish_my_bch_address(
 }
 
 /// Safely merge (or clear) `bch_address` on an existing verified `kind:0` profile event using
-/// native `nostr 0.45` `Metadata.custom` (`#[serde(flatten)]`) + `nostr_client::publish_metadata`.
+/// native `nostr 0.45` `Metadata.custom` (`#[serde(flatten)]`) +
+/// `nostr_client::publish_metadata_with_extra_tags` so existing `kind:0` tags (such as
+/// `["clink_offer", ...]`) are preserved intact.
 ///
 /// Aborts safely (`Ok(false)`) if no existing `kind:0` with identity fields can be loaded.
 pub async fn merge_bch_address_into_existing_kind0(
     my_pk: &PublicKey,
     bare_cashaddr: Option<&str>,
 ) -> Result<bool, String> {
-    let filter = Filter::new().author(*my_pk).kind(Kind::Metadata).limit(1);
+    let filter = Filter::new().author(*my_pk).kind(Kind::Metadata).limit(5);
     let mut candidates = Vec::new();
     if let Some(client) = nostr_client::get_client() {
         if let Ok(local) = client.database().query(filter.clone()).await {
@@ -484,8 +507,8 @@ pub async fn merge_bch_address_into_existing_kind0(
 
     let Some(newest) = candidates
         .into_iter()
-        .filter(|e| e.verify().is_ok())
-        .max_by_key(|e| e.created_at)
+        .filter(|e| e.kind == Kind::Metadata && e.pubkey == *my_pk && e.verify().is_ok())
+        .max_by_key(|e| (e.created_at, std::cmp::Reverse(e.id)))
     else {
         log::info!("Skipping kind:0 bch_address merge: no verified existing kind:0 profile found");
         return Ok(false);
@@ -532,7 +555,8 @@ pub async fn merge_bch_address_into_existing_kind0(
         }
     }
 
-    nostr_client::publish_metadata(metadata).await?;
+    let extra_tags: Vec<nostr::event::Tag> = newest.tags.iter().cloned().collect();
+    nostr_client::publish_metadata_with_extra_tags(metadata, extra_tags).await?;
     Ok(true)
 }
 
@@ -565,9 +589,11 @@ pub struct SendBchTipOutcome {
 /// publish canonical NBIP-05 `kind:9323`, and optionally dual-publish a silent best-effort
 /// legacy `kind:9735` `#bch-tip` receipt.
 pub async fn send_bch_tip(req: SendBchTipRequest) -> Result<SendBchTipOutcome, String> {
-    if req.amount_sats < BCH_DUST_FLOOR_SATS {
+    let decoded_addr = parse_cashaddr_mainnet(&req.recipient_address).map_err(|e| e.to_string())?;
+    let dust_floor = decoded_addr.dust_floor_sats();
+    if req.amount_sats < dust_floor {
         return Err(format!(
-            "Minimum Bitcoin Cash tip is {BCH_DUST_FLOOR_SATS} sats"
+            "Minimum Bitcoin Cash tip is {dust_floor} sats"
         ));
     }
     let recipient_pk_hex = req.recipient_pubkey.trim().to_ascii_lowercase();
@@ -576,7 +602,7 @@ pub async fn send_bch_tip(req: SendBchTipRequest) -> Result<SendBchTipOutcome, S
     {
         return Err("You cannot tip yourself.".to_string());
     }
-    let canonical_addr = normalize_cashaddr(&req.recipient_address).map_err(|e| e.to_string())?;
+    let canonical_addr = decoded_addr.encode();
 
     let lock_key = format!(
         "{}:{}",
@@ -681,13 +707,16 @@ pub async fn send_bch_tip(req: SendBchTipRequest) -> Result<SendBchTipOutcome, S
         .await;
     }
 
-    // 4. Immediately credit our own verified tip in local feed verifier + INTERACTION_REGISTRY!
-    super::verifier::record_locally_sent_verified_tip(
+    // 4. Immediately credit our own verified tip in local feed verifier + INTERACTION_REGISTRY,
+    //    preserving the actual `NBT1` OP_RETURN commitment bytes so `op_return_bound` is exact!
+    super::verifier::record_locally_sent_verified_tip_with_op_return(
         &sent.txid,
         sent.recipient_vout,
         sent.amount_sats,
         &recipient_pk_hex,
         req.target_event_id.as_deref(),
+        req.target_coordinate.as_deref(),
+        op_return_bytes.map(|b| b.to_vec()),
         !req.anonymous,
     );
 
@@ -807,7 +836,7 @@ async fn resolve_recipient_read_relays(recipient_pubkey_hex: &str) -> Vec<String
     let Some(client) = nostr_client::get_client() else {
         return Vec::new();
     };
-    let filter = Filter::new().author(pk).kind(Kind::RelayList).limit(1);
+    let filter = Filter::new().author(pk).kind(Kind::RelayList).limit(5);
     let mut candidates = Vec::new();
     if let Ok(events) = client.database().query(filter.clone()).await {
         candidates.extend(events);
@@ -820,16 +849,16 @@ async fn resolve_recipient_read_relays(recipient_pubkey_hex: &str) -> Vec<String
         candidates.extend(idx_events);
     }
     let mut urls = Vec::new();
-    if let Some(ev) = candidates.into_iter().max_by_key(|e| e.created_at) {
-        for tag in ev.tags.iter() {
-            let s = tag.as_slice();
-            if s.len() >= 2 && s[0] == "r" {
-                let is_write_only = s.get(2).is_some_and(|m| m.eq_ignore_ascii_case("write"));
-                if !is_write_only {
-                    let u = s[1].trim().trim_end_matches('/').to_string();
-                    if (u.starts_with("wss://") || u.starts_with("ws://")) && !urls.contains(&u) {
-                        urls.push(u);
-                    }
+    if let Some(ev) = candidates
+        .into_iter()
+        .filter(|e| e.kind == Kind::RelayList && e.pubkey == pk && e.verify().is_ok())
+        .max_by_key(|e| (e.created_at, std::cmp::Reverse(e.id)))
+    {
+        for r in relay::nip65::parse_relay_list_event(&ev) {
+            if r.read {
+                let u = r.url.trim().trim_end_matches('/').to_string();
+                if (u.starts_with("wss://") || u.starts_with("ws://")) && !urls.contains(&u) {
+                    urls.push(u);
                 }
             }
         }
@@ -839,9 +868,13 @@ async fn resolve_recipient_read_relays(recipient_pubkey_hex: &str) -> Vec<String
 }
 
 /// Start live incoming BCH tip subscription (`kind:9323` OR legacy `kind:9735` `#bch-tip`)
-/// strictly via `SubTarget::AutoMulti` (two separate NIP-01 filters!).
+/// strictly via `SubTarget::AutoMulti` (two separate NIP-01 filters!), gated on
+/// `HAS_SIGNER` and `USER_RELAYS_APPLIED` (`relay::wait_for_user_relays`).
 pub fn start_live_bch_tip_subscription() {
-    let Some(pk_hex) = auth_store::get_pubkey() else {
+    if dioxus::core::Runtime::try_current().is_none() || !*nostr_client::HAS_SIGNER.peek() {
+        return;
+    }
+    let Some(pk_hex) = auth_store::get_pubkey().map(|s| s.trim().to_ascii_lowercase()) else {
         return;
     };
     let Ok(my_pk) = PublicKey::parse(&pk_hex) else {
@@ -849,56 +882,55 @@ pub fn start_live_bch_tip_subscription() {
     };
     let session_gen = auth_store::session_generation();
     let sub_gen = LIVE_TIP_SUB_GEN.fetch_add(1, Ordering::SeqCst) + 1;
-    let since = Timestamp::from(crate::platform::timestamp::now_secs().saturating_sub(300));
-
-    let Some(client) = nostr_client::get_client() else {
-        return;
-    };
-    let Ok(p_tag) = SingleLetterTag::from_char('p') else {
-        return;
-    };
-    let Ok(t_tag) = SingleLetterTag::from_char('t') else {
-        return;
-    };
-    let filter_9323_p = Filter::new()
-        .kind(Kind::Custom(KIND_BCH_TIP))
-        .custom_tag(p_tag, my_pk.to_hex())
-        .since(since);
-    let filter_9735_p_bch = Filter::new()
-        .kind(Kind::ZapReceipt)
-        .custom_tag(p_tag, my_pk.to_hex())
-        .custom_tag(t_tag, LEGACY_BCH_TIP_TAG.to_string())
-        .since(since);
 
     crate::platform::spawn::spawn_forever_catch_unwind("bch_incoming_tips_sub", async move {
-        #[allow(clippy::arc_with_non_send_sync)]
-        let is_stale: subscription_manager::StaleCheck = std::sync::Arc::new(Mutex::new(Box::new(
-            move || {
-                !auth_store::session_current(session_gen)
-                    || LIVE_TIP_SUB_GEN.load(Ordering::SeqCst) != sub_gen
-            },
-        )));
-        #[allow(clippy::arc_with_non_send_sync)]
-        let on_event: subscription_manager::OnEvent = std::sync::Arc::new(Mutex::new(Box::new(
-            move |event: &nostr::event::Event| {
-                if !auth_store::session_current(session_gen)
-                    || LIVE_TIP_SUB_GEN.load(Ordering::SeqCst) != sub_gen
-                {
-                    return;
+        if !*relay::USER_RELAYS_APPLIED.peek() {
+            let _ = relay::wait_for_user_relays(Duration::from_secs(8), "bch_incoming_tips_sub")
+                .await;
+        }
+        if !auth_store::session_current(session_gen)
+            || LIVE_TIP_SUB_GEN.load(Ordering::SeqCst) != sub_gen
+            || !*nostr_client::HAS_SIGNER.peek()
+            || !*relay::USER_RELAYS_APPLIED.peek()
+        {
+            return;
+        }
+        let Some(client) = nostr_client::get_client() else {
+            return;
+        };
+        let since = Timestamp::from(crate::platform::timestamp::now_secs().saturating_sub(300));
+        let filter_9323_p = Filter::new()
+            .kind(Kind::Custom(KIND_BCH_TIP))
+            .pubkey(my_pk)
+            .since(since);
+        let filter_9735_p_bch = Filter::new()
+            .kind(Kind::ZapReceipt)
+            .pubkey(my_pk)
+            .hashtag(LEGACY_BCH_TIP_TAG)
+            .since(since);
+
+        let is_stale = subscription_manager::stale_check(move || {
+            !auth_store::session_current(session_gen)
+                || LIVE_TIP_SUB_GEN.load(Ordering::SeqCst) != sub_gen
+        });
+        let on_event = subscription_manager::on_event(move |event: &nostr::event::Event| {
+            if !auth_store::session_current(session_gen)
+                || LIVE_TIP_SUB_GEN.load(Ordering::SeqCst) != sub_gen
+            {
+                return;
+            }
+            if let Ok(parsed) = parse_bch_tip_event(event)
+                && parsed.recipient_pubkey.eq_ignore_ascii_case(&pk_hex)
+            {
+                let own_addrs = super::init::all_own_receive_addresses();
+                if !own_addrs.is_empty() {
+                    super::verifier::enqueue_bch_tip_verification(&[(
+                        event.clone(),
+                        own_addrs,
+                    )]);
                 }
-                if let Ok(parsed) = parse_bch_tip_event(event)
-                    && parsed.recipient_pubkey.eq_ignore_ascii_case(&pk_hex)
-                {
-                    let own_addrs = super::init::all_own_receive_addresses();
-                    if !own_addrs.is_empty() {
-                        super::verifier::enqueue_bch_tip_verification(&[(
-                            event.clone(),
-                            own_addrs,
-                        )]);
-                    }
-                }
-            },
-        )));
+            }
+        });
 
         match subscription_manager::spawn_subscription_forever(
             client,
@@ -942,5 +974,71 @@ pub fn stop_live_bch_tip_subscription() {
         crate::platform::spawn::spawn_cleanup_catch_unwind("bch_stop_tip_sub", async move {
             old.shutdown().await;
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reduce_verified_recipient_events_rejects_forged_newer_events_and_checks_identifier() {
+        let alice = Keys::generate();
+        let alice_hex = alice.public_key().to_hex();
+        let valid_addr = "bitcoincash:qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqfnhks603";
+
+        let valid_10133 = EventBuilder::new(Kind::Custom(KIND_PAYMENT_TARGETS), "")
+            .custom_created_at(Timestamp::from(1_700_000_000))
+            .tag(nostr::event::Tag::custom(
+                "payto",
+                vec!["bitcoincash".to_string(), valid_addr.to_string()],
+            ))
+            .finalize(&alice)
+            .unwrap();
+        let mut forged_10133 = EventBuilder::new(Kind::Custom(KIND_PAYMENT_TARGETS), "")
+            .custom_created_at(Timestamp::from(1_700_000_500))
+            .tag(nostr::event::Tag::custom(
+                "payto",
+                vec!["bitcoincash".to_string(), "bitcoincash:invalid".to_string()],
+            ))
+            .finalize(&alice)
+            .unwrap();
+        // Tamper with created_at after signing so `verify()` MUST fail.
+        forged_10133.created_at = Timestamp::from(1_700_000_999);
+
+        let valid_30078 = EventBuilder::new(Kind::ApplicationSpecificData, valid_addr)
+            .custom_created_at(Timestamp::from(1_700_000_000))
+            .tags(build_legacy_bch_address_tags())
+            .finalize(&alice)
+            .unwrap();
+        let wrong_d_30078 = EventBuilder::new(Kind::ApplicationSpecificData, "")
+            .custom_created_at(Timestamp::from(1_700_000_500))
+            .tag(nostr::event::Tag::identifier("other/app-data"))
+            .finalize(&alice)
+            .unwrap();
+
+        let valid_0 = EventBuilder::new(
+            Kind::Metadata,
+            r#"{"name":"Alice","bch_address":"qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqfnhks603"}"#,
+        )
+        .custom_created_at(Timestamp::from(1_700_000_000))
+        .finalize(&alice)
+        .unwrap();
+        let mut forged_0 = valid_0.clone();
+        forged_0.content = r#"{"name":"Mallory"}"#.to_string();
+        forged_0.created_at = Timestamp::from(1_700_000_800);
+
+        let (m10133, m30078, m0) = reduce_verified_recipient_events([
+            forged_10133,
+            valid_10133.clone(),
+            wrong_d_30078,
+            valid_30078.clone(),
+            forged_0,
+            valid_0.clone(),
+        ]);
+
+        assert_eq!(m10133.get(&alice_hex).map(|e| e.id), Some(valid_10133.id));
+        assert_eq!(m30078.get(&alice_hex).map(|e| e.id), Some(valid_30078.id));
+        assert_eq!(m0.get(&alice_hex).map(|e| e.id), Some(valid_0.id));
     }
 }

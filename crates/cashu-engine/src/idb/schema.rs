@@ -1,13 +1,13 @@
 pub(super) const DB_NAME: &str = "cashu_wallet_db";
-pub(super) const DB_VERSION: u32 = 9;
+pub(super) const DB_VERSION: u32 = 10;
 /// Every object store of the wallet database, in creation order.
 ///
 /// Version 9 (cdk 0.18) added namespaced derivation counters for P2PK
-/// signing keys and NUT-20 quote keys. Purely additive — existing stores
-/// are untouched, and a wallet that somehow never sees this store only
-/// loses P2PK index monotonicity (self-healing via
-/// `reserve_derivation_index`'s catch-up past the P2PK floor); ecash
-/// secrets use the keyset counters above (schema since v8).
+/// signing keys and NUT-20 quote keys.
+///
+/// Version 10 cleanly drops the retired `proof_reservations` and
+/// `quote_reservations` stores (reservations live on the proof and quote rows
+/// via `used_by_operation`).
 pub(super) const ALL_STORES: &[&str] = &[
     STORE_MINTS,
     STORE_KEYSETS,
@@ -26,11 +26,16 @@ pub(super) const ALL_STORES: &[&str] = &[
     STORE_PENDING_NUTZAPS,
     STORE_PUBLISH_QUEUE,
     STORE_SAGAS,
-    STORE_PROOF_RESERVATIONS,
-    STORE_QUOTE_RESERVATIONS,
     STORE_KV,
     STORE_P2PK_KEYS,
     STORE_DERIVATION_COUNTERS,
+];
+
+/// Legacy object stores removed in schema v10. Deleted in `onupgradeneeded`
+/// whenever present in pre-v10 databases, leaving all live stores untouched.
+pub(super) const DEPRECATED_STORES: &[&str] = &[
+    "proof_reservations",
+    "quote_reservations",
 ];
 
 /// Database name for the account with pubkey `pubkey_hex`: the shared name
@@ -71,8 +76,6 @@ pub(super) const STORE_NUTZAP_SETTINGS: &str = "nutzap_settings";
 pub(super) const STORE_PENDING_NUTZAPS: &str = "pending_nutzaps";
 pub(super) const STORE_PUBLISH_QUEUE: &str = "publish_queue";
 pub(super) const STORE_SAGAS: &str = "sagas";
-pub(super) const STORE_PROOF_RESERVATIONS: &str = "proof_reservations";
-pub(super) const STORE_QUOTE_RESERVATIONS: &str = "quote_reservations";
 pub(super) const STORE_KV: &str = "kv_store";
 pub(super) const STORE_P2PK_KEYS: &str = "p2pk_keys";
 pub(super) const STORE_DERIVATION_COUNTERS: &str = "derivation_counters";

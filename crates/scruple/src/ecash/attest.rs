@@ -102,6 +102,12 @@ pub fn federation_info_quorum_digest(info: &FederationInfo) -> Hash32 {
 
 /// Deterministic BLAKE3 quorum digest with optional tree-state inclusion (`include_trees = false`
 /// supports mid-tree-rotation quorum fallback while still binding custody, vaults, fees, and limits).
+///
+/// Note: optional rolling-upgrade capability flags (`supported_lock_tags` and
+/// `htlc_preimage_disclosure`) are intentionally NOT hashed into this quorum digest so a
+/// federation performing a rolling upgrade never splits `/v1/info` quorum; instead,
+/// `fetch_quorum_federation_info` evaluates both capabilities post-quorum via `>= M` distinct-voter
+/// threshold voting so `< M` Byzantine guardians can never spoof lock support or preimage disclosure.
 pub fn federation_info_quorum_digest_with_trees(
     info: &FederationInfo,
     include_trees: bool,

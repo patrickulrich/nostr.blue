@@ -72,6 +72,9 @@ pub struct BchPrefsData {
     pub dismissed_legacy_wallet_event_id: Option<String>,
     /// Count of archived legacy Funding Keys the user dismissed after confirming empty.
     pub dismissed_legacy_mnemonics_count: usize,
+    /// Opt-in: sign outgoing P2PKH BCH transactions using 65-byte BCH 2019-05-15 Schnorr signatures
+    /// (default OFF; ECDSA remains default).
+    pub use_schnorr_signatures: bool,
 }
 
 impl Default for BchPrefsData {
@@ -85,6 +88,7 @@ impl Default for BchPrefsData {
             last_published_address: None,
             dismissed_legacy_wallet_event_id: None,
             dismissed_legacy_mnemonics_count: 0,
+            use_schnorr_signatures: false,
         }
     }
 }
@@ -126,6 +130,9 @@ pub struct BchWalletStore {
     pub utxo_count: usize,
     pub needs_consolidation_hint: bool,
     pub chain_tip: u64,
+    pub header_sync_height: u64,
+    pub header_sync_target: u64,
+    pub header_sync_verified: bool,
     pub fee_rate_sat_per_byte: u64,
     pub last_sync_secs: u64,
     pub current_receive_address: Option<String>,
@@ -165,6 +172,9 @@ impl Default for BchWalletStore {
             utxo_count: 0,
             needs_consolidation_hint: false,
             chain_tip: 0,
+            header_sync_height: 0,
+            header_sync_target: 0,
+            header_sync_verified: false,
             fee_rate_sat_per_byte: 1,
             last_sync_secs: 0,
             current_receive_address: None,

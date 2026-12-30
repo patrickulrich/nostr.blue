@@ -321,6 +321,8 @@ pub fn DMs() -> Element {
 
     // Keep global active conversation & active MLS group trackers synchronized so
     // background live watchers mark active-thread arrivals read without OS alerts.
+    let mut owned_dm_conv: Signal<Option<String>> = use_signal(|| None);
+    let mut owned_mls_group: Signal<Option<String>> = use_signal(|| None);
     use_effect(move || {
         let sel = selected_chat.read().clone();
         let active_dm = match &sel {
@@ -331,12 +333,30 @@ pub fn DMs() -> Element {
             Some(UnifiedChatId::Marmot(gid)) if !gid.starts_with("welcome:") => Some(gid.clone()),
             _ => None,
         };
+        owned_dm_conv.set(active_dm.clone());
+        owned_mls_group.set(active_mls.clone());
         *dms::ACTIVE_DM_CONVERSATION.write() = active_dm;
         *marmot_store::ACTIVE_MLS_GROUP.write() = active_mls;
     });
-    use_drop(|| {
-        *dms::ACTIVE_DM_CONVERSATION.write() = None;
-        *marmot_store::ACTIVE_MLS_GROUP.write() = None;
+    use_drop(move || {
+        let should_clear_dm = {
+            let prev_dm = owned_dm_conv.peek().clone();
+            prev_dm.as_deref().is_some_and(|prev| {
+                dms::ACTIVE_DM_CONVERSATION.peek().as_deref() == Some(prev)
+            })
+        };
+        if should_clear_dm {
+            *dms::ACTIVE_DM_CONVERSATION.write() = None;
+        }
+        let should_clear_mls = {
+            let prev_mls = owned_mls_group.peek().clone();
+            prev_mls.as_deref().is_some_and(|prev| {
+                marmot_store::ACTIVE_MLS_GROUP.peek().as_deref() == Some(prev)
+            })
+        };
+        if should_clear_mls {
+            *marmot_store::ACTIVE_MLS_GROUP.write() = None;
+        }
     });
 
     // Initial load gate: hydrate local read state + WoT + DM conversations + enabled protocols.
@@ -1147,22 +1167,47 @@ pub fn DMs() -> Element {
                                             .map(|p| p.get_display_name())
                                             .unwrap_or_else(|| format_npub_short(&w.sender_pubkey_hex))
                                     };
+                                    let inviter_trusted = !w.sender_pubkey_hex.is_empty()
+                                        && crate::stores::social::wot_store::is_known_or_trusted(
+                                            &w.sender_pubkey_hex,
+                                        );
+                                    let is_rejoin = w.is_rejoin;
                                     rsx! {
                                         div { class: "flex-1 flex items-center justify-center p-6",
                                             div { class: "max-w-md w-full rounded-2xl border border-emerald-500/30 bg-card p-6 space-y-4 text-center",
                                                 div { class: "w-14 h-14 mx-auto rounded-full bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 flex items-center justify-center",
                                                     ShieldIcon { class: "w-7 h-7".to_string() }
                                                 }
-                                                div { class: "space-y-1",
-                                                    span { class: "inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-emerald-500/12 text-emerald-600 dark:text-emerald-400 text-[11px] font-semibold",
-                                                        LockIcon { class: "w-3 h-3".to_string() }
-                                                        if w.is_post_quantum { "Marmot MLS · Post-Quantum 0x0020" } else { "Marmot MLS · 0x0001" }
+                                                div { class: "space-y-1.5",
+                                                    div { class: "flex items-center justify-center gap-1.5 flex-wrap",
+                                                        span { class: "inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-emerald-500/12 text-emerald-600 dark:text-emerald-400 text-[11px] font-semibold",
+                                                            LockIcon { class: "w-3 h-3".to_string() }
+                                                            "Marmot MLS Invitation"
+                                                        }
+                                                        if is_rejoin {
+                                                            span { class: "px-2 py-0.5 rounded-full bg-amber-500/12 text-amber-600 dark:text-amber-400 text-[11px] font-semibold",
+                                                                "Rejoin"
+                                                            }
+                                                        }
                                                     }
                                                     h2 { class: "text-lg font-bold text-foreground pt-1",
                                                         if w.group_name.trim().is_empty() { "Encrypted Group Invitation" } else { "{w.group_name}" }
                                                     }
-                                                    p { class: "text-xs text-muted-foreground",
-                                                        "Invited by {inviter_name}"
+                                                    div { class: "flex items-center justify-center gap-1.5 flex-wrap text-xs text-muted-foreground",
+                                                        span { "Invited by {inviter_name}" }
+                                                        if inviter_trusted {
+                                                            span { class: "inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 text-[10px] font-medium",
+                                                                ShieldIcon { class: "w-3 h-3".to_string() }
+                                                                "Trusted (WoT)"
+                                                            }
+                                                        } else {
+                                                            span { class: "inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-amber-500/10 text-amber-600 dark:text-amber-400 text-[10px] font-medium",
+                                                                "Outside WoT"
+                                                            }
+                                                        }
+                                                    }
+                                                    p { class: "text-[11px] text-muted-foreground",
+                                                        "Media and link previews stay blocked until you accept this invitation."
                                                     }
                                                 }
                                                 div { class: "flex items-center justify-center gap-2 pt-2",
@@ -1171,18 +1216,35 @@ pub fn DMs() -> Element {
                                                         disabled: *welcome_busy.read(),
                                                         class: "px-4 py-2 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold transition cursor-pointer disabled:opacity-50",
                                                         onclick: move |_| {
+                                                            if *welcome_busy.peek() {
+                                                                return;
+                                                            }
                                                             let wid_c = wid_accept.clone();
                                                             let toast_c = toast;
                                                             welcome_busy.set(true);
                                                             spawn(async move {
-                                                                match marmot_store::accept_welcome(&wid_c).await {
+                                                                let res = if let Some(port) =
+                                                                    nostrblue_core::lifecycle::marmot_ui_port()
+                                                                {
+                                                                    port.accept_welcome(wid_c).await
+                                                                } else {
+                                                                    marmot_store::accept_welcome(&wid_c).await
+                                                                };
+                                                                match res {
                                                                     Ok(summary) => {
                                                                         active_bucket.set(UnifiedChatBucket::Known);
                                                                         selected_chat.set(Some(UnifiedChatId::Marmot(
                                                                             summary.mls_group_id_hex.to_ascii_lowercase(),
                                                                         )));
                                                                         toast_c.success(
-                                                                            format!("Joined {}", summary.name),
+                                                                            format!(
+                                                                                "Joined {}",
+                                                                                if summary.name.is_empty() {
+                                                                                    "encrypted chat"
+                                                                                } else {
+                                                                                    &summary.name
+                                                                                }
+                                                                            ),
                                                                             ToastOptions::new(),
                                                                         );
                                                                     }
@@ -1203,6 +1265,9 @@ pub fn DMs() -> Element {
                                                         disabled: *welcome_busy.read(),
                                                         class: "px-4 py-2 rounded-full border border-border bg-card hover:bg-accent text-xs font-medium text-foreground transition cursor-pointer",
                                                         onclick: move |_| {
+                                                            if *welcome_busy.peek() {
+                                                                return;
+                                                            }
                                                             marmot_store::dismiss_welcome(&wid_decline);
                                                             selected_chat.set(None);
                                                         },

@@ -8,14 +8,19 @@ use dioxus::prelude::*;
 #[cfg(feature = "marketplace")]
 use nostrblue_protocol::scruple_types::{compute_nullifier, L1PaymentVerification};
 use nostrblue_protocol::scruple_types::{
-    validate_electrum_url, validate_untrusted_gateway_url, BridgeDepositResult,
-    BridgeWithdrawResult, EcashNote, GatewayUrlPolicy, Hash32, L1FeeEstimate, MeltSpeed, MintQuote,
-    MintQuoteState, Network, OnChainSendResult, PartialTxInspection, RecoverySummary,
-    RestoreSummary, ScrupleError, ScrupleProjectedSnapshot, ScrupleWorkerOutcome,
-    ScrupleWorkerRequest, ScrupleWorkerResponse, SendResult, DEFAULT_FEDERATION_URL, PK_LEN,
+    inspect_sub_seed_token_offline, validate_electrum_url, validate_untrusted_gateway_url,
+    BridgeDepositResult, BridgeWithdrawResult, CosignerRole, CreateVaultCosignerInput,
+    CreatedHtlcInvoice, CreatedHtlcNote, EcashNote, EphemeralBackupKeySummary,
+    FinalVaultQrPreview, GatewayUrlPolicy, Hash32, HtlcHashAlgorithm, L1FeeEstimate, MeltSpeed,
+    MintQuote, MintQuoteState, Network, OnChainSendResult, PairingInviteSummary,
+    PartialTxInspection, RecoverySummary, RestoreSummary, ScrupleCompartmentMeta,
+    ScrupleCompartmentRef, ScrupleError, ScrupleProjectedSnapshot, ScrupleWorkerOutcome,
+    ScrupleWorkerRequest, ScrupleWorkerResponse, SendResult, VerifiedCosignerQr,
+    DEFAULT_FEDERATION_URL, PK_LEN,
 };
 use nostrblue_protocol::zeroize_string::ZeroizeString;
 use nostrblue_protocol::CompactSortExt;
+use zeroize::Zeroizing;
 
 use super::engine_client::{call_scruple_engine, call_scruple_engine_result, shutdown_sync};
 use super::operation_gate::acquire_operation;
@@ -244,6 +249,34 @@ pub(crate) fn merge_scruple_prefs(
         raw_chg.saturating_add(1)
     };
 
+    // Merge secret-free SIP-0003 derived compartment labels/fingerprints strictly by `Derived { index }`.
+    // Imported sub-seed entries are strictly device-local and ignored if present in remote prefs.
+    let mut derived_by_idx: BTreeMap<u32, ScrupleCompartmentMeta> = BTreeMap::new();
+    for item in local
+        .derived_compartments
+        .iter()
+        .chain(merged.derived_compartments.iter())
+    {
+        if let ScrupleCompartmentRef::Derived { index } = item.target
+            && index >= 1
+        {
+            derived_by_idx
+                .entry(index)
+                .and_modify(|existing| {
+                    if !item.label.trim().is_empty() {
+                        existing.label = item.label.clone();
+                    }
+                    if existing.fingerprint_hex.is_empty() && !item.fingerprint_hex.is_empty() {
+                        existing.fingerprint_hex = item.fingerprint_hex.clone();
+                    }
+                    existing.created_at = existing.created_at.max(item.created_at);
+                    existing.archived = item.archived;
+                })
+                .or_insert_with(|| item.clone());
+        }
+    }
+    merged.derived_compartments = derived_by_idx.into_values().collect();
+
     merged
 }
 
@@ -295,6 +328,9 @@ pub fn apply_scruple_prefs(prefs: ScruplePrefsData) {
 
 /// Mirror strictly increased engine HD counter HWMs back into `ScruplePrefsData`.
 fn sync_counter_hwms_to_prefs(snap: &ScrupleProjectedSnapshot) {
+    if snap.subseed_index.is_some() || snap.storage_namespace.is_some() {
+        return;
+    }
     if dioxus::core::Runtime::try_current().is_none() {
         return;
     }
@@ -518,6 +554,10 @@ pub(crate) fn apply_snapshot_to_signals(snap: ScrupleProjectedSnapshot) {
             memo: t.memo.clone(),
             created_at: t.created_at,
             status: t.status,
+            has_lock_descriptor: t.has_lock_descriptor,
+            htlc_hash_alg: t.htlc_hash_alg,
+            locktime: t.locktime,
+            htlc_digest_hex: t.htlc_digest_hex.clone(),
         })
         .collect();
     outgoing_tokens.sort_compact_by_key(|a| std::cmp::Reverse(a.created_at));
@@ -562,13 +602,16 @@ pub(crate) fn apply_snapshot_to_signals(snap: ScrupleProjectedSnapshot) {
     store.outgoing_tokens().set(outgoing_tokens);
     store.max_quotes().set(snap.max_quotes);
     store.ecash_history().set(ecash_history);
+    let is_root_compartment = snap.subseed_index.is_none() && snap.storage_namespace.is_none();
     store
         .onchain_spendable_grains()
         .set(snap.l1_balance.spendable_grains);
-    nostrblue_core::stores::wallet_balance_cache::update_scruple_ecash_grains(ecash_unspent);
-    nostrblue_core::stores::wallet_balance_cache::update_scruple_l1_grains(
-        snap.l1_balance.spendable_grains,
-    );
+    if is_root_compartment {
+        nostrblue_core::stores::wallet_balance_cache::update_scruple_ecash_grains(ecash_unspent);
+        nostrblue_core::stores::wallet_balance_cache::update_scruple_l1_grains(
+            snap.l1_balance.spendable_grains,
+        );
+    }
     store
         .onchain_immature_grains()
         .set(snap.l1_balance.confirmed_immature_grains);
@@ -600,6 +643,40 @@ pub(crate) fn apply_snapshot_to_signals(snap: ScrupleProjectedSnapshot) {
     store.unsent_tips().set(unsent_summaries);
     store.scruplepay_connector().set(snap.scruplepay_connector);
     store.last_sync_secs().set(snap.last_sync_secs);
+    let active_compartment = if is_root_compartment {
+        ScrupleCompartmentRef::Root
+    } else if snap.is_imported_subseed
+        || snap
+            .storage_namespace
+            .as_deref()
+            .is_some_and(|ns| ns.starts_with("imp_"))
+    {
+        let cid = snap
+            .storage_namespace
+            .as_deref()
+            .and_then(|ns| ns.strip_prefix("imp_"))
+            .unwrap_or("imported")
+            .to_string();
+        ScrupleCompartmentRef::Imported {
+            compartment_id: cid,
+            subseed_index: snap.subseed_index.unwrap_or(1),
+        }
+    } else {
+        ScrupleCompartmentRef::Derived {
+            index: snap.subseed_index.unwrap_or(1),
+        }
+    };
+    store.subseed_index().set(snap.subseed_index);
+    store.storage_namespace().set(snap.storage_namespace);
+    store.active_compartment().set(active_compartment);
+    store.is_imported_subseed().set(snap.is_imported_subseed);
+    store
+        .next_subseed_index()
+        .set(snap.next_subseed_index.max(1));
+    store
+        .subseed_index_needs_confirmation()
+        .set(snap.subseed_index_needs_confirmation);
+    store.htlc_invoices().set(snap.htlc_invoices);
     store.status().set(ScrupleWalletStatus::Ready);
 }
 
@@ -682,16 +759,61 @@ pub fn is_wallet_ready() -> bool {
     *SCRUPLE_WALLET.resolve().status().peek() == ScrupleWalletStatus::Ready
 }
 
-/// Initialize (or re-verify) both SIP-0002 eCash and L1 On-Chain engines for the active account.
+/// Returns `true` when the active account already has a stored 24-word Root Funding Key
+/// (either unified or standalone Scruple 24-word mnemonic).
+pub fn has_root_24word_key() -> bool {
+    onboarding::load_funds_mnemonic()
+        .as_deref()
+        .is_some_and(onboarding::is_24_word_phrase)
+        || onboarding::load_standalone_scruple_mnemonic()
+            .as_deref()
+            .is_some_and(onboarding::is_24_word_phrase)
+}
+
+/// Initialize (or re-verify) both SIP-0002 eCash and L1 On-Chain engines for the active account
+/// on its currently active compartment (`Root` on cold start).
 pub async fn init_wallet() -> Result<(), String> {
+    let target = SCRUPLE_WALLET.resolve().active_compartment().peek().clone();
+    init_wallet_for_compartment(target).await
+}
+
+/// Switch the live Scruple wallet session to `target` (`Root`, `Derived { index }`, or
+/// `Imported { compartment_id, subseed_index }`), enforcing isolated vault namespaces,
+/// pausing root-only Nostr tips on sub-seeds, and restarting Electrum WS for the new addresses.
+pub async fn switch_compartment(target: ScrupleCompartmentRef) -> Result<(), String> {
     let session_gen = auth_store::session_generation();
-    let _op = acquire_operation("Initializing Scruple wallet…").await;
+    run_detached_wallet_op("scruple_switch_compartment", async move {
+        ensure_session_current(session_gen, "switch_compartment")?;
+        init_wallet_for_compartment(target).await
+    })
+    .await
+}
+
+/// Initialize both SIP-0002 eCash and L1 On-Chain engines for a specific SIP-0003 compartment.
+pub async fn init_wallet_for_compartment(target: ScrupleCompartmentRef) -> Result<(), String> {
+    let session_gen = auth_store::session_generation();
+    let op_label = match &target {
+        ScrupleCompartmentRef::Root => "Initializing Scruple wallet…",
+        ScrupleCompartmentRef::Derived { .. } => "Opening SIP-0003 sub-seed compartment…",
+        ScrupleCompartmentRef::Imported { .. } => "Opening imported sub-seed compartment…",
+    };
+    let _op = acquire_operation(op_label).await;
     ensure_session_current(session_gen, "wallet initialization")?;
     let Some(owner_pubkey) = active_pubkey_hex() else {
         return Err("Sign in to initialize your Scruple wallet".to_string());
     };
 
-    // Fast path if already initialized for the same account.
+    // Always hydrate local non-secret imported-compartment metadata for this account.
+    let imported_metas = super::storage::load_imported_compartments(&owner_pubkey);
+    SCRUPLE_WALLET
+        .resolve()
+        .imported_compartments()
+        .set(imported_metas);
+
+    let desired_ns = target.storage_namespace();
+    let desired_sub_idx = target.subseed_index();
+
+    // Fast path ONLY when already initialized for the same account AND the exact same compartment!
     if is_wallet_ready()
         && let ScrupleWorkerOutcome::Ok {
             response: ScrupleWorkerResponse::SnapshotOpt { snapshot: Some(snap) },
@@ -699,6 +821,8 @@ pub async fn init_wallet() -> Result<(), String> {
             owner_pubkey: owner_pubkey.clone(),
         })
         .await
+        && snap.storage_namespace == desired_ns
+        && snap.subseed_index == desired_sub_idx
     {
         ensure_session_current(session_gen, "wallet initialization")?;
         apply_snapshot_to_signals(*snap);
@@ -711,33 +835,46 @@ pub async fn init_wallet() -> Result<(), String> {
         .set(ScrupleWalletStatus::Loading);
     clear_error_banners();
 
-    let mnemonic = match resolve_scruple_mnemonic() {
-        Ok(Some(m)) => {
-            if let Err(e) = crate::platform::secure_storage::flush_web_vault().await {
-                log::warn!("Web vault flush before Scruple init failed: {e}");
-            }
-            m
+    let (mnemonic_str, req_subseed_index, req_subseed_token) = match &target {
+        ScrupleCompartmentRef::Imported { compartment_id, .. } => {
+            let tok = onboarding::load_imported_scruple_subseed(&owner_pubkey, compartment_id)?
+                .ok_or_else(|| {
+                    "Imported SIP-0003 sub-seed secret was not found in secure storage on this device."
+                        .to_string()
+                })?;
+            (String::new(), None, Some(tok.to_string()))
         }
-        Ok(None) => {
-            if auth_store::session_current(session_gen) {
-                SCRUPLE_WALLET
-                    .resolve()
-                    .status()
-                    .set(ScrupleWalletStatus::Needs24WordUpgrade);
-            }
-            return Err(
-                "Scruple requires a 24-word post-quantum BIP-39 Funding Key (upgrade from 12 words or set a standalone 24-word phrase)"
-                    .to_string(),
-            );
-        }
-        Err(e) => {
-            if auth_store::session_current(session_gen) {
-                SCRUPLE_WALLET
-                    .resolve()
-                    .status()
-                    .set(ScrupleWalletStatus::Error(e.clone()));
-            }
-            return Err(e);
+        ScrupleCompartmentRef::Root | ScrupleCompartmentRef::Derived { .. } => {
+            let m = match resolve_scruple_mnemonic() {
+                Ok(Some(m)) => {
+                    if let Err(e) = crate::platform::secure_storage::flush_web_vault().await {
+                        log::warn!("Web vault flush before Scruple init failed: {e}");
+                    }
+                    m
+                }
+                Ok(None) => {
+                    if auth_store::session_current(session_gen) {
+                        SCRUPLE_WALLET
+                            .resolve()
+                            .status()
+                            .set(ScrupleWalletStatus::Needs24WordUpgrade);
+                    }
+                    return Err(
+                        "Scruple requires a 24-word post-quantum BIP-39 Funding Key (upgrade from 12 words or set a standalone 24-word phrase)"
+                            .to_string(),
+                    );
+                }
+                Err(e) => {
+                    if auth_store::session_current(session_gen) {
+                        SCRUPLE_WALLET
+                            .resolve()
+                            .status()
+                            .set(ScrupleWalletStatus::Error(e.clone()));
+                    }
+                    return Err(e);
+                }
+            };
+            (m.to_string(), target.subseed_index(), None)
         }
     };
     ensure_session_current(session_gen, "wallet initialization")?;
@@ -748,7 +885,12 @@ pub async fn init_wallet() -> Result<(), String> {
     }
 
     let prefs = SCRUPLE_WALLET.resolve().prefs().peek().clone();
-    let legacy_unsent_tips = super::tips::peek_legacy_plaintext_unsent_tips(&owner_pubkey);
+    let is_root = target.is_root();
+    let legacy_unsent_tips = if is_root {
+        super::tips::peek_legacy_plaintext_unsent_tips(&owner_pubkey)
+    } else {
+        Vec::new()
+    };
     let skip_mint_quote_ids: Vec<String> = BlockedMintQuoteTracker::load(&owner_pubkey)
         .entries
         .keys()
@@ -758,21 +900,30 @@ pub async fn init_wallet() -> Result<(), String> {
     let resp = call_scruple_engine_result(
         ScrupleWorkerRequest::Init {
             owner_pubkey: owner_pubkey.clone(),
-            mnemonic: mnemonic.to_string(),
+            mnemonic: mnemonic_str,
             electrum_url: prefs.electrum_url.clone(),
             default_cors_proxy_url: prefs.default_cors_proxy_url.clone(),
             cors_proxies: prefs.cors_proxies.clone(),
             soft_balance_cap_grains: prefs.soft_balance_cap_grains,
             default_mint_dismissed: prefs.default_mint_dismissed,
             allow_onion_http: crate::platform::http::is_proxy_active(),
-            ecash_counter_hwm: prefs.ecash_counter_hwm.clone(),
-            mint_claim_counter_hwm: prefs.mint_claim_counter_hwm.clone(),
-            l1_next_receive_hwm: prefs.l1_next_receive_hwm,
-            l1_next_change_hwm: prefs.l1_next_change_hwm,
+            ecash_counter_hwm: if is_root {
+                prefs.ecash_counter_hwm.clone()
+            } else {
+                BTreeMap::new()
+            },
+            mint_claim_counter_hwm: if is_root {
+                prefs.mint_claim_counter_hwm.clone()
+            } else {
+                BTreeMap::new()
+            },
+            l1_next_receive_hwm: if is_root { prefs.l1_next_receive_hwm } else { 0 },
+            l1_next_change_hwm: if is_root { prefs.l1_next_change_hwm } else { 1 },
             legacy_unsent_tips,
             skip_mint_quote_ids,
-            subseed_index: None,
-            subseed_token: None,
+            subseed_index: req_subseed_index,
+            subseed_token: req_subseed_token,
+            storage_namespace: desired_ns,
         },
         |_| {},
     )
@@ -801,7 +952,7 @@ pub async fn init_wallet() -> Result<(), String> {
         return Err("Unexpected response from Scruple wallet initialization".to_string());
     };
 
-    if migrated_legacy_unsent_tips {
+    if is_root && migrated_legacy_unsent_tips {
         super::tips::delete_legacy_plaintext_unsent_tips(&owner_pubkey);
     }
     if let Some(ref warn) = startup_warning {
@@ -815,16 +966,25 @@ pub async fn init_wallet() -> Result<(), String> {
     apply_snapshot_to_signals(*snapshot);
     super::verifier::load_persisted_verified_commitments(&owner_pubkey);
     super::signals::load_persisted_claimed_commitments(&owner_pubkey);
-    super::tips::load_pending_tips_into_store(&owner_pubkey);
+    if is_root {
+        super::tips::load_pending_tips_into_store(&owner_pubkey);
+    } else {
+        // Sub-seed compartments are isolated from root Nostr tip auto-claiming.
+        super::tips::clear_tip_session_caches();
+        SCRUPLE_WALLET.resolve().pending_tips().set(Vec::new());
+    }
 
     super::monitors::ensure_background_monitors_started();
+    super::electrum_ws::start_electrum_ws();
 
-    let owner_pk_for_post = owner_pubkey;
-    crate::platform::spawn::spawn_forever_catch_unwind("scruple_post_init_tips", async move {
-        if auth_store::session_current(session_gen) {
-            super::tips::hydrate_my_tip_config_and_start_live_sub(owner_pk_for_post).await;
-        }
-    });
+    if is_root {
+        let owner_pk_for_post = owner_pubkey;
+        crate::platform::spawn::spawn_forever_catch_unwind("scruple_post_init_tips", async move {
+            if auth_store::session_current(session_gen) {
+                super::tips::hydrate_my_tip_config_and_start_live_sub(owner_pk_for_post).await;
+            }
+        });
+    }
 
     Ok(())
 }
@@ -872,6 +1032,7 @@ pub async fn sync_all() -> Result<RecoverySummary, String> {
     drop(_op);
 
     if auth_store::session_current(session_gen)
+        && !super::tips::active_compartment_is_sub_seed()
         && SCRUPLE_WALLET.resolve().prefs().peek().tips_auto_claim
     {
         let _ = super::tips::fetch_and_claim_incoming_tips().await;
@@ -2301,6 +2462,40 @@ pub async fn reclaim_outgoing_token(outgoing_id: &str) -> Result<EcashNote, Stri
     .await
 }
 
+/// Safely dismiss a settled (`Claimed` or `Reclaimed`) outgoing bearer token record from Outbox
+/// history. The engine strictly refuses to dismiss `Unclaimed` records (`M-4`).
+pub async fn dismiss_outgoing_token(outgoing_id: &str) -> Result<bool, String> {
+    let outgoing_id = outgoing_id.to_string();
+    let session_gen = auth_store::session_generation();
+    run_detached_wallet_op("scruple_dismiss_outgoing", async move {
+        let _op = acquire_operation("Dismissing outgoing token record…").await;
+        ensure_session_current(session_gen, "dismiss_outgoing_token")?;
+        clear_error_banners();
+        let resp = call_scruple_engine_result(
+            ScrupleWorkerRequest::DismissOutgoingToken { outgoing_id },
+            |snap| {
+                if auth_store::session_current(session_gen) {
+                    apply_snapshot_to_signals(snap);
+                }
+            },
+        )
+        .await
+        .map_err(|e| record_scruple_error(&e))?;
+        let ScrupleWorkerResponse::BoolWithSnapshot {
+            value: removed,
+            snapshot,
+        } = resp
+        else {
+            return Err("Unexpected response dismissing outgoing token".to_string());
+        };
+        if auth_store::session_current(session_gen) {
+            apply_snapshot_to_signals(*snapshot);
+        }
+        Ok(removed)
+    })
+    .await
+}
+
 /// Reclaim an expired P2PK-locked token using `P2pkWitness::Refund` after locktime elapses.
 pub async fn reclaim_expired_p2pk_token(raw_token: &str) -> Result<EcashNote, String> {
     let raw_token = raw_token.to_string();
@@ -2578,6 +2773,8 @@ pub async fn full_wallet_restore(
                 l1_next_receive_hwm: prefs.l1_next_receive_hwm,
                 l1_next_change_hwm: prefs.l1_next_change_hwm,
                 subseed_index: None,
+                subseed_token: None,
+                storage_namespace: None,
             },
             |_| {},
         )
@@ -3123,6 +3320,711 @@ pub async fn broadcast_multisig_partial_tx(
     .await
 }
 
+// ---------------------------------------------------------------------------
+// SIP-0003 Sub-Seed Compartments (`4.2a`)
+// ---------------------------------------------------------------------------
+
+fn upsert_derived_compartment_meta(index: u32, label: String, fingerprint_hex: String) {
+    let now = crate::platform::timestamp::now_secs();
+    let clean_label = if label.trim().is_empty() {
+        format!("Sub-Seed #{index}")
+    } else {
+        label.trim().to_string()
+    };
+    update_scruple_prefs(move |prefs| {
+        if let Some(existing) = prefs
+            .derived_compartments
+            .iter_mut()
+            .find(|m| m.target == ScrupleCompartmentRef::Derived { index })
+        {
+            existing.label = clean_label;
+            if !fingerprint_hex.is_empty() {
+                existing.fingerprint_hex = fingerprint_hex;
+            }
+            existing.archived = false;
+        } else {
+            prefs.derived_compartments.push(ScrupleCompartmentMeta {
+                target: ScrupleCompartmentRef::Derived { index },
+                label: clean_label,
+                fingerprint_hex,
+                created_at: now,
+                archived: false,
+            });
+            prefs.derived_compartments.sort_compact_by_key(|m| {
+                m.target.subseed_index().unwrap_or(u32::MAX)
+            });
+        }
+    });
+}
+
+/// Derive a SIP-0003 `xslsubA...` envelope at explicit `index >= 1` from the Root wallet.
+/// Never persists the token string; only records secret-free compartment metadata in prefs.
+pub async fn derive_sub_seed_compartment(
+    index: u32,
+    label: String,
+) -> Result<(u32, Zeroizing<String>), String> {
+    let session_gen = auth_store::session_generation();
+    run_detached_wallet_op("scruple_derive_subseed", async move {
+        let _op = acquire_operation("Deriving SIP-0003 sub-seed…").await;
+        ensure_session_current(session_gen, "derive_sub_seed_compartment")?;
+        let resp = call_scruple_engine_result(
+            ScrupleWorkerRequest::DeriveSubSeedToken { index },
+            |_| {},
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        let ScrupleWorkerResponse::SubSeedToken {
+            index,
+            token,
+            snapshot,
+        } = resp
+        else {
+            return Err("Unexpected response deriving SIP-0003 sub-seed".to_string());
+        };
+        let token = Zeroizing::new(token);
+        let fp = inspect_sub_seed_token_offline(token.as_str())
+            .map(|i| i.fingerprint_hex)
+            .unwrap_or_default();
+        if auth_store::session_current(session_gen) {
+            apply_snapshot_to_signals(*snapshot);
+            upsert_derived_compartment_meta(index, label, fp);
+        }
+        Ok((index, token))
+    })
+    .await
+}
+
+/// Allocate the next sequential SIP-0003 child slot (`1, 2, ...`) from the Root wallet.
+/// Honors SIP-0003 §3.5 post-restore slot confirmation gate.
+pub async fn allocate_next_sub_seed_compartment(
+    label: String,
+) -> Result<(u32, Zeroizing<String>), String> {
+    let session_gen = auth_store::session_generation();
+    run_detached_wallet_op("scruple_allocate_subseed", async move {
+        let _op = acquire_operation("Allocating next SIP-0003 sub-seed…").await;
+        ensure_session_current(session_gen, "allocate_next_sub_seed_compartment")?;
+        let resp =
+            call_scruple_engine_result(ScrupleWorkerRequest::AllocateNextSubSeedToken, |_| {})
+                .await
+                .map_err(|e| e.to_string())?;
+        let ScrupleWorkerResponse::SubSeedToken {
+            index,
+            token,
+            snapshot,
+        } = resp
+        else {
+            return Err("Unexpected response allocating SIP-0003 sub-seed".to_string());
+        };
+        let token = Zeroizing::new(token);
+        let fp = inspect_sub_seed_token_offline(token.as_str())
+            .map(|i| i.fingerprint_hex)
+            .unwrap_or_default();
+        if auth_store::session_current(session_gen) {
+            apply_snapshot_to_signals(*snapshot);
+            upsert_derived_compartment_meta(index, label, fp);
+        }
+        Ok((index, token))
+    })
+    .await
+}
+
+/// Confirm the starting SIP-0003 slot index after a 24-word restore (SIP-0003 §3.5).
+pub async fn confirm_next_subseed_index(next_index: u32) -> Result<(), String> {
+    let session_gen = auth_store::session_generation();
+    run_detached_wallet_op("scruple_confirm_subseed_index", async move {
+        let _op = acquire_operation("Confirming next SIP-0003 slot…").await;
+        ensure_session_current(session_gen, "confirm_next_subseed_index")?;
+        let resp = call_scruple_engine_result(
+            ScrupleWorkerRequest::ConfirmNextSubseedIndex { next_index },
+            |_| {},
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        if let ScrupleWorkerResponse::Snapshot { snapshot } = resp
+            && auth_store::session_current(session_gen)
+        {
+            apply_snapshot_to_signals(*snapshot);
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// Re-export the active sub-seed compartment's `xslsubA...` envelope (refused on Root).
+pub async fn export_active_sub_seed_token() -> Result<(u32, Zeroizing<String>), String> {
+    let resp = call_scruple_engine_result(ScrupleWorkerRequest::ExportActiveSubSeedToken, |_| {})
+        .await
+        .map_err(|e| e.to_string())?;
+    match resp {
+        ScrupleWorkerResponse::SubSeedToken { index, token, .. } => {
+            Ok((index, Zeroizing::new(token)))
+        }
+        _ => Err("Unexpected response exporting active sub-seed token".to_string()),
+    }
+}
+
+/// Validate and import a portable SIP-0003 `xslsubA...` token into `platform::secure_storage`
+/// (usable standalone even before a 24-word Root Funding Key is created).
+pub async fn import_sub_seed_compartment(
+    raw_token: &str,
+    label: String,
+    open_immediately: bool,
+) -> Result<ScrupleCompartmentMeta, String> {
+    let raw_token = Zeroizing::new(raw_token.to_string());
+    let session_gen = auth_store::session_generation();
+    run_detached_wallet_op("scruple_import_subseed", async move {
+        ensure_session_current(session_gen, "import_sub_seed_compartment")?;
+        let owner_pk = active_pubkey_hex()
+            .ok_or_else(|| "Sign in before importing a SIP-0003 sub-seed token".to_string())?;
+        let inspected = inspect_sub_seed_token_offline(raw_token.as_str())
+            .map_err(|e| format!("Invalid SIP-0003 sub-seed token: {e}"))?;
+        let cid = inspected.compartment_id_hex.clone();
+        onboarding::store_imported_scruple_subseed(&owner_pk, &cid, raw_token.as_str())?;
+        if let Err(e) = crate::platform::secure_storage::flush_web_vault().await {
+            log::warn!("Web vault flush after importing SIP-0003 sub-seed failed: {e}");
+        }
+        let target = ScrupleCompartmentRef::Imported {
+            compartment_id: cid,
+            subseed_index: inspected.subseed_index,
+        };
+        let clean_label = if label.trim().is_empty() {
+            format!("Imported Slot #{}", inspected.subseed_index)
+        } else {
+            label.trim().to_string()
+        };
+        let meta = ScrupleCompartmentMeta {
+            target: target.clone(),
+            label: clean_label,
+            fingerprint_hex: inspected.fingerprint_hex,
+            created_at: crate::platform::timestamp::now_secs(),
+            archived: false,
+        };
+        let mut list = super::storage::load_imported_compartments(&owner_pk);
+        if let Some(existing) = list.iter_mut().find(|m| m.target == meta.target) {
+            existing.label = meta.label.clone();
+            existing.archived = false;
+        } else {
+            list.push(meta.clone());
+        }
+        super::storage::save_imported_compartments(&owner_pk, &list);
+        if auth_store::session_current(session_gen) {
+            SCRUPLE_WALLET.resolve().imported_compartments().set(list);
+        }
+        if open_immediately {
+            init_wallet_for_compartment(target).await?;
+        }
+        Ok(meta)
+    })
+    .await
+}
+
+/// Rename a derived or imported compartment label (secret-free metadata only).
+pub fn rename_compartment(target: &ScrupleCompartmentRef, new_label: String) -> Result<(), String> {
+    let trimmed = new_label.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("Compartment label cannot be empty".to_string());
+    }
+    match target {
+        ScrupleCompartmentRef::Root => {
+            Err("Primary Root Wallet cannot be renamed".to_string())
+        }
+        ScrupleCompartmentRef::Derived { index } => {
+            let idx = *index;
+            update_scruple_prefs(move |prefs| {
+                if let Some(m) = prefs
+                    .derived_compartments
+                    .iter_mut()
+                    .find(|m| m.target == ScrupleCompartmentRef::Derived { index: idx })
+                {
+                    m.label = trimmed;
+                }
+            });
+            Ok(())
+        }
+        ScrupleCompartmentRef::Imported { .. } => {
+            let Some(owner_pk) = active_pubkey_hex() else {
+                return Err("Not signed in".to_string());
+            };
+            let mut list = super::storage::load_imported_compartments(&owner_pk);
+            if let Some(m) = list.iter_mut().find(|m| &m.target == target) {
+                m.label = trimmed;
+                super::storage::save_imported_compartments(&owner_pk, &list);
+                SCRUPLE_WALLET.resolve().imported_compartments().set(list);
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Hide or restore a derived compartment in the Settings switcher (never deletes keys).
+pub fn set_derived_compartment_archived(index: u32, archived: bool) {
+    update_scruple_prefs(move |prefs| {
+        if let Some(m) = prefs
+            .derived_compartments
+            .iter_mut()
+            .find(|m| m.target == ScrupleCompartmentRef::Derived { index })
+        {
+            m.archived = archived;
+        }
+    });
+}
+
+/// Remove an imported SIP-0003 sub-seed token from `platform::secure_storage` and local metadata.
+pub async fn remove_imported_compartment(compartment_id: &str) -> Result<(), String> {
+    let cid = compartment_id.trim().to_ascii_lowercase();
+    let session_gen = auth_store::session_generation();
+    run_detached_wallet_op("scruple_remove_imported_subseed", async move {
+        ensure_session_current(session_gen, "remove_imported_compartment")?;
+        let owner_pk = active_pubkey_hex()
+            .ok_or_else(|| "Not signed in".to_string())?;
+        let was_active = matches!(
+            SCRUPLE_WALLET.resolve().active_compartment().peek().clone(),
+            ScrupleCompartmentRef::Imported { ref compartment_id, .. }
+                if compartment_id.eq_ignore_ascii_case(&cid)
+        );
+        onboarding::delete_imported_scruple_subseed(&owner_pk, &cid);
+        let mut list = super::storage::load_imported_compartments(&owner_pk);
+        list.retain(|m| {
+            !matches!(
+                &m.target,
+                ScrupleCompartmentRef::Imported { compartment_id, .. }
+                    if compartment_id.eq_ignore_ascii_case(&cid)
+            )
+        });
+        super::storage::save_imported_compartments(&owner_pk, &list);
+        if auth_store::session_current(session_gen) {
+            SCRUPLE_WALLET.resolve().imported_compartments().set(list);
+        }
+        if was_active {
+            if has_root_24word_key() {
+                let _ = init_wallet_for_compartment(ScrupleCompartmentRef::Root).await;
+            } else {
+                clear_engines();
+                SCRUPLE_WALLET
+                    .resolve()
+                    .active_compartment()
+                    .set(ScrupleCompartmentRef::Root);
+                SCRUPLE_WALLET
+                    .resolve()
+                    .status()
+                    .set(ScrupleWalletStatus::Uninitialized);
+            }
+        }
+        Ok(())
+    })
+    .await
+}
+
+// ---------------------------------------------------------------------------
+// `xslms1:` Multisig QR Ceremony & Local M-of-N Vault Wizard Wrappers (`4.2b`)
+// ---------------------------------------------------------------------------
+
+/// Outcome of creating a local M-of-N multisig vault via the Setup Wizard.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CreatedFinalVaultResult {
+    pub vault_id: String,
+    pub security_code: String,
+    pub compact_qr_raw: String,
+    pub compact_qr_frames: Vec<String>,
+    pub backup_json: String,
+}
+
+pub async fn export_cosigner_key_share_qr(
+    role: CosignerRole,
+    label: &str,
+    account: u32,
+    pool_size: u32,
+) -> Result<(String, Vec<String>), String> {
+    let resp = call_scruple_engine_result(
+        ScrupleWorkerRequest::ExportCosignerKeyShareQr {
+            role,
+            label: label.to_string(),
+            account,
+            pool_size,
+        },
+        |_| {},
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    match resp {
+        ScrupleWorkerResponse::QrPayload { raw, frames } => Ok((raw, frames)),
+        _ => Err("Unexpected response exporting cosigner key share QR".to_string()),
+    }
+}
+
+pub async fn create_pairing_invite_qr(
+    vault_name: &str,
+    threshold: u8,
+    total_keys: u8,
+    initiator_role: CosignerRole,
+    initiator_label: &str,
+    account: u32,
+    pool_size: u32,
+) -> Result<(String, Vec<String>, PairingInviteSummary), String> {
+    let resp = call_scruple_engine_result(
+        ScrupleWorkerRequest::CreatePairingInviteQr {
+            vault_name: vault_name.to_string(),
+            threshold,
+            total_keys,
+            initiator_role,
+            initiator_label: initiator_label.to_string(),
+            account,
+            pool_size,
+        },
+        |_| {},
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    match resp {
+        ScrupleWorkerResponse::PairingInviteCreated {
+            raw,
+            frames,
+            summary,
+        } => Ok((raw, frames, summary)),
+        _ => Err("Unexpected response creating pairing invite QR".to_string()),
+    }
+}
+
+pub async fn respond_to_pairing_invite_qr(
+    invite_qr: &str,
+    role: CosignerRole,
+    label: &str,
+) -> Result<(String, Vec<String>, PairingInviteSummary, String), String> {
+    let resp = call_scruple_engine_result(
+        ScrupleWorkerRequest::RespondToPairingInviteQr {
+            invite_qr: invite_qr.to_string(),
+            role,
+            label: label.to_string(),
+        },
+        |_| {},
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    match resp {
+        ScrupleWorkerResponse::PairingResponseCreated {
+            raw,
+            frames,
+            invite,
+            local_pubkey_hex,
+        } => Ok((raw, frames, invite, local_pubkey_hex)),
+        _ => Err("Unexpected response generating pairing response QR".to_string()),
+    }
+}
+
+pub async fn verify_cosigner_qr(
+    qr: &str,
+    expected_session_id_hex: Option<&str>,
+    expected_initiator_pk_hex: Option<&str>,
+    expected_pool_size: Option<u32>,
+) -> Result<VerifiedCosignerQr, String> {
+    let resp = call_scruple_engine_result(
+        ScrupleWorkerRequest::VerifyCosignerQr {
+            qr: qr.to_string(),
+            expected_session_id_hex: expected_session_id_hex.map(str::to_string),
+            expected_initiator_pk_hex: expected_initiator_pk_hex.map(str::to_string),
+            expected_pool_size,
+        },
+        |_| {},
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    match resp {
+        ScrupleWorkerResponse::VerifiedCosignerQr { cosigner } => Ok(cosigner),
+        _ => Err("Unexpected response verifying cosigner QR".to_string()),
+    }
+}
+
+pub async fn generate_ephemeral_backup_key(
+    account: u32,
+    pool_size: u32,
+    backup_reserve: u32,
+) -> Result<EphemeralBackupKeySummary, String> {
+    let resp = call_scruple_engine_result(
+        ScrupleWorkerRequest::GenerateEphemeralBackupKey {
+            account,
+            pool_size,
+            backup_reserve,
+        },
+        |_| {},
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    match resp {
+        ScrupleWorkerResponse::EphemeralBackupKeyCreated { summary } => Ok(summary),
+        _ => Err("Unexpected response generating ephemeral paper backup key".to_string()),
+    }
+}
+
+pub async fn clear_ephemeral_backup_keys() -> Result<(), String> {
+    let _ = call_scruple_engine(ScrupleWorkerRequest::ClearEphemeralBackupKeys).await;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn create_multisig_vault(
+    name: &str,
+    threshold: u8,
+    account: u32,
+    pool_size: u32,
+    session_id_hex: Option<&str>,
+    cosigners: Vec<CreateVaultCosignerInput>,
+    ephemeral_backup_ids: Vec<String>,
+) -> Result<CreatedFinalVaultResult, String> {
+    let name = name.to_string();
+    let session_id_hex = session_id_hex.map(str::to_string);
+    let session_gen = auth_store::session_generation();
+    run_detached_wallet_op("scruple_create_multisig_vault", async move {
+        let _op = acquire_operation("Creating M-of-N multisig vault…").await;
+        ensure_session_current(session_gen, "create_multisig_vault")?;
+        let resp = call_scruple_engine_result(
+            ScrupleWorkerRequest::CreateMultisigVault {
+                name,
+                threshold,
+                account,
+                pool_size,
+                session_id_hex,
+                cosigners,
+                ephemeral_backup_ids,
+            },
+            |_| {},
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        let ScrupleWorkerResponse::FinalVaultCreated {
+            vault_id,
+            security_code,
+            compact_qr_raw,
+            compact_qr_frames,
+            backup_json,
+            snapshot,
+        } = resp
+        else {
+            return Err("Unexpected response creating multisig vault".to_string());
+        };
+        if auth_store::session_current(session_gen) {
+            apply_snapshot_to_signals(*snapshot);
+        }
+        Ok(CreatedFinalVaultResult {
+            vault_id,
+            security_code,
+            compact_qr_raw,
+            compact_qr_frames,
+            backup_json,
+        })
+    })
+    .await
+}
+
+pub async fn export_final_vault_qr(
+    vault_id: &str,
+    compact: bool,
+) -> Result<(String, Vec<String>), String> {
+    let resp = call_scruple_engine_result(
+        ScrupleWorkerRequest::ExportFinalVaultQr {
+            vault_id: vault_id.to_string(),
+            compact,
+        },
+        |_| {},
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    match resp {
+        ScrupleWorkerResponse::QrPayload { raw, frames } => Ok((raw, frames)),
+        _ => Err("Unexpected response exporting final vault QR".to_string()),
+    }
+}
+
+pub async fn preview_final_vault_qr(qr: &str) -> Result<FinalVaultQrPreview, String> {
+    let resp = call_scruple_engine_result(
+        ScrupleWorkerRequest::PreviewFinalVaultQr { qr: qr.to_string() },
+        |_| {},
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    match resp {
+        ScrupleWorkerResponse::FinalVaultQrPreview { preview } => Ok(preview),
+        _ => Err("Unexpected response previewing final vault QR".to_string()),
+    }
+}
+
+pub async fn import_final_vault_qr(qr: &str) -> Result<String, String> {
+    let qr = qr.to_string();
+    let session_gen = auth_store::session_generation();
+    run_detached_wallet_op("scruple_import_final_vault_qr", async move {
+        let _op = acquire_operation("Importing multisig vault QR…").await;
+        ensure_session_current(session_gen, "import_final_vault_qr")?;
+        let resp = call_scruple_engine_result(
+            ScrupleWorkerRequest::ImportFinalVaultQr { qr },
+            |_| {},
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        let ScrupleWorkerResponse::StringWithSnapshot {
+            value: vault_id,
+            snapshot,
+        } = resp
+        else {
+            return Err("Unexpected response importing final vault QR".to_string());
+        };
+        if auth_store::session_current(session_gen) {
+            apply_snapshot_to_signals(*snapshot);
+        }
+        Ok(vault_id)
+    })
+    .await
+}
+
+pub async fn encode_partial_tx_qr(partial_tx_json: &str) -> Result<(String, Vec<String>), String> {
+    let resp = call_scruple_engine_result(
+        ScrupleWorkerRequest::EncodePartialTxQr {
+            partial_tx_json: partial_tx_json.to_string(),
+        },
+        |_| {},
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    match resp {
+        ScrupleWorkerResponse::QrPayload { raw, frames } => Ok((raw, frames)),
+        _ => Err("Unexpected response encoding PartialTx QR".to_string()),
+    }
+}
+
+pub async fn decode_partial_tx_qr(qr: &str) -> Result<(String, PartialTxInspection), String> {
+    let resp = call_scruple_engine_result(
+        ScrupleWorkerRequest::DecodePartialTxQr { qr: qr.to_string() },
+        |_| {},
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    match resp {
+        ScrupleWorkerResponse::DecodedPartialTxQr {
+            partial_tx_json,
+            inspection,
+        } => Ok((partial_tx_json, inspection)),
+        _ => Err("Unexpected response decoding PartialTx QR".to_string()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Outgoing HTLC Creation & Invoice Wrappers (`4.2c`)
+// ---------------------------------------------------------------------------
+
+pub async fn create_htlc_invoice(
+    fed_id_hex: Option<&str>,
+    amount_grains: u64,
+    hash_alg: HtlcHashAlgorithm,
+    memo: &str,
+) -> Result<CreatedHtlcInvoice, String> {
+    let fed_id_hex = fed_id_hex.map(str::to_string);
+    let memo = memo.to_string();
+    let session_gen = auth_store::session_generation();
+    run_detached_wallet_op("scruple_create_htlc_invoice", async move {
+        let _op = acquire_operation("Generating HTLC swap invoice…").await;
+        ensure_session_current(session_gen, "create_htlc_invoice")?;
+        clear_error_banners();
+        let resp = call_scruple_engine_result(
+            ScrupleWorkerRequest::CreateHtlcInvoice {
+                fed_id_hex,
+                amount_grains,
+                hash_alg,
+                memo,
+            },
+            |_| {},
+        )
+        .await
+        .map_err(|e| record_scruple_error(&e))?;
+        let ScrupleWorkerResponse::HtlcInvoiceCreated { invoice, snapshot } = resp else {
+            return Err("Unexpected response creating HTLC invoice".to_string());
+        };
+        if auth_store::session_current(session_gen) {
+            apply_snapshot_to_signals(*snapshot);
+        }
+        Ok(invoice)
+    })
+    .await
+}
+
+pub async fn create_htlc_note(
+    fed_id_hex: Option<&str>,
+    amount_grains: u64,
+    receiver_pk_hex: &str,
+    htlc_digest_hex: &str,
+    hash_alg: HtlcHashAlgorithm,
+    locktime_offset_secs: u64,
+    memo: &str,
+) -> Result<CreatedHtlcNote, String> {
+    let fed_id_hex = fed_id_hex.map(str::to_string);
+    let receiver_pk_hex = receiver_pk_hex.to_string();
+    let htlc_digest_hex = htlc_digest_hex.to_string();
+    let memo = memo.to_string();
+    let default_fed = SCRUPLE_WALLET
+        .resolve()
+        .prefs()
+        .peek()
+        .default_federation_id
+        .clone();
+    let session_gen = auth_store::session_generation();
+    run_detached_wallet_op("scruple_create_htlc_note", async move {
+        let _op = acquire_operation("Proving STARK & creating HTLC note…").await;
+        ensure_session_current(session_gen, "create_htlc_note")?;
+        clear_error_banners();
+        let resp = call_scruple_engine_result(
+            ScrupleWorkerRequest::CreateHtlcNote {
+                fed_id_hex,
+                default_federation_id: default_fed,
+                amount_grains,
+                receiver_pk_hex,
+                htlc_digest_hex,
+                hash_alg,
+                locktime_offset_secs,
+                memo,
+            },
+            |snap| {
+                if auth_store::session_current(session_gen) {
+                    apply_snapshot_to_signals(snap);
+                }
+            },
+        )
+        .await
+        .map_err(|e| record_scruple_error(&e))?;
+        let ScrupleWorkerResponse::HtlcNoteCreated { result, snapshot } = resp else {
+            return Err("Unexpected response creating HTLC note".to_string());
+        };
+        if auth_store::session_current(session_gen) {
+            apply_snapshot_to_signals(*snapshot);
+        }
+        Ok(result)
+    })
+    .await
+}
+
+pub async fn delete_htlc_invoice(htlc_digest_hex: &str) -> Result<bool, String> {
+    let htlc_digest_hex = htlc_digest_hex.to_string();
+    let session_gen = auth_store::session_generation();
+    run_detached_wallet_op("scruple_delete_htlc_invoice", async move {
+        let _op = acquire_operation("Deleting HTLC invoice…").await;
+        ensure_session_current(session_gen, "delete_htlc_invoice")?;
+        let resp = call_scruple_engine_result(
+            ScrupleWorkerRequest::DeleteHtlcInvoice { htlc_digest_hex },
+            |_| {},
+        )
+        .await
+        .map_err(|e| record_scruple_error(&e))?;
+        let ScrupleWorkerResponse::BoolWithSnapshot {
+            value: removed,
+            snapshot,
+        } = resp
+        else {
+            return Err("Unexpected response deleting HTLC invoice".to_string());
+        };
+        if auth_store::session_current(session_gen) {
+            apply_snapshot_to_signals(*snapshot);
+        }
+        Ok(removed)
+    })
+    .await
+}
+
 #[cfg(test)]
 mod pr0c_tests {
     use super::*;
@@ -3353,5 +4255,43 @@ mod pr0c_tests {
             err.contains("replay") || err.contains("another order"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn merge_scruple_prefs_merges_only_derived_compartment_metadata() {
+        let mut local = ScruplePrefsData::default();
+        local.derived_compartments.push(ScrupleCompartmentMeta {
+            target: ScrupleCompartmentRef::Derived { index: 1 },
+            label: "Travel".into(),
+            fingerprint_hex: "11223344".into(),
+            created_at: 100,
+            archived: false,
+        });
+        let mut remote = ScruplePrefsData::default();
+        remote.derived_compartments.push(ScrupleCompartmentMeta {
+            target: ScrupleCompartmentRef::Derived { index: 2 },
+            label: "Hardware".into(),
+            fingerprint_hex: "55667788".into(),
+            created_at: 200,
+            archived: false,
+        });
+        // Malicious or accidental Imported entry in synced prefs MUST be dropped.
+        remote.derived_compartments.push(ScrupleCompartmentMeta {
+            target: ScrupleCompartmentRef::Imported {
+                compartment_id: "deadbeef".into(),
+                subseed_index: 1,
+            },
+            label: "ShouldNotSync".into(),
+            fingerprint_hex: "99aabbcc".into(),
+            created_at: 300,
+            archived: false,
+        });
+
+        let merged = merge_scruple_prefs(&local, remote);
+        assert_eq!(merged.derived_compartments.len(), 2);
+        assert!(merged
+            .derived_compartments
+            .iter()
+            .all(|m| matches!(m.target, ScrupleCompartmentRef::Derived { .. })));
     }
 }

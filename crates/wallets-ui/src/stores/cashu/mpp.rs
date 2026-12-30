@@ -6,7 +6,7 @@ use super::internal::{
     build_preserved_non_unspent_tokens, get_non_spent_proofs_for_mint, remove_melt_quote_from_db,
     safe_nip09_deletion_event_ids, snapshot_mint_event_secrets, MintNonSpentProofs,
 };
-use super::lightning::create_history_event_with_type;
+use super::lightning::create_history_event_with_type_and_unit;
 use super::signals::{
     add_in_flight_melt_request, persist_in_flight_melt_requests, persist_single_in_flight_request,
     remove_in_flight_melt_request, WALLET_TOKENS,
@@ -16,7 +16,8 @@ use crate::stores::cashu_cdk_bridge::{is_wallet_engine_ready, sync_wallet_state_
 use dioxus::prelude::*;
 use nostr::prelude::EventId;
 use nostrblue_protocol::cashu_types::{
-    CashuCurrencyUnit, CashuMppLegInput, CashuWorkerRequest, CashuWorkerResponse,
+    format_cashu_amount, is_auth_unit, normalize_cashu_unit, CashuCurrencyUnit, CashuMppLegInput,
+    CashuWorkerRequest, CashuWorkerResponse,
 };
 use nostrblue_protocol::CompactSortExt;
 use std::collections::HashMap;
@@ -45,6 +46,7 @@ pub struct MppQuoteContribution {
     pub quote_id: String,
     pub amount: u64,
     pub fee_reserve: u64,
+    pub unit: String,
 }
 
 #[derive(Clone, Debug)]
@@ -52,6 +54,7 @@ pub struct MppQuoteInfo {
     pub contributions: Vec<MppQuoteContribution>,
     pub total_amount: u64,
     pub total_fee_reserve: u64,
+    pub unit: String,
 }
 
 #[derive(Clone, Debug)]
@@ -61,21 +64,45 @@ pub struct MppMeltResult {
     pub total_fee_paid: u64,
 }
 
-/// Get balance breakdown per mint (sat unit).
+/// Get balance breakdown per mint (`"sat"` unit).
 pub async fn get_balances_per_mint() -> Result<Vec<MintBalance>, String> {
+    get_balances_per_mint_unit("sat").await
+}
+
+/// Get balance breakdown per mint for a specific currency unit.
+pub async fn get_balances_per_mint_unit(unit: &str) -> Result<Vec<MintBalance>, String> {
     if !is_wallet_engine_ready() {
         return Err("Wallet not initialized".to_string());
     }
-    let balances = match engine_client::call_cashu_engine_str(CashuWorkerRequest::GetBalances)
-        .await
-        .map_err(|e| format!("Failed to get balances: {}", e))?
-    {
-        CashuWorkerResponse::Balances { balances } => balances,
-        other => return Err(format!("Unexpected response getting balances: {other:?}")),
-    };
+    let norm_unit = normalize_cashu_unit(unit);
+    if is_auth_unit(&norm_unit) {
+        return Ok(Vec::new());
+    }
+    if norm_unit == "sat" {
+        let balances = match engine_client::call_cashu_engine_str(CashuWorkerRequest::GetBalances)
+            .await
+            .map_err(|e| format!("Failed to get balances: {}", e))?
+        {
+            CashuWorkerResponse::Balances { balances } => balances,
+            other => return Err(format!("Unexpected response getting balances: {other:?}")),
+        };
+        return Ok(balances
+            .into_iter()
+            .map(|(mint_url, balance)| MintBalance { mint_url, balance })
+            .collect());
+    }
+    let balances =
+        match engine_client::call_cashu_engine_str(CashuWorkerRequest::GetBalancesByUnit)
+            .await
+            .map_err(|e| format!("Failed to get unit balances: {}", e))?
+        {
+            CashuWorkerResponse::UnitBalances { balances } => balances,
+            other => return Err(format!("Unexpected response getting unit balances: {other:?}")),
+        };
     Ok(balances
         .into_iter()
-        .map(|(mint_url, balance)| MintBalance { mint_url, balance })
+        .filter(|(_, u, _)| normalize_cashu_unit(u) == norm_unit)
+        .map(|(mint_url, _, balance)| MintBalance { mint_url, balance })
         .collect())
 }
 
@@ -148,15 +175,38 @@ pub async fn calculate_mpp_split(
     target_amount: u64,
     include_mints: Option<Vec<String>>,
 ) -> Result<Vec<(String, u64)>, String> {
-    let balances = get_balances_per_mint().await?;
+    calculate_mpp_split_unit(target_amount, "sat", include_mints).await
+}
+
+pub async fn calculate_mpp_split_unit(
+    target_amount: u64,
+    unit: &str,
+    include_mints: Option<Vec<String>>,
+) -> Result<Vec<(String, u64)>, String> {
+    let balances = get_balances_per_mint_unit(unit).await?;
     allocate_mpp_balances(balances, target_amount, include_mints.as_deref())
 }
 
-/// Create MPP melt quotes from multiple mints.
+/// Create MPP melt quotes from multiple mints (`"sat"` unit).
 pub async fn create_mpp_melt_quotes(
     bolt11: String,
     mint_amounts: Vec<(String, u64)>,
 ) -> Result<MppQuoteInfo, String> {
+    create_mpp_melt_quotes_unit(bolt11, "sat", mint_amounts).await
+}
+
+/// Create MPP melt quotes from multiple mints for an explicit unit (`mint_amounts`
+/// are Lightning sat split targets per mint; each mint quotes `quote.amount` + `fee_reserve`
+/// in `unit`).
+pub async fn create_mpp_melt_quotes_unit(
+    bolt11: String,
+    unit: &str,
+    mint_amounts: Vec<(String, u64)>,
+) -> Result<MppQuoteInfo, String> {
+    let norm_unit = normalize_cashu_unit(unit);
+    if is_auth_unit(&norm_unit) {
+        return Err("NUT-22 auth unit cannot be melted via MPP".to_string());
+    }
     if mint_amounts.is_empty() {
         return Err("No mint contributions provided for MPP payment".to_string());
     }
@@ -186,12 +236,13 @@ pub async fn create_mpp_melt_quotes(
         }
     }
     let mut contributions: Vec<MppQuoteContribution> = Vec::new();
-    for (mint_url_str, amount) in &mint_amounts {
-        let amount_msat = amount
+    for (mint_url_str, amount_sats) in &mint_amounts {
+        let amount_msat = amount_sats
             .checked_mul(1000)
             .ok_or("MPP quote amount overflow (msat)")?;
         let quote = match engine_client::call_cashu_engine_str(CashuWorkerRequest::CreateMeltQuote {
             mint_url: super::utils::normalize_mint_url(mint_url_str),
+            unit: norm_unit.clone(),
             invoice: bolt11.clone(),
             is_bolt12: false,
             amountless_msat: None,
@@ -208,22 +259,29 @@ pub async fn create_mpp_melt_quotes(
                 ));
             }
         };
+        let quote_unit = normalize_cashu_unit(&quote.unit);
+        let quote_amount = quote.amount;
         let fee_reserve = quote.fee_reserve;
-        let required = amount
+        let required = quote_amount
             .checked_add(fee_reserve)
             .ok_or("MPP quote amount + fee reserve overflow")?;
-        let spendable = super::mint_mgmt::get_mint_spendable_balance(mint_url_str);
+        let spendable = super::mint_mgmt::get_mint_unit_spendable_balance(mint_url_str, &quote_unit);
         if spendable < required {
             return Err(format!(
-                "Insufficient spendable balance at {} for MPP contribution + fee reserve: have {} sats, need {} sats ({} + {} fee)",
-                mint_url_str, spendable, required, amount, fee_reserve
+                "Insufficient spendable balance at {} for MPP contribution + fee reserve: have {}, need {} ({} + {} fee)",
+                mint_url_str,
+                format_cashu_amount(spendable, &quote_unit),
+                format_cashu_amount(required, &quote_unit),
+                format_cashu_amount(quote_amount, &quote_unit),
+                format_cashu_amount(fee_reserve, &quote_unit),
             ));
         }
         contributions.push(MppQuoteContribution {
             mint_url: mint_url_str.clone(),
             quote_id: quote.quote_id,
-            amount: *amount,
+            amount: quote_amount,
             fee_reserve,
+            unit: quote_unit,
         });
     }
     let total_amount = contributions
@@ -240,20 +298,104 @@ pub async fn create_mpp_melt_quotes(
         contributions,
         total_amount,
         total_fee_reserve,
+        unit: norm_unit,
     })
 }
 
-fn spendable_proofs_for_mint_sat(mint_url: &str) -> Vec<ProofData> {
+fn spendable_proofs_for_mint_unit(mint_url: &str, unit: &str) -> Vec<ProofData> {
+    let norm_unit = normalize_cashu_unit(unit);
     let store = WALLET_TOKENS.resolve();
     let data = store.data();
-    let tokens = data.read();
+    let tokens = data.peek();
     tokens
         .iter()
-        .filter(|t| super::utils::mint_matches(&t.mint, mint_url) && t.unit == "sat")
+        .filter(|t| {
+            super::utils::mint_matches(&t.mint, mint_url)
+                && normalize_cashu_unit(&t.unit) == norm_unit
+        })
         .flat_map(|t| t.proofs.iter())
         .filter(|p| p.state == ProofState::Unspent)
         .cloned()
         .collect()
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct MppLegSummary {
+    total_paid: u64,
+    total_fee: u64,
+    paid_by_unit: std::collections::BTreeMap<String, (u64, u64)>,
+    preimage: Option<String>,
+    confirm_errors: Vec<String>,
+    all_paid: bool,
+    paid_legs: Vec<(String, String, String)>,
+}
+
+/// Summarize MPP leg results, counting ONLY `leg.paid == true` legs toward
+/// `total_paid` and `total_fee` (unpaid `Pending` legs are excluded from NIP-60
+/// spending history until they actually settle).
+fn summarize_mpp_leg_results(
+    leg_results: &[nostrblue_protocol::cashu_types::CashuMppLegResult],
+) -> Result<MppLegSummary, String> {
+    let mut total_paid = 0u64;
+    let mut total_fee = 0u64;
+    let mut paid_by_unit: std::collections::BTreeMap<String, (u64, u64)> =
+        std::collections::BTreeMap::new();
+    let mut preimage: Option<String> = None;
+    let mut confirm_errors: Vec<String> = Vec::new();
+    let mut all_paid = true;
+    let mut paid_legs: Vec<(String, String, String)> = Vec::new();
+
+    for leg in leg_results {
+        if let Some(ref err) = leg.error {
+            confirm_errors.push(err.clone());
+            all_paid = false;
+            continue;
+        }
+        if leg.paid {
+            let norm_unit = normalize_cashu_unit(&leg.unit);
+            log::info!(
+                "MPP contribution from {} ({}): paid={}, fee={}",
+                leg.mint_url,
+                norm_unit,
+                leg.amount,
+                leg.fee_paid
+            );
+            total_paid = total_paid
+                .checked_add(leg.amount)
+                .ok_or("MPP total amount overflow")?;
+            total_fee = total_fee
+                .checked_add(leg.fee_paid)
+                .ok_or("MPP total fee overflow")?;
+            let entry = paid_by_unit.entry(norm_unit.clone()).or_insert((0, 0));
+            entry.0 = entry.0.saturating_add(leg.amount);
+            entry.1 = entry.1.saturating_add(leg.fee_paid);
+            if preimage.is_none() && leg.preimage.is_some() {
+                preimage = leg.preimage.clone();
+            }
+            paid_legs.push((
+                super::utils::normalize_mint_url(&leg.mint_url),
+                leg.quote_id.clone(),
+                norm_unit,
+            ));
+        } else {
+            log::info!(
+                "MPP contribution from {} (quote {}) not yet paid; excluding from paid history",
+                leg.mint_url,
+                leg.quote_id
+            );
+            all_paid = false;
+        }
+    }
+
+    Ok(MppLegSummary {
+        total_paid,
+        total_fee,
+        paid_by_unit,
+        preimage,
+        confirm_errors,
+        all_paid,
+        paid_legs,
+    })
 }
 
 /// Execute MPP melts concurrently across mints via the Cashu engine.
@@ -276,28 +418,40 @@ pub async fn execute_mpp_melt(
             .ok_or_else(|| format!("Another operation is in progress for mint: {}", mint_url))?;
         _mint_locks.push(guard);
     }
-    let event_secrets_by_mint: HashMap<String, Vec<(String, Vec<String>)>> = affected_mints
-        .iter()
-        .map(|mint_url| (mint_url.clone(), snapshot_mint_event_secrets(mint_url, "sat")))
-        .collect();
+    type MintUnitEventSecretsMap = HashMap<(String, String), Vec<(String, Vec<String>)>>;
+    let mut event_secrets_by_mint_unit: MintUnitEventSecretsMap = HashMap::new();
+    for c in &quote_contributions {
+        let norm_url = super::utils::normalize_mint_url(&c.mint_url);
+        let norm_unit = normalize_cashu_unit(&c.unit);
+        event_secrets_by_mint_unit
+            .entry((norm_url.clone(), norm_unit.clone()))
+            .or_insert_with(|| snapshot_mint_event_secrets(&norm_url, &norm_unit));
+    }
 
-    // Persist crash-recovery InFlightMeltRequests per leg BEFORE running the concurrent melt.
-    let mut in_flight_tx_by_mint: HashMap<String, (String, String)> = HashMap::new();
+    // Persist crash-recovery InFlightMeltRequests per `(norm_url, quote_id)` leg
+    // BEFORE running the concurrent melt so multiple quotes on the same mint
+    // never overwrite each other's tracking entries.
+    let mut in_flight_tx_by_leg: HashMap<(String, String), String> = HashMap::new();
     let mut legs: Vec<CashuMppLegInput> = Vec::with_capacity(quote_contributions.len());
     for c in &quote_contributions {
         let norm_url = super::utils::normalize_mint_url(&c.mint_url);
+        let norm_unit = normalize_cashu_unit(&c.unit);
+        if is_auth_unit(&norm_unit) {
+            return Err("NUT-22 auth unit cannot be melted via MPP".to_string());
+        }
         let tx_id = format!("mpp_melt_{}", uuid::Uuid::new_v4());
         let in_flight = InFlightMeltRequest {
             transaction_id: tx_id.clone(),
             mint_url: norm_url.clone(),
             quote_id: c.quote_id.clone(),
-            proofs_used: spendable_proofs_for_mint_sat(&norm_url),
+            proofs_used: spendable_proofs_for_mint_unit(&norm_url, &norm_unit),
             amount: c.amount,
             fee_reserve: c.fee_reserve,
+            unit: norm_unit.clone(),
             created_at: crate::platform::timestamp::now_secs(),
         };
         if let Err(e) = persist_single_in_flight_request(&in_flight).await {
-            for (_, (prev_tx, _)) in in_flight_tx_by_mint.drain() {
+            for (_, prev_tx) in in_flight_tx_by_leg.drain() {
                 remove_in_flight_melt_request(&prev_tx);
             }
             let _ = persist_in_flight_melt_requests().await;
@@ -307,10 +461,11 @@ pub async fn execute_mpp_melt(
             ));
         }
         add_in_flight_melt_request(in_flight);
-        in_flight_tx_by_mint.insert(norm_url.clone(), (tx_id, c.quote_id.clone()));
+        in_flight_tx_by_leg.insert((norm_url.clone(), c.quote_id.clone()), tx_id);
         legs.push(CashuMppLegInput {
             mint_url: norm_url,
             quote_id: c.quote_id.clone(),
+            unit: norm_unit,
             amount: c.amount,
             fee_reserve: c.fee_reserve,
         });
@@ -328,7 +483,7 @@ pub async fn execute_mpp_melt(
         Err(e) => {
             // Prepare failure rolls back all legs inside CashuEngineHost before any confirm runs.
             if e.starts_with("MPP prepare failed") || e.starts_with("MPP: wallet not found") {
-                for (_, (tx_id, _)) in in_flight_tx_by_mint.drain() {
+                for (_, tx_id) in in_flight_tx_by_leg.drain() {
                     remove_in_flight_melt_request(&tx_id);
                 }
                 let _ = persist_in_flight_melt_requests().await;
@@ -337,73 +492,66 @@ pub async fn execute_mpp_melt(
         }
     };
 
-    let mut total_paid = 0u64;
-    let mut total_fee = 0u64;
-    let mut preimage: Option<String> = None;
-    let mut confirm_errors: Vec<String> = Vec::new();
-    let mut all_paid = true;
-    let mut paid_mints: Vec<(String, String)> = Vec::new();
+    let MppLegSummary {
+        total_paid: _,
+        total_fee,
+        paid_by_unit,
+        preimage,
+        confirm_errors,
+        all_paid,
+        paid_legs,
+    } = summarize_mpp_leg_results(&leg_results)?;
 
-    for leg in &leg_results {
-        if let Some(ref err) = leg.error {
-            confirm_errors.push(err.clone());
-            all_paid = false;
-            continue;
+    if !paid_legs.is_empty() {
+        let mut paid_unique_mint_units: Vec<(String, String)> = Vec::new();
+        for (mint_url, quote_id, unit) in &paid_legs {
+            let _ = remove_melt_quote_from_db(quote_id).await;
+            if let Some(tx_id) = in_flight_tx_by_leg.remove(&(mint_url.clone(), quote_id.clone())) {
+                remove_in_flight_melt_request(&tx_id);
+            }
+            let key = (mint_url.clone(), unit.clone());
+            if !paid_unique_mint_units.contains(&key) {
+                paid_unique_mint_units.push(key);
+            }
         }
-        log::info!(
-            "MPP contribution from {}: paid={}, fee={}",
-            leg.mint_url,
-            leg.amount,
-            leg.fee_paid
-        );
-        total_paid = total_paid
-            .checked_add(leg.amount)
-            .ok_or("MPP total amount overflow")?;
-        total_fee = total_fee
-            .checked_add(leg.fee_paid)
-            .ok_or("MPP total fee overflow")?;
-        if preimage.is_none() && leg.preimage.is_some() {
-            preimage = leg.preimage.clone();
-        }
-        if leg.paid {
-            paid_mints.push((
-                super::utils::normalize_mint_url(&leg.mint_url),
-                leg.quote_id.clone(),
-            ));
-        } else {
-            all_paid = false;
-        }
-    }
-
-    if !paid_mints.is_empty() {
-        let mut new_event_ids: Vec<String> = Vec::new();
+        let mut new_event_ids_by_unit: std::collections::BTreeMap<String, Vec<String>> =
+            std::collections::BTreeMap::new();
+        let mut deleted_event_ids_by_unit: std::collections::BTreeMap<String, Vec<String>> =
+            std::collections::BTreeMap::new();
         let mut local_event_ids_to_replace: Vec<String> = Vec::new();
         let mut relay_event_ids_to_delete: Vec<String> = Vec::new();
         let mut new_tokens: Vec<TokenData> = Vec::new();
         let mut publish_failures = 0;
-        for (mint_url, quote_id) in &paid_mints {
-            let event_secrets = event_secrets_by_mint
-                .get(mint_url)
+        for (mint_url, unit) in &paid_unique_mint_units {
+            let event_secrets = event_secrets_by_mint_unit
+                .get(&(mint_url.clone(), unit.clone()))
                 .cloned()
                 .unwrap_or_default();
             let event_ids_for_mint: Vec<String> =
                 event_secrets.iter().map(|(id, _)| id.clone()).collect();
-            local_event_ids_to_replace.extend(event_ids_for_mint.clone());
+            local_event_ids_to_replace.extend(event_ids_for_mint);
             let MintNonSpentProofs {
                 unspent,
                 non_unspent,
                 protected_secrets,
-            } = get_non_spent_proofs_for_mint(mint_url, CashuCurrencyUnit::Sat).await?;
+            } = get_non_spent_proofs_for_mint(mint_url, CashuCurrencyUnit::from_unit_str(unit))
+                .await?;
+            let retained_secrets: std::collections::HashSet<String> =
+                unspent.iter().map(|p| p.secret.clone()).collect();
             let mut replacement_published = unspent.is_empty();
             if !unspent.is_empty() {
-                let filtered_del: Vec<String> = event_ids_for_mint
-                    .iter()
-                    .filter(|id| nostr::event::EventId::from_hex(id).is_ok())
-                    .cloned()
-                    .collect();
+                let filtered_del: Vec<String> = safe_nip09_deletion_event_ids(
+                    &event_secrets,
+                    &retained_secrets,
+                    &protected_secrets,
+                    true,
+                )
+                .into_iter()
+                .filter(|id| nostr::event::EventId::from_hex(id).is_ok())
+                .collect();
                 match super::events::publish_token_event(
                     mint_url,
-                    "sat",
+                    unit,
                     &unspent,
                     filtered_del,
                     None,
@@ -411,30 +559,39 @@ pub async fn execute_mpp_melt(
                 .await
                 {
                     Ok(real_id) => {
-                        log::info!("Queued MPP token event for {}: {}", mint_url, real_id);
+                        log::info!(
+                            "Queued MPP token event for {} ({}): {}",
+                            mint_url,
+                            unit,
+                            real_id
+                        );
                         replacement_published = !real_id.starts_with("pending_");
                         if replacement_published {
-                            new_event_ids.push(real_id.clone());
+                            new_event_ids_by_unit
+                                .entry(unit.clone())
+                                .or_default()
+                                .push(real_id.clone());
                         }
                         new_tokens.push(TokenData {
                             event_id: real_id,
                             mint: mint_url.clone(),
-                            unit: "sat".to_string(),
+                            unit: unit.clone(),
                             proofs: unspent.clone(),
                             created_at: crate::platform::timestamp::now_secs(),
                         });
                     }
                     Err(e) => {
                         log::warn!(
-                            "Cannot publish MPP token event for {} (preserving old relay events until orphan sync): {}",
+                            "Cannot publish MPP token event for {} ({}) (preserving old relay events until orphan sync): {}",
                             mint_url,
+                            unit,
                             e
                         );
                         let pending_id = format!("pending_{}", uuid::Uuid::new_v4());
                         new_tokens.push(TokenData {
                             event_id: pending_id,
                             mint: mint_url.clone(),
-                            unit: "sat".to_string(),
+                            unit: unit.clone(),
                             proofs: unspent.clone(),
                             created_at: crate::platform::timestamp::now_secs(),
                         });
@@ -444,24 +601,22 @@ pub async fn execute_mpp_melt(
             }
             new_tokens.extend(build_preserved_non_unspent_tokens(
                 mint_url,
-                "sat",
+                unit,
                 &event_secrets,
                 &non_unspent,
                 &protected_secrets,
             ));
-            let retained_secrets: std::collections::HashSet<String> =
-                unspent.iter().map(|p| p.secret.clone()).collect();
             let safe_del = safe_nip09_deletion_event_ids(
                 &event_secrets,
                 &retained_secrets,
                 &protected_secrets,
                 replacement_published,
             );
+            deleted_event_ids_by_unit
+                .entry(unit.clone())
+                .or_default()
+                .extend(safe_del.iter().cloned());
             relay_event_ids_to_delete.extend(safe_del);
-            let _ = remove_melt_quote_from_db(quote_id).await;
-            if let Some((tx_id, _)) = in_flight_tx_by_mint.remove(mint_url) {
-                remove_in_flight_melt_request(&tx_id);
-            }
         }
         let _ = persist_in_flight_melt_requests().await;
         {
@@ -476,10 +631,10 @@ pub async fn execute_mpp_melt(
             super::proofs::rebuild_proof_event_map();
             super::signals::update_wallet_balances();
             let new_balance = crate::stores::cashu_cdk_bridge::WALLET_BALANCES
-                .read()
+                .peek()
                 .available;
             log::info!(
-                "MPP melt: local state updated. New balance: {} sats",
+                "MPP melt: local state updated. New sat balance: {} sats",
                 new_balance
             );
             if publish_failures > 0 {
@@ -498,22 +653,27 @@ pub async fn execute_mpp_melt(
         {
             log::error!("Cannot queue MPP deletion event: {}", e);
         }
-        let valid_destroyed: Vec<String> = relay_event_ids_to_delete
-            .iter()
-            .filter(|id| EventId::from_hex(id).is_ok())
-            .cloned()
-            .collect();
-        if let Err(e) = create_history_event_with_type(
-            "out",
-            total_paid.saturating_add(total_fee),
-            new_event_ids,
-            valid_destroyed,
-            Some("mpp_lightning_melt"),
-            None,
-        )
-        .await
-        {
-            log::warn!("Failed to create MPP history event: {}", e);
+        for (unit, (unit_paid, unit_fee)) in paid_by_unit {
+            let created = new_event_ids_by_unit.remove(&unit).unwrap_or_default();
+            let destroyed: Vec<String> = deleted_event_ids_by_unit
+                .remove(&unit)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|id| EventId::from_hex(id).is_ok())
+                .collect();
+            if let Err(e) = create_history_event_with_type_and_unit(
+                "out",
+                unit_paid.saturating_add(unit_fee),
+                &unit,
+                created,
+                destroyed,
+                Some("mpp_lightning_melt"),
+                None,
+            )
+            .await
+            {
+                log::warn!("Failed to create MPP history event ({}): {}", unit, e);
+            }
         }
     }
     if let Err(e) = sync_wallet_state_for_mints(&affected_mints).await {
@@ -527,6 +687,27 @@ pub async fn execute_mpp_melt(
         preimage,
         total_fee_paid: total_fee,
     })
+}
+
+/// Check if a mint supports MPP (NUT-15) for a specific currency unit.
+pub async fn mint_supports_mpp_unit(mint_url: &str, unit: &str) -> bool {
+    let norm_mint = super::utils::normalize_mint_url(mint_url);
+    let norm_unit = normalize_cashu_unit(unit);
+    if is_auth_unit(&norm_unit) {
+        return false;
+    }
+    if super::signals::peek_mint_capabilities(&norm_mint).is_none() {
+        let _ = mint_supports_mpp(&norm_mint).await;
+    }
+    if let Some(caps) = super::signals::peek_mint_capabilities(&norm_mint)
+        && !caps.mpp_methods.is_empty()
+    {
+        return caps
+            .mpp_methods
+            .iter()
+            .any(|(method, u)| method == "bolt11" && normalize_cashu_unit(u) == norm_unit);
+    }
+    norm_unit == "sat" && mint_supports_mpp(&norm_mint).await
 }
 
 /// Check if a mint supports MPP (NUT-15) with caching.
@@ -558,14 +739,18 @@ async fn fetch_mint_mpp_support(mint_url: &str) -> Option<bool> {
     #[cfg(target_arch = "wasm32")]
     let proxy_url = None;
 
+    let norm_mint = super::utils::normalize_mint_url(mint_url);
     match engine_client::call_cashu_engine_str(CashuWorkerRequest::FetchMintInfo {
-        mint_url: super::utils::normalize_mint_url(mint_url),
+        mint_url: norm_mint.clone(),
         read_only: true,
         proxy_url,
     })
     .await
     {
-        Ok(CashuWorkerResponse::MintInfo { info: Some(info) }) => Some(info.supports_mpp),
+        Ok(CashuWorkerResponse::MintInfo { info: Some(info) }) => {
+            super::signals::set_mint_capabilities(&norm_mint, &info);
+            Some(info.supports_mpp)
+        }
         Ok(CashuWorkerResponse::MintInfo { info: None }) => Some(false),
         Ok(_) => None,
         Err(e) => {
@@ -602,5 +787,79 @@ mod tests {
 
         let exact = allocate_mpp_balances(balances, 200, Some(&include)).unwrap();
         assert_eq!(exact[0].1 + exact[1].1, 200);
+    }
+
+    #[test]
+    fn summarize_mpp_leg_results_excludes_unpaid_pending_legs_from_history_totals() {
+        use nostrblue_protocol::cashu_types::CashuMppLegResult;
+
+        let legs = vec![
+            CashuMppLegResult {
+                mint_url: "https://mint-a.example/".into(),
+                quote_id: "q-paid".into(),
+                unit: "sat".into(),
+                paid: true,
+                amount: 100,
+                fee_paid: 2,
+                preimage: Some("preimage-hex".into()),
+                error: None,
+                proofs_used: Vec::new(),
+            },
+            CashuMppLegResult {
+                mint_url: "https://mint-b.example".into(),
+                quote_id: "q-pending".into(),
+                unit: "sat".into(),
+                paid: false,
+                amount: 50,
+                fee_paid: 3,
+                preimage: None,
+                error: None,
+                proofs_used: Vec::new(),
+            },
+            CashuMppLegResult {
+                mint_url: "https://mint-a.example".into(),
+                quote_id: "q-paid-2".into(),
+                unit: "sat".into(),
+                paid: true,
+                amount: 25,
+                fee_paid: 1,
+                preimage: None,
+                error: None,
+                proofs_used: Vec::new(),
+            },
+        ];
+
+        let summary = summarize_mpp_leg_results(&legs).expect("summarize mpp legs");
+        assert!(!summary.all_paid);
+        assert!(summary.confirm_errors.is_empty());
+        assert_eq!(summary.total_paid, 125);
+        assert_eq!(summary.total_fee, 3);
+        assert_eq!(summary.preimage.as_deref(), Some("preimage-hex"));
+        assert_eq!(
+            summary.paid_legs,
+            vec![
+                (
+                    "https://mint-a.example".to_string(),
+                    "q-paid".to_string(),
+                    "sat".to_string(),
+                ),
+                (
+                    "https://mint-a.example".to_string(),
+                    "q-paid-2".to_string(),
+                    "sat".to_string(),
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn in_flight_leg_map_distinguishes_multiple_quotes_on_same_mint() {
+        let mut by_leg: HashMap<(String, String), String> = HashMap::new();
+        let mint = super::super::utils::normalize_mint_url("https://mint-a.example/");
+        by_leg.insert((mint.clone(), "q1".into()), "tx-1".into());
+        by_leg.insert((mint.clone(), "q2".into()), "tx-2".into());
+        assert_eq!(by_leg.len(), 2);
+        assert_eq!(by_leg.remove(&(mint.clone(), "q1".into())), Some("tx-1".into()));
+        assert_eq!(by_leg.get(&(mint, "q2".into())), Some(&"tx-2".to_string()));
     }
 }

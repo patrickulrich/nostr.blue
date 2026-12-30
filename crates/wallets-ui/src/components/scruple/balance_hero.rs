@@ -41,6 +41,7 @@ pub fn ScrupleBalanceHero(
     let unsent_tips = store.unsent_tips().read().clone();
     let restore_report = store.restore_report().read().clone();
     let utxos = store.l1_utxos().read().clone();
+    let active_compartment = store.active_compartment().read().clone();
 
     let hide_balances = crate::components::wallet_shared::is_balance_hidden();
     let in_flight = store.read().in_flight_funded_grains();
@@ -104,6 +105,11 @@ pub fn ScrupleBalanceHero(
 
                     // Independent status chips (never hide each other)
                     div { class: "flex flex-wrap items-center gap-1.5",
+                        if active_compartment.is_sub_seed() {
+                            span { class: "inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-mono font-semibold border border-amber-500/40 bg-amber-500/15 text-amber-800 dark:text-amber-200",
+                                "{active_compartment.short_label()}"
+                            }
+                        }
                         if chain_height > 0 {
                             span { class: "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium border border-border bg-muted/40 text-muted-foreground tabular-nums",
                                 ShieldIcon { class: "w-3 h-3 text-teal-500".to_string() }
