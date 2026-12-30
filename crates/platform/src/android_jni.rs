@@ -168,22 +168,28 @@ pub fn with_attached_env<T>(
 /// Find an app class using the app classloader (works from native threads).
 ///
 /// `env.find_class()` uses the system classloader on native threads, which
-/// can't see app classes. Instead, we get the app's ClassLoader from the
-/// Android context and use `loadClass()`.
+/// can't see app classes. Instead, we call `Context.getClassLoader()` directly
+/// on the Android `Context` instance and use `loadClass()`.
+///
+/// IMPORTANT: Call `getClassLoader()` on `context` itself
+/// (`android.content.Context.getClassLoader()`), NEVER on
+/// `env.get_object_class(context)` (`java.lang.Class.getClassLoader()`).
+/// Because [`app_context`] caches `context.getApplicationContext()` — a plain
+/// `android.app.Application` framework instance when no custom `android:name`
+/// `Application` subclass is declared — `Application.class.getClassLoader()`
+/// returns `BootClassLoader`, which cannot load APK classes like
+/// `dev.dioxus.main.MainActivity`.
 pub fn find_app_class<'a>(
     env: &mut jni::JNIEnv<'a>,
     context: &JObject<'a>,
     class_name: &str,
 ) -> Option<JClass<'a>> {
-    let context_class = match env.get_object_class(context) {
-        Ok(c) => c,
-        Err(e) => {
-            log::error!("JNI: get_object_class failed: {}", jni_err(env, e));
-            return None;
-        }
-    };
+    if context.is_null() {
+        log::error!("JNI: find_app_class('{}') called with null Context", class_name);
+        return None;
+    }
     let class_loader = match env.call_method(
-        &context_class,
+        context,
         "getClassLoader",
         "()Ljava/lang/ClassLoader;",
         &[],
@@ -191,25 +197,29 @@ pub fn find_app_class<'a>(
         Ok(v) => match v.l() {
             Ok(l) => l,
             Err(e) => {
-                log::error!("JNI: getClassLoader .l() failed: {}", jni_err(env, e));
+                log::error!("JNI: Context.getClassLoader .l() failed: {}", jni_err(env, e));
                 return None;
             }
         },
         Err(e) => {
-            log::error!("JNI: getClassLoader call failed: {}", jni_err(env, e));
+            log::error!("JNI: Context.getClassLoader call failed: {}", jni_err(env, e));
             return None;
         }
     };
-    let _ = env.delete_local_ref(context_class);
+    if class_loader.is_null() {
+        log::error!(
+            "JNI: Context.getClassLoader() returned null for '{}'",
+            class_name
+        );
+        return None;
+    }
 
     let j_name = match env.new_string(class_name) {
         Ok(s) => s,
         Err(e) => {
-            log::error!(
-                "JNI: new_string('{}') failed: {}",
-                class_name,
-                jni_err(env, e)
-            );
+            let err = jni_err(env, e);
+            let _ = env.delete_local_ref(class_loader);
+            log::error!("JNI: new_string('{}') failed: {}", class_name, err);
             return None;
         }
     };
@@ -222,20 +232,18 @@ pub fn find_app_class<'a>(
         Ok(v) => match v.l() {
             Ok(l) => l,
             Err(e) => {
-                log::error!(
-                    "JNI: loadClass .l() failed for '{}': {}",
-                    class_name,
-                    jni_err(env, e)
-                );
+                let err = jni_err(env, e);
+                let _ = env.delete_local_ref(class_loader);
+                let _ = env.delete_local_ref(j_name);
+                log::error!("JNI: loadClass .l() failed for '{}': {}", class_name, err);
                 return None;
             }
         },
         Err(e) => {
-            log::error!(
-                "JNI: loadClass('{}') failed: {}",
-                class_name,
-                jni_err(env, e)
-            );
+            let err = jni_err(env, e);
+            let _ = env.delete_local_ref(class_loader);
+            let _ = env.delete_local_ref(j_name);
+            log::error!("JNI: loadClass('{}') failed: {}", class_name, err);
             return None;
         }
     };
@@ -243,6 +251,10 @@ pub fn find_app_class<'a>(
     // holds the class this returns.
     let _ = env.delete_local_ref(class_loader);
     let _ = env.delete_local_ref(j_name);
+    if loaded.is_null() {
+        log::error!("JNI: loadClass('{}') returned null", class_name);
+        return None;
+    }
 
     Some(loaded.into())
 }
@@ -463,6 +475,32 @@ mod tests {
         assert_eq!(
             require_java_string("readFromClipboard", Some("text".to_string())),
             Ok("text".to_string())
+        );
+    }
+
+    #[test]
+    fn find_app_class_uses_context_classloader_not_class_classloader() {
+        let src = include_str!("android_jni.rs");
+        let start = src
+            .find("pub fn find_app_class")
+            .expect("find_app_class definition");
+        let end = src[start..]
+            .find("pub fn main_activity_class")
+            .map(|offset| start + offset)
+            .expect("main_activity_class definition");
+        let body = &src[start..end];
+        let code_only: String = body
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !code_only.contains("get_object_class"),
+            "find_app_class must call Context.getClassLoader() directly on `context`, not Class.getClassLoader() via get_object_class"
+        );
+        assert!(
+            code_only.contains("\"getClassLoader\""),
+            "find_app_class must query Context.getClassLoader()"
         );
     }
 }

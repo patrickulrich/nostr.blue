@@ -442,7 +442,7 @@ pub fn Communities() -> Element {
     rsx! {
         div { class: "min-h-screen w-full",
             // Unified 2-row sticky frosted header (52px primary row + tabs/category rail)
-            div { class: "sticky top-0 z-20 bg-background/85 backdrop-blur-md border-b border-border",
+            div { class: "sticky top-0 z-20 bg-background/85 backdrop-blur-md border-b border-border pt-safe-top lg:pt-0",
                 div { class: "max-w-[1160px] mx-auto px-4",
                     // Row 1 (52px): Avatar drawer trigger, editorial title, search, WoT, queue, refresh
                     div { class: "h-[52px] flex items-center gap-2.5",

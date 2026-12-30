@@ -260,7 +260,7 @@ pub fn MarmotInfo(group_id: String) -> Element {
     rsx! {
         div { class: "min-h-screen bg-background text-foreground pb-12",
             // Sticky frosted header
-            header { class: "sticky top-0 z-20 h-[52px] px-4 bg-background/85 backdrop-blur-md border-b border-border/70 flex items-center justify-between gap-2",
+            header { class: "sticky top-0 z-20 h-[calc(52px+var(--safe-area-top))] lg:h-[52px] pt-safe-top lg:pt-0 px-4 bg-background/85 backdrop-blur-md border-b border-border/70 flex items-center justify-between gap-2",
                 div { class: "flex items-center gap-2.5 min-w-0",
                     Link {
                         to: route_paths::marmot_group(&gid),

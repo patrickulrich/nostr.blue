@@ -240,6 +240,37 @@ pub fn read_text_from_clipboard_native() -> Result<String, String> {
     })
 }
 
+/// Sync Android status/navigation bar icon appearance to match the active light/dark theme.
+pub fn set_system_bars_theme(is_dark: bool) -> Result<(), String> {
+    use crate::android_jni::read_java_string;
+    use jni::objects::JValue;
+
+    let result = with_attached_env(|env, context| {
+        let class = main_activity_class(env, context)?;
+        let obj = env
+            .call_static_method(
+                class,
+                "setSystemBarsTheme",
+                "(Landroid/content/Context;Z)Ljava/lang/String;",
+                &[
+                    JValue::Object(context),
+                    JValue::Bool(if is_dark { 1 } else { 0 }),
+                ],
+            )
+            .map_err(|e| jni_err(env, e))?
+            .l()
+            .map_err(|e| jni_err(env, e))?;
+        read_java_string(env, "setSystemBarsTheme", &obj)
+    })?;
+    if result == "ok" {
+        Ok(())
+    } else if let Some(msg) = result.strip_prefix("error:") {
+        Err(msg.to_string())
+    } else {
+        Err(format!("Unexpected setSystemBarsTheme response: {result}"))
+    }
+}
+
 pub async fn pick_file() -> Result<(Vec<u8>, String), String> {
     pick_from_android("pickFile", "pollFileResult").await
 }

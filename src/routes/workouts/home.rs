@@ -229,7 +229,7 @@ pub fn WorkoutsHome() -> Element {
     rsx! {
         div { class: "min-h-screen bg-background",
             // Unified 52px frosted sticky header (custom mobile header, no redundant page + CTA)
-            header { class: "sticky top-0 z-20 bg-background/80 backdrop-blur-md border-b border-border",
+            header { class: "sticky top-0 z-20 bg-background/80 backdrop-blur-md border-b border-border pt-safe-top lg:pt-0",
                 div { class: "h-[52px] px-4 flex items-center justify-between gap-2",
                     div { class: "flex items-center gap-2.5 min-w-0",
                         MobileMenuAvatarTrigger {}

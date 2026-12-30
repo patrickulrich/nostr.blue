@@ -214,8 +214,8 @@ pub fn CommunityPostDetail(naddr: String, event_id: String) -> Element {
     rsx! {
         div { class: "min-h-screen w-full",
             // Single 52px frosted header
-            div { class: "sticky top-0 z-20 h-[52px] bg-background/85 backdrop-blur-md border-b border-border",
-                div { class: "max-w-[780px] mx-auto h-full px-4 flex items-center justify-between gap-2",
+            div { class: "sticky top-0 z-20 bg-background/85 backdrop-blur-md border-b border-border pt-safe-top lg:pt-0",
+                div { class: "max-w-[780px] mx-auto h-[52px] px-4 flex items-center justify-between gap-2",
                     div { class: "flex items-center gap-2 min-w-0",
                         button {
                             r#type: "button",

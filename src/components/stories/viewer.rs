@@ -675,7 +675,7 @@ fn StoryViewerInner(
             // Progress bars
             div {
                 class: "absolute top-0 left-0 right-0 z-20 px-3 pointer-events-none",
-                style: "padding-top:calc(env(safe-area-inset-top, 0px) + 10px);",
+                style: "padding-top:calc(var(--safe-area-top) + 10px);",
                 div { class: "flex gap-1",
                     for (i, w) in widths.iter().enumerate() {
                         div {
@@ -697,7 +697,7 @@ fn StoryViewerInner(
             // Top Header (stop_propagation so nothing here advances the story!)
             div {
                 class: "absolute left-0 right-0 z-30 flex items-center gap-2 px-3",
-                style: "top:calc(env(safe-area-inset-top, 0px) + 24px);",
+                style: "top:calc(var(--safe-area-top) + 24px);",
                 onclick: move |e: MouseEvent| e.stop_propagation(),
                 onpointerdown: move |e| e.stop_propagation(),
                 onpointerup: move |e| e.stop_propagation(),
@@ -885,7 +885,7 @@ fn StoryViewerInner(
             div {
                 class: "absolute left-0 right-0 bottom-0 z-30 px-4 pt-10 \
                         bg-gradient-to-t from-black/80 via-black/45 to-transparent space-y-3",
-                style: "padding-bottom:calc(env(safe-area-inset-bottom, 0px) + 14px);",
+                style: "padding-bottom:calc(var(--safe-area-bottom) + 14px);",
                 onclick: move |e: MouseEvent| e.stop_propagation(),
                 onpointerdown: move |e| e.stop_propagation(),
                 onpointerup: move |e| e.stop_propagation(),

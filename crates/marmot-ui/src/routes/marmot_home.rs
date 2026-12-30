@@ -229,7 +229,7 @@ pub fn MarmotHome(#[props(default)] initial_group_id: Option<String>) -> Element
     let kp_ready = MARMOT_KEY_PACKAGE_REF.read().is_some();
 
     let header = rsx! {
-        header { class: "sticky top-0 z-20 h-[52px] px-3 sm:px-4 bg-background/85 backdrop-blur-md border-b border-border/70 flex items-center justify-between gap-2",
+        header { class: "sticky top-0 z-20 h-[calc(52px+var(--safe-area-top))] lg:h-[52px] pt-safe-top lg:pt-0 px-3 sm:px-4 bg-background/85 backdrop-blur-md border-b border-border/70 flex items-center justify-between gap-2",
             div { class: "flex items-center gap-2.5 min-w-0",
                 div { class: "md:hidden shrink-0",
                     MobileMenuAvatarTrigger {}

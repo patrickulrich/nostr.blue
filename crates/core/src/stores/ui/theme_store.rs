@@ -92,6 +92,10 @@ pub fn apply_theme() {
     #[cfg(feature = "native")]
     {
         let is_dark = is_dark_mode();
+        #[cfg(feature = "mobile_platform")]
+        if let Err(e) = crate::platform::mobile::set_system_bars_theme(is_dark) {
+            log::debug!("Android system bars theme sync deferred: {}", e);
+        }
         let class = if is_dark { "dark" } else { "" };
         let color_scheme = if is_dark { "dark" } else { "light" };
         let js = format!(

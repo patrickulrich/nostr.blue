@@ -21,6 +21,9 @@ import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.webkit.ProxyConfig
 import androidx.webkit.ProxyController
 import androidx.webkit.WebViewFeature
@@ -86,8 +89,67 @@ class MainActivity : WryActivity() {
         }
     }
 
+    private var attachedWebView: WebView? = null
+    @Volatile
+    private var lastInsetTopPx: Int = 0
+    @Volatile
+    private var lastInsetBottomPx: Int = 0
+    @Volatile
+    private var lastInsetLeftPx: Int = 0
+    @Volatile
+    private var lastInsetRightPx: Int = 0
+
+    private fun updateInsetsFromCompat(windowInsets: WindowInsetsCompat?) {
+        if (windowInsets == null) return
+        val bars = windowInsets.getInsets(
+            WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+        )
+        lastInsetTopPx = bars.top
+        lastInsetBottomPx = bars.bottom
+        lastInsetLeftPx = bars.left
+        lastInsetRightPx = bars.right
+    }
+
+    private fun injectSafeAreaInsets(webView: WebView) {
+        val density = resources.displayMetrics.density.coerceAtLeast(1f)
+        val topPx = lastInsetTopPx
+        val bottomPx = lastInsetBottomPx
+        val leftPx = lastInsetLeftPx
+        val rightPx = lastInsetRightPx
+        val js = """
+            (function() {
+              var root = document.documentElement;
+              if (!root) return;
+              var dpr = (window.devicePixelRatio && window.devicePixelRatio > 0) ? window.devicePixelRatio : $density;
+              var top = Math.max(0, Math.round(($topPx / dpr) * 100) / 100);
+              var bottom = Math.max(0, Math.round(($bottomPx / dpr) * 100) / 100);
+              var left = Math.max(0, Math.round(($leftPx / dpr) * 100) / 100);
+              var right = Math.max(0, Math.round(($rightPx / dpr) * 100) / 100);
+              root.style.setProperty('--safe-area-top', 'max(env(safe-area-inset-top, 0px), ' + top + 'px)');
+              root.style.setProperty('--safe-area-bottom', 'max(env(safe-area-inset-bottom, 0px), ' + bottom + 'px)');
+              root.style.setProperty('--safe-area-left', 'max(env(safe-area-inset-left, 0px), ' + left + 'px)');
+              root.style.setProperty('--safe-area-right', 'max(env(safe-area-inset-right, 0px), ' + right + 'px)');
+            })();
+        """.trimIndent()
+        webView.post {
+            webView.evaluateJavascript(js, null)
+        }
+    }
+
+    private fun syncSafeAreaInsets(webView: WebView) {
+        updateInsetsFromCompat(ViewCompat.getRootWindowInsets(webView))
+        injectSafeAreaInsets(webView)
+    }
+
     override fun onWebViewCreate(webView: WebView) {
         super.onWebViewCreate(webView)
+        attachedWebView = webView
+        ViewCompat.setOnApplyWindowInsetsListener(webView) { _, windowInsets ->
+            updateInsetsFromCompat(windowInsets)
+            injectSafeAreaInsets(webView)
+            // Return unmodified so IME (soft keyboard) and WebView inset handling continue normally.
+            windowInsets
+        }
         // WRY calls `activity.setWebView(webView)` just before attaching
         // `RustWebViewClient` on the same UI-thread turn; posting once lets us
         // wrap `RustWebViewClient` without replacing `Ipc`'s reference to it.
@@ -95,9 +157,13 @@ class MainActivity : WryActivity() {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 val current = webView.webViewClient
                 if (current !is NsiteSubframeWebViewClient) {
-                    webView.webViewClient = NsiteSubframeWebViewClient(current)
+                    webView.webViewClient = NsiteSubframeWebViewClient(current) { view ->
+                        syncSafeAreaInsets(view)
+                    }
                 }
             }
+            ViewCompat.requestApplyInsets(webView)
+            syncSafeAreaInsets(webView)
         }
     }
 
@@ -109,6 +175,7 @@ class MainActivity : WryActivity() {
      */
     private class NsiteSubframeWebViewClient(
         private val delegate: WebViewClient,
+        private val onMainFrameInsetsSync: (WebView) -> Unit,
     ) : WebViewClient() {
         override fun shouldInterceptRequest(
             view: WebView,
@@ -128,12 +195,14 @@ class MainActivity : WryActivity() {
         override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
             if (view != null && url != null) {
                 delegate.onPageStarted(view, url, favicon)
+                onMainFrameInsetsSync(view)
             }
         }
 
         override fun onPageFinished(view: WebView?, url: String?) {
             if (view != null && url != null) {
                 delegate.onPageFinished(view, url)
+                onMainFrameInsetsSync(view)
             }
         }
 
@@ -484,6 +553,10 @@ class MainActivity : WryActivity() {
     override fun onStart() {
         super.onStart()
         isActivityForeground = true
+        attachedWebView?.let { webView ->
+            ViewCompat.requestApplyInsets(webView)
+            syncSafeAreaInsets(webView)
+        }
         try {
             notifyAppForegroundChanged(true)
         } catch (_: UnsatisfiedLinkError) {}
@@ -506,6 +579,8 @@ class MainActivity : WryActivity() {
 
     override fun onDestroy() {
         unregisterNetworkCallback()
+        attachedWebView?.let { ViewCompat.setOnApplyWindowInsetsListener(it, null) }
+        attachedWebView = null
         try {
             window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         } catch (_: Exception) {}
@@ -840,12 +915,13 @@ class MainActivity : WryActivity() {
         private const val REQUEST_NIP44_DECRYPT = "nip44_decrypt"
 
         // NIP-55 permissions requested up front for first-party publish flows.
-        // Includes NIP-59 seal (13), NIP-62 vanish (62), NIP-51 lists
+        // Includes NIP-59 seal (13), NIP-62 vanish (62), Marmot MLS proofs/key
+        // packages (443/450/490/10051/30443), NIP-51 lists
         // (10001/03/04/06/07/12, 10086..10089), NIP-42 AUTH (22242),
         // Blossom auth (24242), and NIP-98 HTTP auth (27235).
         private val NIP55_EVENT_KINDS = intArrayOf(
             0, 1, 3, 5, 6, 7, 8, 13, 14, 16, 17, 20,
-            30, 31, 32, 33, 52, 62, 818,
+            30, 31, 32, 33, 52, 62, 443, 450, 490, 818,
             1063, 1068, 1111, 1222, 1244, 1301, 1311,
             1617, 1618, 1619, 1620, 1621, 1622,
             1984, 1985, 1987,
@@ -854,12 +930,12 @@ class MainActivity : WryActivity() {
             7374, 7375, 7376, 9321,
             9734, 9802, 9805, 9806, 9807,
             10000, 10001, 10002, 10003, 10004, 10006, 10007, 10008, 10012, 10013, 10019,
-            10030, 10050, 10063, 10073, 10086, 10087, 10088, 10089, 10112, 10312,
+            10030, 10050, 10051, 10063, 10073, 10086, 10087, 10088, 10089, 10112, 10312,
             22242, 24242, 27235,
             30000, 30001, 30003, 30004, 30008, 30009, 30023, 30030, 30040, 30041,
             30042, 30044, 30045, 30054, 30067, 30078,
             30311, 30312, 30313,
-            30402, 30405,
+            30402, 30405, 30443,
             30817, 30818, 30819,
             31234, 31237, 31555,
             31922, 31923, 31924, 31925, 31926, 31927,
@@ -1627,9 +1703,14 @@ class MainActivity : WryActivity() {
                     launchedSignerPackage = signerPackage
                 }
 
+                // Per NIP-55, native Android Intents carry the raw payload verbatim
+                // (`Uri.parse("nostrsigner:$payload")`). Do NOT use `Uri.fromParts(...)`:
+                // it percent-encodes JSON/base64/plaintext payloads, which native NIP-55
+                // signers (e.g. Amber's `parseNip55Extras`) strip verbatim without URL
+                // decoding and reject as malformed.
                 val intent = Intent(
                     Intent.ACTION_VIEW,
-                    Uri.fromParts("nostrsigner", uriPayload, null)
+                    Uri.parse("nostrsigner:$uriPayload")
                 ).apply {
                     `package` = signerPackage
                     putExtra("type", requestType)
@@ -2361,6 +2442,34 @@ class MainActivity : WryActivity() {
         @JvmStatic
         fun stopNativeAudio(context: Context): String {
             return NativeAudioBridge.stop(context)
+        }
+
+        @JvmStatic
+        fun setSystemBarsTheme(
+            @Suppress("UNUSED_PARAMETER") context: Context,
+            isDark: Boolean,
+        ): String = try {
+            val activeActivity = synchronized(lock) { instance }
+            if (activeActivity == null) {
+                "error:no_activity"
+            } else {
+                activeActivity.runOnUiThread {
+                    try {
+                        val controller = WindowCompat.getInsetsController(
+                            activeActivity.window,
+                            activeActivity.window.decorView,
+                        )
+                        controller.isAppearanceLightStatusBars = !isDark
+                        controller.isAppearanceLightNavigationBars = !isDark
+                    } catch (e: Throwable) {
+                        Log.w(TAG, "setSystemBarsTheme UI update failed", e)
+                    }
+                }
+                "ok"
+            }
+        } catch (e: Throwable) {
+            Log.e(TAG, "setSystemBarsTheme failed", e)
+            "error:${e.message ?: "setSystemBarsTheme failed"}"
         }
 
         /**

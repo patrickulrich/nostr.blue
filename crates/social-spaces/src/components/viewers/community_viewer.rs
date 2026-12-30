@@ -779,8 +779,8 @@ pub fn CommunityViewer(naddr: String) -> Element {
     rsx! {
         div { class: "min-h-screen w-full",
             // Single 52px frosted top header (zero double-stacking)
-            div { class: "sticky top-0 z-20 h-[52px] bg-background/85 backdrop-blur-md border-b border-border",
-                div { class: "max-w-[1160px] mx-auto h-full px-4 flex items-center justify-between gap-2",
+            div { class: "sticky top-0 z-20 bg-background/85 backdrop-blur-md border-b border-border pt-safe-top lg:pt-0",
+                div { class: "max-w-[1160px] mx-auto h-[52px] px-4 flex items-center justify-between gap-2",
                     div { class: "flex items-center gap-2 min-w-0",
                         button {
                             r#type: "button",
